@@ -667,6 +667,17 @@ impl Card {
         self.verdict_approves() && !self.sensitive.is_empty()
     }
 
+    /// What pinned sets on the PR's head from the verdict: the `pinned / approver` status's state
+    /// and description, and, when the sensitive-data rule was bypassed, the comment it posts
+    /// before the merge.
+    pub fn approver_posts(&self) -> Option<(&'static str, String, Option<String>)> {
+        let v = self.verdict.as_ref()?;
+        let state = if self.verdict_approves() { "success" } else { "failure" };
+        let bypassed = if self.bypassed() { "sensitive-data rule bypassed by the Approver's setting; " } else { "" };
+        let description = format!("{}/{}: {bypassed}{}", v.score, v.bar, v.reason).chars().take(140).collect();
+        Some((state, description, self.bypassed().then(|| self.bypass_note())))
+    }
+
     /// The comment pinned posts on the PR before it merges a bypassed card, so the merge stays
     /// auditable whatever the Approver's own comment says.
     pub fn bypass_note(&self) -> String {
@@ -846,11 +857,12 @@ pub fn main(args: &[String]) -> i32 {
 
 /// What pinned tells the Approver about sensitive data, after its soul, so an older soul that caps
 /// tokens and secrets itself does not hide the Approver's setting.
-const SENSITIVE_RULE: &str = "Sensitive data (sign-in, keys, tokens, passwords, secrets, personal data): pinned applies this rule, not your score. Score the merge as if no cap for sensitive data applied, whatever your soul says, and every other cap still applies. Name each sensitive file or function the change touches with `--sensitive`, and only those. Money, deletion, deploys and pushes to the default branch still always go to a person: score them below the bar. ";
+const SENSITIVE_RULE: &str = "Sensitive data (sign-in, keys, tokens, passwords, secrets, personal data): name each sensitive file or function the change touches with `--sensitive`, and only those. Money, deletion, deploys and pushes to the default branch still always go to a person: score them below the bar. ";
 
-const SENSITIVE_BYPASS_OFF: &str = "Your seat's \"Merge sensitive changes on the score\" is off: a change that touches sensitive data goes to a person whatever the score. Your PR comment says so and lists the sensitive files and functions.";
+/// Off, the Approver keeps the cap too, so a sensitive change it forgets to name is still held.
+const SENSITIVE_BYPASS_OFF: &str = "Your seat's \"Merge sensitive changes on the score\" is off: a change that touches sensitive data scores at most 85 and goes to a person whatever the score. Your PR comment says so and lists the sensitive files and functions.";
 
-const SENSITIVE_BYPASS_ON: &str = "The owner turned on \"Merge sensitive changes on the score\" on your seat: when sensitive data is the only hold, pinned merges at the bar. When you name any, your PR comment must open with \"Sensitive-data rule bypassed by the Approver's setting\" and list every sensitive file and function you named.";
+const SENSITIVE_BYPASS_ON: &str = "The owner turned on \"Merge sensitive changes on the score\" on your seat: score the merge as if no cap for sensitive data applied, whatever your soul says; every other cap still applies. When sensitive data is the only hold, pinned merges at the bar. When you name any, your PR comment must open with \"Sensitive-data rule bypassed by the Approver's setting\" and list every sensitive file and function you named.";
 
 const BUILDER_SOUL: &str = "You are the team's Builder. You turn a card into one pull request that does what the card asks, in the pattern the code already follows, with a test for each behaviour you change. A send-back is the Reviewer's or the Approver's request: fix what it names on the same branch and PR, and say on each thread what you changed. Never merge, deploy, delete or push to the default branch yourself.";
 
@@ -863,7 +875,7 @@ You do not fix the change, write a review or run the tests. You score from the R
 Start from the evidence: 95 to 100 trivial or fully proven; 85 to 94 a normal well-built change with tests that ran; 70 to 84 something important rests on a claim; 40 to 69 plausible but unproven, or more than asked; below 40 wrong or missing.
 
 Caps the Builder can lift: a failed check at most 30; no Reviewer report at most 75; a failing test in the report at most 30; an open finding unanswered at most 60; a changed behaviour without a test that ran at most 80; more than asked at most 70.
-Caps that need a person: release, CI and deploy config at most 85; a new way for a bot to write outside pinned at most 85. Money, deletion and deploys always go to a person. Sensitive data (sign-in, keys, tokens, secrets, personal data) is no cap of yours: name it and pinned applies the rule.
+Caps that need a person: release, CI and deploy config at most 85; a new way for a bot to write outside pinned at most 85. Money, deletion and deploys always go to a person. Sensitive data (sign-in, keys, tokens, secrets, personal data): name it, and follow pinned's rule for it below.
 
 At the bar, pinned merges the PR on your score. Below it, the card goes back to a person: give one concrete step per cap as a hint, and when a cap that needs a person holds it down, say what the person should check first. Post the verdict on the PR as one comment: the score, the one-line reason, why this score, and the steps to reach the bar. The comment never approves, merges or requests changes: pinned does what your score decides.";
 
@@ -1000,10 +1012,12 @@ mod tests {
         let mut setup = seated();
         assert!(!setup.approver.sensitive_bypass, "off by default");
         let mut c = ready(&setup);
-        assert!(c.brief(Agent::Approver, &setup).contains("\"Merge sensitive changes on the score\" is off"));
+        assert!(c.brief(Agent::Approver, &setup).contains("\"Merge sensitive changes on the score\" is off: a change that touches sensitive data scores at most 85"), "off, the Approver keeps the cap as a backstop");
         c.report("a", scored(93, &touched), &setup, 7).unwrap();
         assert_eq!((c.sensitive.as_slice(), c.held_for_sensitive(), c.verdict_approves(), c.approved()), (&["crates/server/src/teams/keys.rs".to_owned(), "store_key".to_owned()][..], true, false, false));
         assert_eq!((c.column, c.turn), (Column::ReadyToDeploy, Some(Agent::Approver)));
+        let (state, description, comment) = c.approver_posts().unwrap();
+        assert_eq!((state, description.as_str(), comment), ("failure", "93/90: tested, in pattern", None));
         assert_eq!(c.person.as_deref(), Some("The Approver scored 93/90, but the change touches sensitive data (crates/server/src/teams/keys.rs, store_key): a person reviews it. The owner can let these merge on the score in the Approver's seat."));
 
         setup.approver.sensitive_bypass = true;
@@ -1012,7 +1026,10 @@ mod tests {
         c.report("a", scored(93, &touched), &setup, 7).unwrap();
         assert_eq!((c.verdict_approves(), c.bypassed(), c.approved(), c.person.as_ref()), (true, true, true, None));
         assert!(c.log.last().unwrap().what.contains("the sensitive-data rule was bypassed by the Approver's setting (crates/server/src/teams/keys.rs, store_key)"));
+        assert!(c.brief(Agent::Approver, &setup).contains("score the merge as if no cap for sensitive data applied"));
         let note = c.bypass_note();
+        let (state, description, comment) = c.approver_posts().unwrap();
+        assert_eq!((state, description.as_str(), comment.as_deref()), ("success", "93/90: sensitive-data rule bypassed by the Approver's setting; tested, in pattern", Some(note.as_str())));
         assert!(note.starts_with("**Sensitive-data rule bypassed by the Approver's setting.** The Approver scored 93/90"));
         assert!(note.ends_with("- `crates/server/src/teams/keys.rs`\n- `store_key`"));
         c.merge_ended(Ok(()), 8).unwrap();
@@ -1026,6 +1043,7 @@ mod tests {
         let mut c = ready(&setup);
         c.report("a", scored(95, &[]), &setup, 7).unwrap();
         assert_eq!((c.approved(), c.bypassed()), (true, false), "nothing sensitive: nothing bypassed");
+        assert_eq!(c.approver_posts().unwrap(), ("success", "95/90: tested, in pattern".into(), None));
     }
 
     #[test]
