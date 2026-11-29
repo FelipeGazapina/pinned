@@ -808,6 +808,17 @@ answers. They are not a security boundary:
 So connect a deployment only when every agent session on your machines may read it, and
 limit the deploy key's permissions in Convex.
 
+### Team board: sensitive changes
+
+The Approver scores a card's merge, and at the board's merge bar pinned merges the PR. A
+change that touches sensitive data (sign-in, keys, tokens, passwords, personal data) goes to
+a person whatever its score. The Approver's seat, under the board's **Seats**, has the
+option **Merge sensitive changes on the score**, which only the team's owner can change.
+On, when sensitive data is the only hold, pinned merges at the bar and first comments on the
+PR that the sensitive-data rule was bypassed by the Approver's setting, with the sensitive
+files and functions the Approver named. It is off by default. Money, deletes, deploys and
+pushes to the default branch always go to a person, and a score below the bar never merges.
+
 ## Updates
 
 pinned checks GitHub Releases at launch and installs a newer version right away, then

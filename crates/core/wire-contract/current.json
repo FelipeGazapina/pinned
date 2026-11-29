@@ -13921,6 +13921,10 @@
               "soul": {
                 "type": "string",
                 "default": ""
+              },
+              "sensitive_bypass": {
+                "description": "The Approver's seat only, off by default. On, a merge whose only hold is that it touches\nsensitive data (keys, tokens, passwords, sign-in, personal data) goes ahead at the bar;\noff, it goes to a person.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -13985,7 +13989,7 @@
                 ]
               },
               {
-                "description": "The Approver's score on the merge: at the bar pinned merges the PR.",
+                "description": "The Approver's score on the merge: at the bar pinned merges the PR. `sensitive` names\neach sensitive file or function the change touches; the score leaves out any cap for them,\nand the Approver seat's `sensitive_bypass` decides whether a person must still look.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -14007,13 +14011,21 @@
                       "type": "string"
                     },
                     "default": []
+                  },
+                  "sensitive": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
                   }
                 },
                 "required": [
                   "kind",
                   "score",
                   "reason",
-                  "hints"
+                  "hints",
+                  "sensitive"
                 ]
               },
               {
@@ -27930,6 +27942,10 @@
               "soul": {
                 "type": "string",
                 "default": ""
+              },
+              "sensitive_bypass": {
+                "description": "The Approver's seat only, off by default. On, a merge whose only hold is that it touches\nsensitive data (keys, tokens, passwords, sign-in, personal data) goes ahead at the bar;\noff, it goes to a person.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -27992,7 +28008,7 @@
                 ]
               },
               {
-                "description": "The Approver's score on the merge: at the bar pinned merges the PR.",
+                "description": "The Approver's score on the merge: at the bar pinned merges the PR. `sensitive` names\neach sensitive file or function the change touches; the score leaves out any cap for them,\nand the Approver seat's `sensitive_bypass` decides whether a person must still look.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -28009,6 +28025,13 @@
                     "type": "string"
                   },
                   "hints": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  },
+                  "sensitive": {
                     "type": "array",
                     "items": {
                       "type": "string"
@@ -39124,6 +39147,10 @@
               "soul": {
                 "type": "string",
                 "default": ""
+              },
+              "sensitive_bypass": {
+                "description": "The Approver's seat only, off by default. On, a merge whose only hold is that it touches\nsensitive data (keys, tokens, passwords, sign-in, personal data) goes ahead at the bar;\noff, it goes to a person.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -39188,7 +39215,7 @@
                 ]
               },
               {
-                "description": "The Approver's score on the merge: at the bar pinned merges the PR.",
+                "description": "The Approver's score on the merge: at the bar pinned merges the PR. `sensitive` names\neach sensitive file or function the change touches; the score leaves out any cap for them,\nand the Approver seat's `sensitive_bypass` decides whether a person must still look.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -39210,13 +39237,21 @@
                       "type": "string"
                     },
                     "default": []
+                  },
+                  "sensitive": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
                   }
                 },
                 "required": [
                   "kind",
                   "score",
                   "reason",
-                  "hints"
+                  "hints",
+                  "sensitive"
                 ]
               },
               {
@@ -49973,6 +50008,10 @@
               "soul": {
                 "type": "string",
                 "default": ""
+              },
+              "sensitive_bypass": {
+                "description": "The Approver's seat only, off by default. On, a merge whose only hold is that it touches\nsensitive data (keys, tokens, passwords, sign-in, personal data) goes ahead at the bar;\noff, it goes to a person.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -50035,7 +50074,7 @@
                 ]
               },
               {
-                "description": "The Approver's score on the merge: at the bar pinned merges the PR.",
+                "description": "The Approver's score on the merge: at the bar pinned merges the PR. `sensitive` names\neach sensitive file or function the change touches; the score leaves out any cap for them,\nand the Approver seat's `sensitive_bypass` decides whether a person must still look.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -50052,6 +50091,13 @@
                     "type": "string"
                   },
                   "hints": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  },
+                  "sensitive": {
                     "type": "array",
                     "items": {
                       "type": "string"
@@ -78357,6 +78403,19 @@
                 ],
                 "default": null
               },
+              "sensitive": {
+                "description": "The sensitive files and functions the change touches, as the Approver named them with\nits verdict.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": []
+              },
+              "sensitive_bypass": {
+                "description": "Whether the Approver's seat had `sensitive_bypass` on when it scored.",
+                "type": "boolean",
+                "default": false
+              },
               "log": {
                 "type": "array",
                 "items": {
@@ -78388,6 +78447,8 @@
               "requests",
               "report",
               "verdict",
+              "sensitive",
+              "sensitive_bypass",
               "log",
               "created_by",
               "created_at"
@@ -83489,6 +83550,19 @@
                   }
                 ],
                 "default": null
+              },
+              "sensitive": {
+                "description": "The sensitive files and functions the change touches, as the Approver named them with\nits verdict.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": []
+              },
+              "sensitive_bypass": {
+                "description": "Whether the Approver's seat had `sensitive_bypass` on when it scored.",
+                "type": "boolean",
+                "default": false
               },
               "log": {
                 "type": "array",
