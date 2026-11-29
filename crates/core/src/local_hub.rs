@@ -209,7 +209,7 @@ impl LocalHub<'_> {
             HubCall::ConnectVercel { key } => done(self.connectors.connect_vercel(&key).await),
             HubCall::DisconnectVercel => done(self.connectors.disconnect_vercel()),
             HubCall::ConnectPosthog { key, project, host } => done(self.connectors.connect_posthog(&key, &project, &host).await),
-            HubCall::DisconnectPosthog => done(self.connectors.disconnect_posthog()),
+            HubCall::DisconnectPosthog { project } => done(self.connectors.disconnect_posthog(&project)),
             HubCall::VercelModels => done(self.connectors.vercel_models().await),
             HubCall::Classify { text, categories, question, instructions, model, unsure_below, sure_at } => {
                 done(self.connectors.agent_classify(crate::classify::Ask { text, categories, question, instructions, model, unsure_below, sure_at }).await)

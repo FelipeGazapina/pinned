@@ -661,12 +661,24 @@ hostname: pinned refuses `http`, `localhost`, an IP address, a user name or pass
 query and a fragment before it sends anything, and never follows a redirect, so the key only
 goes to the host you named. Enter the project id from the project's settings, and paste a
 personal API key that can read the project and run queries. pinned checks that the key reads
-the project, shows the project's name, and keeps the key in `posthog-key` next to
+the project, shows the project's name, and keeps the key in `posthog-key:<project id>` next to
 `vercel-key`. The card then shows the host, the project and the key's last characters, never
-the key. A workflow with this trigger saves only while PostHog is connected.
+the key.
 
-pinned checks PostHog every minute for active errors first seen after the workflow was saved or
-turned on, at most 100 per check. Errors that already existed start nothing, and resolved or
+The card holds several projects, each with its own key: **Add a project** connects another one,
+on the same host or another. Connecting a project id that is already there replaces its key in
+place. The first project is the default, marked **Default**, and its key is also kept in
+`posthog-key`, which older apps and hubs read. A store from before several projects keeps its
+one project as the default. Each row says which workflows read it, and **Disconnect** removes
+that project and its key only; the next project becomes the default.
+
+With two projects or more, the trigger's panel has a **Project** list. A workflow that picks
+none reads the default project, as a workflow saved by an older app does. A workflow saves,
+turned on, only while the project it reads is connected; if that project is disconnected later,
+the workflow's check reports it until it is connected again or the workflow picks another.
+
+pinned checks PostHog every minute for active errors first seen after the workflow was saved,
+turned on or moved to another project, at most 100 per check. Errors that already existed start nothing, and resolved or
 suppressed errors are skipped. Each error starts one run, once: pinned records it under
 `posthog:<project>:<error id>` with the workflow, so a later check or a restart never starts it
 again.

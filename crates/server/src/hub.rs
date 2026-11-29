@@ -1082,7 +1082,7 @@ impl Hub {
             HubCall::ConnectVercel { key } => (json(c().await?.connect_vercel(&key).await?), true),
             HubCall::DisconnectVercel => (json(c().await?.disconnect_vercel()?), true),
             HubCall::ConnectPosthog { key, project, host } => (json(c().await?.connect_posthog(&key, &project, &host).await?), true),
-            HubCall::DisconnectPosthog => (json(c().await?.disconnect_posthog()?), true),
+            HubCall::DisconnectPosthog { project } => (json(c().await?.disconnect_posthog(&project)?), true),
             HubCall::VercelModels => (json(c().await?.vercel_models().await?), false),
             HubCall::Classify { text, categories, question, instructions, model, unsure_below, sure_at } => {
                 let ask = pinned_core::classify::Ask { text, categories, question, instructions, model, unsure_below, sure_at };

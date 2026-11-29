@@ -225,6 +225,7 @@ fn project(store: &super::Store, storage: &dyn Storage, fires: Vec<Fire>) -> (BT
         vercel,
         // The PostHog key does not travel with an account copy.
         posthog: _,
+        posthog_projects: _,
         upstash,
         box_claude_tokens,
         boxes,

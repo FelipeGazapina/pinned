@@ -577,13 +577,38 @@ const posthogHostName = (host) => ({ "https://us.posthog.com": POSTHOG_HOSTS.us,
 
 /** The host choice the PostHog form shows; Self-hosted adds its address field. */
 let posthogHost = "us";
+/** Whether the PostHog card shows its form beside connected projects, after Add a project. */
+let posthogAdding = false;
+
+/** Every connected PostHog project, the default first. An older hub only answers the one `posthog`. */
+const posthogProjects = () => (settings.posthog_projects?.length ? settings.posthog_projects : settings.posthog ? [settings.posthog] : []);
+/** The project a workflow's PostHog trigger reads: the one it names, or the default when it names none. */
+const posthogProjectOf = (c) => {
+  const id = c.trigger?.source?.project;
+  return id ? posthogProjects().find((p) => p.project === id) : posthogProjects()[0];
+};
+const posthogProjectName = (p) => p.project_name || `project ${p.project}`;
+/** The workflows that read a project; one that names none reads the default. */
+const posthogProjectUsers = (project) =>
+  (settings.connectors ?? []).filter((c) => c.trigger?.kind === "observability" && posthogProjectOf(c) === project).map((c) => c.name);
+
+function posthogProjectRow(project, isDefault) {
+  const users = posthogProjectUsers(project);
+  return `<div class="posthog-project" data-project="${esc(project.project)}">
+      <div><b>${esc(project.project_name || project.project)}</b> (${esc(project.project)}) on ${esc(posthogHostName(project.host))}${isDefault ? ` <span class="badge" data-on="true">Default</span>` : ""}
+        <span class="key-hint">key <b>${esc(project.key_hint)}</b></span></div>
+      <div class="hint">${users.length ? `Read by: ${users.map(esc).join(", ")}` : "Not read by a workflow"}</div>
+      <div class="actions"><button class="secondary" data-action="disconnect-posthog" data-project="${esc(project.project)}">Disconnect</button></div>
+    </div>`;
+}
 
 function posthogCardHtml() {
-  const account = settings.posthog;
-  const body = account && !agentAsking("connect_posthog")
-    ? `<p class="connected">Project <b>${esc(account.project_name || account.project)}</b> (${esc(account.project)}) on ${esc(posthogHostName(account.host))}, <span class="key-hint">key <b>${esc(account.key_hint)}</b></span></p>
-       <div class="actions"><button class="secondary" data-action="disconnect-posthog">Disconnect</button></div>`
-    : `${agentAskingHtml("connect_posthog")}<ol class="steps">
+  const projects = posthogProjects();
+  const account = projects[0];
+  const adding = !projects.length || posthogAdding || agentAsking("connect_posthog");
+  const list = projects.map((p, i) => posthogProjectRow(p, i === 0)).join("");
+  const body = `${list}${projects.length && !adding ? `<div class="actions"><button class="secondary" data-action="add-posthog-project">Add a project</button></div>` : ""}${adding
+    ? `${agentAskingHtml("connect_posthog")}<ol class="steps">
          <li>Create a personal API key in PostHog's account settings that can read the project and run queries.</li>
          <li>Pick where your PostHog runs and the project id from the project's settings.
            <div class="row posthog-host"><select id="posthog-host-choice" aria-label="Where PostHog runs">${options(Object.keys(POSTHOG_HOSTS), (h) => POSTHOG_HOSTS[h], posthogHost)}</select>
@@ -593,7 +618,8 @@ function posthogCardHtml() {
            <div class="row"><input id="posthog-key" type="password" aria-label="PostHog personal API key" placeholder="phx_…" autocomplete="off">
            <button class="primary" data-action="connect-posthog">Connect</button></div></li>
        </ol>
-       <p class="error" id="posthog-error"></p>`;
+       <p class="error" id="posthog-error"></p>`
+    : ""}`;
   return `<div class="card" id="posthog-card">
       <div class="card-head"><span class="logo posthog" data-tone="posthog">◆</span><div><b>PostHog</b><div class="hint">Errors that start an observability workflow</div></div>
         <span class="badge" data-on="${!!account}">${account ? "Connected" : "Not connected"}</span></div>
@@ -609,7 +635,7 @@ const hasSlack = () => !!(settings.slack_bots?.length || settings.slack);
 const NEEDS = {
   linear: { name: "Linear", connected: () => !!settings.linear },
   slack: { name: "Slack", connected: () => hasSlack() },
-  posthog: { name: "PostHog", connected: () => !!settings.posthog },
+  posthog: { name: "PostHog", connected: () => posthogProjects().length > 0 },
 };
 const triggerReady = (kind) => NEEDS[TRIGGERS[kind]?.needs]?.connected() ?? true;
 /** The workflow a missing connector sent the user away from, as `{ kind }`, until they connect it,
@@ -753,6 +779,22 @@ function slackBotSelect(c) {
   const label = (id) => { const b = id ? bots.find((x) => x.id === id) : bots[0]; return `@${b.name} in ${b.team}${id ? "" : " (default)"}`; };
   const selected = c.slackBot === bots[0].id ? "" : (c.slackBot ?? "");
   return `<label>Bot ${select("slackBot", ids, label, selected)}</label>`;
+}
+
+/** With two projects or more, which one the workflow reads. Empty is the default, as a workflow from before several projects reads. */
+function posthogProjectSelect(c) {
+  const projects = posthogProjects();
+  const named = c.trigger.source?.project ?? "";
+  if (projects.length < 2 && !named) return "";
+  const ids = ["", ...projects.slice(1).map((p) => p.project)];
+  if (named && !ids.includes(named) && named !== projects[0]?.project) ids.push(named);
+  const label = (id) => {
+    const p = id ? projects.find((x) => x.project === id) : projects[0];
+    if (!p) return `Project ${id} (not connected)`;
+    return `${posthogProjectName(p)} on ${posthogHostName(p.host)}${id ? "" : " (default)"}`;
+  };
+  const selected = named === projects[0]?.project ? "" : named;
+  return `<label>Project ${select("trigger.source.project", ids, label, selected)}</label>`;
 }
 
 const kindHtml = (c) => `<label>Starts when ${select("trigger.kind", Object.keys(TRIGGERS), (t) => TRIGGERS[t].text, c.trigger.kind)}</label>`;
@@ -900,11 +942,22 @@ ${slackBotSelect(c)}
     app: "PostHog",
     title: "New error",
     trigger: true,
-    summary: () => (settings.posthog ? `in ${settings.posthog.project_name || `project ${settings.posthog.project}`}` : "Connect PostHog"),
-    issues: () => [!settings.posthog && "Connect PostHog under Connectors."].filter(Boolean),
-    fields: (c) => `${kindHtml(c)}${connectForHtml("observability")}
-      ${settings.posthog ? `<p class="hint">Reads project <b>${esc(settings.posthog.project_name || settings.posthog.project)}</b> (${esc(settings.posthog.project)}) on ${esc(posthogHostName(settings.posthog.host))}.</p>` : ""}
-      <p class="hint">pinned checks PostHog every minute, only for errors first seen after the workflow is saved or turned on, and starts each error once. Resolved and suppressed errors start nothing.</p>`,
+    summary: (c) => {
+      const project = posthogProjectOf(c);
+      return project ? `in ${posthogProjectName(project)}` : posthogProjects().length ? "Pick a PostHog project" : "Connect PostHog";
+    },
+    issues: (c) =>
+      [
+        !posthogProjects().length && "Connect PostHog under Connectors.",
+        posthogProjects().length && !posthogProjectOf(c) && `PostHog project ${c.trigger.source.project} is not connected: pick another one.`,
+      ].filter(Boolean),
+    fields: (c) => {
+      const project = posthogProjectOf(c);
+      return `${kindHtml(c)}${connectForHtml("observability")}
+      ${posthogProjectSelect(c)}
+      ${project ? `<p class="hint">Reads project <b>${esc(project.project_name || project.project)}</b> (${esc(project.project)}) on ${esc(posthogHostName(project.host))}.</p>` : ""}
+      <p class="hint">pinned checks PostHog every minute, only for errors first seen after the workflow is saved, turned on or moved to another project, and starts each error once. Resolved and suppressed errors start nothing.</p>`;
+    },
   },
   ticket: {
     tone: "linear",
@@ -2044,7 +2097,10 @@ function tidyTrigger(trigger) {
   if (label !== undefined) out.label = trimmed(label);
   if (channel !== undefined) out.channel = trimmed(channel);
   if (kind === "slack-message" && apps) out.apps = true;
-  if (kind === "observability") out.source = { kind: trigger.source?.kind ?? "posthog" };
+  if (kind === "observability") {
+    out.source = { kind: trigger.source?.kind ?? "posthog" };
+    if (trimmed(trigger.source?.project)) out.source.project = trimmed(trigger.source.project);
+  }
   if (decide) {
     out.decide = {
       model: trimmed(decide.model),
@@ -2332,16 +2388,29 @@ const actions = {
       return document.getElementById(missing[1]).focus();
     }
     try {
-      settings.posthog = await connectorCall("connect_posthog", { key, project, host });
+      const account = await connectorCall("connect_posthog", { key, project, host });
+      // The hub keeps a project already connected in place, by its id, and adds any other.
+      const projects = posthogProjects();
+      const at = projects.findIndex((p) => p.project === account.project);
+      settings.posthog_projects = at < 0 ? [...projects, account] : projects.map((p, i) => (i === at ? account : p));
+      settings.posthog = settings.posthog_projects[0];
+      posthogAdding = false;
       if (pendingWorkflow && triggerReady(pendingWorkflow.kind)) return await resumeWorkflow();
       showPage("integrations");
     } catch (e) {
       document.getElementById("posthog-error").textContent = e;
     }
   },
-  async "disconnect-posthog"() {
-    await connectorCall("disconnect_posthog");
-    settings.posthog = null;
+  async "disconnect-posthog"(button) {
+    const project = button?.dataset?.project ?? "";
+    await connectorCall("disconnect_posthog", { project });
+    const gone = project || posthogProjects()[0]?.project;
+    settings.posthog_projects = posthogProjects().filter((p) => p.project !== gone);
+    settings.posthog = settings.posthog_projects[0] ?? null;
+    showPage("integrations");
+  },
+  "add-posthog-project"() {
+    posthogAdding = true;
     showPage("integrations");
   },
   "add-question"() {

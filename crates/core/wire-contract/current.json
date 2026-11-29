@@ -5638,15 +5638,21 @@
                 ]
               },
               {
+                "description": "Removes the PostHog project `project`, or the default project when it is empty, as an app\nfrom before several projects sends it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
                     "type": "string",
                     "const": "disconnect_posthog"
+                  },
+                  "project": {
+                    "type": "string",
+                    "default": ""
                   }
                 },
                 "required": [
-                  "cmd"
+                  "cmd",
+                  "project"
                 ]
               },
               {
@@ -8926,12 +8932,15 @@
             "description": "Where an observability trigger reads its errors.",
             "oneOf": [
               {
-                "description": "The error-tracking issues of the PostHog project connected under Connectors.",
+                "description": "The error-tracking issues of a PostHog project connected under Connectors: the one whose id\nis `project`, or the default project when it is empty, as an app from before several\nprojects saves it.",
                 "type": "object",
                 "properties": {
                   "kind": {
                     "type": "string",
                     "const": "posthog"
+                  },
+                  "project": {
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -19885,11 +19894,16 @@
                 ]
               },
               {
+                "description": "Removes the PostHog project `project`, or the default project when it is empty, as an app\nfrom before several projects sends it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
                     "type": "string",
                     "const": "disconnect_posthog"
+                  },
+                  "project": {
+                    "type": "string",
+                    "default": ""
                   }
                 },
                 "required": [
@@ -23109,12 +23123,15 @@
             "description": "Where an observability trigger reads its errors.",
             "oneOf": [
               {
-                "description": "The error-tracking issues of the PostHog project connected under Connectors.",
+                "description": "The error-tracking issues of a PostHog project connected under Connectors: the one whose id\nis `project`, or the default project when it is empty, as an app from before several\nprojects saves it.",
                 "type": "object",
                 "properties": {
                   "kind": {
                     "type": "string",
                     "const": "posthog"
+                  },
+                  "project": {
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -30152,15 +30169,21 @@
                 ]
               },
               {
+                "description": "Removes the PostHog project `project`, or the default project when it is empty, as an app\nfrom before several projects sends it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
                     "type": "string",
                     "const": "disconnect_posthog"
+                  },
+                  "project": {
+                    "type": "string",
+                    "default": ""
                   }
                 },
                 "required": [
-                  "cmd"
+                  "cmd",
+                  "project"
                 ]
               },
               {
@@ -33440,12 +33463,15 @@
             "description": "Where an observability trigger reads its errors.",
             "oneOf": [
               {
-                "description": "The error-tracking issues of the PostHog project connected under Connectors.",
+                "description": "The error-tracking issues of a PostHog project connected under Connectors: the one whose id\nis `project`, or the default project when it is empty, as an app from before several\nprojects saves it.",
                 "type": "object",
                 "properties": {
                   "kind": {
                     "type": "string",
                     "const": "posthog"
+                  },
+                  "project": {
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -41251,11 +41277,16 @@
                 ]
               },
               {
+                "description": "Removes the PostHog project `project`, or the default project when it is empty, as an app\nfrom before several projects sends it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
                     "type": "string",
                     "const": "disconnect_posthog"
+                  },
+                  "project": {
+                    "type": "string",
+                    "default": ""
                   }
                 },
                 "required": [
@@ -44475,12 +44506,15 @@
             "description": "Where an observability trigger reads its errors.",
             "oneOf": [
               {
-                "description": "The error-tracking issues of the PostHog project connected under Connectors.",
+                "description": "The error-tracking issues of a PostHog project connected under Connectors: the one whose id\nis `project`, or the default project when it is empty, as an app from before several\nprojects saves it.",
                 "type": "object",
                 "properties": {
                   "kind": {
                     "type": "string",
                     "const": "posthog"
+                  },
+                  "project": {
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -52705,12 +52739,15 @@
             "description": "Where an observability trigger reads its errors.",
             "oneOf": [
               {
-                "description": "The error-tracking issues of the PostHog project connected under Connectors.",
+                "description": "The error-tracking issues of a PostHog project connected under Connectors: the one whose id\nis `project`, or the default project when it is empty, as an app from before several\nprojects saves it.",
                 "type": "object",
                 "properties": {
                   "kind": {
                     "type": "string",
                     "const": "posthog"
+                  },
+                  "project": {
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -54311,12 +54348,15 @@
             "description": "Where an observability trigger reads its errors.",
             "oneOf": [
               {
-                "description": "The error-tracking issues of the PostHog project connected under Connectors.",
+                "description": "The error-tracking issues of a PostHog project connected under Connectors: the one whose id\nis `project`, or the default project when it is empty, as an app from before several\nprojects saves it.",
                 "type": "object",
                 "properties": {
                   "kind": {
                     "type": "string",
                     "const": "posthog"
+                  },
+                  "project": {
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -62153,7 +62193,7 @@
             "default": null
           },
           "posthog": {
-            "description": "The connected PostHog project, with its key's last characters only.",
+            "description": "The default PostHog project, with its key's last characters only.",
             "anyOf": [
               {
                 "$ref": "#/$defs/Account5"
@@ -62162,6 +62202,13 @@
                 "type": "null"
               }
             ]
+          },
+          "posthog_projects": {
+            "description": "Every connected PostHog project, the default first, with its key's last characters only.",
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/Account5"
+            }
           },
           "upstash": {
             "anyOf": [
@@ -62979,12 +63026,15 @@
             "description": "Where an observability trigger reads its errors.",
             "oneOf": [
               {
-                "description": "The error-tracking issues of the PostHog project connected under Connectors.",
+                "description": "The error-tracking issues of a PostHog project connected under Connectors: the one whose id\nis `project`, or the default project when it is empty, as an app from before several\nprojects saves it.",
                 "type": "object",
                 "properties": {
                   "kind": {
                     "type": "string",
                     "const": "posthog"
+                  },
+                  "project": {
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -64858,7 +64908,7 @@
             "default": null
           },
           "posthog": {
-            "description": "The connected PostHog project, with its key's last characters only.",
+            "description": "The default PostHog project, with its key's last characters only.",
             "anyOf": [
               {
                 "$ref": "#/$defs/Account5"
@@ -64867,6 +64917,13 @@
                 "type": "null"
               }
             ]
+          },
+          "posthog_projects": {
+            "description": "Every connected PostHog project, the default first, with its key's last characters only.",
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/Account5"
+            }
           },
           "upstash": {
             "anyOf": [
@@ -65646,12 +65703,15 @@
             "description": "Where an observability trigger reads its errors.",
             "oneOf": [
               {
-                "description": "The error-tracking issues of the PostHog project connected under Connectors.",
+                "description": "The error-tracking issues of a PostHog project connected under Connectors: the one whose id\nis `project`, or the default project when it is empty, as an app from before several\nprojects saves it.",
                 "type": "object",
                 "properties": {
                   "kind": {
                     "type": "string",
                     "const": "posthog"
+                  },
+                  "project": {
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -74970,7 +75030,7 @@
                 "default": null
               },
               "posthog": {
-                "description": "The connected PostHog project, with its key's last characters only.",
+                "description": "The default PostHog project, with its key's last characters only.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/Account5"
@@ -74979,6 +75039,13 @@
                     "type": "null"
                   }
                 ]
+              },
+              "posthog_projects": {
+                "description": "Every connected PostHog project, the default first, with its key's last characters only.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Account5"
+                }
               },
               "upstash": {
                 "anyOf": [
@@ -75796,12 +75863,15 @@
             "description": "Where an observability trigger reads its errors.",
             "oneOf": [
               {
-                "description": "The error-tracking issues of the PostHog project connected under Connectors.",
+                "description": "The error-tracking issues of a PostHog project connected under Connectors: the one whose id\nis `project`, or the default project when it is empty, as an app from before several\nprojects saves it.",
                 "type": "object",
                 "properties": {
                   "kind": {
                     "type": "string",
                     "const": "posthog"
+                  },
+                  "project": {
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -80227,7 +80297,7 @@
                 "default": null
               },
               "posthog": {
-                "description": "The connected PostHog project, with its key's last characters only.",
+                "description": "The default PostHog project, with its key's last characters only.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/Account5"
@@ -80236,6 +80306,13 @@
                     "type": "null"
                   }
                 ]
+              },
+              "posthog_projects": {
+                "description": "Every connected PostHog project, the default first, with its key's last characters only.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Account5"
+                }
               },
               "upstash": {
                 "anyOf": [
@@ -81015,12 +81092,15 @@
             "description": "Where an observability trigger reads its errors.",
             "oneOf": [
               {
-                "description": "The error-tracking issues of the PostHog project connected under Connectors.",
+                "description": "The error-tracking issues of a PostHog project connected under Connectors: the one whose id\nis `project`, or the default project when it is empty, as an app from before several\nprojects saves it.",
                 "type": "object",
                 "properties": {
                   "kind": {
                     "type": "string",
                     "const": "posthog"
+                  },
+                  "project": {
+                    "type": "string"
                   }
                 },
                 "required": [
