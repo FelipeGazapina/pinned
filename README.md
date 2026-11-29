@@ -672,8 +672,11 @@ place. The first project is the default, marked **Default**, and its key is also
 one project as the default. Each row says which workflows read it, and **Disconnect** removes
 that project and its key only; the next project becomes the default.
 
-With two projects or more, the trigger's panel has a **Project** list. A workflow that picks
-none reads the default project, as a workflow saved by an older app does. A workflow saves,
+With two projects or more, the trigger's panel has a **Project** list, and the workflow keeps
+the project it picks by its id. A workflow that names none, as one saved before several
+projects, reads the default project; an older app that saves a workflow naming a project leaves
+that project as it was. Disconnecting the default project leaves the workflows that read it
+naming it, so they never start reading the next project's errors. A workflow saves,
 turned on, only while the project it reads is connected; if that project is disconnected later,
 the workflow's check reports it until it is connected again or the workflow picks another.
 

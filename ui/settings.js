@@ -781,20 +781,22 @@ function slackBotSelect(c) {
   return `<label>Bot ${select("slackBot", ids, label, selected)}</label>`;
 }
 
-/** With two projects or more, which one the workflow reads. Empty is the default, as a workflow from before several projects reads. */
+/** With two projects or more, which one the workflow reads, saved by its id so that removing the
+ * default never moves the workflow to another project. A workflow from before several projects
+ * names none, and reads the default until it is saved here. */
 function posthogProjectSelect(c) {
   const projects = posthogProjects();
   const named = c.trigger.source?.project ?? "";
   if (projects.length < 2 && !named) return "";
-  const ids = ["", ...projects.slice(1).map((p) => p.project)];
-  if (named && !ids.includes(named) && named !== projects[0]?.project) ids.push(named);
+  const ids = projects.map((p) => p.project);
+  if (named && !ids.includes(named)) ids.push(named);
   const label = (id) => {
-    const p = id ? projects.find((x) => x.project === id) : projects[0];
+    const p = projects.find((x) => x.project === id);
     if (!p) return `Project ${id} (not connected)`;
-    return `${posthogProjectName(p)} on ${posthogHostName(p.host)}${id ? "" : " (default)"}`;
+    return `${posthogProjectName(p)} on ${posthogHostName(p.host)}${p === projects[0] ? " (default)" : ""}`;
   };
-  const selected = named === projects[0]?.project ? "" : named;
-  return `<label>Project ${select("trigger.source.project", ids, label, selected)}</label>`;
+  if (!named) c.trigger.source = { ...(c.trigger.source ?? { kind: "posthog" }), project: projects[0].project };
+  return `<label>Project ${select("trigger.source.project", ids, label, c.trigger.source.project)}</label>`;
 }
 
 const kindHtml = (c) => `<label>Starts when ${select("trigger.kind", Object.keys(TRIGGERS), (t) => TRIGGERS[t].text, c.trigger.kind)}</label>`;

@@ -403,7 +403,8 @@ test("with two PostHog projects, an observability workflow picks its project, wh
   const draft = env.context.blank("observability");
   const step = env.context.__steps["observability-trigger"];
   const fields = step.fields(draft);
-  assert.match(fields, /Project <select data-bind="trigger.source.project"><option value="" selected>Web app on US cloud \(default\)<\/option><option value="678">Mobile on EU cloud<\/option>/);
+  assert.match(fields, /Project <select data-bind="trigger.source.project"><option value="12345" selected>Web app on US cloud \(default\)<\/option><option value="678">Mobile on EU cloud<\/option>/);
+  assert.equal(draft.trigger.source.project, "12345", "the default is picked by its id, so removing it never moves the workflow");
   assert.equal(step.summary(draft), "in Web app");
   draft.trigger.source.project = "678";
   assert.equal(step.summary(draft), "in Mobile");
@@ -416,8 +417,10 @@ test("with two PostHog projects, an observability workflow picks its project, wh
   draft.trigger.source.project = "999";
   assert.deepEqual([...step.issues(draft)], ["PostHog project 999 is not connected: pick another one."]);
   assert.match(step.fields(draft), /<option value="999" selected>Project 999 \(not connected\)<\/option>/);
-  draft.trigger.source.project = "";
-  assert.deepEqual(plain(env.context.__tidy(draft).trigger), { kind: "observability", source: { kind: "posthog" } }, "the default is saved as before");
+  env.context.__setSettings({ ...env.context.__settings(), posthog_projects: [POSTHOG] });
+  const single = env.context.blank("observability");
+  assert.doesNotMatch(step.fields(single), /trigger.source.project/, "one project: nothing to pick");
+  assert.deepEqual(plain(env.context.__tidy(single).trigger), { kind: "observability", source: { kind: "posthog" } }, "and it saves as before");
 });
 
 test("Connect on the PostHog card names the first empty field and sends nothing", async () => {

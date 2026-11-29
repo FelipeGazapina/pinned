@@ -2116,6 +2116,25 @@ impl Found {
     }
 }
 
+/// Makes a workflow that reads the default PostHog project, by naming none, name `project`, on its
+/// trigger and on its graph's trigger step.
+fn pin_posthog_project(c: &mut Connector, project: &str) {
+    let pin = |source: &mut ObservabilitySource| {
+        let ObservabilitySource::Posthog { project: named } = source;
+        if named.is_empty() {
+            *named = project.to_owned();
+        }
+    };
+    if let Trigger::Observability { source } = &mut c.trigger {
+        pin(source);
+    }
+    for node in c.graph.iter_mut().flat_map(|g| g.nodes.iter_mut()) {
+        if let NodeKind::Trigger { watch: Watch::Observability { source } } = &mut node.kind {
+            pin(source);
+        }
+    }
+}
+
 /// The claim key and subject of a PostHog error: `posthog:<project>:<issue id>`.
 fn observed_key(project: &str, id: &str) -> String {
     format!("{OBSERVED_PREFIX}{project}:{id}")
@@ -6880,7 +6899,8 @@ impl Connectors {
 
     /// Removes the PostHog project `project` and its key, or the default project when `project` is
     /// empty, which is what an app from before several projects means. The next project becomes
-    /// the default. A workflow that reads the removed project reads nothing until it is back.
+    /// the default. A workflow that reads the removed project, the default by naming none too,
+    /// names it from then on, and its check reports it gone until it is back.
     pub fn disconnect_posthog(&self, project: &str) -> Result<(), String> {
         let mut store = self.store.lock().unwrap();
         let mut projects = self.posthog_keys_moved(&store)?;
@@ -6891,6 +6911,11 @@ impl Connectors {
         if let Some(at) = at {
             let gone = projects.remove(at);
             self.storage.remove_key(&posthog_key(&gone.project));
+            // A workflow that names no project read the removed default: it keeps reading that
+            // project, so its check reports it gone, rather than every error of the next one.
+            if at == 0 {
+                store.connectors.iter_mut().for_each(|c| pin_posthog_project(c, &gone.project));
+            }
         }
         self.keep_posthog_projects(&mut store, projects)?;
         self.save(&store)
@@ -6900,10 +6925,9 @@ impl Connectors {
     /// store from before several projects has its key under `POSTHOG_KEY`, which is copied there.
     fn posthog_keys_moved(&self, store: &Store) -> Result<Vec<posthog::Account>, String> {
         let projects = store.posthog_projects();
-        if let Some(first) = projects.first() {
-            if let (None, Some(key)) = (self.key(&posthog_key(&first.project)), self.key(POSTHOG_KEY)) {
-                self.storage.write_key(&posthog_key(&first.project), &key)?;
-            }
+        // `POSTHOG_KEY` is the default's key whoever wrote it last, an older hub too.
+        if let (Some(first), Some(key)) = (projects.first(), self.key(POSTHOG_KEY)) {
+            self.storage.write_key(&posthog_key(&first.project), &key)?;
         }
         Ok(projects)
     }
@@ -6923,17 +6947,17 @@ impl Connectors {
         }
     }
 
-    /// The key of the PostHog project `project`. The default project of a store from before
-    /// several projects has its key under `POSTHOG_KEY` only.
+    /// The key of the PostHog project `project`.
     fn posthog_token(&self, project: &str) -> Option<String> {
         let store = self.store.lock().unwrap();
         self.posthog_token_in(&store, project)
     }
 
-    /// `posthog_token`, for a caller that holds the store.
+    /// `posthog_token`, for a caller that holds the store. The default project's key is the one
+    /// under `POSTHOG_KEY`, which every hub writes, so a key an older hub rotated there wins.
     fn posthog_token_in(&self, store: &Store, project: &str) -> Option<String> {
-        let legacy = || store.posthog_project("").is_some_and(|a| a.project == project).then(|| self.key(POSTHOG_KEY)).flatten();
-        self.key(&posthog_key(project)).or_else(legacy)
+        let mirrored = store.posthog_project("").is_some_and(|a| a.project == project).then(|| self.key(POSTHOG_KEY)).flatten();
+        mirrored.or_else(|| self.key(&posthog_key(project)))
     }
 
     /// Chat models tagged `structured-output`, and every decision model. The list needs no key.
@@ -7272,6 +7296,16 @@ impl Connectors {
     /// untouched case stays derivable. What this returns still carries a graph, as `get_settings` does.
     pub fn save_connector(&self, mut connector: Connector) -> Result<Connector, String> {
         let mut store = self.store.lock().unwrap();
+        // An app from before several projects saves a workflow's PostHog source without its
+        // project. This app always sends the project a workflow names, so an empty one over a
+        // named one is that older app's, and the project stays.
+        let named = store.connectors.iter().find(|c| !connector.id.is_empty() && c.id == connector.id).and_then(|c| match &c.trigger {
+            Trigger::Observability { source: ObservabilitySource::Posthog { project } } if !project.is_empty() => Some(project.clone()),
+            _ => None,
+        });
+        if let Some(project) = named {
+            pin_posthog_project(&mut connector, &project);
+        }
         let graph = connector.graph.take();
         let had = store.connectors.iter().find(|c| !connector.id.is_empty() && c.id == connector.id).and_then(convex_step);
         save_checks(&store, &connector, graph.as_ref(), &store.convex, had.as_ref().map(|step| step.connection.as_str())).map_err(|refused| refused.error)?;
@@ -11472,6 +11506,51 @@ mod tests {
             assert_eq!(since(), old, "a save that keeps the project keeps since");
             connectors.save_connector(Connector { id: id.clone(), ..reading("12345") }).unwrap();
             assert_ne!(since(), old, "another project's older errors start nothing");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn removing_the_default_project_leaves_its_workflows_on_it_never_on_the_next_one() {
+            let mut graphed = reading("");
+            graphed.id = "c2".into();
+            graphed.graph = Some(migrate(&graphed));
+            let (connectors, dir) = stored_with("observability-default-gone", vec![reading(""), graphed, Connector { id: "c3".into(), ..reading("678") }], true);
+            connectors.keep_posthog(second(), "phx_second_2nd0").unwrap();
+            connectors.disconnect_posthog("12345").unwrap();
+            let stored = connectors.store.lock().unwrap().connectors.clone();
+            let by = |id: &str| stored.iter().find(|c| c.id == id).unwrap().clone();
+            assert_eq!(by("c1").trigger, reading("12345").trigger, "it names the removed project");
+            assert_eq!(by("c3").trigger, reading("678").trigger, "a workflow on another project stays");
+            let graph = by("c2").graph.unwrap();
+            let NodeKind::Trigger { watch } = &graph.trigger().kind else { unreachable!() };
+            assert_eq!(watch, &Watch::Observability { source: ObservabilitySource::Posthog { project: "12345".into() } }, "and so does its graph");
+            assert_eq!(block_on(connectors.scan(&by("c1"), Utc::now())).err().as_deref(), Some(POSTHOG_PROJECT_GONE), "so its check reports it, and reads nothing of Mobile");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn an_older_apps_save_keeps_the_project_a_workflow_names() {
+            let (connectors, dir) = stored_with("observability-old-save", vec![], true);
+            connectors.keep_posthog(second(), "phx_second_2nd0").unwrap();
+            let id = connectors.save_connector(reading("678")).unwrap().id;
+            let older = Connector { id: id.clone(), name: "Renamed".into(), graph: None, ..reading("") };
+            let saved = connectors.save_connector(older).unwrap();
+            assert_eq!(saved.trigger, reading("678").trigger);
+            assert_eq!(connectors.store.lock().unwrap().connector(&id).unwrap().trigger, reading("678").trigger);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn the_default_projects_key_is_the_one_every_hub_writes() {
+            let (connectors, dir) = stored_with("observability-rotated", vec![], true);
+            connectors.keep_posthog(second(), "phx_second_2nd0").unwrap();
+            // An older hub drops the list and rotates the one key it knows.
+            connectors.store.lock().unwrap().posthog_projects.clear();
+            connectors.storage.write_key(POSTHOG_KEY, "phx_rotated_r0t8").unwrap();
+            assert_eq!(connectors.posthog_token("12345").as_deref(), Some("phx_rotated_r0t8"), "not the stale copy beside it");
+            connectors.keep_posthog(second(), "phx_second_2nd0").unwrap();
+            assert_eq!(connectors.key(&posthog_key("12345")).as_deref(), Some("phx_rotated_r0t8"), "the rotated key is copied over the stale one");
+            assert_eq!(connectors.posthog_token("12345").as_deref(), Some("phx_rotated_r0t8"));
             let _ = std::fs::remove_dir_all(dir);
         }
 
