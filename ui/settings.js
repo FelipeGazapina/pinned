@@ -795,8 +795,7 @@ function posthogProjectSelect(c) {
     if (!p) return `Project ${id} (not connected)`;
     return `${posthogProjectName(p)} on ${posthogHostName(p.host)}${p === projects[0] ? " (default)" : ""}`;
   };
-  if (!named) c.trigger.source = { ...(c.trigger.source ?? { kind: "posthog" }), project: projects[0].project };
-  return `<label>Project ${select("trigger.source.project", ids, label, c.trigger.source.project)}</label>`;
+  return `<label>Project ${select("trigger.source.project", ids, label, named || projects[0].project)}</label>`;
 }
 
 const kindHtml = (c) => `<label>Starts when ${select("trigger.kind", Object.keys(TRIGGERS), (t) => TRIGGERS[t].text, c.trigger.kind)}</label>`;
@@ -2101,7 +2100,9 @@ function tidyTrigger(trigger) {
   if (kind === "slack-message" && apps) out.apps = true;
   if (kind === "observability") {
     out.source = { kind: trigger.source?.kind ?? "posthog" };
-    if (trimmed(trigger.source?.project)) out.source.project = trimmed(trigger.source.project);
+    // With a choice of projects, the default is saved by its id, so removing it never moves the workflow.
+    const project = trimmed(trigger.source?.project) || (posthogProjects().length > 1 ? posthogProjects()[0].project : "");
+    if (project) out.source.project = project;
   }
   if (decide) {
     out.decide = {

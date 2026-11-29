@@ -6887,6 +6887,16 @@ impl Connectors {
         // default project's key under `POSTHOG_KEY` only.
         let mut projects = self.posthog_keys_moved(&store)?;
         self.storage.write_key(&posthog_key(&account.project), key)?;
+        // The first project after none is the default for every workflow that names none: only
+        // its errors first seen from now start them.
+        if projects.is_empty() {
+            let now = chrono::Utc::now().to_rfc3339();
+            for c in &mut store.connectors {
+                if matches!(&c.trigger, Trigger::Observability { source: ObservabilitySource::Posthog { project } } if project.is_empty()) {
+                    c.since = now.clone();
+                }
+            }
+        }
         match projects.iter_mut().find(|a| a.project == account.project) {
             Some(kept) => *kept = account.clone(),
             None => projects.push(account.clone()),
@@ -6899,8 +6909,8 @@ impl Connectors {
 
     /// Removes the PostHog project `project` and its key, or the default project when `project` is
     /// empty, which is what an app from before several projects means. The next project becomes
-    /// the default. A workflow that reads the removed project, the default by naming none too,
-    /// names it from then on, and its check reports it gone until it is back.
+    /// the default. A workflow that reads the removed project, the default by naming none too
+    /// while another project remains, names it from then on, and its check reports it gone.
     pub fn disconnect_posthog(&self, project: &str) -> Result<(), String> {
         let mut store = self.store.lock().unwrap();
         let mut projects = self.posthog_keys_moved(&store)?;
@@ -6913,7 +6923,8 @@ impl Connectors {
             self.storage.remove_key(&posthog_key(&gone.project));
             // A workflow that names no project read the removed default: it keeps reading that
             // project, so its check reports it gone, rather than every error of the next one.
-            if at == 0 {
+            // With no project left it names none, and reads the next one connected from then on.
+            if at == 0 && !projects.is_empty() {
                 store.connectors.iter_mut().for_each(|c| pin_posthog_project(c, &gone.project));
             }
         }
@@ -11525,6 +11536,20 @@ mod tests {
             let NodeKind::Trigger { watch } = &graph.trigger().kind else { unreachable!() };
             assert_eq!(watch, &Watch::Observability { source: ObservabilitySource::Posthog { project: "12345".into() } }, "and so does its graph");
             assert_eq!(block_on(connectors.scan(&by("c1"), Utc::now())).err().as_deref(), Some(POSTHOG_PROJECT_GONE), "so its check reports it, and reads nothing of Mobile");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn replacing_the_only_project_moves_its_workflows_to_the_new_one_from_now() {
+            let old = "2026-01-01T00:00:00+00:00";
+            let (connectors, dir) = stored_with("observability-swap", vec![Connector { since: old.into(), ..reading("") }], true);
+            connectors.disconnect_posthog("").unwrap();
+            assert_eq!(connectors.store.lock().unwrap().connectors[0].trigger, reading("").trigger, "no project left: it still names none");
+            assert_eq!(connectors.store.lock().unwrap().connectors[0].since, old);
+            connectors.keep_posthog(second(), "phx_second_2nd0").unwrap();
+            let c = connectors.store.lock().unwrap().connectors[0].clone();
+            assert_ne!(c.since, old, "the new project's older errors start nothing");
+            assert!(connectors.save_connector(Connector { id: c.id.clone(), ..reading("") }).is_ok(), "an older app saves it again");
             let _ = std::fs::remove_dir_all(dir);
         }
 
