@@ -1252,6 +1252,15 @@ pub enum HubCall {
     /// `https://` site).
     ConnectPosthog { key: String, project: String, host: String },
     DisconnectPosthog,
+    /// `elevenlabs::Account`, once ElevenLabs took the key.
+    ConnectElevenlabs { key: String },
+    DisconnectElevenlabs,
+    /// `Vec<elevenlabs::Voice>` of the connected account.
+    ElevenlabsVoices,
+    /// `elevenlabs::Account` with `voice` as Listen's voice.
+    SetElevenlabsVoice { voice: String },
+    /// `elevenlabs::Speech`: the markdown `text` of a message, read aloud in the connected voice.
+    Speak { text: String },
     /// `Vec<vercel::Model>`: chat models tagged `structured-output`, and every decision model. The list needs no key.
     VercelModels,
     /// `upstash::Account`, once Upstash took the key. Only a signed-in app runs boxes, so this has no Tauri command.
@@ -2609,6 +2618,11 @@ mod tests {
             json!({ "cmd": "connect_posthog", "key": "phx_1", "project": "12345", "host": "eu" }),
         );
         round_trip(HubCall::DisconnectPosthog, json!({ "cmd": "disconnect_posthog" }));
+        round_trip(HubCall::ConnectElevenlabs { key: "sk_1".into() }, json!({ "cmd": "connect_elevenlabs", "key": "sk_1" }));
+        round_trip(HubCall::DisconnectElevenlabs, json!({ "cmd": "disconnect_elevenlabs" }));
+        round_trip(HubCall::ElevenlabsVoices, json!({ "cmd": "elevenlabs_voices" }));
+        round_trip(HubCall::SetElevenlabsVoice { voice: "v1".into() }, json!({ "cmd": "set_elevenlabs_voice", "voice": "v1" }));
+        round_trip(HubCall::Speak { text: "Feito.".into() }, json!({ "cmd": "speak", "text": "Feito." }));
         let slack_filing = json!({ "cmd": "linear_create", "connector": "c2", "channel": "C1", "thread": "1.2", "title": "Export 500s", "description": "It fails", "assignee": "" });
         round_trip(
             HubCall::LinearCreate { connector: "c2".into(), channel: "C1".into(), thread: "1.2".into(), title: "Export 500s".into(), description: "It fails".into(), assignee: String::new(), subject: None },
@@ -2720,7 +2734,7 @@ mod tests {
             }),
         );
         round_trip(
-            ToClient::Settings { settings: Settings { linear: None, slack: None, slack_bots: vec![], github: None, vercel: None, posthog: None, upstash: None, box_claude_tokens: BTreeMap::new(), connectors: vec![], checked: None, boxes: BoxAccess::default(), box_asks: vec![], convex: vec![], ideas: vec![], repo_insight: Default::default(), schedules: vec![], offline_runner: None, workflows_held_for: None } },
+            ToClient::Settings { settings: Settings { linear: None, slack: None, slack_bots: vec![], github: None, vercel: None, posthog: None, elevenlabs: None, upstash: None, box_claude_tokens: BTreeMap::new(), connectors: vec![], checked: None, boxes: BoxAccess::default(), box_asks: vec![], convex: vec![], ideas: vec![], repo_insight: Default::default(), schedules: vec![], offline_runner: None, workflows_held_for: None } },
             json!({ "type": "settings", "settings": { "linear": null, "slack": null, "github": null, "vercel": null, "upstash": null, "connectors": [], "checked": null } }),
         );
         let old: ToClient = serde_json::from_value(json!({ "type": "machines", "machines": [] })).unwrap();

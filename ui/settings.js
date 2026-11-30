@@ -182,6 +182,7 @@ const LINEAR_KEYS = "https://linear.app/settings/account/security";
 const GITHUB_TOKENS = "https://github.com/settings/tokens/new?scopes=repo&description=pinned";
 const UPSTASH_CONSOLE = "https://console.upstash.com/";
 const VERCEL_KEYS = "https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fapi-keys";
+const ELEVENLABS_KEYS = "https://elevenlabs.io/app/settings/api-keys";
 const POSTHOG_HOSTS = { us: "US cloud", eu: "EU cloud", self: "Self-hosted" };
 /** The Run on choice that gives each issue or thread its own Upstash Box, as the backend's `RunsOn::FreshBox` stores it. */
 const BOX = "upstash-box";
@@ -381,6 +382,7 @@ function integrationsHtml() {
     ${githubCardHtml()}
     ${vercelCardHtml()}
     ${posthogCardHtml()}
+    ${elevenlabsCardHtml()}
     ${upstashCardHtml()}
     ${convexCardHtml()}
     ${externalAgentsCardHtml()}`;
@@ -570,6 +572,55 @@ function vercelCardHtml() {
         <span class="badge" data-on="${!!account}">${account ? "Connected" : "Not connected"}</span></div>
       ${body}
     </div>`;
+}
+
+/** The connected ElevenLabs account's voices, once the card asked for them. */
+let elevenlabsVoices = null;
+
+function elevenlabsCardHtml() {
+  const account = settings.elevenlabs;
+  if (account && !elevenlabsVoices) {
+    elevenlabsVoices = [];
+    connectorCall("elevenlabs_voices").then(
+      (voices) => {
+        elevenlabsVoices = voices;
+        const pick = document.getElementById("elevenlabs-voice");
+        if (pick) pick.outerHTML = elevenlabsVoiceHtml();
+      },
+      (e) => {
+        elevenlabsVoices = null;
+        const error = document.getElementById("elevenlabs-error");
+        if (error) error.textContent = e;
+      },
+    );
+  }
+  const body = account
+    ? `<p class="connected">Key <b>${esc(account.key_hint)}</b></p>
+       <div class="row"><label for="elevenlabs-voice">Voice</label>${elevenlabsVoiceHtml()}</div>
+       <p class="hint">A Listen button on Orchestrator answers and Captain reports reads them aloud when you press it.</p>
+       <div class="actions"><button class="secondary" data-action="disconnect-elevenlabs">Disconnect</button></div>
+       <p class="error" id="elevenlabs-error"></p>`
+    : `<ol class="steps">
+         <li>Create an API key in ElevenLabs. A restricted key needs Text to Speech and Voices read access.
+           <button class="secondary" data-action="open-elevenlabs-keys">Open ElevenLabs ↗</button></li>
+         <li>Paste the key here.
+           <div class="row"><input id="elevenlabs-key" type="password" aria-label="ElevenLabs API key" placeholder="sk_…" autocomplete="off">
+           <button class="primary" data-action="connect-elevenlabs">Connect</button></div></li>
+       </ol>
+       <p class="error" id="elevenlabs-error"></p>`;
+  return `<div class="card" id="elevenlabs-card">
+      <div class="card-head"><span class="logo elevenlabs" data-tone="elevenlabs">${icon("volume-2")}</span><div><b>ElevenLabs</b><div class="hint">Listen to Orchestrator and Captain messages</div></div>
+        <span class="badge" data-on="${!!account}">${account ? "Connected" : "Not connected"}</span></div>
+      ${body}
+    </div>`;
+}
+
+/** The voice picker: the account's voices once they arrived, the chosen one alone before. */
+function elevenlabsVoiceHtml() {
+  const account = settings.elevenlabs;
+  const voices = elevenlabsVoices?.length ? elevenlabsVoices : [{ id: account.voice, name: account.voice_name, about: "" }];
+  const label = (v) => (v.about ? `${v.name} (${v.about})` : v.name);
+  return `<select id="elevenlabs-voice" aria-label="ElevenLabs voice">${voices.map((v) => `<option value="${esc(v.id)}"${v.id === account.voice ? " selected" : ""}>${esc(label(v))}</option>`).join("")}</select>`;
 }
 
 /** The site a connected PostHog account reads, by the name the host choice gives it. */
@@ -2317,6 +2368,24 @@ const actions = {
     settings.vercel = null;
     showPage("integrations");
   },
+  "open-elevenlabs-keys": () => (TAURI ? invoke("open_url", { url: ELEVENLABS_KEYS }) : window.open(ELEVENLABS_KEYS, "_blank", "noopener")),
+  async "connect-elevenlabs"() {
+    const key = document.getElementById("elevenlabs-key").value;
+    if (!key.trim()) return;
+    try {
+      settings.elevenlabs = await connectorCall("connect_elevenlabs", { key });
+      elevenlabsVoices = null;
+      showPage("integrations");
+    } catch (e) {
+      document.getElementById("elevenlabs-error").textContent = e;
+    }
+  },
+  async "disconnect-elevenlabs"() {
+    await connectorCall("disconnect_elevenlabs");
+    settings.elevenlabs = null;
+    elevenlabsVoices = null;
+    showPage("integrations");
+  },
   async "connect-posthog"() {
     const key = document.getElementById("posthog-key").value;
     const project = document.getElementById("posthog-project").value.trim();
@@ -2699,6 +2768,7 @@ settingsPage.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && e.target.id === "slack-token") runAction("connect-slack");
   if (e.key === "Enter" && e.target.id === "vercel-key") runAction("connect-vercel");
   if (e.key === "Enter" && e.target.id === "posthog-key") runAction("connect-posthog");
+  if (e.key === "Enter" && e.target.id === "elevenlabs-key") runAction("connect-elevenlabs");
   if (e.key === "Enter" && e.target.id === "claude-token") runAction("connect-upstash");
   if (e.key === "Enter" && e.target.id === "box-token") runAction("add-box-token");
   if (e.key === "Enter" && e.target.id === "convex-key") runAction("connect-convex");
@@ -2768,6 +2838,14 @@ settingsPage.addEventListener("input", (e) => {
 });
 
 settingsPage.addEventListener("change", async (e) => {
+  if (e.target.id === "elevenlabs-voice") {
+    try {
+      settings.elevenlabs = await connectorCall("set_elevenlabs_voice", { voice: e.target.value });
+    } catch (error) {
+      document.getElementById("elevenlabs-error").textContent = error;
+    }
+    return;
+  }
   if (e.target.id === "posthog-host-choice") {
     posthogHost = e.target.value;
     document.getElementById("posthog-host").hidden = posthogHost !== "self";
@@ -2826,6 +2904,7 @@ settingsSection({ page: "integrations", label: "Connectors", icon: "plug", show:
   { title: "GitHub", terms: ["token repositories clone connector"] },
   { title: "Vercel AI Gateway", terms: ["api key models classify connector"] },
   { title: "PostHog", terms: ["errors error tracking observability project api key connector"] },
+  { title: "ElevenLabs", terms: ["voice listen read aloud speech audio tts api key connector"] },
   { title: "Upstash Box", terms: ["sandbox cloud box claude setup-token subscription connector permission fresh fixed ask"] },
   { title: "Convex", terms: ["database tables documents deploy key logs query connector"], id: "convex" },
 ] });

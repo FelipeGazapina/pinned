@@ -93,6 +93,7 @@ pub fn box_may_send(call: &HubCall) -> Result<(), String> {
         HubCall::Mirror { .. } | HubCall::Handback { .. } => return Err("a box may not keep a copy of the account's keys".into()),
         // A decision model asked with the account's key, with no spend limit, on text a box may have read anywhere.
         HubCall::Classify { .. } => return Err("a box may not spend the account's Vercel AI Gateway key".into()),
+        HubCall::ElevenlabsVoices | HubCall::Speak { .. } => return Err("a box may not spend the account's ElevenLabs key".into()),
         // A Capitão's report on its own work, and a worker it hands to another box, which is held
         // to this gate as this box is.
         HubCall::Relay { to: RelayTo::Orchestrator { .. }, .. } => return Ok(()),
@@ -140,6 +141,9 @@ pub fn box_may_send(call: &HubCall) -> Result<(), String> {
         | HubCall::DisconnectVercel
         | HubCall::ConnectPosthog { .. }
         | HubCall::DisconnectPosthog
+        | HubCall::ConnectElevenlabs { .. }
+        | HubCall::DisconnectElevenlabs
+        | HubCall::SetElevenlabsVoice { .. }
         | HubCall::ConnectUpstash { .. }
         | HubCall::DisconnectUpstash
         | HubCall::ConnectConvex { .. }
