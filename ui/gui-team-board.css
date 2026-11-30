@@ -23,6 +23,11 @@ body[data-mode="gui"][data-page="team-board"] #panel { visibility: hidden; }
 .wb-seats form { display: flex; flex-direction: column; gap: 8px; padding-top: 10px; align-items: flex-start; }
 .wb-seat { display: flex; gap: 8px; align-items: center; }
 .wb-seat b { width: 84px; font-weight: 500; }
+.wb-bypass-switch { align-items: flex-start; max-width: 520px; }
+.wb-bypass-switch b { width: auto; display: block; }
+.wb-bypass-switch span { color: var(--g-side-muted); line-height: 1.4; }
+.wb-bypass-switch input { min-height: 0; padding: 0; margin-top: 3px; }
+.wb-bypass { font-size: 12px; color: var(--g-warning-fg); }
 
 .wb-columns { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 12px; align-items: stretch; }
 .wb-col { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 10px; border-radius: 12px; background: rgb(var(--g-ink-rgb) / 0.035); min-height: 240px; }
