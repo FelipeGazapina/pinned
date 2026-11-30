@@ -426,8 +426,11 @@ test("a task another agent started has its own row under that agent's, with its 
   assert.deepEqual(rows, [
     '<div class="worker-row" data-worker="box:tab-1:task-1" data-state="working" data-agent="task-1">',
     '<div class="worker-row" data-worker="box:tab-1:task-2" data-state="working" data-agent="task-2" data-depth="1" style="--depth: 1">',
-    '<div class="worker-row" data-worker="box:tab-1:a7" data-state="done" data-agent="a7" data-depth="2" style="--depth: 2">',
   ]);
+  assert.match(block, /<button type="button" class="workers-finished" data-toggle="workers:finished" aria-expanded="false">.*1 finished/, "the finished one folds away");
+  tab.thread.open.add("workers:finished");
+  sandbox.renderThread();
+  assert.match(painted().agents, /<div class="worker-row" data-worker="box:tab-1:a7" data-state="done" data-agent="a7" data-depth="2" style="--depth: 2">/);
   tab.thread.open.add("worker:box:tab-1:task-2");
   sandbox.renderThread();
   const nested = blocks(painted().agents, '<div class="worker-row" data-worker="box:tab-1:task-2"')[0];
@@ -455,7 +458,8 @@ test("a Captain's worker threads fill one Workers block after its lead paragraph
     assert.ok(html.indexOf("I split this into workers.") < html.indexOf('<section class="workers"'), "the block follows the lead paragraph");
     assert.match(textOf(blocks(block, '<div class="workers-head"')[0]), /^Workers\s*1 of 3 done\s*1 working\s*1 needs you$/);
     const rows = blocks(block, '<div class="worker-row"').map((r) => r.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim());
-    assert.deepEqual(rows, ["Run the CI on main Running cargo test -p pinned-server", "Tidy the README Asks to run git push origin readme-tidy Review", "Changelog for v0.17.21 1m 58s"]);
+    assert.deepEqual(rows, ["Run the CI on main Running cargo test -p pinned-server", "Tidy the README Asks to run git push origin readme-tidy Review"], "the done one folds away");
+    assert.match(block, /1 finished/);
     assert.match(block, /<button type="button" class="worker-review" data-worker-open="box:tab-3">Review<\/button>/);
     tab.thread.open.add("worker:box:tab-2");
     sandbox.renderThread();
@@ -472,7 +476,7 @@ test("a Captain's worker threads fill one Workers block after its lead paragraph
   }
 });
 
-test("a Workers block whose turn is not shown follows the thread with only the workers not done", async () => {
+test("a Workers block lists only the workers not done, and whose turn is not shown follows the thread", async () => {
   const { tab, s, net } = await opened();
   s.append({ item: { kind: "tool", at: "t2", id: "toolu_d", name: "mcp__pinned__delegate_task", summary: "Read the docs" } });
   s.append({ item: { kind: "text", at: "t3", text: "Three readers are on it." } });
@@ -489,7 +493,7 @@ test("a Workers block whose turn is not shown follows the thread with only the w
   };
   try {
     await poll(tab, net);
-    assert.deepEqual(block(turnWith("Three readers are on it.")[0]), ["Workers2 of 3 done1 working", "Read the README", "Read the SDK", "Read the API"], "the turn that started them lists all three");
+    assert.deepEqual(block(turnWith("Three readers are on it.")[0]), ["Workers2 of 3 done1 working", "Read the API"], "the turn that started them lists the one at work and folds the two done");
     assert.equal(block(turnWith("Nothing else for now.")[0]), null);
     tab.thread.limit = 1;
     sandbox.renderThread();
@@ -501,7 +505,10 @@ test("a Workers block whose turn is not shown follows the thread with only the w
     assert.equal(painted().agents, "", "with every worker done, no block follows the thread");
     tab.thread.limit = undefined;
     sandbox.renderThread();
-    assert.deepEqual(block(turnWith("Three readers are on it.")[0]), ["Workers3 of 3 done", "Read the README", "Read the SDK", "Read the API"], "their own turn still lists them");
+    assert.deepEqual(block(turnWith("Three readers are on it.")[0]), ["Workers3 of 3 done"], "their own turn keeps the block, folded");
+    tab.thread.open.add("workers:finished");
+    sandbox.renderThread();
+    assert.deepEqual(block(turnWith("Three readers are on it.")[0]), ["Workers3 of 3 done", "Read the README", "Read the SDK", "Read the API"], "and opens to them");
   } finally {
     sandbox.threadState = () => "idle";
   }
