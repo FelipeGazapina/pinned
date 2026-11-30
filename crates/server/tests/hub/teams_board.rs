@@ -85,8 +85,10 @@ fn a_card_goes_from_backlog_to_approving_through_the_builder_reviewer_and_approv
     setup.builder.bot = Some(builder);
     setup.reviewer.bot = Some(reviewer);
     setup.approver.bot = Some(approver);
-    assert_eq!(b.call(&b.bob, TeamOp::SetBoardSetup { setup: setup.clone() }), Err("only the team's owner does this".into()));
+    setup.approver.sensitive_bypass = true;
+    assert_eq!(b.call(&b.bob, TeamOp::SetBoardSetup { setup: setup.clone() }), Err("only the team's owner does this".into()), "a member never turns on the sensitive-data bypass");
     b.call(&b.ana, TeamOp::SetBoardSetup { setup }).unwrap();
+    assert_eq!(b.call(&b.bob, serde_json::from_value(json!({ "op": "board" })).unwrap()).unwrap()["setup"]["approver"]["sensitive_bypass"], json!(true), "the owner's switch is kept");
 
     let card: Card = serde_json::from_value(b.call(&b.bob, TeamOp::AddCard { title: "Fix Safari export".into(), brief: "The button does nothing.".into(), project: String::new() }).unwrap()).unwrap();
     b.call(&b.bob, serde_json::from_value(json!({ "op": "card_act", "card": card.id, "act": { "act": "queue" } })).unwrap()).unwrap();
@@ -120,7 +122,7 @@ fn a_card_goes_from_backlog_to_approving_through_the_builder_reviewer_and_approv
     wait_for("the Approver to pick it", || b.card(&card.id).column == pinned_core::work_board::Column::Approving);
     wait_for("its box", || b.hub.boxes.live().len() == 1);
     let run = b.card(&card.id).run.unwrap();
-    b.report(Report::Scored { score: 93, reason: "tested, in pattern".into(), hints: vec![] }).unwrap();
+    b.report(Report::Scored { score: 93, reason: "tested, in pattern".into(), hints: vec![], sensitive: vec![] }).unwrap();
     b.end_run(&run);
 
     wait_for("pinned to try the merge", || b.card(&card.id).person.is_some());

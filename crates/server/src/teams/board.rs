@@ -217,17 +217,19 @@ async fn dispatch_now(hub: &Arc<Hub>, team: &Arc<Account>) -> Result<(), String>
 /// Sets the `pinned / approver` status on the head of the card's PR from the Approver's verdict,
 /// with the team's own GitHub key (the PR's author cannot approve it, so the check is the
 /// verdict), then merges an approved card's PR at that head: the card goes to Done, or back to
-/// Ready to deploy for a person when the merge fails.
+/// Ready to deploy for a person when the merge fails. When the Approver's setting bypassed the
+/// sensitive-data rule, pinned first comments on the PR which sensitive files and functions merge.
 async fn approve(hub: &Arc<Hub>, team: &Arc<Account>, card: &Card) {
-    let (Some(pr), Some(verdict), Ok(id)) = (&card.pr, &card.verdict, parse_id(&card.id)) else { return };
+    let (Some(pr), Some((state, description, comment)), Ok(id)) = (&card.pr, card.approver_posts(), parse_id(&card.id)) else { return };
     let approved = card.approved();
     let merged = async {
         let (github, repo) = github_of(hub, team, pr).await?;
         let pull = github.get(&format!("/repos/{repo}/pulls/{}", pr.number)).await?;
         let sha = pull["head"]["sha"].as_str().ok_or("the PR has no head commit")?;
-        let state = if approved { "success" } else { "failure" };
-        let description: String = format!("{}/{}: {}", verdict.score, verdict.bar, verdict.reason).chars().take(140).collect();
         github.post(&format!("/repos/{repo}/statuses/{sha}"), &serde_json::json!({ "state": state, "context": "pinned / approver", "description": description })).await?;
+        if let Some(body) = &comment {
+            github.post(&format!("/repos/{repo}/issues/{}/comments", pr.number), &serde_json::json!({ "body": body })).await?;
+        }
         if approved {
             // At the head the Approver scored: a push after the score makes GitHub refuse the merge.
             github.put(&format!("/repos/{repo}/pulls/{}/merge", pr.number), &serde_json::json!({ "sha": sha })).await?;

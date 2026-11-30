@@ -118,6 +118,11 @@ pub struct Seat {
     pub bot: Option<String>,
     #[serde(default)]
     pub soul: String,
+    /// The Approver's seat only, off by default. On, a merge whose only hold is that it touches
+    /// sensitive data (keys, tokens, passwords, sign-in, personal data) goes ahead at the bar;
+    /// off, it goes to a person.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sensitive_bypass: bool,
 }
 
 /// How a team's board runs. Only the owner changes it.
@@ -159,7 +164,7 @@ fn profile(name: &str, model: &str, effort: &str, access: ProfileAccess, deliver
 
 impl Default for BoardSetup {
     fn default() -> BoardSetup {
-        let seat = |profile: &str, soul: &str| Seat { profile: profile.into(), bot: None, soul: soul.into() };
+        let seat = |profile: &str, soul: &str| Seat { profile: profile.into(), bot: None, soul: soul.into(), sensitive_bypass: false };
         BoardSetup {
             profiles: vec![
                 profile("Implementer", "claude-opus-5-5", "high", ProfileAccess::Edit, "One pull request on the card's branch, its checks passing."),
@@ -207,6 +212,9 @@ impl BoardSetup {
             }
             if seat.soul.chars().count() > TEXT_CHARS {
                 return Err(format!("the {}'s soul is over {TEXT_CHARS} characters", agent.name()));
+            }
+            if seat.sensitive_bypass && agent != Agent::Approver {
+                return Err("only the Approver's seat merges sensitive changes on the score".into());
             }
         }
         if self.merge_bar > 100 {
@@ -302,6 +310,13 @@ pub struct Card {
     pub report: String,
     #[serde(default)]
     pub verdict: Option<Verdict>,
+    /// The sensitive files and functions the change touches, as the Approver named them with
+    /// its verdict.
+    #[serde(default)]
+    pub sensitive: Vec<String>,
+    /// Whether the Approver's seat had `sensitive_bypass` on when it scored.
+    #[serde(default)]
+    pub sensitive_bypass: bool,
     #[serde(default)]
     pub log: Vec<CardMove>,
     /// The member who added it.
@@ -344,12 +359,16 @@ pub enum Report {
         #[serde(default)]
         request: String,
     },
-    /// The Approver's score on the merge: at the bar pinned merges the PR.
+    /// The Approver's score on the merge: at the bar pinned merges the PR. `sensitive` names
+    /// each sensitive file or function the change touches; the score leaves out any cap for them,
+    /// and the Approver seat's `sensitive_bypass` decides whether a person must still look.
     Scored {
         score: u8,
         reason: String,
         #[serde(default)]
         hints: Vec<String>,
+        #[serde(default)]
+        sensitive: Vec<String>,
     },
     /// The agent cannot go on: a person decides.
     Stuck { why: String },
@@ -404,6 +423,8 @@ impl Card {
             requests: vec![],
             report: String::new(),
             verdict: None,
+            sensitive: vec![],
+            sensitive_bypass: false,
             log: vec![CardMove { from: Column::Backlog, to: Column::Backlog, by: By::Person { account: by.into() }, what: "added".into(), at }],
             created_by: by.into(),
             created_at: at,
@@ -578,7 +599,7 @@ impl Card {
                     self.send_back(by, ask, setup.max_rounds, at);
                 }
             }
-            Report::Scored { score, reason, hints } => {
+            Report::Scored { score, reason, hints, sensitive } => {
                 if score > 100 {
                     return Err("a score is from 0 to 100".into());
                 }
@@ -586,12 +607,23 @@ impl Card {
                 if reason.is_empty() {
                     return Err("give the score's reason".into());
                 }
-                let hints: Vec<String> = hints.iter().map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()).collect();
+                let trimmed = |list: Vec<String>| -> Vec<String> { list.iter().map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()).collect() };
+                let (hints, sensitive) = (trimmed(hints), trimmed(sensitive));
                 let bar = setup.merge_bar;
                 self.verdict = Some(Verdict { score, bar, reason: reason.clone(), hints: hints.clone(), at });
+                (self.sensitive, self.sensitive_bypass) = (sensitive, setup.approver.sensitive_bypass);
                 self.run = None;
-                if score >= bar {
+                if self.bypassed() {
+                    let what = format!("approved at {score}/{bar}; the sensitive-data rule was bypassed by the Approver's setting ({}); pinned merges the PR", self.sensitive.join(", "));
+                    self.log.push(CardMove { from: self.column, to: self.column, by, what, at });
+                } else if self.verdict_approves() {
                     self.log.push(CardMove { from: self.column, to: self.column, by, what: format!("approved at {score}/{bar}; pinned merges the PR"), at });
+                } else if score >= bar {
+                    self.person = Some(format!(
+                        "The Approver scored {score}/{bar}, but the change touches sensitive data ({}): a person reviews it. The owner can let these merge on the score in the Approver's seat.",
+                        self.sensitive.join(", ")
+                    ));
+                    self.go(Column::ReadyToDeploy, Some(Agent::Approver), by, format!("scored {score}/{bar}; touches sensitive data, a person decides"), at);
                 } else {
                     let mut why = format!("The Approver scored {score}/{bar} and did not approve the merge: {reason}");
                     if !hints.is_empty() {
@@ -616,7 +648,44 @@ impl Card {
 
     /// Whether the Approver approved the card's merge and pinned is to merge its PR now.
     pub fn approved(&self) -> bool {
-        self.column == Column::Approving && self.run.is_none() && self.verdict.as_ref().is_some_and(|v| v.score >= v.bar)
+        self.column == Column::Approving && self.run.is_none() && self.verdict_approves()
+    }
+
+    /// Whether the verdict touches sensitive data and the Approver's setting was off: a person decides.
+    pub fn held_for_sensitive(&self) -> bool {
+        !self.sensitive.is_empty() && !self.sensitive_bypass
+    }
+
+    /// Whether pinned merges on the verdict: at the bar and not held for sensitive data.
+    pub fn verdict_approves(&self) -> bool {
+        self.verdict.as_ref().is_some_and(|v| v.score >= v.bar) && !self.held_for_sensitive()
+    }
+
+    /// Whether the verdict approves only because the Approver's setting bypassed the
+    /// sensitive-data rule.
+    pub fn bypassed(&self) -> bool {
+        self.verdict_approves() && !self.sensitive.is_empty()
+    }
+
+    /// What pinned sets on the PR's head from the verdict: the `pinned / approver` status's state
+    /// and description, and, when the sensitive-data rule was bypassed, the comment it posts
+    /// before the merge.
+    pub fn approver_posts(&self) -> Option<(&'static str, String, Option<String>)> {
+        let v = self.verdict.as_ref()?;
+        let state = if self.verdict_approves() { "success" } else { "failure" };
+        let bypassed = if self.bypassed() { "sensitive-data rule bypassed by the Approver's setting; " } else { "" };
+        let description = format!("{}/{}: {bypassed}{}", v.score, v.bar, v.reason).chars().take(140).collect();
+        Some((state, description, self.bypassed().then(|| self.bypass_note())))
+    }
+
+    /// The comment pinned posts on the PR before it merges a bypassed card, so the merge stays
+    /// auditable whatever the Approver's own comment says.
+    pub fn bypass_note(&self) -> String {
+        let (score, bar) = self.verdict.as_ref().map_or((0, 0), |v| (v.score, v.bar));
+        let touched = self.sensitive.iter().map(|s| format!("- `{}`", s.replace('`', "'"))).collect::<Vec<_>>().join("\n");
+        format!(
+            "**Sensitive-data rule bypassed by the Approver's setting.** The Approver scored {score}/{bar} and the only hold was that the change touches sensitive data. The owner turned on \"Merge sensitive changes on the score\" on the Approver's seat, so pinned merges it without a person.\n\nSensitive files and functions touched:\n{touched}"
+        )
     }
 
     /// Pinned's merge of an approved card's PR: done, or back to Ready to deploy for a person.
@@ -668,10 +737,15 @@ impl Card {
         if agent == Agent::Approver && !self.report.is_empty() {
             out += &format!("The Reviewer's report:\n{}\n\n", self.report);
         }
+        if agent == Agent::Approver {
+            out += SENSITIVE_RULE;
+            out += if setup.approver.sensitive_bypass { SENSITIVE_BYPASS_ON } else { SENSITIVE_BYPASS_OFF };
+            out += "\n\n";
+        }
         out += match agent {
             Agent::Builder => "When the PR is open and its checks pass, report it: `pinned card built --pr <number> --url <link> --branch <branch>`.",
             Agent::Reviewer => "Run the tests, post your review on the PR, then report: `pinned card reviewed --pass --report \"<what you ran and what came out>\"`, or with a bug or a failing test `pinned card reviewed --send-back \"<what the Builder must fix>\" --report \"<…>\"`.",
-            Agent::Approver => "Post your verdict on the PR as one comment, then report it: `pinned card scored --score <0-100> --reason \"<one line>\"`, adding `--hint \"<step>\"` for each step that reaches the bar. Pinned sets the PR's pinned / approver check from your score and, at the bar, merges the PR; below it a person decides.",
+            Agent::Approver => "Post your verdict on the PR as one comment, then report it: `pinned card scored --score <0-100> --reason \"<one line>\"`, adding `--hint \"<step>\"` for each step that reaches the bar and `--sensitive \"<file or function>\"` for each sensitive one the change touches. Pinned sets the PR's pinned / approver check from your score and, at the bar, merges the PR; below it a person decides.",
         };
         out += " If you cannot go on, `pinned card stuck \"<why>\"`.";
         out
@@ -712,7 +786,7 @@ pub fn with_profile(mut args: Vec<String>, profile: &WorkerProfile) -> Vec<Strin
 }
 
 pub const SUBCOMMAND: &str = "card";
-const USAGE: &str = "usage: pinned card built --pr <number> --url <link> --branch <branch> | reviewed (--pass | --send-back \"<request>\") --report \"<what ran>\" | scored --score <0-100> --reason \"<line>\" [--hint \"<step>\"]... | stuck \"<why>\"";
+const USAGE: &str = "usage: pinned card built --pr <number> --url <link> --branch <branch> | reviewed (--pass | --send-back \"<request>\") --report \"<what ran>\" | scored --score <0-100> --reason \"<line>\" [--hint \"<step>\"]... [--sensitive \"<file or function>\"]... | stuck \"<why>\"";
 
 /// `pinned card <args>` read into the report it sends.
 pub fn parse_report(args: &[String]) -> Result<Report, String> {
@@ -721,12 +795,13 @@ pub fn parse_report(args: &[String]) -> Result<Report, String> {
         let why = rest.join(" ");
         return if why.trim().is_empty() { Err(USAGE.into()) } else { Ok(Report::Stuck { why: why.trim().into() }) };
     }
-    let (mut flags, mut hints, mut switches) = (std::collections::BTreeMap::new(), vec![], vec![]);
+    let (mut flags, mut hints, mut sensitive, mut switches) = (std::collections::BTreeMap::new(), vec![], vec![], vec![]);
     let mut rest = rest.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--pass" => switches.push(arg.as_str()),
             "--hint" => hints.push(rest.next().ok_or(USAGE)?.clone()),
+            "--sensitive" => sensitive.push(rest.next().ok_or(USAGE)?.clone()),
             "--pr" | "--url" | "--branch" | "--send-back" | "--report" | "--score" | "--reason" => {
                 if flags.insert(arg.as_str(), rest.next().ok_or(USAGE)?.clone()).is_some() {
                     return Err(USAGE.into());
@@ -746,7 +821,7 @@ pub fn parse_report(args: &[String]) -> Result<Report, String> {
             }
             Ok(Report::Reviewed { passed, report: get("--report")?, request })
         }
-        "scored" => Ok(Report::Scored { score: get("--score")?.parse().map_err(|_| USAGE)?, reason: get("--reason")?, hints }),
+        "scored" => Ok(Report::Scored { score: get("--score")?.parse().map_err(|_| USAGE)?, reason: get("--reason")?, hints, sensitive }),
         _ => Err(USAGE.into()),
     }
 }
@@ -780,6 +855,15 @@ pub fn main(args: &[String]) -> i32 {
     outcome.code
 }
 
+/// What pinned tells the Approver about sensitive data, after its soul, so an older soul that caps
+/// tokens and secrets itself does not hide the Approver's setting.
+const SENSITIVE_RULE: &str = "Sensitive data (sign-in, keys, tokens, passwords, secrets, personal data): name each sensitive file or function the change touches with `--sensitive`, and only those. Money, deletion, deploys and pushes to the default branch still always go to a person: score them below the bar. ";
+
+/// Off, the Approver keeps the cap too, so a sensitive change it forgets to name is still held.
+const SENSITIVE_BYPASS_OFF: &str = "Your seat's \"Merge sensitive changes on the score\" is off: a change that touches sensitive data scores at most 85 and goes to a person whatever the score. Your PR comment says so and lists the sensitive files and functions.";
+
+const SENSITIVE_BYPASS_ON: &str = "The owner turned on \"Merge sensitive changes on the score\" on your seat: score the merge as if no cap for sensitive data applied, whatever your soul says; every other cap still applies. When sensitive data is the only hold, pinned merges at the bar. When you name any, your PR comment must open with \"Sensitive-data rule bypassed by the Approver's setting\" and list every sensitive file and function you named.";
+
 const BUILDER_SOUL: &str = "You are the team's Builder. You turn a card into one pull request that does what the card asks, in the pattern the code already follows, with a test for each behaviour you change. A send-back is the Reviewer's or the Approver's request: fix what it names on the same branch and PR, and say on each thread what you changed. Never merge, deploy, delete or push to the default branch yourself.";
 
 const REVIEWER_SOUL: &str = "You are the team's Reviewer. You read the Builder's pull request against the card, run its tests and the checks a person would, and report what you ran and what came out. A bug or a failing test goes back to the Builder as a request it can act on, with the file and the failing case. You never change the code yourself.";
@@ -791,7 +875,7 @@ You do not fix the change, write a review or run the tests. You score from the R
 Start from the evidence: 95 to 100 trivial or fully proven; 85 to 94 a normal well-built change with tests that ran; 70 to 84 something important rests on a claim; 40 to 69 plausible but unproven, or more than asked; below 40 wrong or missing.
 
 Caps the Builder can lift: a failed check at most 30; no Reviewer report at most 75; a failing test in the report at most 30; an open finding unanswered at most 60; a changed behaviour without a test that ran at most 80; more than asked at most 70.
-Caps that need a person: release, CI and deploy config, sign-in, tokens and secrets at most 85; a new way for a bot to write outside pinned at most 85. Secrets, money, deletion and deploys always go to a person.
+Caps that need a person: release, CI and deploy config at most 85; a new way for a bot to write outside pinned at most 85. Money, deletion and deploys always go to a person. Sensitive data (sign-in, keys, tokens, secrets, personal data): name it, and follow pinned's rule for it below.
 
 At the bar, pinned merges the PR on your score. Below it, the card goes back to a person: give one concrete step per cap as a hint, and when a cap that needs a person holds it down, say what the person should check first. Post the verdict on the PR as one comment: the score, the one-line reason, why this score, and the steps to reach the bar. The comment never approves, merges or requests changes: pinned does what your score decides.";
 
@@ -846,7 +930,7 @@ mod tests {
         c.pick("r3", 7).unwrap();
         assert_eq!((c.column, c.approved()), (Column::Approving, false));
         assert!(c.brief(Agent::Approver, &setup).contains("212 passed"), "the Approver reads the Reviewer's report");
-        c.report("r3", Report::Scored { score: 93, reason: "tested, in pattern".into(), hints: vec![] }, &setup, 8).unwrap();
+        c.report("r3", Report::Scored { score: 93, reason: "tested, in pattern".into(), hints: vec![], sensitive: vec![] }, &setup, 8).unwrap();
         assert_eq!((c.column, c.approved(), c.verdict.as_ref().unwrap().bar), (Column::Approving, true, 90), "approved: pinned merges it");
         assert!(c.report("r3", built(12), &setup, 9).is_err(), "nobody's run works it now");
         c.merge_ended(Ok(()), 9).unwrap();
@@ -896,18 +980,70 @@ mod tests {
         };
         review(&mut c, 1);
         let hint = vec!["add a test for the Safari click handler".to_owned()];
-        c.report("a1", Report::Scored { score: 78, reason: "the click path is untested".into(), hints: hint }, &setup, 7).unwrap();
+        c.report("a1", Report::Scored { score: 78, reason: "the click path is untested".into(), hints: hint, sensitive: vec![] }, &setup, 7).unwrap();
         assert_eq!((c.column, c.turn, c.up_for()), (Column::ReadyToDeploy, Some(Agent::Approver), None));
         assert_eq!(c.person.as_deref(), Some("The Approver scored 78/90 and did not approve the merge: the click path is untested\nTo reach 90:\n- add a test for the Safari click handler"));
         c.act(CardAct::SendBack { request: "add the Safari click test".into() }, "ana", &setup, 8).unwrap();
         assert_eq!((c.column, c.up_for()), (Column::ReadyToDev, Some(Agent::Builder)), "the person sends it to the Builder");
         review(&mut c, 2);
-        c.report("a2", Report::Scored { score: 95, reason: "tested".into(), hints: vec![] }, &setup, 9).unwrap();
+        c.report("a2", Report::Scored { score: 95, reason: "tested".into(), hints: vec![], sensitive: vec![] }, &setup, 9).unwrap();
         c.merge_ended(Err("GitHub answered 405: required check is failing".into()), 10).unwrap();
         assert_eq!((c.column, c.up_for()), (Column::ReadyToDeploy, None));
         assert!(c.person.as_deref().unwrap().contains("could not merge PR #12: GitHub answered 405"));
         c.act(CardAct::Merged, "ana", &setup, 11).unwrap();
         assert_eq!(c.column, Column::Done, "a person merges what pinned could not");
+    }
+
+    #[test]
+    fn a_sensitive_change_at_the_bar_waits_on_a_person_unless_the_owner_turned_on_the_bypass() {
+        let ready = |setup: &BoardSetup| {
+            let mut c = card();
+            c.act(CardAct::Queue, "ana", setup, 1).unwrap();
+            c.pick("b", 2).unwrap();
+            c.report("b", built(12), setup, 3).unwrap();
+            c.pick("v", 4).unwrap();
+            c.report("v", pass(), setup, 5).unwrap();
+            c.pick("a", 6).unwrap();
+            c
+        };
+        let scored = |score, sensitive: &[&str]| Report::Scored { score, reason: "tested, in pattern".into(), hints: vec![], sensitive: sensitive.iter().map(|s| format!(" {s} ")).collect() };
+        let touched = ["crates/server/src/teams/keys.rs", "store_key"];
+
+        let mut setup = seated();
+        assert!(!setup.approver.sensitive_bypass, "off by default");
+        let mut c = ready(&setup);
+        assert!(c.brief(Agent::Approver, &setup).contains("\"Merge sensitive changes on the score\" is off: a change that touches sensitive data scores at most 85"), "off, the Approver keeps the cap as a backstop");
+        c.report("a", scored(93, &touched), &setup, 7).unwrap();
+        assert_eq!((c.sensitive.as_slice(), c.held_for_sensitive(), c.verdict_approves(), c.approved()), (&["crates/server/src/teams/keys.rs".to_owned(), "store_key".to_owned()][..], true, false, false));
+        assert_eq!((c.column, c.turn), (Column::ReadyToDeploy, Some(Agent::Approver)));
+        let (state, description, comment) = c.approver_posts().unwrap();
+        assert_eq!((state, description.as_str(), comment), ("failure", "93/90: tested, in pattern", None));
+        assert_eq!(c.person.as_deref(), Some("The Approver scored 93/90, but the change touches sensitive data (crates/server/src/teams/keys.rs, store_key): a person reviews it. The owner can let these merge on the score in the Approver's seat."));
+
+        setup.approver.sensitive_bypass = true;
+        let mut c = ready(&setup);
+        assert!(c.brief(Agent::Approver, &setup).contains("Sensitive-data rule bypassed by the Approver's setting"), "the Approver is told what its comment must say");
+        c.report("a", scored(93, &touched), &setup, 7).unwrap();
+        assert_eq!((c.verdict_approves(), c.bypassed(), c.approved(), c.person.as_ref()), (true, true, true, None));
+        assert!(c.log.last().unwrap().what.contains("the sensitive-data rule was bypassed by the Approver's setting (crates/server/src/teams/keys.rs, store_key)"));
+        assert!(c.brief(Agent::Approver, &setup).contains("score the merge as if no cap for sensitive data applied"));
+        let note = c.bypass_note();
+        let (state, description, comment) = c.approver_posts().unwrap();
+        assert_eq!((state, description.as_str(), comment.as_deref()), ("success", "93/90: sensitive-data rule bypassed by the Approver's setting; tested, in pattern", Some(note.as_str())));
+        assert!(note.starts_with("**Sensitive-data rule bypassed by the Approver's setting.** The Approver scored 93/90"));
+        assert!(note.ends_with("- `crates/server/src/teams/keys.rs`\n- `store_key`"));
+        c.merge_ended(Ok(()), 8).unwrap();
+        assert_eq!(c.column, Column::Done);
+
+        let mut c = ready(&setup);
+        c.report("a", scored(85, &touched), &setup, 7).unwrap();
+        assert_eq!((c.approved(), c.column), (false, Column::ReadyToDeploy), "the bypass never lifts a score below the bar");
+        assert!(c.person.as_deref().unwrap().starts_with("The Approver scored 85/90 and did not approve"));
+
+        let mut c = ready(&setup);
+        c.report("a", scored(95, &[]), &setup, 7).unwrap();
+        assert_eq!((c.approved(), c.bypassed()), (true, false), "nothing sensitive: nothing bypassed");
+        assert_eq!(c.approver_posts().unwrap(), ("success", "95/90: tested, in pattern".into(), None));
     }
 
     #[test]
@@ -970,6 +1106,9 @@ mod tests {
         let mut bad = setup.clone();
         bad.reviewer.profile = "Nobody".into();
         assert_eq!(bad.check(), Err("the Reviewer's seat names no profile of the board: Nobody".into()));
+        let mut bad = setup.clone();
+        bad.builder.sensitive_bypass = true;
+        assert_eq!(bad.check(), Err("only the Approver's seat merges sensitive changes on the score".into()));
         let mut bad = setup;
         bad.merge_bar = 101;
         assert!(bad.check().is_err());
@@ -992,7 +1131,11 @@ mod tests {
         assert!(parse_report(&args(&["reviewed", "--pass", "--send-back", "x", "--report", "r"])).is_err(), "pass or send back, not both");
         assert_eq!(
             parse_report(&args(&["scored", "--score", "84", "--reason", "r", "--hint", "a", "--hint", "b"])),
-            Ok(Report::Scored { score: 84, reason: "r".into(), hints: vec!["a".into(), "b".into()] })
+            Ok(Report::Scored { score: 84, reason: "r".into(), hints: vec!["a".into(), "b".into()], sensitive: vec![] })
+        );
+        assert_eq!(
+            parse_report(&args(&["scored", "--score", "93", "--reason", "r", "--sensitive", "src/keys.rs", "--sensitive", "store_key"])),
+            Ok(Report::Scored { score: 93, reason: "r".into(), hints: vec![], sensitive: vec!["src/keys.rs".into(), "store_key".into()] })
         );
         assert_eq!(parse_report(&args(&["stuck", "no", "repo"])), Ok(Report::Stuck { why: "no repo".into() }));
         assert!(parse_report(&args(&["merged"])).is_err(), "no agent merges");
@@ -1011,7 +1154,9 @@ mod tests {
         let act: CardAct = serde_json::from_value(json!({ "act": "send_back", "request": "x" })).unwrap();
         assert_eq!(act, CardAct::SendBack { request: "x".into() });
         let report: Report = serde_json::from_value(json!({ "kind": "scored", "score": 84, "reason": "r" })).unwrap();
-        assert_eq!(report, Report::Scored { score: 84, reason: "r".into(), hints: vec![] });
+        assert_eq!(report, Report::Scored { score: 84, reason: "r".into(), hints: vec![], sensitive: vec![] });
+        let old: BoardSetup = serde_json::from_value(json!({ "profiles": [], "builder": { "profile": "a" }, "reviewer": { "profile": "a" }, "approver": { "profile": "a" } })).unwrap();
+        assert!(!old.approver.sensitive_bypass, "a setup saved before the switch reads as off");
         assert!(Card::new("x".into(), "  ", "", "", "ana", 3, 0).is_err());
     }
 }
