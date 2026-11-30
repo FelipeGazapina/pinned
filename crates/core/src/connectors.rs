@@ -4685,8 +4685,6 @@ fn trigger_mention(input: &TriggerInput) -> String {
     posts.iter().find(|post| post.ts == ts).or_else(|| posts.first()).map(|post| post.text.clone()).unwrap_or_default()
 }
 
-/// What a check says when it could not open a session for a Slack thread's reply. A refusal that
-/// already says the next check tries again (a team's "still starting") is not given that twice.
 /// Whether a machine refused a run only because Keep memory free holds its memory back.
 fn waits_for_memory(why: &str) -> bool {
     why.contains(crate::load::HELD_FOR_MEMORY)
@@ -4700,6 +4698,8 @@ fn open_again(folder: &Path, why: &str) -> String {
     }
 }
 
+/// What a check says when it could not open a session for a Slack thread's reply. A refusal that
+/// already says the next check tries again (a team's "still starting") is not given that twice.
 fn thread_open_failed(folder: &Path, why: &str) -> String {
     let again = "the next check tries again";
     match why.ends_with(again) {

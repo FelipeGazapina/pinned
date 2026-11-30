@@ -9263,6 +9263,27 @@ pub(crate) mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn only_sessions_started_within_the_warming_window_count_as_warming() {
+        let dir = temp("warming");
+        let app = dir.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let claude = typed_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), ..launch() }, None, None, |_| {});
+        let fresh = m.add_tab(app.clone(), m.account_for(None, &app).unwrap(), vec![], vec![], false, None);
+        let old = m.add_tab(app.clone(), m.account_for(None, &app).unwrap(), vec![], vec![], false, None);
+        let idle = m.add_tab(app.clone(), m.account_for(None, &app).unwrap(), vec![], vec![], false, None);
+        assert_eq!(m.warming_sessions(), 0, "a tab with no session is not warming");
+        m.start_claude(&fresh, 80, 24).unwrap();
+        m.start_claude(&old, 80, 24).unwrap();
+        assert_eq!(m.warming_sessions(), 2);
+        m.tab(&old, |t| t.started = Some(SystemTime::now() - crate::load::WARMING - Duration::from_secs(1))).unwrap();
+        assert_eq!(m.warming_sessions(), 1, "a session past the window shows its own memory");
+        assert!(m.tab(&idle, |t| t.session.is_none()).unwrap(), "{idle} was never started");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn a_turn_held_at_its_usage_limit_stays_held_when_its_session_sleeps_and_is_looked_at_again() {
         let dir = temp("sleep-held");
         let (app, config) = (dir.join("app"), dir.join("config"));
