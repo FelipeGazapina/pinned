@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.18.13 (2026-11-30)
+
+### Added
+
+- The team board's Approver seat has Merge sensitive changes on the score, off by default and set only by the team's owner. The Approver no longer caps a sensitive-data change at 85: it scores the change and names each sensitive file or function. With the switch off, such a change goes to a person in Ready to deploy, even at the bar. With it on, pinned merges at the bar when sensitive data is the only hold, and first posts a PR comment naming the score and every sensitive file and function. A score below the bar never merges, and money, deletion, deploys and pushes to the default branch still go to a person.
+
 ## 0.18.12 (2026-11-27)
 
 ### Added
