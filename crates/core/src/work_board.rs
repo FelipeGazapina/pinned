@@ -651,6 +651,22 @@ impl Card {
         self.column == Column::Approving && self.run.is_none() && self.verdict_approves()
     }
 
+    /// Pinned's look at the Approver's seat just before it merges a bypassed card: when the owner
+    /// turned the bypass off after the score, the card goes to a person instead of merging.
+    pub fn recheck_bypass(&mut self, setup: &BoardSetup, at: i64) -> Result<(), String> {
+        if !self.approved() || !self.bypassed() || setup.approver.sensitive_bypass {
+            return Err("no bypassed merge to stop".into());
+        }
+        let (score, bar) = self.verdict.as_ref().map_or((0, 0), |v| (v.score, v.bar));
+        self.sensitive_bypass = false;
+        self.person = Some(format!(
+            "The Approver scored {score}/{bar}, but the owner turned off \"Merge sensitive changes on the score\" before pinned merged it, and the change touches sensitive data ({}): a person reviews it.",
+            self.sensitive.join(", ")
+        ));
+        self.go(Column::ReadyToDeploy, Some(Agent::Approver), By::Pinned, "the sensitive-data bypass was turned off before the merge; a person decides", at);
+        Ok(())
+    }
+
     /// Whether the verdict touches sensitive data and the Approver's setting was off: a person decides.
     pub fn held_for_sensitive(&self) -> bool {
         !self.sensitive.is_empty() && !self.sensitive_bypass
@@ -1032,8 +1048,19 @@ mod tests {
         assert_eq!((state, description.as_str(), comment.as_deref()), ("success", "93/90: sensitive-data rule bypassed by the Approver's setting; tested, in pattern", Some(note.as_str())));
         assert!(note.starts_with("**Sensitive-data rule bypassed by the Approver's setting.** The Approver scored 93/90"));
         assert!(note.ends_with("- `crates/server/src/teams/keys.rs`\n- `store_key`"));
+        assert_eq!(c.recheck_bypass(&setup, 8), Err("no bypassed merge to stop".into()), "still on: pinned merges");
         c.merge_ended(Ok(()), 8).unwrap();
         assert_eq!(c.column, Column::Done);
+
+        let mut c = ready(&setup);
+        c.report("a", scored(93, &touched), &setup, 7).unwrap();
+        let mut off = setup.clone();
+        off.approver.sensitive_bypass = false;
+        c.recheck_bypass(&off, 8).unwrap();
+        assert_eq!((c.approved(), c.column, c.turn), (false, Column::ReadyToDeploy, Some(Agent::Approver)), "turned off after the score: no merge");
+        assert!(c.person.as_deref().unwrap().contains("the owner turned off \"Merge sensitive changes on the score\" before pinned merged it"));
+        assert_eq!(c.approver_posts().unwrap().2, None, "no bypass comment");
+        assert_eq!(c.merge_ended(Ok(()), 9), Err("the card waits for no merge".into()));
 
         let mut c = ready(&setup);
         c.report("a", scored(85, &touched), &setup, 7).unwrap();

@@ -218,8 +218,27 @@ async fn dispatch_now(hub: &Arc<Hub>, team: &Arc<Account>) -> Result<(), String>
 /// with the team's own GitHub key (the PR's author cannot approve it, so the check is the
 /// verdict), then merges an approved card's PR at that head: the card goes to Done, or back to
 /// Ready to deploy for a person when the merge fails. When the Approver's setting bypassed the
-/// sensitive-data rule, pinned first comments on the PR which sensitive files and functions merge.
+/// sensitive-data rule, pinned reads the Approver's seat again and holds the card for a person
+/// when the owner turned the bypass off since; otherwise it first comments on the PR which
+/// sensitive files and functions merge.
 async fn approve(hub: &Arc<Hub>, team: &Arc<Account>, card: &Card) {
+    let mut card = card.clone();
+    if card.bypassed() {
+        // The owner may have turned the bypass off since the Approver scored.
+        let rechecked = async {
+            let setup = setup(hub, team.id).await?;
+            if setup.approver.sensitive_bypass {
+                return Ok(None);
+            }
+            change(hub, team, parse_id(&card.id)?, |c| c.recheck_bypass(&setup, now())).await.map(Some)
+        };
+        match rechecked.await {
+            Ok(Some(held)) => card = held,
+            Ok(None) => {}
+            Err(e) => return eprintln!("pinned-server: team {}: card {} was not merged: the bypass could not be checked again: {e}", team.id, card.id),
+        }
+    }
+    let card = &card;
     let (Some(pr), Some((state, description, comment)), Ok(id)) = (&card.pr, card.approver_posts(), parse_id(&card.id)) else { return };
     let approved = card.approved();
     let merged = async {
