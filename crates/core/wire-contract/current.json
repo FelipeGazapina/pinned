@@ -5650,6 +5650,82 @@
                 ]
               },
               {
+                "description": "`elevenlabs::Account`, once ElevenLabs took the key.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "connect_elevenlabs"
+                  },
+                  "key": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "key"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "disconnect_elevenlabs"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`Vec<elevenlabs::Voice>` of the connected account.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "elevenlabs_voices"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`elevenlabs::Account` with `voice` as Listen's voice.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "set_elevenlabs_voice"
+                  },
+                  "voice": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "voice"
+                ]
+              },
+              {
+                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in the connected voice.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "speak"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "text"
+                ]
+              },
+              {
                 "description": "`Vec<vercel::Model>`: chat models tagged `structured-output`, and every decision model. The list needs no key.",
                 "type": "object",
                 "properties": {
@@ -19909,6 +19985,82 @@
                 ]
               },
               {
+                "description": "`elevenlabs::Account`, once ElevenLabs took the key.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "connect_elevenlabs"
+                  },
+                  "key": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "key"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "disconnect_elevenlabs"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`Vec<elevenlabs::Voice>` of the connected account.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "elevenlabs_voices"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`elevenlabs::Account` with `voice` as Listen's voice.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "set_elevenlabs_voice"
+                  },
+                  "voice": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "voice"
+                ]
+              },
+              {
+                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in the connected voice.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "speak"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "text"
+                ]
+              },
+              {
                 "description": "`Vec<vercel::Model>`: chat models tagged `structured-output`, and every decision model. The list needs no key.",
                 "type": "object",
                 "properties": {
@@ -30184,6 +30336,82 @@
                 },
                 "required": [
                   "cmd"
+                ]
+              },
+              {
+                "description": "`elevenlabs::Account`, once ElevenLabs took the key.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "connect_elevenlabs"
+                  },
+                  "key": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "key"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "disconnect_elevenlabs"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`Vec<elevenlabs::Voice>` of the connected account.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "elevenlabs_voices"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`elevenlabs::Account` with `voice` as Listen's voice.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "set_elevenlabs_voice"
+                  },
+                  "voice": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "voice"
+                ]
+              },
+              {
+                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in the connected voice.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "speak"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "text"
                 ]
               },
               {
@@ -41295,6 +41523,82 @@
                 },
                 "required": [
                   "cmd"
+                ]
+              },
+              {
+                "description": "`elevenlabs::Account`, once ElevenLabs took the key.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "connect_elevenlabs"
+                  },
+                  "key": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "key"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "disconnect_elevenlabs"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`Vec<elevenlabs::Voice>` of the connected account.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "elevenlabs_voices"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`elevenlabs::Account` with `voice` as Listen's voice.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "set_elevenlabs_voice"
+                  },
+                  "voice": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "voice"
+                ]
+              },
+              {
+                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in the connected voice.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "speak"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "text"
                 ]
               },
               {
@@ -62209,10 +62513,21 @@
               }
             ]
           },
-          "upstash": {
+          "elevenlabs": {
+            "description": "The ElevenLabs voice Listen reads messages with, with its key's last characters only.",
             "anyOf": [
               {
                 "$ref": "#/$defs/Account6"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "upstash": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Account7"
               },
               {
                 "type": "null"
@@ -62440,6 +62755,28 @@
             ]
           },
           "Account6": {
+            "description": "What the Connectors card shows of the ElevenLabs connection. The key is kept apart.",
+            "type": "object",
+            "properties": {
+              "voice": {
+                "description": "The voice Listen speaks with.",
+                "type": "string"
+              },
+              "voice_name": {
+                "type": "string"
+              },
+              "key_hint": {
+                "description": "The key's last characters, as `…a1b2`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "voice",
+              "voice_name",
+              "key_hint"
+            ]
+          },
+          "Account7": {
             "description": "What the Connectors card shows of the keys pinned keeps.",
             "type": "object",
             "properties": {
@@ -64914,10 +65251,21 @@
               }
             ]
           },
-          "upstash": {
+          "elevenlabs": {
+            "description": "The ElevenLabs voice Listen reads messages with, with its key's last characters only.",
             "anyOf": [
               {
                 "$ref": "#/$defs/Account6"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "upstash": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Account7"
               },
               {
                 "type": "null"
@@ -65136,6 +65484,28 @@
             ]
           },
           "Account6": {
+            "description": "What the Connectors card shows of the ElevenLabs connection. The key is kept apart.",
+            "type": "object",
+            "properties": {
+              "voice": {
+                "description": "The voice Listen speaks with.",
+                "type": "string"
+              },
+              "voice_name": {
+                "type": "string"
+              },
+              "key_hint": {
+                "description": "The key's last characters, as `…a1b2`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "voice",
+              "voice_name",
+              "key_hint"
+            ]
+          },
+          "Account7": {
             "description": "What the Connectors card shows of the keys pinned keeps.",
             "type": "object",
             "properties": {
@@ -75026,10 +75396,21 @@
                   }
                 ]
               },
-              "upstash": {
+              "elevenlabs": {
+                "description": "The ElevenLabs voice Listen reads messages with, with its key's last characters only.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/Account6"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "upstash": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Account7"
                   },
                   {
                     "type": "null"
@@ -75257,6 +75638,28 @@
             ]
           },
           "Account6": {
+            "description": "What the Connectors card shows of the ElevenLabs connection. The key is kept apart.",
+            "type": "object",
+            "properties": {
+              "voice": {
+                "description": "The voice Listen speaks with.",
+                "type": "string"
+              },
+              "voice_name": {
+                "type": "string"
+              },
+              "key_hint": {
+                "description": "The key's last characters, as `…a1b2`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "voice",
+              "voice_name",
+              "key_hint"
+            ]
+          },
+          "Account7": {
             "description": "What the Connectors card shows of the keys pinned keeps.",
             "type": "object",
             "properties": {
@@ -80298,10 +80701,21 @@
                   }
                 ]
               },
-              "upstash": {
+              "elevenlabs": {
+                "description": "The ElevenLabs voice Listen reads messages with, with its key's last characters only.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/Account6"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "upstash": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Account7"
                   },
                   {
                     "type": "null"
@@ -80520,6 +80934,28 @@
             ]
           },
           "Account6": {
+            "description": "What the Connectors card shows of the ElevenLabs connection. The key is kept apart.",
+            "type": "object",
+            "properties": {
+              "voice": {
+                "description": "The voice Listen speaks with.",
+                "type": "string"
+              },
+              "voice_name": {
+                "type": "string"
+              },
+              "key_hint": {
+                "description": "The key's last characters, as `…a1b2`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "voice",
+              "voice_name",
+              "key_hint"
+            ]
+          },
+          "Account7": {
             "description": "What the Connectors card shows of the keys pinned keeps.",
             "type": "object",
             "properties": {

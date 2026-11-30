@@ -305,6 +305,11 @@ pub fn hub_rule(call: &HubCall) -> Rule {
         | HubCall::DisconnectVercel { .. }
         | HubCall::ConnectPosthog { .. }
         | HubCall::DisconnectPosthog { .. }
+        | HubCall::ConnectElevenlabs { .. }
+        | HubCall::DisconnectElevenlabs { .. }
+        | HubCall::ElevenlabsVoices { .. }
+        | HubCall::SetElevenlabsVoice { .. }
+        | HubCall::Speak { .. }
         | HubCall::VercelModels { .. }
         | HubCall::Classify { .. }
         | HubCall::ConnectConvex { .. }
