@@ -1264,7 +1264,13 @@ pub enum HubCall {
     /// `Vec<vercel::Model>`: chat models tagged `structured-output`, and every decision model. The list needs no key.
     VercelModels,
     /// `upstash::Account`, once Upstash took the key. Only a signed-in app runs boxes, so this has no Tauri command.
-    ConnectUpstash { key: String, claude_token: String },
+    /// A team sends the Box key alone: its boxes sign in with the token kept for its default
+    /// account. A blank `claude_token` keeps the token kept before.
+    ConnectUpstash {
+        key: String,
+        #[serde(default)]
+        claude_token: String,
+    },
     /// Deletes the account's boxes before it forgets the keys.
     DisconnectUpstash,
     /// `connectors::BoxAccess`.
@@ -2556,6 +2562,8 @@ mod tests {
             HubCall::ConnectUpstash { key: "box_1".into(), claude_token: "sk-ant-oat01-1".into() },
             json!({ "cmd": "connect_upstash", "key": "box_1", "claude_token": "sk-ant-oat01-1" }),
         );
+        let alone = serde_json::from_value::<HubCall>(json!({ "cmd": "connect_upstash", "key": "box_1" })).unwrap();
+        assert!(matches!(alone, HubCall::ConnectUpstash { ref key, ref claude_token } if key == "box_1" && claude_token.is_empty()), "a team's form sends the Box key alone");
         round_trip(HubCall::DisconnectUpstash, json!({ "cmd": "disconnect_upstash" }));
         round_trip(
             HubCall::SetBoxAccess { access: BoxAccess { workflow: BoxPermission::Ask, ..BoxAccess::default() } },

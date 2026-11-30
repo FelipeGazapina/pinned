@@ -6906,12 +6906,16 @@ impl Connectors {
         self.key(GITHUB_KEY)
     }
 
-    /// Keeps the Box key and the Claude token, which the hub checked with Upstash first. The
-    /// tokens kept for named accounts stay.
+    /// Keeps the Box key, which the hub checked with Upstash first, and the Claude token when one is
+    /// given. Without one, a token kept before stays: a team connects the Box key alone, and its
+    /// boxes sign in with the token kept for its default account. The tokens kept for named
+    /// accounts stay.
     pub fn connect_upstash(&self, keys: &upstash::Keys) -> Result<upstash::Account, String> {
         self.storage.write_key(UPSTASH_KEY, &keys.api_key)?;
-        self.storage.write_key(CLAUDE_TOKEN, &keys.claude_token)?;
-        let account = keys.account();
+        if let Some(token) = &keys.claude_token {
+            self.storage.write_key(CLAUDE_TOKEN, token)?;
+        }
+        let account = upstash::Account { key_hint: upstash::hint(&keys.api_key), claude_hint: self.key(CLAUDE_TOKEN).as_deref().map(upstash::hint).unwrap_or_default() };
         let mut store = self.store.lock().unwrap();
         store.upstash = Some(account.clone());
         self.save(&store)?;
@@ -6927,11 +6931,6 @@ impl Connectors {
         }
         store.upstash = None;
         self.save(&store)
-    }
-
-    /// What the hub creates and boots boxes with. Never serialized, never sent to a client.
-    pub fn box_keys(&self) -> Option<upstash::Keys> {
-        Some(upstash::Keys { api_key: self.key(UPSTASH_KEY)?, claude_token: self.key(CLAUDE_TOKEN)? })
     }
 
     /// The Upstash Box API key alone: all that listing and deleting boxes needs, so a box ends
@@ -10495,30 +10494,37 @@ mod tests {
     #[test]
     fn upstash_keys_stay_in_storage_and_only_their_hints_reach_settings() {
         let (connectors, dir) = stored("upstash", vec![]);
-        assert!(connectors.box_keys().is_none());
+        assert!(connectors.box_api_key().is_none());
         let keys = upstash::Keys::parse("box_abcdA1b2", "sk-ant-oat01-zz9f3c").unwrap();
         assert_eq!(connectors.connect_upstash(&keys).unwrap(), upstash::Account { key_hint: "…A1b2".into(), claude_hint: "…9f3c".into() });
-        let kept = connectors.box_keys().unwrap();
-        assert_eq!((kept.api_key.as_str(), kept.claude_token.as_str()), ("box_abcdA1b2", "sk-ant-oat01-zz9f3c"));
+        assert_eq!(connectors.box_api_key().as_deref(), Some("box_abcdA1b2"));
+        assert_eq!(connectors.box_claude_token("claude").as_deref(), Some("sk-ant-oat01-zz9f3c"));
         let settings = serde_json::to_string(&connectors.get_settings()).unwrap();
         assert!(settings.contains("\"upstash\":{\"key_hint\":\"…A1b2\",\"claude_hint\":\"…9f3c\"}"), "{settings}");
         assert!(!settings.contains("box_abcd") && !settings.contains("sk-ant-oat01"), "{settings}");
         connectors.disconnect_upstash().unwrap();
-        assert!(connectors.box_keys().is_none());
+        assert!(connectors.box_api_key().is_none());
+        assert!(connectors.box_claude_token("claude").is_none());
         assert!(connectors.get_settings().upstash.is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn the_box_api_key_is_there_without_the_claude_token() {
-        let storage = MemStorage::default();
-        let connectors = Connectors::new(storage.clone(), "/bin/pinned".into());
-        assert!(connectors.box_api_key().is_none());
-        storage.write_key(UPSTASH_KEY, "box_fake0000").unwrap();
-        assert!(connectors.box_keys().is_none(), "booting a box needs the token too");
+    fn the_box_key_connects_alone_and_boxes_sign_in_with_the_token_kept_for_the_default_account() {
+        let connectors = Connectors::new(MemStorage::default(), "/bin/pinned".into());
+        let alone = upstash::Keys::parse("box_fake0000", "").unwrap();
+        assert_eq!(connectors.connect_upstash(&alone).unwrap(), upstash::Account { key_hint: "…0000".into(), claude_hint: String::new() });
         assert_eq!(connectors.box_api_key().as_deref(), Some("box_fake0000"));
-        storage.write_key(CLAUDE_TOKEN, "sk-ant-oat01-fake0000").unwrap();
-        assert_eq!(connectors.box_keys().unwrap().api_key, "box_fake0000");
+        assert_eq!(connectors.box_claude_token("claude"), None, "no token is made up");
+        connectors.set_box_claude_token("claude", "sk-ant-oat01-team1111").unwrap();
+        assert_eq!(connectors.box_claude_token("claude").as_deref(), Some("sk-ant-oat01-team1111"));
+        let rekeyed = upstash::Keys::parse("box_fake9999", "").unwrap();
+        connectors.connect_upstash(&rekeyed).unwrap();
+        assert_eq!(connectors.box_claude_token("claude").as_deref(), Some("sk-ant-oat01-team1111"), "a new Box key keeps the token");
+        connectors.set_box_claude_token("bloom", "sk-ant-oat01-bb11").unwrap();
+        connectors.connect_upstash(&upstash::Keys::parse("box_fake9999", "sk-ant-oat01-conn2222").unwrap()).unwrap();
+        assert_eq!(connectors.get_settings().upstash.unwrap().claude_hint, "…2222");
+        assert_eq!(connectors.box_claude_token("bloom").as_deref(), Some("sk-ant-oat01-bb11"));
     }
 
     #[test]

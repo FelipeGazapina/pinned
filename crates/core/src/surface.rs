@@ -1486,7 +1486,7 @@ mod tests {
         let both = with_entered(upstash, &json!({}), &typed(&[("key", "box_k"), ("claude_token", "sk-ant-oat01-x")])).unwrap();
         assert_eq!(both, json!({ "key": "box_k", "claude_token": "sk-ant-oat01-x" }));
         assert!(matches!(parse(upstash, &both), Ok(Parsed::Hub(HubCall::ConnectUpstash { .. }))));
-        assert_eq!(with_entered(upstash, &json!({}), &typed(&[("key", "box_k")])), Err("connect_upstash needs claude_token, which the user types in the app".into()));
+        assert_eq!(with_entered(upstash, &json!({}), &typed(&[("key", "box_k")])), Ok(json!({ "key": "box_k" })), "the Box key alone keeps the Claude token kept before");
         assert_eq!(with_entered(upstash, &json!({}), &typed(&[("key", " "), ("claude_token", "t")])), Err("connect_upstash needs key, which the user types in the app".into()));
         assert_eq!(with_entered(upstash, &json!({}), &typed(&[("key", "k"), ("claude_token", "t"), ("name", "x")])), Err("connect_upstash does not take name".into()));
         assert_eq!(with_entered(find("remove_machine").unwrap(), &json!({ "id": "m1" }), &typed(&[("key", "k")])), Err("remove_machine takes nothing typed in the app".into()));

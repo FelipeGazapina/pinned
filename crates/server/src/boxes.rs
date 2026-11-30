@@ -15,7 +15,7 @@ use pinned_core::delegate::{BoxTarget, Delegator, DelegatorKind, Origin, RemoteE
 use pinned_core::surface::ActorRole;
 use pinned_core::global_orchestrator::BusyPolicy;
 use serde::{Deserialize, Serialize};
-use pinned_core::upstash::{self, BoxId, BoxUsage, Exec, Keys, Listed, NewBox, PinnedBox, PinnedCount, StuckBox};
+use pinned_core::upstash::{self, BoxId, BoxUsage, Exec, Listed, NewBox, PinnedBox, PinnedCount, StuckBox};
 use pinned_core::wire::{BoxStatus, Call, ProjectView, RunSpec, TabView, box_usd_per_hour};
 use pinned_core::github;
 use pinned_core::machine;
@@ -1096,13 +1096,13 @@ pub async fn stuck_boxes(hub: &Hub, account: &Arc<Account>) -> Result<Vec<StuckB
 /// delegated tasks used this UTC month. The key stays here: an error that names it is scrubbed.
 pub async fn usage(hub: &Hub, account: &Arc<Account>) -> Result<BoxUsage, String> {
     let stuck = stuck_boxes(hub, account).await?;
-    let Some(keys) = hub.connectors(account).await?.box_keys() else {
+    let Some(key) = hub.connectors(account).await?.box_api_key() else {
         return Ok(BoxUsage { stuck, ..BoxUsage::default() });
     };
     let since = upstash::month_start(unix_millis() / 1000);
     let (box_ms, tasks) = hub.db.box_ms_since(account.id, since * 1000).await?;
     let mut usage = BoxUsage { connected: true, pinned: PinnedCount { box_hours: box_ms as f64 / 3_600_000.0, tasks, since }, stuck, ..BoxUsage::default() };
-    match upstash::list_all(&keys.api_key).await {
+    match upstash::list_all(&key).await {
         Ok(listed) => {
             let (mut boxes, totals) = upstash::usage_boxes(&listed, since);
             let opened = hub.db.opened_boxes(account.id).await?;
@@ -1113,7 +1113,7 @@ pub async fn usage(hub: &Hub, account: &Arc<Account>) -> Result<BoxUsage, String
             }
             (usage.boxes, usage.upstash) = (boxes, totals);
         }
-        Err(e) => usage.error = Some(format!("Upstash did not answer: {}", e.replace(&keys.api_key, "…"))),
+        Err(e) => usage.error = Some(format!("Upstash did not answer: {}", e.replace(&key, "…"))),
     }
     Ok(usage)
 }
@@ -1201,8 +1201,8 @@ pub fn start_script(login: &str, repo: Option<&str>) -> String {
 /// `leaves`, `PINNED_BOX=1`, which tells the node it runs in a box and may exit for good once the hub
 /// has refused it for 15 minutes. A team's box also gets `PINNED_TEAM_BOX=1`, which turns on
 /// `pinned call` and the hook that asks the team before a step only people may approve.
-fn box_env(keys: &Keys, github: Option<&str>, leaves: bool, team: bool) -> String {
-    let mut env = format!("CLAUDE_CODE_OAUTH_TOKEN='{}'\n", quoted(&keys.claude_token));
+fn box_env(claude_token: &str, github: Option<&str>, leaves: bool, team: bool) -> String {
+    let mut env = format!("CLAUDE_CODE_OAUTH_TOKEN='{}'\n", quoted(claude_token));
     if let Some(token) = github {
         env += &format!("GH_TOKEN='{}'\n", quoted(token));
     }
@@ -1361,7 +1361,7 @@ impl Boxes {
     /// The box signs in as the account the workflow names, else as its project's.
     pub async fn open(&self, hub: &Hub, account: &Arc<Account>, mut run: Run, step: BoxStep) -> Result<Placement, String> {
         let connectors = hub.connectors(account).await?;
-        let keys = connectors.box_keys().ok_or(NOT_CONNECTED)?;
+        let key = connectors.box_api_key().ok_or(NOT_CONNECTED)?;
         let permission = match connectors.box_access().workflow {
             // A team's runs never share a machine, whatever an older hub stored.
             BoxPermission::Fixed { .. } if account.team => BoxPermission::Fresh,
@@ -1397,9 +1397,9 @@ impl Boxes {
             BoxPermission::Off | BoxPermission::Fresh | BoxPermission::Fixed { .. } => {}
         }
         if matches!(permission, BoxPermission::Fixed { .. }) {
-            return self.open_fixed(hub, account, &connectors, run, step, &keys).await;
+            return self.open_fixed(hub, account, &connectors, run, step, &key).await;
         }
-        self.open_new(hub, account, run, step, &keys, None, false).await
+        self.open_new(hub, account, run, step, &key, None, false).await
     }
 
     /// An interactive session on a new box cloning `repo`. The client polls `box_status` until it
@@ -1409,7 +1409,7 @@ impl Boxes {
     /// Its ask is a question on the Upstash card for that session, which only the user answers.
     pub async fn open_session(&self, hub: &Arc<Hub>, account: &Arc<Account>, repo: String, size: Option<BoxSize>, budget_usd: Option<f64>, opener: Option<Opener>) -> Result<BoxStatus, String> {
         let connectors = hub.connectors(account).await?;
-        let keys = connectors.box_keys().ok_or(NOT_CONNECTED)?;
+        let key = connectors.box_api_key().ok_or(NOT_CONNECTED)?;
         let permission = connectors.box_access().session;
         if permission == BoxPermission::Off {
             return Err("Upstash Box is off for sessions: choose a box permission in Connectors settings".into());
@@ -1462,11 +1462,11 @@ impl Boxes {
             Some(opener) => drop(self.reserve_agent(hub, account, &fresh, Some(opener)).await?),
             None => drop(hub.db.reserve_box(&fresh).await?),
         }
-        let (hub, account, keys) = (hub.clone(), account.clone(), keys.clone());
+        let (hub, account, key) = (hub.clone(), account.clone(), key.clone());
         let row = fresh.clone();
         tokio::spawn(async move {
             let Some(_driving) = hub.boxes.drive_guard(row.account, &row.id) else { return };
-            if let Err(e) = hub.boxes.drive(&hub, &account, row.clone(), &row.spec, &keys).await {
+            if let Err(e) = hub.boxes.drive(&hub, &account, row.clone(), &row.spec, &key).await {
                 eprintln!("pinned-server: could not boot interactive box {}: {e}", row.id);
             }
         });
@@ -1480,7 +1480,7 @@ impl Boxes {
     /// the one `origin`'s tab runs under.
     pub async fn open_delegate(&self, hub: &Arc<Hub>, account: &Arc<Account>, origin: Origin, mut request: Request, repo: Option<String>, boxed: BoxTarget) -> Result<serde_json::Value, String> {
         let connectors = hub.connectors(account).await?;
-        let keys = connectors.box_keys().ok_or(NOT_CONNECTED)?;
+        let key = connectors.box_api_key().ok_or(NOT_CONNECTED)?;
         // The row's subject names the origin task, so a repeat of a start finds the box that start
         // made, with no box key, cap or account checks to pass a second time.
         let subject = Subject::LinearIssue { issue: format!("task {}/{}", origin.machine, origin.task) };
@@ -1513,7 +1513,7 @@ impl Boxes {
         let budget_usd = box_budget(hub, account, Some(&repo), None).await?;
         let spec = RunSpec { folder: String::new(), repo: Some(repo), args: vec!["--name".into(), request.title.clone()], env: vec![], token: None, account: None, budget_usd };
         let work = BoxWork::Delegate { origin, request: Box::new(request), claude: Some(claude) };
-        let row = self.reserve_work(hub, account, DELEGATE_CONNECTOR, subject, spec, boxed.size, work, &keys).await?;
+        let row = self.reserve_work(hub, account, DELEGATE_CONNECTOR, subject, spec, boxed.size, work, &key).await?;
         Ok(started_box(&row))
     }
 
@@ -1523,7 +1523,7 @@ impl Boxes {
     #[allow(clippy::too_many_arguments)]
     pub async fn open_captain(&self, hub: &Arc<Hub>, account: &Arc<Account>, request_id: String, repo: &str, size: Option<BoxSize>, text: String, sender: String, busy: Option<BusyPolicy>) -> Result<serde_json::Value, String> {
         let connectors = hub.connectors(account).await?;
-        let keys = connectors.box_keys().ok_or(NOT_CONNECTED)?;
+        let key = connectors.box_api_key().ok_or(NOT_CONNECTED)?;
         let repo = origin_repo(repo).ok_or("a box clones a GitHub repository, and this project's origin is none")?;
         let subject = Subject::LinearIssue { issue: format!("the Captain of {repo}") };
         let existing = hub.db.box_for(account.id, CAPTAIN_CONNECTOR, &subject).await?;
@@ -1549,7 +1549,7 @@ impl Boxes {
         let name = machine::repo_name(&repo).unwrap_or("repo").to_owned();
         let budget_usd = box_budget(hub, account, Some(&repo), None).await?;
         let spec = RunSpec { folder: String::new(), repo: Some(repo), args: vec!["--name".into(), format!("Captain {name}")], env: vec![], token: None, account: Some(signs_in), budget_usd };
-        let row = self.reserve_work(hub, account, CAPTAIN_CONNECTOR, subject, spec, size, work, &keys).await?;
+        let row = self.reserve_work(hub, account, CAPTAIN_CONNECTOR, subject, spec, size, work, &key).await?;
         Ok(serde_json::json!({ "outcome": "iniciado", "machine": row.machine.to_string(), "machineName": machine_name(&row.spec), "box": row.id }))
     }
 
@@ -1557,7 +1557,7 @@ impl Boxes {
     /// size of `spec`'s repo. A row the subject already has is answered as it is, so a repeat
     /// opens nothing.
     #[allow(clippy::too_many_arguments)]
-    async fn reserve_work(&self, hub: &Arc<Hub>, account: &Arc<Account>, connector: &str, subject: Subject, spec: RunSpec, size: Option<BoxSize>, work: BoxWork, keys: &Keys) -> Result<BoxRow, String> {
+    async fn reserve_work(&self, hub: &Arc<Hub>, account: &Arc<Account>, connector: &str, subject: Subject, spec: RunSpec, size: Option<BoxSize>, work: BoxWork, key: &str) -> Result<BoxRow, String> {
         let size = box_size(hub, account, spec.repo.as_deref(), size).await?.size();
         let fresh = BoxRow { id: new_row_id(), account: account.id, machine: Uuid::new_v4(), upstash: None, connector: connector.into(), subject, spec, size, phase: Phase::Creating, age: Duration::ZERO, work };
         if self.drive_guard(account.id, &fresh.id).is_none() {
@@ -1567,11 +1567,11 @@ impl Boxes {
         if !written {
             return Ok(row);
         }
-        let (hub, account, keys) = (hub.clone(), account.clone(), keys.clone());
+        let (hub, account, key) = (hub.clone(), account.clone(), key.to_owned());
         let booting = row.clone();
         tokio::spawn(async move {
             let Some(_driving) = hub.boxes.drive_guard(booting.account, &booting.id) else { return };
-            if let Err(e) = hub.boxes.drive(&hub, &account, booting.clone(), &booting.spec, &keys).await {
+            if let Err(e) = hub.boxes.drive(&hub, &account, booting.clone(), &booting.spec, &key).await {
                 eprintln!("pinned-server: could not boot box {} for {}: {e}", booting.id, booting.connector);
             }
         });
@@ -1612,16 +1612,16 @@ impl Boxes {
         connectors: &pinned_core::connectors::Connectors,
         run: Run,
         step: BoxStep,
-        keys: &Keys,
+        key: &str,
     ) -> Result<Placement, String> {
         let proposed = new_row_id();
         let driving = self.drive_guard(account.id, &proposed);
         match connectors.claim_fixed_row(&proposed)? {
             FixedClaim::Use(existing) => {
                 drop(driving);
-                self.reuse_fixed(hub, account, connectors, &existing, run, step, keys).await
+                self.reuse_fixed(hub, account, connectors, &existing, run, step, key).await
             }
-            FixedClaim::Create => self.open_new(hub, account, run, step, keys, Some(proposed), driving.is_some()).await,
+            FixedClaim::Create => self.open_new(hub, account, run, step, key, Some(proposed), driving.is_some()).await,
         }
     }
 
@@ -1633,7 +1633,7 @@ impl Boxes {
         id: &str,
         run: Run,
         step: BoxStep,
-        keys: &Keys,
+        key: &str,
     ) -> Result<Placement, String> {
         let Some(_driving) = self.drive_guard(account.id, id) else {
             return Err("Upstash Box: its box is still booting; the next check tries again".into());
@@ -1644,10 +1644,10 @@ impl Boxes {
                 let proposed = new_row_id();
                 let driving = self.drive_guard(account.id, &proposed);
                 match connectors.retake_fixed_row(id, &proposed)? {
-                    FixedClaim::Create => self.open_new(hub, account, run, step, keys, Some(proposed), driving.is_some()).await,
+                    FixedClaim::Create => self.open_new(hub, account, run, step, key, Some(proposed), driving.is_some()).await,
                     FixedClaim::Use(other) => {
                         drop(driving);
-                        Box::pin(self.reuse_fixed(hub, account, connectors, &other, run, step, keys)).await
+                        Box::pin(self.reuse_fixed(hub, account, connectors, &other, run, step, key)).await
                     }
                 }
             }
@@ -1676,7 +1676,7 @@ impl Boxes {
         account: &Arc<Account>,
         run: Run,
         step: BoxStep,
-        keys: &Keys,
+        key: &str,
         claimed: Option<String>,
         already_guarded: bool,
     ) -> Result<Placement, String> {
@@ -1748,7 +1748,7 @@ impl Boxes {
             return Err("Upstash Box: its box is still booting; the next check tries again".into());
         }
         // The run asked for now, which may carry newer thread messages than the one the row was made with.
-        self.drive(hub, account, row, &spec, keys).await.map_err(|e| format!("Upstash Box: {e}"))
+        self.drive(hub, account, row, &spec, key).await.map_err(|e| format!("Upstash Box: {e}"))
     }
 
     async fn give_back(&self, hub: &Hub, account: &Arc<Account>, id: Option<&str>) {
@@ -1834,7 +1834,7 @@ impl Boxes {
     /// Brings the row to running: its box's node online within `boot_wait`, then `spec` answered
     /// by it within `RUN_WAIT`, which leaves a slow clone its time. A row another hub process moved
     /// is left to that process.
-    async fn drive(&self, hub: &Hub, account: &Arc<Account>, row: BoxRow, spec: &RunSpec, keys: &Keys) -> Result<Placement, String> {
+    async fn drive(&self, hub: &Hub, account: &Arc<Account>, row: BoxRow, spec: &RunSpec, key: &str) -> Result<Placement, String> {
         if row.phase == Phase::Running {
             return self.dispatch(hub, account, &row, spec).await;
         }
@@ -1844,7 +1844,7 @@ impl Boxes {
         } else {
             // A row resumed after a restart keeps some time, since its age counts the hub's downtime.
             let left = self.policy.boot_wait.saturating_sub(row.age).max(self.policy.boot_wait / 2);
-            match tokio::time::timeout(left, self.boot(hub, account, &row, keys)).await {
+            match tokio::time::timeout(left, self.boot(hub, account, &row, key)).await {
                 Ok(booted) => booted,
                 Err(_) => Err(format!("the box did not connect within {}", pinned_core::delegate::wait_span(self.policy.boot_wait))),
             }
@@ -1881,7 +1881,7 @@ impl Boxes {
                         }
                     }
                     self.record_agent_box(hub, account, &row).await;
-                    if let Err(e) = self.end(hub, account, &row.remains(), Some(&keys.api_key)).await {
+                    if let Err(e) = self.end(hub, account, &row.remains(), Some(key)).await {
                         eprintln!("pinned-server: could not delete box {}: {e}", row.id);
                     }
                     break;
@@ -1893,8 +1893,7 @@ impl Boxes {
 
     /// Creating → booting, until the box's node is online. Each step checks what is done already:
     /// the box, by the row or by its label; the node, by whether it is online.
-    async fn boot(&self, hub: &Hub, account: &Arc<Account>, row: &BoxRow, keys: &Keys) -> Result<Boot, String> {
-        let key = keys.api_key.as_str();
+    async fn boot(&self, hub: &Hub, account: &Arc<Account>, row: &BoxRow, key: &str) -> Result<Boot, String> {
         let mut upstash = row.upstash.clone();
         if row.phase == Phase::Creating {
             let (id, made) = match upstash {
@@ -1920,7 +1919,7 @@ impl Boxes {
         let id = upstash.ok_or_else(|| format!("box {} is booting without a box", row.id))?;
         let machine = row.machine.to_string();
         if !account.is_online(&machine) {
-            self.boot_node(hub, account, row, &id, keys).await?;
+            self.boot_node(hub, account, row, &id, key).await?;
             while !account.is_online(&machine) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -1930,8 +1929,7 @@ impl Boxes {
 
     /// Gives the box's machine a fresh token, writes what its node signs in and runs with, and
     /// runs the bootstrap, which starts the node.
-    async fn boot_node(&self, hub: &Hub, account: &Arc<Account>, row: &BoxRow, id: &BoxId, keys: &Keys) -> Result<(), String> {
-        let key = keys.api_key.as_str();
+    async fn boot_node(&self, hub: &Hub, account: &Arc<Account>, row: &BoxRow, id: &BoxId, key: &str) -> Result<(), String> {
         let connectors = hub.connectors(account).await?;
         let token = hub.db.put_machine(row.machine, account.id, &machine_name(&row.spec), "linux").await?;
         hub.push_machines(account).await;
@@ -1951,10 +1949,9 @@ impl Boxes {
         self.api.write(key, id, &format!("{DIR}/account.json"), serde_json::to_string_pretty(&creds).unwrap()).await?;
         let signs_in = row.signs_in_as();
         let claude_token = connectors.box_claude_token(&signs_in).ok_or_else(|| format!("No Claude token is kept for {signs_in}: {ADD_TOKEN}."))?;
-        let keys = Keys { api_key: keys.api_key.clone(), claude_token };
         let leaves = leaves_when_refused(&connectors.box_access(), &row.id);
         let team = crate::teams::db::is_team(&hub.db, account.id).await?;
-        self.api.write(key, id, &format!("{DIR}/box.env"), box_env(&keys, connectors.github_token().as_deref(), leaves, team)).await?;
+        self.api.write(key, id, &format!("{DIR}/box.env"), box_env(&claude_token, connectors.github_token().as_deref(), leaves, team)).await?;
         self.api.write(key, id, &format!("{DIR}/start.sh"), start_script(&login, row.spec.repo.as_deref())).await?;
         let exec = self.api.exec(key, id, bootstrap_script(&hub.public_url)).await?;
         if exec.exit_code != 0 {
@@ -2274,8 +2271,7 @@ impl Boxes {
 
     async fn reap_once(&self, hub: &Arc<Hub>, account: &Arc<Account>) -> Result<(), String> {
         let connectors = hub.connectors(account).await?;
-        // Only a box's boot needs both keys. Listing and deleting need the Box API key alone.
-        let keys = connectors.box_keys();
+        // Listing and deleting need the Box API key alone; a boot reads the Claude token it signs in with.
         let key = connectors.box_api_key();
         let due = self.swept.lock().unwrap().get(&account.id).is_none_or(|at| at.elapsed() >= self.policy.sweep);
         // Listed before the rows are read, so every box listed has its row among them.
@@ -2319,12 +2315,12 @@ impl Boxes {
                 continue;
             }
             let ended = match &row.phase {
-                Phase::Creating | Phase::Booting => match &keys {
-                    Some(keys) => {
-                        let (hub, account, keys) = (hub.clone(), account.clone(), keys.clone());
+                Phase::Creating | Phase::Booting => match &key {
+                    Some(key) => {
+                        let (hub, account, key) = (hub.clone(), account.clone(), key.clone());
                         tokio::spawn(async move {
                             let Some(_driving) = hub.boxes.drive_guard(row.account, &row.id) else { return };
-                            if let Err(e) = hub.boxes.drive(&hub, &account, row.clone(), &row.spec, &keys).await {
+                            if let Err(e) = hub.boxes.drive(&hub, &account, row.clone(), &row.spec, &key).await {
                                 eprintln!("pinned-server: could not finish booting a box of account {}: {e}", account.id);
                             }
                         });
@@ -3313,7 +3309,7 @@ mod tests {
 
     #[test]
     fn the_scripts_a_box_runs_carry_no_secret() {
-        let keys = Keys { api_key: "box_SECRETKEY".into(), claude_token: "sk-ant-oat01-SECRETCLAUDE".into() };
+        let token = "sk-ant-oat01-SECRETCLAUDE";
         let scripts = [bootstrap_script("https://hub.example"), start_script("felipe", Some("acme/app"))];
         for script in &scripts {
             for secret in ["box_SECRETKEY", "SECRETCLAUDE", "ghp_SECRETGITHUB", "machine-token"] {
@@ -3326,7 +3322,7 @@ mod tests {
         assert!(scripts[1].contains(r#"const clones = ["app"].map"#), "{}", scripts[1]);
         assert!(start_script("felipe", None).contains("const clones = [].map"));
         assert_eq!(
-            box_env(&keys, Some("ghp_SECRETGITHUB"), true, false),
+            box_env(token, Some("ghp_SECRETGITHUB"), true, false),
             "CLAUDE_CODE_OAUTH_TOKEN='sk-ant-oat01-SECRETCLAUDE'\nGH_TOKEN='ghp_SECRETGITHUB'\nPINNED_BOX=1\n"
         );
         assert_eq!(start_script("o'brien", None).lines().find(|l| l.contains("user.name")), Some("git config --global user.name 'o'\\''brien'"));
@@ -3334,9 +3330,9 @@ mod tests {
 
     #[test]
     fn a_box_env_tells_its_node_it_runs_in_a_box() {
-        let keys = Keys { api_key: "box_SECRETKEY".into(), claude_token: "sk-ant-oat01-SECRETCLAUDE".into() };
+        let token = "sk-ant-oat01-SECRETCLAUDE";
         for github in [None, Some("ghp_SECRETGITHUB")] {
-            let env = box_env(&keys, github, true, false);
+            let env = box_env(token, github, true, false);
             assert!(env.lines().any(|line| line == "PINNED_BOX=1"), "{env}");
             assert!(!env.contains("box_SECRETKEY"), "{env}");
         }
@@ -3344,15 +3340,15 @@ mod tests {
 
     #[test]
     fn a_teams_box_env_sets_pinned_team_box_and_a_persons_does_not() {
-        let keys = Keys { api_key: "box_SECRETKEY".into(), claude_token: "sk-ant-oat01-SECRETCLAUDE".into() };
+        let token = "sk-ant-oat01-SECRETCLAUDE";
         for leaves in [true, false] {
-            let team = box_env(&keys, Some("ghp_SECRETGITHUB"), leaves, true);
+            let team = box_env(token, Some("ghp_SECRETGITHUB"), leaves, true);
             assert!(team.lines().any(|line| line == "PINNED_TEAM_BOX=1"), "{team}");
             assert!(team.lines().any(|line| line.starts_with("CLAUDE_CODE_OAUTH_TOKEN=")), "{team}");
-            let person = box_env(&keys, Some("ghp_SECRETGITHUB"), leaves, false);
+            let person = box_env(token, Some("ghp_SECRETGITHUB"), leaves, false);
             assert!(!person.contains("PINNED_TEAM_BOX"), "{person}");
         }
-        assert_eq!(box_env(&keys, None, true, true), "CLAUDE_CODE_OAUTH_TOKEN='sk-ant-oat01-SECRETCLAUDE'\nPINNED_BOX=1\nPINNED_TEAM_BOX=1\n");
+        assert_eq!(box_env(token, None, true, true), "CLAUDE_CODE_OAUTH_TOKEN='sk-ant-oat01-SECRETCLAUDE'\nPINNED_BOX=1\nPINNED_TEAM_BOX=1\n");
         assert_eq!(pinned_core::team_call::TEAM_BOX_ENV, "PINNED_TEAM_BOX");
     }
 
@@ -3362,13 +3358,13 @@ mod tests {
 
     #[test]
     fn a_fixed_box_env_does_not_mark_its_node_to_leave_and_a_fresh_box_env_does() {
-        let keys = Keys { api_key: "fake-api-key".into(), claude_token: "fake-claude-token".into() };
+        let token = "fake-claude-token";
         let access = fixed_access("fixed-row");
-        let fixed = box_env(&keys, None, leaves_when_refused(&access, "fixed-row"), false);
+        let fixed = box_env(token, None, leaves_when_refused(&access, "fixed-row"), false);
         assert!(!fixed.contains("PINNED_BOX"), "{fixed}");
         assert!(fixed.lines().any(|line| line.starts_with("CLAUDE_CODE_OAUTH_TOKEN=")), "{fixed}");
         for (access, row) in [(&access, "fresh-row"), (&BoxAccess::default(), "fresh-row")] {
-            let fresh = box_env(&keys, None, leaves_when_refused(access, row), false);
+            let fresh = box_env(token, None, leaves_when_refused(access, row), false);
             assert!(fresh.lines().any(|line| line == "PINNED_BOX=1"), "{fresh}");
         }
     }
@@ -3386,8 +3382,8 @@ mod tests {
     #[cfg(unix)]
     impl StartRun {
         fn new() -> StartRun {
-            let keys = Keys { api_key: "fake-api-key".into(), claude_token: "fake-claude-token".into() };
-            StartRun::with_env(box_env(&keys, None, true, false))
+            let token = "fake-claude-token";
+            StartRun::with_env(box_env(token, None, true, false))
         }
 
         /// As `new`, with `env` as the box's `box.env`.
@@ -3469,8 +3465,8 @@ mod tests {
     /// returns whether the node left, how many times it ended its sessions, and whether it is paired.
     #[cfg(target_os = "linux")]
     async fn refused_for_an_hour(access: &BoxAccess, row: &str) -> (bool, usize, bool) {
-        let keys = Keys { api_key: "fake-api-key".into(), claude_token: "fake-claude-token".into() };
-        let run = StartRun::with_env(box_env(&keys, None, leaves_when_refused(access, row), false));
+        let token = "fake-claude-token";
+        let run = StartRun::with_env(box_env(token, None, leaves_when_refused(access, row), false));
         pair_fake(&run.dir);
         let seen = run.start().expect("the start script did not launch the node");
         let refused = tokio::time::sleep(pinned_core::link::BOX_REFUSED_FOR + Duration::from_secs(30));

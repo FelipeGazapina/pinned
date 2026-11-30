@@ -37,32 +37,31 @@ pub fn claude_token(token: &str) -> Result<String, String> {
     Ok(token.to_owned())
 }
 
-/// What the hub creates and boots boxes with. Never serialized.
+/// What the user connects Upstash Box with: the Box key, and maybe the Claude token the account's
+/// default boxes sign in with. A team's form asks the Box key alone: its boxes sign in with the
+/// token kept for its default account (`Connectors::box_claude_token`). Never serialized.
 #[derive(Clone)]
 pub struct Keys {
     pub api_key: String,
-    pub claude_token: String,
+    pub claude_token: Option<String>,
 }
 
 impl Keys {
-    /// Both keys trimmed, once their form is right: a Box key, not the account's Management key,
-    /// and a `claude setup-token` token. Only Upstash can tell whether the Box key works.
+    /// Both trimmed, once their form is right: a Box key, not the account's Management key, and a
+    /// `claude setup-token` token when one is given. Only Upstash can tell whether the Box key works.
     pub fn parse(api_key: &str, claude_token: &str) -> Result<Keys, String> {
         let (api_key, claude_token) = (api_key.trim(), claude_token.trim());
         if !api_key.starts_with(KEY_PREFIX) {
             return Err(format!("an Upstash Box key starts with {KEY_PREFIX}: create one in the Box tab of console.upstash.com"));
         }
-        Ok(Keys { api_key: api_key.to_owned(), claude_token: self::claude_token(claude_token)? })
-    }
-
-    pub fn account(&self) -> Account {
-        Account { key_hint: hint(&self.api_key), claude_hint: hint(&self.claude_token) }
+        let claude_token = (!claude_token.is_empty()).then(|| self::claude_token(claude_token)).transpose()?;
+        Ok(Keys { api_key: api_key.to_owned(), claude_token })
     }
 }
 
 impl std::fmt::Debug for Keys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Keys").field("api_key", &hint(&self.api_key)).field("claude_token", &hint(&self.claude_token)).finish()
+        f.debug_struct("Keys").field("api_key", &hint(&self.api_key)).field("claude_token", &self.claude_token.as_deref().map(hint)).finish()
     }
 }
 
@@ -754,12 +753,13 @@ mod tests {
     }
 
     #[test]
-    fn keys_need_a_box_key_and_a_setup_token() {
+    fn keys_need_a_box_key_and_take_a_setup_token_when_one_is_given() {
         assert_eq!(Keys::parse("9b2c5a1e-uuid", "sk-ant-oat01-x").err().unwrap(), "an Upstash Box key starts with box_: create one in the Box tab of console.upstash.com");
         assert_eq!(Keys::parse("box_k", "sk-ant-api03-x").err().unwrap(), "a Claude token from `claude setup-token` starts with sk-ant-oat01-");
         let keys = Keys::parse(" box_abcdA1b2 ", " sk-ant-oat01-zz9f3c\n").unwrap();
-        assert_eq!((keys.api_key.as_str(), keys.claude_token.as_str()), ("box_abcdA1b2", "sk-ant-oat01-zz9f3c"));
-        assert_eq!(keys.account(), Account { key_hint: "…A1b2".into(), claude_hint: "…9f3c".into() });
+        assert_eq!((keys.api_key.as_str(), keys.claude_token.as_deref()), ("box_abcdA1b2", Some("sk-ant-oat01-zz9f3c")));
+        let alone = Keys::parse("box_abcdA1b2", " ").unwrap();
+        assert_eq!((alone.api_key.as_str(), alone.claude_token), ("box_abcdA1b2", None), "a team connects the Box key alone");
     }
 
     #[test]

@@ -89,8 +89,8 @@ pub fn team_name(name: &str) -> Result<&str, String> {
     Ok(name)
 }
 
-/// Which of the team account's keys are set: Upstash, a Claude token for boxes (the Upstash one
-/// or a named one), GitHub, Slack, Linear. Never a value.
+/// Which of the team account's keys are set: Upstash, the Claude token its boxes sign in with (the
+/// one kept for its default account), GitHub, Slack, Linear. Never a value.
 pub async fn credential(hub: &Arc<Hub>, team: &Account) -> Result<CredentialState, String> {
     Ok(credential_in(&hub.connectors(team).await?.get_settings()))
 }
@@ -99,7 +99,7 @@ pub async fn credential(hub: &Arc<Hub>, team: &Account) -> Result<CredentialStat
 pub fn credential_in(settings: &pinned_core::connectors::Settings) -> CredentialState {
     CredentialState {
         upstash: settings.upstash.is_some(),
-        claude: settings.upstash.as_ref().is_some_and(|u| !u.claude_hint.is_empty()) || !settings.box_claude_tokens.is_empty(),
+        claude: settings.upstash.as_ref().is_some_and(|u| !u.claude_hint.is_empty()) || settings.box_claude_tokens.contains_key(pinned_core::accounts::DEFAULT),
         github: settings.github.is_some(),
         slack: settings.slack.is_some() || !settings.slack_bots.is_empty(),
         linear: settings.linear.is_some(),
