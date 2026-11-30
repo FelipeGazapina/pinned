@@ -2541,6 +2541,11 @@ impl Machine {
                 return Ok(id.clone());
             }
         }
+        // A new run waits for memory as a worker does: refused, the hub's next machine takes it,
+        // and when none does the workflow's next check tries it again.
+        if let Some(short) = self.memory_short() {
+            return Err(short);
+        }
         let id = self.open_run(run)?;
         // A run that can't start is refused whole, so the hub's next machine takes it and no idle tab stays behind here.
         if let Err(e) = self.start_claude(&id, UNWATCHED.0, UNWATCHED.1) {
@@ -3940,16 +3945,24 @@ impl Machine {
     }
 
     /// This machine's id and name on the hub, each its hostname until the hub's hello.
-    /// Why this machine starts no worker or Captain now: it has less memory free than Keep memory
-    /// free holds back, by the account's tastes as last kept on disk. Workers at once counts each
-    /// project on its own, so this is what holds the machine as a whole.
+    /// Why this machine starts no worker, Captain or workflow run now: it has less memory free than
+    /// Keep memory free holds back, by the account's tastes as last kept on disk, once the sessions
+    /// that are still warming up take theirs. Workers at once counts each project on its own, so
+    /// this is what holds the machine as a whole.
     fn memory_short(&self) -> Option<String> {
         let (_, name) = self.machine_ids();
         let percent = self.local_tastes().keep_free_memory;
         let load = crate::load::sample(&home());
+        let warming = self.warming_sessions();
         // The process table is read only once memory is short, to say how much of it is pinned's.
-        crate::load::memory_short(&name, &load, None, percent)?;
-        crate::load::memory_short(&name, &load, crate::load::pinned_mb(), percent)
+        crate::load::memory_short(&name, &load, None, percent, warming)?;
+        crate::load::memory_short(&name, &load, crate::load::pinned_mb(), percent, warming)
+    }
+
+    /// How many sessions here started within `load::WARMING`, whose memory may not show yet.
+    fn warming_sessions(&self) -> usize {
+        let warm = |started: SystemTime| started.elapsed().is_ok_and(|age| age < crate::load::WARMING);
+        self.tabs.lock().unwrap().values().filter(|t| t.session.is_some() && t.started.is_some_and(warm)).count()
     }
 
     fn machine_ids(&self) -> (String, String) {
@@ -9245,6 +9258,27 @@ pub(crate) mod tests {
         let _ = started(&claude, &looked);
         m.call(Call::Wake { tab: looked.clone(), cols: 80, rows: 24 }).unwrap();
         assert_eq!(started(&claude, &looked)[4..], ["--resume", "looked"], "it starts on its conversation again");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_sessions_started_within_the_warming_window_count_as_warming() {
+        let dir = temp("warming");
+        let app = dir.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let claude = typed_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), ..launch() }, None, None, |_| {});
+        let fresh = m.add_tab(app.clone(), m.account_for(None, &app).unwrap(), vec![], vec![], false, None);
+        let old = m.add_tab(app.clone(), m.account_for(None, &app).unwrap(), vec![], vec![], false, None);
+        let idle = m.add_tab(app.clone(), m.account_for(None, &app).unwrap(), vec![], vec![], false, None);
+        assert_eq!(m.warming_sessions(), 0, "a tab with no session is not warming");
+        m.start_claude(&fresh, 80, 24).unwrap();
+        m.start_claude(&old, 80, 24).unwrap();
+        assert_eq!(m.warming_sessions(), 2);
+        m.tab(&old, |t| t.started = Some(SystemTime::now() - crate::load::WARMING - Duration::from_secs(1))).unwrap();
+        assert_eq!(m.warming_sessions(), 1, "a session past the window shows its own memory");
+        assert!(m.tab(&idle, |t| t.session.is_none()).unwrap(), "{idle} was never started");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -178,19 +178,37 @@ pub fn reserve_mb(total_mb: u64, percent: u32) -> Option<u64> {
     (percent > 0).then(|| (total_mb * u64::from(percent) / 100).max(crate::placement::MIN_MEMORY_MB))
 }
 
-/// Why the machine named `name` starts no worker or Captain now: it has less memory free than
-/// Keep memory free, `percent` of it, holds back. `pinned_mb` is what pinned and its sessions
-/// hold, which the answer names. None when it has enough, or when it can't read its memory.
-pub fn memory_short(name: &str, load: &Load, pinned_mb: Option<u64>, percent: u32) -> Option<String> {
+/// What a session counts for while it warms up: its agent CLI and MCP servers take a minute or two
+/// to reach their memory, so sessions started together would each still see it free.
+pub const WARMING_MB: u64 = 600;
+
+/// How long a session counts at `WARMING_MB` after it starts.
+pub const WARMING: std::time::Duration = std::time::Duration::from_secs(2 * 60);
+
+/// Part of every `memory_short` answer, so the poller of a workflow can tell that its run waits
+/// for memory rather than failed.
+pub const HELD_FOR_MEMORY: &str = "Keep memory free holds back";
+
+/// Why the machine named `name` starts no session now: it has less memory free than Keep memory
+/// free, `percent` of it, holds back, after `warming` sessions started in the last `WARMING` take
+/// `WARMING_MB` each. `pinned_mb` is what pinned and its sessions hold, which the answer names.
+/// None when it has enough, or when it can't read its memory.
+pub fn memory_short(name: &str, load: &Load, pinned_mb: Option<u64>, percent: u32, warming: usize) -> Option<String> {
     let (total, free) = (load.mem_total_mb?, load.mem_available_mb?);
     let reserve = reserve_mb(total, percent)?;
-    if free >= reserve {
+    let warming_mb = warming as u64 * WARMING_MB;
+    if free.saturating_sub(warming_mb) >= reserve {
         return None;
     }
     let gb = |mb: u64| format!("{:.1} GB", mb as f64 / 1024.0);
     let pinned = pinned_mb.map(|mb| format!(", and pinned with its sessions and workers uses {}", gb(mb))).unwrap_or_default();
+    let warming = match warming {
+        0 => String::new(),
+        1 => format!(". 1 session that just started will take about {} more", gb(warming_mb)),
+        n => format!(". {n} sessions that just started will take about {} more", gb(warming_mb)),
+    };
     Some(format!(
-        "{name} has {} of its {} of memory free{pinned}. Keep memory free holds back {} ({percent}%), so no new worker or Captain starts there now. Wait for a worker to finish and try again, or lower Keep memory free in Settings › Way of working.",
+        "{name} has {} of its {} of memory free{pinned}{warming}. {HELD_FOR_MEMORY} {} ({percent}%), so no new worker, Captain or workflow run starts there now. Wait for a session to finish and try again, or lower Keep memory free in Settings › Way of working.",
         gb(free),
         gb(total),
         gb(reserve),
@@ -405,13 +423,26 @@ mod tests {
     fn a_machine_short_of_memory_says_how_short_and_how_much_pinned_holds() {
         let load = Load { mem_total_mb: Some(32_768), mem_available_mb: Some(1_024), ..Default::default() };
         assert_eq!(
-            memory_short("mac", &load, Some(19_340), 15).as_deref(),
-            Some("mac has 1.0 GB of its 32.0 GB of memory free, and pinned with its sessions and workers uses 18.9 GB. Keep memory free holds back 4.8 GB (15%), so no new worker or Captain starts there now. Wait for a worker to finish and try again, or lower Keep memory free in Settings › Way of working.")
+            memory_short("mac", &load, Some(19_340), 15, 0).as_deref(),
+            Some("mac has 1.0 GB of its 32.0 GB of memory free, and pinned with its sessions and workers uses 18.9 GB. Keep memory free holds back 4.8 GB (15%), so no new worker, Captain or workflow run starts there now. Wait for a session to finish and try again, or lower Keep memory free in Settings › Way of working.")
         );
-        assert!(memory_short("mac", &load, None, 15).unwrap().starts_with("mac has 1.0 GB of its 32.0 GB of memory free. Keep"), "without pinned's own use");
-        assert_eq!(memory_short("mac", &Load { mem_available_mb: Some(5_000), ..load.clone() }, None, 15), None, "enough free");
-        assert_eq!(memory_short("mac", &load, None, 0), None, "0 turns it off");
-        assert_eq!(memory_short("mac", &Load { mem_total_mb: None, ..load }, None, 15), None, "a machine that can't read its memory is not held");
+        assert!(memory_short("mac", &load, None, 15, 0).unwrap().starts_with("mac has 1.0 GB of its 32.0 GB of memory free. Keep"), "without pinned's own use");
+        assert!(memory_short("mac", &load, None, 15, 0).unwrap().contains(HELD_FOR_MEMORY));
+        assert_eq!(memory_short("mac", &Load { mem_available_mb: Some(5_000), ..load.clone() }, None, 15, 0), None, "enough free");
+        assert_eq!(memory_short("mac", &load, None, 0, 3), None, "0 turns it off");
+        assert_eq!(memory_short("mac", &Load { mem_total_mb: None, ..load }, None, 15, 0), None, "a machine that can't read its memory is not held");
+    }
+
+    #[test]
+    fn sessions_that_just_started_count_before_their_memory_shows() {
+        // 4.8 GB held back of 32 GB, 7 GB free: room for three warming sessions, not four.
+        let load = Load { mem_total_mb: Some(32_768), mem_available_mb: Some(7_000), ..Default::default() };
+        assert_eq!(memory_short("mac", &load, None, 15, 3), None);
+        assert_eq!(
+            memory_short("mac", &load, None, 15, 4).as_deref(),
+            Some("mac has 6.8 GB of its 32.0 GB of memory free. 4 sessions that just started will take about 2.3 GB more. Keep memory free holds back 4.8 GB (15%), so no new worker, Captain or workflow run starts there now. Wait for a session to finish and try again, or lower Keep memory free in Settings › Way of working.")
+        );
+        assert!(memory_short("mac", &load, None, 15, 20).unwrap().contains("20 sessions"), "more than memory holds never underflows");
     }
 
     #[test]

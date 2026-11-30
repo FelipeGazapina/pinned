@@ -144,6 +144,15 @@ test("the checked line shows its age when the last check is older than three min
   assert.equal(vm.runInContext("checkedStale()", old.ctx), true);
 });
 
+test("a run that waits for free memory reads as waiting, not as a failed check", () => {
+  const at = minutesAgo(1);
+  const time = new Date(at).toLocaleTimeString("en-US");
+  const waits = "a session in /repo waits for free memory: mac has 1.0 GB of its 32.0 GB of memory free; the next check tries again";
+  assert.equal(world({ checked: { at, error: waits } }).ctx.checkedText(), `Last checked at ${time}. A session in /repo waits for free memory: mac has 1.0 GB of its 32.0 GB of memory free; the next check tries again.`);
+  const failed = "could not open a session in /repo: no tab took it; the next check tries again";
+  assert.equal(world({ checked: { at, error: failed } }).ctx.checkedText(), `Last check at ${time} failed: ${failed}`);
+});
+
 test("an open settings page refetches get_settings when the window becomes visible", async () => {
   const at12 = minutesAgo(12);
   const fresh = { linear: {}, slack: null, connectors: [], checked: { at: minutesAgo(0), error: null } };
