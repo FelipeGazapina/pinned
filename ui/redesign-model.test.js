@@ -707,11 +707,21 @@ test("away from the turn that started them, the Workers block lists only the unf
   assert.equal(countIn(away), "3 of 4 done");
 });
 
-test("in the turn that started them, the Workers block lists every worker, failed and cancelled ones included", () => {
+test("in the turn that started them, the Workers block lists the unfinished and failed workers and folds the rest into one line", () => {
   const p = captainWithAgents(FOUR_WORKERS);
   const home = p.run("workersBlockHtml(captain, null, true)");
-  assert.deepEqual(rowsIn(home), ["Done worker", "Failed worker", "Cancelled worker", "Working worker"]);
+  assert.deepEqual(rowsIn(home), ["Failed worker", "Working worker"]);
+  assert.match(home, /data-toggle="workers:finished" aria-expanded="false">.*2 finished/);
   assert.equal(countIn(home), "3 of 4 done");
+  const opened = p.run(`workersBlockHtml(captain, { open: new Set(["workers:finished"]) }, true)`);
+  assert.deepEqual(rowsIn(opened), ["Failed worker", "Working worker", "Done worker", "Cancelled worker"]);
+});
+
+test("in the turn that started them, a Workers block whose workers all finished well is only its head and the folded line", () => {
+  const p = captainWithAgents([FOUR_WORKERS[0], FOUR_WORKERS[2]]);
+  const home = p.run("workersBlockHtml(captain, null, true)");
+  assert.deepEqual(rowsIn(home), []);
+  assert.match(home, /2 finished/);
 });
 
 test("away from the turn that started them, a Workers block with only failed and cancelled workers draws nothing", () => {

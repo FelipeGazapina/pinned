@@ -57,7 +57,8 @@ function wbHeadHtml(setup, column, label, count) {
     const verb = queue ? "Picked up by" : "Worked by";
     who = seats
       .map((s, i) => {
-        const approver = s.agent === "approver" ? `<span class="wb-rule">Scores the merge: at ${setup.merge_bar} or more pinned merges the PR, below it a person decides</span>` : "";
+        const sensitive = setup.approver?.sensitive_bypass ? "; a change touching sensitive data merges on the score too" : "; a change touching sensitive data goes to a person";
+        const approver = s.agent === "approver" ? `<span class="wb-rule">Scores the merge: at ${setup.merge_bar} or more pinned merges the PR, below it a person decides${sensitive}</span>` : "";
         const what = `${i ? "then " : `${verb} `}<b>${esc(wbName(s.agent))}</b>${approver}`;
         const bot = s.empty ? `<span class="wb-empty-seat">no bot seated: cards wait here</span>` : `<span class="wb-bot">bot ${esc(wbBotName(s.bot))}</span>`;
         return `<div class="wb-who" data-agent="${s.agent}">${what}<span class="wb-profile" title="Worker profile">${esc(s.line)}</span>${bot}</div>`;
@@ -83,7 +84,10 @@ function wbCardHtml(card, setup) {
   const pr = card.pr ? `<a class="wb-pr" href="${esc(card.pr.url)}" target="_blank" rel="noopener">PR #${card.pr.number}</a>` : "";
   const round = card.round ? `<span class="wb-round" title="Each pick by the Builder is a round">round ${card.round} of ${card.round_limit}</span>` : "";
   const v = card.verdict;
-  const score = v ? `<span class="wb-score" data-pass="${v.score >= v.bar}" title="${esc(v.reason)}">${v.score}/${v.bar}</span>` : "";
+  const touched = card.sensitive ?? [];
+  const pass = v && v.score >= v.bar && (!touched.length || card.sensitive_bypass);
+  const score = v ? `<span class="wb-score" data-pass="${pass}" title="${esc(v.reason)}">${v.score}/${v.bar}</span>` : "";
+  const bypassed = pass && touched.length ? `<div class="wb-bypass" title="${esc(touched.join(", "))}">Sensitive-data rule bypassed by the Approver's setting: ${esc(touched.join(", "))}</div>` : "";
   const working = card.run && card.turn ? `<div class="wb-working"><span class="tc-dot" data-tone="on"></span>${esc(wbName(card.turn))} is working</div>` : "";
   const waitingFor = !card.run && !card.person && card.column === "approving" ? `<div class="wb-working wb-next">Approved: pinned is merging the PR</div>` : "";
   const person = card.person ? `<div class="wb-person" role="status">${esc(card.person)}</div>` : "";
@@ -95,7 +99,7 @@ function wbCardHtml(card, setup) {
     <div class="wb-card-title">${esc(card.title)}</div>
     ${card.project ? `<div class="wb-meta">${esc(card.project.split("/").pop())}</div>` : ""}
     ${pr || round || score ? `<div class="wb-meta wb-chips">${pr}${round}${score}</div>` : ""}
-    ${working}${waitingFor}${person}${request}
+    ${working}${waitingFor}${bypassed}${person}${request}
     ${wbActsHtml(card)}${form}${line ? `<div class="tc-note" role="alert">${esc(line)}</div>` : ""}
   </article>`;
 }
@@ -122,6 +126,7 @@ function wbSeatsHtml(setup) {
     .join("");
   return `<details class="wb-seats"${wbStore.seats ? " open" : ""}><summary>Seats: who picks up each queue</summary>
     <form data-wb-form="seats">${rows}<label class="wb-seat"><b>Merge bar</b><input name="bar" type="number" min="0" max="100" value="${setup.merge_bar}"></label>
+    <label class="wb-seat wb-bypass-switch"><input name="sensitive_bypass" type="checkbox"${setup.approver.sensitive_bypass ? " checked" : ""}><span><b>Approver: merge sensitive changes on the score</b> When touching keys, tokens, sign-in or personal data is the Approver's only hold, pinned merges at the bar and comments on the PR which sensitive files it merged. Off: a person reviews them. Money, deletes, deploys and pushes to main always go to a person.</span></label>
     <button type="submit" class="tc-secondary">Save seats</button>${wbStore.seats?.line ? `<span class="tc-note" role="alert">${esc(wbStore.seats.line)}</span>` : ""}</form></details>`;
 }
 
@@ -209,6 +214,7 @@ async function wbSubmit(form) {
       setup[agent].bot = data[`${agent}-bot`] || undefined;
     }
     setup.merge_bar = Number(data.bar);
+    setup.approver.sensitive_bypass = data.sensitive_bypass === "on";
     wbStore.seats = { line: "" };
     try {
       wbStore.view.setup = await tcCall({ op: "set_board_setup", setup });

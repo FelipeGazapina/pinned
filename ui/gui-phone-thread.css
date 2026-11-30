@@ -41,7 +41,7 @@
   #thread .work > summary { font-size: 14px; }
   .workers { border-color: rgb(var(--g-ink-rgb) / 0.09); border-radius: 14px; background: rgb(var(--g-ink-rgb) / 0.02); font-size: 16px; line-height: 1.4; }
   .workers-head { display: none; }
-  .worker-row + .worker-row { border-top-color: rgb(var(--g-ink-rgb) / 0.06); }
+  .worker-rows > * + * { border-top-color: rgb(var(--g-ink-rgb) / 0.06); }
   .worker-head { gap: 12px; min-height: 56px; padding: 8px 12px; }
   .worker-head .status-glyph { --glyph-ring: 2px; }
   .worker-text { gap: 1px; }

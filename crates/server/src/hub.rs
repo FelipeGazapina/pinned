@@ -1083,6 +1083,11 @@ impl Hub {
             HubCall::DisconnectVercel => (json(c().await?.disconnect_vercel()?), true),
             HubCall::ConnectPosthog { key, project, host } => (json(c().await?.connect_posthog(&key, &project, &host).await?), true),
             HubCall::DisconnectPosthog { project } => (json(c().await?.disconnect_posthog(&project)?), true),
+            HubCall::ConnectElevenlabs { key } => (json(c().await?.connect_elevenlabs(&key).await?), true),
+            HubCall::DisconnectElevenlabs => (json(c().await?.disconnect_elevenlabs()?), true),
+            HubCall::ElevenlabsVoices => (json(c().await?.elevenlabs_voices().await?), false),
+            HubCall::SetElevenlabsVoice { voice } => (json(c().await?.set_elevenlabs_voice(&voice).await?), true),
+            HubCall::Speak { text } => (json(c().await?.speak(&text).await?), false),
             HubCall::VercelModels => (json(c().await?.vercel_models().await?), false),
             HubCall::Classify { text, categories, question, instructions, model, unsure_below, sure_at } => {
                 let ask = pinned_core::classify::Ask { text, categories, question, instructions, model, unsure_below, sure_at };

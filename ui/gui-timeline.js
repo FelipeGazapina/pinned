@@ -778,14 +778,14 @@ function planHtml(step, t) {
     ${long ? `<div class="plan-foot"><button type="button" class="outline" data-toggle="${esc(key)}">${clamped ? "Expand plan" : "Collapse plan"}</button></div>` : ""}</div>`;
 }
 
-function shownHtml(step, cwd, t, answer, forkable) {
+function shownHtml(step, cwd, t, answer, forkable, listens) {
   if (step.kind === "error" || (step.kind === "tool" && step.result?.error && step.name !== QUESTION_TOOL && step.name !== PLAN_TOOL)) return errorHtml(step, cwd);
   if (step.name === PLAN_TOOL) return planHtml(step, t);
   if (step.name === QUESTION_TOOL) return questionHtml(step);
   if (published(step)) return artifactHtml(step);
   if (step !== answer) return `<div class="assistant md" data-cite-source="${esc(step.id)}">${markdown(step.text)}</div>`;
   return `<div class="answer"><div class="assistant md" data-cite-source="${esc(step.id)}">${markdown(step.text)}</div>
-    <div class="meta"><button type="button" class="xs" data-copy-item="${esc(step.id)}" title="Copy">${icon("copy")}</button>${forkable ? `<button type="button" class="xs" data-fork="${esc(step.id)}" title="Fork from this response">${icon("git-fork")}</button>` : ""}${whenHtml(step.at)}</div></div>`;
+    <div class="meta"><button type="button" class="xs" data-copy-item="${esc(step.id)}" title="Copy">${icon("copy")}</button>${listens ? listenButtonHtml(step.id, step.text) : ""}${forkable ? `<button type="button" class="xs" data-fork="${esc(step.id)}" title="Fork from this response">${icon("git-fork")}</button>` : ""}${whenHtml(step.at)}</div></div>`;
 }
 
 function artifactHtml(step) {
@@ -1021,7 +1021,7 @@ function reportRowHtml(report, at, t, key, captain) {
   const clamped = long && !t?.open.has(key);
   const body = none ? "<p>Captain didn't write a reply. Open its thread.</p>" : markdown(report.text);
   const opens = `data-report-machine="${esc(report.machineId)}" data-report-tab="${esc(report.tabId)}" data-report-project="${esc(report.project)}"`;
-  return `<div class="report-row">${captain?.mono ?? ""}<div class="main"><div class="head"><button type="button" class="who" ${opens} title="Open this thread">Captain ${esc(report.project)}</button><span class="where">${esc(report.machineName)}${esc(captain?.where ?? "")}</span>${captain?.chips ?? ""}${whenHtml(at, "when")}</div><div class="body md${clamped ? " clamped" : ""}">${body}</div>${long ? `<button type="button" class="show-full" data-toggle="${esc(key)}" aria-expanded="${!clamped}">${clamped ? "Show more" : "Show less"}</button>` : ""}</div>${captain?.review ?? ""}<button type="button" class="open-thread" ${opens}>Open thread</button></div>`;
+  return `<div class="report-row">${captain?.mono ?? ""}<div class="main"><div class="head"><button type="button" class="who" ${opens} title="Open this thread">Captain ${esc(report.project)}</button><span class="where">${esc(report.machineName)}${esc(captain?.where ?? "")}</span>${captain?.chips ?? ""}${whenHtml(at, "when")}${typeof listenButtonHtml === "function" ? listenButtonHtml(`listen:${key}`, none ? "" : report.text) : ""}</div><div class="body md${clamped ? " clamped" : ""}">${body}</div>${long ? `<button type="button" class="show-full" data-toggle="${esc(key)}" aria-expanded="${!clamped}">${clamped ? "Show more" : "Show less"}</button>` : ""}</div>${captain?.review ?? ""}<button type="button" class="open-thread" ${opens}>Open thread</button></div>`;
 }
 
 /** Whether a message is long enough to fold: past 600 characters or 8 lines. */
@@ -1126,7 +1126,9 @@ function turnHtml(tab, turn, change, live, first, t, latest, workers = "") {
   const quick = !live && globalLane(tab) && turn.answer ? quickReplyOf(turn.answer.text) : null;
   const answerShown = quick ? { ...turn.answer, text: quick.text } : turn.answer;
   const saidSteps = quick ? shown.map((s) => (s === turn.answer ? answerShown : s)) : shown;
-  const saidHtml = saidSteps.map((s) => shownHtml(s, cwd, t, live ? null : answerShown, t.editable === true));
+  // An Orchestrator's or a Captain's answer offers Listen once it is done.
+  const listens = !live && (globalLane(tab) || (typeof isOrchestrator === "function" && isOrchestrator(tab))) && typeof listenButtonHtml === "function";
+  const saidHtml = saidSteps.map((s) => shownHtml(s, cwd, t, live ? null : answerShown, t.editable === true, listens));
   const lead = live ? 0 : saidSteps.findIndex((s) => s.kind === "text") + 1;
   const said = saidHtml.slice(0, lead).join("") + workers + saidHtml.slice(lead).join("");
   const replies = quick && latest ? `<div class="quick-replies">${quick.options.map((option) => `<button type="button" class="quick-reply" data-reply="${esc(option)}">${esc(option)}</button>`).join("")}</div>` : "";

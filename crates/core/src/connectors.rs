@@ -7,7 +7,7 @@ use crate::graph::project::project;
 use crate::graph::runner::{self, Drive, Effect, Session, Status, Supplied, Wake};
 use crate::graph::{Answers, ChosenOn, Gate, Graph, NodeKind, SessionSetup, Watch};
 use crate::wire::{MachineId, RunSpec, TabId, TabView};
-use crate::{classify, convex, github, linear, pinned_lines, posthog, schedule, slack, upstash, vercel};
+use crate::{classify, convex, elevenlabs, github, linear, pinned_lines, posthog, schedule, slack, upstash, vercel};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
@@ -53,6 +53,8 @@ const THREAD_BOT_GONE: &str = "the Slack bot that answers this thread is not con
 const GITHUB_KEY: &str = "github-key";
 const VERCEL_KEY: &str = "vercel-key";
 const POSTHOG_KEY: &str = "posthog-key";
+const ELEVENLABS_KEY: &str = "elevenlabs-key";
+const ELEVENLABS_NOT_CONNECTED: &str = "ElevenLabs is not connected: connect it in pinned's Connectors settings";
 const POSTHOG_NOT_CONNECTED: &str = "PostHog is not connected: connect it in pinned's Connectors settings";
 const POSTHOG_PROJECT_GONE: &str = "the PostHog project this workflow reads is not connected: connect it again, or pick another project in the workflow's settings";
 const UPSTASH_KEY: &str = "upstash-box-key";
@@ -1059,6 +1061,9 @@ struct Store {
     /// Every connected PostHog project, the default first. Their keys are keys, under `posthog_key`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     posthog_projects: Vec<posthog::Account>,
+    /// The voice Listen reads messages with. Its key is a key, under `ELEVENLABS_KEY`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    elevenlabs: Option<elevenlabs::Account>,
     #[serde(default)]
     upstash: Option<upstash::Account>,
     /// The last characters of each Claude token kept for a pinned account name.
@@ -1675,6 +1680,9 @@ pub struct Settings {
     /// Every connected PostHog project, the default first, with its key's last characters only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub posthog_projects: Vec<posthog::Account>,
+    /// The ElevenLabs voice Listen reads messages with, with its key's last characters only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elevenlabs: Option<elevenlabs::Account>,
     #[serde(default)]
     pub upstash: Option<upstash::Account>,
     /// The last characters of each Claude token kept for a pinned account name, which a worker box
@@ -6592,6 +6600,7 @@ impl Connectors {
             vercel: store.vercel.clone(),
             posthog: store.posthog_project(""),
             posthog_projects: store.posthog_projects(),
+            elevenlabs: store.elevenlabs.clone(),
             upstash: store.upstash.clone(),
             box_claude_tokens: store.box_claude_tokens.clone(),
             connectors: store.connectors.iter().cloned().map(presented).collect(),
@@ -6969,6 +6978,54 @@ impl Connectors {
     fn posthog_token_in(&self, store: &Store, project: &str) -> Option<String> {
         let mirrored = store.posthog_project("").is_some_and(|a| a.project == project).then(|| self.key(POSTHOG_KEY)).flatten();
         mirrored.or_else(|| self.key(&posthog_key(project)))
+    }
+
+    /// Checks the key with ElevenLabs before keeping it. Nothing is kept on a refusal.
+    pub async fn connect_elevenlabs(&self, key: &str) -> Result<elevenlabs::Account, String> {
+        let key = key.trim();
+        let account = elevenlabs::account(key).await?;
+        self.storage.write_key(ELEVENLABS_KEY, key)?;
+        let mut store = self.store.lock().unwrap();
+        store.elevenlabs = Some(account.clone());
+        self.save(&store)?;
+        Ok(account)
+    }
+
+    pub fn disconnect_elevenlabs(&self) -> Result<(), String> {
+        self.storage.remove_key(ELEVENLABS_KEY);
+        let mut store = self.store.lock().unwrap();
+        store.elevenlabs = None;
+        self.save(&store)
+    }
+
+    fn elevenlabs(&self) -> Result<(String, elevenlabs::Account), String> {
+        let account = self.store.lock().unwrap().elevenlabs.clone();
+        match (self.key(ELEVENLABS_KEY), account) {
+            (Some(key), Some(account)) => Ok((key, account)),
+            _ => Err(ELEVENLABS_NOT_CONNECTED.into()),
+        }
+    }
+
+    /// The voices of the connected ElevenLabs account.
+    pub async fn elevenlabs_voices(&self) -> Result<Vec<elevenlabs::Voice>, String> {
+        let (key, _) = self.elevenlabs()?;
+        elevenlabs::voices(&key).await
+    }
+
+    /// Makes `voice` the one Listen speaks with, once the account has it.
+    pub async fn set_elevenlabs_voice(&self, voice: &str) -> Result<elevenlabs::Account, String> {
+        let (key, account) = self.elevenlabs()?;
+        let account = elevenlabs::with_voice(&key, &account, voice).await?;
+        let mut store = self.store.lock().unwrap();
+        store.elevenlabs = Some(account.clone());
+        self.save(&store)?;
+        Ok(account)
+    }
+
+    /// A message read aloud in the connected voice.
+    pub async fn speak(&self, text: &str) -> Result<elevenlabs::Speech, String> {
+        let (key, account) = self.elevenlabs()?;
+        elevenlabs::speak(&key, &account, text).await
     }
 
     /// Chat models tagged `structured-output`, and every decision model. The list needs no key.
@@ -11597,6 +11654,24 @@ mod tests {
             connectors.disconnect_posthog("").unwrap();
             assert!(matches!(scan(&reading("678")), Ok(None)), "nothing connected: it waits, as a workflow from before does");
             assert!(matches!(scan(&reading("")), Ok(None)));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[tokio::test]
+        async fn elevenlabs_speaks_only_once_connected_and_settings_never_show_its_key() {
+            let (connectors, dir) = stored_with("elevenlabs-settings", vec![], false);
+            assert_eq!(connectors.speak("olá").await.err().as_deref(), Some(ELEVENLABS_NOT_CONNECTED));
+            let account = elevenlabs::Account { voice: "v1".into(), voice_name: "Rachel".into(), key_hint: crate::account_copy::secret_tail(KEY) };
+            connectors.store.lock().unwrap().elevenlabs = Some(account.clone());
+            assert_eq!(connectors.elevenlabs_voices().await.err().as_deref(), Some(ELEVENLABS_NOT_CONNECTED), "the key must be there too");
+            connectors.storage.write_key(ELEVENLABS_KEY, KEY).unwrap();
+            let settings = serde_json::to_value(connectors.get_settings()).unwrap();
+            assert_eq!(settings["elevenlabs"], json!({ "voice": "v1", "voice_name": "Rachel", "key_hint": "…k3y9" }));
+            assert!(!settings.to_string().contains(KEY));
+            assert_eq!(connectors.speak("```\nonly code\n```").await.err().as_deref(), Some("This message has nothing to read aloud"), "nothing reaches ElevenLabs");
+            connectors.disconnect_elevenlabs().unwrap();
+            assert!(connectors.get_settings().elevenlabs.is_none());
+            assert_eq!(connectors.key(ELEVENLABS_KEY), None);
             let _ = std::fs::remove_dir_all(dir);
         }
     }

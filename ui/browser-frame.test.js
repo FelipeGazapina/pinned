@@ -34,3 +34,51 @@ test("the rule comes from a page's response, so its markup stays text", () => {
   assert.equal(html.includes("<img"), false);
   assert.match(html, /frame-ancestors &#60;img src=x onerror=alert\(1\)&#62;/);
 });
+
+const panelSource = uiSource("./gui-panel.js");
+const panelFn = (name) => sourceBetween(panelSource, `function ${name}(`, "\n}\n") + "\n}\n";
+
+/** The panel's page box at (0,100)-(600,700), and whatever the app draws over it. */
+function pageTargetWith(covers, { hit = (box) => box } = {}) {
+  const box = { getBoundingClientRect: () => ({ left: 0, top: 100, right: 600, bottom: 700, width: 600, height: 600 }), contains: () => false };
+  const surface = { id: "browser:a", kind: "browser", url: "https://claude.ai/" };
+  const page = vm.createContext({
+    NATIVE_PAGES: true,
+    CSS: { escape: (s) => s },
+    guiOn: () => true,
+    active: {},
+    panelOf: () => ({ open: true, surfaces: [surface] }),
+    shownSurface: () => surface,
+    isPage: (s) => s?.kind === "browser",
+    panelBody: { querySelector: () => box },
+    document: { hidden: false, elementFromPoint: () => hit(box), querySelectorAll: () => covers },
+  });
+  vm.runInContext(sourceBetween(panelSource, "const PAGE_COVERS =", "\n/** Where the shown page's"), page);
+  vm.runInContext(panelFn("pageTarget"), page);
+  return vm.runInContext("pageTarget()", page);
+}
+const menuAt = (left, top, right, bottom, hidden = false) => ({ hidden, getBoundingClientRect: () => ({ left, top, right, bottom, width: right - left, height: bottom - top }) });
+
+test("a menu over only the page's top edge takes the native page away, so the whole menu shows", () => {
+  assert.ok(pageTargetWith([]), "with nothing over it the page shows");
+  assert.equal(pageTargetWith([menuAt(300, 60, 560, 380)]), null, "the Add menu dropped over the page's top hides the page");
+  assert.ok(pageTargetWith([menuAt(300, 60, 560, 380, true)]), "a closed menu leaves the page");
+  assert.ok(pageTargetWith([menuAt(300, 10, 560, 90)]), "a menu above the page leaves it");
+  assert.equal(pageTargetWith([], { hit: () => ({ closest: () => null }) }), null, "a sheet over the page's middle still hides it");
+});
+
+test("Browser in the Add menu opens a new tab each time, each with its own page", () => {
+  const panel = { open: false, surfaces: [], active: null };
+  const tab = {};
+  const page = vm.createContext({ active: tab, panelOf: () => panel, savePanel: () => {}, renderPanel: () => {}, threadOf: () => ({ workspace: {} }), shownPr: () => null, hasProject: () => true, isGlobalOrchestratorTab: () => false, isPlanCaptain: () => false });
+  vm.runInContext(sourceBetween(panelSource, "const newBrowser =", "\n"), page);
+  vm.runInContext(panelFn("addSurface") + panelFn("addMenu"), page);
+  const browser = () => vm.runInContext("addMenu()", page).find((m) => m.label === "Browser").run();
+  const first = browser();
+  first.url = "https://claude.ai/";
+  const second = browser();
+  assert.equal(panel.surfaces.length, 2);
+  assert.notEqual(first.id, second.id, "each tab is its own native page");
+  assert.equal(second.url, "", "the new tab starts on its own empty page");
+  assert.equal(panel.active, second.id, "the new tab is the one shown");
+});

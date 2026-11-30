@@ -533,6 +533,7 @@ function closeMenu() {
   menuEntries = [];
   menuAnchor = null;
   closeSubmenu();
+  placePages();
 }
 panelMenu.addEventListener("pointerover", (e) => {
   const b = e.target.closest("button[data-i]");
@@ -1961,6 +1962,11 @@ let placedPage = null;
 let placedAt = "";
 const placedZoom = new Map();
 
+/** The app's own menus. One dropped from the panel's header can cover only the page's top edge,
+ * between the points `pageTarget` looks at, and a native webview would draw over it there. */
+const PAGE_COVERS = "#panel-menu, #panel-submenu, #side-menu";
+const overlaps = (a, b) => a.width > 0 && a.height > 0 && a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+
 /** Where the shown page's native webview goes: over its `.page` box in the panel or the floating
  * frame, unless something on the page, such as a menu, sits over that box. */
 function pageTarget() {
@@ -1977,6 +1983,7 @@ function pageTarget() {
     const hit = document.elementFromPoint(r.left + r.width * x, r.top + r.height * y);
     if (hit !== box && !box.contains(hit) && !hit?.closest("#panel-note")) return null;
   }
+  for (const cover of document.querySelectorAll(PAGE_COVERS)) if (!cover.hidden && overlaps(cover.getBoundingClientRect(), r)) return null;
   return { s, box, r };
 }
 

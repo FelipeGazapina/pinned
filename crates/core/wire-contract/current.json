@@ -5656,6 +5656,82 @@
                 ]
               },
               {
+                "description": "`elevenlabs::Account`, once ElevenLabs took the key.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "connect_elevenlabs"
+                  },
+                  "key": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "key"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "disconnect_elevenlabs"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`Vec<elevenlabs::Voice>` of the connected account.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "elevenlabs_voices"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`elevenlabs::Account` with `voice` as Listen's voice.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "set_elevenlabs_voice"
+                  },
+                  "voice": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "voice"
+                ]
+              },
+              {
+                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in the connected voice.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "speak"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "text"
+                ]
+              },
+              {
                 "description": "`Vec<vercel::Model>`: chat models tagged `structured-output`, and every decision model. The list needs no key.",
                 "type": "object",
                 "properties": {
@@ -13930,6 +14006,10 @@
               "soul": {
                 "type": "string",
                 "default": ""
+              },
+              "sensitive_bypass": {
+                "description": "The Approver's seat only, off by default. On, a merge whose only hold is that it touches\nsensitive data (keys, tokens, passwords, sign-in, personal data) goes ahead at the bar;\noff, it goes to a person.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -13994,7 +14074,7 @@
                 ]
               },
               {
-                "description": "The Approver's score on the merge: at the bar pinned merges the PR.",
+                "description": "The Approver's score on the merge: at the bar pinned merges the PR. `sensitive` names\neach sensitive file or function the change touches; the score leaves out any cap for them,\nand the Approver seat's `sensitive_bypass` decides whether a person must still look.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -14016,13 +14096,21 @@
                       "type": "string"
                     },
                     "default": []
+                  },
+                  "sensitive": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
                   }
                 },
                 "required": [
                   "kind",
                   "score",
                   "reason",
-                  "hints"
+                  "hints",
+                  "sensitive"
                 ]
               },
               {
@@ -19908,6 +19996,82 @@
                 },
                 "required": [
                   "cmd"
+                ]
+              },
+              {
+                "description": "`elevenlabs::Account`, once ElevenLabs took the key.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "connect_elevenlabs"
+                  },
+                  "key": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "key"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "disconnect_elevenlabs"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`Vec<elevenlabs::Voice>` of the connected account.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "elevenlabs_voices"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`elevenlabs::Account` with `voice` as Listen's voice.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "set_elevenlabs_voice"
+                  },
+                  "voice": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "voice"
+                ]
+              },
+              {
+                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in the connected voice.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "speak"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "text"
                 ]
               },
               {
@@ -27947,6 +28111,10 @@
               "soul": {
                 "type": "string",
                 "default": ""
+              },
+              "sensitive_bypass": {
+                "description": "The Approver's seat only, off by default. On, a merge whose only hold is that it touches\nsensitive data (keys, tokens, passwords, sign-in, personal data) goes ahead at the bar;\noff, it goes to a person.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -28009,7 +28177,7 @@
                 ]
               },
               {
-                "description": "The Approver's score on the merge: at the bar pinned merges the PR.",
+                "description": "The Approver's score on the merge: at the bar pinned merges the PR. `sensitive` names\neach sensitive file or function the change touches; the score leaves out any cap for them,\nand the Approver seat's `sensitive_bypass` decides whether a person must still look.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -28026,6 +28194,13 @@
                     "type": "string"
                   },
                   "hints": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  },
+                  "sensitive": {
                     "type": "array",
                     "items": {
                       "type": "string"
@@ -30184,6 +30359,82 @@
                 "required": [
                   "cmd",
                   "project"
+                ]
+              },
+              {
+                "description": "`elevenlabs::Account`, once ElevenLabs took the key.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "connect_elevenlabs"
+                  },
+                  "key": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "key"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "disconnect_elevenlabs"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`Vec<elevenlabs::Voice>` of the connected account.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "elevenlabs_voices"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`elevenlabs::Account` with `voice` as Listen's voice.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "set_elevenlabs_voice"
+                  },
+                  "voice": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "voice"
+                ]
+              },
+              {
+                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in the connected voice.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "speak"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "text"
                 ]
               },
               {
@@ -39150,6 +39401,10 @@
               "soul": {
                 "type": "string",
                 "default": ""
+              },
+              "sensitive_bypass": {
+                "description": "The Approver's seat only, off by default. On, a merge whose only hold is that it touches\nsensitive data (keys, tokens, passwords, sign-in, personal data) goes ahead at the bar;\noff, it goes to a person.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -39214,7 +39469,7 @@
                 ]
               },
               {
-                "description": "The Approver's score on the merge: at the bar pinned merges the PR.",
+                "description": "The Approver's score on the merge: at the bar pinned merges the PR. `sensitive` names\neach sensitive file or function the change touches; the score leaves out any cap for them,\nand the Approver seat's `sensitive_bypass` decides whether a person must still look.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -39236,13 +39491,21 @@
                       "type": "string"
                     },
                     "default": []
+                  },
+                  "sensitive": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
                   }
                 },
                 "required": [
                   "kind",
                   "score",
                   "reason",
-                  "hints"
+                  "hints",
+                  "sensitive"
                 ]
               },
               {
@@ -41291,6 +41554,82 @@
                 },
                 "required": [
                   "cmd"
+                ]
+              },
+              {
+                "description": "`elevenlabs::Account`, once ElevenLabs took the key.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "connect_elevenlabs"
+                  },
+                  "key": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "key"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "disconnect_elevenlabs"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`Vec<elevenlabs::Voice>` of the connected account.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "elevenlabs_voices"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`elevenlabs::Account` with `voice` as Listen's voice.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "set_elevenlabs_voice"
+                  },
+                  "voice": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "voice"
+                ]
+              },
+              {
+                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in the connected voice.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "speak"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "text"
                 ]
               },
               {
@@ -50007,6 +50346,10 @@
               "soul": {
                 "type": "string",
                 "default": ""
+              },
+              "sensitive_bypass": {
+                "description": "The Approver's seat only, off by default. On, a merge whose only hold is that it touches\nsensitive data (keys, tokens, passwords, sign-in, personal data) goes ahead at the bar;\noff, it goes to a person.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -50069,7 +50412,7 @@
                 ]
               },
               {
-                "description": "The Approver's score on the merge: at the bar pinned merges the PR.",
+                "description": "The Approver's score on the merge: at the bar pinned merges the PR. `sensitive` names\neach sensitive file or function the change touches; the score leaves out any cap for them,\nand the Approver seat's `sensitive_bypass` decides whether a person must still look.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -50086,6 +50429,13 @@
                     "type": "string"
                   },
                   "hints": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  },
+                  "sensitive": {
                     "type": "array",
                     "items": {
                       "type": "string"
@@ -62210,10 +62560,21 @@
               "$ref": "#/$defs/Account5"
             }
           },
-          "upstash": {
+          "elevenlabs": {
+            "description": "The ElevenLabs voice Listen reads messages with, with its key's last characters only.",
             "anyOf": [
               {
                 "$ref": "#/$defs/Account6"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "upstash": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Account7"
               },
               {
                 "type": "null"
@@ -62441,6 +62802,28 @@
             ]
           },
           "Account6": {
+            "description": "What the Connectors card shows of the ElevenLabs connection. The key is kept apart.",
+            "type": "object",
+            "properties": {
+              "voice": {
+                "description": "The voice Listen speaks with.",
+                "type": "string"
+              },
+              "voice_name": {
+                "type": "string"
+              },
+              "key_hint": {
+                "description": "The key's last characters, as `…a1b2`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "voice",
+              "voice_name",
+              "key_hint"
+            ]
+          },
+          "Account7": {
             "description": "What the Connectors card shows of the keys pinned keeps.",
             "type": "object",
             "properties": {
@@ -64925,10 +65308,21 @@
               "$ref": "#/$defs/Account5"
             }
           },
-          "upstash": {
+          "elevenlabs": {
+            "description": "The ElevenLabs voice Listen reads messages with, with its key's last characters only.",
             "anyOf": [
               {
                 "$ref": "#/$defs/Account6"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "upstash": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Account7"
               },
               {
                 "type": "null"
@@ -65147,6 +65541,28 @@
             ]
           },
           "Account6": {
+            "description": "What the Connectors card shows of the ElevenLabs connection. The key is kept apart.",
+            "type": "object",
+            "properties": {
+              "voice": {
+                "description": "The voice Listen speaks with.",
+                "type": "string"
+              },
+              "voice_name": {
+                "type": "string"
+              },
+              "key_hint": {
+                "description": "The key's last characters, as `…a1b2`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "voice",
+              "voice_name",
+              "key_hint"
+            ]
+          },
+          "Account7": {
             "description": "What the Connectors card shows of the keys pinned keeps.",
             "type": "object",
             "properties": {
@@ -75047,10 +75463,21 @@
                   "$ref": "#/$defs/Account5"
                 }
               },
-              "upstash": {
+              "elevenlabs": {
+                "description": "The ElevenLabs voice Listen reads messages with, with its key's last characters only.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/Account6"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "upstash": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Account7"
                   },
                   {
                     "type": "null"
@@ -75278,6 +75705,28 @@
             ]
           },
           "Account6": {
+            "description": "What the Connectors card shows of the ElevenLabs connection. The key is kept apart.",
+            "type": "object",
+            "properties": {
+              "voice": {
+                "description": "The voice Listen speaks with.",
+                "type": "string"
+              },
+              "voice_name": {
+                "type": "string"
+              },
+              "key_hint": {
+                "description": "The key's last characters, as `…a1b2`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "voice",
+              "voice_name",
+              "key_hint"
+            ]
+          },
+          "Account7": {
             "description": "What the Connectors card shows of the keys pinned keeps.",
             "type": "object",
             "properties": {
@@ -78427,6 +78876,19 @@
                 ],
                 "default": null
               },
+              "sensitive": {
+                "description": "The sensitive files and functions the change touches, as the Approver named them with\nits verdict.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": []
+              },
+              "sensitive_bypass": {
+                "description": "Whether the Approver's seat had `sensitive_bypass` on when it scored.",
+                "type": "boolean",
+                "default": false
+              },
               "log": {
                 "type": "array",
                 "items": {
@@ -78458,6 +78920,8 @@
               "requests",
               "report",
               "verdict",
+              "sensitive",
+              "sensitive_bypass",
               "log",
               "created_by",
               "created_at"
@@ -80314,10 +80778,21 @@
                   "$ref": "#/$defs/Account5"
                 }
               },
-              "upstash": {
+              "elevenlabs": {
+                "description": "The ElevenLabs voice Listen reads messages with, with its key's last characters only.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/Account6"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "upstash": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Account7"
                   },
                   {
                     "type": "null"
@@ -80536,6 +81011,28 @@
             ]
           },
           "Account6": {
+            "description": "What the Connectors card shows of the ElevenLabs connection. The key is kept apart.",
+            "type": "object",
+            "properties": {
+              "voice": {
+                "description": "The voice Listen speaks with.",
+                "type": "string"
+              },
+              "voice_name": {
+                "type": "string"
+              },
+              "key_hint": {
+                "description": "The key's last characters, as `…a1b2`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "voice",
+              "voice_name",
+              "key_hint"
+            ]
+          },
+          "Account7": {
             "description": "What the Connectors card shows of the keys pinned keeps.",
             "type": "object",
             "properties": {
@@ -83569,6 +84066,19 @@
                   }
                 ],
                 "default": null
+              },
+              "sensitive": {
+                "description": "The sensitive files and functions the change touches, as the Approver named them with\nits verdict.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": []
+              },
+              "sensitive_bypass": {
+                "description": "Whether the Approver's seat had `sensitive_bypass` on when it scored.",
+                "type": "boolean",
+                "default": false
               },
               "log": {
                 "type": "array",
