@@ -3535,7 +3535,7 @@ impl Connectors {
 
     fn unclaim(&self, connector: &str, subject: &Subject, folder: &Path, why: &str) -> String {
         let booted = self.boot_failed.lock().unwrap().remove(&subject_key(subject));
-        let mut error = format!("could not open a session in {}: {why}; the next check tries again", folder.display());
+        let mut error = open_again(folder, why);
         let mut store = self.store.lock().unwrap();
         if booted {
             if !store.release_after_box_end(connector, subject, BoxEndRelease::Once, unix_millis()) {
@@ -4687,6 +4687,19 @@ fn trigger_mention(input: &TriggerInput) -> String {
 
 /// What a check says when it could not open a session for a Slack thread's reply. A refusal that
 /// already says the next check tries again (a team's "still starting") is not given that twice.
+/// Whether a machine refused a run only because Keep memory free holds its memory back.
+fn waits_for_memory(why: &str) -> bool {
+    why.contains(crate::load::HELD_FOR_MEMORY)
+}
+
+/// Why a run's session did not open in `folder`, which the next check tries again.
+fn open_again(folder: &Path, why: &str) -> String {
+    match waits_for_memory(why) {
+        true => format!("a session in {} waits for free memory: {why}; the next check tries again", folder.display()),
+        false => format!("could not open a session in {}: {why}; the next check tries again", folder.display()),
+    }
+}
+
 fn thread_open_failed(folder: &Path, why: &str) -> String {
     let again = "the next check tries again";
     match why.ends_with(again) {
@@ -6299,6 +6312,12 @@ impl Connectors {
             Err(why) if why == crate::wire::HUB_BUSY => {
                 self.restore_inbox(inbox);
                 Err(why)
+            }
+            // Every machine waits for memory: the run keeps its subject at this step, and a later
+            // pass opens it once a machine has room, as a worker waits.
+            Err(why) if waits_for_memory(&why) => {
+                self.restore_inbox(inbox);
+                Err(format!("{TRY_OPEN_AGAIN}{}", open_again(&folder, &why)))
             }
             // A reply or a page already reached the thread. Dropping the claim here makes the next
             // check treat the same message as new and post that reply again.
@@ -11459,6 +11478,57 @@ mod tests {
         assert_eq!(woken.status, Status::Failed { why: "no session answers that thread".into() });
         assert_eq!(after.status, woken.status);
         assert_eq!(prompts, ["two"], "a failed run is not tried again");
+    }
+
+    #[test]
+    fn a_session_step_refused_for_memory_waits_at_its_step_and_opens_once_a_machine_has_room() {
+        let mut connector = linear_connector();
+        connector.graph = Some(talks(&["one", "two"]));
+        connector.handled = vec!["uuid".into()];
+        let (connectors, dir) = stored("graph-memory-step", vec![connector]);
+        connectors.begin("c1".into(), Subject::LinearIssue { issue: "uuid".into() }, issue_trigger(), "2026-10-29T12:00:00Z").unwrap();
+        let short = format!("mac has 1.0 GB of its 32.0 GB of memory free. {} 4.8 GB (15%)", crate::load::HELD_FOR_MEMORY);
+        let opens = std::sync::Mutex::new(0);
+        let open = |work: Work| {
+            let first = matches!(work, Work::Run(_)) && {
+                let mut opens = opens.lock().unwrap();
+                *opens += 1;
+                *opens == 1
+            };
+            let short = short.clone();
+            async move {
+                match first {
+                    true => Err::<Option<Placement>, String>(short),
+                    false => Ok(Some(Placement { machine: "m1".into(), tab: "tab-1".into() })),
+                }
+            }
+        };
+        let waited = block_on(connectors.drive(&open));
+        assert!(waited.as_ref().is_err_and(|e| e.contains("a session in /repo waits for free memory") && e.ends_with("the next check tries again")), "{waited:?}");
+        assert_eq!(connectors.runs.lock().unwrap()[0].status, Status::Running, "the run waits at its step");
+        assert_eq!(connectors.get_settings().connectors[0].handled, ["uuid"], "the issue stays claimed, so no second run starts for it");
+        block_on(connectors.drive(&open)).unwrap();
+        assert_eq!(connectors.runs.lock().unwrap()[0].status, Status::Waiting, "the next pass opened the session");
+        assert_eq!(*opens.lock().unwrap(), 2, "refused once, opened once");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_run_refused_for_memory_says_it_waits_and_is_found_again_by_the_next_check() {
+        let mut linear = linear_connector();
+        linear.handled = vec!["uuid".into()];
+        let (connectors, dir) = stored("unclaim-memory", vec![linear]);
+        let short = format!("mac has 1.0 GB of its 32.0 GB of memory free. {} 4.8 GB (15%)", crate::load::HELD_FOR_MEMORY);
+        let refuse = |_: Work| {
+            let short = short.clone();
+            async move { Err::<(), String>(short) }
+        };
+        assert_eq!(
+            block_on(connectors.hand_over(Work::Run(run(&linear_connector(), &issue(), "/bin/pinned")), &refuse)),
+            Err(format!("a session in /repo waits for free memory: {short}; the next check tries again"))
+        );
+        assert!(connectors.get_settings().connectors[0].handled.is_empty(), "the next check finds the issue again");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

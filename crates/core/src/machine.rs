@@ -2541,6 +2541,11 @@ impl Machine {
                 return Ok(id.clone());
             }
         }
+        // A new run waits for memory as a worker does: refused, the hub's next machine takes it,
+        // and when none does the workflow's next check tries it again.
+        if let Some(short) = self.memory_short() {
+            return Err(short);
+        }
         let id = self.open_run(run)?;
         // A run that can't start is refused whole, so the hub's next machine takes it and no idle tab stays behind here.
         if let Err(e) = self.start_claude(&id, UNWATCHED.0, UNWATCHED.1) {
@@ -3940,16 +3945,24 @@ impl Machine {
     }
 
     /// This machine's id and name on the hub, each its hostname until the hub's hello.
-    /// Why this machine starts no worker or Captain now: it has less memory free than Keep memory
-    /// free holds back, by the account's tastes as last kept on disk. Workers at once counts each
-    /// project on its own, so this is what holds the machine as a whole.
+    /// Why this machine starts no worker, Captain or workflow run now: it has less memory free than
+    /// Keep memory free holds back, by the account's tastes as last kept on disk, once the sessions
+    /// that are still warming up take theirs. Workers at once counts each project on its own, so
+    /// this is what holds the machine as a whole.
     fn memory_short(&self) -> Option<String> {
         let (_, name) = self.machine_ids();
         let percent = self.local_tastes().keep_free_memory;
         let load = crate::load::sample(&home());
+        let warming = self.warming_sessions();
         // The process table is read only once memory is short, to say how much of it is pinned's.
-        crate::load::memory_short(&name, &load, None, percent)?;
-        crate::load::memory_short(&name, &load, crate::load::pinned_mb(), percent)
+        crate::load::memory_short(&name, &load, None, percent, warming)?;
+        crate::load::memory_short(&name, &load, crate::load::pinned_mb(), percent, warming)
+    }
+
+    /// How many sessions here started within `load::WARMING`, whose memory may not show yet.
+    fn warming_sessions(&self) -> usize {
+        let warm = |started: SystemTime| started.elapsed().is_ok_and(|age| age < crate::load::WARMING);
+        self.tabs.lock().unwrap().values().filter(|t| t.session.is_some() && t.started.is_some_and(warm)).count()
     }
 
     fn machine_ids(&self) -> (String, String) {

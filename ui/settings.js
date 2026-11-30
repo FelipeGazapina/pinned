@@ -1999,6 +1999,8 @@ function checkedText() {
   if (!checked) return "Not checked yet. Connectors are checked every minute.";
   const at = new Date(checked.at).toLocaleTimeString(APP_LOCALE);
   const age = checkedStale() ? ` (${Math.floor((Date.now() - new Date(checked.at).getTime()) / 60000)} min ago)` : "";
+  // A run that waits for a machine with memory free is not a failure: a later check starts it.
+  if (checked.error && /^a session in .* waits for free memory: /.test(checked.error)) return `Last checked at ${at}${age}. ${checked.error[0].toUpperCase()}${checked.error.slice(1)}.`;
   return checked.error ? `Last check at ${at}${age} failed: ${checked.error}` : `Last checked at ${at}${age}. Connectors are checked every minute.`;
 }
 
