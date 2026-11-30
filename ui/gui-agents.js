@@ -230,17 +230,24 @@ function patchWorkerSteps(tab, rows) {
 }
 
 /** The thread's workers in one block: how many are finished, at work and waiting on the user, then a row
- * each. In the turn that started them it lists every worker, failed ones with their error. Away from
- * that turn it lists only the unfinished ones (needs and working), but still counts them all. */
+ * each for the unfinished ones (needs and working). In the turn that started them a failed worker keeps
+ * its row too, with its error, and the done and cancelled ones fold into one line that opens to them.
+ * Away from that turn it lists only the unfinished ones, but still counts them all. */
 function workersBlockHtml(tab, t, home = true) {
   const all = workersNow(tab);
-  const rows = all.filter((row) => home || !FINISHED_STATES.has(row.state));
-  if (!rows.length) return "";
+  const shown = (row) => !FINISHED_STATES.has(row.state) || (home && row.state === "failed");
+  const rows = all.filter(shown);
+  const folded = home ? all.filter((row) => !shown(row)) : [];
+  if (!rows.length && !folded.length) return "";
   const s = workersSummary(all);
   const working = s.working ? `<span class="workers-working">${s.working} working${s.since ? ` · ${tickerHtml(s.since, workersClock(tab, all))}` : ""}</span>` : "";
   const needs = s.needs ? `<span class="workers-needs">${s.needs} needs you</span>` : "";
+  const open = !!t?.open.has("workers:finished");
+  const fold = folded.length
+    ? `<button type="button" class="workers-finished" data-toggle="workers:finished" aria-expanded="${open}">${icon("chevron-right", "chev")}<span>${folded.length} finished</span></button>${open ? folded.map((row) => workerRowHtml(tab, row, t)).join("") : ""}`
+    : "";
   return `<section class="workers" aria-label="Workers"><div class="workers-head">${icon("worker", "lead")}<span class="workers-title">Workers</span><span class="workers-count">${s.done} of ${s.total} done</span><span class="spacer"></span>${working}${needs}</div>
-    <div class="worker-rows">${rows.map((row) => workerRowHtml(tab, row, t)).join("")}</div></section>`;
+    <div class="worker-rows">${rows.map((row) => workerRowHtml(tab, row, t)).join("")}${fold}</div></section>`;
 }
 
 /** The turn the Workers block sits in: the last one that started a worker or an agent. */
