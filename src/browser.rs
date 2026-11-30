@@ -2,9 +2,10 @@
 //! can't give a cross-origin page's history, title, devtools, zoom or a screenshot.
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
-use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, Webview, WebviewBuilder};
+use tauri::webview::{DownloadEvent, NewWindowFeatures, NewWindowResponse, PageLoadEvent, Webview, WebviewBuilder};
 use tauri::{AppHandle, Emitter, EventTarget, LogicalPosition, LogicalSize, Manager, Rect, Runtime, WebviewUrl, Window};
 
 #[derive(Deserialize, Clone, Copy)]
@@ -143,6 +144,36 @@ fn report<R: Runtime>(app: &AppHandle<R>, id: &str) {
     );
 }
 
+const SIGN_IN_WINDOW: &str = "sign-in-window-";
+
+/// A popup that `window.open` gives a size, as "Continue with Google" does, opens as a window of the
+/// page's own rather than a tab: the page keeps it as `window.opener` and shares its cookies, so the
+/// provider's answer gets back to it. A plain link to a new window still opens a tab.
+fn sign_in_window<R: Runtime>(app: &AppHandle<R>, url: &tauri::Url, features: NewWindowFeatures) -> tauri::Result<tauri::WebviewWindow<R>> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let blank = "about:blank".parse().expect("about:blank is an address");
+    let label = format!("{SIGN_IN_WINDOW}{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let closing = app.clone();
+    tauri::WebviewWindowBuilder::new(app, &label, WebviewUrl::External(blank))
+        .window_features(features)
+        .title(url.host_str().unwrap_or("Sign in"))
+        .on_document_title_changed(|window, title| drop(window.set_title(&title)))
+        // WebKit on macOS leaves a page's own `window.close()` to the app, which a sign-in popup calls
+        // once it has answered: it comes back as a navigation to this address, which closes the window.
+        .initialization_script("window.close = () => { location.href = 'pinned-close:'; };")
+        .on_navigation(move |to| {
+            if to.scheme() != "pinned-close" {
+                return true;
+            }
+            if let Some(window) = closing.get_webview_window(&label) {
+                let _ = window.close();
+            }
+            false
+        })
+        .devtools(true)
+        .build()
+}
+
 /// Shows the page `id` at `at`, opening it on `url` the first time.
 #[tauri::command]
 pub async fn browser_show(app: AppHandle, window: Window, id: String, url: String, at: Bounds) -> Result<(), String> {
@@ -166,7 +197,13 @@ pub async fn browser_show(app: AppHandle, window: Window, id: String, url: Strin
                 report(&on_load, &load_id);
             }
         })
-        .on_new_window(move |url, _| {
+        .on_new_window(move |url, features| {
+            if features.size().is_some() {
+                match sign_in_window(&on_popup, &url, features) {
+                    Ok(window) => return NewWindowResponse::Create { window },
+                    Err(e) => eprintln!("pinned: popup {url}: {e}"),
+                }
+            }
             emit(&on_popup, Event::Popup { id: popup_id.clone(), url: url.to_string() });
             NewWindowResponse::Deny
         })
@@ -230,7 +267,7 @@ pub fn close_all(app: &AppHandle) {
         }
     }
     for (name, window) in app.webview_windows() {
-        if name.starts_with("preview-window-") {
+        if name.starts_with("preview-window-") || name.starts_with(SIGN_IN_WINDOW) {
             let _ = window.destroy();
         }
     }
