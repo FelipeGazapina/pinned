@@ -2479,6 +2479,7 @@ const actions = {
     const gone = project || posthogProjects()[0]?.project;
     settings.posthog_projects = posthogProjects().filter((p) => p.project !== gone);
     settings.posthog = settings.posthog_projects[0] ?? null;
+    await pullSettings();
     showPage("integrations");
   },
   "add-posthog-project"() {

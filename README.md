@@ -676,7 +676,9 @@ With two projects or more, the trigger's panel has a **Project** list, and the w
 the project it picks by its id. A workflow that names none, as one saved before several
 projects, reads the default project; an older app that saves a workflow naming a project leaves
 that project as it was. Disconnecting the default project leaves the workflows that read it
-naming it, so they never start reading the next project's errors. A workflow saves,
+naming it, so they never start reading the next project's errors. When it is the only
+project, there is no next one: those workflows keep naming none, and read whichever project is
+connected next, from the moment it is connected. A workflow saves,
 turned on, only while the project it reads is connected; if that project is disconnected later,
 the workflow's check reports it until it is connected again or the workflow picks another.
 

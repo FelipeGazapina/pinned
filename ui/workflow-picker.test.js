@@ -393,6 +393,7 @@ test("connecting a second PostHog project adds it after the default, the same id
   assert.equal(env.context.__settings().posthog_projects[1].project_name, "Mobile app");
   await env.context.__actions["disconnect-posthog"]({ dataset: { project: "12345" } });
   assert.deepEqual({ ...env.calls.findLast((call) => call.cmd === "disconnect_posthog") }, { cmd: "disconnect_posthog", project: "12345" });
+  assert.equal(env.calls.at(-1).cmd, "get_settings", "the hub's pins on workflows are read back");
   assert.equal(ids(), "678");
   assert.equal(env.context.__settings().posthog.project, "678", "the next project becomes the default");
 });
