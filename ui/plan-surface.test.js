@@ -178,8 +178,11 @@ test("a plan text with markup renders as plain text", async () => {
   assert.ok(!html.includes("<b>bold</b>") && !html.includes("<strong>"), "no bold element is created from the markup");
 });
 
-test("zoom, a folded list and the picked plan survive a re-render", async () => {
-  const second = plan({ id: "p2", title: "Fix the export job", lists: [{ id: "l3", name: "Diagnose", task: null, steps: [STEP({ id: "s7", name: "Read the logs", state: "pending" })] }] });
+test("a folded list, the picked plan and the picked step survive a re-render", async () => {
+  const second = plan({ id: "p2", title: "Fix the export job", lists: [
+    { id: "l3", name: "Diagnose", task: null, steps: [STEP({ id: "s7", name: "Read the logs", state: "pending" })] },
+    { id: "l4", name: "Repair", task: null, steps: [STEP({ id: "s8", name: "Patch the job", state: "pending", what: "Retry on timeout" })] },
+  ] });
   const h = harness({ reply: () => [plan(), second] });
   const tab = captain([glance(), glance({ id: "p2", title: "Fix the export job" })]);
   h.tabs.push(tab);
@@ -192,19 +195,58 @@ test("zoom, a folded list and the picked plan survive a re-render", async () => 
   await flush();
 
   h.click("[data-plan]", { plan: "p2" });
-  h.click("[data-zoom]", { zoom: "1" });
   h.click("[data-fold]", { fold: "l3" });
+  h.click("[data-step]", { step: "s8" });
   await flush();
-  assert.equal(s.zoom, 2, "zoom is kept in the surface's panel state");
   assert.deepEqual([...s.folded], ["l3"], "the folded list is kept");
   assert.equal(s.plan, "p2", "the picked plan is kept");
+  assert.equal(s.step, "s8", "the picked step is kept");
   assert.ok(h.log.saved > 0, "the panel state is saved");
 
   h.run("renderPlanPanel(shownSurface(active))");
   const html = h.html();
-  assert.ok(html.includes('<span class="pl-zoom-name">Details</span>'), "the Details zoom shows again");
   assert.ok(/class="pl-list folded"[\s\S]*Diagnose/.test(html), "the folded list stays folded");
   assert.ok(/data-plan="p2"[^>]*aria-selected="true"/.test(html), "the picked plan stays picked");
+  assert.ok(/data-step="s8"[^>]*aria-expanded="true"[\s\S]*Retry on timeout/.test(html), "the picked step shows what it does under its row");
+});
+
+test("the top card says what needs the user, what runs now and what comes next, in plain words", async () => {
+  const mixed = plan({
+    lists: [
+      {
+        id: "l1",
+        name: "Build",
+        task: null,
+        steps: [
+          STEP({ id: "s1", name: "Draft the form", state: "done" }),
+          STEP({ id: "s2", name: "Post to Slack", state: "waiting", why: "Posting needs your go" }),
+          STEP({ id: "s3", name: "Report back", state: "pending" }),
+        ],
+      },
+    ],
+  });
+  const h = harness({ reply: () => [mixed] });
+  const tab = captain([glance({ state: "needs_you" }), glance({ id: "p2", title: "Fix the export job", state: "needs_you" })]);
+  h.tabs.push(tab);
+  h.context.active = tab;
+  tab.panel.open = true;
+  tab.panel.surfaces.push({ id: "plan", kind: "plan", title: "Plan" });
+  tab.panel.active = "plan";
+  h.run("renderPlanPanel(shownSurface(active))");
+  await flush();
+  const html = decode(h.html());
+  const card = /<div class="pl-now" data-state="waiting">([\s\S]*?)<\/div>/.exec(html)?.[1] ?? "";
+  assert.ok(card.includes("Needs you") && card.includes("Post to Slack"), "the card names the step that waits for the user");
+  assert.ok(card.includes("Posting needs your go"), "with why it waits");
+  assert.ok(/Next<\/span>Report back/.test(card), "and the step after it");
+  assert.ok(html.includes("1 of 3 steps done"), "the plan says how far it is in words");
+  assert.ok(/class="pl-also" data-plan="p2"[\s\S]*Another plan needs you: Fix the export job/.test(html), "another plan that needs the user is named above");
+  assert.ok(!html.includes("<dt>Branch</dt>") && !html.includes("<dt>List</dt>"), "no Branch or List jargon");
+
+  mixed.lists[0].steps.forEach((x) => (x.state = "done"));
+  mixed.finished_at = 1763000000000;
+  h.run("renderPlanPanel(shownSurface(active))");
+  assert.ok(/<div class="pl-now" data-state="done">[\s\S]*All done/.test(h.html()), "a finished plan reads All done");
 });
 
 test("auto-open: once per new plan id, on the viewed Captain with its panel closed", () => {
