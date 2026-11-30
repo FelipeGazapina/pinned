@@ -2532,16 +2532,11 @@ impl Storage for FileStorage {
         Some(key.trim().to_owned()).filter(|k| !k.is_empty())
     }
 
+    /// A write that fails leaves the key that was there: an empty or partly written key would be
+    /// read as a real one, and the PostHog default's key is copied from `POSTHOG_KEY`.
     fn write_key(&self, name: &str, key: &str) -> Result<(), String> {
-        use std::io::Write;
-        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let file = key_file(name);
-        crate::private::file()
-            .create(true)
-            .truncate(true)
-            .open(self.dir.join(&file))
-            .and_then(|mut f| f.write_all(key.as_bytes()))
-            .map_err(|e| e.to_string())?;
+        replace_file(&self.dir, &file, key.as_bytes())?;
         if file != name {
             let _ = std::fs::remove_file(self.dir.join(name));
         }
@@ -8051,6 +8046,18 @@ mod tests {
                 assert!(files(&dir).is_empty());
                 let _ = std::fs::remove_dir_all(&dir);
             }
+        }
+
+        #[test]
+        fn a_key_write_that_fails_leaves_the_key_that_was_there() {
+            let dir = temp_dir("fs-key-fails");
+            let storage = FileStorage::new(dir.clone());
+            storage.write_key(POSTHOG_KEY, "phx_old_default").unwrap();
+            // The temp file cannot be made, so nothing reaches the key's own file.
+            std::fs::create_dir_all(dir.join(format!(".{}.tmp", key_file(POSTHOG_KEY)))).unwrap();
+            assert!(storage.write_key(POSTHOG_KEY, "phx_next_default").is_err());
+            assert_eq!(storage.key(POSTHOG_KEY).as_deref(), Some("phx_old_default"));
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]
