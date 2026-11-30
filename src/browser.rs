@@ -107,15 +107,15 @@ fn emit<R: Runtime>(app: &AppHandle<R>, event: Event) {
 fn report<R: Runtime>(app: &AppHandle<R>, id: &str) {
     let (app, id) = (app.clone(), id.to_string());
     let Ok(webview) = page(&app, &id) else { return };
+    // On macOS the page's own URL is read below: tauri's `url()` panics there while a page has none,
+    // as one whose first load hasn't committed or whose content process died.
+    #[cfg(not(target_os = "macos"))]
     let url = webview.url().map(|u| u.to_string()).unwrap_or_default();
     let devtools = webview.is_devtools_open();
     let window = app.get_webview_window(&window_label(&id)).is_some();
     #[cfg(target_os = "macos")]
     let _ = webview.with_webview(move |pw| {
         let mut state = native::state(&pw);
-        if state.url.is_empty() {
-            state.url = url;
-        }
         state.devtools = devtools;
         state.window = window;
         emit(&app, Event::State { id, state });
