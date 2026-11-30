@@ -209,7 +209,7 @@ impl LocalHub<'_> {
             HubCall::ConnectVercel { key } => done(self.connectors.connect_vercel(&key).await),
             HubCall::DisconnectVercel => done(self.connectors.disconnect_vercel()),
             HubCall::ConnectPosthog { key, project, host } => done(self.connectors.connect_posthog(&key, &project, &host).await),
-            HubCall::DisconnectPosthog => done(self.connectors.disconnect_posthog()),
+            HubCall::DisconnectPosthog { project } => done(self.connectors.disconnect_posthog(&project)),
             HubCall::ConnectElevenlabs { key } => done(self.connectors.connect_elevenlabs(&key).await),
             HubCall::DisconnectElevenlabs => done(self.connectors.disconnect_elevenlabs()),
             HubCall::ElevenlabsVoices => done(self.connectors.elevenlabs_voices().await),

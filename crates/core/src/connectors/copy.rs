@@ -225,6 +225,7 @@ fn project(store: &super::Store, storage: &dyn Storage, fires: Vec<Fire>) -> (BT
         vercel,
         // The PostHog key does not travel with an account copy.
         posthog: _,
+        posthog_projects: _,
         // Nor does the ElevenLabs key.
         elevenlabs: _,
         upstash,
@@ -368,6 +369,9 @@ fn assemble(existing: Option<&super::Store>, items: &BTreeMap<Item, Version>, pr
             offline_runner: existing.offline_runner.clone(),
             held_for: existing.held_for.clone(),
             handbacks: existing.handbacks.clone(),
+            // PostHog stays out of a copy, so what was handed back cannot hold it.
+            posthog: existing.posthog.clone(),
+            posthog_projects: existing.posthog_projects.clone(),
             ..super::Store::default()
         },
         None => super::Store::default(),
@@ -835,7 +839,15 @@ mod tests {
     fn take_back_keeps_the_later_name_and_joins_handled() {
         refuse_real_home();
         let (connectors, dir) = seeded("back");
+        let web = crate::posthog::Account { host: "https://us.posthog.com".into(), project: "12345".into(), project_name: "Web".into(), key_hint: "…k3y9".into() };
+        let mobile = crate::posthog::Account { project: "678".into(), project_name: "Mobile".into(), ..web.clone() };
+        {
+            let mut store = connectors.store.lock().unwrap();
+            store.posthog = Some(web.clone());
+            store.posthog_projects = vec![web, mobile];
+        }
         let (items, mut progress, _) = connectors.copy_parts();
+        assert!(!items.keys().any(|item| item.as_str().contains("posthog")), "PostHog does not travel");
         let item = Item::workflow("c1");
         let current = items.get(&item).unwrap().clone();
         let mut renamed = current.clone();
@@ -858,6 +870,8 @@ mod tests {
         assert_eq!(connectors_json[1]["handled"], json!(["ISSUE-9"]));
         assert_eq!(connectors_json[0]["since"], "2026-01-01T00:00:00Z");
         assert_eq!(store["slack_bots"][0]["id"], "U2");
+        assert_eq!(store["posthog"]["project"], "12345", "the hub keeps its PostHog projects");
+        assert_eq!(store["posthog_projects"][1]["project"], "678");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

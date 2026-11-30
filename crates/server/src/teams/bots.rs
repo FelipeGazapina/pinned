@@ -649,7 +649,7 @@ mod tests {
         let observes = workflow(json!({ "kind": "observability", "source": { "kind": "posthog" } }));
         assert_eq!(available(&observes, std::slice::from_ref(&observes)), Err(OBSERVABILITY_NOT_YET.into()));
         let mut drawn = workflow(json!({ "kind": "manual" }));
-        drawn.graph = Some(graph(Watch::Observability { source: ObservabilitySource::Posthog }));
+        drawn.graph = Some(graph(Watch::Observability { source: ObservabilitySource::Posthog { project: String::new() } }));
         assert_eq!(available(&drawn, std::slice::from_ref(&drawn)), Err(OBSERVABILITY_NOT_YET.into()), "a graph's observability watch too");
         let manual = workflow(json!({ "kind": "manual" }));
         assert_eq!(available(&manual, std::slice::from_ref(&manual)), Ok(()));

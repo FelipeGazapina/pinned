@@ -308,7 +308,8 @@ test("with PostHog connected, the new workflow watches PostHog errors, and its p
   assert.deepEqual(plain(saved.trigger), { kind: "observability", source: { kind: "posthog" } }, "the source is saved");
   assert.equal(saved.team, "ENG");
   const trigger = env.context.__steps["observability-trigger"].fields(draft);
-  assert.match(trigger, /every minute, only for errors first seen after the workflow is saved or turned on, and starts each error once/);
+  assert.match(trigger, /every minute, only for errors first seen after the workflow is saved, turned on or moved to another project, and starts each error once/);
+  assert.doesNotMatch(trigger, /data-bind="trigger.source.project"/, "with one project there is nothing to pick");
   assert.match(trigger, /Web app/);
   const ticket = env.context.__steps.ticket.fields(draft);
   assert.match(ticket, /Team <input data-bind="team"/);
@@ -351,6 +352,77 @@ test("the PostHog card: not connected it asks for host, project and key; connect
   assert.match(connected, /…k3y9/);
   assert.match(connected, /data-action="disconnect-posthog"/);
   assert.doesNotMatch(connected, /posthog-key|phx_/, "no key field and no key");
+});
+
+const MOBILE = { host: "https://eu.posthog.com", project: "678", project_name: "Mobile", key_hint: "…2nd0" };
+
+test("the PostHog card lists every project, the default first, each with its own Disconnect, and Add a project opens the form", async () => {
+  const env = load({});
+  const observes = (name, project) => ({ name, trigger: { kind: "observability", source: { kind: "posthog", ...(project ? { project } : {}) } } });
+  env.context.__setSettings({ ...env.context.__settings(), posthog: POSTHOG, posthog_projects: [POSTHOG, MOBILE], connectors: [observes("Web errors"), observes("Mobile errors", "678")] });
+  const card = env.context.posthogCardHtml();
+  assert.match(card, /Web app<\/b> \(12345\) on US cloud <span class="badge" data-on="true">Default<\/span>/);
+  assert.match(card, /Mobile<\/b> \(678\) on EU cloud/);
+  assert.match(card, /Read by: Web errors/, "a workflow that names no project reads the default");
+  assert.match(card, /Read by: Mobile errors/);
+  assert.match(card, /data-action="disconnect-posthog" data-project="12345"/);
+  assert.match(card, /data-action="disconnect-posthog" data-project="678"/);
+  assert.match(card, /data-action="add-posthog-project"/);
+  assert.doesNotMatch(card, /id="posthog-key"/, "the form waits for Add a project");
+  env.context.__actions["add-posthog-project"]();
+  assert.match(env.context.posthogCardHtml(), /id="posthog-key" type="password"/);
+});
+
+test("connecting a second PostHog project adds it after the default, the same id again replaces it, and Disconnect names its project", async () => {
+  let answer = MOBILE;
+  const env = load({ reply: (call) => (call.cmd === "connect_posthog" ? answer : {}) });
+  env.context.__setSettings({ ...env.context.__settings(), posthog: POSTHOG });
+  const byId = env.context.document.getElementById;
+  const connect = async () => {
+    byId("posthog-key").value = "phx_fake";
+    byId("posthog-project").value = answer.project;
+    await env.context.__actions["connect-posthog"]();
+  };
+  const ids = () => env.context.__settings().posthog_projects.map((p) => p.project).join(",");
+  await connect();
+  assert.equal(ids(), "12345,678");
+  assert.equal(env.context.__settings().posthog.project, "12345", "the default stays");
+  answer = { ...MOBILE, project_name: "Mobile app" };
+  await connect();
+  assert.equal(ids(), "12345,678");
+  assert.equal(env.context.__settings().posthog_projects[1].project_name, "Mobile app");
+  await env.context.__actions["disconnect-posthog"]({ dataset: { project: "12345" } });
+  assert.deepEqual({ ...env.calls.findLast((call) => call.cmd === "disconnect_posthog") }, { cmd: "disconnect_posthog", project: "12345" });
+  assert.equal(env.calls.at(-1).cmd, "get_settings", "the hub's pins on workflows are read back");
+  assert.equal(ids(), "678");
+  assert.equal(env.context.__settings().posthog.project, "678", "the next project becomes the default");
+});
+
+test("with two PostHog projects, an observability workflow picks its project, which is saved and kept on the graph", async () => {
+  const env = load({ linear: LINEAR });
+  env.context.__setSettings({ ...env.context.__settings(), posthog: POSTHOG, posthog_projects: [POSTHOG, MOBILE] });
+  const draft = env.context.blank("observability");
+  const step = env.context.__steps["observability-trigger"];
+  const fields = step.fields(draft);
+  assert.match(fields, /Project <select data-bind="trigger.source.project"><option value="12345" selected>Web app on US cloud \(default\)<\/option><option value="678">Mobile on EU cloud<\/option>/);
+  assert.equal(draft.trigger.source.project, undefined, "showing the panel changes nothing");
+  assert.equal(env.context.__tidy(draft).trigger.source.project, "12345", "the default is saved by its id, so removing it never moves the workflow");
+  assert.equal(step.summary(draft), "in Web app");
+  draft.trigger.source.project = "678";
+  assert.equal(step.summary(draft), "in Mobile");
+  assert.match(step.fields(draft), /Reads project <b>Mobile<\/b> \(678\) on EU cloud/);
+  const plain = (value) => JSON.parse(JSON.stringify(value));
+  assert.deepEqual(plain(env.context.__tidy(draft).trigger), { kind: "observability", source: { kind: "posthog", project: "678" } });
+  const watch = PinnedGraph.watchOf(draft.trigger);
+  assert.deepEqual(plain(watch), { kind: "observability", source: { kind: "posthog", project: "678" } });
+  assert.deepEqual(plain(PinnedGraph.triggerFromWatch(watch)), plain(draft.trigger), "the graph keeps the project");
+  draft.trigger.source.project = "999";
+  assert.deepEqual([...step.issues(draft)], ["PostHog project 999 is not connected: pick another one."]);
+  assert.match(step.fields(draft), /<option value="999" selected>Project 999 \(not connected\)<\/option>/);
+  env.context.__setSettings({ ...env.context.__settings(), posthog_projects: [POSTHOG] });
+  const single = env.context.blank("observability");
+  assert.doesNotMatch(step.fields(single), /trigger.source.project/, "one project: nothing to pick");
+  assert.deepEqual(plain(env.context.__tidy(single).trigger), { kind: "observability", source: { kind: "posthog" } }, "and it saves as before");
 });
 
 test("Connect on the PostHog card names the first empty field and sends nothing", async () => {

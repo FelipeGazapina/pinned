@@ -624,7 +624,7 @@ mod tests {
 
     #[test]
     fn an_observability_trigger_refuses_steps_that_need_a_thread_or_an_issue() {
-        let trigger = node("trigger", "Start", NodeKind::Trigger { watch: Watch::Observability { source: ObservabilitySource::Posthog } });
+        let trigger = node("trigger", "Start", NodeKind::Trigger { watch: Watch::Observability { source: ObservabilitySource::Posthog { project: String::new() } } });
         let talk = node("talk", "Talk", NodeKind::Talk { prompt: String::new() });
         let ok = Graph { nodes: vec![trigger.clone(), talk], edges: vec![edge("trigger", "out", "talk")] };
         assert_eq!(ok.validate(&|_| false), Ok(()));

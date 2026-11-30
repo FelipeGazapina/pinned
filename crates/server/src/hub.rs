@@ -1082,7 +1082,7 @@ impl Hub {
             HubCall::ConnectVercel { key } => (json(c().await?.connect_vercel(&key).await?), true),
             HubCall::DisconnectVercel => (json(c().await?.disconnect_vercel()?), true),
             HubCall::ConnectPosthog { key, project, host } => (json(c().await?.connect_posthog(&key, &project, &host).await?), true),
-            HubCall::DisconnectPosthog => (json(c().await?.disconnect_posthog()?), true),
+            HubCall::DisconnectPosthog { project } => (json(c().await?.disconnect_posthog(&project)?), true),
             HubCall::ConnectElevenlabs { key } => (json(c().await?.connect_elevenlabs(&key).await?), true),
             HubCall::DisconnectElevenlabs => (json(c().await?.disconnect_elevenlabs()?), true),
             HubCall::ElevenlabsVoices => (json(c().await?.elevenlabs_voices().await?), false),

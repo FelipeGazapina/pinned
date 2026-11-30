@@ -1251,7 +1251,12 @@ pub enum HubCall {
     /// `posthog::Account`, once PostHog let the key read `project` on `host` (`us`, `eu` or an
     /// `https://` site).
     ConnectPosthog { key: String, project: String, host: String },
-    DisconnectPosthog,
+    /// Removes the PostHog project `project`, or the default project when it is empty, as an app
+    /// from before several projects sends it.
+    DisconnectPosthog {
+        #[serde(default)]
+        project: String,
+    },
     /// `elevenlabs::Account`, once ElevenLabs took the key.
     ConnectElevenlabs { key: String },
     DisconnectElevenlabs,
@@ -2625,7 +2630,9 @@ mod tests {
             HubCall::ConnectPosthog { key: "phx_1".into(), project: "12345".into(), host: "eu".into() },
             json!({ "cmd": "connect_posthog", "key": "phx_1", "project": "12345", "host": "eu" }),
         );
-        round_trip(HubCall::DisconnectPosthog, json!({ "cmd": "disconnect_posthog" }));
+        round_trip(HubCall::DisconnectPosthog { project: "12345".into() }, json!({ "cmd": "disconnect_posthog", "project": "12345" }));
+        let old: HubCall = serde_json::from_value(json!({ "cmd": "disconnect_posthog" })).unwrap();
+        assert!(matches!(old, HubCall::DisconnectPosthog { project } if project.is_empty()), "an older app's call removes the default project");
         round_trip(HubCall::ConnectElevenlabs { key: "sk_1".into() }, json!({ "cmd": "connect_elevenlabs", "key": "sk_1" }));
         round_trip(HubCall::DisconnectElevenlabs, json!({ "cmd": "disconnect_elevenlabs" }));
         round_trip(HubCall::ElevenlabsVoices, json!({ "cmd": "elevenlabs_voices" }));
@@ -2742,7 +2749,7 @@ mod tests {
             }),
         );
         round_trip(
-            ToClient::Settings { settings: Settings { linear: None, slack: None, slack_bots: vec![], github: None, vercel: None, posthog: None, elevenlabs: None, upstash: None, box_claude_tokens: BTreeMap::new(), connectors: vec![], checked: None, boxes: BoxAccess::default(), box_asks: vec![], convex: vec![], ideas: vec![], repo_insight: Default::default(), schedules: vec![], offline_runner: None, workflows_held_for: None } },
+            ToClient::Settings { settings: Settings { linear: None, slack: None, slack_bots: vec![], github: None, vercel: None, posthog: None, posthog_projects: vec![], elevenlabs: None, upstash: None, box_claude_tokens: BTreeMap::new(), connectors: vec![], checked: None, boxes: BoxAccess::default(), box_asks: vec![], convex: vec![], ideas: vec![], repo_insight: Default::default(), schedules: vec![], offline_runner: None, workflows_held_for: None } },
             json!({ "type": "settings", "settings": { "linear": null, "slack": null, "github": null, "vercel": null, "upstash": null, "connectors": [], "checked": null } }),
         );
         let old: ToClient = serde_json::from_value(json!({ "type": "machines", "machines": [] })).unwrap();

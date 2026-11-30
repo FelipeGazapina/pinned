@@ -140,7 +140,7 @@ pub fn box_may_send(call: &HubCall) -> Result<(), String> {
         | HubCall::ConnectVercel { .. }
         | HubCall::DisconnectVercel
         | HubCall::ConnectPosthog { .. }
-        | HubCall::DisconnectPosthog
+        | HubCall::DisconnectPosthog { .. }
         | HubCall::ConnectElevenlabs { .. }
         | HubCall::DisconnectElevenlabs
         | HubCall::SetElevenlabsVoice { .. }
