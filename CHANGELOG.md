@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.18.15 (2026-11-30)
+
+### Added
+
+- Connectors has ElevenLabs. Paste an API key and pick a voice. While it is connected, an Orchestrator's or a Captain's finished answer has a Listen button beside Copy, and each Captain report in the Orchestrator thread has one in its header. The key stays on the hub and never reaches the browser or an agent.
+
+### Changed
+
+- A Captain's Workers block, in the turn that started them, shows only working, waiting and failed workers. Finished and cancelled ones fold into one line at the bottom that opens to them.
+- Workflow runs wait for free memory like workers and Captains do. A run that a machine refuses goes to the next one, or waits for the workflow's next check, and a graph run waits at its session step instead of failing. A session that started in the last 2 minutes counts as 600 MB until its real use shows, so a backlog no longer starts all at once. Settings › Workflows says a run waits for free memory.
+- A team's Upstash connector asks for the Box key alone. Its boxes sign in with the team's Claude token for boxes.
+
+### Fixed
+
+- The browser panel's Add menu and other open menus stay above the page instead of being drawn under it.
+- Sign-in popups, such as Continue with Google, open as a real window that hands the result back to their page.
+
 ## 0.18.14 (2026-11-30)
 
 ### Fixed
