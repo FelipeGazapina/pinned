@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.18.14 (2026-11-30)
+
+### Fixed
+
+- pinned no longer quits on macOS when the browser panel asks for the state of a page that has no address yet, as one whose first load hasn't started or whose page process died.
+
 ## 0.18.13 (2026-11-30)
 
 ### Added
