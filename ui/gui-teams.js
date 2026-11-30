@@ -81,8 +81,8 @@ const TEAMS_TEXT = {
   keptNote: "You paste the key in a form here in pinned. It is kept with the team and is never shown again.",
   noRush: "No rush: you can connect later. Until then you can set up bots and groups, but no bot runs.",
   form: {
-    upstash: { title: "Connect the Upstash key", fields: [{ id: "key", label: "Upstash Box key", placeholder: "box_…" }, { id: "claude_token", label: "Claude token", placeholder: "sk-ant-oat01-…", note: CLAUDE_SOURCE }], about: "Create the Box API key in the Box tab of the Upstash console. The Claude token comes from claude setup-token." },
-    claude: { title: "Connect the Claude token for boxes", fields: [{ id: "name", label: "Name", placeholder: "team", plain: true, value: "team" }, { id: "token", label: "Claude token", placeholder: "sk-ant-oat01-…", note: CLAUDE_SOURCE }], about: "Run claude setup-token in a terminal and paste what it prints. Connect the Upstash key first." },
+    upstash: { title: "Connect the Upstash key", fields: [{ id: "key", label: "Upstash Box key", placeholder: "box_…" }], about: "Create the Box API key in the Box tab of the Upstash console. The bots sign in to Claude with the team's Claude token for boxes." },
+    claude: { title: "Connect the Claude token for boxes", fields: [{ id: "token", label: "Claude token", placeholder: "sk-ant-oat01-…", note: CLAUDE_SOURCE }], about: "Run claude setup-token in a terminal and paste what it prints. Connect the Upstash key first." },
     github: { title: "Connect the GitHub token", fields: [{ id: "token", label: "GitHub token", placeholder: "ghp_…" }], about: "A token that can read the repositories the bots clone." },
     linear: { title: "Connect the Linear key", fields: [{ id: "key", label: "Linear API key", placeholder: "lin_api_…" }], about: "A personal API key from Linear's Settings, Security & access, made for the team's own Linear user." },
   },
@@ -453,7 +453,7 @@ function teamWizardCredHtml() {
 function teamWizardFormHtml(cred) {
   const f = TEAMS_TEXT.form[cred];
   const fields = f.fields
-    .map((x) => `<label class="tm-field"><span>${teamsEsc(x.label)}</span><input data-field="${x.id}" type="${x.plain ? "text" : "password"}" autocomplete="off" spellcheck="false" placeholder="${teamsEsc(x.placeholder)}"${x.value ? ` value="${teamsEsc(x.value)}"` : ""}>${x.plain ? "" : `<span class="tm-field-note">${teamsEsc(TEAMS_TEXT.keyAccess)}</span>`}${x.note ? `<span class="tm-field-note">${teamsEsc(x.note)}</span>` : ""}</label>`)
+    .map((x) => `<label class="tm-field"><span>${teamsEsc(x.label)}</span><input data-field="${x.id}" type="password" autocomplete="off" spellcheck="false" placeholder="${teamsEsc(x.placeholder)}"><span class="tm-field-note">${teamsEsc(TEAMS_TEXT.keyAccess)}</span>${x.note ? `<span class="tm-field-note">${teamsEsc(x.note)}</span>` : ""}</label>`)
     .join("");
   return `<form class="tm-form" data-tm="form" data-cred="${cred}" autocomplete="off">
     <h3>${f.title}</h3>${fields}<p class="tm-note">${teamsEsc(f.about)}</p>${tmError(teamWizard.formError)}
@@ -607,8 +607,9 @@ async function teamWizardNext() {
 
 /** The personal call inside a team call, for the key form `cred`, with what the person typed. */
 function credentialCall(cred, v) {
-  if (cred === "upstash") return { cmd: "connect_upstash", key: v.key, claude_token: v.claude_token };
-  if (cred === "claude") return { cmd: "set_box_claude_token", name: v.name, token: v.token };
+  if (cred === "upstash") return { cmd: "connect_upstash", key: v.key };
+  // Kept for the team's default account, the one every team box signs in as.
+  if (cred === "claude") return { cmd: "set_box_claude_token", name: "claude", token: v.token };
   if (cred === "linear") return { cmd: "connect_linear", key: v.key };
   return { cmd: "connect_github", token: v.token };
 }

@@ -48,10 +48,13 @@ impl Crew {
         self.call(who, TeamOp::Hub { call })
     }
 
-    /// The owner gives the team its Upstash key and Claude token.
+    /// The owner gives the team its Upstash key alone, then the Claude token for boxes, as the
+    /// team's forms send them: its boxes sign in with that token.
     fn give_keys(&self) {
-        let connected = self.hub_op(&self.ana, json!({ "cmd": "connect_upstash", "key": BOX_KEY, "claude_token": CLAUDE_TOKEN })).unwrap();
-        assert_eq!(connected, json!({ "upstash": true, "claude": true, "github": false, "slack": false, "linear": false }), "which keys are set, never a hint");
+        let connected = self.hub_op(&self.ana, json!({ "cmd": "connect_upstash", "key": BOX_KEY })).unwrap();
+        assert_eq!(connected, json!({ "upstash": true, "claude": false, "github": false, "slack": false, "linear": false }), "which keys are set, never a hint");
+        let connected = self.hub_op(&self.ana, json!({ "cmd": "set_box_claude_token", "name": "claude", "token": CLAUDE_TOKEN })).unwrap();
+        assert_eq!(connected, json!({ "upstash": true, "claude": true, "github": false, "slack": false, "linear": false }));
     }
 
     fn connector(&self, name: &str, machine: Value) -> Value {

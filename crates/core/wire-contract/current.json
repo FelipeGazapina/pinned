@@ -5663,7 +5663,7 @@
                 ]
               },
               {
-                "description": "`upstash::Account`, once Upstash took the key. Only a signed-in app runs boxes, so this has no Tauri command.",
+                "description": "`upstash::Account`, once Upstash took the key. Only a signed-in app runs boxes, so this has no Tauri command.\nA team sends the Box key alone: its boxes sign in with the token kept for its default\naccount. A blank `claude_token` keeps the token kept before.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -5674,7 +5674,8 @@
                     "type": "string"
                   },
                   "claude_token": {
-                    "type": "string"
+                    "type": "string",
+                    "default": ""
                   }
                 },
                 "required": [
@@ -19922,7 +19923,7 @@
                 ]
               },
               {
-                "description": "`upstash::Account`, once Upstash took the key. Only a signed-in app runs boxes, so this has no Tauri command.",
+                "description": "`upstash::Account`, once Upstash took the key. Only a signed-in app runs boxes, so this has no Tauri command.\nA team sends the Box key alone: its boxes sign in with the token kept for its default\naccount. A blank `claude_token` keeps the token kept before.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -19933,13 +19934,13 @@
                     "type": "string"
                   },
                   "claude_token": {
-                    "type": "string"
+                    "type": "string",
+                    "default": ""
                   }
                 },
                 "required": [
                   "cmd",
-                  "key",
-                  "claude_token"
+                  "key"
                 ]
               },
               {
@@ -30200,7 +30201,7 @@
                 ]
               },
               {
-                "description": "`upstash::Account`, once Upstash took the key. Only a signed-in app runs boxes, so this has no Tauri command.",
+                "description": "`upstash::Account`, once Upstash took the key. Only a signed-in app runs boxes, so this has no Tauri command.\nA team sends the Box key alone: its boxes sign in with the token kept for its default\naccount. A blank `claude_token` keeps the token kept before.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -30211,7 +30212,8 @@
                     "type": "string"
                   },
                   "claude_token": {
-                    "type": "string"
+                    "type": "string",
+                    "default": ""
                   }
                 },
                 "required": [
@@ -41311,7 +41313,7 @@
                 ]
               },
               {
-                "description": "`upstash::Account`, once Upstash took the key. Only a signed-in app runs boxes, so this has no Tauri command.",
+                "description": "`upstash::Account`, once Upstash took the key. Only a signed-in app runs boxes, so this has no Tauri command.\nA team sends the Box key alone: its boxes sign in with the token kept for its default\naccount. A blank `claude_token` keeps the token kept before.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -41322,13 +41324,13 @@
                     "type": "string"
                   },
                   "claude_token": {
-                    "type": "string"
+                    "type": "string",
+                    "default": ""
                   }
                 },
                 "required": [
                   "cmd",
-                  "key",
-                  "claude_token"
+                  "key"
                 ]
               },
               {

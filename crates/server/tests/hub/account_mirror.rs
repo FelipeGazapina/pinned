@@ -57,7 +57,7 @@ fn store_json() -> Value {
 fn import_store(hub: &TestHub, account: uuid::Uuid) {
     let connectors = connectors_of(hub, account);
     assert!(connectors.import(store_json(), Keys { linear: Some(LINEAR_KEY.into()), ..Keys::default() }).unwrap(), "the account already had a store");
-    connectors.connect_upstash(&pinned_core::upstash::Keys { api_key: UPSTASH_KEY.into(), claude_token: "claude-token-not-in-the-copy".into() }).unwrap();
+    connectors.connect_upstash(&pinned_core::upstash::Keys { api_key: UPSTASH_KEY.into(), claude_token: Some("claude-token-not-in-the-copy".into()) }).unwrap();
     hub.runtime.block_on(hub.hub().db.save_tastes(account, &Tastes::default())).unwrap();
 }
 

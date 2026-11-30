@@ -442,13 +442,14 @@ test("Connect now opens a password form per credential and sends the personal ca
   const forms = a.page();
   assert.equal((forms.match(/type="password"/g) ?? []).length, 0, "no form is open before Connect now");
   a.click("connect", { cred: "upstash" });
-  assert.equal((a.page().match(/type="password"/g) ?? []).length, 2);
+  assert.equal((a.page().match(/type="password"/g) ?? []).length, 1, "the Upstash form asks the Box key alone");
+  assert.ok(!/sk-ant-oat01|Claude token<\/span>/.test(a.page()), "and no Claude token");
   assert.ok(!/value="[^"]*(box_|sk-ant)/.test(a.page()));
 
   done.cred = { upstash: true };
-  await submit("upstash", { key: "box_SECRET1", claude_token: "sk-ant-oat01-SECRET2" });
+  await submit("upstash", { key: "box_SECRET1" });
   done.cred = { upstash: true, claude: true };
-  await submit("claude", { name: "team", token: "sk-ant-oat01-SECRET3" });
+  await submit("claude", { token: "sk-ant-oat01-SECRET3" });
   done.cred = { upstash: true, claude: true, github: true };
   await submit("github", { token: "ghp_SECRET4" });
   assert.match(a.page(), />Continue</, "the three a bot needs are connected: Linear is optional");
@@ -457,8 +458,8 @@ test("Connect now opens a password form per credential and sends the personal ca
 
   const hubs = a.frames.filter((f) => f.op.op === "hub");
   assert.deepEqual(hubs, [
-    { cmd: "team", team: "t1", op: { op: "hub", call: { cmd: "connect_upstash", key: "box_SECRET1", claude_token: "sk-ant-oat01-SECRET2" } } },
-    { cmd: "team", team: "t1", op: { op: "hub", call: { cmd: "set_box_claude_token", name: "team", token: "sk-ant-oat01-SECRET3" } } },
+    { cmd: "team", team: "t1", op: { op: "hub", call: { cmd: "connect_upstash", key: "box_SECRET1" } } },
+    { cmd: "team", team: "t1", op: { op: "hub", call: { cmd: "set_box_claude_token", name: "claude", token: "sk-ant-oat01-SECRET3" } } },
     { cmd: "team", team: "t1", op: { op: "hub", call: { cmd: "connect_github", token: "ghp_SECRET4" } } },
     { cmd: "team", team: "t1", op: { op: "hub", call: { cmd: "connect_linear", key: "lin_api_SECRET5" } } },
   ]);
@@ -475,14 +476,14 @@ const KEY_ADVICE = "The bot can do whatever the team's keys allow, so connect ke
 
 test("next to each key field the form says the bot can do whatever the team's keys allow", async () => {
   const a = await atStep3(ACME, { answers: { hub: null } });
-  for (const [cred, keys] of [["upstash", 2], ["claude", 1], ["github", 1]]) {
+  for (const [cred, keys] of [["upstash", 1], ["claude", 1], ["github", 1]]) {
     a.click("connect", { cred });
     const page = a.page();
     const fields = page.match(/<label class="tm-field">.*?<\/label>/g) ?? [];
     const withKey = fields.filter((f) => f.includes('type="password"'));
     assert.equal(withKey.length, keys, cred);
     for (const f of withKey) assert.equal(text(f).split(KEY_ADVICE).length - 1, 1, `${cred}: the sentence sits in the key field's own label`);
-    assert.equal((text(page).match(/whatever the team's keys allow/g) ?? []).length, keys, `${cred}: one sentence per key field, none on the name field`);
+    assert.equal((text(page).match(/whatever the team's keys allow/g) ?? []).length, keys, `${cred}: one sentence per key field`);
   }
 });
 
@@ -931,11 +932,11 @@ test("Connect AI account opens step 3 for the current team: its name and key sta
 test("saving in Connect AI account sends the credential call with the team's id, and never a create, rename or invite", async () => {
   const a = await atConnect("team-calls");
   a.click("connect", { cred: "claude" });
-  const inputs = [{ dataset: { field: "name" }, value: "team" }, { dataset: { field: "token" }, value: "sk-ant-oat01-SECRET3" }];
+  const inputs = [{ dataset: { field: "token" }, value: "sk-ant-oat01-SECRET3" }];
   a.listeners.submit({ preventDefault() {}, target: { closest: () => ({ dataset: { tm: "form", cred: "claude" }, querySelectorAll: () => inputs }) } });
   await flush();
   assert.deepEqual(a.frames.map((f) => f.op.op), ["list", "hub", "list"]);
-  assert.deepEqual(a.frames.find((f) => f.op.op === "hub"), { cmd: "team", team: "t1", op: { op: "hub", call: { cmd: "set_box_claude_token", name: "team", token: "sk-ant-oat01-SECRET3" } } });
+  assert.deepEqual(a.frames.find((f) => f.op.op === "hub"), { cmd: "team", team: "t1", op: { op: "hub", call: { cmd: "set_box_claude_token", name: "claude", token: "sk-ant-oat01-SECRET3" } } });
   assert.ok(!a.shown.some((h) => /SECRET3/.test(h)), "the token is never drawn");
 });
 
@@ -968,7 +969,7 @@ test("the Claude token field says where the token comes from, on step 3 and in C
   a.click("connect", { cred: "claude" });
   assert.ok(text(a.page()).includes(CONNECT_TOKEN_SENTENCE), "the Claude token form");
   a.click("connect", { cred: "upstash" });
-  assert.ok(text(a.page()).includes(CONNECT_TOKEN_SENTENCE), "the Claude token field of the Upstash form");
+  assert.ok(!text(a.page()).includes(CONNECT_TOKEN_SENTENCE), "the Upstash form asks no Claude token");
   const wizard = await atStep3();
   wizard.click("connect", { cred: "claude" });
   assert.ok(text(wizard.page()).includes(CONNECT_TOKEN_SENTENCE), "the create wizard's step 3");

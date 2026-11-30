@@ -1101,7 +1101,7 @@ impl Hub {
             HubCall::RemoveBoxClaudeToken { name } => (json(c().await?.remove_box_claude_token(&name)?), true),
             HubCall::MintBoxClaudeToken { machine, account: name } => {
                 let connectors = c().await?;
-                if connectors.box_keys().is_none() {
+                if connectors.box_api_key().is_none() {
                     return Err("connect Upstash Box first".into());
                 }
                 let minted = self.call_machine(account, &machine, Call::SetupToken { account: name.clone() }, MINT_WAIT).await.map_err(|e| self.too_old_to_mint(account, &machine, e))?;
