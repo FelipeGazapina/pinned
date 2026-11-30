@@ -1208,12 +1208,18 @@ impl Store {
         }
     }
 
-    /// The id of the PostHog project the workflow `id` reads now, if it watches one.
-    fn posthog_read_by(&self, id: &str) -> Option<String> {
-        match &self.connectors.iter().find(|c| c.id == id)?.trigger {
-            Trigger::Observability { source: ObservabilitySource::Posthog { project } } => self.posthog_project(project).map(|a| a.project),
-            _ => None,
-        }
+    /// Whether the workflow `id` still reads the PostHog project `project` and would still find
+    /// `issue`, first seen after its `since`: a check runs with no lock held, and the workflow can
+    /// move to another project, or be turned off and on again, before its errors settle.
+    fn still_observes(&self, id: &str, project: &str, issue: &posthog::Issue) -> bool {
+        let Some(c) = self.connectors.iter().find(|c| c.id == id) else { return false };
+        let Trigger::Observability { source: ObservabilitySource::Posthog { project: named } } = &c.trigger else { return false };
+        let reads = self.posthog_project(named).is_some_and(|a| a.project == project);
+        let after = match (DateTime::parse_from_rfc3339(&issue.first_seen), DateTime::parse_from_rfc3339(&c.since)) {
+            (Ok(first_seen), Ok(since)) => first_seen > since,
+            _ => true,
+        };
+        reads && after
     }
 
     /// Where the PostHog error of the claim key `key` (`observed_key`) opens: in the project the
@@ -1400,10 +1406,8 @@ impl Store {
                     continue;
                 }
             }
-            // A workflow moved to another project while its check ran starts none of the errors
-            // the check found in the project it read before.
-            if let Found::Observed { project, .. } = &found {
-                if self.posthog_read_by(&id).as_deref() != Some(project.as_str()) {
+            if let Found::Observed { project, issue, .. } = &found {
+                if !self.still_observes(&id, project, issue) {
                     continue;
                 }
             }
@@ -11452,6 +11456,18 @@ mod tests {
             back.trigger = Trigger::Observability { source: ObservabilitySource::Posthog { project: "12345".into() } };
             connectors.store.lock().unwrap().connectors[0] = back;
             assert_eq!(settle(&connectors).starts.len(), 1, "a workflow naming the project the check read starts it");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn errors_first_seen_before_a_workflow_was_turned_on_again_start_nothing() {
+            let (connectors, dir) = stored_with("observability-again", vec![observing()], true);
+            let settle = |c: &Connectors| c.store.lock().unwrap().settle(&["c1".into()], vec![("c1".into(), found())], checked_at(), "/bin/pinned", &[], false);
+            // Turned off and on while its check ran: `since` moved past the error the check found.
+            connectors.store.lock().unwrap().connectors[0].since = "2026-10-19T10:00:31Z".into();
+            assert!(settle(&connectors).starts.is_empty(), "first seen 10:00:30, before the workflow came back on");
+            connectors.store.lock().unwrap().connectors[0].since = "2026-10-19T10:00:29Z".into();
+            assert_eq!(settle(&connectors).starts.len(), 1);
             let _ = std::fs::remove_dir_all(dir);
         }
 
