@@ -39,7 +39,7 @@ body[data-mode="gui"][data-page="team-board"] #panel { visibility: hidden; }
 .wb-count { color: var(--g-side-muted); font-weight: 400; }
 .wb-who { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; min-width: 0; color: var(--g-side-muted); font-size: 12px; }
 .wb-who b { color: var(--g-fg); font-weight: 600; }
-.wb-profile { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 6px; border-radius: 5px; border: 1px solid var(--tc-edge); color: var(--g-fg); font-size: 11px; }
+.wb-profile { max-width: 100%; overflow-wrap: anywhere; padding: 0 6px; border-radius: 5px; border: 1px solid var(--tc-edge); color: var(--g-fg); font-size: 11px; }
 .wb-bot { font-size: 11px; }
 .wb-rule { color: var(--g-side-muted); font-size: 11px; line-height: 1.35; }
 .wb-empty-seat { font-size: 11px; color: var(--g-warning-fg); }
