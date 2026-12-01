@@ -424,7 +424,8 @@ fn not_api_path(request: &ApiRequest) -> String {
     format!("{} {} is not an ElevenLabs API path an agent may call", method_of(request), request.path)
 }
 
-/// Writes that wait for the owner: the workspace, billing, phone lines and voice cloning.
+/// Writes that wait for the owner: the workspace, billing, phone lines, outbound calls and campaigns, WhatsApp,
+/// reception and voice cloning. A segment that says `outbound` and a voice's `edit` also wait (see `route`).
 const OWNER_WRITES: &[&str] = &[
     "/v1/workspace",
     "/v1/user/subscription",
@@ -432,13 +433,29 @@ const OWNER_WRITES: &[&str] = &[
     "/v1/convai/batch-calling",
     "/v1/convai/twilio",
     "/v1/convai/sip-trunk",
+    "/v1/convai/outbound-campaigns",
+    "/v1/convai/whatsapp",
+    "/v1/convai/whatsapp-accounts",
+    "/v1/convai/phone-numbers",
+    "/v1/reception",
     "/v1/voices/add",
     "/v1/voices/pvc",
 ];
 /// Writes that speak, transcribe or tidy the history: they run at once.
 const FREE_WRITES: &[&str] = &["/v1/text-to-speech", "/v1/speech-to-text", "/v1/history"];
 /// Segments that name a credential. An agent never sees one, so a path with one is refused.
-const CREDENTIAL_SEGMENTS: &[&str] = &["api-key", "api_key", "apikey", "service-account", "service_account", "single-use-token"];
+const CREDENTIAL_SEGMENTS: &[&str] = &[
+    "api-key",
+    "api_key",
+    "apikey",
+    "service-account",
+    "service_account",
+    "single-use-token",
+    "signed-url",
+    "signed_url",
+    "client_secret",
+    "client-secret",
+];
 
 /// How the hub routes an agent's call to ElevenLabs' API, from its HTTP method and path.
 pub fn route(method: &str, path: &str) -> Route {
@@ -449,21 +466,24 @@ pub fn route(method: &str, path: &str) -> Route {
     match method.as_str() {
         "GET" | "HEAD" => Route::Free,
         "DELETE" => Route::Owner,
-        _ if OWNER_WRITES.iter().any(|prefix| under(path, prefix)) || path.split('/').any(is_outbound_call) => Route::Owner,
+        _ if OWNER_WRITES.iter().any(|prefix| under(path, prefix)) || path.split('/').any(is_outbound) || is_voice_edit(path) => Route::Owner,
         _ if FREE_WRITES.iter().any(|prefix| under(path, prefix)) => Route::Free,
         _ => Route::Checked,
     }
 }
 
-/// A path of the API: under `/v1/` or `/v2/`, with no traversal, query, fragment, escape, space or credential.
+/// A path of the API: under `/v1/` or `/v2/`, made only of ASCII letters, digits and `. _ / -`, with no empty,
+/// `.` or `..` segment and no credential. The allowlist also refuses queries, fragments, escapes and spaces.
 fn is_api_path(path: &str) -> bool {
     (path.starts_with("/v1/") || path.starts_with("/v2/"))
-        && !["..", "//", "?", "#", "\\", "%"].iter().any(|bad| path.contains(bad))
-        && !path.chars().any(char::is_whitespace)
-        && !path.split('/').any(|segment| {
-            let segment = segment.to_ascii_lowercase();
-            CREDENTIAL_SEGMENTS.iter().any(|credential| segment.contains(credential))
-        })
+        && path.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
+        && path.split('/').skip(1).all(|segment| !matches!(segment, "" | "." | "..") && !is_credential(segment))
+}
+
+/// Whether a path segment names a credential, or is a token.
+fn is_credential(segment: &str) -> bool {
+    let segment = segment.to_ascii_lowercase();
+    matches!(segment.as_str(), "token" | "tokens") || CREDENTIAL_SEGMENTS.iter().any(|credential| segment.contains(credential))
 }
 
 /// Whether `path` is `prefix` or sits under it, matched by whole segments.
@@ -471,9 +491,14 @@ fn under(path: &str, prefix: &str) -> bool {
     path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-fn is_outbound_call(segment: &str) -> bool {
-    let segment = segment.to_ascii_lowercase();
-    segment.contains("outbound-call") || segment.contains("outbound_call")
+/// Whether a segment says `outbound`, as in an outbound call or message.
+fn is_outbound(segment: &str) -> bool {
+    segment.to_ascii_lowercase().contains("outbound")
+}
+
+/// Whether `path` is `/v1/voices/{id}/edit`, the edit of one voice.
+fn is_voice_edit(path: &str) -> bool {
+    matches!(path.split('/').collect::<Vec<_>>().as_slice(), ["", "v1", "voices", _, "edit"])
 }
 
 #[cfg(test)]
@@ -605,6 +630,24 @@ mod tests {
             ("GET", "https://evil.example/v1/voices", Refused),
             ("TRACE", "/v1/voices", Refused),
             ("GET", "/v1/voices%2f..", Refused),
+            ("POST", "/v1/./voices/add", Refused),
+            ("POST", "/v1/user/./subscription", Refused),
+            ("POST", "/v1/voices/add\u{1}", Refused),
+            ("POST", "/v1/workspace\u{0}", Refused),
+            ("GET", "/v1/voices/", Refused),
+            ("GET", "/v1//voices", Refused),
+            ("GET", "/v1/convai/conversation/get-signed-url", Refused),
+            ("GET", "/v1/convai/conversation/get_signed_url", Refused),
+            ("GET", "/v1/convai/conversation/token", Refused),
+            ("POST", "/v1/convai/realtime/client_secrets", Refused),
+            ("POST", "/v1/convai/outbound-campaigns/campaigns/submit", Owner),
+            ("POST", "/v1/convai/whatsapp/outbound-message", Owner),
+            ("POST", "/v1/convai/phone-numbers", Owner),
+            ("PATCH", "/v1/convai/whatsapp-accounts/w1", Owner),
+            ("POST", "/v1/reception/team/invites", Owner),
+            ("POST", "/v1/voices/v1abc/edit", Owner),
+            ("POST", "/v1/voices/v1abc/settings/edit", Checked),
+            ("GET", "/v1/convai/phone-numbers", Free),
         ];
         for (method, path, want) in cases {
             assert_eq!(route(method, path), want, "{method} {path}");
