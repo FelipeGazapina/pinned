@@ -1257,6 +1257,7 @@ impl Hub {
                 return json(c().await?.save_mcp_server(None, server, &secrets)?);
             }
             HubCall::LoadMcpServers => return Err("only a machine loads the account's MCP servers into the sessions it starts".into()),
+            HubCall::McpProxy { .. } => return Err("an app does not proxy MCP servers".into()),
             HubCall::ConnectConvex { key, repos } => (json(c().await?.connect_convex(&*self.convex_http, &key, repos).await?), true),
             HubCall::SetConvexRepos { id, repos } => (json(c().await?.set_convex_repos(&id, repos)?), true),
             HubCall::DisconnectConvex { id } => (json(c().await?.disconnect_convex(&id)?), true),

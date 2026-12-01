@@ -1298,7 +1298,8 @@ pub(crate) fn run_work(call: &HubCall) -> Option<(String, Subject)> {
 /// A box may only pull the account's files (`box_gate`): it is held to that for the whole
 /// connection it signed in with as a box, even once its row is gone.
 async fn forward(hub: Arc<Hub>, account: Arc<Account>, machine: String, socket: u64, boxed: bool, id: u64, call: HubCall) {
-    if crate::box_gate::is_box(boxed, &account, &machine) {
+    let in_box = crate::box_gate::is_box(boxed, &account, &machine);
+    if in_box {
         if let Err(refused) = crate::box_gate::box_may_send(&call) {
             eprintln!("pinned-server: box machine {machine} of account {} was refused {}", account.id, surface::cmd_of(&call));
             return account.to_machine(&machine, socket, &ToMachine::Reply(Reply::new(id, Err(refused))));
@@ -1331,9 +1332,12 @@ async fn forward(hub: Arc<Hub>, account: Arc<Account>, machine: String, socket: 
         return account.to_machine(&machine, socket, &ToMachine::Reply(Reply::new(id, result)));
     }
     // The account's MCP servers with their secrets, which only its machines get, to load into
-    // the sessions they start.
+    // the sessions they start. A box gets them as `mcp::for_box` leaves them, with no secret.
     if matches!(call, HubCall::LoadMcpServers) {
-        let result = hub.connectors(&account).await.and_then(|c| serde_json::to_value(c.load_mcp_servers()).map_err(|e| e.to_string()));
+        let result = hub.connectors(&account).await.and_then(|c| {
+            let loads = c.load_mcp_servers();
+            serde_json::to_value(if in_box { pinned_core::mcp::for_box(loads) } else { loads }).map_err(|e| e.to_string())
+        });
         if let Err(e) = &result {
             eprintln!("pinned-server: machine {machine} could not load the account's MCP servers: {e}");
         }

@@ -91,7 +91,7 @@ pub fn box_may_send(call: &HubCall) -> Result<(), String> {
         | HubCall::AutoArchive { .. }
         | HubCall::Team { .. } => return Ok(()),
         // Uses of the account's keys, which stay on the hub.
-        HubCall::Classify { .. } | HubCall::ElevenlabsVoices | HubCall::Speak { .. } => return Ok(()),
+        HubCall::Classify { .. } | HubCall::ElevenlabsVoices | HubCall::Speak { .. } | HubCall::McpProxy { .. } => return Ok(()),
         HubCall::Mirror { .. } | HubCall::Handback { .. } => return Err("a box may not keep a copy of the account's keys".into()),
         // A Capitão's report on its own work, and a worker it hands to another box, which is held
         // to this gate as this box is.
@@ -318,7 +318,7 @@ mod tests {
         assert_eq!(box_may_act(BOX, &acted("classify", args), false, true), Ok(()), "on another machine");
         for (act, args) in [
             ("elevenlabs_voices", serde_json::json!({})),
-            ("elevenlabs_speak", serde_json::json!({ "text": "Olá" })),
+            ("speak", serde_json::json!({ "text": "Olá" })),
         ] {
             assert_eq!(box_may_act(BOX, &acted(act, args.clone()), true, true), Ok(()), "{act} on the box itself");
             assert_eq!(box_may_act(BOX, &acted(act, args), false, true), Ok(()), "{act} on another machine");
@@ -326,6 +326,36 @@ mod tests {
         assert_eq!(box_may_send(&call(serde_json::json!({ "cmd": "speak", "text": "Olá" }))), Ok(()));
         assert_eq!(box_may_send(&call(serde_json::json!({ "cmd": "elevenlabs_voices" }))), Ok(()));
         assert_eq!(box_may_send(&call(serde_json::json!({ "cmd": "vercel_models" }))), Ok(()), "the keyless model list stays a read");
+    }
+
+    /// Whatever opened the box and whichever session asks, a box session reaches the account's
+    /// Linear, Slack, GitHub and Vercel connections and its MCP servers through the hub.
+    #[test]
+    fn a_box_session_reaches_the_accounts_connections_through_the_hub() {
+        let reads = [
+            ("get_settings", serde_json::json!({})),
+            ("linear_suggestions", serde_json::json!({})),
+            ("slack_suggestions", serde_json::json!({})),
+            ("github_repos", serde_json::json!({})),
+            ("vercel_models", serde_json::json!({})),
+            ("classify", serde_json::json!({ "text": "It 500s", "question": "A bug?" })),
+            ("list_mcp_servers", serde_json::json!({})),
+        ];
+        for (action, args) in reads {
+            assert_eq!(box_may_act(BOX, &acted(action, args.clone()), true, true), Ok(()), "{action} on the box itself");
+            assert_eq!(box_may_act(BOX, &acted(action, args), false, true), Ok(()), "{action} asked of another machine");
+        }
+        let run = [
+            ("stage", serde_json::json!({ "connector": "c1", "issue": "uuid-1", "stage": "coding" })),
+            ("slack_reply", serde_json::json!({ "connector": "c1", "channel": "C1", "thread": "1.2", "text": "done" })),
+            ("linear_create", serde_json::json!({ "connector": "c1", "channel": "C1", "thread": "1.2", "title": "Export 500s", "description": "It fails" })),
+            ("linear_take", serde_json::json!({ "connector": "c1", "channel": "C1", "thread": "1.2", "issue": "ENG-1" })),
+        ];
+        for (action, args) in run {
+            assert_eq!(box_may_act(BOX, &acted(action, args), true, false), Ok(()), "{action}");
+        }
+        assert_eq!(box_may_send(&call(serde_json::json!({ "cmd": "load_mcp_servers" }))), Ok(()));
+        assert_eq!(box_may_send(&call(serde_json::json!({ "cmd": "mcp_proxy", "server": "linear", "message": {} }))), Ok(()));
     }
 
     #[test]

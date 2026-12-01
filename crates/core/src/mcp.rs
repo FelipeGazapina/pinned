@@ -233,9 +233,36 @@ pub struct Entry {
 /// An enabled server with its secrets, as the hub hands it to a machine that starts a session.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, schemars::JsonSchema)]
 pub struct Load {
+    /// The server's id in the account's list.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     pub server: Spec,
     #[serde(default)]
     pub secrets: Secrets,
+    /// The server's id when a box reaches it through the hub, which keeps its secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_hub: Option<String>,
+}
+
+impl Load {
+    /// How a session starts or reaches the server: through `exe mcp-proxy` when the hub keeps its secret.
+    fn reach(&self, exe: &Path) -> Reach {
+        match &self.via_hub {
+            Some(server) => Reach::Stdio { command: exe.display().to_string(), args: vec![PROXY_SUBCOMMAND.into(), server.clone()], env: vec![] },
+            None => self.server.transport.clone(),
+        }
+    }
+}
+
+/// What the HTTP server answered to one message proxied by `HubCall::McpProxy`.
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+pub struct ProxyAnswer {
+    /// The server's Mcp-Session-Id, to send with the next message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// The server's JSON-RPC messages.
+    #[serde(default)]
+    pub messages: Vec<Value>,
 }
 
 /// What `Call::McpImportable` finds in a Claude account's config: a server with the names of its
@@ -324,6 +351,21 @@ impl Spec {
     }
 }
 
+/// The servers of `loads` as the hub hands them to a box, whose sessions can read whatever its
+/// node writes or starts, so a server's keys stay on the hub: a server that needs none as it is,
+/// and a streamable HTTP server that needs one marked to be reached through the hub. A program or
+/// an SSE server that needs a secret stays off the box.
+pub fn for_box(loads: Vec<Load>) -> Vec<Load> {
+    loads
+        .into_iter()
+        .filter_map(|load| match load.server.transport {
+            _ if load.secrets.is_empty() => Some(load),
+            Reach::Http { .. } => Some(Load { via_hub: Some(load.id.clone()), secrets: Secrets::default(), ..load }),
+            Reach::Stdio { .. } | Reach::Sse { .. } => None,
+        })
+        .collect()
+}
+
 /// The servers of `loads` a session in the project `repo` loads: those for every project and
 /// those for `repo`, where one for `repo` replaces one for every project with its name. A name
 /// in `taken`, which the session's account already configures itself, stays the account's own.
@@ -338,18 +380,20 @@ pub fn for_session<'a>(loads: &'a [Load], repo: Option<&str>, taken: &[String]) 
     picked.into_iter().filter(|(name, _)| !name.eq_ignore_ascii_case(OWN) && !taken.iter().any(|t| t == name)).map(|(_, load)| load).collect()
 }
 
-/// The `--mcp-config` document of `loads`, secrets in place.
-pub fn session_config(loads: &[&Load]) -> Value {
+/// The `--mcp-config` document of `loads`, secrets in place; `exe` is the pinned a server reached
+/// through the hub runs.
+pub fn session_config(loads: &[&Load], exe: &Path) -> Value {
     let servers: Map<String, Value> = loads
         .iter()
         .map(|load| {
-            let config = match &load.server.transport {
+            let reach = load.reach(exe);
+            let config = match &reach {
                 Reach::Stdio { command, args, env } => {
                     let env: Map<String, Value> = env.iter().filter_map(|n| Some((n.clone(), Value::String(load.secrets.env.get(n)?.clone())))).collect();
                     json!({ "type": "stdio", "command": command, "args": args, "env": env })
                 }
                 Reach::Http { url, headers } | Reach::Sse { url, headers } => {
-                    let kind = if matches!(load.server.transport, Reach::Http { .. }) { "http" } else { "sse" };
+                    let kind = if matches!(reach, Reach::Http { .. }) { "http" } else { "sse" };
                     let headers: Map<String, Value> = headers.iter().filter_map(|n| Some((n.clone(), Value::String(load.secrets.headers.get(n)?.clone())))).collect();
                     json!({ "type": kind, "url": url, "headers": headers })
                 }
@@ -373,12 +417,12 @@ const DIR_PREFIX: &str = "pinned-mcp-";
 
 impl SessionFiles {
     /// Writes the config of `loads`, or nothing when there are none.
-    pub fn write(loads: &[&Load]) -> std::io::Result<Option<SessionFiles>> {
+    pub fn write(loads: &[&Load], exe: &Path) -> std::io::Result<Option<SessionFiles>> {
         if loads.is_empty() {
             return Ok(None);
         }
-        let (dir, file) = private_file("servers.json", session_config(loads).to_string().as_bytes())?;
-        let servers = loads.iter().map(|l| (l.server.name.clone(), l.server.transport.clone())).collect();
+        let (dir, file) = private_file("servers.json", session_config(loads, exe).to_string().as_bytes())?;
+        let servers = loads.iter().map(|l| (l.server.name.clone(), l.reach(exe))).collect();
         Ok(Some(SessionFiles { dir, file, servers }))
     }
 
@@ -519,6 +563,9 @@ fn shell_quote(text: &str) -> String {
 /// `pinned mcp-run <file> <name>`: runs the program of server `name` in a session's MCP config
 /// with its environment, for Codex.
 pub const RUN_SUBCOMMAND: &str = "mcp-run";
+/// `pinned mcp-proxy <server>`: the stdio bridge a box session runs for a server whose secret the
+/// hub keeps.
+pub const PROXY_SUBCOMMAND: &str = "mcp-proxy";
 /// `pinned mcp-headers <file> <name>`: prints the headers of server `name` as a JSON object, for
 /// Codex's `http_headers_helper`.
 pub const HEADERS_SUBCOMMAND: &str = "mcp-headers";
@@ -779,7 +826,7 @@ mod tests {
     }
 
     fn load(spec: Spec, values: Secrets) -> Load {
-        Load { server: spec, secrets: values }
+        Load { id: format!("mcp-{}", spec.name), server: spec, secrets: values, via_hub: None }
     }
 
     #[test]
@@ -800,6 +847,40 @@ mod tests {
         assert_eq!(names(for_session(&loads, None, &[])), [("ctx".to_owned(), None), ("db".to_owned(), None), ("linear".to_owned(), None)]);
     }
 
+    #[test]
+    fn a_box_gets_keyless_servers_as_they_are_keyed_http_ones_through_the_hub_and_no_secret() {
+        let boxed = for_box(vec![
+            load(stdio("notes", None, &[]), Secrets::default()),
+            load(http("lin", &["Authorization"]), values(&[], &[("Authorization", "Bearer lin-secret-2")])),
+            load(stdio("ctx", None, &["API_KEY"]), values(&[("API_KEY", "ctx-secret-1")], &[])),
+            load(Spec { transport: Reach::Sse { url: "https://ev.example.com/sse".into(), headers: vec!["X-Key".into()] }, ..http("ev", &[]) }, values(&[], &[("X-Key", "ev-secret-3")])),
+        ]);
+        let sent = serde_json::to_value(&boxed).unwrap();
+        assert_eq!(
+            sent,
+            json!([
+                { "id": "mcp-notes", "server": { "name": "notes", "transport": { "type": "stdio", "command": "npx", "args": ["-y", "@acme/notes"] } }, "secrets": {} },
+                { "id": "mcp-lin", "server": { "name": "lin", "transport": { "type": "http", "url": "https://lin.example.com/mcp", "headers": ["Authorization"] } }, "secrets": {}, "via_hub": "mcp-lin" },
+            ])
+        );
+        assert!(!sent.to_string().contains("secret-"), "{sent}");
+        let exe = Path::new("/opt/pinned/bin/pinned");
+        let files = SessionFiles::write(&[&boxed[1]], exe).unwrap().unwrap();
+        assert_eq!(
+            read_json(&files.file).unwrap(),
+            json!({ "mcpServers": { "lin": { "type": "stdio", "command": "/opt/pinned/bin/pinned", "args": ["mcp-proxy", "mcp-lin"], "env": {} } } })
+        );
+        assert_eq!(
+            files.codex_flags(exe),
+            [
+                "-c".to_owned(),
+                "mcp_servers.lin.command=\"/opt/pinned/bin/pinned\"".to_owned(),
+                "-c".to_owned(),
+                format!("mcp_servers.lin.args=[\"mcp-run\",{},\"lin\"]", crate::delegate::toml_str(&files.file.display().to_string())),
+            ]
+        );
+    }
+
     #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(path).unwrap().permissions()) & 0o777
@@ -812,8 +893,9 @@ mod tests {
             load(http("lin", &["Authorization"]), values(&[], &[("Authorization", "Bearer lin-secret-2")])),
             load(Spec { transport: Reach::Sse { url: "http://localhost:8080/sse".into(), headers: vec![] }, ..http("ev", &[]) }, Secrets::default()),
         ];
-        assert!(SessionFiles::write(&[]).unwrap().is_none(), "no servers, no file");
-        let files = SessionFiles::write(&loads.iter().collect::<Vec<_>>()).unwrap().unwrap();
+        let exe = Path::new("/opt/pinned/bin/pinned");
+        assert!(SessionFiles::write(&[], exe).unwrap().is_none(), "no servers, no file");
+        let files = SessionFiles::write(&loads.iter().collect::<Vec<_>>(), exe).unwrap().unwrap();
         let dir = files.dir().to_owned();
         #[cfg(unix)]
         assert_eq!((mode(&dir), mode(&files.file)), (0o700, 0o600));

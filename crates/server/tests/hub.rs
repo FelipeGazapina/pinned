@@ -8942,8 +8942,8 @@ fn an_accounts_mcp_servers_reach_its_own_sessions_and_agents_never_see_or_send_a
     assert_eq!(
         loads,
         json!([
-            { "server": linear_server, "secrets": { "headers": { "Authorization": "Bearer ana-linear-secret" } } },
-            { "server": imported["result"]["server"], "secrets": { "env": { "API_TOKEN": "ana-files-secret" } } },
+            { "id": linear_id, "server": linear_server, "secrets": { "headers": { "Authorization": "Bearer ana-linear-secret" } } },
+            { "id": files_id, "server": imported["result"]["server"], "secrets": { "env": { "API_TOKEN": "ana-files-secret" } } },
         ]),
         "a machine of the account gets the enabled servers with their secrets"
     );

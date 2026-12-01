@@ -5228,7 +5228,7 @@ impl Machine {
             Provider::Claude => mcp::servers(&self.accounts.home(account), Some(cwd)).into_iter().map(|s| s.name).collect(),
             _ => mcp::codex_servers(&std::fs::read_to_string(self.accounts.home(account).join("config.toml")).unwrap_or_default()),
         };
-        match mcp::SessionFiles::write(&mcp::for_session(&loads, repo.as_deref(), &taken)) {
+        match mcp::SessionFiles::write(&mcp::for_session(&loads, repo.as_deref(), &taken), &self.launch.exe) {
             Ok(files) => files,
             Err(e) => {
                 eprintln!("pinned: a session in {} starts without the account's MCP servers: {e}", cwd.display());
@@ -9760,6 +9760,57 @@ pub(crate) mod tests {
         assert!(!file.parent().unwrap().exists(), "the replaced session's config is gone");
         assert_eq!(m.call(Call::CloseTab { tab }), Ok(Value::Null));
         wait_for("the closed session's config to go", || !again.parent().unwrap().exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A box's node launches as `pinned-server node` does, and its hub hands it the account's
+    /// servers as `mcp::for_box` leaves them.
+    #[cfg(unix)]
+    #[test]
+    fn a_box_session_reaches_a_keyed_http_server_through_pinned_and_holds_no_secret() {
+        let root = temp("mcp-box");
+        let claude = root.join("claude");
+        std::fs::write(&claude, "#!/bin/sh\nprintf '%s|' \"$@\"; echo; exec sleep 30\n").unwrap();
+        std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let own = root.join("pinned-mcp.json");
+        crate::reminders::write_mcp_config(&own, Path::new("/opt/pinned/bin/pinned"), false).unwrap();
+        let launch = Launch { bins: [(Provider::Claude, claude)].into_iter().collect(), mcp_config: Some(own.clone()), reminders: false, ..launch() };
+        let m = Machine::new(launch, Some(root.join("config")), None, |_| {});
+        let loads: Vec<mcp::Load> = serde_json::from_value(json!([
+            { "server": { "name": "notes", "transport": { "type": "stdio", "command": "notes-mcp" } } },
+            { "id": "mcp-1", "server": { "name": "linear", "transport": { "type": "http", "url": "https://mcp.linear.app/mcp", "headers": ["Authorization"] } }, "secrets": { "headers": { "Authorization": "Bearer pinned-linear-2" } } },
+            { "server": { "name": "ctx", "transport": { "type": "stdio", "command": "npx", "env": ["API_KEY"] } }, "secrets": { "env": { "API_KEY": "ctx-secret-1" } } },
+        ]))
+        .unwrap();
+        m.set_hub(mcp_hub(serde_json::to_value(mcp::for_box(loads)).unwrap(), Arc::default()));
+        let site = root.join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        let tab = m.add_tab(site, Account::builtin(Provider::Claude), vec![], vec![], false, None);
+        let (seen, sink) = viewer();
+        m.attach(&tab, "test".into(), sink).unwrap();
+        m.start_claude(&tab, 80, 24).unwrap();
+        wait_for("claude's arguments", || text(&seen).ends_with("\r\n"));
+        let args = printed_args(&seen);
+        assert_eq!(args[..2], ["--mcp-config".to_owned(), own.display().to_string()]);
+        assert_eq!(
+            serde_json::from_str::<Value>(&std::fs::read_to_string(&own).unwrap()).unwrap(),
+            json!({ "mcpServers": { "pinned": { "command": "/opt/pinned/bin/pinned", "args": ["mcp", "--no-reminders"], "env": {
+                "PINNED_SOCK": "${PINNED_SOCK}", "PINNED_TAB": "${PINNED_TAB:-}", "PINNED_TASK": "${PINNED_TASK:-}", "PINNED_ROLE": "${PINNED_ROLE:-}",
+            } } } })
+        );
+        let file = PathBuf::from(&args[2]);
+        let servers = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&servers).unwrap(),
+            json!({ "mcpServers": {
+                "linear": { "type": "stdio", "command": "/opt/pinned/bin/pinned", "args": ["mcp-proxy", "mcp-1"], "env": {} },
+                "notes": { "type": "stdio", "command": "notes-mcp", "args": [], "env": {} },
+            } })
+        );
+        for secret in ["ctx-secret-1", "pinned-linear-2"] {
+            assert!(!servers.contains(secret) && !text(&seen).contains(secret), "{secret} reaches neither the box's disk nor claude's arguments");
+        }
+        assert_eq!(m.call(Call::CloseTab { tab }), Ok(Value::Null));
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -316,6 +316,7 @@ impl LocalHub<'_> {
             HubCall::EnableMcpServer { id, enabled } => done(self.connectors.enable_mcp_server(&id, enabled)),
             HubCall::RemoveMcpServer { id } => done(self.connectors.remove_mcp_server(&id)),
             HubCall::LoadMcpServers => done(Ok(self.connectors.load_mcp_servers())),
+            HubCall::McpProxy { .. } => Answer::Done(Err("only a box reaches MCP servers through the hub".into())),
             HubCall::ImportMcpServer { machine, account, name, path, project, secrets } => {
                 if !self.on_this_machine(&machine) {
                     return Answer::HubOnly;

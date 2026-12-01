@@ -372,6 +372,7 @@ pub const ACTIONS: &[Action] = &[
     h("remove_mcp_server", Confirm, "Removes a server and its secrets from the account's MCP list.").wired(),
     h("import_mcp_server", Confirm, "Adds the MCP server name that Claude Code account account on machine configures (as mcp_servers lists it, path for its local and project scope) to the account's list, for every project or for project. The user types each of its env and header values in the app.").wired().asks(&["secrets"]),
     h("load_mcp_servers", Excluded, "a machine's way to load the account's MCP servers, secrets and all, into the sessions it starts"),
+    h("mcp_proxy", Excluded, "a box session's way to the account's HTTP MCP servers: call that server's own tools"),
     h("connect_convex", Confirm, "Connects a Convex deployment to repos, the account's projects as repo keys like github.com/owner/repo, whose sessions then read its data. The user pastes the deploy key in the app; an agent never sends one.").wired().asks(&["key"]),
     h("set_convex_repos", Confirm, "Sets the projects, as repo keys, whose sessions read the connected Convex deployment id. A project moves off any other deployment.").wired(),
     h("disconnect_convex", Confirm, "Disconnects the Convex deployment id and forgets its key.").wired(),

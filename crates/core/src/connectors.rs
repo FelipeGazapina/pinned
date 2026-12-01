@@ -7231,7 +7231,7 @@ impl Connectors {
                 let (kind, names) = e.server.transport.secrets();
                 let values: BTreeMap<String, String> = names.iter().filter_map(|n| Some((n.clone(), self.storage.key(&mcp_key(&e.id, kind, n))?))).collect();
                 let secrets = if kind == "env" { crate::mcp::Secrets { env: values, ..Default::default() } } else { crate::mcp::Secrets { headers: values, ..Default::default() } };
-                crate::mcp::Load { server: e.server.clone(), secrets }
+                crate::mcp::Load { id: e.id.clone(), server: e.server.clone(), secrets, via_hub: None }
             })
             .collect()
     }
@@ -8176,7 +8176,7 @@ mod tests {
             let off = connectors.save_mcp_server(None, Spec { name: "off".into(), ..ctx(&["X"]) }, &env(&[("X", "x1")])).unwrap();
             connectors.enable_mcp_server(&off.id, false).unwrap();
             let loads = connectors.load_mcp_servers();
-            assert_eq!(serde_json::to_value(&loads).unwrap(), json!([{ "server": on.server, "secrets": { "env": { "API_KEY": "k1" } } }]));
+            assert_eq!(serde_json::to_value(&loads).unwrap(), json!([{ "id": on.id, "server": on.server, "secrets": { "env": { "API_KEY": "k1" } } }]));
             connectors.remove_mcp_server(&on.id).unwrap();
             connectors.remove_mcp_server(&off.id).unwrap();
             assert!(storage.keys.lock().unwrap().is_empty() && connectors.mcp_servers().is_empty());
