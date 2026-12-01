@@ -576,7 +576,8 @@ pub const RUN_SUBCOMMAND: &str = "mcp-run";
 /// the hub keeps.
 pub const PROXY_SUBCOMMAND: &str = "mcp-proxy";
 /// The hub's refusal of a `HubCall::McpProxy` whose session the HTTP server no longer knows: the
-/// bridge drops its session and answers the request with this error, so the client starts again.
+/// bridge starts the session again and sends the message once more; when that fails too, it answers
+/// the request with this error.
 pub const PROXY_SESSION_GONE: &str = "the MCP server ended this session; start it again";
 /// `pinned mcp-headers <file> <name>`: prints the headers of server `name` as a JSON object, for
 /// Codex's `http_headers_helper`.
@@ -644,13 +645,16 @@ pub fn proxy(args: &[String]) -> i32 {
 
 /// The bridge's loop. Each line of `input` is one JSON-RPC message or a batch, and each goes to
 /// `send` in order, with the session and protocol the bridge holds. `send` answers what the server
-/// said; a failed call is answered to each request in the message, so the client sees its error.
+/// said. When the server dropped the session, the bridge starts it again once and sends the message
+/// once more. A request the server leaves unanswered, or whose call fails, is answered with an error,
+/// so the client never waits for it.
 pub fn bridge(
     input: impl BufRead,
     mut output: impl Write,
     mut send: impl FnMut(Option<String>, Option<String>, Value, bool) -> Result<ProxyAnswer, String>,
 ) -> std::io::Result<()> {
     let (mut session, mut protocol) = (None::<String>, None::<String>);
+    let (mut initialize, mut initialized) = (None::<Value>, false);
     for line in input.lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -663,12 +667,26 @@ pub fn bridge(
                 continue;
             }
         };
-        match send(session.clone(), protocol.clone(), message.clone(), false) {
+        let mut result = send(session.clone(), protocol.clone(), message.clone(), false);
+        let dropped = matches!(&result, Err(e) if e == PROXY_SESSION_GONE) && message["method"] != "initialize";
+        if let (true, Some(handshake)) = (dropped, &initialize) {
+            if let Ok((restarted, restarted_protocol)) = restart(&mut send, handshake, initialized) {
+                (session, protocol) = (restarted, restarted_protocol);
+                result = send(session.clone(), protocol.clone(), message.clone(), false);
+            }
+        }
+        match result {
             Ok(answer) => {
                 session = answer.session.or(session);
                 protocol = negotiated(&message, &answer.messages).or(protocol);
                 for reply in &answer.messages {
                     write_line(&mut output, reply)?;
+                }
+                for id in request_ids(&message) {
+                    let answered = answer.messages.iter().any(|reply| reply["id"] == id && reply.get("method").is_none() && (reply.get("result").is_some() || reply.get("error").is_some()));
+                    if !answered {
+                        write_line(&mut output, &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": "the MCP server sent no answer to this request" } }))?;
+                    }
                 }
             }
             Err(e) => {
@@ -680,11 +698,32 @@ pub fn bridge(
                 }
             }
         }
+        if message["method"] == "initialize" {
+            (initialize, initialized) = (Some(message), false);
+        } else if message["method"] == "notifications/initialized" {
+            initialized = true;
+        }
     }
     if session.is_some() {
         let _ = send(session, protocol, Value::Null, true);
     }
     Ok(())
+}
+
+/// Starts a session the server dropped again: sends the client's `initialize` with no session and,
+/// when the client had sent `notifications/initialized`, that too. The client never sees these
+/// answers, so they are not written. Returns the new session and protocol.
+fn restart(
+    send: &mut impl FnMut(Option<String>, Option<String>, Value, bool) -> Result<ProxyAnswer, String>,
+    initialize: &Value,
+    initialized: bool,
+) -> Result<(Option<String>, Option<String>), String> {
+    let answer = send(None, None, initialize.clone(), false)?;
+    let protocol = negotiated(initialize, &answer.messages);
+    if initialized {
+        send(answer.session.clone(), protocol.clone(), json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), false)?;
+    }
+    Ok((answer.session, protocol))
 }
 
 fn write_line(output: &mut impl Write, value: &Value) -> std::io::Result<()> {
@@ -913,7 +952,8 @@ mod tests {
         super::bridge(input.as_bytes(), &mut out, |session, protocol, message, _end| {
             calls.push((session.clone(), protocol.clone(), message["method"].as_str().map(str::to_owned)));
             match message["method"].as_str() {
-                Some("initialize") => Ok(ProxyAnswer { session: Some("s-1".into()), messages: vec![json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": "2025-06-18" } })] }),
+                Some("initialize") if calls.len() == 1 => Ok(ProxyAnswer { session: Some("s-1".into()), messages: vec![json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": "2025-06-18" } })] }),
+                Some("initialize") => Err("the hub is away".into()),
                 Some("tools/call") => Err(PROXY_SESSION_GONE.into()),
                 Some("notifications/cancelled") => Err("the hub is away".into()),
                 _ => Ok(ProxyAnswer { session: None, messages: vec![json!({ "jsonrpc": "2.0", "id": 8, "result": { "tools": [] } })] }),
@@ -926,6 +966,7 @@ mod tests {
             vec![
                 (None, None, s("initialize")),
                 (s("s-1"), s("2025-06-18"), s("tools/call")),
+                (None, None, s("initialize")),
                 (None, None, s("notifications/cancelled")),
                 (None, None, s("tools/list")),
             ]
@@ -940,6 +981,78 @@ mod tests {
                 r#"{"jsonrpc":"2.0","id":8,"result":{"tools":[]}}"#,
                 "\n",
             )
+        );
+    }
+
+    #[test]
+    fn a_session_the_server_dropped_is_started_again_and_the_call_answered() {
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            "\n",
+        );
+        let mut calls = vec![];
+        let mut out = vec![];
+        let mut starts = 0;
+        super::bridge(input.as_bytes(), &mut out, |session, protocol, message, _end| {
+            calls.push((session.clone(), protocol.clone(), message["method"].as_str().map(str::to_owned)));
+            match message["method"].as_str() {
+                Some("initialize") => {
+                    starts += 1;
+                    Ok(ProxyAnswer { session: Some(format!("s-{starts}")), messages: vec![json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": "2025-06-18", "capabilities": {} } })] })
+                }
+                Some("tools/list") if session.as_deref() == Some("s-1") => Err(PROXY_SESSION_GONE.into()),
+                Some("tools/list") => Ok(ProxyAnswer { session: None, messages: vec![json!({ "jsonrpc": "2.0", "id": 2, "result": { "tools": [] } })] }),
+                _ => Ok(ProxyAnswer { session: None, messages: vec![] }),
+            }
+        })
+        .unwrap();
+        let s = |text: &str| Some(text.to_owned());
+        assert_eq!(
+            calls,
+            vec![
+                (None, None, s("initialize")),
+                (s("s-1"), s("2025-06-18"), s("notifications/initialized")),
+                (s("s-1"), s("2025-06-18"), s("tools/list")),
+                (None, None, s("initialize")),
+                (s("s-2"), s("2025-06-18"), s("notifications/initialized")),
+                (s("s-2"), s("2025-06-18"), s("tools/list")),
+                (s("s-2"), s("2025-06-18"), None),
+            ]
+        );
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            concat!(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{}}}"#,
+                "\n",
+                r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}"#,
+                "\n",
+            )
+        );
+    }
+
+    #[test]
+    fn a_request_the_server_left_unanswered_gets_an_error() {
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled"}"#,
+            "\n",
+        );
+        let mut calls = vec![];
+        let mut out = vec![];
+        super::bridge(input.as_bytes(), &mut out, |_, _, message, _| {
+            calls.push(message["method"].as_str().map(str::to_owned));
+            Ok(ProxyAnswer { session: None, messages: vec![] })
+        })
+        .unwrap();
+        assert_eq!(calls, vec![Some("tools/call".to_owned()), Some("notifications/cancelled".to_owned())]);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            concat!(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"the MCP server sent no answer to this request"}}"#, "\n")
         );
     }
 
