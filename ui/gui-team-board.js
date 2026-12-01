@@ -1,19 +1,19 @@
 /** The team's work board: every piece of team work is a card that moves from Backlog to Done.
- * Each "Ready" column is a queue and names who picks its cards up: the agent's seat, its worker
- * profile and model, or a person for Ready to deploy when no Approver sits. A card shows its round, its one PR, the
+ * Each agent's stage names who picks its cards up: the agent's seat, its worker profile and model,
+ * or a person who merges when no Approver sits. A card shows its round, its one PR, the
  * Approver's score and, when it waits on a person, why, with the act that unblocks it. The owner
  * seats each agent's bot and profile under "Seats". The hub's rules are `work_board.rs`; this
  * page only draws them and sends a member's acts (`add_card`, `card_act`, `set_board_setup`). */
 
-const WB_COLUMNS = [
-  ["backlog", "Backlog"],
-  ["ready_to_dev", "Ready to dev"],
-  ["in_dev", "In dev"],
-  ["ready_to_review", "Ready to review"],
-  ["in_review", "In review"],
-  ["ready_to_deploy", "Ready to deploy"],
-  ["approving", "Approving"],
-  ["done", "Done"],
+/** The board reads left to right as five stages. Each agent's stage holds its queue ("Ready …") over
+ * the cards it is working on ("In …"), so the pipeline stays one row on a laptop and the seat that
+ * picks the stage up is named once, in the stage's head. */
+const WB_STAGES = [
+  { key: "backlog", label: "Backlog", columns: [["backlog", "Backlog"]] },
+  { key: "build", label: "Build", agent: "builder", columns: [["ready_to_dev", "Ready to dev"], ["in_dev", "In dev"]] },
+  { key: "review", label: "Review", agent: "reviewer", columns: [["ready_to_review", "Ready to review"], ["in_review", "In review"]] },
+  { key: "approve", label: "Approve", agent: "approver", columns: [["ready_to_deploy", "Ready to deploy"], ["approving", "Approving"]] },
+  { key: "done", label: "Done", columns: [["done", "Done"]] },
 ];
 const WB_AGENTS = { builder: "Builder", reviewer: "Reviewer", approver: "Approver" };
 
@@ -34,38 +34,22 @@ function wbProfileLine(setup, agent) {
 }
 const wbBotName = (workflow) => tcStore.bots.find((b) => b.workflow === workflow)?.name || "a bot";
 
-/** Who picks up a column's cards, as the column's header says it. */
-function wbPicksUp(setup, column) {
-  const seat = (agent) => {
-    const bot = setup[agent]?.bot;
-    return { agent, line: wbProfileLine(setup, agent), bot, empty: !bot };
-  };
-  if (column === "ready_to_dev" || column === "in_dev") return [seat("builder")];
-  if (column === "ready_to_review") return [seat("reviewer")];
-  if (column === "in_review") return [seat("reviewer")];
-  if (column === "ready_to_deploy" || column === "approving") return [seat("approver")];
-  return [];
-}
-
-function wbHeadHtml(setup, column, label, count) {
-  const queue = column.startsWith("ready_");
+/** The stage's head: its name, its count, and who picks its cards up: the agent, its worker profile
+ * and model, and its bot, or a person who merges when no Approver sits. */
+function wbStageHeadHtml(setup, stage, count) {
   let who = "";
-  if (column === "ready_to_deploy" && !setup.approver?.bot) who = `<div class="wb-who" data-who="person">Picked up by <b>a person</b>, who merges the PR</div>`;
-  else if (column === "backlog") who = `<div class="wb-who">A person queues a card</div>`;
-  else if (column !== "done") {
-    const seats = wbPicksUp(setup, column);
-    const verb = queue ? "Picked up by" : "Worked by";
-    who = seats
-      .map((s, i) => {
-        const sensitive = setup.approver?.sensitive_bypass ? "; a change touching sensitive data merges on the score too" : "; a change touching sensitive data goes to a person";
-        const approver = s.agent === "approver" ? `<span class="wb-rule">Scores the merge: at ${setup.merge_bar} or more pinned merges the PR, below it a person decides${sensitive}</span>` : "";
-        const what = `${i ? "then " : `${verb} `}<b>${esc(wbName(s.agent))}</b>${approver}`;
-        const bot = s.empty ? `<span class="wb-empty-seat">no bot seated: cards wait here</span>` : `<span class="wb-bot">bot ${esc(wbBotName(s.bot))}</span>`;
-        return `<div class="wb-who" data-agent="${s.agent}">${what}<span class="wb-profile" title="Worker profile">${esc(s.line)}</span>${bot}</div>`;
-      })
-      .join("");
+  if (stage.key === "backlog") who = `<div class="wb-who">A person queues a card</div>`;
+  else if (stage.key === "approve" && !setup.approver?.bot) who = `<div class="wb-who" data-who="person"><b>A person</b> merges the PR</div>`;
+  else if (stage.agent) {
+    const agent = stage.agent;
+    const bot = setup[agent]?.bot;
+    const line = wbProfileLine(setup, agent);
+    const seat = bot ? `<span class="wb-bot">bot ${esc(wbBotName(bot))}</span>` : `<span class="wb-empty-seat">no bot seated: cards wait here</span>`;
+    const sensitive = setup.approver?.sensitive_bypass ? "sensitive data merges on the score too" : "sensitive data goes to a person";
+    const rule = agent === "approver" ? `<div class="wb-rule" title="A change touching keys, tokens, sign-in or personal data: ${sensitive}">Merges at ${setup.merge_bar}+, else a person decides</div>` : "";
+    who = `<div class="wb-who" data-agent="${agent}"><b>${esc(wbName(agent))}</b><span class="wb-profile" title="Worker profile: ${esc(line)}">${esc(line)}</span>${seat}</div>${rule}`;
   }
-  return `<header class="wb-col-head"><div class="wb-col-name"><span>${esc(label)}</span><span class="wb-count">${count}</span>${queue ? `<span class="wb-kind">queue</span>` : ""}</div>${who}</header>`;
+  return `<header class="wb-stage-head"><div class="wb-stage-name"><span>${esc(stage.label)}</span><span class="wb-count">${count}</span></div>${who}</header>`;
 }
 
 function wbActsHtml(card) {
@@ -82,7 +66,8 @@ function wbActsHtml(card) {
 
 function wbCardHtml(card, setup) {
   const pr = card.pr ? `<a class="wb-pr" href="${esc(card.pr.url)}" target="_blank" rel="noopener">PR #${card.pr.number}</a>` : "";
-  const round = card.round ? `<span class="wb-round" title="Each pick by the Builder is a round">round ${card.round} of ${card.round_limit}</span>` : "";
+  const round = card.round ? `<span class="wb-round" data-last="${card.round >= card.round_limit}" title="Each pick by the Builder is a round">round ${card.round} of ${card.round_limit}</span>` : "";
+  const project = card.project && tcStore.projects.length > 1 ? `<span class="wb-project" title="${esc(card.project)}">${esc(card.project.split("/").pop())}</span>` : "";
   const v = card.verdict;
   const touched = card.sensitive ?? [];
   const pass = v && v.score >= v.bar && (!touched.length || card.sensitive_bypass);
@@ -97,8 +82,7 @@ function wbCardHtml(card, setup) {
   const form = wbStore.sendBack === card.id ? `<form class="tc-typed wb-sendback" data-wb-form="send_back"><input name="request" value="${esc(wbStore.request)}" placeholder="What should the Builder fix?" aria-label="What should the Builder fix?" autocomplete="off"><button type="submit" class="tc-secondary">Send back</button></form>` : "";
   return `<article class="wb-card" data-card="${esc(card.id)}" data-state="${card.person ? "person" : card.run ? "working" : "idle"}">
     <div class="wb-card-title">${esc(card.title)}</div>
-    ${card.project ? `<div class="wb-meta">${esc(card.project.split("/").pop())}</div>` : ""}
-    ${pr || round || score ? `<div class="wb-meta wb-chips">${pr}${round}${score}</div>` : ""}
+    ${project || pr || round || score ? `<div class="wb-meta wb-chips">${pr}${round}${score}${project}</div>` : ""}
     ${working}${waitingFor}${bypassed}${person}${request}
     ${wbActsHtml(card)}${form}${line ? `<div class="tc-note" role="alert">${esc(line)}</div>` : ""}
   </article>`;
@@ -134,12 +118,24 @@ function wbPageHtml() {
   if (!tcCurrent()) return `<p class="tc-empty">Create or join a team to see its board.</p>`;
   const view = wbStore.view;
   if (!view) return `<p class="tc-empty" role="status">${esc(wbStore.error || "Loading…")}</p>`;
-  const columns = WB_COLUMNS.map(([column, label]) => {
-    const cards = view.cards.filter((c) => c.column === column);
-    return `<section class="wb-col" data-column="${column}" aria-label="${esc(label)}">${wbHeadHtml(view.setup, column, label, cards.length)}<div class="wb-cards">${cards.map((c) => wbCardHtml(c, view.setup)).join("")}</div></section>`;
+  const inColumn = (column) => view.cards.filter((c) => c.column === column);
+  const stages = WB_STAGES.map((stage) => {
+    // Approving is the Approver's own column; with no Approver seated it shows only cards still in it.
+    const columns = stage.columns.filter(([column]) => column !== "approving" || view.setup.approver?.bot || inColumn(column).length);
+    const count = columns.reduce((n, [column]) => n + inColumn(column).length, 0);
+    const single = columns.length === 1;
+    const body = columns
+      .map(([column, label]) => {
+        const cards = inColumn(column);
+        const head = single ? "" : `<header class="wb-col-head"><span>${esc(label)}</span><span class="wb-count">${cards.length}</span></header>`;
+        const empty = cards.length ? "" : `<p class="wb-none">${column.startsWith("ready_") ? "Nothing waiting" : column === "done" ? "Nothing done yet" : column === "backlog" ? "No cards" : "Nobody working"}</p>`;
+        return `<section class="wb-col" data-column="${column}" data-queue="${column.startsWith("ready_")}" aria-label="${esc(label)}">${head}<div class="wb-cards">${cards.map((c) => wbCardHtml(c, view.setup)).join("")}</div>${empty}</section>`;
+      })
+      .join("");
+    return `<div class="wb-stage" data-stage="${stage.key}"${stage.agent ? ` data-agent="${stage.agent}"` : ""}>${wbStageHeadHtml(view.setup, stage, count)}<div class="wb-stage-body">${body}</div></div>`;
   }).join("");
-  return `<div class="wb-top"><div class="tc-title"><h1>Board</h1><p>Ready columns are queues. Each names who picks its cards up: the agent, its worker profile and model. The Approver's score merges the PR at the bar; below it, a person decides.</p></div>${wbAddHtml()}${wbSeatsHtml(view.setup)}</div>
-    <div class="wb-columns">${columns}</div>`;
+  return `<div class="wb-top"><div class="tc-title"><h1>Board</h1><p>Cards move left to right. Each stage names the agent that picks it up; its queue sits on top. The Approver's score merges the PR at the bar; below it, a person decides.</p></div>${wbAddHtml()}${wbSeatsHtml(view.setup)}</div>
+    <div class="wb-board">${stages}</div>`;
 }
 
 async function wbLoad() {

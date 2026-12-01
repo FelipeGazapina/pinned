@@ -76,23 +76,37 @@ function board(cards, setup = SETUP, role = "owner") {
 }
 
 const column = (html, name) => html.split(`data-column="${name}"`)[1].split("</section>")[0];
+const stage = (html, name) => html.split(`data-stage="${name}"`)[1].split("data-stage=")[0];
 
-test("each queue names the agent, worker profile and model that picks it up, and a person for deploy", async () => {
+test("each agent's stage names its agent, worker profile, model and bot once, and a person merges when no Approver sits", async () => {
   const b = board([card({})]);
   await b.show();
   const html = b.html();
-  assert.match(column(html, "ready_to_dev"), /Picked up by <b>Builder<\/b><span class="wb-profile" title="Worker profile">Implementer · claude-opus-5-5, high<\/span><span class="wb-bot">bot Builder bot<\/span>/);
-  assert.match(column(html, "ready_to_review"), /Picked up by <b>Reviewer<\/b>.*Tester · claude-sonnet-5-5, high/);
-  assert.match(column(html, "in_review"), /Worked by <b>Reviewer<\/b>.*Tester · claude-sonnet-5-5, high/);
-  assert.match(column(html, "ready_to_deploy"), /Picked up by <b>a person<\/b>, who merges the PR/, "no Approver sits");
-  assert.match(column(html, "approving"), /Worked by <b>Approver<\/b><span class="wb-rule">Scores the merge: at 90 or more pinned merges the PR, below it a person decides; a change touching sensitive data goes to a person<\/span>.*Judge · claude-opus-5-5, xhigh.*no bot seated/);
+  assert.match(stage(html, "build"), /<b>Builder<\/b><span class="wb-profile" title="Worker profile: Implementer · claude-opus-5-5, high">Implementer · claude-opus-5-5, high<\/span><span class="wb-bot">bot Builder bot<\/span>/);
+  assert.equal(html.split(`class="wb-board"`)[1].match(/<b>Builder<\/b>/g).length, 1, "the Builder's seat is named once for Ready to dev and In dev");
+  assert.match(stage(html, "build"), /data-column="ready_to_dev".*data-column="in_dev"/s, "the queue sits over the active cards");
+  assert.match(stage(html, "review"), /<b>Reviewer<\/b>.*Tester · claude-sonnet-5-5, high.*data-column="ready_to_review".*data-column="in_review"/s);
+  assert.match(stage(html, "approve"), /<b>A person<\/b> merges the PR/, "no Approver sits");
+  assert.doesNotMatch(stage(html, "approve"), /data-column="approving"/, "no Approver and no card approving: no Approving list");
   assert.match(column(html, "backlog"), /Fix Safari export/);
+  assert.equal([...html.matchAll(/data-stage="(\w+)"/g)].map((m) => m[1]).join(","), "backlog,build,review,approve,done");
 });
 
-test("with an Approver seated, Ready to deploy is the Approver's queue", async () => {
+test("with an Approver seated, the Approve stage is the Approver's and states the merge bar and the sensitive-data rule", async () => {
   const b = board([], { ...SETUP, approver: { ...SETUP.approver, bot: "w-review" } });
   await b.show();
-  assert.match(column(b.html(), "ready_to_deploy"), /Picked up by <b>Approver<\/b><span class="wb-rule">Scores the merge.*Judge · claude-opus-5-5, xhigh.*bot Reviewer bot/);
+  const html = stage(b.html(), "approve");
+  assert.match(html, /<b>Approver<\/b>.*Judge · claude-opus-5-5, xhigh.*bot Reviewer bot/s);
+  assert.match(html, /<div class="wb-rule" title="A change touching keys, tokens, sign-in or personal data: sensitive data goes to a person">Merges at 90\+, else a person decides<\/div>/);
+  assert.match(html, /data-column="ready_to_deploy".*data-column="approving"/s);
+});
+
+test("an empty list says so, and a seat with no bot says its cards wait", async () => {
+  const b = board([], { ...SETUP, reviewer: { ...SETUP.reviewer, bot: undefined } });
+  await b.show();
+  assert.match(column(b.html(), "ready_to_dev"), /Nothing waiting/);
+  assert.match(column(b.html(), "in_dev"), /Nobody working/);
+  assert.match(stage(b.html(), "review"), /no bot seated: cards wait here/);
 });
 
 test("queueing a backlog card sends the act and moves it to Ready to dev", async () => {
@@ -118,16 +132,15 @@ test("a card the Approver did not approve shows its PR, round, score and why it 
   assert.match(html, /data-wb-act="send_back"/);
 });
 
-test("the Approver seat's sensitive-data switch is off by default, saved by the owner with the seats, and named in the Approver's rule", async () => {
+test("the Approver seat's sensitive-data switch is off by default, saved by the owner with the seats, and named in the Approver's rule once seated", async () => {
   const b = board([]);
   await b.show();
   assert.match(b.html(), /<input name="sensitive_bypass" type="checkbox"><span><b>Approver: merge sensitive changes on the score<\/b>/, "off by default");
-  assert.match(column(b.html(), "approving"), /a change touching sensitive data goes to a person/);
-  const seats = { "builder-profile": "Implementer", "builder-bot": "w-build", "reviewer-profile": "Tester", "reviewer-bot": "w-review", "approver-profile": "Judge", "approver-bot": "", bar: "90" };
+  const seats = { "builder-profile": "Implementer", "builder-bot": "w-build", "reviewer-profile": "Tester", "reviewer-bot": "w-review", "approver-profile": "Judge", "approver-bot": "w-review", bar: "90" };
   await b.submit("seats", { ...seats, sensitive_bypass: "on" });
   assert.equal(b.sent.find((op) => op.op === "set_board_setup").setup.approver.sensitive_bypass, true);
   assert.match(b.html(), /name="sensitive_bypass" type="checkbox" checked/);
-  assert.match(column(b.html(), "approving"), /a change touching sensitive data merges on the score too/);
+  assert.match(stage(b.html(), "approve"), /title="A change touching keys, tokens, sign-in or personal data: sensitive data merges on the score too"/);
   await b.submit("seats", seats);
   assert.equal(b.sent.filter((op) => op.op === "set_board_setup").at(-1).setup.approver.sensitive_bypass, false, "unchecked turns it off");
 });
