@@ -346,6 +346,71 @@ fn cut(text: &str) -> String {
     }
 }
 
+/// How the hub treats an agent's call to ElevenLabs' API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// Runs at once: reads, speech and transcription.
+    Free,
+    /// Generates media: a classifier reads the request first, and holds it for the owner when it looks abusive.
+    Checked,
+    /// Waits for the owner's approval: deletes, the workspace, billing, phone calls and voice cloning.
+    Owner,
+    /// Never runs: it would hand the agent a credential, or it is not a path of the API.
+    Refused,
+}
+
+/// Writes that wait for the owner: the workspace, billing, phone lines and voice cloning.
+const OWNER_WRITES: &[&str] = &[
+    "/v1/workspace",
+    "/v1/user/subscription",
+    "/v1/billing",
+    "/v1/convai/batch-calling",
+    "/v1/convai/twilio",
+    "/v1/convai/sip-trunk",
+    "/v1/voices/add",
+    "/v1/voices/pvc",
+];
+/// Writes that speak, transcribe or tidy the history: they run at once.
+const FREE_WRITES: &[&str] = &["/v1/text-to-speech", "/v1/speech-to-text", "/v1/history"];
+/// Segments that name a credential. An agent never sees one, so a path with one is refused.
+const CREDENTIAL_SEGMENTS: &[&str] = &["api-key", "api_key", "apikey", "service-account", "service_account", "single-use-token"];
+
+/// How the hub routes an agent's call to ElevenLabs' API, from its HTTP method and path.
+pub fn route(method: &str, path: &str) -> Route {
+    let method = method.to_ascii_uppercase();
+    if !matches!(method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE") || !is_api_path(path) {
+        return Route::Refused;
+    }
+    match method.as_str() {
+        "GET" | "HEAD" => Route::Free,
+        "DELETE" => Route::Owner,
+        _ if OWNER_WRITES.iter().any(|prefix| under(path, prefix)) || path.split('/').any(is_outbound_call) => Route::Owner,
+        _ if FREE_WRITES.iter().any(|prefix| under(path, prefix)) => Route::Free,
+        _ => Route::Checked,
+    }
+}
+
+/// A path of the API: under `/v1/` or `/v2/`, with no traversal, query, fragment, escape, space or credential.
+fn is_api_path(path: &str) -> bool {
+    (path.starts_with("/v1/") || path.starts_with("/v2/"))
+        && !["..", "//", "?", "#", "\\", "%"].iter().any(|bad| path.contains(bad))
+        && !path.chars().any(char::is_whitespace)
+        && !path.split('/').any(|segment| {
+            let segment = segment.to_ascii_lowercase();
+            CREDENTIAL_SEGMENTS.iter().any(|credential| segment.contains(credential))
+        })
+}
+
+/// Whether `path` is `prefix` or sits under it, matched by whole segments.
+fn under(path: &str, prefix: &str) -> bool {
+    path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn is_outbound_call(segment: &str) -> bool {
+    let segment = segment.to_ascii_lowercase();
+    segment.contains("outbound-call") || segment.contains("outbound_call")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,5 +509,40 @@ mod tests {
         let account = Account { voice: "v1".into(), voice_name: "Rachel".into(), key_hint: crate::account_copy::secret_tail("sk_secretkey1234") };
         let shown = serde_json::to_string(&account).unwrap();
         assert!(shown.contains("…1234") && !shown.contains("sk_secretkey1234"), "{shown}");
+    }
+
+    #[test]
+    fn an_agents_call_is_routed_by_method_and_path() {
+        use Route::*;
+        let cases = [
+            ("GET", "/v1/flows/video/abc", Free),
+            ("get", "/v2/voices", Free),
+            ("HEAD", "/v1/user", Free),
+            ("POST", "/v1/text-to-speech/21m00Tcm4TlvDq8ndO7r", Free),
+            ("POST", "/v1/speech-to-text", Free),
+            ("POST", "/v1/flows/video", Checked),
+            ("POST", "/v1/flows/image", Checked),
+            ("POST", "/v1/music", Checked),
+            ("POST", "/v1/dubbing", Checked),
+            ("PATCH", "/v1/convai/agents/a1", Checked),
+            ("POST", "/v1/workspaces-x", Checked),
+            ("DELETE", "/v1/history/h1", Owner),
+            ("POST", "/v1/workspace/invites/add", Owner),
+            ("POST", "/v1/voices/add", Owner),
+            ("POST", "/v1/convai/twilio/outbound-call", Owner),
+            ("POST", "/v1/convai/sip-trunk/outbound-call", Owner),
+            ("GET", "/v1/service-accounts/s1/api-keys", Refused),
+            ("POST", "/v1/single-use-token/realtime_scribe", Refused),
+            ("GET", "/v3/x", Refused),
+            ("GET", "v1/voices", Refused),
+            ("GET", "/v1/../admin", Refused),
+            ("GET", "/v1/voices?x=1", Refused),
+            ("GET", "https://evil.example/v1/voices", Refused),
+            ("TRACE", "/v1/voices", Refused),
+            ("GET", "/v1/voices%2f..", Refused),
+        ];
+        for (method, path, want) in cases {
+            assert_eq!(route(method, path), want, "{method} {path}");
+        }
     }
 }
