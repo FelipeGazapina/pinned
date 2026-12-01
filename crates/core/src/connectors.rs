@@ -4208,7 +4208,7 @@ impl Connectors {
     /// The Linear issue of the run `connector` works on `subject`: what a workflow session's
     /// `linear_issue`, `linear_comment` and `linear_labels` act on when they name no issue.
     pub fn run_issue(&self, connector: &str, subject: &Subject) -> Result<String, String> {
-        if is_run_now(subject) || is_observed(subject) {
+        if is_run_now(subject) || is_observed(subject) || !self.has_run(connector, subject) {
             return Err(NAME_THE_ISSUE.into());
         }
         self.store.lock().unwrap().connector(connector)?.issue(subject)
@@ -8320,8 +8320,21 @@ mod tests {
         let (add, remove) = (vec!["agentic".to_owned()], vec!["triage".to_owned(), "other".to_owned()]);
         assert_eq!(block_on(connectors.perform_labels(&run, "c1", &add, &remove)), Ok(Supplied::Done));
         let requests = seen.lock().unwrap().clone();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[1]["variables"], json!({ "id": "i-7", "labels": ["l-agentic"] }));
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1]["variables"], json!({ "team": "t-eng", "after": null }));
+        assert_eq!(requests[2]["variables"], json!({ "id": "i-7", "addedLabelIds": ["l-agentic"], "removedLabelIds": ["l-bug", "l-triage", "l-other-area"] }));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn run_issue_answers_the_issue_of_a_live_run_only() {
+        let subject = agent::Subject::LinearIssue { issue: "uuid".into() };
+        let (connectors, dir) = stored("run-issue", vec![linear_connector()]);
+        assert_eq!(connectors.run_issue("c1", &subject), Err(NAME_THE_ISSUE.into()), "a subject with no run names no issue");
+        connectors.runs.lock().unwrap().push(held_run("c1", &subject, "box-1", &[]));
+        assert_eq!(connectors.run_issue("c1", &subject), Ok("uuid".into()));
+        let other = agent::Subject::LinearIssue { issue: "other".into() };
+        assert_eq!(connectors.run_issue("c1", &other), Err(NAME_THE_ISSUE.into()), "a run of another subject does not answer for this one");
         let _ = std::fs::remove_dir_all(dir);
     }
 

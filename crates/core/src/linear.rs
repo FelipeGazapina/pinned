@@ -598,8 +598,9 @@ fn issue_read(issue: &Value) -> Option<IssueRead> {
 }
 
 fn labels_of(connection: &Value) -> Vec<Label> {
+    let field = |text: &str| crate::pinned_lines::flat(text, crate::pinned_lines::FIELD_CHARS);
     nodes(connection)
-        .map(|l| Label { name: l["name"].as_str().unwrap_or_default().to_owned(), group: l["parent"]["name"].as_str().map(str::to_owned) })
+        .map(|l| Label { name: field(l["name"].as_str().unwrap_or_default()), group: l["parent"]["name"].as_str().map(field) })
         .collect()
 }
 
@@ -620,8 +621,14 @@ pub async fn comment(key: &str, id: &str, body: &str) -> Result<String, String> 
 }
 
 const LABELS_READ: &str = "query($id: String!) { issue(id: $id) { id identifier team { id name } \
-     labels(first: 250) { nodes { id name parent { id name } } } } \
-     issueLabels(first: 250) { nodes { id name isGroup team { id } parent { id name } } } }";
+     labels(first: 250) { nodes { id name parent { id name } } } } }";
+
+const LABEL_PAGE: &str = "query($team: ID!, $after: String) { issueLabels(first: 250, after: $after, \
+     filter: { or: [{ team: { id: { eq: $team } } }, { team: { null: true } }] }) { \
+     nodes { id name isGroup team { id } parent { id name } } pageInfo { hasNextPage endCursor } } }";
+
+/// Most pages of labels `change_labels` reads, 250 a page.
+const LABEL_PAGES: usize = 20;
 
 /// A label as `change_labels` weighs it: its id, name, and group's id and name.
 #[derive(Clone, Debug, PartialEq)]
@@ -637,62 +644,143 @@ fn held(l: &Value) -> Held {
     Held { id: text(&l["id"]), name: text(&l["name"]), group }
 }
 
-/// The issue's label ids after adding `add` and removing `remove`, and the replaced-in-group notes.
-/// Names match the labels of the issue's team or the workspace, ignoring case, a team's own label
-/// first. A name that matches none is an error, and nothing changes.
-fn relabel(data: &Value, add: &[String], remove: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
-    let team = data["issue"]["team"]["id"].as_str().unwrap_or_default();
-    let team_name = data["issue"]["team"]["name"].as_str().unwrap_or("?");
-    let mut usable: Vec<(bool, Held)> = nodes(&data["issueLabels"])
-        .filter(|l| l["isGroup"].as_bool() != Some(true))
-        .filter_map(|l| match l["team"]["id"].as_str() {
-            None => Some((false, held(l))),
-            Some(id) if id == team => Some((true, held(l))),
-            Some(_) => None,
-        })
-        .collect();
-    usable.sort_by_key(|(own, _)| !own);
-    let find = |name: &String| {
-        usable
-            .iter()
-            .map(|(_, l)| l)
-            .find(|l| l.name.eq_ignore_ascii_case(name.trim()))
-            .cloned()
-            .ok_or_else(|| format!("team {team_name} has no label named {:?}", name.trim()))
-    };
-    remove.iter().try_for_each(|name| find(name).map(drop))?;
-    let added = add.iter().map(find).collect::<Result<Vec<_>, _>>()?;
-    // A removal goes by the names of the issue's own labels: two labels may share one name.
-    let removed = |l: &Held| remove.iter().any(|name| l.name.eq_ignore_ascii_case(name.trim()));
-    let mut labels: Vec<Held> = nodes(&data["issue"]["labels"]).map(held).filter(|l| !removed(l)).collect();
-    let mut replaced = Vec::new();
-    for label in added {
-        if labels.iter().any(|l| l.id == label.id) {
-            continue;
+/// Whether `label` is what `text` writes: `Group/Name` when the part before the first `/` names one of
+/// `groups`, else the plain name. Both ignore ASCII case.
+fn is_named(label: &Held, groups: &[String], text: &str) -> bool {
+    let text = text.trim();
+    match text.split_once('/').filter(|(group, _)| groups.iter().any(|g| g.eq_ignore_ascii_case(group.trim()))) {
+        Some((group, name)) => {
+            label.name.eq_ignore_ascii_case(name.trim()) && label.group.as_ref().is_some_and(|(_, g)| g.eq_ignore_ascii_case(group.trim()))
         }
-        if let Some((group, group_name)) = &label.group {
-            for old in labels.iter().filter(|l| l.group.as_ref().is_some_and(|(id, _)| id == group)) {
-                replaced.push(format!("{} replaced {} in group {group_name:?}", label.name, old.name));
-            }
-            labels.retain(|l| l.group.as_ref().is_none_or(|(id, _)| id != group));
-        }
-        labels.push(label);
+        None => label.name.eq_ignore_ascii_case(text),
     }
-    Ok((labels.into_iter().map(|l| l.id).collect(), replaced))
+}
+
+/// The label as a name to write: `Group/Name`, or the plain name when it has no group.
+fn written(label: &Held) -> String {
+    let text = match &label.group {
+        Some((_, group)) => format!("{group}/{}", label.name),
+        None => label.name.clone(),
+    };
+    crate::pinned_lines::flat(&text, crate::pinned_lines::FIELD_CHARS)
+}
+
+/// The ids to add and the ids to remove, and the replaced-in-group notes, for the issue `data` holds
+/// with the labels of its team and the workspace in `issueLabels`. A plain name matches the team's own
+/// labels first, then the workspace's, and is an error when more than one matches at that level. A
+/// removal matches the labels the issue holds. A name that matches none is an error, and nothing
+/// changes. Two labels added in one group are an error. A label added in a group takes off the
+/// issue's other labels of that group.
+fn relabel(data: &Value, add: &[String], remove: &[String]) -> Result<(Vec<String>, Vec<String>, Vec<String>), String> {
+    let flat = |text: &str| crate::pinned_lines::flat(text, crate::pinned_lines::FIELD_CHARS);
+    let team = data["issue"]["team"]["id"].as_str().unwrap_or_default();
+    let team_name = flat(data["issue"]["team"]["name"].as_str().unwrap_or("?"));
+    let (mut own, mut shared) = (Vec::new(), Vec::new());
+    for l in nodes(&data["issueLabels"]).filter(|l| l["isGroup"].as_bool() != Some(true)) {
+        match l["team"]["id"].as_str() {
+            None => shared.push(held(l)),
+            Some(id) if id == team => own.push(held(l)),
+            Some(_) => {}
+        }
+    }
+    let groups: Vec<String> = own.iter().chain(&shared).filter_map(|l| l.group.as_ref().map(|(_, name)| name.clone())).collect();
+    let no_label = |text: &str| format!("team {team_name} has no label named {:?}", flat(text.trim()));
+    let ambiguous = |text: &str, labels: &[&Held]| {
+        let names: Vec<String> = labels.iter().map(|l| written(l)).collect();
+        format!("\"{}\" names more than one label: {}; write Group/Name", flat(text.trim()), names.join(", "))
+    };
+    let resolve = |text: &str| -> Result<Held, String> {
+        let at = |pool: &[Held]| pool.iter().filter(|l| is_named(l, &groups, text)).cloned().collect::<Vec<Held>>();
+        let mut hits = at(&own);
+        if hits.is_empty() {
+            hits = at(&shared);
+        }
+        if hits.len() > 1 {
+            return Err(ambiguous(text, &hits.iter().collect::<Vec<&Held>>()));
+        }
+        hits.pop().ok_or_else(|| no_label(text))
+    };
+    let held_now: Vec<Held> = nodes(&data["issue"]["labels"]).map(held).collect();
+    let mut gone = vec![false; held_now.len()];
+    for text in remove {
+        if !own.iter().chain(&shared).any(|l| is_named(l, &groups, text)) {
+            return Err(no_label(text));
+        }
+        let hits: Vec<usize> = (0..held_now.len()).filter(|&i| is_named(&held_now[i], &groups, text)).collect();
+        if hits.len() > 1 {
+            return Err(ambiguous(text, &hits.iter().map(|&i| &held_now[i]).collect::<Vec<&Held>>()));
+        }
+        for i in hits {
+            gone[i] = true;
+        }
+    }
+    let mut added: Vec<Held> = Vec::new();
+    for text in add {
+        let label = resolve(text)?;
+        if !added.iter().any(|a| a.id == label.id) {
+            added.push(label);
+        }
+    }
+    for (i, a) in added.iter().enumerate() {
+        let Some((group, group_name)) = &a.group else { continue };
+        if let Some(b) = added[i + 1..].iter().find(|b| b.group.as_ref().is_some_and(|(id, _)| id == group)) {
+            return Err(format!("\"{}\" and \"{}\" are both in group \"{}\"; a group holds one label", flat(&a.name), flat(&b.name), flat(group_name)));
+        }
+    }
+    let mut fresh: Vec<&Held> = Vec::new();
+    for label in &added {
+        match held_now.iter().position(|h| h.id == label.id) {
+            // The issue keeps a label it already has, even when this call also names it for removal.
+            Some(i) => gone[i] = false,
+            None => fresh.push(label),
+        }
+    }
+    let mut replaced = Vec::new();
+    for label in &fresh {
+        let Some((group, group_name)) = &label.group else { continue };
+        for (i, old) in held_now.iter().enumerate() {
+            if !gone[i] && old.group.as_ref().is_some_and(|(id, _)| id == group) {
+                gone[i] = true;
+                replaced.push(format!("{} replaced {} in group {:?}", flat(&label.name), flat(&old.name), flat(group_name)));
+            }
+        }
+    }
+    let added_ids: Vec<String> = fresh.iter().map(|l| l.id.clone()).collect();
+    let removed_ids: Vec<String> = held_now.iter().zip(&gone).filter(|(_, flag)| **flag).map(|(l, _)| l.id.clone()).collect();
+    Ok((added_ids, removed_ids, replaced))
+}
+
+/// Every label the team and the workspace have, read a page at a time.
+async fn team_labels(key: &str, team: &str) -> Result<Vec<Value>, String> {
+    let mut labels = Vec::new();
+    let mut after = Value::Null;
+    for _ in 0..LABEL_PAGES {
+        let data = query(key, LABEL_PAGE, json!({ "team": team, "after": after })).await?;
+        labels.extend(nodes(&data["issueLabels"]).cloned());
+        let page = &data["issueLabels"]["pageInfo"];
+        if page["hasNextPage"].as_bool() != Some(true) {
+            return Ok(labels);
+        }
+        after = json!(page["endCursor"].as_str().ok_or("Linear sent a page of labels with no cursor")?);
+    }
+    Err(format!("the labels of this team run past {LABEL_PAGES} pages of 250"))
 }
 
 /// Adds the labels named `add` to the issue `issue` names and takes off those named `remove`,
-/// keeping every other label it has, with one update. A label added in a group replaces the
-/// issue's other label of that group, as Linear's groups are single-choice; each replacement is
-/// noted. Answers the issue's labels after the change.
+/// keeping every other label it has. Only the labels added and removed are sent, so a label another
+/// person adds meanwhile stays. A label added in a group replaces the issue's other label of that
+/// group, as Linear's groups are single-choice; each replacement is noted. Answers the issue's labels
+/// after the change.
 pub async fn change_labels(key: &str, issue: &str, add: &[String], remove: &[String]) -> Result<LabelChange, String> {
-    let data = query(key, LABELS_READ, json!({ "id": issue })).await?;
-    let id = data["issue"]["id"].as_str().ok_or_else(|| format!("Linear has no issue {issue}"))?;
-    let (labels, replaced) = relabel(&data, add, remove)?;
+    let mut data = query(key, LABELS_READ, json!({ "id": issue })).await?;
+    let id = data["issue"]["id"].as_str().ok_or_else(|| format!("Linear has no issue {issue}"))?.to_owned();
+    let team = data["issue"]["team"]["id"].as_str().unwrap_or_default().to_owned();
+    data["issueLabels"] = json!({ "nodes": team_labels(key, &team).await? });
+    let (added, removed, replaced) = relabel(&data, add, remove)?;
     let updated = query(
         key,
-        "mutation($id: String!, $labels: [String!]!) { issueUpdate(id: $id, input: { labelIds: $labels }) { success issue { labels(first: 250) { nodes { name parent { name } } } } } }",
-        json!({ "id": id, "labels": labels }),
+        "mutation($id: String!, $addedLabelIds: [String!]!, $removedLabelIds: [String!]!) { issueUpdate(id: $id, input: { addedLabelIds: $addedLabelIds, removedLabelIds: $removedLabelIds }) { success issue { labels(first: 250) { nodes { name parent { name } } } } } }",
+        json!({ "id": id, "addedLabelIds": added, "removedLabelIds": removed }),
     )
     .await?;
     match updated["issueUpdate"]["success"].as_bool() {
@@ -1428,27 +1516,49 @@ pub(crate) mod tests {
         names.iter().map(|n| n.to_string()).collect()
     }
 
-    fn ids(ids: &[&str], replaced: &[&str]) -> Result<(Vec<String>, Vec<String>), String> {
-        Ok((names(ids), names(replaced)))
+    /// The ids added, the ids removed and the replaced notes `relabel` answers.
+    fn ids(added: &[&str], removed: &[&str], replaced: &[&str]) -> Result<(Vec<String>, Vec<String>, Vec<String>), String> {
+        Ok((names(added), names(removed), names(replaced)))
     }
 
     #[test]
-    fn a_label_change_keeps_the_other_labels_and_matches_names_ignoring_case() {
-        assert_eq!(relabel(&labelled(), &names(&[" Ui "]), &[]), ids(&["l-bug", "l-triage", "l-other-area", "l-ui-eng"], &[]));
-        assert_eq!(relabel(&labelled(), &[], &names(&["TRIAGE"])), ids(&["l-bug", "l-other-area"], &[]));
-        assert_eq!(relabel(&labelled(), &names(&["bug"]), &[]), ids(&["l-bug", "l-triage", "l-other-area"], &[]));
+    fn a_label_change_adds_and_removes_by_name_ignoring_case() {
+        assert_eq!(relabel(&labelled(), &names(&[" Ui "]), &[]), ids(&["l-ui-eng"], &[], &[]));
+        assert_eq!(relabel(&labelled(), &[], &names(&["TRIAGE"])), ids(&[], &["l-triage"], &[]));
+        assert_eq!(relabel(&labelled(), &names(&["bug"]), &[]), ids(&[], &[], &[]), "a label the issue has is not added again");
     }
 
     #[test]
     fn a_removal_takes_the_issues_own_label_though_another_shares_its_name() {
-        assert_eq!(relabel(&labelled(), &[], &names(&["other"])), ids(&["l-bug", "l-triage"], &[]));
+        assert_eq!(relabel(&labelled(), &[], &names(&["other"])), ids(&[], &["l-other-area"], &[]));
     }
 
     #[test]
     fn a_label_added_in_a_group_replaces_the_issues_other_label_of_it() {
         assert_eq!(
             relabel(&labelled(), &names(&["agentic"]), &[]),
-            ids(&["l-triage", "l-other-area", "l-agentic"], &["AGENTIC replaced Bug in group \"Work type\""])
+            ids(&["l-agentic"], &["l-bug"], &["AGENTIC replaced Bug in group \"Work type\""])
+        );
+    }
+
+    #[test]
+    fn two_labels_of_one_group_added_together_are_refused() {
+        assert_eq!(
+            relabel(&labelled(), &names(&["AGENTIC", "Work type/Other"]), &[]),
+            Err("\"AGENTIC\" and \"Other\" are both in group \"Work type\"; a group holds one label".into())
+        );
+    }
+
+    #[test]
+    fn a_plain_name_two_labels_share_is_refused_and_group_name_picks_one() {
+        assert_eq!(
+            relabel(&labelled(), &names(&["other"]), &[]),
+            Err("\"other\" names more than one label: Work type/Other, Area/Other; write Group/Name".into())
+        );
+        assert_eq!(relabel(&labelled(), &[], &names(&["Area/Other"])), ids(&[], &["l-other-area"], &[]));
+        assert_eq!(
+            relabel(&labelled(), &names(&["work TYPE/other"]), &[]),
+            ids(&["l-other-work"], &["l-bug"], &["Other replaced Bug in group \"Work type\""])
         );
     }
 
@@ -1494,8 +1604,100 @@ pub(crate) mod tests {
         assert_eq!(issue_read(&Value::Null), None);
     }
 
+    /// `change_labels` for ENG-7 against a loopback Linear. `page` answers each label page from its `after`
+    /// cursor, `update` answers the mutation. Answers the result and every request body, in order.
+    fn change_with(page: impl Fn(&Value) -> Value + Send + 'static, update: String, add: &[&str], remove: &[&str]) -> (Result<LabelChange, String>, Vec<Value>) {
+        let _api = crate::slack::lock_api();
+        let _restore = RestoreLinear;
+        let (root, seen) = stand_in(move |body| {
+            let query = body["query"].as_str().unwrap_or_default();
+            if query.starts_with("mutation") {
+                (200, update.clone())
+            } else if query.starts_with("query($team") {
+                (200, json!({ "data": { "issueLabels": page(&body["variables"]["after"]) } }).to_string())
+            } else {
+                (200, json!({ "data": { "issue": labelled()["issue"] } }).to_string())
+            }
+        });
+        set_api(Some(root));
+        let result = block_on(change_labels("lin-labels", "ENG-7", &names(add), &names(remove)));
+        let requests = seen.lock().unwrap().clone();
+        (result, requests)
+    }
+
     #[test]
-    fn a_label_change_sends_one_update_with_the_ids_the_issue_keeps_and_gains() {
+    fn a_label_on_a_second_page_of_labels_is_found() {
+        let late = |after: &Value| {
+            if after.is_null() {
+                json!({ "nodes": labelled()["issueLabels"]["nodes"], "pageInfo": { "hasNextPage": true, "endCursor": "c1" } })
+            } else {
+                json!({ "nodes": [{ "id": "l-late", "name": "Late", "isGroup": false, "team": null, "parent": null }],
+                    "pageInfo": { "hasNextPage": false, "endCursor": null } })
+            }
+        };
+        let (result, requests) = change_with(
+            late,
+            r#"{"data":{"issueUpdate":{"success":true,"issue":{"labels":{"nodes":[{"name":"Late","parent":null}]}}}}}"#.into(),
+            &["Late"],
+            &[],
+        );
+        assert_eq!(result, Ok(LabelChange { labels: vec![Label { name: "Late".into(), group: None }], replaced: vec![] }));
+        let variables: Vec<Value> = requests.iter().map(|r| r["variables"].clone()).collect();
+        assert_eq!(
+            variables,
+            vec![
+                json!({ "id": "ENG-7" }),
+                json!({ "team": "t-eng", "after": null }),
+                json!({ "team": "t-eng", "after": "c1" }),
+                json!({ "id": "i-7", "addedLabelIds": ["l-late"], "removedLabelIds": [] }),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_group_swap_sends_the_added_and_the_removed_label_ids() {
+        let (result, requests) = change_with(
+            |_| labelled()["issueLabels"].clone(),
+            r#"{"data":{"issueUpdate":{"success":true,"issue":{"labels":{"nodes":[{"name":"AGENTIC","parent":{"name":"Work type"}}]}}}}}"#.into(),
+            &["agentic"],
+            &["triage"],
+        );
+        assert_eq!(
+            result,
+            Ok(LabelChange {
+                labels: vec![Label { name: "AGENTIC".into(), group: Some("Work type".into()) }],
+                replaced: names(&["AGENTIC replaced Bug in group \"Work type\""]),
+            })
+        );
+        assert_eq!(requests.last().unwrap()["variables"], json!({ "id": "i-7", "addedLabelIds": ["l-agentic"], "removedLabelIds": ["l-bug", "l-triage"] }));
+    }
+
+    #[test]
+    fn two_labels_of_one_group_in_one_change_send_no_update() {
+        let (result, requests) = change_with(|_| labelled()["issueLabels"].clone(), String::new(), &["AGENTIC", "Work type/Other"], &[]);
+        assert_eq!(result, Err("\"AGENTIC\" and \"Other\" are both in group \"Work type\"; a group holds one label".into()));
+        let variables: Vec<Value> = requests.iter().map(|r| r["variables"].clone()).collect();
+        assert_eq!(variables, vec![json!({ "id": "ENG-7" }), json!({ "team": "t-eng", "after": null })]);
+    }
+
+    #[test]
+    fn a_label_name_with_a_line_break_comes_back_flat() {
+        let reply = json!({ "data": { "issueUpdate": { "success": true, "issue": { "labels": { "nodes": [
+            { "name": "Export\n500s", "parent": { "name": "Work\ntype" } },
+        ] } } } } })
+        .to_string();
+        let (result, _) = change_with(|_| labelled()["issueLabels"].clone(), reply, &["agentic"], &[]);
+        assert_eq!(
+            result,
+            Ok(LabelChange {
+                labels: vec![Label { name: "Export 500s".into(), group: Some("Work type".into()) }],
+                replaced: names(&["AGENTIC replaced Bug in group \"Work type\""]),
+            })
+        );
+    }
+
+    #[test]
+    fn a_label_change_sends_one_update_with_the_labels_it_adds_and_removes() {
         let _api = crate::slack::lock_api();
         let _restore = RestoreLinear;
         let (root, seen) = stand_in(|body| {
@@ -1518,11 +1720,12 @@ pub(crate) mod tests {
             })
         );
         let requests = seen.lock().unwrap().clone();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 3);
         assert_eq!(requests[0]["variables"], json!({ "id": "ENG-7" }));
-        assert_eq!(requests[1]["variables"], json!({ "id": "i-7", "labels": ["l-agentic"] }));
+        assert_eq!(requests[1]["variables"], json!({ "team": "t-eng", "after": null }));
+        assert_eq!(requests[2]["variables"], json!({ "id": "i-7", "addedLabelIds": ["l-agentic"], "removedLabelIds": ["l-bug", "l-triage", "l-other-area"] }));
         assert_eq!(block_on(connectors.linear_labels(None, &[], &[])), Err(crate::connectors::NAME_THE_ISSUE.into()));
-        assert_eq!(seen.lock().unwrap().len(), 2, "a call that names no issue asks Linear nothing");
+        assert_eq!(seen.lock().unwrap().len(), 3, "a call that names no issue asks Linear nothing");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
