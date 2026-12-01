@@ -4413,6 +4413,12 @@ impl Machine {
         }
     }
 
+    /// One JSON-RPC message of a box session's `pinned mcp-proxy`, for the account's HTTP MCP server
+    /// `server`: the hub sends it with the server's sealed headers and answers the `ProxyAnswer`.
+    fn mcp_proxy(&self, server: String, session: Option<String>, protocol: Option<String>, message: Value, end: bool) -> Result<String, String> {
+        text_json(self.call_hub(HubCall::McpProxy { server, session, protocol, message, end })?)
+    }
+
     /// Runs an agent's act for the session in `caller`, as the hub passes it on. A call that starts
     /// a session holds it to the delegation limits; one with no such path yet is refused. `caller`
     /// names no tab here when the act runs on another machine than the session's.
@@ -5698,6 +5704,7 @@ impl Machine {
                 Message::Project { tab, tool } => machine.project_tool(&tab, tool),
                 Message::Team { tab, task, tool } => machine.team_tool(tab.as_deref(), task.as_deref(), tool),
                 Message::Guard { tab, tool, input } => machine.guard(&tab, &tool, &input),
+                Message::McpProxy { server, session, protocol, message, end } => machine.mcp_proxy(server, session, protocol, message, end),
                 message => other(message),
             };
             reply.into()
@@ -9811,6 +9818,25 @@ pub(crate) mod tests {
             assert!(!servers.contains(secret) && !text(&seen).contains(secret), "{secret} reaches neither the box's disk nor claude's arguments");
         }
         assert_eq!(m.call(Call::CloseTab { tab }), Ok(Value::Null));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_box_sessions_proxied_message_reaches_the_hub_with_its_session_and_comes_back_as_the_hub_answered() {
+        let root = temp("mcp-proxy-node");
+        let m = Machine::new(launch(), Some(root.join("config")), None, |_| {});
+        let seen = Arc::new(Mutex::new(vec![]));
+        let hub = seen.clone();
+        let answer = json!({ "session": "s-1", "messages": [{ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": "2025-06-18" } }] });
+        let reply = answer.clone();
+        m.set_hub(Arc::new(move |call| {
+            hub.lock().unwrap().push(serde_json::to_value(&call).unwrap());
+            Ok(reply.clone())
+        }));
+        let message = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" });
+        let text = m.mcp_proxy("mcp-1".into(), None, None, message.clone(), false).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), answer);
+        assert_eq!(*seen.lock().unwrap(), vec![json!({ "cmd": "mcp_proxy", "server": "mcp-1", "message": message, "end": false })]);
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -151,7 +151,7 @@ pub fn signed_out(connectors: &Connectors, message: Message) -> SignedOut {
             name,
             value,
         } => SignedOut::Done(connectors.run_set(&connector, &subject, &name, &value)),
-        Message::AskPeople { .. } | Message::CardReport { .. } => SignedOut::Done(Err(NEEDS_THE_HUB.into())),
+        Message::AskPeople { .. } | Message::CardReport { .. } | Message::McpProxy { .. } => SignedOut::Done(Err(NEEDS_THE_HUB.into())),
         Message::Agent(_)
         | Message::Compacting { .. }
         | Message::Team { .. }
