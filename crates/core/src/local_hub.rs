@@ -215,6 +215,7 @@ impl LocalHub<'_> {
             HubCall::ElevenlabsVoices => done(self.connectors.elevenlabs_voices().await),
             HubCall::SetElevenlabsVoice { voice } => done(self.connectors.set_elevenlabs_voice(&voice).await),
             HubCall::Speak { text, voice } => done(self.connectors.speak(&text, voice.as_deref()).await),
+            HubCall::ElevenlabsApi { .. } | HubCall::ElevenlabsAdmin { .. } => done::<()>(Err("elevenlabs_api is not ready on this hub yet".into())),
             HubCall::VercelModels => done(self.connectors.vercel_models().await),
             HubCall::Classify { text, categories, question, instructions, model, unsure_below, sure_at } => {
                 done(self.connectors.agent_classify(crate::classify::Ask { text, categories, question, instructions, model, unsure_below, sure_at }).await)

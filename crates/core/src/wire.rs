@@ -1271,6 +1271,10 @@ pub enum HubCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         voice: Option<String>,
     },
+    /// An agent's call to any ElevenLabs endpoint with the account's key: free and checked routes.
+    ElevenlabsApi { #[serde(flatten)] request: crate::elevenlabs::ApiRequest },
+    /// An agent's call to an ElevenLabs endpoint the owner approves: deletes, the workspace, billing, phone calls, voice cloning.
+    ElevenlabsAdmin { #[serde(flatten)] request: crate::elevenlabs::ApiRequest },
     /// `Vec<vercel::Model>`: chat models tagged `structured-output`, and every decision model. The list needs no key.
     VercelModels,
     /// `upstash::Account`, once Upstash took the key. Only a signed-in app runs boxes, so this has no Tauri command.
@@ -2644,6 +2648,10 @@ mod tests {
         round_trip(HubCall::SetElevenlabsVoice { voice: "v1".into() }, json!({ "cmd": "set_elevenlabs_voice", "voice": "v1" }));
         round_trip(HubCall::Speak { text: "Feito.".into(), voice: None }, json!({ "cmd": "speak", "text": "Feito." }));
         round_trip(HubCall::Speak { text: "Feito.".into(), voice: Some("v2".into()) }, json!({ "cmd": "speak", "text": "Feito.", "voice": "v2" }));
+        let video = crate::elevenlabs::ApiRequest { method: "POST".into(), path: "/v1/flows/video".into(), query: None, json: Some(json!({ "prompt": "a red kite" })), form: None, files: vec![], save: None };
+        round_trip(HubCall::ElevenlabsApi { request: video }, json!({ "cmd": "elevenlabs_api", "method": "POST", "path": "/v1/flows/video", "json": { "prompt": "a red kite" } }));
+        let clone = crate::elevenlabs::ApiRequest { method: "POST".into(), path: "/v1/voices/add".into(), query: None, json: None, form: Some(serde_json::Map::new()), files: vec![crate::elevenlabs::FileArg { field: "files".into(), path: "/w/a.mp3".into() }], save: None };
+        round_trip(HubCall::ElevenlabsAdmin { request: clone }, json!({ "cmd": "elevenlabs_admin", "method": "POST", "path": "/v1/voices/add", "form": {}, "files": [{ "field": "files", "path": "/w/a.mp3" }] }));
         let slack_filing = json!({ "cmd": "linear_create", "connector": "c2", "channel": "C1", "thread": "1.2", "title": "Export 500s", "description": "It fails", "assignee": "" });
         round_trip(
             HubCall::LinearCreate { connector: "c2".into(), channel: "C1".into(), thread: "1.2".into(), title: "Export 500s".into(), description: "It fails".into(), assignee: String::new(), subject: None },

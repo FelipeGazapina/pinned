@@ -359,6 +359,71 @@ pub enum Route {
     Refused,
 }
 
+/// An agent's call to ElevenLabs' API, which the hub makes with the account's key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ApiRequest {
+    pub method: String,
+    /// `/v1/...` or `/v2/...`.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<serde_json::Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json: Option<Value>,
+    /// Multipart text fields, sent with `files`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<serde_json::Map<String, Value>>,
+    /// Files on the session's machine, uploaded as multipart fields.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileArg>,
+    /// The file name a binary answer is saved under, in the session's folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FileArg {
+    pub field: String,
+    pub path: String,
+}
+
+/// `elevenlabs_api` takes free and checked routes.
+pub fn api_check(request: &ApiRequest) -> Result<(), String> {
+    match route(&request.method, &request.path) {
+        Route::Free | Route::Checked => Ok(()),
+        Route::Owner => Err(format!("{} {} waits for the owner: call elevenlabs_admin", method_of(request), request.path)),
+        Route::Refused => Err(not_api_path(request)),
+    }
+}
+
+/// `elevenlabs_admin` takes the owner's routes.
+pub fn admin_check(request: &ApiRequest) -> Result<(), String> {
+    match route(&request.method, &request.path) {
+        Route::Owner => Ok(()),
+        Route::Free | Route::Checked => Err(format!("{} {} needs no owner: call elevenlabs_api", method_of(request), request.path)),
+        Route::Refused => Err(not_api_path(request)),
+    }
+}
+
+/// The `elevenlabs_api` action's argument check.
+pub fn agent_check_api(parsed: &crate::surface::Parsed) -> Result<(), String> {
+    let crate::surface::Parsed::Hub(crate::wire::HubCall::ElevenlabsApi { request }) = parsed else { return Ok(()) };
+    api_check(request)
+}
+
+/// The `elevenlabs_admin` action's argument check.
+pub fn agent_check_admin(parsed: &crate::surface::Parsed) -> Result<(), String> {
+    let crate::surface::Parsed::Hub(crate::wire::HubCall::ElevenlabsAdmin { request }) = parsed else { return Ok(()) };
+    admin_check(request)
+}
+
+fn method_of(request: &ApiRequest) -> String {
+    request.method.to_ascii_uppercase()
+}
+
+fn not_api_path(request: &ApiRequest) -> String {
+    format!("{} {} is not an ElevenLabs API path an agent may call", method_of(request), request.path)
+}
+
 /// Writes that wait for the owner: the workspace, billing, phone lines and voice cloning.
 const OWNER_WRITES: &[&str] = &[
     "/v1/workspace",
@@ -544,5 +609,28 @@ mod tests {
         for (method, path, want) in cases {
             assert_eq!(route(method, path), want, "{method} {path}");
         }
+    }
+
+    #[test]
+    fn api_and_admin_take_their_own_routes() {
+        let call = |method: &str, path: &str| ApiRequest {
+            method: method.into(),
+            path: path.into(),
+            query: None,
+            json: None,
+            form: None,
+            files: vec![],
+            save: None,
+        };
+        let video = call("POST", "/v1/flows/video");
+        assert_eq!(api_check(&video), Ok(()));
+        assert_eq!(admin_check(&video), Err("POST /v1/flows/video needs no owner: call elevenlabs_api".to_string()));
+        let invite = call("post", "/v1/workspace/invites/add");
+        assert_eq!(api_check(&invite), Err("POST /v1/workspace/invites/add waits for the owner: call elevenlabs_admin".to_string()));
+        assert_eq!(admin_check(&invite), Ok(()));
+        let key = call("GET", "/v1/service-accounts/s/api-keys");
+        let refused = "GET /v1/service-accounts/s/api-keys is not an ElevenLabs API path an agent may call";
+        assert_eq!(api_check(&key), Err(refused.to_string()));
+        assert_eq!(admin_check(&key), Err(refused.to_string()));
     }
 }

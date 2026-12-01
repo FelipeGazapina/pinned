@@ -91,7 +91,7 @@ pub fn box_may_send(call: &HubCall) -> Result<(), String> {
         | HubCall::AutoArchive { .. }
         | HubCall::Team { .. } => return Ok(()),
         // Uses of the account's keys, which stay on the hub.
-        HubCall::Classify { .. } | HubCall::ElevenlabsVoices | HubCall::Speak { .. } => return Ok(()),
+        HubCall::Classify { .. } | HubCall::ElevenlabsVoices | HubCall::Speak { .. } | HubCall::ElevenlabsApi { .. } | HubCall::ElevenlabsAdmin { .. } => return Ok(()),
         HubCall::Mirror { .. } | HubCall::Handback { .. } => return Err("a box may not keep a copy of the account's keys".into()),
         // A Capitão's report on its own work, and a worker it hands to another box, which is held
         // to this gate as this box is.

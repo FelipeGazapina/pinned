@@ -1088,6 +1088,7 @@ impl Hub {
             HubCall::ElevenlabsVoices => (json(c().await?.elevenlabs_voices().await?), false),
             HubCall::SetElevenlabsVoice { voice } => (json(c().await?.set_elevenlabs_voice(&voice).await?), true),
             HubCall::Speak { text, voice } => (json(c().await?.speak(&text, voice.as_deref()).await?), false),
+            HubCall::ElevenlabsApi { .. } | HubCall::ElevenlabsAdmin { .. } => return Err("elevenlabs_api is not ready on this hub yet".into()),
             HubCall::VercelModels => (json(c().await?.vercel_models().await?), false),
             HubCall::Classify { text, categories, question, instructions, model, unsure_below, sure_at } => {
                 let ask = pinned_core::classify::Ask { text, categories, question, instructions, model, unsure_below, sure_at };
