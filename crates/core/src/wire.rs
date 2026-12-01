@@ -1424,6 +1424,28 @@ pub enum HubCall {
         subject: Option<String>,
     },
     LinearTake { connector: String, channel: String, thread: String, issue: String },
+    /// A Linear issue with its labels and comments, read with the account's Linear connection.
+    /// `issue` is an identifier such as ENG-7 or Linear's id; a workflow session leaves it out for
+    /// its run's own issue (`LinearComment` and `LinearLabels` the same).
+    LinearIssue {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issue: Option<String>,
+    },
+    /// A comment posted on a Linear issue. Answers the comment's id.
+    LinearComment {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issue: Option<String>,
+        body: String,
+    },
+    /// Labels added to and taken off a Linear issue by name (`linear::change_labels`).
+    LinearLabels {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issue: Option<String>,
+        #[serde(default)]
+        add: Vec<String>,
+        #[serde(default)]
+        remove: Vec<String>,
+    },
     /// From a workflow session's `pinned run set`: stores `value` as `{{vars.<name>}}` of its live graph run.
     RunSet {
         connector: String,

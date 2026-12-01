@@ -6651,6 +6651,83 @@
                 ]
               },
               {
+                "description": "A Linear issue with its labels and comments, read with the account's Linear connection.\n`issue` is an identifier such as ENG-7 or Linear's id; a workflow session leaves it out for\nits run's own issue (`LinearComment` and `LinearLabels` the same).",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "linear_issue"
+                  },
+                  "issue": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "A comment posted on a Linear issue. Answers the comment's id.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "linear_comment"
+                  },
+                  "issue": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "body": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "body"
+                ]
+              },
+              {
+                "description": "Labels added to and taken off a Linear issue by name (`linear::change_labels`).",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "linear_labels"
+                  },
+                  "issue": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "add": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  },
+                  "remove": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "add",
+                  "remove"
+                ]
+              },
+              {
                 "description": "From a workflow session's `pinned run set`: stores `value` as `{{vars.<name>}}` of its live graph run.",
                 "type": "object",
                 "properties": {
@@ -20984,6 +21061,81 @@
                 ]
               },
               {
+                "description": "A Linear issue with its labels and comments, read with the account's Linear connection.\n`issue` is an identifier such as ENG-7 or Linear's id; a workflow session leaves it out for\nits run's own issue (`LinearComment` and `LinearLabels` the same).",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "linear_issue"
+                  },
+                  "issue": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "A comment posted on a Linear issue. Answers the comment's id.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "linear_comment"
+                  },
+                  "issue": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "body": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "body"
+                ]
+              },
+              {
+                "description": "Labels added to and taken off a Linear issue by name (`linear::change_labels`).",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "linear_labels"
+                  },
+                  "issue": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "add": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  },
+                  "remove": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
                 "description": "From a workflow session's `pinned run set`: stores `value` as `{{vars.<name>}}` of its live graph run.",
                 "type": "object",
                 "properties": {
@@ -31355,6 +31507,83 @@
                   "channel",
                   "thread",
                   "issue"
+                ]
+              },
+              {
+                "description": "A Linear issue with its labels and comments, read with the account's Linear connection.\n`issue` is an identifier such as ENG-7 or Linear's id; a workflow session leaves it out for\nits run's own issue (`LinearComment` and `LinearLabels` the same).",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "linear_issue"
+                  },
+                  "issue": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "A comment posted on a Linear issue. Answers the comment's id.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "linear_comment"
+                  },
+                  "issue": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "body": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "body"
+                ]
+              },
+              {
+                "description": "Labels added to and taken off a Linear issue by name (`linear::change_labels`).",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "linear_labels"
+                  },
+                  "issue": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "add": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  },
+                  "remove": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "add",
+                  "remove"
                 ]
               },
               {
@@ -42540,6 +42769,81 @@
                   "channel",
                   "thread",
                   "issue"
+                ]
+              },
+              {
+                "description": "A Linear issue with its labels and comments, read with the account's Linear connection.\n`issue` is an identifier such as ENG-7 or Linear's id; a workflow session leaves it out for\nits run's own issue (`LinearComment` and `LinearLabels` the same).",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "linear_issue"
+                  },
+                  "issue": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "A comment posted on a Linear issue. Answers the comment's id.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "linear_comment"
+                  },
+                  "issue": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "body": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "body"
+                ]
+              },
+              {
+                "description": "Labels added to and taken off a Linear issue by name (`linear::change_labels`).",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "linear_labels"
+                  },
+                  "issue": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "add": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  },
+                  "remove": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  }
+                },
+                "required": [
+                  "cmd"
                 ]
               },
               {

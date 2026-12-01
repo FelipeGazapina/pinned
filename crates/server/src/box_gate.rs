@@ -76,6 +76,9 @@ pub fn box_may_send(call: &HubCall) -> Result<(), String> {
         | HubCall::LoadMcpServers
         | HubCall::ConvexTables { .. }
         | HubCall::Convex { .. } => return Ok(()),
+        // The account's Linear connection on any issue, from any of a box's sessions: the hub
+        // holds the key and the box never sees it.
+        HubCall::LinearIssue { .. } | HubCall::LinearComment { .. } | HubCall::LinearLabels { .. } => return Ok(()),
         // The box's own run: its workflow session's callbacks, which the hub holds to the run it
         // works on, its delegated task's status, end and question back to the tab that delegated
         // it, its own task records and tabs, and a team's box asking the team's people.
@@ -231,6 +234,13 @@ mod tests {
         assert_eq!(box_may_send(&call(serde_json::json!({ "cmd": "sync_pull", "project": "pinned:plugins", "paths": ["user-skills/ship/SKILL.md"] }))), Ok(()));
         assert_eq!(box_may_send(&call(serde_json::json!({ "cmd": "save_idea", "title": "An iPad app" }))), Err("a box may not change the account's ideas and reports".to_owned()));
         assert_eq!(box_may_send(&call(serde_json::json!({ "cmd": "set_taste", "scope": { "kind": "orchestrator" }, "patch": {} }))), Err("a box may not change the account's way of working".to_owned()));
+    }
+
+    #[test]
+    fn a_box_may_read_comment_on_and_relabel_a_linear_issue() {
+        assert_eq!(box_may_send(&call(serde_json::json!({ "cmd": "linear_issue", "issue": "ENG-7" }))), Ok(()));
+        assert_eq!(box_may_send(&call(serde_json::json!({ "cmd": "linear_comment", "issue": "ENG-7", "body": "Triaged." }))), Ok(()));
+        assert_eq!(box_may_send(&call(serde_json::json!({ "cmd": "linear_labels", "issue": "ENG-7", "add": ["AGENTIC"] }))), Ok(()));
     }
 
     #[test]

@@ -258,6 +258,9 @@ impl LocalHub<'_> {
                 done(self.connectors.linear_create(&connector, &channel, &thread, subject.as_deref(), &title, &description, &assignee).await)
             }
             HubCall::LinearTake { connector, channel, thread, issue } => done(self.connectors.linear_take(&connector, &channel, &thread, &issue).await),
+            HubCall::LinearIssue { issue } => done(self.connectors.linear_issue(issue.as_deref()).await),
+            HubCall::LinearComment { issue, body } => done(self.connectors.linear_comment(issue.as_deref(), &body).await),
+            HubCall::LinearLabels { issue, add, remove } => done(self.connectors.linear_labels(issue.as_deref(), &add, &remove).await),
             HubCall::RunSet { connector, subject, name, value } => match self.account {
                 Some(account) if !self.connectors.has_run(&connector, &subject) => {
                     let shown = name.clone();
