@@ -507,8 +507,13 @@ fn env(k: &str) -> Result<String, String> {
 
 /// Sends one message to the running harness and waits for its answer.
 pub(crate) fn ask(message: Message) -> Reply {
-    let mut stream = UnixStream::connect(env(SOCK_ENV)?).map_err(|e| format!("pinned is not running: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    ask_at(Path::new(&env(SOCK_ENV)?), message, Duration::from_secs(30))
+}
+
+/// `ask` to the harness listening on `sock`, waiting `wait` for its answer.
+pub(crate) fn ask_at(sock: &Path, message: Message, wait: Duration) -> Reply {
+    let mut stream = UnixStream::connect(sock).map_err(|e| format!("pinned is not running: {e}"))?;
+    let _ = stream.set_read_timeout(Some(wait));
     writeln!(stream, "{}", serde_json::to_string(&message).unwrap()).map_err(|e| e.to_string())?;
     let mut reply = String::new();
     BufReader::new(stream).read_line(&mut reply).map_err(|e| format!("pinned did not answer: {e}"))?;
@@ -1007,5 +1012,23 @@ mod tests {
         let event = event_from(Some("done"), stop).unwrap();
         assert_eq!(serde_json::from_str::<AgentEvent>(&serde_json::to_string(&event).unwrap()).unwrap().reply, event.reply, "it survives the socket to the machine");
         assert!(!serde_json::to_string(&AgentEvent { reply: None, ..event }).unwrap().contains("reply"), "an event sent on carries no reply field");
+    }
+
+    #[test]
+    fn ask_at_gives_up_after_its_wait_and_takes_an_answer_that_comes_in_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (silent, answering) = (dir.path().join("s.sock"), dir.path().join("a.sock"));
+        let listener = UnixListener::bind(&silent).unwrap();
+        std::thread::spawn(move || {
+            // Holds the connection open and never answers, until the asker hangs up.
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = std::io::copy(&mut stream, &mut std::io::sink());
+        });
+        listen(answering.clone(), |_| Ok("done".to_owned())).unwrap();
+        let message = || Message::McpProxy { server: "mcp-1".into(), session: None, protocol: None, message: serde_json::Value::Null, end: true };
+        let wait = Duration::from_millis(200);
+        let gave_up = ask_at(&silent, message(), wait);
+        assert!(matches!(&gave_up, Err(e) if e.contains("pinned did not answer")), "{gave_up:?}");
+        assert_eq!(ask_at(&answering, message(), wait), Ok("done".to_owned()));
     }
 }

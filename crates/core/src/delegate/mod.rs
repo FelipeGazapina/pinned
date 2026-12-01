@@ -800,7 +800,7 @@ mod tests {
     #[test]
     fn a_headless_child_loads_the_accounts_mcp_servers_beside_pinneds() {
         let load: crate::mcp::Load = serde_json::from_value(serde_json::json!({ "server": { "name": "ctx", "transport": { "type": "stdio", "command": "npx", "env": ["API_KEY"] } }, "secrets": { "env": { "API_KEY": "ctx-secret-1" } } })).unwrap();
-        let files = crate::mcp::SessionFiles::write(&[&load], Path::new("/opt/pinned/bin/pinned")).unwrap().unwrap();
+        let files = crate::mcp::SessionFiles::write(&[&load], Path::new("/opt/pinned/bin/pinned"), Path::new("/tmp/pinned.sock")).unwrap().unwrap();
         let file = files.file.display().to_string();
         let mut claude = spec("do the thing", Access::Auto);
         claude.mcp_config = Some(Path::new("/tmp/mcp.json"));

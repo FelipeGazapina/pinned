@@ -3,13 +3,14 @@
 //! and the account's own list on the hub, which pinned loads into every session it starts. MCP
 //! servers that plugins bring are not read.
 
-use crate::agent::{Message, SOCK_ENV};
-use crate::hooks::ask;
+use crate::agent::Message;
+use crate::hooks::ask_at;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Where a server is configured, as `claude mcp add --scope` names it.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema)]
@@ -248,10 +249,15 @@ pub struct Load {
 }
 
 impl Load {
-    /// How a session starts or reaches the server: through `exe mcp-proxy` when the hub keeps its secret.
-    fn reach(&self, exe: &Path) -> Reach {
+    /// How a session starts or reaches the server: through `exe mcp-proxy` with pinned's socket
+    /// `sock` when the hub keeps its secret.
+    fn reach(&self, exe: &Path, sock: &Path) -> Reach {
         match &self.via_hub {
-            Some(server) => Reach::Stdio { command: exe.display().to_string(), args: vec![PROXY_SUBCOMMAND.into(), server.clone()], env: vec![] },
+            Some(server) => Reach::Stdio {
+                command: exe.display().to_string(),
+                args: vec![PROXY_SUBCOMMAND.into(), server.clone(), sock.display().to_string()],
+                env: vec![],
+            },
             None => self.server.transport.clone(),
         }
     }
@@ -384,12 +390,12 @@ pub fn for_session<'a>(loads: &'a [Load], repo: Option<&str>, taken: &[String]) 
 }
 
 /// The `--mcp-config` document of `loads`, secrets in place; `exe` is the pinned a server reached
-/// through the hub runs.
-pub fn session_config(loads: &[&Load], exe: &Path) -> Value {
+/// through the hub runs, which talks to pinned's socket `sock`.
+pub fn session_config(loads: &[&Load], exe: &Path, sock: &Path) -> Value {
     let servers: Map<String, Value> = loads
         .iter()
         .map(|load| {
-            let reach = load.reach(exe);
+            let reach = load.reach(exe, sock);
             let config = match &reach {
                 Reach::Stdio { command, args, env } => {
                     let env: Map<String, Value> = env.iter().filter_map(|n| Some((n.clone(), Value::String(load.secrets.env.get(n)?.clone())))).collect();
@@ -420,12 +426,12 @@ const DIR_PREFIX: &str = "pinned-mcp-";
 
 impl SessionFiles {
     /// Writes the config of `loads`, or nothing when there are none.
-    pub fn write(loads: &[&Load], exe: &Path) -> std::io::Result<Option<SessionFiles>> {
+    pub fn write(loads: &[&Load], exe: &Path, sock: &Path) -> std::io::Result<Option<SessionFiles>> {
         if loads.is_empty() {
             return Ok(None);
         }
-        let (dir, file) = private_file("servers.json", session_config(loads, exe).to_string().as_bytes())?;
-        let servers = loads.iter().map(|l| (l.server.name.clone(), l.reach(exe))).collect();
+        let (dir, file) = private_file("servers.json", session_config(loads, exe, sock).to_string().as_bytes())?;
+        let servers = loads.iter().map(|l| (l.server.name.clone(), l.reach(exe, sock))).collect();
         Ok(Some(SessionFiles { dir, file, servers }))
     }
 
@@ -566,8 +572,8 @@ fn shell_quote(text: &str) -> String {
 /// `pinned mcp-run <file> <name>`: runs the program of server `name` in a session's MCP config
 /// with its environment, for Codex.
 pub const RUN_SUBCOMMAND: &str = "mcp-run";
-/// `pinned mcp-proxy <server>`: the stdio bridge a box session runs for a server whose secret the
-/// hub keeps.
+/// `pinned mcp-proxy <server> <sock>`: the stdio bridge a box session runs for a server whose secret
+/// the hub keeps.
 pub const PROXY_SUBCOMMAND: &str = "mcp-proxy";
 /// The hub's refusal of a `HubCall::McpProxy` whose session the HTTP server no longer knows: the
 /// bridge drops its session and answers the request with this error, so the client starts again.
@@ -612,19 +618,19 @@ pub fn run(args: &[String]) -> Result<String, String> {
     }
 }
 
-/// `pinned mcp-proxy <server>`: the stdio bridge a box session runs for a server whose secret the
-/// hub keeps. It returns the exit code; stdout carries only the MCP client's JSON lines.
+/// How long the proxy waits for pinned to answer one message: it outlasts the node's 60 s wait for the hub.
+const PROXY_WAIT: Duration = Duration::from_secs(75);
+
+/// `pinned mcp-proxy <server> <sock>`: the stdio bridge a box session runs for a server whose secret
+/// the hub keeps, talking to pinned's socket `sock`. It returns the exit code; stdout carries only
+/// the MCP client's JSON lines.
 pub fn proxy(args: &[String]) -> i32 {
-    let [server] = args else {
-        eprintln!("pinned: mcp-proxy takes a server id");
+    let [server, sock] = args else {
+        eprintln!("pinned: mcp-proxy takes a server id and pinned's socket");
         return 1;
     };
-    if std::env::var(SOCK_ENV).is_err() {
-        eprintln!("pinned: {SOCK_ENV} is not set: mcp-proxy runs inside a pinned session");
-        return 1;
-    }
     let send = |session: Option<String>, protocol: Option<String>, message: Value, end: bool| {
-        let text = ask(Message::McpProxy { server: server.clone(), session, protocol, message, end })?;
+        let text = ask_at(Path::new(sock), Message::McpProxy { server: server.clone(), session, protocol, message, end }, PROXY_WAIT)?;
         serde_json::from_str::<ProxyAnswer>(&text).map_err(|e| format!("pinned sent a bad answer: {e}"))
     };
     match bridge(std::io::stdin().lock(), std::io::stdout().lock(), send) {
@@ -1049,10 +1055,10 @@ mod tests {
         );
         assert!(!sent.to_string().contains("secret-"), "{sent}");
         let exe = Path::new("/opt/pinned/bin/pinned");
-        let files = SessionFiles::write(&[&boxed[1]], exe).unwrap().unwrap();
+        let files = SessionFiles::write(&[&boxed[1]], exe, Path::new("/run/pinned.sock")).unwrap().unwrap();
         assert_eq!(
             read_json(&files.file).unwrap(),
-            json!({ "mcpServers": { "lin": { "type": "stdio", "command": "/opt/pinned/bin/pinned", "args": ["mcp-proxy", "mcp-lin"], "env": {} } } })
+            json!({ "mcpServers": { "lin": { "type": "stdio", "command": "/opt/pinned/bin/pinned", "args": ["mcp-proxy", "mcp-lin", "/run/pinned.sock"], "env": {} } } })
         );
         assert_eq!(
             files.codex_flags(exe),
@@ -1063,6 +1069,24 @@ mod tests {
                 format!("mcp_servers.lin.args=[\"mcp-run\",{},\"lin\"]", crate::delegate::toml_str(&files.file.display().to_string())),
             ]
         );
+    }
+
+    #[test]
+    fn a_box_server_runs_under_codex_with_the_socket_in_its_proxy_arguments() {
+        let boxed = for_box(vec![load(http("lin", &["Authorization"]), values(&[], &[("Authorization", "Bearer lin-secret-2")]))]);
+        let exe = Path::new("/opt/pinned/bin/pinned");
+        let files = SessionFiles::write(&[&boxed[0]], exe, Path::new("/run/pinned.sock")).unwrap().unwrap();
+        let file = files.file.display().to_string();
+        assert_eq!(
+            files.codex_flags(exe),
+            [
+                "-c".to_owned(),
+                "mcp_servers.lin.command=\"/opt/pinned/bin/pinned\"".to_owned(),
+                "-c".to_owned(),
+                format!("mcp_servers.lin.args=[\"mcp-run\",{},\"lin\"]", crate::delegate::toml_str(&file)),
+            ]
+        );
+        assert_eq!(read_json(&files.file).unwrap()["mcpServers"]["lin"]["args"], json!(["mcp-proxy", "mcp-lin", "/run/pinned.sock"]));
     }
 
     #[cfg(unix)]
@@ -1078,8 +1102,9 @@ mod tests {
             load(Spec { transport: Reach::Sse { url: "http://localhost:8080/sse".into(), headers: vec![] }, ..http("ev", &[]) }, Secrets::default()),
         ];
         let exe = Path::new("/opt/pinned/bin/pinned");
-        assert!(SessionFiles::write(&[], exe).unwrap().is_none(), "no servers, no file");
-        let files = SessionFiles::write(&loads.iter().collect::<Vec<_>>(), exe).unwrap().unwrap();
+        let sock = Path::new("/run/pinned.sock");
+        assert!(SessionFiles::write(&[], exe, sock).unwrap().is_none(), "no servers, no file");
+        let files = SessionFiles::write(&loads.iter().collect::<Vec<_>>(), exe, sock).unwrap().unwrap();
         let dir = files.dir().to_owned();
         #[cfg(unix)]
         assert_eq!((mode(&dir), mode(&files.file)), (0o700, 0o600));

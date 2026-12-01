@@ -5234,7 +5234,7 @@ impl Machine {
             Provider::Claude => mcp::servers(&self.accounts.home(account), Some(cwd)).into_iter().map(|s| s.name).collect(),
             _ => mcp::codex_servers(&std::fs::read_to_string(self.accounts.home(account).join("config.toml")).unwrap_or_default()),
         };
-        match mcp::SessionFiles::write(&mcp::for_session(&loads, repo.as_deref(), &taken), &self.launch.exe) {
+        match mcp::SessionFiles::write(&mcp::for_session(&loads, repo.as_deref(), &taken), &self.launch.exe, &self.launch.sock) {
             Ok(files) => files,
             Err(e) => {
                 eprintln!("pinned: a session in {} starts without the account's MCP servers: {e}", cwd.display());
@@ -9810,7 +9810,7 @@ pub(crate) mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&servers).unwrap(),
             json!({ "mcpServers": {
-                "linear": { "type": "stdio", "command": "/opt/pinned/bin/pinned", "args": ["mcp-proxy", "mcp-1"], "env": {} },
+                "linear": { "type": "stdio", "command": "/opt/pinned/bin/pinned", "args": ["mcp-proxy", "mcp-1", "k"], "env": {} },
                 "notes": { "type": "stdio", "command": "notes-mcp", "args": [], "env": {} },
             } })
         );
