@@ -1343,6 +1343,19 @@ async fn forward(hub: Arc<Hub>, account: Arc<Account>, machine: String, socket: 
         }
         return account.to_machine(&machine, socket, &ToMachine::Reply(Reply::new(id, result)));
     }
+    // A box's message to one of the account's HTTP MCP servers, which the hub sends with the
+    // server's headers. The servers are the connection's own account's, so no other account's
+    // box reaches them. Nothing the server said is logged.
+    if let HubCall::McpProxy { server, session, protocol, message, end } = call {
+        let result = match hub.connectors(&account).await {
+            Ok(c) => crate::mcp_proxy::answer(c.load_mcp_servers(), &server, session, protocol, message, end).await.and_then(|answer| serde_json::to_value(answer).map_err(|e| e.to_string())),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = &result {
+            eprintln!("pinned-server: machine {machine} could not reach the account's MCP server {server}: {e}");
+        }
+        return account.to_machine(&machine, socket, &ToMachine::Reply(Reply::new(id, result)));
+    }
     // A session's Convex tool. Nothing of it is logged: an answer or a refusal may quote the
     // account's data.
     if let HubCall::Convex { tab, repo, ask } = call {

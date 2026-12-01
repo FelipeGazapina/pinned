@@ -8,6 +8,7 @@ pub mod heap;
 pub mod http;
 pub mod hub;
 pub mod mcp;
+pub mod mcp_proxy;
 pub mod oauth;
 pub mod relay;
 pub mod reports;
