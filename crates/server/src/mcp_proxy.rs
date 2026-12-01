@@ -2,20 +2,32 @@
 //! headers the hub keeps, so the key never reaches the box. Nothing a server says, and none of
 //! the headers, goes into an error: a server could echo the key.
 
+use crate::http::reserved_ip;
 use pinned_core::mcp::{Load, ProxyAnswer, Reach, PROXY_SESSION_GONE};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
 use reqwest::{redirect, Client, Method, Response};
 use serde_json::Value;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
+use url::{Host, Url};
 
 const TIMEOUT: Duration = Duration::from_secs(50);
 const MAX_BODY: usize = 4 << 20;
 const SESSION: &str = "mcp-session-id";
 const PROTOCOL: &str = "mcp-protocol-version";
 
+/// The hosts a request may reach. The hub reaches public addresses only; the tests' fake servers
+/// sit on loopback, so only they may reach it.
+#[derive(Clone, Copy)]
+pub enum Hosts {
+    Public,
+    #[cfg(test)]
+    Loopback,
+}
+
 /// Sends `message` to the HTTP server `server` of `loads`, which must keep a secret, or ends its
 /// `session` when `end`.
-pub async fn answer(loads: Vec<Load>, server: &str, session: Option<String>, protocol: Option<String>, message: Value, end: bool) -> Result<ProxyAnswer, String> {
+pub async fn answer(loads: Vec<Load>, server: &str, session: Option<String>, protocol: Option<String>, message: Value, end: bool, hosts: Hosts) -> Result<ProxyAnswer, String> {
     let (name, url, secrets) = loads
         .into_iter()
         .find_map(|load| match load.server.transport {
@@ -38,15 +50,16 @@ pub async fn answer(loads: Vec<Load>, server: &str, session: Option<String>, pro
             headers.insert(HeaderName::from_static(header), HeaderValue::from_str(&value).map_err(|_| format!("the MCP server {name} was sent a header that is not valid"))?);
         }
     }
-    let client = Client::builder().redirect(redirect::Policy::none()).timeout(TIMEOUT).build().map_err(|_| "could not start an HTTP client".to_owned())?;
     if end {
         if sent_session.is_some() {
+            let client = http_client(&url, &name, hosts).await?;
             let _ = client.delete(&url).headers(headers).send().await;
         }
         return Ok(ProxyAnswer { session: None, messages: vec![] });
     }
+    let client = http_client(&url, &name, hosts).await?;
     let sent = client.request(Method::POST, &url).headers(headers).body(message.to_string()).send().await.map_err(|error| {
-        if error.is_timeout() { format!("the MCP server {name} did not answer in {} seconds", TIMEOUT.as_secs()) } else { format!("the MCP server {name} could not be reached") }
+        if error.is_timeout() { timed_out(&name) } else { format!("the MCP server {name} could not be reached") }
     })?;
     let status = sent.status();
     if status.is_redirection() {
@@ -74,8 +87,54 @@ pub async fn answer(loads: Vec<Load>, server: &str, session: Option<String>, pro
     Ok(ProxyAnswer { session, messages })
 }
 
+/// A client for `url` that reaches only the addresses `public_addrs` checked, so DNS cannot send the
+/// connection somewhere else after the check.
+async fn http_client(url: &str, name: &str, hosts: Hosts) -> Result<Client, String> {
+    let mut builder = Client::builder().redirect(redirect::Policy::none()).timeout(TIMEOUT);
+    match hosts {
+        Hosts::Public => {
+            let (host, addrs) = public_addrs(url, name).await?;
+            builder = builder.resolve_to_addrs(&host, &addrs);
+        }
+        #[cfg(test)]
+        Hosts::Loopback => {}
+    }
+    builder.build().map_err(|_| "could not start an HTTP client".to_owned())
+}
+
+/// The host and addresses of `url`, when every address its host has is public. A name for this
+/// machine or a private network is refused without a lookup.
+async fn public_addrs(url: &str, name: &str) -> Result<(String, Vec<SocketAddr>), String> {
+    let unreachable = || format!("the MCP server {name} could not be reached");
+    let refused = || format!("the MCP server {name} is on a private address; the hub reaches only public ones");
+    let url = Url::parse(url).map_err(|_| unreachable())?;
+    let port = url.port_or_known_default().ok_or_else(unreachable)?;
+    let (host, addrs) = match url.host().ok_or_else(unreachable)? {
+        Host::Ipv4(ip) => (ip.to_string(), vec![SocketAddr::new(IpAddr::V4(ip), port)]),
+        Host::Ipv6(ip) => (ip.to_string(), vec![SocketAddr::new(IpAddr::V6(ip), port)]),
+        Host::Domain(domain) => {
+            if domain == "localhost" || domain.ends_with(".internal") || domain.ends_with(".local") {
+                return Err(refused());
+            }
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain, port)).await.map_err(|_| unreachable())?.collect();
+            (domain.to_owned(), addrs)
+        }
+    };
+    if addrs.is_empty() {
+        return Err(unreachable());
+    }
+    if addrs.iter().any(|addr| reserved_ip(addr.ip())) {
+        return Err(refused());
+    }
+    Ok((host, addrs))
+}
+
+fn timed_out(name: &str) -> String {
+    format!("the MCP server {name} did not answer in {} seconds", TIMEOUT.as_secs())
+}
+
 async fn chunk(response: &mut Response, name: &str) -> Result<Option<Vec<u8>>, String> {
-    response.chunk().await.map(|chunk| chunk.map(|bytes| bytes.to_vec())).map_err(|_| format!("the MCP server {name} broke off its answer"))
+    response.chunk().await.map(|chunk| chunk.map(|bytes| bytes.to_vec())).map_err(|error| if error.is_timeout() { timed_out(name) } else { format!("the MCP server {name} broke off its answer") })
 }
 
 fn too_long(name: &str) -> String {
@@ -178,7 +237,7 @@ fn response_id(message: &Value) -> Option<&Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::answer;
+    use super::{answer, Hosts};
     use pinned_core::mcp::{Load, ProxyAnswer, Reach, Secrets, Spec, PROXY_SESSION_GONE};
     use serde_json::{json, Value};
     use std::collections::BTreeMap;
@@ -277,7 +336,7 @@ mod tests {
     }
 
     async fn post(loads: Vec<Load>, session: Option<&str>, message: Value) -> Result<ProxyAnswer, String> {
-        answer(loads, "srv-1", session.map(str::to_owned), None, message, false).await
+        answer(loads, "srv-1", session.map(str::to_owned), None, message, false, Hosts::Loopback).await
     }
 
     #[tokio::test]
@@ -323,7 +382,7 @@ mod tests {
     async fn a_notification_answered_202_has_no_messages_and_the_session_and_protocol_are_sent() {
         let (url, seen) = fake(|_| reply("202 Accepted", "", ""));
         let notification = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-        let got = answer(vec![http("srv-1", &url, Some(KEY))], "srv-1", Some("s-9".into()), Some("2025-06-18".into()), notification, false).await.unwrap();
+        let got = answer(vec![http("srv-1", &url, Some(KEY))], "srv-1", Some("s-9".into()), Some("2025-06-18".into()), notification, false, Hosts::Loopback).await.unwrap();
         assert_eq!(got, ProxyAnswer { session: Some("s-9".into()), messages: vec![] });
         let seen = seen.lock().unwrap();
         assert_eq!(seen[0].headers["mcp-session-id"], "s-9");
@@ -361,7 +420,7 @@ mod tests {
         };
         let loads = || vec![http("srv-1", &url, Some(KEY)), http("srv-2", &url, None), stdio.clone()];
         for server in ["srv-9", "srv-2", "srv-3"] {
-            let got = answer(loads(), server, None, None, list_tools(), false).await;
+            let got = answer(loads(), server, None, None, list_tools(), false, Hosts::Loopback).await;
             assert_eq!(got, Err(format!("the account has no HTTP MCP server {server} to reach through the hub")));
         }
         assert!(seen.lock().unwrap().is_empty());
@@ -370,9 +429,9 @@ mod tests {
     #[tokio::test]
     async fn ending_a_session_sends_a_delete_with_it() {
         let (url, seen) = fake(|_| reply("200 OK", "", ""));
-        let got = answer(vec![http("srv-1", &url, Some(KEY))], "srv-1", Some("s-4".into()), None, Value::Null, true).await.unwrap();
+        let got = answer(vec![http("srv-1", &url, Some(KEY))], "srv-1", Some("s-4".into()), None, Value::Null, true, Hosts::Loopback).await.unwrap();
         assert_eq!(got, ProxyAnswer { session: None, messages: vec![] });
-        let ended = answer(vec![http("srv-1", &url, Some(KEY))], "srv-1", None, None, Value::Null, true).await.unwrap();
+        let ended = answer(vec![http("srv-1", &url, Some(KEY))], "srv-1", None, None, Value::Null, true, Hosts::Loopback).await.unwrap();
         assert_eq!(ended, ProxyAnswer { session: None, messages: vec![] });
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
@@ -404,5 +463,29 @@ mod tests {
         for error in errors {
             assert!(!error.contains(KEY), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_private_destination_is_refused_and_nothing_is_sent_to_it() {
+        let (url, seen) = fake(|_| json_reply("", &json!({})));
+        let port = url.trim_start_matches("http://127.0.0.1").trim_end_matches("/mcp");
+        let refused = "the MCP server docs is on a private address; the hub reaches only public ones";
+        let targets = [
+            url.clone(),
+            format!("http://localhost{port}/mcp"),
+            format!("http://pinned.railway.internal{port}/mcp"),
+            format!("http://printer.local{port}/mcp"),
+            format!("http://[::1]{port}/mcp"),
+            format!("http://[::ffff:127.0.0.1]{port}/mcp"),
+            "http://10.0.0.1/mcp".to_owned(),
+            "http://169.254.169.254/latest/meta-data/".to_owned(),
+        ];
+        for (index, target) in targets.iter().enumerate() {
+            let got = answer(vec![http("srv-1", target, Some(KEY))], "srv-1", None, None, list_tools(), false, Hosts::Public).await;
+            assert_eq!(got, Err(refused.to_owned()), "target {index}");
+        }
+        let ended = answer(vec![http("srv-1", &url, Some(KEY))], "srv-1", Some("s-1".into()), None, Value::Null, true, Hosts::Public).await;
+        assert_eq!(ended, Err(refused.to_owned()));
+        assert!(seen.lock().unwrap().is_empty());
     }
 }
