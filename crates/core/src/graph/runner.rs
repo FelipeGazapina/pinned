@@ -197,6 +197,12 @@ pub enum Effect {
         connector: String,
         column: String,
     },
+    /// Add and remove labels on the run's Linear issue. The names are rendered and none is blank.
+    Labels {
+        connector: String,
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
     /// Open the session with `owner`'s settings overlaid with `session`: the first session step's
     /// own setup. `prompt` is the owner's usual opening prompt plus the step's text, and, when
     /// `seeded`, the run's history.
@@ -518,6 +524,7 @@ pub fn branch_without_session(library: &Library, connector: &str, from: &NodeId,
             | NodeKind::StagePicked
             | NodeKind::TakeIssue { .. }
             | NodeKind::MoveColumn { .. }
+            | NodeKind::Labels { .. }
             | NodeKind::Proof
             | NodeKind::ConvexData { .. }
             | NodeKind::Classify(_)
@@ -624,6 +631,21 @@ fn step(run: &mut Run, library: &Library) -> Next {
         }),
         NodeKind::TakeIssue { issue } => Next::Act(Effect::TakeIssue { connector, issue }),
         NodeKind::MoveColumn { column } => Next::Act(Effect::MoveColumn { connector, column }),
+        NodeKind::Labels { add, remove } => {
+            let rendered = |names: &[String]| -> Vec<String> {
+                names.iter().map(|name| crate::connectors::render_template(name, run).trim().to_owned()).filter(|name| !name.is_empty()).collect()
+            };
+            let (add, remove) = (rendered(&add), rendered(&remove));
+            if add.is_empty() && remove.is_empty() {
+                let at = stamped(run);
+                record(run, &connector, &node_id, json!({ "labels": "none" }), &at);
+                if let Some(frame) = run.stack.last_mut() {
+                    frame.phase = Phase::Follow(out_port());
+                }
+                return Next::Cont;
+            }
+            Next::Act(Effect::Labels { connector, add, remove })
+        }
         NodeKind::Proof => {
             let at = stamped(run);
             record(run, &connector, &node_id, json!({ "proof": true }), &at);
@@ -824,6 +846,12 @@ fn apply(
         (Effect::MoveColumn { connector, column }, Supplied::Done) => {
             let node = front_node(run)?;
             record(run, &connector, &node, json!({ "move": column }), at);
+            follow_out(run);
+            Ok(())
+        }
+        (Effect::Labels { connector, add, remove }, Supplied::Done) => {
+            let node = front_node(run)?;
+            record(run, &connector, &node, json!({ "labels": { "add": add, "remove": remove } }), at);
             follow_out(run);
             Ok(())
         }
@@ -1183,6 +1211,7 @@ fn path_pages(
             | NodeKind::FileIssue { .. }
             | NodeKind::TakeIssue { .. }
             | NodeKind::MoveColumn { .. }
+            | NodeKind::Labels { .. }
             | NodeKind::Proof
             | NodeKind::ConvexData { .. }
             | NodeKind::Classify(_)
@@ -1428,7 +1457,8 @@ fn own_prompt(run: &Run, effect: &Effect) -> String {
         | Effect::Reply { .. }
         | Effect::FileIssue { .. }
         | Effect::TakeIssue { .. }
-        | Effect::MoveColumn { .. } => String::new(),
+        | Effect::MoveColumn { .. }
+        | Effect::Labels { .. } => String::new(),
     }
 }
 
@@ -1442,6 +1472,7 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::FileIssue { .. } => "file-issue",
         Effect::TakeIssue { .. } => "take-issue",
         Effect::MoveColumn { .. } => "move-column",
+        Effect::Labels { .. } => "labels",
         Effect::Open { .. } => "open",
         Effect::Resume { .. } => "resume",
         Effect::Type { .. } => "type",
@@ -1620,6 +1651,7 @@ mod tests {
                         | Effect::FileIssue { .. }
                         | Effect::TakeIssue { .. }
                         | Effect::MoveColumn { .. }
+                        | Effect::Labels { .. }
                         | Effect::Type { .. } => Supplied::Done,
                     };
                     seen.push(effect);
@@ -1703,6 +1735,42 @@ mod tests {
             }
             other => panic!("session open, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_labels_step_renders_its_names_and_skips_when_none_is_left() {
+        let sort = NodeKind::Classify(Classify {
+            model: "typesafe-ai/jev".into(),
+            instructions: "Size it.".into(),
+            questions: vec![Question { name: "size".into(), ask: "How big?".into(), choices: vec![] }],
+            branch_on: None,
+            gate: Gate::Direct,
+            fallback: Fallback::None,
+        });
+        let lib = library(vec![(
+            "c1",
+            chain(vec![
+                ("t", "Trigger", trigger()),
+                ("sort", "Sort", sort),
+                ("l", "Label", NodeKind::Labels { add: vec!["{{answers.size}}".into(), "AGENTIC".into()], remove: vec!["triage".into()] }),
+                ("e", "Empty", NodeKind::Labels { add: vec!["  ".into()], remove: vec![String::new()] }),
+                ("s", "Stop", NodeKind::Stop),
+            ]),
+        )]);
+        let run = run_effects(
+            &lib,
+            "c1",
+            linear(),
+            "ENG-7: Broken button",
+            answers(&[("size", "Large")], None),
+            vec![
+                Effect::Classify { connector: "c1".into(), node: nid("sort"), input: model_input("ENG-7: Broken button") },
+                Effect::Labels { connector: "c1".into(), add: vec!["Large".into(), "AGENTIC".into()], remove: vec!["triage".into()] },
+                Effect::Claim { connector: "c1".into(), key: "uuid".into() },
+            ],
+        );
+        assert!(run.log.iter().any(|entry| entry.what == json!({ "labels": { "add": ["Large", "AGENTIC"], "remove": ["triage"] } })));
+        assert!(run.log.iter().any(|entry| entry.what == json!({ "labels": "none" })));
     }
 
     #[test]

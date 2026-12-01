@@ -9579,6 +9579,35 @@
                 ]
               },
               {
+                "description": "Adds and removes labels on the run's Linear issue, by name. Each name may hold templates.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "labels"
+                  },
+                  "add": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  },
+                  "remove": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  }
+                },
+                "required": [
+                  "type",
+                  "add",
+                  "remove"
+                ]
+              },
+              {
                 "description": "Requires a proof video on the pull request: like the connector's proof flag, it appends\nthe proof instructions to the session's opening prompt. The session still records the video.",
                 "type": "object",
                 "properties": {
@@ -23921,6 +23950,33 @@
                 ]
               },
               {
+                "description": "Adds and removes labels on the run's Linear issue, by name. Each name may hold templates.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "labels"
+                  },
+                  "add": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  },
+                  "remove": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
                 "description": "Requires a proof video on the pull request: like the connector's proof flag, it appends\nthe proof instructions to the session's opening prompt. The session still records the video.",
                 "type": "object",
                 "properties": {
@@ -34444,6 +34500,35 @@
                 "required": [
                   "type",
                   "column"
+                ]
+              },
+              {
+                "description": "Adds and removes labels on the run's Linear issue, by name. Each name may hold templates.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "labels"
+                  },
+                  "add": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  },
+                  "remove": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  }
+                },
+                "required": [
+                  "type",
+                  "add",
+                  "remove"
                 ]
               },
               {
@@ -45641,6 +45726,33 @@
                 ]
               },
               {
+                "description": "Adds and removes labels on the run's Linear issue, by name. Each name may hold templates.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "labels"
+                  },
+                  "add": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  },
+                  "remove": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
                 "description": "Requires a proof video on the pull request: like the connector's proof flag, it appends\nthe proof instructions to the session's opening prompt. The session still records the video.",
                 "type": "object",
                 "properties": {
@@ -53897,6 +54009,35 @@
                 ]
               },
               {
+                "description": "Adds and removes labels on the run's Linear issue, by name. Each name may hold templates.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "labels"
+                  },
+                  "add": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  },
+                  "remove": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  }
+                },
+                "required": [
+                  "type",
+                  "add",
+                  "remove"
+                ]
+              },
+              {
                 "description": "Requires a proof video on the pull request: like the connector's proof flag, it appends\nthe proof instructions to the session's opening prompt. The session still records the video.",
                 "type": "object",
                 "properties": {
@@ -55487,6 +55628,33 @@
                   "column": {
                     "type": "string",
                     "default": ""
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
+                "description": "Adds and removes labels on the run's Linear issue, by name. Each name may hold templates.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "labels"
+                  },
+                  "add": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  },
+                  "remove": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
                   }
                 },
                 "required": [
@@ -64217,6 +64385,35 @@
                 ]
               },
               {
+                "description": "Adds and removes labels on the run's Linear issue, by name. Each name may hold templates.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "labels"
+                  },
+                  "add": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  },
+                  "remove": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  }
+                },
+                "required": [
+                  "type",
+                  "add",
+                  "remove"
+                ]
+              },
+              {
                 "description": "Requires a proof video on the pull request: like the connector's proof flag, it appends\nthe proof instructions to the session's opening prompt. The session still records the video.",
                 "type": "object",
                 "properties": {
@@ -66908,6 +67105,33 @@
                   "column": {
                     "type": "string",
                     "default": ""
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
+                "description": "Adds and removes labels on the run's Linear issue, by name. Each name may hold templates.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "labels"
+                  },
+                  "add": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  },
+                  "remove": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
                   }
                 },
                 "required": [
@@ -77120,6 +77344,35 @@
                 ]
               },
               {
+                "description": "Adds and removes labels on the run's Linear issue, by name. Each name may hold templates.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "labels"
+                  },
+                  "add": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  },
+                  "remove": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  }
+                },
+                "required": [
+                  "type",
+                  "add",
+                  "remove"
+                ]
+              },
+              {
                 "description": "Requires a proof video on the pull request: like the connector's proof flag, it appends\nthe proof instructions to the session's opening prompt. The session still records the video.",
                 "type": "object",
                 "properties": {
@@ -82378,6 +82631,33 @@
                   "column": {
                     "type": "string",
                     "default": ""
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
+                "description": "Adds and removes labels on the run's Linear issue, by name. Each name may hold templates.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "labels"
+                  },
+                  "add": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
+                  },
+                  "remove": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": []
                   }
                 },
                 "required": [

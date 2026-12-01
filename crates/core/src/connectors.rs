@@ -6195,6 +6195,7 @@ impl Connectors {
             }
             Effect::TakeIssue { connector, issue } => self.perform_take_issue(run, &connector, &issue).await,
             Effect::MoveColumn { connector, column } => self.perform_move_column(run, &connector, &column).await,
+            Effect::Labels { connector, add, remove } => self.perform_labels(run, &connector, &add, &remove).await,
             Effect::Resume { owner, claude, text } => self.perform_resume(run, &owner, &claude, &text, open).await,
             Effect::Type { text } => self.perform_type(run, &text, open).await,
         }
@@ -6613,6 +6614,18 @@ impl Connectors {
         self.wrote(&issue, Field::State, Some(column.trim()));
         linear::move_issue(&key, &issue, column.trim()).await?;
         let _ = run;
+        Ok(Supplied::Done)
+    }
+
+    /// Adds and removes a labels step's labels on its Linear issue. Both are idempotent, so a
+    /// replayed step changes nothing more.
+    async fn perform_labels(&self, run: &runner::Run, connector: &str, add: &[String], remove: &[String]) -> Result<Supplied, String> {
+        let issue = {
+            let store = self.store.lock().unwrap();
+            store.connector(connector)?.issue(&run.subject)?
+        };
+        let key = self.key(LINEAR_KEY).ok_or("Linear is not connected")?;
+        linear::change_labels(&key, &issue, add, remove).await?;
         Ok(Supplied::Done)
     }
 
@@ -8284,6 +8297,31 @@ mod tests {
         assert!(block_on(connectors.perform_file_issue(&mut run, "c2", "ENG", "", "", "  ", "D")).is_err());
         assert!(block_on(connectors.perform_take_issue(&mut run, "c2", "")).is_err());
         assert!(block_on(connectors.perform_move_column(&mut run, "c2", "  ")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_labels_step_changes_the_labels_of_the_runs_issue() {
+        let _api = slack::lock_api();
+        let _restore = RestoreLinear;
+        let (root, seen) = linear::tests::stand_in(|body| {
+            if body["query"].as_str().is_some_and(|q| q.starts_with("mutation")) {
+                (200, r#"{"data":{"issueUpdate":{"success":true,"issue":{"labels":{"nodes":[]}}}}}"#.into())
+            } else {
+                (200, json!({ "data": linear::tests::labelled() }).to_string())
+            }
+        });
+        linear::set_api(Some(root));
+        let (connectors, dir) = stored("labels-step", vec![linear_connector()]);
+        std::fs::write(dir.join("linear-key"), "lin-labels").unwrap();
+        let mut lib = runner::Library::new();
+        lib.insert("c1".into(), migrate(&linear_connector()));
+        let run = runner::start(&lib, "c1", agent::Subject::LinearIssue { issue: "ENG-7".into() }, json!({}), "2026-01-01T00:00:00Z");
+        let (add, remove) = (vec!["agentic".to_owned()], vec!["triage".to_owned(), "other".to_owned()]);
+        assert_eq!(block_on(connectors.perform_labels(&run, "c1", &add, &remove)), Ok(Supplied::Done));
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1]["variables"], json!({ "id": "i-7", "labels": ["l-agentic"] }));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -185,6 +185,8 @@ export function newNode(type, graph, upstreamId) {
       return { ...base, type: "take-issue", issue: "" };
     case "move-column":
       return { ...base, type: "move-column", column: "" };
+    case "labels":
+      return { ...base, type: "labels", add: [], remove: [] };
     case "proof":
       return { ...base, type: "proof" };
     case "convex-data":
@@ -492,4 +494,4 @@ export function startingGraph(connector) {
   };
 }
 
-export const PICKER_TYPES = ["classify", "switch", "session", "reply", "file-issue", "take-issue", "move-column", "proof", "convex-data", "page", "call", "stop"];
+export const PICKER_TYPES = ["classify", "switch", "session", "reply", "file-issue", "take-issue", "move-column", "labels", "proof", "convex-data", "page", "call", "stop"];

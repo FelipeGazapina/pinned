@@ -1485,6 +1485,7 @@ function graphNodeUi(node) {
   if (type === "file-issue") return { tone: "linear", icon: "⚑", app: "Linear", title: "File an issue", about: "Files a Linear issue for the run's Slack thread, linking back to it." };
   if (type === "take-issue") return { tone: "linear", icon: "✓", app: "Linear", title: "Work an issue", about: "Works the thread on an existing Linear issue." };
   if (type === "move-column") return { tone: "linear", icon: "⇥", app: "Linear", title: "Move issue", about: "Moves the run's Linear issue to the named column." };
+  if (type === "labels") return { tone: "linear", icon: "#", app: "Linear", title: "Set labels", about: "Adds and removes labels on the run's Linear issue." };
   if (type === "proof") return { tone: "proof", icon: "▶", app: "Playwright", title: "Proof video", about: "Requires a proof video on the pull request." };
   if (type === "convex-data") return CONVEX_STEP;
   if (type === "stage-picked") return { ...STEPS.picked, title: "Stage picked", about: "Moves the issue to the picked column when the session opens." };
@@ -1528,6 +1529,7 @@ function graphNodeSummary(node, c) {
   }
   if (type === "take-issue") return (node.issue ?? "").trim() ? `Work ${(node.issue ?? "").trim()}` : "The thread's filed issue";
   if (type === "move-column") return (node.column ?? "").trim() ? `Move to ${(node.column ?? "").trim()}` : "Name a column";
+  if (type === "labels") return labelsSummary(node) || "Name a label";
   if (type === "proof") return "Require proof video";
   if (type === "convex-data") return convexStepSummary(node);
   if (type === "stage-picked") return c.columns.picked.trim() ? `Move to ${c.columns.picked.trim()}` : "Move to the picked column";
@@ -1546,6 +1548,11 @@ function slackRun(c) {
   return !LINEAR_TRIGGER.has(kind) && kind !== "observability";
 }
 const runKind = (c) => c.graph?.nodes?.find((n) => graphNodeKind(n) === "trigger")?.watch?.kind ?? c.trigger?.kind ?? "called";
+/** A labels step's names as "+Large −triage", or "" when it names none. */
+const labelsSummary = (node) => {
+  const names = (list, sign) => (list ?? []).map((name) => name.trim()).filter(Boolean).map((name) => `${sign}${name}`);
+  return [...names(node.add, "+"), ...names(node.remove, "−")].join(" ");
+};
 /** What a step that acts on the run's thread or issue says under an observability trigger, which gives it neither. */
 const noSubject = (c) => runKind(c) === "observability" && "This step needs a Slack thread or a Linear issue, which an observability trigger does not give it.";
 /** A session step's one-line summary: its prompt, or where and how it opens. Empty fields read
@@ -1588,6 +1595,7 @@ function graphNodeIssues(node, c) {
   if (type === "file-issue") return [noSubject(c) || (!slackRun(c) && "A file-issue step needs a Slack trigger."), !(node.team ?? "").trim() && "Name the Linear team.", !(node.title ?? "").trim() && "Name the issue title."].filter(Boolean);
   if (type === "take-issue") return [noSubject(c) || (!slackRun(c) && "A take-issue step needs a Slack trigger.")].filter(Boolean);
   if (type === "move-column") return [noSubject(c), !(node.column ?? "").trim() && "Name the column."].filter(Boolean);
+  if (type === "labels") return [noSubject(c), !labelsSummary(node) && "Name a label to add or remove."].filter(Boolean);
   if (type === "stage-picked") return [noSubject(c)].filter(Boolean);
   if (type === "proof") return [];
   if (type === "convex-data") return convexStepIssues(node);
@@ -1941,6 +1949,11 @@ function graphNodePanel(c) {
     const i = graphNodeIndex(node.id);
     body = `<label>Column ${input(`graph.nodes.${i}.column`, node.column ?? "", 'list="linear-columns" placeholder="In Dev"')}</label>
       <p class="hint">Moves the run's Linear issue to the named column.</p>`;
+  } else if (type === "labels") {
+    const i = graphNodeIndex(node.id);
+    body = `<label>Add <input data-bind="graph.nodes.${i}.add" data-list="" value="${esc((node.add ?? []).join(", "))}" placeholder="{{answers.size}}, AGENTIC" spellcheck="false"></label>
+      <label>Remove <input data-bind="graph.nodes.${i}.remove" data-list="" value="${esc((node.remove ?? []).join(", "))}" placeholder="triage" spellcheck="false"></label>
+      <p class="hint">Comma-separated label names. A name left blank once rendered is skipped; with none left the step does nothing.</p>${TEMPLATE_HINT}`;
   } else if (type === "proof") {
     body = `<p class="hint">Requires a proof video on the pull request, like the connector's proof flag. The session drives the change in a Playwright script, records a video and posts it as a comment on the pull request. The video is uploaded to the repository's <code>pinned-evidence</code> prerelease and the comment links it, so it opens or downloads instead of playing inline: GitHub has no API for inline video. Nothing is committed to the repository.</p>`;
   } else if (type === "convex-data") {

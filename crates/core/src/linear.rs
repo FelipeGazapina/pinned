@@ -702,7 +702,7 @@ pub async fn change_labels(key: &str, issue: &str, add: &[String], remove: &[Str
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
@@ -1027,7 +1027,7 @@ mod tests {
 
     /// A loopback Linear for one test. `answer` gets each request's JSON body and returns the status and body
     /// to send back. Every request body is kept in order, for the test to read.
-    fn stand_in(answer: impl Fn(&Value) -> (u16, String) + Send + 'static) -> (String, Arc<Mutex<Vec<Value>>>) {
+    pub(crate) fn stand_in(answer: impl Fn(&Value) -> (u16, String) + Send + 'static) -> (String, Arc<Mutex<Vec<Value>>>) {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let root = format!("http://{}/graphql", listener.local_addr().unwrap());
@@ -1402,7 +1402,7 @@ mod tests {
 
     /// ENG-7, which holds `Bug` of the group `Work type`, `triage`, and the `Other` of the group
     /// `Area`; its team and the workspace each have their own labels, and Design has one too.
-    fn labelled() -> Value {
+    pub(crate) fn labelled() -> Value {
         let work = json!({ "id": "g-work", "name": "Work type" });
         let area = json!({ "id": "g-area", "name": "Area" });
         let held = |id: &str, name: &str, parent: &Value| json!({ "id": id, "name": name, "parent": parent });
