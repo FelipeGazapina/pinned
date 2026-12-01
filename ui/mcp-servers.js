@@ -20,6 +20,13 @@ const mcpMaySignIn = (server) => server.transport.type !== "stdio" && !mcpNames(
 /** The projects a server can be kept to: every one, the repos the machines have, and its own. */
 const mcpScopes = (repos, server) => ["", ...new Set([...repos, ...(server.project ? [server.project] : [])])];
 const MCP_OAUTH = "If it signs in with OAuth, log in once per Claude account: run /mcp in a session of each account.";
+const MCP_BOX_NOTES = {
+  http: "On boxes through the hub, which adds the key.",
+  stdio: "Stays off boxes: a stdio server that needs a secret would show it to the box.",
+  sse: "Stays off boxes: an SSE server with a secret can't go through the hub yet.",
+};
+/** How a server with a secret reaches Upstash Box sessions. One without a secret loads on boxes as anywhere. */
+const mcpBoxNote = (server) => (mcpNames(server).length ? MCP_BOX_NOTES[server.transport.type] : "");
 
 function mcpRowHtml(entry) {
   const { server } = entry;
@@ -27,12 +34,14 @@ function mcpRowHtml(entry) {
   const secrets = names.length
     ? `<div class="mcp-secrets">${names.map((name) => `<span class="badge" data-on="true">${esc(name)} · set</span>`).join("")}</div>`
     : "";
+  const boxNote = mcpBoxNote(server);
   return `<div class="card mcp-server" data-mcp="${esc(entry.id)}">
       <div class="card-head"><div class="mcp-name"><b>${esc(server.name)}</b>
         <div class="hint">${esc(MCP_TYPES[server.transport.type])} · ${esc(mcpScope(server))}</div></div>
         <label class="switch" title="${entry.enabled ? "On" : "Off"}"><input type="checkbox" data-mcp-switch aria-label="Load ${esc(server.name)} in new sessions"${entry.enabled ? " checked" : ""}><span></span></label></div>
       <code class="mcp-reach">${esc(mcpReach(server))}</code>
       ${secrets}
+      ${boxNote ? `<p class="hint">${esc(boxNote)}</p>` : ""}
       ${mcpMaySignIn(server) ? `<p class="hint">${esc(MCP_OAUTH)}</p>` : ""}
       <div class="actions start"><button type="button" class="secondary" data-action="mcp-edit">Edit</button>
         <button type="button" class="secondary danger" data-action="mcp-remove">Remove</button></div>
