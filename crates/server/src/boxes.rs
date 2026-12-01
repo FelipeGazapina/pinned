@@ -971,7 +971,7 @@ async fn allowed(connectors: &Connectors, permission: BoxPermission, who: &str, 
 const PROJECTS_WAIT: Duration = Duration::from_secs(10);
 
 /// Where to add the Claude token a box needs.
-const ADD_TOKEN: &str = "add it in Settings › Integrations › Upstash Box › Claude token per account";
+const ADD_TOKEN: &str = "click Use for boxes on that account in Settings › Connectors › Upstash Box";
 
 /// Refuses `account` when no Claude token is kept for it, before any box is reserved or billed. A
 /// box never signs in as another account instead.

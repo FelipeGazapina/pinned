@@ -6454,7 +6454,7 @@ fn a_box_worker_signs_in_with_the_named_token_nests_under_its_caller_and_goes_wh
     ana.client.hub(json!({ "cmd": "set_box_access", "access": fresh })).unwrap();
     assert_eq!(
         delegate_from(&mac_dir, &captain, to_box.clone()),
-        Err("No Claude token is kept for bloom: add it in Settings › Integrations › Upstash Box › Claude token per account.".into())
+        Err("No Claude token is kept for bloom: click Use for boxes on that account in Settings › Connectors › Upstash Box.".into())
     );
     assert_eq!(ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "bloom", "token": " sk-ant-oat01-bloomtoken " })), Ok(json!({ "bloom": "…oken" })));
     let settings = ana.client.wait("settings with bloom's token", |f| f["type"] == "settings" && f["settings"]["box_claude_tokens"]["bloom"] == "…oken");
@@ -11055,7 +11055,7 @@ fn every_box_signs_in_with_the_claude_token_of_its_projects_account_and_refuses_
     let captains_box = |request_id: &str| session_tool(&mac_dir, &global, json!({ "name": "send_to_captain", "project": "github.com/acme/site", "message": "Ship it.", "request_id": request_id, "box": true }));
     let workers_box = |target: Value| delegate_from(&mac_dir, &captain, json!({ "task": "Run the suite.", "title": "Suite", "target": target }));
 
-    let none = Err("No Claude token is kept for bloom, the account site runs on: add it in Settings › Integrations › Upstash Box › Claude token per account.".to_owned());
+    let none = Err("No Claude token is kept for bloom, the account site runs on: click Use for boxes on that account in Settings › Connectors › Upstash Box.".to_owned());
     assert_eq!(triggered("h-1").map(drop), none, "a triggered workflow run");
     assert_eq!(ana.client.hub(json!({ "cmd": "run_workflow", "id": on_site })).map(drop), none, "Run now");
     assert_eq!(agents_box().map(drop), none, "an agent's open_box");
@@ -11074,7 +11074,7 @@ fn every_box_signs_in_with_the_claude_token_of_its_projects_account_and_refuses_
     wait_for("six boxes signed in", || box_tokens(&hub.boxes).len() == 6);
     assert_eq!(box_tokens(&hub.boxes), vec![BLOOM_TOKEN; 6], "every path signs in as bloom, the account site runs on");
 
-    assert_eq!(workers_box(json!({ "box": true, "providerInstanceId": "work" })).map(drop), Err("No Claude token is kept for work: add it in Settings › Integrations › Upstash Box › Claude token per account.".into()));
+    assert_eq!(workers_box(json!({ "box": true, "providerInstanceId": "work" })).map(drop), Err("No Claude token is kept for work: click Use for boxes on that account in Settings › Connectors › Upstash Box.".into()));
     assert_eq!(workers_box(json!({ "box": true, "providerInstanceId": "claude" })).unwrap()["workState"], "working", "a named account still wins");
     wait_for("the named worker's box", || box_tokens(&hub.boxes).len() == 7);
     assert_eq!(box_tokens(&hub.boxes)[6], CLAUDE_TOKEN, "claude's token is the connection's own");
@@ -11101,7 +11101,7 @@ fn another_accounts_project_account_never_picks_this_accounts_box_tokens() {
 
     assert_eq!(
         open_box(&mut bob.client).map(drop),
-        Err("No Claude token is kept for bloom, the account site runs on: add it in Settings › Integrations › Upstash Box › Claude token per account.".into()),
+        Err("No Claude token is kept for bloom, the account site runs on: click Use for boxes on that account in Settings › Connectors › Upstash Box.".into()),
         "bob's site runs on bloom, and ana's bloom token is not bob's"
     );
     assert_eq!((bob.rows(&hub), created(&hub)), (0, 0));
