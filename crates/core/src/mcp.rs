@@ -566,6 +566,9 @@ pub const RUN_SUBCOMMAND: &str = "mcp-run";
 /// `pinned mcp-proxy <server>`: the stdio bridge a box session runs for a server whose secret the
 /// hub keeps.
 pub const PROXY_SUBCOMMAND: &str = "mcp-proxy";
+/// The hub's refusal of a `HubCall::McpProxy` whose session the HTTP server no longer knows: the
+/// bridge drops its session and answers the request with this error, so the client starts again.
+pub const PROXY_SESSION_GONE: &str = "the MCP server ended this session; start it again";
 /// `pinned mcp-headers <file> <name>`: prints the headers of server `name` as a JSON object, for
 /// Codex's `http_headers_helper`.
 pub const HEADERS_SUBCOMMAND: &str = "mcp-headers";
