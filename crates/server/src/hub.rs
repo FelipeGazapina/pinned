@@ -1087,7 +1087,7 @@ impl Hub {
             HubCall::DisconnectElevenlabs => (json(c().await?.disconnect_elevenlabs()?), true),
             HubCall::ElevenlabsVoices => (json(c().await?.elevenlabs_voices().await?), false),
             HubCall::SetElevenlabsVoice { voice } => (json(c().await?.set_elevenlabs_voice(&voice).await?), true),
-            HubCall::Speak { text } => (json(c().await?.speak(&text).await?), false),
+            HubCall::Speak { text, voice } => (json(c().await?.speak(&text, voice.as_deref()).await?), false),
             HubCall::VercelModels => (json(c().await?.vercel_models().await?), false),
             HubCall::Classify { text, categories, question, instructions, model, unsure_below, sure_at } => {
                 let ask = pinned_core::classify::Ask { text, categories, question, instructions, model, unsure_below, sure_at };

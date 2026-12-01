@@ -33,7 +33,8 @@ pub enum Class {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Action {
-    /// What `act` takes: the wire `cmd`, or `node_<cmd>` for a `Call` that shares its `cmd` with a `HubCall`.
+    /// What `act` takes: the wire `cmd`, `node_<cmd>` for a `Call` that shares its `cmd` with a
+    /// `HubCall`, or `ELEVENLABS_SPEAK` for `speak`.
     pub name: &'static str,
     pub side: Side,
     pub cmd: &'static str,
@@ -116,6 +117,9 @@ const GIT: &str = "git and GitHub: run git and gh in your own shell";
 const FILES: &str = "files of a session's folder: use your own shell and files";
 const TERMINAL: &str = "the app's terminal plumbing";
 const SYNC: &str = "machines keep their projects in step with the hub by themselves";
+
+/// The action that speaks text, whose answer the session's machine turns from audio into a file.
+pub const ELEVENLABS_SPEAK: &str = "elevenlabs_speak";
 
 /// Every `Call` and `HubCall`, as agents see it. `every_wire_call_has_one_action` fails when a
 /// variant has no entry here.
@@ -274,11 +278,11 @@ pub const ACTIONS: &[Action] = &[
     h("disconnect_vercel", Confirm, "Disconnects Vercel.").wired(),
     h("connect_posthog", Confirm, "Connects a PostHog project's error tracking for observability workflows, beside any already connected: `project` is the project id, and the same id again replaces that project's key, `host` is us, eu or a self-hosted https:// address. The user enters the key in the app; an agent never sends one.").wired().asks(&["key"]),
     h("disconnect_posthog", Confirm, "Disconnects one PostHog project: `project` is its id, and empty is the default project.").wired(),
-    h("connect_elevenlabs", Excluded, "the user connects ElevenLabs, for Listen, in the app's Connectors settings"),
-    h("disconnect_elevenlabs", Excluded, "the user's own Listen setting"),
-    h("elevenlabs_voices", Excluded, "the Connectors card's voice picker"),
+    h("connect_elevenlabs", Excluded, "the user connects ElevenLabs, for Listen and elevenlabs_speak, in the app's Connectors settings"),
+    h("disconnect_elevenlabs", Excluded, "the user's own ElevenLabs connection"),
+    h("elevenlabs_voices", Read, "The voices of the account's connected ElevenLabs, its own first, each with its id, name and about. For voice or text to speech (TTS), use this and elevenlabs_speak first. Use claude.ai's ElevenLabs tools (mcp__claude_ai_ElevenLabs__*) or the hosted ElevenLabs MCP's OAuth sign-in only when the user asks for them.").wired(),
     h("set_elevenlabs_voice", Excluded, "the user's own Listen setting"),
-    h("speak", Excluded, "the app's Listen button, which spends the account's ElevenLabs credits on the user's press"),
+    h("speak", Write, "Speaks text with the account's connected ElevenLabs, spending its credits, and saves the MP3 on this session's machine. Answers its path, its seconds and cached: the same words in the same voice come from a cache and cost nothing. text is read as markdown, without code blocks or link addresses, up to 5,000 characters. voice is an id from elevenlabs_voices; leave it out for the connected voice. For voice or text to speech (TTS), use this and elevenlabs_voices first. Use claude.ai's ElevenLabs tools (mcp__claude_ai_ElevenLabs__*) or the hosted ElevenLabs MCP's OAuth sign-in only when the user asks for them.").named(ELEVENLABS_SPEAK).wired(),
     h("vercel_models", Read, "The chat and decision models a workflow may use.").wired(),
     h("classify", Read, "Asks a decision model on the account's Vercel AI Gateway, with the account's key, which category fits text: give two to 20 categories, each a name and an optional description, or a yes/no question, answered as the categories yes and no. Answers pick, its probability, every category's probability in the order given, and confidence: sure at or above sure_at (0.85 when left out), unsure below unsure_below (0.6 when left out), likely between. model is a decision model's id, typesafe-ai/jev when left out. Limits: 8,000 characters of text, 20 categories, and 4,000 characters of instructions, question and categories together. Each act is one gateway call.").wired(),
     h("connect_upstash", Confirm, "Connects Upstash for boxes. The user enters the keys in the app; an agent never sends one.").wired().asks(&["key", "claude_token"]),
@@ -1127,11 +1131,13 @@ mod tests {
     fn names_are_unique_and_a_shared_cmd_names_the_node_call_node_cmd() {
         let names: BTreeSet<&str> = ACTIONS.iter().map(|a| a.name).collect();
         assert_eq!(names.len(), ACTIONS.len(), "two actions share a name");
-        for action in ACTIONS {
+        for action in ACTIONS.iter().filter(|a| a.cmd != "speak") {
             let shared = ACTIONS.iter().any(|other| other.cmd == action.cmd && other.side != action.side);
             let expected = if shared && action.side == Side::Node { format!("node_{}", action.cmd) } else { action.cmd.to_owned() };
             assert_eq!(action.name, expected);
         }
+        assert_eq!(find("elevenlabs_speak").map(|a| (a.side, a.cmd)), Some((Side::Hub, "speak")), "an agent reads what speaks by its service");
+        assert!(find("speak").is_none());
         assert_eq!(find("read_session").map(|a| a.side), Some(Side::Hub));
         assert_eq!(find("node_read_session").map(|a| (a.side, a.cmd)), Some((Side::Node, "read_session")));
         assert!(find("node_tabs").is_none());
@@ -1172,7 +1178,7 @@ mod tests {
                 "enqueue", "open_global_orchestrator", "set_global_orchestrator_settings", "set_compaction_settings", "memory_save", "memory_forget", "memory_set_weight", "sign_in",
                 "switch_account", "prompt", "regenerate_title", "save_skill", "set_usage_prices", "save_project_scripts", "set_workspace",
                 "device_hub", "device_agents", "device", "rewind", "fork", "update_self", "connect_linear", "disconnect_linear", "connect_slack",
-                "disconnect_slack", "connect_github", "disconnect_github", "connect_vercel", "disconnect_vercel", "connect_posthog", "disconnect_posthog", "connect_upstash",
+                "disconnect_slack", "connect_github", "disconnect_github", "connect_vercel", "disconnect_vercel", "connect_posthog", "disconnect_posthog", "elevenlabs_speak", "connect_upstash",
                 "disconnect_upstash", "save_schedule", "pause_schedule", "delete_schedule", "set_box_access", "set_repo_insight", "clone", "share_project", "save_connector", "delete_connector",
                 "run_workflow", "open_box", "extend_box", "rename_machine", "remove_machine", "pair_code", "create_invite", "revoke_invite",
                 "stage", "slack_reply", "linear_create", "linear_take", "approve_agent", "deny_agent", "revoke_agent", "set_taste",
@@ -1343,6 +1349,19 @@ mod tests {
             cancel_box_claude_token: Write on "hub" => { "machine": "m1", "account": "bloom" };
             unclaimed_ends: Read on "hub" => {};
             classify: Read on "hub" => { "text": "The export button 500s", "question": "Is this a bug report?" };
+            elevenlabs_voices: Read on "hub" => {};
+            elevenlabs_speak: Write on "hub" => { "text": "Feito.", "voice": "abc123" };
+        }
+
+        #[test]
+        fn elevenlabs_speak_names_a_voice_or_leaves_the_connected_one() {
+            let speak = |args: Value| match parse(find("elevenlabs_speak").unwrap(), &args) {
+                Ok(Parsed::Hub(HubCall::Speak { text, voice })) => (text, voice),
+                other => panic!("{args}: {:?}", other.err()),
+            };
+            assert_eq!(speak(json!({ "text": "Feito.", "voice": "abc123" })), ("Feito.".into(), Some("abc123".into())));
+            assert_eq!(speak(json!({ "text": "Feito." })), ("Feito.".into(), None));
+            assert!(!held_for_owner(find("elevenlabs_speak").unwrap()), "an agent speaks without the owner's approval");
         }
 
         #[test]

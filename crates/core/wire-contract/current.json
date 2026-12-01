@@ -5715,7 +5715,7 @@
                 ]
               },
               {
-                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in the connected voice.",
+                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in `voice`.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -5724,6 +5724,13 @@
                   },
                   "text": {
                     "type": "string"
+                  },
+                  "voice": {
+                    "description": "A voice id from `elevenlabs_voices`; the voice picked on the ElevenLabs card when left out.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -20059,7 +20066,7 @@
                 ]
               },
               {
-                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in the connected voice.",
+                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in `voice`.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -20068,6 +20075,13 @@
                   },
                   "text": {
                     "type": "string"
+                  },
+                  "voice": {
+                    "description": "A voice id from `elevenlabs_voices`; the voice picked on the ElevenLabs card when left out.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -30422,7 +30436,7 @@
                 ]
               },
               {
-                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in the connected voice.",
+                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in `voice`.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -30431,6 +30445,13 @@
                   },
                   "text": {
                     "type": "string"
+                  },
+                  "voice": {
+                    "description": "A voice id from `elevenlabs_voices`; the voice picked on the ElevenLabs card when left out.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -41618,7 +41639,7 @@
                 ]
               },
               {
-                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in the connected voice.",
+                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in `voice`.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -41627,6 +41648,13 @@
                   },
                   "text": {
                     "type": "string"
+                  },
+                  "voice": {
+                    "description": "A voice id from `elevenlabs_voices`; the voice picked on the ElevenLabs card when left out.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [

@@ -1264,8 +1264,13 @@ pub enum HubCall {
     ElevenlabsVoices,
     /// `elevenlabs::Account` with `voice` as Listen's voice.
     SetElevenlabsVoice { voice: String },
-    /// `elevenlabs::Speech`: the markdown `text` of a message, read aloud in the connected voice.
-    Speak { text: String },
+    /// `elevenlabs::Speech`: the markdown `text` of a message, read aloud in `voice`.
+    Speak {
+        text: String,
+        /// A voice id from `elevenlabs_voices`; the voice picked on the ElevenLabs card when left out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voice: Option<String>,
+    },
     /// `Vec<vercel::Model>`: chat models tagged `structured-output`, and every decision model. The list needs no key.
     VercelModels,
     /// `upstash::Account`, once Upstash took the key. Only a signed-in app runs boxes, so this has no Tauri command.
@@ -2637,7 +2642,8 @@ mod tests {
         round_trip(HubCall::DisconnectElevenlabs, json!({ "cmd": "disconnect_elevenlabs" }));
         round_trip(HubCall::ElevenlabsVoices, json!({ "cmd": "elevenlabs_voices" }));
         round_trip(HubCall::SetElevenlabsVoice { voice: "v1".into() }, json!({ "cmd": "set_elevenlabs_voice", "voice": "v1" }));
-        round_trip(HubCall::Speak { text: "Feito.".into() }, json!({ "cmd": "speak", "text": "Feito." }));
+        round_trip(HubCall::Speak { text: "Feito.".into(), voice: None }, json!({ "cmd": "speak", "text": "Feito." }));
+        round_trip(HubCall::Speak { text: "Feito.".into(), voice: Some("v2".into()) }, json!({ "cmd": "speak", "text": "Feito.", "voice": "v2" }));
         let slack_filing = json!({ "cmd": "linear_create", "connector": "c2", "channel": "C1", "thread": "1.2", "title": "Export 500s", "description": "It fails", "assignee": "" });
         round_trip(
             HubCall::LinearCreate { connector: "c2".into(), channel: "C1".into(), thread: "1.2".into(), title: "Export 500s".into(), description: "It fails".into(), assignee: String::new(), subject: None },

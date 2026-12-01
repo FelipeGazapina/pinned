@@ -1,12 +1,15 @@
 //! ElevenLabs text to speech, which reads an Orchestrator's or a Captain's message aloud when the
-//! user presses Listen. The key stays where the account keeps its keys: the app sends the message's
-//! text, and gets back the audio. The HTTP JSON is parsed here and never leaves the module.
+//! user presses Listen, and speaks the text an agent sends with `elevenlabs_speak`. The key stays
+//! where the account keeps its keys: the caller sends the text and gets back the audio, which an
+//! agent's machine keeps as a file. The HTTP JSON is parsed here and never leaves the module.
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -54,6 +57,75 @@ pub struct Speech {
     /// It came from the cache, so it cost nothing.
     #[serde(default)]
     pub cached: bool,
+}
+
+/// A `Speech` kept as a file, which is all an agent hears of it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Saved {
+    pub path: PathBuf,
+    /// How long it plays, to the hundredth.
+    pub seconds: f64,
+    pub cached: bool,
+}
+
+impl Speech {
+    /// Writes the MP3 to a new file in `dir`, which only this user may read.
+    pub fn save(&self, dir: &Path) -> Result<Saved, String> {
+        let audio = base64::engine::general_purpose::STANDARD.decode(&self.audio).map_err(|_| "ElevenLabs audio arrived damaged")?;
+        let seconds = mp3_seconds(&audio).ok_or("ElevenLabs sent audio that is not an MP3")?;
+        let unsaved = |e: std::io::Error| format!("could not save the audio in {}: {e}", dir.display());
+        let mut file = tempfile::Builder::new().prefix("speech-").suffix(".mp3").tempfile_in(dir).map_err(unsaved)?;
+        file.write_all(&audio).map_err(unsaved)?;
+        let (_, path) = file.keep().map_err(|e| unsaved(e.error))?;
+        Ok(Saved { path, seconds: (seconds * 100.0).round() / 100.0, cached: self.cached })
+    }
+}
+
+/// How long the MP3 `audio` plays, counted over its Layer III frames. None when it holds none.
+fn mp3_seconds(audio: &[u8]) -> Option<f64> {
+    let mut at = id3_length(audio);
+    let mut seconds = 0.0;
+    while let Some(header) = audio.get(at..).and_then(|rest| rest.first_chunk::<4>()) {
+        match mp3_frame(*header) {
+            Some((bytes, plays)) => {
+                seconds += plays;
+                at += bytes;
+            }
+            None => at += 1,
+        }
+    }
+    (seconds > 0.0).then_some(seconds)
+}
+
+/// The bytes of the ID3v2 tag in front of `audio`, 0 without one. Its own bytes can look like a frame.
+fn id3_length(audio: &[u8]) -> usize {
+    match audio.first_chunk::<10>() {
+        Some([b'I', b'D', b'3', _, _, flags, size @ ..]) => {
+            let body = size.iter().fold(0, |length, byte| (length << 7) | usize::from(byte & 0x7f));
+            let footer = if flags & 0x10 != 0 { 10 } else { 0 };
+            10 + body + footer
+        }
+        _ => 0,
+    }
+}
+
+/// The length in bytes of the Layer III frame with this header, and the seconds it plays.
+fn mp3_frame([sync, kind, rates, _]: [u8; 4]) -> Option<(usize, f64)> {
+    const LAYER_III: u8 = 0b01;
+    if sync != 0xff || kind & 0xe0 != 0xe0 || (kind >> 1) & 0b11 != LAYER_III {
+        return None;
+    }
+    // MPEG-1, MPEG-2 and MPEG-2.5: the later two halve and quarter the sample rate.
+    let (divisor, samples, kbps): (usize, usize, [usize; 15]) = match (kind >> 3) & 0b11 {
+        0b11 => (1, 1152, [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]),
+        0b10 => (2, 576, [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]),
+        0b00 => (4, 576, [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]),
+        _ => return None,
+    };
+    let rate = [44_100, 48_000, 32_000].get(usize::from((rates >> 2) & 0b11))? / divisor;
+    let kbps = *kbps.get(usize::from(rates >> 4)).filter(|kbps| **kbps > 0)?;
+    let padding = usize::from((rates >> 1) & 1);
+    Some((samples / 8 * kbps * 1000 / rate + padding, samples as f64 / rate as f64))
 }
 
 fn client() -> Result<reqwest::Client, String> {
@@ -179,23 +251,23 @@ fn remember(id: String, audio: Vec<u8>) {
     }
 }
 
-/// `message` read aloud in `account`'s voice: its words as `spoken_text` leaves them. The same
-/// words in the same voice come from the cache and cost nothing.
-pub async fn speak(key: &str, account: &Account, message: &str) -> Result<Speech, String> {
+/// `message` read aloud in the voice with id `voice`: its words as `spoken_text` leaves them. The
+/// same words in the same voice come from the cache and cost nothing.
+pub async fn speak(key: &str, voice: &str, message: &str) -> Result<Speech, String> {
     let text = spoken_text(message);
     if text.is_empty() {
         return Err("This message has nothing to read aloud".into());
     }
-    if !plain_id(&account.voice) {
-        return Err("Pick a voice on the ElevenLabs card".into());
+    if !plain_id(voice) {
+        return Err("That is not an ElevenLabs voice id: take one from elevenlabs_voices, or pick the voice on the ElevenLabs card".into());
     }
-    let id = cache_key(key.trim(), &account.voice, &text);
+    let id = cache_key(key.trim(), voice, &text);
     let encode = |audio: &[u8], cached: bool| Speech { audio: base64::engine::general_purpose::STANDARD.encode(audio), mime: "audio/mpeg".into(), cached };
     if let Some(audio) = cached(&id) {
         return Ok(encode(&audio, true));
     }
     let response = client()?
-        .post(format!("{API}/v1/text-to-speech/{}?output_format={FORMAT}", account.voice))
+        .post(format!("{API}/v1/text-to-speech/{voice}?output_format={FORMAT}"))
         .header("xi-api-key", key.trim())
         .json(&json!({ "text": text, "model_id": MODEL }))
         .send()
@@ -293,6 +365,49 @@ mod tests {
         let long = sentence.repeat(SPOKEN_MAX / sentence.len() + 10);
         let spoken = spoken_text(&long);
         assert!(spoken.chars().count() <= SPOKEN_MAX && spoken.ends_with('.'), "{}", spoken.len());
+    }
+
+    /// An MP3 of `count` frames, each `length` bytes of silence behind `header`.
+    fn mp3(header: [u8; 4], length: usize, count: usize) -> Vec<u8> {
+        let mut frame = header.to_vec();
+        frame.resize(length, 0);
+        frame.repeat(count)
+    }
+
+    fn speech(audio: &[u8], cached: bool) -> Speech {
+        Speech { audio: base64::engine::general_purpose::STANDARD.encode(audio), mime: "audio/mpeg".into(), cached }
+    }
+
+    #[test]
+    fn saved_speech_is_the_mp3_in_a_file_with_the_seconds_its_frames_play() {
+        let dir = tempfile::tempdir().unwrap();
+        // MPEG-2 Layer III, 32 kbps, 22,050 Hz, as ElevenLabs sends it: 576 samples in 104 bytes.
+        let frames = mp3([0xff, 0xf3, 0x40, 0xc4], 104, 50);
+        let saved = speech(&frames, true).save(dir.path()).unwrap();
+        assert_eq!((saved.seconds, saved.cached), (1.31, true));
+        assert_eq!((saved.path.parent(), saved.path.extension().and_then(|e| e.to_str())), (Some(dir.path()), Some("mp3")));
+        assert_eq!(std::fs::read(&saved.path).unwrap(), frames);
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&saved.path).unwrap().permissions()) & 0o777, 0o600);
+
+        // An ID3v2 tag of 4 bytes that read as a frame header plays nothing.
+        let tagged = [b"ID3\x04\x00\x00\x00\x00\x00\x04".as_slice(), &[0xff, 0xf3, 0x40, 0xc4], &frames].concat();
+        let again = speech(&tagged, false).save(dir.path()).unwrap();
+        assert_eq!((again.seconds, again.cached), (1.31, false));
+        assert_ne!(again.path, saved.path, "an earlier file is never written over");
+
+        // MPEG-1, 128 kbps, 44,100 Hz, padded: 1,152 samples in 418 bytes.
+        let padded = mp3([0xff, 0xfb, 0x92, 0x00], 418, 100);
+        assert_eq!(speech(&padded, false).save(dir.path()).unwrap().seconds, 2.61);
+    }
+
+    #[test]
+    fn speech_that_is_no_mp3_is_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(speech(b"<html>busy</html>", false).save(dir.path()), Err("ElevenLabs sent audio that is not an MP3".into()));
+        let damaged = Speech { audio: "not base64!".into(), mime: "audio/mpeg".into(), cached: false };
+        assert_eq!(damaged.save(dir.path()), Err("ElevenLabs audio arrived damaged".into()));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
