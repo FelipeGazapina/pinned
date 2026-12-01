@@ -39,7 +39,7 @@ const wbBotName = (workflow) => tcStore.bots.find((b) => b.workflow === workflow
 function wbStageHeadHtml(setup, stage, count) {
   let who = "";
   if (stage.key === "backlog") who = `<div class="wb-who">A person queues a card</div>`;
-  else if (stage.key === "approve" && !setup.approver?.bot) who = `<div class="wb-who" data-who="person"><b>A person</b> merges the PR</div>`;
+  else if (stage.key === "approve" && !setup.approver?.bot) who = `<div class="wb-who"><b>A person</b> merges the PR</div>`;
   else if (stage.agent) {
     const agent = stage.agent;
     const bot = setup[agent]?.bot;
