@@ -3,9 +3,12 @@
 //! and the account's own list on the hub, which pinned loads into every session it starts. MCP
 //! servers that plugins bring are not read.
 
+use crate::agent::{Message, SOCK_ENV};
+use crate::hooks::ask;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 /// Where a server is configured, as `claude mcp add --scope` names it.
@@ -609,6 +612,98 @@ pub fn run(args: &[String]) -> Result<String, String> {
     }
 }
 
+/// `pinned mcp-proxy <server>`: the stdio bridge a box session runs for a server whose secret the
+/// hub keeps. It returns the exit code; stdout carries only the MCP client's JSON lines.
+pub fn proxy(args: &[String]) -> i32 {
+    let [server] = args else {
+        eprintln!("pinned: mcp-proxy takes a server id");
+        return 1;
+    };
+    if std::env::var(SOCK_ENV).is_err() {
+        eprintln!("pinned: {SOCK_ENV} is not set: mcp-proxy runs inside a pinned session");
+        return 1;
+    }
+    let send = |session: Option<String>, protocol: Option<String>, message: Value, end: bool| {
+        let text = ask(Message::McpProxy { server: server.clone(), session, protocol, message, end })?;
+        serde_json::from_str::<ProxyAnswer>(&text).map_err(|e| format!("pinned sent a bad answer: {e}"))
+    };
+    match bridge(std::io::stdin().lock(), std::io::stdout().lock(), send) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("pinned: mcp-proxy: {e}");
+            1
+        }
+    }
+}
+
+/// The bridge's loop. Each line of `input` is one JSON-RPC message or a batch, and each goes to
+/// `send` in order, with the session and protocol the bridge holds. `send` answers what the server
+/// said; a failed call is answered to each request in the message, so the client sees its error.
+pub fn bridge(
+    input: impl BufRead,
+    mut output: impl Write,
+    mut send: impl FnMut(Option<String>, Option<String>, Value, bool) -> Result<ProxyAnswer, String>,
+) -> std::io::Result<()> {
+    let (mut session, mut protocol) = (None::<String>, None::<String>);
+    for line in input.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let message: Value = match serde_json::from_str(&line) {
+            Ok(message) => message,
+            Err(e) => {
+                write_line(&mut output, &json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": format!("not a JSON-RPC message: {e}") } }))?;
+                continue;
+            }
+        };
+        match send(session.clone(), protocol.clone(), message.clone(), false) {
+            Ok(answer) => {
+                session = answer.session.or(session);
+                protocol = negotiated(&message, &answer.messages).or(protocol);
+                for reply in &answer.messages {
+                    write_line(&mut output, reply)?;
+                }
+            }
+            Err(e) => {
+                for id in request_ids(&message) {
+                    write_line(&mut output, &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": e } }))?;
+                }
+                if e == PROXY_SESSION_GONE {
+                    (session, protocol) = (None, None);
+                }
+            }
+        }
+    }
+    if session.is_some() {
+        let _ = send(session, protocol, Value::Null, true);
+    }
+    Ok(())
+}
+
+fn write_line(output: &mut impl Write, value: &Value) -> std::io::Result<()> {
+    writeln!(output, "{value}")?;
+    output.flush()
+}
+
+/// The protocol version an `initialize` request agreed on, from its response.
+fn negotiated(message: &Value, answered: &[Value]) -> Option<String> {
+    if message["method"] != "initialize" {
+        return None;
+    }
+    let id = &message["id"];
+    answered.iter().find(|reply| reply["id"] == *id).and_then(|reply| reply["result"]["protocolVersion"].as_str()).map(str::to_owned)
+}
+
+/// The ids of the requests in a message or a batch: the objects with a method and an id.
+fn request_ids(message: &Value) -> Vec<Value> {
+    let items: Vec<&Value> = match message {
+        Value::Array(items) => items.iter().collect(),
+        single => vec![single],
+    };
+    items.into_iter().filter(|item| item.get("method").is_some()).filter_map(|item| item.get("id").filter(|id| !id.is_null()).cloned()).collect()
+}
+
 /// The MCP server names a Codex `config.toml` defines, as `[mcp_servers.<name>]` tables,
 /// `mcp_servers.<name>.` keys, or `<name> = {…}` under `[mcp_servers]`, so a pinned server of the
 /// same name doesn't merge into one of them.
@@ -754,6 +849,92 @@ mod tests {
         let parsed: Spec = serde_json::from_value(json!({ "name": "lin", "transport": { "type": "http", "url": "https://mcp.linear.app/mcp" } })).unwrap();
         assert_eq!(parsed, Spec { name: "lin".into(), project: None, transport: Reach::Http { url: "https://mcp.linear.app/mcp".into(), headers: vec![] } });
         assert!(serde_json::from_value::<Spec>(json!({ "name": "x", "transport": { "type": "stdio", "command": "a", "env": { "API_KEY": "v" } } })).is_err(), "env takes names, not values");
+    }
+
+    #[test]
+    fn the_bridge_sends_each_line_in_order_with_the_session_and_protocol_it_holds() {
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            "\n\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            "\n",
+        );
+        let mut calls = vec![];
+        let mut out = vec![];
+        super::bridge(input.as_bytes(), &mut out, |session, protocol, message, end| {
+            calls.push((session.clone(), protocol.clone(), end, message.clone()));
+            Ok(match message["method"].as_str() {
+                Some("initialize") => ProxyAnswer { session: Some("s-1".into()), messages: vec![json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": "2025-06-18", "capabilities": {} } })] },
+                Some("tools/list") => ProxyAnswer { session: None, messages: vec![json!({ "jsonrpc": "2.0", "id": 2, "result": { "tools": [] } })] },
+                _ => ProxyAnswer { session: None, messages: vec![] },
+            })
+        })
+        .unwrap();
+        let s = |text: &str| Some(text.to_owned());
+        let seen: Vec<_> = calls.iter().map(|(session, protocol, end, _)| (session.clone(), protocol.clone(), *end)).collect();
+        assert_eq!(
+            seen,
+            vec![(None, None, false), (s("s-1"), s("2025-06-18"), false), (s("s-1"), s("2025-06-18"), false), (s("s-1"), s("2025-06-18"), true)]
+        );
+        assert_eq!(calls[3].3, Value::Null);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            concat!(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{}}}"#,
+                "\n",
+                r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}"#,
+                "\n",
+            )
+        );
+    }
+
+    #[test]
+    fn a_session_the_server_ended_is_answered_per_request_and_the_next_call_starts_again() {
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ctx"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/list"}"#,
+            "\n",
+        );
+        let mut calls = vec![];
+        let mut out = vec![];
+        super::bridge(input.as_bytes(), &mut out, |session, protocol, message, _end| {
+            calls.push((session.clone(), protocol.clone(), message["method"].as_str().map(str::to_owned)));
+            match message["method"].as_str() {
+                Some("initialize") => Ok(ProxyAnswer { session: Some("s-1".into()), messages: vec![json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": "2025-06-18" } })] }),
+                Some("tools/call") => Err(PROXY_SESSION_GONE.into()),
+                Some("notifications/cancelled") => Err("the hub is away".into()),
+                _ => Ok(ProxyAnswer { session: None, messages: vec![json!({ "jsonrpc": "2.0", "id": 8, "result": { "tools": [] } })] }),
+            }
+        })
+        .unwrap();
+        let s = |text: &str| Some(text.to_owned());
+        assert_eq!(
+            calls,
+            vec![
+                (None, None, s("initialize")),
+                (s("s-1"), s("2025-06-18"), s("tools/call")),
+                (None, None, s("notifications/cancelled")),
+                (None, None, s("tools/list")),
+            ]
+        );
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            concat!(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}"#,
+                "\n",
+                r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32603,"message":"the MCP server ended this session; start it again"}}"#,
+                "\n",
+                r#"{"jsonrpc":"2.0","id":8,"result":{"tools":[]}}"#,
+                "\n",
+            )
+        );
     }
 
     #[test]
