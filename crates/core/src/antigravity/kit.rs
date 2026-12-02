@@ -215,7 +215,7 @@ mod tests {
         assert!(system.contains("\n- ship: Ships it (") && system.contains("\n- pinned:bro: Says it plainly ("), "{system}");
         assert!(system.ends_with(&format!("Contents of {}:\n\nBe brief.\nUse tabs.", repo.path().join("CLAUDE.md").display())), "{system}");
         assert_eq!(kit.expand("fix", "the form").as_deref(), Some("Fix the form now."));
-        let dir = cwd.join(".claude/skills/ship");
+        let dir = cwd.join(".claude").join("skills").join("ship");
         assert_eq!(kit.expand("ship", "it").unwrap(), format!("Base directory for this skill: {}\n\nRun the checks.\n\nARGUMENTS: it", dir.display()));
         assert_eq!(kit.expand("nothing", ""), None);
         assert!(kit.skill_dirs().any(|d| d == dir));

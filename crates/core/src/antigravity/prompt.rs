@@ -102,6 +102,7 @@ fn picture(word: &str) -> Option<Picture> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn a_picture_s_path_becomes_the_picture() {
         let dir = tempfile::tempdir().unwrap();

@@ -272,7 +272,8 @@ mod tests {
             std::fs::write(&file, "{}").unwrap();
             assert_eq!(Trust::default().admits(&cwd), Ok(()), "agy looks no further than the folder outside a repository");
             std::fs::create_dir(dir.path().join(root).join(".git")).unwrap();
-            assert!(Trust::read(&home, &cwd).admits(&cwd).is_err_and(|why| why.contains(&format!("{root}/{}", &place[..9]))), "a headless run says what is in the way");
+            let folder = Path::new(root).join(place.split('/').next().unwrap()).display().to_string();
+            assert!(Trust::read(&home, &cwd).admits(&cwd).is_err_and(|why| why.contains(&folder)), "a headless run says what is in the way");
             let (trust, met) = asked(&home, &cwd, &["\r"]);
             assert!(met[0].contains("❯ 1. No, exit") && trust.unwrap().admits(&cwd).is_err(), "{}", met[0]);
             assert_eq!(asked(&home, &cwd, &["2"]).0.unwrap().admits(&cwd), Ok(()));

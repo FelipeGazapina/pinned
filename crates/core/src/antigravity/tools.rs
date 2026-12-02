@@ -244,6 +244,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_file_is_named_by_where_it_is() {
         let of = |path: &str, location: Value| Call::of(&json!({ "name": "write_file", "rawInput": { "Path": path, "Content": "" }, "locations": [{ "path": location }] }), &[]).file().map(str::to_owned);

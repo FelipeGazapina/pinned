@@ -338,7 +338,7 @@ mod tests {
         let set = |cmd: &Command, key: &str| cmd.get_envs().find(|(k, _)| *k == key).map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
         let google = profile.command(Path::new("/bin/agy"));
         assert_eq!(set(&google, "GEMINI_API_KEY"), Some(None), "another login's key must not answer for this profile");
-        assert_eq!(set(&google, "GEMINI_HOME"), Some(Some(dir.path().join("antigravity/gemini").display().to_string())));
+        assert_eq!(set(&google, "GEMINI_HOME"), Some(Some(dir.path().join("antigravity").join("gemini").display().to_string())));
         std::fs::create_dir_all(dir.path().join("antigravity/gemini/antigravity-acp")).unwrap();
         std::fs::write(profile.settings(), r#"{"auth":{"type":"gemini-api-key"}}"#).unwrap();
         let key = profile.command(Path::new("/bin/agy"));

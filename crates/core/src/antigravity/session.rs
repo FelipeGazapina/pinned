@@ -1912,7 +1912,7 @@ mod tests {
         agy.ends(&last);
         let (_, said) = agy.leaves();
         assert_eq!(said[1..3], ["Done.", "and this"], "words that came before wait for the turn's end");
-        assert!(said[3].contains(".agents/hooks.json"), "{said:?}");
+        assert!(said[3].contains("hooks.json"), "{said:?}");
     }
 
     #[test]

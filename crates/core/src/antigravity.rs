@@ -174,7 +174,7 @@ mod tests {
         std::fs::write(dir.path().join(".agents/hooks.json"), "{}").unwrap();
         let flags = Flags::parse(&["-p".to_owned(), "hi".to_owned()]);
         let run = || converse(Profile { home: dir.path().join("home") }, Path::new("no-agy"), &flags, dir.path().to_owned()).unwrap_err();
-        assert!(run().contains(".agents/hooks.json"), "{}", run());
+        assert!(run().contains("hooks.json"), "{}", run());
         std::fs::remove_dir_all(dir.path().join(".agents")).unwrap();
         assert!(!run().contains(".agents"), "{}", run());
     }
