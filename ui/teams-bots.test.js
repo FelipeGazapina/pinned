@@ -198,9 +198,9 @@ test("an idea fills its fixed steps, the plan says nothing was understood, and t
   assert.ok(t.includes("Nothing was worked out from your words"));
   const steps = [...a.page().matchAll(/data-tb-input="step" data-i="(\d)" value="([^"]*)"/g)].map((m) => m[2]);
   assert.deepEqual(steps, ["Take what entered the project since the last publish.", "Run all the tests.", "Stop and call a person before publishing.", "Publish to the test environment and tell whoever made the changes the result."]);
-  assert.match(t, /What starts it Only when someone runs it A Linear issue gets a label Someone mentions it in a Slack channel A GitHub issue gets a label Nothing starts it but Run now, on its page\./);
+  assert.match(t, /What starts it Only when someone runs it A Linear issue gets a label Someone mentions it in a Slack channel A GitHub issue gets a label A GitHub pull request event Nothing starts it but Run now, on its page\./);
   const pills = [...a.page().matchAll(/class="tb-pill" role="radio" data-tb="trigger" data-kind="([a-z-]+)" aria-checked="(true|false)"/g)].map((m) => [m[1], m[2]]);
-  assert.deepEqual(pills, [["manual", "true"], ["linear-label", "false"], ["slack-mention", "false"], ["github-issue", "false"]]);
+  assert.deepEqual(pills, [["manual", "true"], ["linear-label", "false"], ["slack-mention", "false"], ["github-issue", "false"], ["github-pr", "false"]]);
   assert.ok(!/schedule|every weekday|routing|decide|Not available yet/i.test(t), "no scheduled or routing trigger is offered");
   assert.ok(t.includes("Run once, then discard"));
 });
@@ -332,6 +332,53 @@ test("a team whose GitHub is connected is not warned, and a GitHub issue bot pag
   assert.ok(text(unlabeled.page()).includes("What it does, when a GitHub issue is opened in acme/site"), text(unlabeled.page()));
 });
 
+test("a GitHub PR trigger picks event/base/label, warns without GitHub, rejects non-GitHub projects, saves owner/repo, and formats bot heading", async () => {
+  const projects = [...PROJECTS, { key: "gitlab.com/acme/internal", name: "internal", repo: "https://gitlab.com/acme/internal.git", member: "a1" }];
+  const a = app({
+    team: { ...OWNER_TEAM, credential: { ...OWNER_TEAM.credential, github: false } },
+    answers: wizardAnswers(saving("c-pr", { projects })),
+  });
+  await a.open("team-bot-new");
+  await a.click("idea", { idea: "review" });
+  await a.click("next");
+  await a.click("trigger", { kind: "github-pr" });
+  assert.ok(a.page().includes('id="tb-pr-event"') && a.page().includes('id="tb-base-in"') && a.page().includes('id="tb-label-in"'));
+  assert.ok(text(a.page()).includes("The team's GitHub is not connected yet, so this starts nothing until the owner connects it."));
+  assert.ok(text(a.page()).includes("A run starts when a pull request is opened in the project."));
+  await a.input("prEvent", "checks-passed");
+  await a.input("base", " main ");
+  await a.input("label", " automerge ");
+  await a.click("trigger", { kind: "github-pr" });
+  assert.ok(text(a.page()).includes("A run starts when all CI checks pass on a pull request in the project (targeting main, with label “automerge”)."), text(a.page()));
+  await a.click("next");
+  await a.click("next");
+  await a.click("project", { key: "gitlab.com/acme/internal" });
+  assert.deepEqual(a.control("next"), { disabled: true }, "non-GitHub project is refused");
+  assert.ok(text(a.page()).includes("A GitHub pull request trigger needs a GitHub repository. Pick a GitHub project."));
+  await a.click("project", { key: "github.com/acme/site" });
+  assert.deepEqual(a.control("next"), { disabled: false });
+  a.frames.length = 0;
+  await a.click("next");
+  const saved = a.frames.find((f) => f.op === "save_bot");
+  assert.deepEqual(saved.connector.trigger, { kind: "github-pr", repo: "acme/site", on: "checks-passed", base: "main", label: "automerge" });
+  assert.deepEqual(saved.connector.graph.nodes[0], {
+    id: "trigger-1",
+    name: "Trigger",
+    position: [0, 0],
+    type: "trigger",
+    watch: { kind: "github-pr", repo: "acme/site", on: "checks-passed", base: "main", label: "automerge" },
+  });
+
+  const prBot = app({
+    answers: {
+      ...botAnswers({ runs: [], calls: [] }),
+      bot_workflow: workflow({ trigger: { kind: "github-pr", repo: "acme/site", on: "checks-passed", base: "main", label: "" } }),
+    },
+  });
+  await openBot(prBot);
+  assert.ok(text(prBot.page()).includes("What it does, when a GitHub pull request in acme/site passes all CI checks (targeting main)"), text(prBot.page()));
+});
+
 test("a Slack-mention bot is saved with exactly this save_bot, and a Linear label is never sent", async () => {
   const a = app({ answers: wizardAnswers(saving()) });
   await a.open("team-bot-new");
@@ -396,7 +443,7 @@ test("a routing trigger is never offered; if the hub refuses one anyway, its wor
   await a.click("next");
   assert.ok(text(a.page()).includes(`Could not create the bot: ${refusal}`), text(a.page()));
   assert.deepEqual(a.control("next"), { disabled: false }, "the person can try again");
-  assert.equal(a.read("TB_TEXT.wiz.triggers.map((x) => x.kind).join()"), "manual,linear-label,slack-mention,github-issue");
+  assert.equal(a.read("TB_TEXT.wiz.triggers.map((x) => x.kind).join()"), "manual,linear-label,slack-mention,github-issue,github-pr");
 });
 
 test("a description of the person's own becomes one editable step, not a plan", async () => {

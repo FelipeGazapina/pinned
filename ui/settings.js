@@ -61,6 +61,75 @@ const DEFAULT_CATEGORIES = [
 const sessionSteps = (c, event) => [["ask", event], ["agent", ""], ["reply", ""], ["bug", ""], ...(c.fix === "off" ? [] : [["coding", "starts the fix"], ["review", "pull request opened"], ["proof", ""]])];
 const ISSUE_STEPS = () => [["ask", "new issue"], ["picked", ""], ["agent", ""], ["coding", "starts changing code"], ["review", "pull request opened"], ["proof", ""]];
 const GITHUB_ISSUE_STEPS = () => [["ask", "new issue"], ["agent", ""], ["proof", ""]];
+const GITHUB_PR_EVENTS = {
+  opened: {
+    label: "PR is opened or ready",
+    short: "PR opened",
+    name: "Review GitHub pull requests",
+    when: (repo, filters) => `a pull request is opened in ${repo}${filters}`,
+    instructions: `Review the GitHub pull request below in this repository, without waiting for me.
+
+1. Read the pull request description and inspect its diff carefully.
+2. Check for bugs, edge cases, missing tests, and unintended side effects.
+3. Post clear, constructive review feedback on the pull request with gh pr review.`,
+  },
+  "checks-passed": {
+    label: "All CI checks pass",
+    short: "CI passed",
+    name: "Act when GitHub CI passes",
+    when: (repo, filters) => `all CI checks pass on a pull request in ${repo}${filters}`,
+    instructions: `All CI checks passed on the GitHub pull request below in this repository. Handle the next steps without waiting for me.
+
+1. Review the pull request state, commits, and passing checks.
+2. Perform any final verification or follow-up actions needed for this pull request.
+3. Summarize the outcome on the pull request.`,
+  },
+  "checks-failed": {
+    label: "CI checks fail",
+    short: "CI failed",
+    name: "Fix failing GitHub CI",
+    when: (repo, filters) => `CI checks fail on a pull request in ${repo}${filters}`,
+    instructions: `CI checks failed on the GitHub pull request below in this repository. Fix the failure end to end, without waiting for me.
+
+1. Inspect the failing checks with gh pr checks and read the failing logs with gh run view --log-failed.
+2. Check out the pull request branch, reproduce the failure locally, and fix the root cause.
+3. Run the relevant tests and checks locally, then commit and push the fix to the pull request branch.`,
+  },
+  "changes-requested": {
+    label: "Changes requested on PR",
+    short: "changes requested",
+    name: "Address GitHub PR review",
+    when: (repo, filters) => `changes are requested on a pull request in ${repo}${filters}`,
+    instructions: `A reviewer requested changes on the GitHub pull request below in this repository. Address the review end to end, without waiting for me.
+
+1. Read the review summary and every inline review comment on the pull request.
+2. Check out the pull request branch, implement the requested fixes, and run the project's tests and checks.
+3. Commit and push your changes, and reply to the review summarizing what you fixed.`,
+  },
+  approved: {
+    label: "PR is approved",
+    short: "PR approved",
+    name: "Act on approved GitHub PRs",
+    when: (repo, filters) => `a pull request is approved in ${repo}${filters}`,
+    instructions: `The GitHub pull request below was approved in this repository. Handle the post-approval steps without waiting for me.
+
+1. Check that the pull request is up to date, has passing checks, and has no unresolved review threads.
+2. Perform any final pre-merge verification or merge steps appropriate for this repository.
+3. Comment on the pull request with the result.`,
+  },
+  merged: {
+    label: "PR is merged",
+    short: "PR merged",
+    name: "Follow up on merged GitHub PRs",
+    when: (repo, filters) => `a pull request is merged in ${repo}${filters}`,
+    instructions: `The GitHub pull request below was merged in this repository. Handle the post-merge follow-up without waiting for me.
+
+1. Review the merged changes and their impact on documentation, changelog, or release notes.
+2. Run any post-merge verification steps needed for this repository.
+3. Report what was verified or updated.`,
+  },
+};
+const githubPrEvent = (trigger) => GITHUB_PR_EVENTS[trigger?.on] ?? GITHUB_PR_EVENTS.opened;
 const LINEAR_SCOPE = () => ({ team: "", project: "" });
 const CHANGED_BY = { anyone: "Anyone", me: "Me", "not-me": "Someone else" };
 const statusMove = (trigger) => {
@@ -208,6 +277,33 @@ const TRIGGERS = {
       return label
         ? `When an issue in ${repo} gets the label “${label}”, ${who(c)} picks it up${where}.`
         : `When an issue is opened in ${repo}, ${who(c)} picks it up${where}.`;
+    },
+  },
+  "github-pr": {
+    text: "A GitHub pull request event",
+    pitch: "Claude reacts when a PR opens, CI passes or fails, a review lands, or a PR merges.",
+    needs: "github",
+    step: "github-pr-trigger",
+    steps: GITHUB_ISSUE_STEPS,
+    subject: "pull request",
+    name: GITHUB_PR_EVENTS.opened.name,
+    defaults: { worktree: true, columns: { picked: "", coding: "", review: "" } },
+    trigger: (was) => ({
+      kind: "github-pr",
+      repo: was?.repo ?? suggestions.repos[0] ?? "",
+      on: was?.on ?? "opened",
+      base: was?.base ?? "",
+      label: was?.label ?? "",
+      ...(was?.drafts ? { drafts: true } : {}),
+    }),
+    instructions: (c) => githubPrEvent(c?.trigger).instructions,
+    sentence: (c, where) => {
+      const repo = (c.trigger.repo ?? "").trim() || "a GitHub repo";
+      const base = (c.trigger.base ?? "").trim();
+      const label = (c.trigger.label ?? "").trim();
+      const parts = [base && `targeting ${base}`, label && `with label “${label}”`].filter(Boolean);
+      const filters = parts.length ? ` (${parts.join(", ")})` : "";
+      return `When ${githubPrEvent(c.trigger).when(repo, filters)}, ${who(c)} picks it up${where}.`;
     },
   },
 };
@@ -589,7 +685,7 @@ function githubCardHtml() {
        </ol>
        <p class="error" id="github-error"></p>`;
   return `<div class="card" id="github-card">
-      <div class="card-head"><span class="logo" data-logo="github">${LOGOS.github}</span><div><b>GitHub</b><div class="hint">Clones your repositories and starts workflows from GitHub issues</div></div>
+      <div class="card-head"><span class="logo" data-logo="github">${LOGOS.github}</span><div><b>GitHub</b><div class="hint">Clones your repositories and starts workflows from GitHub issues and pull requests</div></div>
         <span class="badge" data-on="${!!account}">${account ? "Connected" : "Not connected"}</span></div>
       ${body}
     </div>`;
@@ -1085,15 +1181,54 @@ ${slackBotSelect(c)}
     trigger: true,
     summary: (c) => {
       const repo = (c.trigger.repo ?? "").trim();
+      if (c.trigger.repo === null || !repo) return "Pick a repository";
+      if (c.trigger.label === null) return "Name a label";
       const label = (c.trigger.label ?? "").trim();
-      if (!repo) return "Pick a repository";
       return label ? `${repo} · “${label}”` : `${repo} · any new issue`;
     },
-    issues: (c) => [!settings.github && "Connect GitHub under Connectors.", !(c.trigger.repo ?? "").trim() && "Pick a GitHub repository (owner/repo)."].filter(Boolean),
+    issues: (c) =>
+      [
+        !settings.github && "Connect GitHub under Connectors.",
+        (c.trigger.repo === null || !(c.trigger.repo ?? "").trim()) && "Pick a GitHub repository (owner/repo).",
+        c.trigger.label === null && "Name the GitHub label.",
+      ].filter(Boolean),
     fields: (c) => `${kindHtml(c)}${connectForHtml("github-issue")}
       <label>Repository ${input("trigger.repo", c.trigger.repo ?? "", 'list="github-repos" placeholder="owner/repo" autocomplete="off" spellcheck="false"')}</label>
       <label>Label ${input("trigger.label", c.trigger.label ?? "", 'placeholder="claude (leave empty for any new issue)" autocomplete="off"')}</label>
       <p class="hint">pinned checks GitHub every minute, only for open issues created or labeled after the workflow is saved, and starts each issue once.</p>`,
+  },
+  "github-pr-trigger": {
+    tone: "github",
+    icon: "",
+    app: "GitHub",
+    title: "Pull request event",
+    trigger: true,
+    summary: (c) => {
+      const repo = (c.trigger.repo ?? "").trim();
+      if (c.trigger.repo === null || !repo) return "Pick a repository";
+      if (c.trigger.base === null) return "Name a base branch";
+      if (c.trigger.label === null) return "Name a label";
+      const parts = [repo, githubPrEvent(c.trigger).short];
+      const base = (c.trigger.base ?? "").trim();
+      const label = (c.trigger.label ?? "").trim();
+      if (base) parts.push(`base ${base}`);
+      if (label) parts.push(`“${label}”`);
+      return parts.join(" · ");
+    },
+    issues: (c) =>
+      [
+        !settings.github && "Connect GitHub under Connectors.",
+        (c.trigger.repo === null || !(c.trigger.repo ?? "").trim()) && "Pick a GitHub repository (owner/repo).",
+        c.trigger.base === null && "Name the base branch.",
+        c.trigger.label === null && "Name the GitHub label.",
+      ].filter(Boolean),
+    fields: (c) => `${kindHtml(c)}${connectForHtml("github-pr")}
+      <label>Event ${select("trigger.on", Object.keys(GITHUB_PR_EVENTS), (k) => GITHUB_PR_EVENTS[k].label, c.trigger.on || "opened")}</label>
+      <label>Repository ${input("trigger.repo", c.trigger.repo ?? "", 'list="github-repos" placeholder="owner/repo" autocomplete="off" spellcheck="false"')}</label>
+      <label>Base branch ${input("trigger.base", c.trigger.base ?? "", 'placeholder="Any branch (e.g. main)" autocomplete="off" spellcheck="false"')}</label>
+      <label>Label ${input("trigger.label", c.trigger.label ?? "", 'placeholder="Any label (optional)" autocomplete="off"')}</label>
+      ${c.trigger.on === "merged" ? "" : check("trigger.drafts", !!c.trigger.drafts, "Include draft pull requests")}
+      <p class="hint">pinned checks GitHub every minute and starts a session when a matching pull request event happens after the workflow is saved.</p>`,
   },
   ticket: {
     tone: "linear",
@@ -1542,8 +1677,10 @@ const WATCH_STEP = {
   observability: "observability-trigger",
   manual: "manual-trigger",
   "github-issue": "github-trigger",
+  "github-pr": "github-pr-trigger",
 };
 const LINEAR_TRIGGER = new Set(["linear-label", "linear-status", "linear-assigned"]);
+const GITHUB_TRIGGER = new Set(["github-issue", "github-pr"]);
 
 const graphNodeKind = (node) => node.type ?? node.kind;
 
@@ -1635,14 +1772,15 @@ function graphNodeSummary(node, c) {
  * A called workflow may be called with either subject. */
 function slackRun(c) {
   const kind = runKind(c);
-  return !LINEAR_TRIGGER.has(kind) && kind !== "observability" && kind !== "github-issue";
+  return !LINEAR_TRIGGER.has(kind) && kind !== "observability" && !GITHUB_TRIGGER.has(kind);
 }
 const runKind = (c) => c.graph?.nodes?.find((n) => graphNodeKind(n) === "trigger")?.watch?.kind ?? c.trigger?.kind ?? "called";
-/** What a step that acts on the run's thread or issue says under an observability or GitHub issue trigger, which gives it neither. */
+/** What a step that acts on the run's thread or issue says under an observability or GitHub trigger, which gives it neither. */
 const noSubject = (c) => {
   const kind = runKind(c);
   if (kind === "observability") return "This step needs a Slack thread or a Linear issue, which an observability trigger does not give it.";
   if (kind === "github-issue") return "This step needs a Slack thread or a Linear issue, which a GitHub issue trigger does not give it.";
+  if (kind === "github-pr") return "This step needs a Slack thread or a Linear issue, which a GitHub pull request trigger does not give it.";
   return false;
 };
 /** A session step's one-line summary: its prompt, or where and how it opens. Empty fields read
@@ -1962,7 +2100,7 @@ function choiceEnders(node) {
 function sessionFields(c) {
   if (c.trigger?.kind === "observability") return `${STEPS.agent.fields(c)}
     <h2 class="looks-title">File a Linear ticket</h2>${STEPS.ticket.fields(c)}`;
-  if (c.trigger?.kind === "github-issue") return `${STEPS.agent.fields(c)}
+  if (GITHUB_TRIGGER.has(c.trigger?.kind)) return `${STEPS.agent.fields(c)}
     <h2 class="looks-title">Proof video</h2>
     ${check("proof", c.proof !== false, "Require a proof video on the pull request")}
     <p class="meta">${esc(STEPS.proof.summary())}. The session does it through its tools; a proof step in the map requires it the same way.</p>`;
@@ -2247,15 +2385,27 @@ function tidyAssignee(to) {
 }
 
 /** Null is a name an imported file leaves out, which `STEPS` asks for before a save. */
-const tidyLinearName = (name) => (name === null ? null : trimmed(name));
+const tidyTriggerName = (name) => (name === null ? null : trimmed(name));
 
 function tidyTrigger(trigger) {
   const { kind, label, channel, repo, decide, apps } = trigger ?? {};
   const out = { kind };
-  if (label !== undefined) out.label = trimmed(label);
+  if (label !== undefined) out.label = GITHUB_TRIGGER.has(kind) ? tidyTriggerName(label) : trimmed(label);
   if (channel !== undefined) out.channel = trimmed(channel);
-  if (repo !== undefined) out.repo = trimmed(repo);
+  if (repo !== undefined) out.repo = GITHUB_TRIGGER.has(kind) ? tidyTriggerName(repo) : trimmed(repo);
   if (kind === "slack-message" && apps) out.apps = true;
+  if (kind === "github-issue") {
+    out.repo = tidyTriggerName(repo);
+    out.label = tidyTriggerName(label);
+  }
+  if (kind === "github-pr") {
+    const on = trigger.on || "opened";
+    out.on = on;
+    out.repo = tidyTriggerName(repo);
+    out.base = tidyTriggerName(trigger.base);
+    out.label = tidyTriggerName(label);
+    if (trigger.drafts && on !== "merged") out.drafts = true;
+  }
   if (kind === "schedule" && trigger?.schedule?.kind === "cron") {
     out.schedule = { kind: "cron", expr: trimmed(trigger.schedule.expr) };
     out.tz = trimmed(trigger.tz);
@@ -2281,12 +2431,12 @@ function tidyTrigger(trigger) {
     };
   }
   if (kind === "linear-status" || kind === "linear-assigned") {
-    out.scope = { team: tidyLinearName(trigger.scope?.team), project: tidyLinearName(trigger.scope?.project) };
+    out.scope = { team: tidyTriggerName(trigger.scope?.team), project: tidyTriggerName(trigger.scope?.project) };
     out.by = trigger.by || "anyone";
   }
   if (kind === "linear-status") {
-    out.from = tidyLinearName(trigger.from);
-    out.to = tidyLinearName(trigger.to);
+    out.from = tidyTriggerName(trigger.from);
+    out.to = tidyTriggerName(trigger.to);
   }
   if (kind === "linear-assigned") out.to = tidyAssignee(trigger.to);
   return out;
@@ -2326,14 +2476,20 @@ function tidy(c) {
 }
 
 const defaultText = (c) => TRIGGERS[c.trigger?.kind]?.instructions?.(c) ?? "";
+const defaultName = (c) => (c.trigger?.kind === "github-pr" ? githubPrEvent(c.trigger).name : TRIGGERS[c.trigger?.kind]?.name);
 
 /** Fields that change which steps the flow has, so the draft is reshaped and the editor redrawn. */
 const RESHAPES = {
   "trigger.kind": (c, kind) => ({
     ...c,
     trigger: TRIGGERS[kind].trigger(c.trigger),
-    ...(kind === "github-issue" ? { columns: { picked: "", coding: "", review: "" } } : {}),
+    ...(GITHUB_TRIGGER.has(kind) ? { columns: { picked: "", coding: "", review: "" } } : {}),
   }),
+  "trigger.on": (c, on) => {
+    const next = { ...c.trigger, on };
+    if (on === "merged") delete next.drafts;
+    return { ...c, trigger: next };
+  },
   "trigger.to.kind": (c, value) => {
     if (String(value).startsWith("user:")) {
       const id = String(value).slice("user:".length);
@@ -2350,8 +2506,8 @@ const RESHAPES = {
 function reshape(change) {
   const before = view.draft;
   const after = change(clone(before));
-  const beforeName = TRIGGERS[before.trigger?.kind]?.name;
-  const afterName = TRIGGERS[after.trigger?.kind]?.name;
+  const beforeName = defaultName(before);
+  const afterName = defaultName(after);
   if (beforeName && afterName && before.name === beforeName) after.name = afterName;
   if (before.instructions.trim() === defaultText(before).trim()) after.instructions = defaultText(after);
   if (before.trigger.kind !== after.trigger.kind) view.open = after.graph?.nodes?.find((n) => graphNodeKind(n) === "trigger")?.id ?? view.open;
@@ -3120,7 +3276,7 @@ settingsSection({ page: "integrations", label: "Connectors", icon: "plug", show:
   { title: "External agents (MCP)", terms: ["mcp oauth grok external agent remote connector orchestrator captain capitao capitão token revoke"], id: "external-agents" },
   { title: "Linear", terms: ["api key issues labels connector"] },
   { title: "Slack", terms: ["bot token channels mentions connector"] },
-  { title: "GitHub", terms: ["token repositories clone issue issues connector"] },
+  { title: "GitHub", terms: ["token repositories clone issue issues pr pull request ci checks review merge connector"] },
   { title: "Vercel AI Gateway", terms: ["api key models classify connector"] },
   { title: "PostHog", terms: ["errors error tracking observability project api key connector"] },
   { title: "ElevenLabs", terms: ["voice listen read aloud speech audio tts api key connector"] },
@@ -3133,7 +3289,7 @@ settingsSection({ page: "connectors", label: "Workflows", icon: "workflow", show
   refreshCopy().then(() => {
     if (page === "connectors") redraw();
   });
-}, search: [{ title: "Workflows", terms: ["linear label status assigned column slack mention github issue issues automation trigger posthog error errors observability"] }] });
+}, search: [{ title: "Workflows", terms: ["linear label status assigned column slack mention github issue issues pr pull request ci checks review merge automation trigger posthog error errors observability"] }] });
 settingsSection({ page: "account", label: "Account", icon: "circle-user", show: () => showAccount(), search: [{ title: "Password", terms: ["account change sign in out email"] }] });
 settingsSection({ page: "machines", label: "Machines", icon: "server", show: () => showMachinesAndRecheckSync(), search: [{ title: "Machines", terms: ["pair rename remove server node computer run in the background window"] }] });
 settingsSection({ page: "archive", label: "Archive", icon: "archive", show: () => showArchive(), search: [{ title: "Archive", terms: ["archived threads unarchive delete restore"] }] });

@@ -157,11 +157,24 @@ const TB_TEXT = {
       { kind: "linear-label", label: "A Linear issue gets a label" },
       { kind: "slack-mention", label: "Someone mentions it in a Slack channel" },
       { kind: "github-issue", label: "A GitHub issue gets a label" },
+      { kind: "github-pr", label: "A GitHub pull request event" },
     ],
+    prEvents: [
+      { value: "opened", label: "PR is opened or ready", heading: "is opened", fires: "a pull request is opened" },
+      { value: "checks-passed", label: "All CI checks pass", heading: "passes all CI checks", fires: "all CI checks pass on a pull request" },
+      { value: "checks-failed", label: "CI checks fail", heading: "fails CI checks", fires: "CI checks fail on a pull request" },
+      { value: "changes-requested", label: "Changes requested on PR", heading: "has changes requested", fires: "changes are requested on a pull request" },
+      { value: "approved", label: "PR is approved", heading: "is approved", fires: "a pull request is approved" },
+      { value: "merged", label: "PR is merged", heading: "is merged", fires: "a pull request is merged" },
+    ],
+    prEventField: "Pull request event",
+    githubBaseField: "Base branch",
+    githubBasePlaceholder: "Any branch (e.g. main)",
     labelField: "Linear label",
     labelPlaceholder: "E.g. bot-review",
     githubLabelField: "GitHub label",
     githubLabelPlaceholder: "E.g. claude (leave empty for any new issue)",
+    githubPrLabelPlaceholder: "Any label (optional)",
     channelField: "Slack channel",
     channelPlaceholder: "E.g. #releases",
     fires: {
@@ -171,12 +184,19 @@ const TB_TEXT = {
         label
           ? `A run starts for each open GitHub issue in the project that gets the label “${label}”. Events that arrive while the bot is off are not picked up later.`
           : "A run starts for each new GitHub issue opened in the project. Events that arrive while the bot is off are not picked up later.",
+      "github-pr": (on, base, label) => {
+        const ev = TB_TEXT.wiz.prEvents.find((x) => x.value === on) ?? TB_TEXT.wiz.prEvents[0];
+        const parts = [base && `targeting ${base}`, label && `with label “${label}”`].filter(Boolean);
+        const scope = parts.length ? ` (${parts.join(", ")})` : "";
+        return `A run starts when ${ev.fires} in the project${scope}. Events that arrive while the bot is off are not picked up later.`;
+      },
       "slack-mention": (channel) => `A run starts each time someone mentions the bot in ${channel || "the channel"}. Events that arrive while the bot is off are not picked up later.`,
     },
     slackOff: "The team's Slack is not connected yet, so this starts nothing until the owner connects it.",
     linearOff: "The team's Linear is not connected yet, so this starts nothing until the owner connects it.",
     githubOff: "The team's GitHub is not connected yet, so this starts nothing until the owner connects it.",
     githubProjectOnly: "A GitHub issue trigger needs a GitHub repository. Pick a GitHub project.",
+    githubPrProjectOnly: "A GitHub pull request trigger needs a GitHub repository. Pick a GitHub project.",
     once: "Run once, then discard",
     onceAbout: "When its first run ends, the bot and its workflow are deleted.",
     s3Title: "Who stays nearby?",
@@ -377,12 +397,22 @@ function tbCallStep(text) {
   return "before_irreversible";
 }
 
-/** "when a Linear issue gets “x”", "when a GitHub issue in o/r gets “x”" or "when someone mentions it in #c" for a workflow's trigger; "" for a trigger the page does not name. */
+const tbIsGithubTrigger = (kind) => kind === "github-issue" || kind === "github-pr";
+const tbPrEvent = (on) => TB_TEXT.wiz.prEvents.find((x) => x.value === on) ?? TB_TEXT.wiz.prEvents[0];
+
+/** "when a Linear issue gets “x”", "when a GitHub issue in o/r gets “x”", "when a GitHub pull request in o/r …" or "when someone mentions it in #c" for a workflow's trigger; "" for a trigger the page does not name. */
 function tbTriggerHeading(trigger) {
   if (trigger?.kind === "linear-label" && trigger.label && trigger.label !== TB_MANUAL_LABEL) return `when a Linear issue gets “${trigger.label}”`;
   if (trigger?.kind === "github-issue") {
     const where = trigger.repo ? ` in ${trigger.repo}` : "";
     return trigger.label ? `when a GitHub issue${where} gets “${trigger.label}”` : `when a GitHub issue is opened${where}`;
+  }
+  if (trigger?.kind === "github-pr") {
+    const where = trigger.repo ? ` in ${trigger.repo}` : "";
+    const ev = tbPrEvent(trigger.on);
+    const parts = [trigger.base && `targeting ${trigger.base}`, trigger.label && `with label “${trigger.label}”`].filter(Boolean);
+    const scope = parts.length ? ` (${parts.join(", ")})` : "";
+    return `when a GitHub pull request${where} ${ev.heading}${scope}`;
   }
   if (trigger?.kind === "slack-mention" && trigger.channel) return `when someone mentions it in ${trigger.channel}`;
   return "";
@@ -391,11 +421,22 @@ function tbTriggerHeading(trigger) {
 /** The numbered steps a bot's workflow is saved with. */
 const tbPromptOf = (steps) => steps.map((s, i) => `${i + 1}. ${s.trim()}`).join("\n");
 
-/** The trigger a bot made here has, as the hub's `Trigger` reads it: Run now only, a Linear label, a GitHub issue, or a mention in a Slack channel.
+/** The trigger a bot made here has, as the hub's `Trigger` reads it: Run now only, a Linear label, a GitHub issue or pull request, or a mention in a Slack channel.
  * A routing trigger (`slack-message`, which sorts every message) is never offered: the hub refuses it on a team. */
-function tbTrigger({ trigger = "manual", label = "", channel = "", repo = "" } = {}) {
+function tbTrigger({ trigger = "manual", label = "", channel = "", repo = "", prEvent = "opened", base = "", drafts = false } = {}) {
   if (trigger === "linear-label") return { kind: "linear-label", label: String(label).trim() };
   if (trigger === "github-issue") return { kind: "github-issue", repo: String(repo).trim(), label: String(label).trim() };
+  if (trigger === "github-pr") {
+    const on = TB_TEXT.wiz.prEvents.some((x) => x.value === prEvent) ? prEvent : "opened";
+    return {
+      kind: "github-pr",
+      repo: String(repo).trim(),
+      on,
+      base: String(base).trim(),
+      label: String(label).trim(),
+      ...(drafts && on !== "merged" ? { drafts: true } : {}),
+    };
+  }
   if (trigger === "slack-mention") return { kind: "slack-mention", channel: String(channel).trim() };
   return { kind: "manual" };
 }
@@ -404,6 +445,7 @@ const tbFires = (s) => {
   const f = TB_TEXT.wiz.fires;
   if (s.trigger === "linear-label") return f["linear-label"](s.label.trim());
   if (s.trigger === "github-issue") return f["github-issue"](s.label.trim());
+  if (s.trigger === "github-pr") return f["github-pr"](s.prEvent, s.base.trim(), s.label.trim());
   if (s.trigger === "slack-mention") return f["slack-mention"](s.channel.trim());
   return f.manual;
 };
@@ -411,7 +453,7 @@ const tbTriggerOk = (s) => (s.trigger === "linear-label" ? !!s.label.trim() : s.
 
 /** The workflow the hub stores for a bot made here, as `save_bot`'s `connector`: one Session step and the chosen trigger. A new one has the id made for it. */
 function tbConnector({ id = "", name, steps, repo, trigger, config = null }) {
-  const watch = tbTrigger(trigger?.trigger === "github-issue" && !trigger.repo ? { ...trigger, repo: tbGithubRepo({ repo }) } : trigger);
+  const watch = tbTrigger(tbIsGithubTrigger(trigger?.trigger) && !trigger.repo ? { ...trigger, repo: tbGithubRepo({ repo }) } : trigger);
   return {
     id,
     name,
@@ -963,6 +1005,9 @@ function tbWizReset() {
     /** An import accepted before the wizard's data came, applied when it does. */
     imported: null,
     trigger: "manual",
+    prEvent: "opened",
+    base: "",
+    drafts: false,
     label: "",
     channel: "",
     who: { before: { kind: "owner" }, doubt: { kind: "owner" }, limit: { kind: "owner" } },
@@ -996,7 +1041,7 @@ const tbWizReady = () => {
   if (s.step === 1) return !!s.idea || !!s.desc.trim() || !!s.connectorConfig;
   if (s.step === 2) return s.steps.some((x) => x.trim()) && !!s.name.trim() && tbTriggerOk(s);
   if (s.step === 4) {
-    if (s.trigger === "github-issue") {
+    if (tbIsGithubTrigger(s.trigger)) {
       const project = s.data?.projects?.find((p) => p.key === s.project);
       return !!tbGithubRepo(project);
     }
@@ -1051,11 +1096,14 @@ function tbWizHtml(team) {
         ${w.triggers.map((x) => `<button type="button" class="tb-pill" role="radio" data-tb="trigger" data-kind="${x.kind}" aria-checked="${s.trigger === x.kind}">${tbEsc(x.label)}</button>`).join("")}</div>
         ${s.trigger === "linear-label" ? `<label class="tb-sub-field" for="tb-label-in"><span>${tbEsc(w.labelField)}</span><input id="tb-label-in" type="text" data-tb-input="label" value="${tbEsc(s.label)}" placeholder="${tbEsc(w.labelPlaceholder)}" autocomplete="off"></label>` : ""}
         ${s.trigger === "github-issue" ? `<label class="tb-sub-field" for="tb-label-in"><span>${tbEsc(w.githubLabelField)}</span><input id="tb-label-in" type="text" data-tb-input="label" value="${tbEsc(s.label)}" placeholder="${tbEsc(w.githubLabelPlaceholder)}" autocomplete="off"></label>` : ""}
+        ${s.trigger === "github-pr" ? `<label class="tb-sub-field" for="tb-pr-event"><span>${tbEsc(w.prEventField)}</span><select id="tb-pr-event" data-tb-input="prEvent">${w.prEvents.map((e) => `<option value="${e.value}"${s.prEvent === e.value ? " selected" : ""}>${tbEsc(e.label)}</option>`).join("")}</select></label>
+        <label class="tb-sub-field" for="tb-base-in"><span>${tbEsc(w.githubBaseField)}</span><input id="tb-base-in" type="text" data-tb-input="base" value="${tbEsc(s.base)}" placeholder="${tbEsc(w.githubBasePlaceholder)}" autocomplete="off"></label>
+        <label class="tb-sub-field" for="tb-label-in"><span>${tbEsc(w.githubLabelField)}</span><input id="tb-label-in" type="text" data-tb-input="label" value="${tbEsc(s.label)}" placeholder="${tbEsc(w.githubPrLabelPlaceholder)}" autocomplete="off"></label>` : ""}
         ${s.trigger === "slack-mention" ? `<label class="tb-sub-field" for="tb-channel-in"><span>${tbEsc(w.channelField)}</span><input id="tb-channel-in" type="text" data-tb-input="channel" value="${tbEsc(s.channel)}" placeholder="${tbEsc(w.channelPlaceholder)}" autocomplete="off"></label>` : ""}
         <p class="tb-fires" data-fires>${tbEsc(tbFires(s))}</p>
         ${s.trigger === "slack-mention" && !team.line_held && team.credential && !team.credential.slack ? `<p class="tb-note">${tbEsc(w.slackOff)}</p>` : ""}
         ${s.trigger === "linear-label" && !team.line_held && team.credential && !team.credential.linear ? `<p class="tb-note">${tbEsc(w.linearOff)}</p>` : ""}
-        ${s.trigger === "github-issue" && !team.line_held && team.credential && !team.credential.github ? `<p class="tb-note">${tbEsc(w.githubOff)}</p>` : ""}</div>
+        ${tbIsGithubTrigger(s.trigger) && !team.line_held && team.credential && !team.credential.github ? `<p class="tb-note">${tbEsc(w.githubOff)}</p>` : ""}</div>
       <button type="button" class="tb-check" role="checkbox" aria-checked="${s.once}" data-tb="once"><span class="tb-box" aria-hidden="true"></span><span class="tb-texts"><span class="tb-name">${tbEsc(w.once)}</span><span class="tb-about">${tbEsc(w.onceAbout)}</span></span></button>`;
   } else if (s.step === 3) {
     const options = tbOptions(s.data);
@@ -1066,20 +1114,20 @@ function tbWizHtml(team) {
     const groups = tbGroupHandles(calls);
     const who = groups.length ? `someone in ${groups.map((h) => `@${h}`).join(" or ")}` : turn.ask;
     const chosen = s.data.projects.find((p) => p.key === s.project);
-    const nonGithub = s.trigger === "github-issue" && !!chosen && !tbGithubRepo(chosen);
+    const nonGithub = tbIsGithubTrigger(s.trigger) && !!chosen && !tbGithubRepo(chosen);
     body = `${kicker(4)}<h1>${tbEsc(w.s4Title)}</h1>
       <div class="tb-card"><div class="tb-row stack"><span>${tbEsc(w.project)}</span>${
         s.data.projects.length
           ? `<span class="tb-pills">${s.data.projects.map((p) => `<button type="button" class="tb-opt" data-tb="project" data-key="${tbEsc(p.key)}" aria-pressed="${s.project === p.key}">${tbEsc(p.name)}</button>`).join("")}</span>`
           : `<span class="tb-value">${tbEsc(w.noProjects)}</span>`
-      }</div>${nonGithub ? `<p class="tb-note">${tbEsc(w.githubProjectOnly)}</p>` : ""}<div class="tb-row"><span>${tbEsc(w.time)}</span><span class="tb-value">${tbEsc(w.timeValue(s.limits?.minutes ?? TB_POLICY.minutes))}</span></div><p class="tb-foot tb-limit-note">${tbEsc(w.maxLife)}</p></div>
+      }</div>${nonGithub ? `<p class="tb-note">${tbEsc(s.trigger === "github-pr" ? w.githubPrProjectOnly : w.githubProjectOnly)}</p>` : ""}<div class="tb-row"><span>${tbEsc(w.time)}</span><span class="tb-value">${tbEsc(w.timeValue(s.limits?.minutes ?? TB_POLICY.minutes))}</span></div><p class="tb-foot tb-limit-note">${tbEsc(w.maxLife)}</p></div>
       <div class="tb-card tb-guard">${tbAsksHtml()}</div><p class="tb-lede">${tbEsc(w.draftNote(`${who}${groups.length ? " (or the owner)" : ""}`))}</p>`;
   } else {
     const name = s.saved?.name ?? s.name;
     const turn = tbWizTurnOn(s.saved?.calls ?? calls, s.data, team.role);
     const title = s.on ? w.doneOn(name) : w.doneDraft(name);
     const project = s.data.projects.find((p) => p.key === s.project);
-    const trigger = s.trigger === "github-issue" ? { ...s, repo: tbGithubRepo(project) } : s;
+    const trigger = tbIsGithubTrigger(s.trigger) ? { ...s, repo: tbGithubRepo(project) } : s;
     const text = s.on ? w.doneOnText(tbWhoText(s.who.before, s.data.members), tbTriggerHeading(tbTrigger(trigger))) : w.doneDraftText(turn.may ? w.mayTurnOn(turn.why) : w.ask(turn.ask));
     body = `${tbMono(name, "huge")}<h1>${tbEsc(title)}</h1><p class="tb-lede big">${tbEsc(text)}</p>${tbError(s.error)}
       <div class="tb-actions">${!s.on && turn.may ? tbButton('data-tb="turn-on"', s.busy ? TB_TEXT.bot.switching : w.turnOn, "primary", s.busy) : ""}<button type="button" class="tb-link" data-tb="see-bot">${tbEsc(w.seePage)}</button></div>`;
@@ -1110,7 +1158,7 @@ function tbApplyImported(parsed) {
     isOwner: team?.role === "owner",
   });
   const notes = ["Imported basic workflow settings. Choose the trigger details, who to call, and project for this team."];
-  if (draft.triggerAdjusted) notes.push("Trigger switched to manual because team bots support manual, Linear label, and Slack mention triggers.");
+  if (draft.triggerAdjusted) notes.push("Trigger switched to manual because team bots support manual, Linear label, Slack mention, and GitHub triggers.");
   if (draft.hasNonLinearGraph) notes.push("Only basic steps and portable settings were carried into this team bot. Check the steps and their order.");
   Object.assign(tbWiz, {
     step: 2,
@@ -1121,6 +1169,9 @@ function tbApplyImported(parsed) {
     name: draft.name,
     steps: draft.steps,
     trigger: draft.trigger,
+    prEvent: draft.prEvent ?? "opened",
+    base: draft.base ?? "",
+    drafts: Boolean(draft.drafts),
     label: draft.label,
     channel: draft.channel,
     once: draft.once,
@@ -1178,7 +1229,7 @@ async function tbWizCreate() {
   tbWizDraw();
   try {
     const id = (s.newId ||= tbNewId());
-    const trigger = s.trigger === "github-issue" ? { ...s, repo: tbGithubRepo(project) } : s;
+    const trigger = tbIsGithubTrigger(s.trigger) ? { ...s, repo: tbGithubRepo(project) } : s;
     const save = tbSavePayload({
       id,
       name,
@@ -1247,7 +1298,7 @@ const TB_WIZ_ACTS = {
   trigger(b) {
     if (!TB_TEXT.wiz.triggers.some((x) => x.kind === b.dataset.kind)) return;
     tbWiz.trigger = b.dataset.kind;
-    tbWiz.focus = b.dataset.kind === "linear-label" || b.dataset.kind === "github-issue" ? "#tb-label-in" : b.dataset.kind === "slack-mention" ? "#tb-channel-in" : null;
+    tbWiz.focus = b.dataset.kind === "github-pr" ? "#tb-pr-event" : b.dataset.kind === "linear-label" || b.dataset.kind === "github-issue" ? "#tb-label-in" : b.dataset.kind === "slack-mention" ? "#tb-channel-in" : null;
     tbWizDraw();
   },
   who(b) {
@@ -1307,7 +1358,7 @@ if (typeof pageView !== "undefined" && pageView?.addEventListener) {
         for (const el of pageView.querySelectorAll?.('[data-tb="idea"]') ?? []) el.setAttribute("aria-pressed", "false");
       }
       tbWizSyncNext();
-    } else if (field === "label" || field === "channel") {
+    } else if (field === "label" || field === "channel" || field === "base" || field === "prEvent") {
       tbWiz[field] = value;
       const line = pageView.querySelector?.("[data-fires]");
       if (line) line.textContent = tbFires(tbWiz);
@@ -1319,6 +1370,13 @@ if (typeof pageView !== "undefined" && pageView?.addEventListener) {
       tbWiz.steps[Number(e.target.dataset.i)] = value;
       tbWizSyncNext();
     }
+  });
+  pageView.addEventListener("change", (e) => {
+    if (tbShown() !== "team-bot-new" || e.target?.dataset?.tbInput !== "prEvent") return;
+    tbWiz.prEvent = String(e.target.value ?? "opened");
+    const line = pageView.querySelector?.("[data-fires]");
+    if (line) line.textContent = tbFires(tbWiz);
+    tbWizSyncNext();
   });
 }
 /** Keeps the Continue button's enabled state in step with the typing. */

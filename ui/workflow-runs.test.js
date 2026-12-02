@@ -49,6 +49,18 @@ const githubDone = {
   started_at: AT, last_step_at: LATER, trigger: githubIssueTrigger, classified: [], session: { state: "detached", claude: "ses_10" },
   steps: [step("t", "Trigger", githubIssueTrigger, "c6")],
 };
+const githubPrPassed = {
+  id: "c7:pr:42:passed", workflow: "c7", workflow_name: "Ship on CI green", subject: { issue: "github-pr:acme/app#42" }, status: "done",
+  started_at: AT, last_step_at: LATER,
+  trigger: { kind: "github-pr", event: "checks-passed", repo: "acme/app", number: 42, id: 900, title: "Add PR triggers", body: "", url: "https://github.com/acme/app/pull/42", author: "octocat", head_ref: "feat/pr", head_sha: "abc", base_ref: "main", draft: false, labels: [] },
+  classified: [], session: { state: "detached", claude: "ses_11" }, steps: [],
+};
+const githubPrFailed = {
+  id: "c8:pr:43:failed", workflow: "c8", workflow_name: "Fix CI", subject: { issue: "github-pr:acme/app#43" }, status: "running",
+  started_at: AT, last_step_at: LATER,
+  trigger: { kind: "github-pr", event: "checks-failed", repo: "acme/app", number: 43, id: 901, title: "Fix <broken> test", body: "", url: "https://github.com/acme/app/pull/43", author: "octocat", head_ref: "fix/ci", head_sha: "def", base_ref: "main", draft: false, labels: [] },
+  classified: [], session: { state: "none" }, steps: [],
+};
 const done = {
   id: "c4:posthog:1", workflow: "c4", workflow_name: "Triage PostHog errors", subject: { issue: "posthog:12345:0193" }, status: "done",
   started_at: AT, last_step_at: LATER, trigger: observedTrigger, classified: [], session: { state: "detached", claude: "ses_9" },
@@ -180,16 +192,18 @@ test("opening the page shows Loading, asks for the default runs, and draws the a
 });
 
 test("each run is one row with its workflow, subject, status and times", async () => {
-  const { html, open, agos } = app({ answer: async () => [running, waiting, done, failed, githubDone] });
+  const { html, open, agos } = app({ answer: async () => [running, waiting, done, failed, githubDone, githubPrPassed, githubPrFailed] });
   await open();
   const drawn = rows(html());
-  assert.equal(drawn.length, 5);
+  assert.equal(drawn.length, 7);
   const summary = (row) => row.slice(0, row.indexOf("</summary>"));
   assert.match(summary(drawn[0]), /<b>Resolve<\/b> <span>ENG-7 Export fails<\/span>[\s\S]*>Running<\/span>[\s\S]*Started 5m ago · last step 5m ago/);
   assert.match(summary(drawn[1]), /<b>Triage Slack<\/b> <span>#alerts<\/span>[\s\S]*>Waiting<\/span>/);
   assert.match(summary(drawn[2]), /<b>Triage PostHog errors<\/b> <span>TypeError in checkout<\/span>[\s\S]*>Done<\/span>/);
   assert.match(summary(drawn[3]), /<b>c5<\/b> <span>uuid-8<\/span>[\s\S]*>Failed<\/span>[\s\S]*Started — · last step —/, "no trigger kind falls back to the subject, and no log to dashes");
   assert.match(summary(drawn[4]), /<b>Resolve GitHub issues<\/b> <span>acme\/app#42 Fix login crash<\/span>[\s\S]*>Done<\/span>/);
+  assert.match(summary(drawn[5]), /<b>Ship on CI green<\/b> <span>acme\/app#42 · CI passed Add PR triggers<\/span>[\s\S]*>Done<\/span>/);
+  assert.match(summary(drawn[6]), /<b>Fix CI<\/b> <span>acme\/app#43 · CI failed Fix &#60;broken&#62; test<\/span>[\s\S]*>Running<\/span>/);
   assert.ok(agos.includes(Date.parse(AT) / 1000), "times go through ago in unix seconds");
   assert.match(drawn[3], /<p class="error">Failed: gateway down<\/p>/);
   assert.match(drawn[1], /Waiting on <b>Ask Claude<\/b> in Triage Slack · last step 5m ago/);

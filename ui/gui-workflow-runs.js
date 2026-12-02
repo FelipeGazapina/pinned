@@ -16,11 +16,26 @@ function workflowRunAgo(at) {
 }
 const workflowRunStep = (step) => step.name || step.node;
 
-/** What the run works on, read from its trigger: the issue, the error or the channel. */
+const GITHUB_PR_RUN_EVENTS = {
+  opened: "PR opened",
+  "checks-passed": "CI passed",
+  "checks-failed": "CI failed",
+  "changes-requested": "Changes requested",
+  approved: "Approved",
+  merged: "Merged",
+};
+
+/** What the run works on, read from its trigger: the issue, the pull request, the error or the channel. */
 function workflowRunSubject(run) {
   const trigger = run.trigger ?? {};
   if (trigger.kind === "issue") return [trigger.identifier, trigger.title].filter(Boolean).join(" ");
   if (trigger.kind === "github-issue") return [trigger.repo && trigger.number ? `${trigger.repo}#${trigger.number}` : "", trigger.title].filter(Boolean).join(" ");
+  if (trigger.kind === "github-pr") {
+    const ref = trigger.repo && trigger.number ? `${trigger.repo}#${trigger.number}` : "";
+    const ev = GITHUB_PR_RUN_EVENTS[trigger.event] ?? trigger.event ?? "";
+    const head = [ref, ev].filter(Boolean).join(" · ");
+    return [head, trigger.title].filter(Boolean).join(" ");
+  }
   if (trigger.kind === "observed") return trigger.title ?? "";
   if (trigger.kind === "slack") return `#${trigger.channelName ?? ""}`;
   return run.subject?.issue ?? [run.subject?.channel, run.subject?.thread].filter(Boolean).join(" · ");

@@ -584,8 +584,80 @@ test("under a github-issue trigger, steps that need a thread or a Linear issue s
   }
 });
 
-test("Settings search finds Workflows by github and issue", () => {
+test("Settings search finds Workflows by github, issue, pr, checks, review and merge", () => {
   const env = load({});
   const workflows = env.context.__sections.find((s) => s.page === "connectors").search.find((item) => item.title === "Workflows");
-  for (const word of ["github", "issue"]) assert.ok(workflows.terms.join(" ").split(" ").includes(word), word);
+  for (const word of ["github", "issue", "pr", "checks", "review", "merge"]) assert.ok(workflows.terms.join(" ").split(" ").includes(word), word);
+});
+
+test("the picker lists the GitHub pull request workflow, swaps untouched defaults on trigger.on change, preserves fields and null placeholders through tidy, and hides Linear/Slack session fields", async () => {
+  const env = load({});
+  env.context.__setSettings({ ...env.context.__settings(), github: GITHUB });
+  await openPicker(env);
+  assert.match(env.option("github-pr").text, /A GitHub pull request event/);
+  assert.equal(env.option("github-pr").action, "pick-trigger");
+  await env.click("github-pr");
+
+  const plain = (value) => JSON.parse(JSON.stringify(value));
+  assert.equal(env.state().view.draft.trigger.kind, "github-pr");
+  assert.equal(env.state().view.draft.trigger.on, "opened");
+  assert.equal(env.state().view.draft.name, "Review GitHub pull requests");
+  assert.match(env.state().view.draft.instructions, /gh pr review/);
+  assert.deepEqual(plain(env.state().view.draft.columns), { picked: "", coding: "", review: "" });
+
+  const step = env.context.__steps["github-pr-trigger"];
+  assert.match(step.fields(env.state().view.draft), /data-bind="trigger\.on"/);
+  assert.match(step.fields(env.state().view.draft), /data-bind="trigger\.drafts"/);
+
+  // Switching trigger.on updates untouched name & instructions and syncs the watch.
+  for (const fn of env.context.document.getElementById("settings-page").listeners.change ?? []) {
+    await fn({ target: { dataset: { bind: "trigger.on" }, value: "checks-failed" } });
+  }
+  assert.equal(env.state().view.draft.trigger.on, "checks-failed");
+  assert.equal(env.state().view.draft.name, "Fix failing GitHub CI");
+  assert.match(env.state().view.draft.instructions, /gh pr checks/);
+  assert.equal(env.state().view.draft.graph.nodes[0].watch.on, "checks-failed");
+
+  // Custom name stays untouched across event changes; merged drops drafts and hides checkbox.
+  env.state().view.draft.name = "My custom PR bot";
+  env.state().view.draft.trigger.drafts = true;
+  for (const fn of env.context.document.getElementById("settings-page").listeners.change ?? []) {
+    await fn({ target: { dataset: { bind: "trigger.on" }, value: "merged" } });
+  }
+  assert.equal(env.state().view.draft.name, "My custom PR bot");
+  assert.equal(env.state().view.draft.trigger.drafts, undefined);
+  assert.doesNotMatch(step.fields(env.state().view.draft), /data-bind="trigger\.drafts"/);
+
+  // Tidy trims strings, keeps drafts on non-merged events, and preserves null placeholders.
+  const draft = env.state().view.draft;
+  draft.trigger = { kind: "github-pr", repo: "  acme/app  ", on: "checks-passed", base: "  main  ", label: "  ship  ", drafts: true };
+  assert.equal(step.summary(draft), "acme/app · CI passed · base main · “ship”");
+  assert.deepEqual([...step.issues(draft)], []);
+  const saved = env.context.__tidy(draft);
+  assert.deepEqual(plain(saved.trigger), { kind: "github-pr", on: "checks-passed", repo: "acme/app", base: "main", label: "ship", drafts: true });
+  assert.deepEqual(plain(saved.graph.nodes[0].watch), { kind: "github-pr", repo: "acme/app", on: "checks-passed", base: "main", label: "ship", drafts: true });
+
+  const importedPr = { ...draft, trigger: { kind: "github-pr", on: "approved", repo: null, base: null, label: null } };
+  assert.deepEqual(plain(env.context.__tidy(importedPr).trigger), { kind: "github-pr", on: "approved", repo: null, base: null, label: null });
+  assert.deepEqual([...step.issues(importedPr)], ["Pick a GitHub repository (owner/repo).", "Name the base branch.", "Name the GitHub label."]);
+
+  const importedIssue = { ...env.context.blank("github-issue"), trigger: { kind: "github-issue", repo: null, label: null } };
+  assert.deepEqual(plain(env.context.__tidy(importedIssue).trigger), { kind: "github-issue", repo: null, label: null });
+  assert.deepEqual([...env.context.__steps["github-trigger"].issues(importedIssue)], ["Pick a GitHub repository (owner/repo).", "Name the GitHub label."]);
+
+  Object.assign(env.context, { machineName: () => "this Mac", accountOf: () => null, onlineMachines: () => [] });
+  const session = env.context.sessionFields(draft);
+  assert.match(session, /Separate git worktree per pull request/);
+  assert.match(session, /Proof video/);
+  assert.doesNotMatch(session, /If it reports a bug|Issue columns/);
+});
+
+test("under a github-pr trigger, steps that need a thread or a Linear issue say so", () => {
+  const env = load({});
+  const draft = env.context.blank("github-pr");
+  draft.graph = env.context.PinnedGraph.startingGraph(draft);
+  for (const type of ["reply", "page", "file-issue", "take-issue", "move-column", "stage-picked"]) {
+    const issues = env.context.graphNodeIssues({ id: "n", type }, draft);
+    assert.ok(issues.includes("This step needs a Slack thread or a Linear issue, which a GitHub pull request trigger does not give it."), `${type}: ${issues}`);
+  }
 });

@@ -452,15 +452,36 @@ test("manual and schedule triggers round-trip through the graph watch", () => {
   assert.deepEqual(triggerFromWatch(watchOf(scheduled)), scheduled);
 });
 
-test("a github-issue trigger round-trips through the graph watch and startingGraph, with and without a label", () => {
+test("a github-issue trigger round-trips through the graph watch and startingGraph, with and without a label, preserving null placeholders", () => {
   const labeled = { kind: "github-issue", repo: "acme/app", label: "claude" };
   assert.deepEqual(watchOf(labeled), labeled);
   assert.deepEqual(triggerFromWatch(watchOf(labeled)), labeled);
   const anyIssue = { kind: "github-issue", repo: "acme/app", label: "" };
   assert.deepEqual(watchOf({ kind: "github-issue", repo: "acme/app" }), anyIssue);
   assert.deepEqual(triggerFromWatch(watchOf(anyIssue)), anyIssue);
+  const imported = { kind: "github-issue", repo: null, label: null };
+  assert.deepEqual(watchOf(imported), imported);
+  assert.deepEqual(triggerFromWatch(watchOf(imported)), imported);
   const graph = startingGraph({ trigger: labeled, repo: "acme/app" });
   assert.deepEqual(graph.nodes[0].watch, labeled);
+  assert.equal(graph.nodes[1].repo, "acme/app");
+});
+
+test("a github-pr trigger round-trips through the graph watch and startingGraph with drafts and null placeholders", () => {
+  const full = { kind: "github-pr", repo: "acme/app", on: "checks-failed", base: "main", label: "ci", drafts: true };
+  assert.deepEqual(watchOf(full), full);
+  assert.deepEqual(triggerFromWatch(watchOf(full)), full);
+
+  const minimal = { kind: "github-pr", repo: "acme/app", on: "opened", base: "", label: "" };
+  assert.deepEqual(watchOf({ kind: "github-pr", repo: "acme/app", drafts: false }), minimal);
+  assert.deepEqual(triggerFromWatch(watchOf(minimal)), minimal);
+
+  const imported = { kind: "github-pr", repo: null, on: "changes-requested", base: null, label: null };
+  assert.deepEqual(watchOf(imported), imported);
+  assert.deepEqual(triggerFromWatch(watchOf(imported)), imported);
+
+  const graph = startingGraph({ trigger: full, repo: "acme/app" });
+  assert.deepEqual(graph.nodes[0].watch, full);
   assert.equal(graph.nodes[1].repo, "acme/app");
 });
 

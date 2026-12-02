@@ -889,7 +889,7 @@ test("personal Workflows UI supports manual triggers, export/import controls, an
 
   ctx.__setSettings({ linear: null, slack: null, slack_bots: [], connectors: [], checked: null });
   const emptyHtml = ctx.__connectorsHtml();
-  assert.match(emptyHtml, /Connect Linear, Slack or PostHog first\./);
+  assert.match(emptyHtml, /Connect Linear, Slack, GitHub or PostHog first\./);
   assert.match(emptyHtml, /data-action="import-connector">Import workflow/);
 
   ctx.__actions["import-connector"]();
@@ -972,6 +972,36 @@ test("personal Workflows UI supports manual triggers, export/import controls, an
   assert.deepEqual(await saveImported(errors(), []), [errors("11")]);
   importOpts.onImport(parseWorkflowImport(formatWorkflowExport({ name: "Errors", trigger: errors("22") })));
   assert.match(ctx.__connectorsHtml(), /data-bind="trigger\.source\.project"><option value="" disabled selected>Pick a project<\/option><option value="11">/);
+
+  ctx.__setSettings({ linear: null, slack: null, slack_bots: [], github: { login: "octocat" }, connectors: [], checked: null });
+  assert.deepEqual(
+    await saveImported({ kind: "github-issue", repo: "acme/site", label: "claude" }, [
+      ["trigger.repo", "acme/new"],
+      ["trigger.label", "triage"],
+    ]),
+    [
+      "Pick a GitHub repository (owner/repo).",
+      "Name the GitHub label.",
+      { kind: "github-issue", repo: "acme/new", label: "triage" },
+    ],
+  );
+  assert.deepEqual(
+    await saveImported({ kind: "github-issue", repo: "acme/site", label: "" }, [["trigger.repo", "acme/new"]]),
+    ["Pick a GitHub repository (owner/repo).", { kind: "github-issue", repo: "acme/new", label: "" }],
+  );
+  assert.deepEqual(
+    await saveImported({ kind: "github-pr", repo: "acme/site", on: "checks-failed", base: "main", label: "ci", drafts: true }, [
+      ["trigger.repo", "acme/new"],
+      ["trigger.base", "develop"],
+      ["trigger.label", ""],
+    ]),
+    [
+      "Pick a GitHub repository (owner/repo).",
+      "Name the base branch.",
+      "Name the GitHub label.",
+      { kind: "github-pr", repo: "acme/new", on: "checks-failed", base: "develop", label: "", drafts: true },
+    ],
+  );
 });
 
 test("Team workspace exports bots, imports via wizard and sidebar, preserves portable config/limits, and updates Step 4", async () => {
@@ -1175,6 +1205,22 @@ test("Team workspace exports bots, imports via wizard and sidebar, preserves por
   assert.match(pageHtml, /Step 2 of 4/);
   assert.match(pageHtml, /Personal PR Checker/);
   assert.match(pageHtml, /Trigger switched to manual/);
+
+  await clickTb("import");
+  const githubPrFlow = exportWorkflow({
+    name: "CI Fixer Bot",
+    trigger: { kind: "github-pr", repo: "acme/private", on: "checks-failed", base: "main", label: "ci" },
+    instructions: "Inspect failing CI\nPush fix",
+  });
+  importOpts.onImport(githubPrFlow);
+  assert.match(pageHtml, /Step 2 of 4/);
+  assert.match(pageHtml, /CI Fixer Bot/);
+  assert.doesNotMatch(pageHtml, /Trigger switched to manual/);
+  assert.match(pageHtml, /<option value="checks-failed" selected>/);
+  frames.length = 0;
+  for (const _ of [2, 3, 4]) await clickTb("next");
+  const savedPr = frames.find((f) => f.op === "save_bot");
+  assert.deepEqual(savedPr.connector.trigger, { kind: "github-pr", repo: "acme/site", on: "checks-failed", base: "", label: "" });
 });
 
 test("Team bot page disables Export when bot workflow fails to load", async () => {
@@ -1351,4 +1397,84 @@ test("a team import takes its steps in the order they run and keeps a session's 
   const noPrompt = draft([session("s", "", "Check the changelog")], [["t", "s"]]);
   assert.deepEqual(noPrompt.steps, ["Check the changelog"]);
   assert.equal(noPrompt.connectorConfig.instructions, "");
+});
+
+test("exportWorkflow and parseWorkflowImport sanitize github-issue and github-pr triggers without leaking repo, base, or label", () => {
+  const issueExport = exportWorkflow({
+    name: "GH Issues",
+    trigger: { kind: "github-issue", repo: "acme/secret-repo", label: "secret-label" },
+  });
+  assert.deepEqual(issueExport.trigger, { kind: "github-issue", repo: null, label: null });
+  const issueJson = formatWorkflowExport({
+    name: "GH Issues",
+    trigger: { kind: "github-issue", repo: "acme/secret-repo", label: "secret-label" },
+  });
+  assert.ok(!issueJson.includes("secret-repo"));
+  assert.ok(!issueJson.includes("secret-label"));
+
+  const anyIssueExport = exportWorkflow({
+    name: "Any GH Issue",
+    trigger: { kind: "github-issue", repo: "acme/secret-repo", label: "" },
+  });
+  assert.deepEqual(anyIssueExport.trigger, { kind: "github-issue", repo: null, label: "" });
+  const issueDraft = toPersonalDraft(parseWorkflowImport(issueJson), { startingGraph: PinnedGraph.startingGraph });
+  assert.deepEqual(issueDraft.trigger, { kind: "github-issue", repo: null, label: null });
+  assert.deepEqual(issueDraft.graph.nodes[0].watch, { kind: "github-issue", repo: null, label: null });
+  const issueTeam = toTeamWizardDraft(parseWorkflowImport(issueJson));
+  assert.equal(issueTeam.trigger, "github-issue");
+  assert.equal(issueTeam.triggerAdjusted, false);
+  assert.equal(issueTeam.label, "");
+
+  const prExport = exportWorkflow({
+    name: "Fix CI",
+    trigger: { kind: "github-pr", repo: "acme/private-app", on: "checks-failed", base: "release-2026", label: "hotfix", drafts: true },
+  });
+  assert.deepEqual(prExport.trigger, { kind: "github-pr", on: "checks-failed", repo: null, base: null, label: null, drafts: true });
+  const prJson = formatWorkflowExport({
+    name: "Fix CI",
+    trigger: { kind: "github-pr", repo: "acme/private-app", on: "checks-failed", base: "release-2026", label: "hotfix", drafts: true },
+  });
+  for (const secret of ["private-app", "release-2026", "hotfix"]) {
+    assert.ok(!prJson.includes(secret), `exported JSON must not leak ${secret}`);
+  }
+
+  const prUnfiltered = exportWorkflow({
+    name: "Review PRs",
+    trigger: { kind: "github-pr", repo: "acme/private-app", on: "opened", base: "", label: "", drafts: false },
+  });
+  assert.deepEqual(prUnfiltered.trigger, { kind: "github-pr", on: "opened", repo: null, base: "", label: "" });
+
+  const prDraft = toPersonalDraft(parseWorkflowImport(prJson), { startingGraph: PinnedGraph.startingGraph });
+  assert.deepEqual(prDraft.trigger, { kind: "github-pr", on: "checks-failed", repo: null, base: null, label: null, drafts: true });
+  assert.deepEqual(prDraft.graph.nodes[0].watch, { kind: "github-pr", repo: null, on: "checks-failed", base: null, label: null, drafts: true });
+
+  const prTeam = toTeamWizardDraft(parseWorkflowImport(prJson));
+  assert.equal(prTeam.trigger, "github-pr");
+  assert.equal(prTeam.triggerAdjusted, false);
+  assert.equal(prTeam.prEvent, "checks-failed");
+  assert.equal(prTeam.base, "");
+  assert.equal(prTeam.label, "");
+  assert.equal(prTeam.drafts, true);
+
+  assert.throws(
+    () => exportWorkflow({ name: "Bad PR", trigger: { kind: "github-pr", repo: "acme/app", on: "force-pushed" } }),
+    /Unsupported GitHub PR event "force-pushed"/,
+  );
+  assert.throws(
+    () => parseWorkflowImport({ kind: WORKFLOW_EXPORT_KIND, version: WORKFLOW_EXPORT_VERSION, name: "Bad PR", trigger: { kind: "github-pr", on: "force-pushed" } }),
+    /Unsupported GitHub PR event "force-pushed"/,
+  );
+});
+
+test("wfTransferTriggerSummary labels github-issue and every github-pr event", () => {
+  const ctx = { PinnedWorkflowTransfer: transfer };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(guiTransferSrc, ctx);
+  assert.equal(ctx.wfTransferTriggerSummary({ kind: "github-issue", repo: null, label: "" }), "GitHub issue");
+  assert.equal(ctx.wfTransferTriggerSummary({ kind: "github-pr", on: "opened" }), "GitHub pull request: PR opened");
+  assert.equal(ctx.wfTransferTriggerSummary({ kind: "github-pr", on: "checks-passed" }), "GitHub pull request: all checks passed");
+  assert.equal(ctx.wfTransferTriggerSummary({ kind: "github-pr", on: "checks-failed" }), "GitHub pull request: checks failed");
+  assert.equal(ctx.wfTransferTriggerSummary({ kind: "github-pr", on: "changes-requested" }), "GitHub pull request: changes requested");
+  assert.equal(ctx.wfTransferTriggerSummary({ kind: "github-pr", on: "approved" }), "GitHub pull request: approved");
+  assert.equal(ctx.wfTransferTriggerSummary({ kind: "github-pr", on: "merged" }), "GitHub pull request: merged");
 });
