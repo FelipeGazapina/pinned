@@ -467,14 +467,16 @@ test("a github-issue trigger round-trips through the graph watch and startingGra
   assert.equal(graph.nodes[1].repo, "acme/app");
 });
 
-test("a github-pr trigger round-trips through the graph watch and startingGraph with drafts and null placeholders", () => {
-  const full = { kind: "github-pr", repo: "acme/app", on: "checks-failed", base: "main", label: "ci", drafts: true };
+test("a github-pr trigger round-trips through the graph watch and startingGraph with drafts, forks, and null placeholders", () => {
+  const full = { kind: "github-pr", repo: "acme/app", on: "checks-failed", base: "main", label: "ci", drafts: true, forks: true };
   assert.deepEqual(watchOf(full), full);
   assert.deepEqual(triggerFromWatch(watchOf(full)), full);
 
   const minimal = { kind: "github-pr", repo: "acme/app", on: "opened", base: "", label: "" };
-  assert.deepEqual(watchOf({ kind: "github-pr", repo: "acme/app", drafts: false }), minimal);
+  assert.deepEqual(watchOf({ kind: "github-pr", repo: "acme/app", drafts: false, forks: false }), minimal);
   assert.deepEqual(triggerFromWatch(watchOf(minimal)), minimal);
+  assert.equal("forks" in watchOf({ kind: "github-pr", repo: "acme/app", forks: false }), false);
+  assert.equal("forks" in triggerFromWatch({ kind: "github-pr", repo: "acme/app", forks: false }), false);
 
   const imported = { kind: "github-pr", repo: null, on: "changes-requested", base: null, label: null };
   assert.deepEqual(watchOf(imported), imported);

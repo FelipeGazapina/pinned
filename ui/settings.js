@@ -295,6 +295,7 @@ const TRIGGERS = {
       base: was?.base ?? "",
       label: was?.label ?? "",
       ...(was?.drafts ? { drafts: true } : {}),
+      ...(was?.forks ? { forks: true } : {}),
     }),
     instructions: (c) => githubPrEvent(c?.trigger).instructions,
     sentence: (c, where) => {
@@ -1228,6 +1229,8 @@ ${slackBotSelect(c)}
       <label>Base branch ${input("trigger.base", c.trigger.base ?? "", 'placeholder="Any branch (e.g. main)" autocomplete="off" spellcheck="false"')}</label>
       <label>Label ${input("trigger.label", c.trigger.label ?? "", 'placeholder="Any label (optional)" autocomplete="off"')}</label>
       ${c.trigger.on === "merged" ? "" : check("trigger.drafts", !!c.trigger.drafts, "Include draft pull requests")}
+      ${check("trigger.forks", !!c.trigger.forks, "Include pull requests from forks")}
+      <p class="hint">Off by default so pull requests from outside forks do not run untrusted code.</p>
       <p class="hint">pinned checks GitHub every minute and starts a session when a matching pull request event happens after the workflow is saved.</p>`,
   },
   ticket: {
@@ -2405,6 +2408,7 @@ function tidyTrigger(trigger) {
     out.base = tidyTriggerName(trigger.base);
     out.label = tidyTriggerName(label);
     if (trigger.drafts && on !== "merged") out.drafts = true;
+    if (trigger.forks) out.forks = true;
   }
   if (kind === "schedule" && trigger?.schedule?.kind === "cron") {
     out.schedule = { kind: "cron", expr: trimmed(trigger.schedule.expr) };

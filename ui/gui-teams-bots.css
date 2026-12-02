@@ -130,6 +130,8 @@ button.tb-listrow { cursor: pointer; }
 .tb-pill { min-height: 34px; padding: 0 14px; border-radius: 999px; border: 1px solid rgb(var(--g-ink-rgb) / 0.14); background: transparent; cursor: pointer; }
 .tb-sub-field { display: flex; flex-direction: column; gap: 4px; max-width: 360px; margin-top: 10px; font-size: 13px; color: var(--g-side-muted); }
 .tb-sub-field input { min-height: 36px; padding: 0 12px; border-radius: 10px; border: 1px solid rgb(var(--g-ink-rgb) / 0.14); background: var(--g-input); color: var(--g-fg); font: inherit; font-size: 14px; }
+.tb-sub-check { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 13px; color: var(--g-fg); cursor: pointer; }
+.tb-sub-check input { width: 16px; height: 16px; min-height: 0; margin: 0; padding: 0; accent-color: var(--g-primary); cursor: pointer; }
 .tb-fires { margin: 10px 0 0; font-size: 13px; color: var(--g-muted); overflow-wrap: anywhere; }
 .tb-opt { min-height: 34px; padding: 0 12px; border-radius: 8px; border: 1px solid rgb(var(--g-ink-rgb) / 0.12); background: transparent; font-weight: 500; cursor: pointer; }
 .tb-moments { display: flex; flex-direction: column; gap: 12px; }

@@ -157,6 +157,7 @@ function sanitizeTrigger(raw) {
         base: privateName(raw.base),
         label: privateName(raw.label),
         ...(raw.drafts ? { drafts: true } : {}),
+        ...(raw.forks ? { forks: true } : {}),
       };
   }
 }
@@ -489,6 +490,7 @@ function expandTrigger(trigger) {
         base: clean.base,
         label: clean.label,
         ...(clean.drafts ? { drafts: true } : {}),
+        ...(clean.forks ? { forks: true } : {}),
       };
     default:
       return { kind: "manual" };
@@ -725,9 +727,16 @@ export function toTeamWizardDraft(portable, { policy = { usd: 5, minutes: 30 }, 
     steps,
     trigger,
     triggerAdjusted,
-    label: "",
+    label: trigger === "github-issue" || trigger === "github-pr" ? clean.trigger.label : "",
     channel: "",
-    ...(trigger === "github-pr" ? { prEvent: clean.trigger.on || "opened", base: "", drafts: Boolean(clean.trigger.drafts) } : {}),
+    ...(trigger === "github-pr"
+      ? {
+          prEvent: clean.trigger.on || "opened",
+          base: clean.trigger.base,
+          drafts: Boolean(clean.trigger.drafts),
+          forks: Boolean(clean.trigger.forks),
+        }
+      : {}),
     once,
     limits,
     connectorConfig,

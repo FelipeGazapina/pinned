@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
+import * as transfer from "./workflow-transfer.js";
 
 const src = readFileSync(new URL("./gui-teams-bots.js", import.meta.url), "utf8");
 const flush = async () => {
@@ -47,6 +48,7 @@ function app({ answers = {}, team = OWNER_TEAM, email = "bruno@acme.dev", pages 
     console,
     Date,
     crypto,
+    PinnedWorkflowTransfer: transfer,
     document: { body: { dataset: { page: "" } }, addEventListener: (type, fn) => (docListeners[type] = fn) },
     SHELL_PAGES: Object.fromEntries(pages.map((p) => [p, {}])),
     pageView: { addEventListener: (type, fn) => (listeners[type] = fn), querySelector: () => null },
@@ -80,6 +82,7 @@ function app({ answers = {}, team = OWNER_TEAM, email = "bruno@acme.dev", pages 
       return here(out ?? null);
     },
   };
+  context.globalThis = context;
   vm.createContext(context);
   vm.runInContext(src, context);
   const page = () => shown[shown.length - 1] ?? "";
@@ -1315,4 +1318,156 @@ test("an on bot in a team with no Claude token says it needs the AI account", as
   const a = app({ team, answers: botAnswers({ bots: [bot({ on: true })] }) });
   await openBot(a);
   assert.ok(text(a.page()).includes("The team needs its Upstash key and Claude token before a bot can run."), text(a.page()));
+});
+
+test("importing a github-issue bot with a stripped label blocks Continue until a label is typed or explicitly cleared", async () => {
+  const exported = transfer.exportWorkflow({
+    name: "Issue Triager",
+    trigger: { kind: "github-issue", repo: "acme/private", label: "bug" },
+    instructions: "Triage the issue.",
+  });
+
+  // Path 1: explicitly clear the label with Match any label.
+  const a = app({ answers: wizardAnswers(saving("c-gh-clear")) });
+  await a.open("team-bot-new");
+  a.context.tbApplyImported(exported);
+  assert.equal(a.read("tbWiz.label"), null);
+  assert.deepEqual(a.control("next"), { disabled: true }, "Continue is blocked while imported label is null");
+  assert.ok(text(a.page()).includes("Imported workflows leave the label out. Enter a label, or click Match any label."));
+  assert.deepEqual(a.control("clear-label"), { disabled: false });
+  assert.ok(!a.page().includes('value="null"'), "input renders empty string, not null");
+  await a.click("next");
+  assert.equal(a.read("tbWiz.step"), 2, "clicking next while blocked does not advance");
+
+  await a.click("clear-label");
+  assert.equal(a.read("tbWiz.label"), "");
+  assert.deepEqual(a.control("next"), { disabled: false });
+  assert.equal(a.control("clear-label"), null);
+  await a.click("next");
+  await a.click("next");
+  await a.click("project", { key: "github.com/acme/site" });
+  a.frames.length = 0;
+  await a.click("next");
+  assert.deepEqual(a.frames.find((f) => f.op === "save_bot").connector.trigger, { kind: "github-issue", repo: "acme/site", label: "" });
+
+  // Path 2: typing a label unblocks Continue without clicking clear-label.
+  const b = app({ answers: wizardAnswers(saving("c-gh-typed")) });
+  await b.open("team-bot-new");
+  b.context.tbApplyImported(exported);
+  assert.deepEqual(b.control("next"), { disabled: true });
+  await b.input("label", "  triage  ");
+  assert.equal(b.read("tbWiz.label"), "  triage  ");
+  assert.equal(b.read("tbWizReady()"), true);
+  await b.click("next");
+  assert.equal(b.read("tbWiz.step"), 3);
+  await b.click("next");
+  await b.click("project", { key: "github.com/acme/site" });
+  b.frames.length = 0;
+  await b.click("next");
+  assert.deepEqual(b.frames.find((f) => f.op === "save_bot").connector.trigger, { kind: "github-issue", repo: "acme/site", label: "triage" });
+
+  // Unfiltered import (label: "") is immediately ready to continue.
+  const unfiltered = transfer.exportWorkflow({
+    name: "Any Issue",
+    trigger: { kind: "github-issue", repo: "acme/private", label: "" },
+    instructions: "Read every new issue.",
+  });
+  const c = app({ answers: wizardAnswers(saving()) });
+  await c.open("team-bot-new");
+  c.context.tbApplyImported(unfiltered);
+  assert.equal(c.read("tbWiz.label"), "");
+  assert.deepEqual(c.control("next"), { disabled: false });
+  assert.equal(c.control("clear-label"), null);
+});
+
+test("importing a github-pr bot blocks Continue until base and label are resolved, shows checked drafts/forks, and saves both", async () => {
+  const exported = transfer.exportWorkflow({
+    name: "PR Guard",
+    trigger: { kind: "github-pr", repo: "acme/private", on: "checks-failed", base: "main", label: "ci", drafts: true, forks: true },
+    instructions: "Fix the failing CI.",
+  });
+
+  const a = app({ answers: wizardAnswers(saving("c-pr-imp")) });
+  await a.open("team-bot-new");
+  a.context.tbApplyImported(exported);
+  assert.equal(a.read("tbWiz.base"), null);
+  assert.equal(a.read("tbWiz.label"), null);
+  assert.equal(a.read("tbWiz.drafts"), true);
+  assert.equal(a.read("tbWiz.forks"), true);
+  assert.deepEqual(a.control("next"), { disabled: true });
+  assert.ok(text(a.page()).includes("Imported workflows leave the base branch out. Enter a branch, or click Match any branch."));
+  assert.ok(text(a.page()).includes("Imported workflows leave the label out. Enter a label, or click Match any label."));
+  assert.deepEqual(a.control("clear-base"), { disabled: false });
+  assert.deepEqual(a.control("clear-label"), { disabled: false });
+  assert.match(a.page(), /<input id="tb-drafts-in" type="checkbox" data-tb="drafts" checked>/);
+  assert.match(a.page(), /<input id="tb-forks-in" type="checkbox" data-tb="forks" checked>/);
+
+  // Resolving only base still blocks Continue until label is also resolved.
+  await a.click("clear-base");
+  assert.equal(a.read("tbWiz.base"), "");
+  assert.equal(a.control("clear-base"), null);
+  assert.deepEqual(a.control("next"), { disabled: true }, "still blocked while label is null");
+
+  await a.input("label", "needs-fix");
+  assert.equal(a.read("tbWizReady()"), true);
+  await a.click("next");
+  assert.equal(a.read("tbWiz.step"), 3);
+  await a.click("next");
+  await a.click("project", { key: "github.com/acme/site" });
+  a.frames.length = 0;
+  await a.click("next");
+  const saved = a.frames.find((f) => f.op === "save_bot");
+  assert.deepEqual(saved.connector.trigger, {
+    kind: "github-pr",
+    repo: "acme/site",
+    on: "checks-failed",
+    base: "",
+    label: "needs-fix",
+    drafts: true,
+    forks: true,
+  });
+  assert.deepEqual(saved.connector.graph.nodes[0].watch, saved.connector.trigger);
+});
+
+test("fresh github-pr bot defaults drafts and forks off, toggles both, and clears drafts on merged while keeping forks", async () => {
+  const a = app({ answers: wizardAnswers(saving("c-pr-fresh")) });
+  await a.open("team-bot-new");
+  await a.click("idea", { idea: "review" });
+  await a.click("next");
+  await a.click("trigger", { kind: "github-pr" });
+  assert.equal(a.read("tbWiz.drafts"), false);
+  assert.equal(a.read("tbWiz.forks"), false);
+  assert.match(a.page(), /<input id="tb-drafts-in" type="checkbox" data-tb="drafts">/);
+  assert.match(a.page(), /<input id="tb-forks-in" type="checkbox" data-tb="forks">/);
+  assert.ok(text(a.page()).includes("Include draft pull requests"));
+  assert.ok(text(a.page()).includes("Include pull requests from forks"));
+
+  // Saving fresh defaults omits both drafts and forks.
+  const freshConnector = a.read(`tbConnector({ name: "PR", steps: ["Review"], repo: "github.com/acme/site", trigger: tbWiz })`);
+  assert.deepEqual(freshConnector.trigger, { kind: "github-pr", repo: "acme/site", on: "opened", base: "", label: "" });
+  assert.equal("drafts" in freshConnector.trigger, false);
+  assert.equal("forks" in freshConnector.trigger, false);
+
+  // Toggling drafts and forks on, then switching prEvent to merged clears drafts and hides its checkbox while keeping forks.
+  await a.click("drafts");
+  await a.click("forks");
+  assert.equal(a.read("tbWiz.drafts"), true);
+  assert.equal(a.read("tbWiz.forks"), true);
+  assert.match(a.page(), /<input id="tb-drafts-in" type="checkbox" data-tb="drafts" checked>/);
+  assert.match(a.page(), /<input id="tb-forks-in" type="checkbox" data-tb="forks" checked>/);
+
+  await a.input("prEvent", "merged");
+  assert.equal(a.read("tbWiz.prEvent"), "merged");
+  assert.equal(a.read("tbWiz.drafts"), false);
+  assert.equal(a.read("tbWiz.forks"), true);
+  assert.doesNotMatch(a.page(), /id="tb-drafts-in"/);
+  assert.match(a.page(), /<input id="tb-forks-in" type="checkbox" data-tb="forks" checked>/);
+
+  await a.click("next");
+  await a.click("next");
+  await a.click("project", { key: "github.com/acme/site" });
+  a.frames.length = 0;
+  await a.click("next");
+  const saved = a.frames.find((f) => f.op === "save_bot");
+  assert.deepEqual(saved.connector.trigger, { kind: "github-pr", repo: "acme/site", on: "merged", base: "", label: "", forks: true });
 });

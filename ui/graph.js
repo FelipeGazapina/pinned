@@ -476,6 +476,7 @@ export function watchOf(trigger) {
       base: triggerNameOf(trigger.base),
       label: triggerNameOf(trigger.label),
       ...(trigger.drafts ? { drafts: true } : {}),
+      ...(trigger.forks ? { forks: true } : {}),
     };
   }
   return { kind: "called" };
@@ -501,6 +502,7 @@ export function triggerFromWatch(watch) {
       base: triggerNameOf(watch.base),
       label: triggerNameOf(watch.label),
       ...(watch.drafts ? { drafts: true } : {}),
+      ...(watch.forks ? { forks: true } : {}),
     };
   }
   return { kind: "called" };

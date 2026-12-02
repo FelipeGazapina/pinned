@@ -170,6 +170,13 @@ const TB_TEXT = {
     prEventField: "Pull request event",
     githubBaseField: "Base branch",
     githubBasePlaceholder: "Any branch (e.g. main)",
+    githubDraftsField: "Include draft pull requests",
+    githubForksField: "Include pull requests from forks",
+    githubForksHint: "Off by default so pull requests from outside forks do not run untrusted code.",
+    importedLabelNote: "Imported workflows leave the label out. Enter a label, or click Match any label.",
+    clearLabelBtn: "Match any label",
+    importedBaseNote: "Imported workflows leave the base branch out. Enter a branch, or click Match any branch.",
+    clearBaseBtn: "Match any branch",
     labelField: "Linear label",
     labelPlaceholder: "E.g. bot-review",
     githubLabelField: "GitHub label",
@@ -423,33 +430,42 @@ const tbPromptOf = (steps) => steps.map((s, i) => `${i + 1}. ${s.trim()}`).join(
 
 /** The trigger a bot made here has, as the hub's `Trigger` reads it: Run now only, a Linear label, a GitHub issue or pull request, or a mention in a Slack channel.
  * A routing trigger (`slack-message`, which sorts every message) is never offered: the hub refuses it on a team. */
-function tbTrigger({ trigger = "manual", label = "", channel = "", repo = "", prEvent = "opened", base = "", drafts = false } = {}) {
-  if (trigger === "linear-label") return { kind: "linear-label", label: String(label).trim() };
-  if (trigger === "github-issue") return { kind: "github-issue", repo: String(repo).trim(), label: String(label).trim() };
+function tbTrigger({ trigger = "manual", label = "", channel = "", repo = "", prEvent = "opened", base = "", drafts = false, forks = false } = {}) {
+  if (trigger === "linear-label") return { kind: "linear-label", label: String(label ?? "").trim() };
+  if (trigger === "github-issue") return { kind: "github-issue", repo: String(repo ?? "").trim(), label: String(label ?? "").trim() };
   if (trigger === "github-pr") {
     const on = TB_TEXT.wiz.prEvents.some((x) => x.value === prEvent) ? prEvent : "opened";
     return {
       kind: "github-pr",
-      repo: String(repo).trim(),
+      repo: String(repo ?? "").trim(),
       on,
-      base: String(base).trim(),
-      label: String(label).trim(),
+      base: String(base ?? "").trim(),
+      label: String(label ?? "").trim(),
       ...(drafts && on !== "merged" ? { drafts: true } : {}),
+      ...(forks ? { forks: true } : {}),
     };
   }
-  if (trigger === "slack-mention") return { kind: "slack-mention", channel: String(channel).trim() };
+  if (trigger === "slack-mention") return { kind: "slack-mention", channel: String(channel ?? "").trim() };
   return { kind: "manual" };
 }
 /** The line that says what starts the bot, from the chosen trigger. */
 const tbFires = (s) => {
   const f = TB_TEXT.wiz.fires;
-  if (s.trigger === "linear-label") return f["linear-label"](s.label.trim());
-  if (s.trigger === "github-issue") return f["github-issue"](s.label.trim());
-  if (s.trigger === "github-pr") return f["github-pr"](s.prEvent, s.base.trim(), s.label.trim());
-  if (s.trigger === "slack-mention") return f["slack-mention"](s.channel.trim());
+  const label = (s.label ?? "").trim();
+  const base = (s.base ?? "").trim();
+  if (s.trigger === "linear-label") return f["linear-label"](label);
+  if (s.trigger === "github-issue") return f["github-issue"](label);
+  if (s.trigger === "github-pr") return f["github-pr"](s.prEvent, base, label);
+  if (s.trigger === "slack-mention") return f["slack-mention"]((s.channel ?? "").trim());
   return f.manual;
 };
-const tbTriggerOk = (s) => (s.trigger === "linear-label" ? !!s.label.trim() : s.trigger === "slack-mention" ? !!s.channel.trim() : true);
+const tbTriggerOk = (s) => {
+  if (s.trigger === "linear-label") return !!(s.label ?? "").trim();
+  if (s.trigger === "slack-mention") return !!(s.channel ?? "").trim();
+  if (s.trigger === "github-issue") return s.label !== null;
+  if (s.trigger === "github-pr") return s.label !== null && s.base !== null;
+  return true;
+};
 
 /** The workflow the hub stores for a bot made here, as `save_bot`'s `connector`: one Session step and the chosen trigger. A new one has the id made for it. */
 function tbConnector({ id = "", name, steps, repo, trigger, config = null }) {
@@ -1008,6 +1024,7 @@ function tbWizReset() {
     prEvent: "opened",
     base: "",
     drafts: false,
+    forks: false,
     label: "",
     channel: "",
     who: { before: { kind: "owner" }, doubt: { kind: "owner" }, limit: { kind: "owner" } },
@@ -1094,12 +1111,15 @@ function tbWizHtml(team) {
       <div class="tb-actions">${tbButton('data-tb="add-step"', w.addStep, "quiet")}</div>
       <div class="tb-field"><div class="tb-label" id="tb-when">${tbEsc(w.when)}</div><div class="tb-pills" role="radiogroup" aria-labelledby="tb-when">
         ${w.triggers.map((x) => `<button type="button" class="tb-pill" role="radio" data-tb="trigger" data-kind="${x.kind}" aria-checked="${s.trigger === x.kind}">${tbEsc(x.label)}</button>`).join("")}</div>
-        ${s.trigger === "linear-label" ? `<label class="tb-sub-field" for="tb-label-in"><span>${tbEsc(w.labelField)}</span><input id="tb-label-in" type="text" data-tb-input="label" value="${tbEsc(s.label)}" placeholder="${tbEsc(w.labelPlaceholder)}" autocomplete="off"></label>` : ""}
-        ${s.trigger === "github-issue" ? `<label class="tb-sub-field" for="tb-label-in"><span>${tbEsc(w.githubLabelField)}</span><input id="tb-label-in" type="text" data-tb-input="label" value="${tbEsc(s.label)}" placeholder="${tbEsc(w.githubLabelPlaceholder)}" autocomplete="off"></label>` : ""}
+        ${s.trigger === "linear-label" ? `<label class="tb-sub-field" for="tb-label-in"><span>${tbEsc(w.labelField)}</span><input id="tb-label-in" type="text" data-tb-input="label" value="${tbEsc(s.label ?? "")}" placeholder="${tbEsc(w.labelPlaceholder)}" autocomplete="off"></label>` : ""}
+        ${s.trigger === "github-issue" ? `<label class="tb-sub-field" for="tb-label-in"><span>${tbEsc(w.githubLabelField)}</span><input id="tb-label-in" type="text" data-tb-input="label" value="${tbEsc(s.label ?? "")}" placeholder="${tbEsc(w.githubLabelPlaceholder)}" autocomplete="off"></label>${s.label === null ? `<div class="tb-note" data-imported-filter="label"><span>${tbEsc(w.importedLabelNote)}</span> ${tbButton('data-tb="clear-label"', w.clearLabelBtn, "quiet")}</div>` : ""}` : ""}
         ${s.trigger === "github-pr" ? `<label class="tb-sub-field" for="tb-pr-event"><span>${tbEsc(w.prEventField)}</span><select id="tb-pr-event" data-tb-input="prEvent">${w.prEvents.map((e) => `<option value="${e.value}"${s.prEvent === e.value ? " selected" : ""}>${tbEsc(e.label)}</option>`).join("")}</select></label>
-        <label class="tb-sub-field" for="tb-base-in"><span>${tbEsc(w.githubBaseField)}</span><input id="tb-base-in" type="text" data-tb-input="base" value="${tbEsc(s.base)}" placeholder="${tbEsc(w.githubBasePlaceholder)}" autocomplete="off"></label>
-        <label class="tb-sub-field" for="tb-label-in"><span>${tbEsc(w.githubLabelField)}</span><input id="tb-label-in" type="text" data-tb-input="label" value="${tbEsc(s.label)}" placeholder="${tbEsc(w.githubPrLabelPlaceholder)}" autocomplete="off"></label>` : ""}
-        ${s.trigger === "slack-mention" ? `<label class="tb-sub-field" for="tb-channel-in"><span>${tbEsc(w.channelField)}</span><input id="tb-channel-in" type="text" data-tb-input="channel" value="${tbEsc(s.channel)}" placeholder="${tbEsc(w.channelPlaceholder)}" autocomplete="off"></label>` : ""}
+        <label class="tb-sub-field" for="tb-base-in"><span>${tbEsc(w.githubBaseField)}</span><input id="tb-base-in" type="text" data-tb-input="base" value="${tbEsc(s.base ?? "")}" placeholder="${tbEsc(w.githubBasePlaceholder)}" autocomplete="off"></label>${s.base === null ? `<div class="tb-note" data-imported-filter="base"><span>${tbEsc(w.importedBaseNote)}</span> ${tbButton('data-tb="clear-base"', w.clearBaseBtn, "quiet")}</div>` : ""}
+        <label class="tb-sub-field" for="tb-label-in"><span>${tbEsc(w.githubLabelField)}</span><input id="tb-label-in" type="text" data-tb-input="label" value="${tbEsc(s.label ?? "")}" placeholder="${tbEsc(w.githubPrLabelPlaceholder)}" autocomplete="off"></label>${s.label === null ? `<div class="tb-note" data-imported-filter="label"><span>${tbEsc(w.importedLabelNote)}</span> ${tbButton('data-tb="clear-label"', w.clearLabelBtn, "quiet")}</div>` : ""}
+        ${s.prEvent === "merged" ? "" : `<label class="tb-sub-check" for="tb-drafts-in"><input id="tb-drafts-in" type="checkbox" data-tb="drafts"${s.drafts ? " checked" : ""}><span>${tbEsc(w.githubDraftsField)}</span></label>`}
+        <label class="tb-sub-check" for="tb-forks-in"><input id="tb-forks-in" type="checkbox" data-tb="forks"${s.forks ? " checked" : ""}><span>${tbEsc(w.githubForksField)}</span></label>
+        <p class="tb-foot">${tbEsc(w.githubForksHint)}</p>` : ""}
+        ${s.trigger === "slack-mention" ? `<label class="tb-sub-field" for="tb-channel-in"><span>${tbEsc(w.channelField)}</span><input id="tb-channel-in" type="text" data-tb-input="channel" value="${tbEsc(s.channel ?? "")}" placeholder="${tbEsc(w.channelPlaceholder)}" autocomplete="off"></label>` : ""}
         <p class="tb-fires" data-fires>${tbEsc(tbFires(s))}</p>
         ${s.trigger === "slack-mention" && !team.line_held && team.credential && !team.credential.slack ? `<p class="tb-note">${tbEsc(w.slackOff)}</p>` : ""}
         ${s.trigger === "linear-label" && !team.line_held && team.credential && !team.credential.linear ? `<p class="tb-note">${tbEsc(w.linearOff)}</p>` : ""}
@@ -1170,8 +1190,9 @@ function tbApplyImported(parsed) {
     steps: draft.steps,
     trigger: draft.trigger,
     prEvent: draft.prEvent ?? "opened",
-    base: draft.base ?? "",
-    drafts: Boolean(draft.drafts),
+    base: draft.base === undefined ? "" : draft.base,
+    drafts: (draft.prEvent ?? "opened") !== "merged" && Boolean(draft.drafts),
+    forks: Boolean(draft.forks),
     label: draft.label,
     channel: draft.channel,
     once: draft.once,
@@ -1295,6 +1316,22 @@ const TB_WIZ_ACTS = {
     tbWiz.once = !tbWiz.once;
     tbWizDraw();
   },
+  drafts(b) {
+    tbWiz.drafts = typeof b?.checked === "boolean" ? b.checked : !tbWiz.drafts;
+    tbWizDraw();
+  },
+  forks(b) {
+    tbWiz.forks = typeof b?.checked === "boolean" ? b.checked : !tbWiz.forks;
+    tbWizDraw();
+  },
+  "clear-label"() {
+    tbWiz.label = "";
+    tbWizDraw();
+  },
+  "clear-base"() {
+    tbWiz.base = "";
+    tbWizDraw();
+  },
   trigger(b) {
     if (!TB_TEXT.wiz.triggers.some((x) => x.kind === b.dataset.kind)) return;
     tbWiz.trigger = b.dataset.kind;
@@ -1358,8 +1395,14 @@ if (typeof pageView !== "undefined" && pageView?.addEventListener) {
         for (const el of pageView.querySelectorAll?.('[data-tb="idea"]') ?? []) el.setAttribute("aria-pressed", "false");
       }
       tbWizSyncNext();
-    } else if (field === "label" || field === "channel" || field === "base" || field === "prEvent") {
+    } else if (field === "prEvent") {
+      tbWiz.prEvent = value;
+      if (value === "merged") tbWiz.drafts = false;
+      tbWiz.focus = "#tb-pr-event";
+      tbWizDraw();
+    } else if (field === "label" || field === "channel" || field === "base") {
       tbWiz[field] = value;
+      pageView.querySelector?.(`[data-imported-filter="${field}"]`)?.remove?.();
       const line = pageView.querySelector?.("[data-fires]");
       if (line) line.textContent = tbFires(tbWiz);
       tbWizSyncNext();
@@ -1373,10 +1416,13 @@ if (typeof pageView !== "undefined" && pageView?.addEventListener) {
   });
   pageView.addEventListener("change", (e) => {
     if (tbShown() !== "team-bot-new" || e.target?.dataset?.tbInput !== "prEvent") return;
-    tbWiz.prEvent = String(e.target.value ?? "opened");
-    const line = pageView.querySelector?.("[data-fires]");
-    if (line) line.textContent = tbFires(tbWiz);
-    tbWizSyncNext();
+    const next = String(e.target.value ?? "opened");
+    const clearingDrafts = next === "merged" && tbWiz.drafts;
+    if (tbWiz.prEvent === next && !clearingDrafts) return;
+    tbWiz.prEvent = next;
+    if (next === "merged") tbWiz.drafts = false;
+    tbWiz.focus = "#tb-pr-event";
+    tbWizDraw();
   });
 }
 /** Keeps the Continue button's enabled state in step with the typing. */

@@ -1209,7 +1209,7 @@ test("Team workspace exports bots, imports via wizard and sidebar, preserves por
   await clickTb("import");
   const githubPrFlow = exportWorkflow({
     name: "CI Fixer Bot",
-    trigger: { kind: "github-pr", repo: "acme/private", on: "checks-failed", base: "main", label: "ci" },
+    trigger: { kind: "github-pr", repo: "acme/private", on: "checks-failed", base: "main", label: "ci", drafts: true, forks: true },
     instructions: "Inspect failing CI\nPush fix",
   });
   importOpts.onImport(githubPrFlow);
@@ -1217,10 +1217,16 @@ test("Team workspace exports bots, imports via wizard and sidebar, preserves por
   assert.match(pageHtml, /CI Fixer Bot/);
   assert.doesNotMatch(pageHtml, /Trigger switched to manual/);
   assert.match(pageHtml, /<option value="checks-failed" selected>/);
+  assert.match(pageHtml, /data-tb="clear-base"/);
+  assert.match(pageHtml, /data-tb="clear-label"/);
+  await clickTb("next");
+  assert.match(pageHtml, /Step 2 of 4/, "Continue is blocked while imported base/label filters are null");
+  await clickTb("clear-base");
+  await clickTb("clear-label");
   frames.length = 0;
   for (const _ of [2, 3, 4]) await clickTb("next");
   const savedPr = frames.find((f) => f.op === "save_bot");
-  assert.deepEqual(savedPr.connector.trigger, { kind: "github-pr", repo: "acme/site", on: "checks-failed", base: "", label: "" });
+  assert.deepEqual(savedPr.connector.trigger, { kind: "github-pr", repo: "acme/site", on: "checks-failed", base: "", label: "", drafts: true, forks: true });
 });
 
 test("Team bot page disables Export when bot workflow fails to load", async () => {
@@ -1423,16 +1429,20 @@ test("exportWorkflow and parseWorkflowImport sanitize github-issue and github-pr
   const issueTeam = toTeamWizardDraft(parseWorkflowImport(issueJson));
   assert.equal(issueTeam.trigger, "github-issue");
   assert.equal(issueTeam.triggerAdjusted, false);
-  assert.equal(issueTeam.label, "");
+  assert.equal(issueTeam.label, null);
+
+  const anyIssueTeam = toTeamWizardDraft(anyIssueExport);
+  assert.equal(anyIssueTeam.trigger, "github-issue");
+  assert.equal(anyIssueTeam.label, "");
 
   const prExport = exportWorkflow({
     name: "Fix CI",
-    trigger: { kind: "github-pr", repo: "acme/private-app", on: "checks-failed", base: "release-2026", label: "hotfix", drafts: true },
+    trigger: { kind: "github-pr", repo: "acme/private-app", on: "checks-failed", base: "release-2026", label: "hotfix", drafts: true, forks: true },
   });
-  assert.deepEqual(prExport.trigger, { kind: "github-pr", on: "checks-failed", repo: null, base: null, label: null, drafts: true });
+  assert.deepEqual(prExport.trigger, { kind: "github-pr", on: "checks-failed", repo: null, base: null, label: null, drafts: true, forks: true });
   const prJson = formatWorkflowExport({
     name: "Fix CI",
-    trigger: { kind: "github-pr", repo: "acme/private-app", on: "checks-failed", base: "release-2026", label: "hotfix", drafts: true },
+    trigger: { kind: "github-pr", repo: "acme/private-app", on: "checks-failed", base: "release-2026", label: "hotfix", drafts: true, forks: true },
   });
   for (const secret of ["private-app", "release-2026", "hotfix"]) {
     assert.ok(!prJson.includes(secret), `exported JSON must not leak ${secret}`);
@@ -1440,21 +1450,33 @@ test("exportWorkflow and parseWorkflowImport sanitize github-issue and github-pr
 
   const prUnfiltered = exportWorkflow({
     name: "Review PRs",
-    trigger: { kind: "github-pr", repo: "acme/private-app", on: "opened", base: "", label: "", drafts: false },
+    trigger: { kind: "github-pr", repo: "acme/private-app", on: "opened", base: "", label: "", drafts: false, forks: false },
   });
   assert.deepEqual(prUnfiltered.trigger, { kind: "github-pr", on: "opened", repo: null, base: "", label: "" });
+  assert.equal("forks" in prUnfiltered.trigger, false);
 
   const prDraft = toPersonalDraft(parseWorkflowImport(prJson), { startingGraph: PinnedGraph.startingGraph });
-  assert.deepEqual(prDraft.trigger, { kind: "github-pr", on: "checks-failed", repo: null, base: null, label: null, drafts: true });
-  assert.deepEqual(prDraft.graph.nodes[0].watch, { kind: "github-pr", repo: null, on: "checks-failed", base: null, label: null, drafts: true });
+  assert.deepEqual(prDraft.trigger, { kind: "github-pr", on: "checks-failed", repo: null, base: null, label: null, drafts: true, forks: true });
+  assert.deepEqual(prDraft.graph.nodes[0].watch, { kind: "github-pr", repo: null, on: "checks-failed", base: null, label: null, drafts: true, forks: true });
+
+  const prUnfilteredDraft = toPersonalDraft(prUnfiltered, { startingGraph: PinnedGraph.startingGraph });
+  assert.equal("forks" in prUnfilteredDraft.trigger, false);
+  assert.equal("forks" in prUnfilteredDraft.graph.nodes[0].watch, false);
 
   const prTeam = toTeamWizardDraft(parseWorkflowImport(prJson));
   assert.equal(prTeam.trigger, "github-pr");
   assert.equal(prTeam.triggerAdjusted, false);
   assert.equal(prTeam.prEvent, "checks-failed");
-  assert.equal(prTeam.base, "");
-  assert.equal(prTeam.label, "");
+  assert.equal(prTeam.base, null);
+  assert.equal(prTeam.label, null);
   assert.equal(prTeam.drafts, true);
+  assert.equal(prTeam.forks, true);
+
+  const prUnfilteredTeam = toTeamWizardDraft(prUnfiltered);
+  assert.equal(prUnfilteredTeam.base, "");
+  assert.equal(prUnfilteredTeam.label, "");
+  assert.equal(prUnfilteredTeam.drafts, false);
+  assert.equal(prUnfilteredTeam.forks, false);
 
   assert.throws(
     () => exportWorkflow({ name: "Bad PR", trigger: { kind: "github-pr", repo: "acme/app", on: "force-pushed" } }),

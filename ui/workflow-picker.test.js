@@ -606,8 +606,21 @@ test("the picker lists the GitHub pull request workflow, swaps untouched default
   assert.deepEqual(plain(env.state().view.draft.columns), { picked: "", coding: "", review: "" });
 
   const step = env.context.__steps["github-pr-trigger"];
-  assert.match(step.fields(env.state().view.draft), /data-bind="trigger\.on"/);
-  assert.match(step.fields(env.state().view.draft), /data-bind="trigger\.drafts"/);
+  const openedFields = step.fields(env.state().view.draft);
+  assert.match(openedFields, /data-bind="trigger\.on"/);
+  assert.match(openedFields, /data-bind="trigger\.drafts"/);
+  assert.match(openedFields, /<input type="checkbox" data-bind="trigger\.forks"> Include pull requests from forks/);
+  assert.match(openedFields, /Off by default so pull requests from outside forks do not run untrusted code\./);
+  assert.equal(env.state().view.draft.trigger.forks, undefined);
+
+  // Toggling trigger.forks syncs to tidy() and graph watch, and toggling off omits it.
+  for (const fn of env.context.document.getElementById("settings-page").listeners.input ?? []) {
+    fn({ target: { dataset: { bind: "trigger.forks" }, type: "checkbox", checked: true } });
+  }
+  assert.equal(env.state().view.draft.trigger.forks, true);
+  assert.equal(env.state().view.draft.graph.nodes[0].watch.forks, true);
+  assert.equal(env.context.__tidy(env.state().view.draft).trigger.forks, true);
+  assert.match(step.fields(env.state().view.draft), /<input type="checkbox" data-bind="trigger\.forks" checked>/);
 
   // Switching trigger.on updates untouched name & instructions and syncs the watch.
   for (const fn of env.context.document.getElementById("settings-page").listeners.change ?? []) {
@@ -617,8 +630,9 @@ test("the picker lists the GitHub pull request workflow, swaps untouched default
   assert.equal(env.state().view.draft.name, "Fix failing GitHub CI");
   assert.match(env.state().view.draft.instructions, /gh pr checks/);
   assert.equal(env.state().view.draft.graph.nodes[0].watch.on, "checks-failed");
+  assert.equal(env.state().view.draft.graph.nodes[0].watch.forks, true);
 
-  // Custom name stays untouched across event changes; merged drops drafts and hides checkbox.
+  // Custom name stays untouched across event changes; merged drops drafts and hides checkbox, while keeping forks visible.
   env.state().view.draft.name = "My custom PR bot";
   env.state().view.draft.trigger.drafts = true;
   for (const fn of env.context.document.getElementById("settings-page").listeners.change ?? []) {
@@ -626,16 +640,24 @@ test("the picker lists the GitHub pull request workflow, swaps untouched default
   }
   assert.equal(env.state().view.draft.name, "My custom PR bot");
   assert.equal(env.state().view.draft.trigger.drafts, undefined);
+  assert.equal(env.state().view.draft.trigger.forks, true);
   assert.doesNotMatch(step.fields(env.state().view.draft), /data-bind="trigger\.drafts"/);
+  assert.match(step.fields(env.state().view.draft), /<input type="checkbox" data-bind="trigger\.forks" checked>/);
 
-  // Tidy trims strings, keeps drafts on non-merged events, and preserves null placeholders.
+  for (const fn of env.context.document.getElementById("settings-page").listeners.input ?? []) {
+    fn({ target: { dataset: { bind: "trigger.forks" }, type: "checkbox", checked: false } });
+  }
+  assert.equal("forks" in env.context.__tidy(env.state().view.draft).trigger, false);
+  assert.equal("forks" in env.state().view.draft.graph.nodes[0].watch, false);
+
+  // Tidy trims strings, keeps drafts and forks on non-merged events, and preserves null placeholders.
   const draft = env.state().view.draft;
-  draft.trigger = { kind: "github-pr", repo: "  acme/app  ", on: "checks-passed", base: "  main  ", label: "  ship  ", drafts: true };
+  draft.trigger = { kind: "github-pr", repo: "  acme/app  ", on: "checks-passed", base: "  main  ", label: "  ship  ", drafts: true, forks: true };
   assert.equal(step.summary(draft), "acme/app · CI passed · base main · “ship”");
   assert.deepEqual([...step.issues(draft)], []);
   const saved = env.context.__tidy(draft);
-  assert.deepEqual(plain(saved.trigger), { kind: "github-pr", on: "checks-passed", repo: "acme/app", base: "main", label: "ship", drafts: true });
-  assert.deepEqual(plain(saved.graph.nodes[0].watch), { kind: "github-pr", repo: "acme/app", on: "checks-passed", base: "main", label: "ship", drafts: true });
+  assert.deepEqual(plain(saved.trigger), { kind: "github-pr", on: "checks-passed", repo: "acme/app", base: "main", label: "ship", drafts: true, forks: true });
+  assert.deepEqual(plain(saved.graph.nodes[0].watch), { kind: "github-pr", repo: "acme/app", on: "checks-passed", base: "main", label: "ship", drafts: true, forks: true });
 
   const importedPr = { ...draft, trigger: { kind: "github-pr", on: "approved", repo: null, base: null, label: null } };
   assert.deepEqual(plain(env.context.__tidy(importedPr).trigger), { kind: "github-pr", on: "approved", repo: null, base: null, label: null });
