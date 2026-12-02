@@ -317,6 +317,10 @@ pub fn hub_rule(call: &HubCall) -> Rule {
         | HubCall::DisconnectConvex { .. }
         | HubCall::ConvexTables { .. }
         | HubCall::Convex { .. }
+        | HubCall::ConnectBunny { .. }
+        | HubCall::UpdateBunny { .. }
+        | HubCall::DisconnectBunny { .. }
+        | HubCall::Bunny { .. }
         | HubCall::SetRepoInsight { .. }
         | HubCall::GenerateWorkflow { .. }
         // A token minted on a machine, MCP servers and their secrets.
@@ -542,6 +546,10 @@ mod tests {
             json!({ "cmd": "release_workflows" }),
             json!({ "cmd": "record_global_orchestrator_save", "settings": {}, "took": [] }),
             json!({ "cmd": "global_orchestrator_save" }),
+            json!({ "cmd": "connect_bunny", "zone": "media", "region": "ny", "key": "secret" }),
+            json!({ "cmd": "update_bunny", "zone": "media", "make_default": true }),
+            json!({ "cmd": "disconnect_bunny", "zone": "media" }),
+            json!({ "cmd": "bunny", "tab": "tab-1", "ask": { "op": "offer" } }),
         ];
         for call in never {
             for role in [Role::Owner, Role::Member] {

@@ -344,6 +344,8 @@ pub struct Hub {
     pub(crate) reports: crate::reports::Reports,
     /// `hub --dev`'s time scale. Timers it shortens call `dev.scale`; `Dev::OFF` otherwise.
     pub dev: Dev,
+    /// Per-account concurrency cap for streaming Bunny Storage HTTP transfers.
+    pub(crate) bunny_concurrency: crate::bunny::Concurrency,
 }
 
 struct Unlock {
@@ -492,7 +494,7 @@ impl Hub {
         let public_url = public_url.trim_end_matches('/').to_owned();
         let boxes = Boxes::new(box_api, box_policy, &public_url);
         let reports = crate::reports::Reports::start(&db, reports).await;
-        Ok(Arc::new_cyclic(|me| Hub { me: me.clone(), db, public_url, signup, boxes, team_policy, team_join_fails: Mutex::default(), convex_http, accounts: Mutex::default(), sockets: AtomicU64::new(1), agent_locks: Mutex::default(), unlocks: Mutex::default(), going_away: tokio::sync::watch::channel(false).0, held_expired: Mutex::default(), refuse_run_saves: Arc::default(), hold_backstop: Mutex::default(), persisted: Mutex::default(), copies: copies::Copies::new(), reports, dev }))
+        Ok(Arc::new_cyclic(|me| Hub { me: me.clone(), db, public_url, signup, boxes, team_policy, team_join_fails: Mutex::default(), convex_http, accounts: Mutex::default(), sockets: AtomicU64::new(1), agent_locks: Mutex::default(), unlocks: Mutex::default(), going_away: tokio::sync::watch::channel(false).0, held_expired: Mutex::default(), refuse_run_saves: Arc::default(), hold_backstop: Mutex::default(), persisted: Mutex::default(), copies: copies::Copies::new(), reports, dev, bunny_concurrency: crate::bunny::Concurrency::default() }))
     }
 
     /// Tells every socket to close with a going away frame. The hub stops serving afterwards.
@@ -939,6 +941,25 @@ impl Hub {
         self.connectors(account).await?.convex(&*self.convex_http, machine, tab, repo, &find, ask).await
     }
 
+    /// A Bunny Storage control-plane ask (`offer`, `list`, `delete`) from the session in `tab` on `machine`.
+    pub async fn bunny_ask(&self, account: &Arc<Account>, machine: &str, tab: &str, ask: pinned_core::bunny::Ask) -> Result<Value, String> {
+        let find = |on: &str, id: &str| account.tab(on, id);
+        self.connectors(account).await?.bunny_ask(machine, tab, &find, ask).await
+    }
+
+    /// Resolves Bunny Storage access and loads the active zone's key for a streaming HTTP transfer.
+    pub async fn bunny_grant(
+        &self,
+        account: &Arc<Account>,
+        machine: &str,
+        tab: &str,
+        op: pinned_core::bunny::access::Op<'_>,
+    ) -> Result<(pinned_core::bunny::access::Grant, String, pinned_core::bunny::AccessKey), crate::bunny::GrantError> {
+        let connectors = self.connectors(account).await.map_err(crate::bunny::GrantError::Internal)?;
+        let find = |on: &str, id: &str| account.tab(on, id);
+        connectors.bunny_grant(machine, tab, &find, op).map_err(crate::bunny::GrantError::Refused)
+    }
+
     /// Answers an account-level call, from a client or (only a session's callbacks) a machine.
     pub async fn hub_call(self: &Arc<Self>, account: &Arc<Account>, call: HubCall) -> Result<Value, String> {
         let c = || self.connectors(account);
@@ -1262,6 +1283,10 @@ impl Hub {
             HubCall::DisconnectConvex { id } => (json(c().await?.disconnect_convex(&id)?), true),
             HubCall::ConvexTables { id } => (json(c().await?.convex_tables(&*self.convex_http, &id).await?), false),
             HubCall::Convex { .. } => return Err("only a session on a machine reads Convex".into()),
+            HubCall::ConnectBunny { zone, region, key, pull_url } => (json(c().await?.connect_bunny(&zone, region, &key, pull_url.as_deref()).await?), true),
+            HubCall::UpdateBunny { zone, pull_url, make_default } => (json(c().await?.update_bunny(&zone, pull_url.as_deref(), make_default)?), true),
+            HubCall::DisconnectBunny { zone } => (json(c().await?.disconnect_bunny(&zone)?), true),
+            HubCall::Bunny { .. } => return Err("only a session on a machine accesses Bunny Storage".into()),
             // A team op runs only on the app's own path, `http::client_frame`, which reads the op
             // and checks the unlock on it first; a team box's ask goes through `teams::machine_call`.
             // An agent's act, a team's own call or any other path that lands here runs none.

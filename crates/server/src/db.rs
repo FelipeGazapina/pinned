@@ -633,6 +633,14 @@ pub struct MachineRow {
     pub dedicated: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineAuth {
+    pub machine_id: Uuid,
+    pub account_id: Uuid,
+    pub team: bool,
+    pub dedicated: bool,
+}
+
 pub struct Connectors {
     pub store: Value,
     pub secrets: BTreeMap<String, String>,
@@ -1440,6 +1448,22 @@ impl Db {
             .await
             .map_err(err)?;
         Ok(row.map(|r| MachineRow { id: r.get(0), account: r.get(1), name: r.get(2), dedicated: r.get(3) }))
+    }
+
+    /// Authenticates a machine token without mutating `machines` (used by streaming HTTP transfers).
+    pub async fn machine_by_token(&self, token: &str) -> Result<Option<MachineAuth>, String> {
+        let row = self
+            .client().await?
+            .query_opt(
+                "select m.id, m.account, a.kind = 'team', exists (select 1 from boxes b where b.machine = m.id and b.account = m.account)
+                 from machines m
+                 join accounts a on a.id = m.account
+                 where m.token_hash = $1",
+                &[&hash(token)],
+            )
+            .await
+            .map_err(err)?;
+        Ok(row.map(|r| MachineAuth { machine_id: r.get(0), account_id: r.get(1), team: r.get(2), dedicated: r.get(3) }))
     }
 
     pub async fn machine_seen(&self, account: Uuid, machine: Uuid) -> Result<(), String> {
