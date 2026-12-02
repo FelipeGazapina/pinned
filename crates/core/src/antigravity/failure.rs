@@ -16,6 +16,11 @@ const ERROR_STEP: i64 = 17;
 /// The error's text leads the step, and a stack trace follows.
 const ERROR_BYTES: i64 = 16 << 10;
 
+/// Where `agy`'s own words about an error start in the last message of a turn.
+pub fn said(message: &str) -> Option<usize> {
+    if message.starts_with('⚠') { Some(0) } else { message.rfind("\n⚠").map(|at| at + 1) }
+}
+
 /// The text of the error that ends the session log `log`.
 pub fn logged(log: &Path) -> Option<String> {
     let db = rusqlite::Connection::open_with_flags(log, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
@@ -98,6 +103,12 @@ mod tests {
             assert_eq!(of(text, false, now), Failure { text: said.into(), limit, resets }, "{text}");
         }
         assert!(of("", true, now).limit, "agy refused the turn over its allowance");
+    }
+
+    #[test]
+    fn the_words_about_an_error_come_after_the_model_s() {
+        let cut = |message: &'static str| said(message).map(|at| message.split_at(at));
+        assert_eq!([cut("⚠ broke"), cut("Let me look.\n⚠ broke"), cut("\n⚠ broke"), cut("It says ⚠.")], [Some(("", "⚠ broke")), Some(("Let me look.\n", "⚠ broke")), Some(("\n", "⚠ broke")), None]);
     }
 
     #[test]

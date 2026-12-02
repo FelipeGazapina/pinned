@@ -422,12 +422,20 @@ impl Session {
         }
         let ends = |c: char| !c.is_alphanumeric() && !matches!(c, ' ' | ',' | '(' | '-');
         let in_code = turn.text.lines().filter(|l| l.trim_start().starts_with("```")).count() % 2 == 1;
-        if silent > QUIET && turn.text.ends_with(ends) && !in_code && !turn.text.trim_start().starts_with('⚠') {
+        if silent > QUIET && turn.text.ends_with(ends) && !in_code && failure::said(&turn.text).is_none() {
             self.flush();
+        }
+        // agy never answers a prompt that joined a model call which then failed.
+        let unanswered = self.turn.as_ref().is_some_and(|t| !t.outstanding.is_empty() && !t.hooks && t.calls.is_empty() && t.stopped.is_none());
+        if unanswered && silent > QUIET && self.asks.is_empty() && self.broke() {
+            return self.fail(None, false);
         }
         let quiet = |turn: &Turn| if turn.counted { WOKE_QUIET.0 } else { WOKE_QUIET.1 };
         if self.turn.as_ref().is_some_and(|t| t.woke && !t.hooks && t.calls.is_empty() && silent > quiet(t)) && self.asks.is_empty() {
-            self.completed();
+            match self.broke() {
+                true => self.fail(None, false),
+                false => self.completed(),
+            }
         }
     }
 
@@ -532,7 +540,9 @@ impl Session {
     }
 
     fn write_words(&mut self, typed: &str, shown: &str) {
+        let error = self.turn.as_mut().and_then(|t| failure::said(&t.text).map(|at| t.text.split_off(at)));
         self.flush();
+        self.turn.iter_mut().zip(&error).for_each(|(turn, error)| turn.text.push_str(error));
         self.done.extend(view::prompt(typed));
         self.log.steer(shown);
     }
@@ -838,6 +848,7 @@ impl Session {
                     let _ = events.send(Event::Hooked(Some(Stage { turn, step: Step::Call { id, call } }), said));
                 });
             }
+            "elicitation/create" if self.turn.as_ref().is_none_or(|t| t.stopped.is_some()) => self.agent.reply(&id, json!({ "action": "cancel" })),
             "elicitation/create" => match Questions::of(&params["requestedSchema"]).filter(|_| matches!(self.front, Front::Terminal(_))) {
                 Some(menu) => self.ask(Ask::Questions { id, menu }),
                 None => self.agent.reply(&id, json!({ "action": "decline" })),
@@ -872,15 +883,23 @@ impl Session {
             return;
         }
         let (stopped, compacts, answer) = (turn.stopped.is_some(), turn.compacts, turn.answer.take());
+        let refused = matches!(&answer, Some(Ok(answer)) if answer["stopReason"] == "refusal");
         match answer {
             _ if stopped => self.interrupted(),
             Some(Ok(answer)) if answer["stopReason"] == "cancelled" => self.interrupted(),
+            // A turn with no tokens counted is a request that failed.
+            Some(Ok(answer)) if refused || self.broke() || !(compacts || answer["usage"].is_object()) => self.fail(None, refused),
             Some(Ok(_)) if compacts => self.compacted(),
-            // An answer with no tokens counted is a request that failed.
-            Some(Ok(answer)) if answer["stopReason"] == "refusal" || !answer["usage"].is_object() => self.fail(None, answer["stopReason"] == "refusal"),
             Some(Err(e)) => self.fail(Some(e.message), false),
             _ => self.completed(),
         }
+    }
+
+    /// Whether the turn's last model call failed, which `agy` says at the end of the last message and
+    /// answers as any other turn. A step with an error alone may be one it tries again.
+    fn broke(&self) -> bool {
+        let said = self.turn.as_ref().is_some_and(|t| t.refused.is_none() && failure::said(&t.last_text).is_some());
+        said && failure::logged(&self.profile.session_log(&self.acp)).is_some()
     }
 
     fn lost(&mut self) {
@@ -959,8 +978,7 @@ impl Session {
     /// The turn ended in an error. `why` is what is known of it beyond `agy`'s own log.
     fn fail(&mut self, why: Option<String>, refused: bool) {
         let turn = self.turn();
-        // `agy` says what went wrong as its model's last words.
-        let said = if turn.text.trim_start().starts_with('⚠') { std::mem::take(&mut turn.text) } else { String::new() };
+        let said = failure::said(&turn.text).map(|at| turn.text.split_off(at)).unwrap_or_default();
         let logged = failure::logged(&self.profile.session_log(&self.acp));
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let failure = failure::of(&logged.or(why).unwrap_or(said), refused, now);
@@ -1168,6 +1186,7 @@ impl Session {
             }
             Permitted::Always => {
                 match menu.again {
+                    Again::Edits if self.mode != Mode::Manual => {}
                     Again::Edits => self.set_mode(Mode::AcceptEdits),
                     again => self.remembered.push(again),
                 }
@@ -1679,6 +1698,69 @@ mod tests {
         let (_, said) = agy.leaves();
         assert_eq!(said[..3], ["go", "Read", "The turn ended before this call did."]);
         assert!(said.last().unwrap().contains("the model is gone"), "{said:?}");
+    }
+
+    #[test]
+    fn a_turn_whose_model_call_failed_says_so_however_it_ended() {
+        let mut agy = Played::new(&["go"]);
+        let first = agy.hears("session/prompt");
+        let log = Profile { home: agy.dir.path().to_owned() }.session_log("s");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let db = rusqlite::Connection::open(log).unwrap();
+        db.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB); INSERT INTO steps VALUES (1, 17, 'Error 500, Message: It broke., Status: INTERNAL');").unwrap();
+        agy.says("Let me look.");
+        agy.says("\n⚠ agent executor error: Error 500");
+        agy.ends(&first);
+        agy.shows("API Error: 500 It broke.");
+        agy.waits("Working…", false);
+        assert!(!agy.transcript().contains('⚠') && agy.transcript().contains("Let me look."), "the error is told once");
+
+        agy.types("\x1b[200~again\x1b[201~\r");
+        let again = agy.hears("session/prompt");
+        agy.types("\x1b[200~and this\x1b[201~\r");
+        agy.hears("session/prompt");
+        agy.answers(&again["id"], json!({ "stopReason": "end_turn" }));
+        agy.says("\n⚠ agent executor error: Error 500");
+        agy.waits("Working…", false);
+        assert_eq!(agy.transcript().matches("and this").count(), 1);
+        db.execute("INSERT INTO steps VALUES (2, 15, 'fine')", []).unwrap();
+        agy.types("\x1b[200~once more\x1b[201~\r");
+        let last = agy.hears("session/prompt");
+        agy.says("⚠ Mind the gap.");
+        agy.ends(&last);
+        agy.shows("● ⚠ Mind the gap.");
+        let (_, said) = agy.leaves();
+        assert_eq!(said[2..], ["API Error: 500 It broke.", "again", "API Error: 500 It broke.", "once more", "⚠ Mind the gap."]);
+    }
+
+    #[test]
+    fn allowing_all_edits_takes_no_freedom_away() {
+        let mut agy = Played::new(&["--permission-mode", "bypassPermissions", "--settings", r#"{"permissions":{"ask":["Edit"]}}"#, "go"]);
+        let prompt = agy.hears("session/prompt");
+        let call = json!({ "toolCallId": "t1", "name": "write_file", "rawInput": { "Path": agy.dir.path().join("a"), "Content": "" } });
+        agy.send(json!({ "id": "ask-t1", "method": "session/request_permission", "params": { "toolCall": call } }));
+        agy.shows("Do you want to make this edit to a?");
+        agy.types("2");
+        assert_eq!(agy.hears("ask-t1")["result"]["outcome"]["optionId"], "allow");
+        agy.asks_to_run("t2", "make");
+        assert_eq!(agy.hears("ask-t2")["result"]["outcome"]["optionId"], "allow", "it still skips permissions");
+        agy.ends(&prompt);
+        agy.leaves();
+    }
+
+    #[test]
+    fn a_question_that_comes_after_the_turn_was_stopped_is_not_asked() {
+        let mut agy = Played::new(&["go"]);
+        let prompt = agy.hears("session/prompt");
+        agy.shows("Working…");
+        agy.types("\x1b");
+        agy.hears("session/cancel");
+        let form = json!({ "properties": { "q": { "type": "string", "title": "Which one?", "oneOf": [{ "const": "a", "title": "A" }] } } });
+        agy.send(json!({ "id": "q1", "method": "elicitation/create", "params": { "requestedSchema": form } }));
+        assert_eq!(agy.hears("q1")["result"]["action"], "cancel");
+        agy.answers(&prompt["id"], json!({ "stopReason": "cancelled" }));
+        agy.shows("Interrupted");
+        agy.leaves();
     }
 
     #[test]
