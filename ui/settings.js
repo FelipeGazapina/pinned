@@ -174,6 +174,17 @@ const TRIGGERS = {
     sentence: (c, where) =>
       `When a new error shows up in PostHog, ${who(c)} judges it${where}${c.team.trim() ? ` and files a ticket in ${c.team.trim()} when it is worth one` : ""}.`,
   },
+  manual: {
+    text: "Only when you run it",
+    pitch: "Runs only when you click Run now.",
+    step: "manual-trigger",
+    steps: () => [["agent", "run now"]],
+    subject: "run",
+    name: "Manual workflow",
+    trigger: () => ({ kind: "manual" }),
+    instructions: () => "",
+    sentence: (c, where) => `Runs only when you click Run now; ${who(c)} runs it${where}.`,
+  },
 };
 const orList = (names) => new Intl.ListFormat("en", { type: "disjunction" }).format(names);
 
@@ -993,6 +1004,17 @@ ${slackBotSelect(c)}
         }</p>`;
     },
   },
+  "manual-trigger": {
+    tone: "called",
+    icon: "▶",
+    app: "Workflow",
+    title: "Run manually",
+    trigger: true,
+    summary: () => "Only when you click Run now",
+    issues: () => [],
+    fields: (c) => `${kindHtml(c)}
+      <p class="hint">This workflow does not watch any integration. Start it whenever you want with Run now.</p>`,
+  },
   "observability-trigger": {
     tone: "posthog",
     icon: "◆",
@@ -1326,13 +1348,17 @@ function connectorsHtml() {
   const intro = `<h2>Workflows</h2>
     <p class="hint">A workflow watches a connector and opens a Claude Code tab on its own when something happens, so the agent starts before you ask.</p>
     ${workflowNotice()}`;
-  if (!settings.linear && !hasSlack() && !settings.posthog) {
+  if (!settings.linear && !hasSlack() && !settings.posthog && !settings.connectors.length) {
     return `${intro}<div class="card"><p>Connect Linear, Slack or PostHog first.</p>
-      <div class="actions"><button class="primary" data-action="go-integrations">Go to Connectors</button></div></div>`;
+      <div class="actions"><button class="primary" data-action="go-integrations">Go to Connectors</button>
+      <button class="secondary" data-action="import-connector">Import workflow</button></div></div>`;
   }
   return `${intro}
     ${settings.connectors.map(cardHtml).join("")}
-    <button class="new-card" data-action="new-connector">＋ New workflow</button>
+    <div class="workflow-list-actions">
+      <button class="new-card" data-action="new-connector">＋ New workflow</button>
+      <button class="new-card import-card" data-action="import-connector">Import workflow</button>
+    </div>
     <p class="hint${checkedStale() ? " stale" : ""}" id="checked">${esc(checkedText())}</p>`;
 }
 
@@ -1345,6 +1371,7 @@ function cardHtml(c, i) {
       <b>${esc(c.name)}</b>
       <span class="hint">${esc(sentence(c))}</span>
     </button>
+    <button class="secondary export-flow" data-action="export-connector" title="Export basic workflow configuration">Export</button>
     ${run.button}
     ${switchHtml('data-toggle="enabled"', c.enabled)}
     ${run.outcome}
@@ -1420,6 +1447,7 @@ function workflowEditorHtml() {
       <button class="secondary" data-action="close-editor" title="Back to workflows">←</button>
       ${input("name", c.name, 'class="title" placeholder="Workflow name"')}
       ${switchHtml('data-bind="enabled"', c.enabled)}
+      <button class="secondary" data-action="export-connector" title="Export basic workflow configuration">Export</button>
       ${c.id ? `<button class="secondary danger" data-action="delete-connector">Delete</button>` : ""}
       <button class="primary" id="save-connector" data-action="save-connector" title="Save (⌘S)"></button>
     </div>
@@ -1455,6 +1483,7 @@ const WATCH_STEP = {
   "slack-message": "message-trigger",
   called: "called-trigger",
   observability: "observability-trigger",
+  manual: "manual-trigger",
 };
 const LINEAR_TRIGGER = new Set(["linear-label", "linear-status", "linear-assigned"]);
 
@@ -2156,6 +2185,10 @@ function tidyTrigger(trigger) {
   if (label !== undefined) out.label = trimmed(label);
   if (channel !== undefined) out.channel = trimmed(channel);
   if (kind === "slack-message" && apps) out.apps = true;
+  if (kind === "schedule" && trigger?.schedule?.kind === "cron") {
+    out.schedule = { kind: "cron", expr: trimmed(trigger.schedule.expr) };
+    out.tz = trimmed(trigger.tz);
+  }
   if (kind === "observability") {
     out.source = { kind: trigger.source?.kind ?? "posthog" };
     // With a choice of projects, the default is saved by its id, so removing it never moves the workflow.
@@ -2521,6 +2554,26 @@ const actions = {
   "new-connector"() {
     view = { name: "pick" };
     redraw();
+  },
+  "export-connector"(button) {
+    const card = button?.closest?.(".flow-card");
+    const connector = card ? settings.connectors[Number(card.dataset.index)] : view.name === "edit" ? view.draft : null;
+    if (!connector || typeof downloadWorkflowExport !== "function") return;
+    downloadWorkflowExport(connector);
+  },
+  "import-connector"() {
+    if (typeof openWorkflowImportDialog !== "function") return;
+    openWorkflowImportDialog({
+      target: "personal",
+      onImport(parsed) {
+        const api = globalThis.PinnedWorkflowTransfer;
+        if (!api) return;
+        const draft = api.toPersonalDraft(parsed, { startingGraph: graphApi()?.startingGraph });
+        edit(-1, draft);
+        view.original = "";
+        redraw();
+      },
+    });
   },
   "connect-for-trigger"(button) {
     pendingWorkflow = { kind: button.dataset.kind };
