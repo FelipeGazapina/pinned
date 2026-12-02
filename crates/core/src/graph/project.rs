@@ -33,6 +33,7 @@ pub fn project(graph: &Graph) -> Projected {
         Watch::LinearAssigned { to, scope, by } => Trigger::LinearAssigned { to: to.clone(), scope: scope.clone(), by: by.clone() },
         Watch::Schedule { schedule, tz } => Trigger::Schedule { schedule: schedule.clone(), tz: tz.clone() },
         Watch::Observability { source } => Trigger::Observability { source: source.clone() },
+        Watch::GithubIssue { repo, label } => Trigger::GithubIssue { repo: repo.clone(), label: label.clone() },
         Watch::SlackMessage { channel, apps } => Trigger::SlackMessage { channel: channel.clone(), decide: decide.clone().unwrap_or_else(empty_decide), apps: *apps },
     };
     Projected { ask: asks.first().map(|node| ask_of(graph, node)), decide, trigger }
