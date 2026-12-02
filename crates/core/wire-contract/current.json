@@ -8611,6 +8611,13 @@
                 "type": "string",
                 "default": ""
               },
+              "triggerSince": {
+                "description": "Per-trigger watermarks for multi-trigger graphs, keyed by trigger `NodeId`.",
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -9367,7 +9374,7 @@
             ]
           },
           "Graph": {
-            "description": "Invariants, checked by `Graph::validate` at save:\n- exactly one node is a trigger, and no edge enters it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
+            "description": "Invariants, checked by `Graph::validate` at save:\n- at least one node is a trigger, and no edge enters any trigger;\n- every `join` node has at least two distinct eligible triggers wired into it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
             "type": "object",
             "properties": {
               "nodes": {
@@ -9440,6 +9447,20 @@
                 "required": [
                   "type",
                   "watch"
+                ]
+              },
+              {
+                "description": "Waits for every trigger wired into it to match before starting downstream steps.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "join"
+                  }
+                },
+                "$ref": "#/$defs/Join",
+                "required": [
+                  "type"
                 ]
               },
               {
@@ -9910,6 +9931,57 @@
                   "source"
                 ]
               }
+            ]
+          },
+          "JoinMatch": {
+            "oneOf": [
+              {
+                "description": "All-Linear fan-in evaluates sibling Linear triggers against the issue's live snapshot;\nmixed with Linear correlates by issue identifier within `window_minutes`;\nmixed without Linear correlates any arrival per trigger within `window_minutes`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "auto"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Correlates any arrival per trigger within `window_minutes`, even when Linear is involved.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "any-in-window"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
+          "Join": {
+            "type": "object",
+            "properties": {
+              "matchBy": {
+                "$ref": "#/$defs/JoinMatch",
+                "default": {
+                  "kind": "auto"
+                }
+              },
+              "windowMinutes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 60
+              }
+            },
+            "required": [
+              "matchBy",
+              "windowMinutes"
             ]
           },
           "Question2": {
@@ -14774,6 +14846,12 @@
             "properties": {
               "since": {
                 "type": "string"
+              },
+              "trigger_since": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
               },
               "handled": {
                 "type": "array",
@@ -23381,6 +23459,13 @@
                 "type": "string",
                 "default": ""
               },
+              "triggerSince": {
+                "description": "Per-trigger watermarks for multi-trigger graphs, keyed by trigger `NodeId`.",
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -24105,7 +24190,7 @@
             ]
           },
           "Graph": {
-            "description": "Invariants, checked by `Graph::validate` at save:\n- exactly one node is a trigger, and no edge enters it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
+            "description": "Invariants, checked by `Graph::validate` at save:\n- at least one node is a trigger, and no edge enters any trigger;\n- every `join` node has at least two distinct eligible triggers wired into it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
             "type": "object",
             "properties": {
               "nodes": {
@@ -24177,6 +24262,20 @@
                 "required": [
                   "type",
                   "watch"
+                ]
+              },
+              {
+                "description": "Waits for every trigger wired into it to match before starting downstream steps.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "join"
+                  }
+                },
+                "$ref": "#/$defs/Join",
+                "required": [
+                  "type"
                 ]
               },
               {
@@ -24629,6 +24728,53 @@
                 ]
               }
             ]
+          },
+          "JoinMatch": {
+            "oneOf": [
+              {
+                "description": "All-Linear fan-in evaluates sibling Linear triggers against the issue's live snapshot;\nmixed with Linear correlates by issue identifier within `window_minutes`;\nmixed without Linear correlates any arrival per trigger within `window_minutes`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "auto"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Correlates any arrival per trigger within `window_minutes`, even when Linear is involved.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "any-in-window"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
+          "Join": {
+            "type": "object",
+            "properties": {
+              "matchBy": {
+                "$ref": "#/$defs/JoinMatch",
+                "default": {
+                  "kind": "auto"
+                }
+              },
+              "windowMinutes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 60
+              }
+            }
           },
           "Question2": {
             "type": "object",
@@ -29285,6 +29431,12 @@
             "properties": {
               "since": {
                 "type": "string"
+              },
+              "trigger_since": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
               },
               "handled": {
                 "type": "array",
@@ -34209,6 +34361,13 @@
                 "type": "string",
                 "default": ""
               },
+              "triggerSince": {
+                "description": "Per-trigger watermarks for multi-trigger graphs, keyed by trigger `NodeId`.",
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -34974,7 +35133,7 @@
             ]
           },
           "Graph": {
-            "description": "Invariants, checked by `Graph::validate` at save:\n- exactly one node is a trigger, and no edge enters it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
+            "description": "Invariants, checked by `Graph::validate` at save:\n- at least one node is a trigger, and no edge enters any trigger;\n- every `join` node has at least two distinct eligible triggers wired into it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
             "type": "object",
             "properties": {
               "nodes": {
@@ -35047,6 +35206,20 @@
                 "required": [
                   "type",
                   "watch"
+                ]
+              },
+              {
+                "description": "Waits for every trigger wired into it to match before starting downstream steps.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "join"
+                  }
+                },
+                "$ref": "#/$defs/Join",
+                "required": [
+                  "type"
                 ]
               },
               {
@@ -35517,6 +35690,57 @@
                   "source"
                 ]
               }
+            ]
+          },
+          "JoinMatch": {
+            "oneOf": [
+              {
+                "description": "All-Linear fan-in evaluates sibling Linear triggers against the issue's live snapshot;\nmixed with Linear correlates by issue identifier within `window_minutes`;\nmixed without Linear correlates any arrival per trigger within `window_minutes`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "auto"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Correlates any arrival per trigger within `window_minutes`, even when Linear is involved.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "any-in-window"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
+          "Join": {
+            "type": "object",
+            "properties": {
+              "matchBy": {
+                "$ref": "#/$defs/JoinMatch",
+                "default": {
+                  "kind": "auto"
+                }
+              },
+              "windowMinutes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 60
+              }
+            },
+            "required": [
+              "matchBy",
+              "windowMinutes"
             ]
           },
           "Question2": {
@@ -41062,6 +41286,12 @@
               "since": {
                 "type": "string"
               },
+              "trigger_since": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
               "handled": {
                 "type": "array",
                 "uniqueItems": true,
@@ -45831,6 +46061,13 @@
                 "type": "string",
                 "default": ""
               },
+              "triggerSince": {
+                "description": "Per-trigger watermarks for multi-trigger graphs, keyed by trigger `NodeId`.",
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -46564,7 +46801,7 @@
             ]
           },
           "Graph": {
-            "description": "Invariants, checked by `Graph::validate` at save:\n- exactly one node is a trigger, and no edge enters it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
+            "description": "Invariants, checked by `Graph::validate` at save:\n- at least one node is a trigger, and no edge enters any trigger;\n- every `join` node has at least two distinct eligible triggers wired into it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
             "type": "object",
             "properties": {
               "nodes": {
@@ -46636,6 +46873,20 @@
                 "required": [
                   "type",
                   "watch"
+                ]
+              },
+              {
+                "description": "Waits for every trigger wired into it to match before starting downstream steps.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "join"
+                  }
+                },
+                "$ref": "#/$defs/Join",
+                "required": [
+                  "type"
                 ]
               },
               {
@@ -47088,6 +47339,53 @@
                 ]
               }
             ]
+          },
+          "JoinMatch": {
+            "oneOf": [
+              {
+                "description": "All-Linear fan-in evaluates sibling Linear triggers against the issue's live snapshot;\nmixed with Linear correlates by issue identifier within `window_minutes`;\nmixed without Linear correlates any arrival per trigger within `window_minutes`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "auto"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Correlates any arrival per trigger within `window_minutes`, even when Linear is involved.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "any-in-window"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
+          "Join": {
+            "type": "object",
+            "properties": {
+              "matchBy": {
+                "$ref": "#/$defs/JoinMatch",
+                "default": {
+                  "kind": "auto"
+                }
+              },
+              "windowMinutes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 60
+              }
+            }
           },
           "Question2": {
             "type": "object",
@@ -52413,6 +52711,12 @@
               "since": {
                 "type": "string"
               },
+              "trigger_since": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
               "handled": {
                 "type": "array",
                 "uniqueItems": true,
@@ -54447,6 +54751,13 @@
             "type": "string",
             "default": ""
           },
+          "triggerSince": {
+            "description": "Per-trigger watermarks for multi-trigger graphs, keyed by trigger `NodeId`.",
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
           "handled": {
             "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
             "type": "array",
@@ -55212,7 +55523,7 @@
             ]
           },
           "Graph": {
-            "description": "Invariants, checked by `Graph::validate` at save:\n- exactly one node is a trigger, and no edge enters it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
+            "description": "Invariants, checked by `Graph::validate` at save:\n- at least one node is a trigger, and no edge enters any trigger;\n- every `join` node has at least two distinct eligible triggers wired into it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
             "type": "object",
             "properties": {
               "nodes": {
@@ -55285,6 +55596,20 @@
                 "required": [
                   "type",
                   "watch"
+                ]
+              },
+              {
+                "description": "Waits for every trigger wired into it to match before starting downstream steps.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "join"
+                  }
+                },
+                "$ref": "#/$defs/Join",
+                "required": [
+                  "type"
                 ]
               },
               {
@@ -55757,6 +56082,57 @@
               }
             ]
           },
+          "JoinMatch": {
+            "oneOf": [
+              {
+                "description": "All-Linear fan-in evaluates sibling Linear triggers against the issue's live snapshot;\nmixed with Linear correlates by issue identifier within `window_minutes`;\nmixed without Linear correlates any arrival per trigger within `window_minutes`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "auto"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Correlates any arrival per trigger within `window_minutes`, even when Linear is involved.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "any-in-window"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
+          "Join": {
+            "type": "object",
+            "properties": {
+              "matchBy": {
+                "$ref": "#/$defs/JoinMatch",
+                "default": {
+                  "kind": "auto"
+                }
+              },
+              "windowMinutes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 60
+              }
+            },
+            "required": [
+              "matchBy",
+              "windowMinutes"
+            ]
+          },
           "Question2": {
             "type": "object",
             "properties": {
@@ -56122,6 +56498,13 @@
             "description": "Only issues created after this instant (RFC 3339) trigger, so saving a connector\ndoesn't start sessions for the backlog. Slack connectors move it forward on every check.",
             "type": "string",
             "default": ""
+          },
+          "triggerSince": {
+            "description": "Per-trigger watermarks for multi-trigger graphs, keyed by trigger `NodeId`.",
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
           },
           "handled": {
             "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
@@ -56856,7 +57239,7 @@
             ]
           },
           "Graph": {
-            "description": "Invariants, checked by `Graph::validate` at save:\n- exactly one node is a trigger, and no edge enters it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
+            "description": "Invariants, checked by `Graph::validate` at save:\n- at least one node is a trigger, and no edge enters any trigger;\n- every `join` node has at least two distinct eligible triggers wired into it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
             "type": "object",
             "properties": {
               "nodes": {
@@ -56928,6 +57311,20 @@
                 "required": [
                   "type",
                   "watch"
+                ]
+              },
+              {
+                "description": "Waits for every trigger wired into it to match before starting downstream steps.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "join"
+                  }
+                },
+                "$ref": "#/$defs/Join",
+                "required": [
+                  "type"
                 ]
               },
               {
@@ -57380,6 +57777,53 @@
                 ]
               }
             ]
+          },
+          "JoinMatch": {
+            "oneOf": [
+              {
+                "description": "All-Linear fan-in evaluates sibling Linear triggers against the issue's live snapshot;\nmixed with Linear correlates by issue identifier within `window_minutes`;\nmixed without Linear correlates any arrival per trigger within `window_minutes`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "auto"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Correlates any arrival per trigger within `window_minutes`, even when Linear is involved.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "any-in-window"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
+          "Join": {
+            "type": "object",
+            "properties": {
+              "matchBy": {
+                "$ref": "#/$defs/JoinMatch",
+                "default": {
+                  "kind": "auto"
+                }
+              },
+              "windowMinutes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 60
+              }
+            }
           },
           "Question2": {
             "type": "object",
@@ -64847,6 +65291,13 @@
                 "type": "string",
                 "default": ""
               },
+              "triggerSince": {
+                "description": "Per-trigger watermarks for multi-trigger graphs, keyed by trigger `NodeId`.",
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -65612,7 +66063,7 @@
             ]
           },
           "Graph": {
-            "description": "Invariants, checked by `Graph::validate` at save:\n- exactly one node is a trigger, and no edge enters it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
+            "description": "Invariants, checked by `Graph::validate` at save:\n- at least one node is a trigger, and no edge enters any trigger;\n- every `join` node has at least two distinct eligible triggers wired into it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
             "type": "object",
             "properties": {
               "nodes": {
@@ -65685,6 +66136,20 @@
                 "required": [
                   "type",
                   "watch"
+                ]
+              },
+              {
+                "description": "Waits for every trigger wired into it to match before starting downstream steps.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "join"
+                  }
+                },
+                "$ref": "#/$defs/Join",
+                "required": [
+                  "type"
                 ]
               },
               {
@@ -66155,6 +66620,57 @@
                   "source"
                 ]
               }
+            ]
+          },
+          "JoinMatch": {
+            "oneOf": [
+              {
+                "description": "All-Linear fan-in evaluates sibling Linear triggers against the issue's live snapshot;\nmixed with Linear correlates by issue identifier within `window_minutes`;\nmixed without Linear correlates any arrival per trigger within `window_minutes`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "auto"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Correlates any arrival per trigger within `window_minutes`, even when Linear is involved.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "any-in-window"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
+          "Join": {
+            "type": "object",
+            "properties": {
+              "matchBy": {
+                "$ref": "#/$defs/JoinMatch",
+                "default": {
+                  "kind": "auto"
+                }
+              },
+              "windowMinutes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 60
+              }
+            },
+            "required": [
+              "matchBy",
+              "windowMinutes"
             ]
           },
           "Question2": {
@@ -67672,6 +68188,13 @@
                 "type": "string",
                 "default": ""
               },
+              "triggerSince": {
+                "description": "Per-trigger watermarks for multi-trigger graphs, keyed by trigger `NodeId`.",
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -68405,7 +68928,7 @@
             ]
           },
           "Graph": {
-            "description": "Invariants, checked by `Graph::validate` at save:\n- exactly one node is a trigger, and no edge enters it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
+            "description": "Invariants, checked by `Graph::validate` at save:\n- at least one node is a trigger, and no edge enters any trigger;\n- every `join` node has at least two distinct eligible triggers wired into it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
             "type": "object",
             "properties": {
               "nodes": {
@@ -68477,6 +69000,20 @@
                 "required": [
                   "type",
                   "watch"
+                ]
+              },
+              {
+                "description": "Waits for every trigger wired into it to match before starting downstream steps.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "join"
+                  }
+                },
+                "$ref": "#/$defs/Join",
+                "required": [
+                  "type"
                 ]
               },
               {
@@ -68929,6 +69466,53 @@
                 ]
               }
             ]
+          },
+          "JoinMatch": {
+            "oneOf": [
+              {
+                "description": "All-Linear fan-in evaluates sibling Linear triggers against the issue's live snapshot;\nmixed with Linear correlates by issue identifier within `window_minutes`;\nmixed without Linear correlates any arrival per trigger within `window_minutes`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "auto"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Correlates any arrival per trigger within `window_minutes`, even when Linear is involved.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "any-in-window"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
+          "Join": {
+            "type": "object",
+            "properties": {
+              "matchBy": {
+                "$ref": "#/$defs/JoinMatch",
+                "default": {
+                  "kind": "auto"
+                }
+              },
+              "windowMinutes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 60
+              }
+            }
           },
           "Question2": {
             "type": "object",
@@ -70462,13 +71046,38 @@
             "items": {
               "type": "string"
             }
+          },
+          "users": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/LinearUser"
+            },
+            "default": []
           }
         },
         "required": [
           "labels",
           "columns",
-          "teams"
-        ]
+          "teams",
+          "users"
+        ],
+        "$defs": {
+          "LinearUser": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "name"
+            ]
+          }
+        }
       },
       "accept": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -70492,13 +71101,37 @@
             "items": {
               "type": "string"
             }
+          },
+          "users": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/LinearUser"
+            },
+            "default": []
           }
         },
         "required": [
           "labels",
           "columns",
           "teams"
-        ]
+        ],
+        "$defs": {
+          "LinearUser": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "name"
+            ]
+          }
+        }
       }
     },
     "SyncChanges": {
@@ -77919,6 +78552,13 @@
                 "type": "string",
                 "default": ""
               },
+              "triggerSince": {
+                "description": "Per-trigger watermarks for multi-trigger graphs, keyed by trigger `NodeId`.",
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -78684,7 +79324,7 @@
             ]
           },
           "Graph": {
-            "description": "Invariants, checked by `Graph::validate` at save:\n- exactly one node is a trigger, and no edge enters it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
+            "description": "Invariants, checked by `Graph::validate` at save:\n- at least one node is a trigger, and no edge enters any trigger;\n- every `join` node has at least two distinct eligible triggers wired into it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
             "type": "object",
             "properties": {
               "nodes": {
@@ -78757,6 +79397,20 @@
                 "required": [
                   "type",
                   "watch"
+                ]
+              },
+              {
+                "description": "Waits for every trigger wired into it to match before starting downstream steps.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "join"
+                  }
+                },
+                "$ref": "#/$defs/Join",
+                "required": [
+                  "type"
                 ]
               },
               {
@@ -79227,6 +79881,57 @@
                   "source"
                 ]
               }
+            ]
+          },
+          "JoinMatch": {
+            "oneOf": [
+              {
+                "description": "All-Linear fan-in evaluates sibling Linear triggers against the issue's live snapshot;\nmixed with Linear correlates by issue identifier within `window_minutes`;\nmixed without Linear correlates any arrival per trigger within `window_minutes`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "auto"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Correlates any arrival per trigger within `window_minutes`, even when Linear is involved.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "any-in-window"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
+          "Join": {
+            "type": "object",
+            "properties": {
+              "matchBy": {
+                "$ref": "#/$defs/JoinMatch",
+                "default": {
+                  "kind": "auto"
+                }
+              },
+              "windowMinutes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 60
+              }
+            },
+            "required": [
+              "matchBy",
+              "windowMinutes"
             ]
           },
           "Question2": {
@@ -83311,6 +84016,13 @@
                 "type": "string",
                 "default": ""
               },
+              "triggerSince": {
+                "description": "Per-trigger watermarks for multi-trigger graphs, keyed by trigger `NodeId`.",
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -84044,7 +84756,7 @@
             ]
           },
           "Graph": {
-            "description": "Invariants, checked by `Graph::validate` at save:\n- exactly one node is a trigger, and no edge enters it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
+            "description": "Invariants, checked by `Graph::validate` at save:\n- at least one node is a trigger, and no edge enters any trigger;\n- every `join` node has at least two distinct eligible triggers wired into it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
             "type": "object",
             "properties": {
               "nodes": {
@@ -84116,6 +84828,20 @@
                 "required": [
                   "type",
                   "watch"
+                ]
+              },
+              {
+                "description": "Waits for every trigger wired into it to match before starting downstream steps.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "join"
+                  }
+                },
+                "$ref": "#/$defs/Join",
+                "required": [
+                  "type"
                 ]
               },
               {
@@ -84568,6 +85294,53 @@
                 ]
               }
             ]
+          },
+          "JoinMatch": {
+            "oneOf": [
+              {
+                "description": "All-Linear fan-in evaluates sibling Linear triggers against the issue's live snapshot;\nmixed with Linear correlates by issue identifier within `window_minutes`;\nmixed without Linear correlates any arrival per trigger within `window_minutes`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "auto"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Correlates any arrival per trigger within `window_minutes`, even when Linear is involved.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "any-in-window"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
+          "Join": {
+            "type": "object",
+            "properties": {
+              "matchBy": {
+                "$ref": "#/$defs/JoinMatch",
+                "default": {
+                  "kind": "auto"
+                }
+              },
+              "windowMinutes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 60
+              }
+            }
           },
           "Question2": {
             "type": "object",

@@ -17,6 +17,22 @@ pub struct Account {
     pub organization: String,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, schemars::JsonSchema)]
+pub struct LinearUser {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct IssueSnapshot {
+    pub state: Option<String>,
+    pub assignee: Option<Person>,
+    pub labels: Vec<String>,
+    pub team_key: String,
+    pub team_name: String,
+    pub project: Option<String>,
+}
+
 #[derive(Deserialize, Debug, PartialEq)]
 pub struct Issue {
     pub id: String,
@@ -24,6 +40,10 @@ pub struct Issue {
     pub title: String,
     pub description: Option<String>,
     pub url: String,
+    #[serde(default)]
+    pub snapshot: IssueSnapshot,
+    #[serde(default)]
+    pub history_id: Option<String>,
 }
 
 /// One open issue's identity, for the decision model that decides whether a report already
@@ -151,6 +171,24 @@ pub async fn team_names(key: &str) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
+/// Active users in the Linear workspace, sorted case-insensitively by name and deduped by id.
+pub async fn users(key: &str) -> Result<Vec<LinearUser>, String> {
+    let data = query(key, "{ users(first: 250, filter: { active: { eq: true } }) { nodes { id name } } }", json!({})).await?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut users: Vec<LinearUser> = nodes(&data["users"])
+        .filter_map(|n| {
+            let id = n["id"].as_str()?.trim();
+            let name = n["name"].as_str()?.trim();
+            if id.is_empty() || !seen.insert(id.to_owned()) {
+                return None;
+            }
+            Some(LinearUser { id: id.to_owned(), name: name.to_owned() })
+        })
+        .collect();
+    users.sort_unstable_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.id.cmp(&b.id)));
+    Ok(users)
+}
+
 fn nodes(connection: &Value) -> impl Iterator<Item = &Value> {
     connection["nodes"].as_array().into_iter().flatten()
 }
@@ -240,12 +278,23 @@ pub async fn issue(key: &str, id: &str) -> Result<Issue, String> {
 /// The issues in `data` that were created after `since`, or had `label` added after it.
 fn labeled(data: &Value, label: &str, since: &str) -> Result<Vec<Issue>, String> {
     let since = DateTime::parse_from_rfc3339(since).map_err(|e| format!("bad time {since:?}: {e}"))?;
-    let after = |v: &Value| v.as_str().and_then(|t| DateTime::parse_from_rfc3339(t).ok()).is_some_and(|t| t > since);
+    let parse_time = |v: &Value| v.as_str().and_then(|t| DateTime::parse_from_rfc3339(t).ok());
+    let after = |v: &Value| parse_time(v).is_some_and(|t| t > since);
     let adds_label = |h: &Value| h["addedLabels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(label)));
-    nodes(&data["issues"])
-        .filter(|i| after(&i["createdAt"]) || nodes(&i["history"]).any(|h| after(&h["createdAt"]) && adds_label(h)))
-        .map(|i| serde_json::from_value(i.clone()).map_err(|e| format!("Linear sent a bad issue: {e}")))
-        .collect()
+    let mut out = Vec::new();
+    for i in nodes(&data["issues"]) {
+        let added = nodes(&i["history"])
+            .filter(|h| after(&h["createdAt"]) && adds_label(h))
+            .max_by_key(|h| parse_time(&h["createdAt"]));
+        if !after(&i["createdAt"]) && added.is_none() {
+            continue;
+        }
+        let mut issue: Issue = serde_json::from_value(i.clone()).map_err(|e| format!("Linear sent a bad issue: {e}"))?;
+        issue.snapshot = snapshot_of(i);
+        issue.history_id = added.and_then(|h| h["id"].as_str()).filter(|id| !id.is_empty()).map(str::to_owned);
+        out.push(issue);
+    }
+    Ok(out)
 }
 
 /// Issues carrying `label` that were created after `since` (RFC 3339), or that had `label` added
@@ -255,7 +304,15 @@ pub async fn labeled_issues(key: &str, label: &str, since: &str) -> Result<Vec<I
         key,
         "query($label: String!, $since: DateTimeOrDuration!) {
            issues(first: 50, orderBy: updatedAt, filter: { updatedAt: { gt: $since }, labels: { some: { name: { eqIgnoreCase: $label } } } }) {
-             nodes { id identifier title description url createdAt history(first: 50) { nodes { createdAt addedLabels { name } } } }
+             nodes {
+               id identifier title description url createdAt
+               state { name }
+               assignee { id name }
+               labels(first: 50) { nodes { name } }
+               team { key name }
+               project { name }
+               history(first: 50) { nodes { id createdAt addedLabels { name } } }
+             }
            }
          }",
         json!({ "label": label, "since": since }),
@@ -300,7 +357,7 @@ pub async fn open_issues(key: &str, team: &str) -> Result<Vec<OpenIssue>, String
 }
 
 /// A person in Linear: who made a change, or who an issue is assigned to.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Person {
     pub id: String,
     pub name: String,
@@ -334,6 +391,7 @@ pub struct Change {
     pub team_key: String,
     pub team_name: String,
     pub project: Option<String>,
+    pub snapshot: IssueSnapshot,
 }
 
 /// Which issues a read covers: a team and a project, each by name or key. Empty means any.
@@ -367,6 +425,7 @@ fn changes_query(page: usize) -> String {
         "query($filter: IssueFilter, $before: String) {{
   issues(last: {page}, before: $before, orderBy: updatedAt, filter: $filter) {{
     nodes {{ id identifier title description url updatedAt team {{ key name }} project {{ name }}
+      state {{ name }} assignee {{ id name }} labels(first: 50) {{ nodes {{ name }} }}
       history(first: 20) {{ nodes {{ id createdAt actor {{ id name }} fromState {{ name }} toState {{ name }}
         fromAssignee {{ id name }} toAssignee {{ id name }} }} }} }}
     pageInfo {{ endCursor }}
@@ -458,6 +517,25 @@ fn text(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().to_owned()
 }
 
+fn snapshot_of(issue: &Value) -> IssueSnapshot {
+    let state = issue["state"]["name"].as_str().map(str::to_owned);
+    let assignee = (!issue["assignee"].is_null()).then(|| Person {
+        id: text(&issue["assignee"], "id"),
+        name: text(&issue["assignee"], "name"),
+    });
+    let labels = nodes(&issue["labels"])
+        .filter_map(|l| l["name"].as_str().map(str::to_owned))
+        .collect();
+    IssueSnapshot {
+        state,
+        assignee,
+        labels,
+        team_key: text(&issue["team"], "key"),
+        team_name: text(&issue["team"], "name"),
+        project: issue["project"]["name"].as_str().map(str::to_owned),
+    }
+}
+
 /// The changes in the issues of `data` made after `since`: each history entry that moves the status or
 /// changes the assignee, an unassign included. An entry that does both gives a status change and an assignee change.
 fn changes_in(data: &Value, since: &str) -> Result<Vec<Change>, String> {
@@ -466,6 +544,7 @@ fn changes_in(data: &Value, since: &str) -> Result<Vec<Change>, String> {
     let name = |v: &Value| v["name"].as_str().map(str::to_owned);
     let mut changes = Vec::new();
     for issue in nodes(&data["issues"]) {
+        let snapshot = snapshot_of(issue);
         for entry in nodes(&issue["history"]) {
             let after = entry["createdAt"].as_str().and_then(|t| DateTime::parse_from_rfc3339(t).ok()).is_some_and(|t| t > since);
             if !after {
@@ -489,6 +568,7 @@ fn changes_in(data: &Value, since: &str) -> Result<Vec<Change>, String> {
                 team_key: text(&issue["team"], "key"),
                 team_name: text(&issue["team"], "name"),
                 project: issue["project"]["name"].as_str().map(str::to_owned),
+                snapshot: snapshot.clone(),
             };
             if !entry["fromState"].is_null() || !entry["toState"].is_null() {
                 changes.push(Change { from_state: name(&entry["fromState"]), to_state: name(&entry["toState"]), ..base.clone() });
@@ -605,6 +685,8 @@ mod tests {
                 title: "Export 500s".into(),
                 description: Some("From Slack".into()),
                 url: "https://linear.app/x/issue/ENG-12".into(),
+                snapshot: IssueSnapshot::default(),
+                history_id: None,
             })
         );
         assert_eq!(created(&json!({ "issueCreate": { "success": false } })), Err("Linear refused to create the issue".into()));
@@ -640,7 +722,15 @@ mod tests {
         assert_eq!(found.iter().map(|i| i.identifier.as_str()).collect::<Vec<_>>(), ["NEW-1", "OLD-1"]);
         assert_eq!(
             found[1],
-            Issue { id: "OLD-1".into(), identifier: "OLD-1".into(), title: "t".into(), description: None, url: "u".into() }
+            Issue {
+                id: "OLD-1".into(),
+                identifier: "OLD-1".into(),
+                title: "t".into(),
+                description: None,
+                url: "u".into(),
+                snapshot: IssueSnapshot::default(),
+                history_id: None,
+            }
         );
     }
 
@@ -747,6 +837,14 @@ mod tests {
             team_key: "ENG".into(),
             team_name: "Engineering".into(),
             project: Some("Exports".into()),
+            snapshot: IssueSnapshot {
+                state: None,
+                assignee: None,
+                labels: Vec::new(),
+                team_key: "ENG".into(),
+                team_name: "Engineering".into(),
+                project: Some("Exports".into()),
+            },
         }
     }
 
@@ -934,6 +1032,14 @@ mod tests {
             team_key: "ENG".into(),
             team_name: "Engineering".into(),
             project: None,
+            snapshot: IssueSnapshot {
+                state: None,
+                assignee: None,
+                labels: Vec::new(),
+                team_key: "ENG".into(),
+                team_name: "Engineering".into(),
+                project: None,
+            },
         }
     }
 
@@ -1223,5 +1329,94 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 1, "a second call with the same key is answered from memory");
         assert_eq!(block_on(viewer_id("lin-viewer-other")), Ok("u-viewer".into()));
         assert_eq!(seen.lock().unwrap().len(), 2, "a new key is read");
+    }
+
+    #[test]
+    fn users_returns_active_users_sorted_and_deduped() {
+        let _api = crate::slack::lock_api();
+        let _restore = RestoreLinear;
+        let (root, seen) = stand_in(|_| {
+            (
+                200,
+                json!({ "data": { "users": { "nodes": [
+                    { "id": "u-2", "name": "Carlos" },
+                    { "id": "u-1", "name": "ana" },
+                    { "id": "u-2", "name": "Carlos duplicate" },
+                    { "id": "u-3", "name": "Bruno" },
+                ] } } }).to_string(),
+            )
+        });
+        set_api(Some(root));
+        let found = block_on(users("lin-users")).unwrap();
+        assert_eq!(
+            found,
+            vec![
+                LinearUser { id: "u-1".into(), name: "ana".into() },
+                LinearUser { id: "u-3".into(), name: "Bruno".into() },
+                LinearUser { id: "u-2".into(), name: "Carlos".into() },
+            ]
+        );
+        let q = seen.lock().unwrap()[0]["query"].as_str().unwrap().to_owned();
+        assert!(q.contains("active: { eq: true }"), "{q}");
+    }
+
+    #[test]
+    fn labeled_and_changes_populate_issue_snapshot_and_history_id() {
+        let labeled_data = json!({ "issues": { "nodes": [{
+            "id": "i-1", "identifier": "ENG-42", "title": "Fix bug", "description": null, "url": "https://linear.app/x/issue/ENG-42",
+            "createdAt": "2026-10-08T10:00:00.000Z",
+            "state": { "name": "In Progress" },
+            "assignee": { "id": "u-ana", "name": "Ana Souza" },
+            "labels": { "nodes": [{ "name": "Bug" }, { "name": "urgent" }] },
+            "team": { "key": "ENG", "name": "Engineering" },
+            "project": { "name": "Core" },
+            "history": { "nodes": [
+                { "id": "h-old", "createdAt": "2026-10-22T10:00:00.000Z", "addedLabels": [{ "name": "urgent" }] },
+                { "id": "h-new", "createdAt": "2026-10-22T12:00:00.000Z", "addedLabels": [{ "name": "URGENT" }] },
+            ] },
+        }] } });
+        let found = labeled(&labeled_data, "urgent", "2026-10-21T00:00:00Z").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].history_id.as_deref(), Some("h-new"));
+        assert_eq!(
+            found[0].snapshot,
+            IssueSnapshot {
+                state: Some("In Progress".into()),
+                assignee: Some(person("u-ana", "Ana Souza")),
+                labels: vec!["Bug".into(), "urgent".into()],
+                team_key: "ENG".into(),
+                team_name: "Engineering".into(),
+                project: Some("Core".into()),
+            }
+        );
+
+        let changes_data = json!({ "issues": { "nodes": [{
+            "id": "i-1", "identifier": "ENG-42", "title": "Fix bug", "description": null, "url": "u",
+            "updatedAt": "2026-11-10T10:00:00.000Z",
+            "state": { "name": "Ready" },
+            "assignee": { "id": "u-ana", "name": "Ana Souza" },
+            "labels": { "nodes": [{ "name": "urgent" }] },
+            "team": { "key": "ENG", "name": "Engineering" },
+            "project": { "name": "Core" },
+            "history": { "nodes": [{
+                "id": "h-1", "createdAt": "2026-11-10T10:00:00.000Z",
+                "actor": { "id": "u-ana", "name": "Ana Souza" },
+                "fromState": { "name": "Todo" }, "toState": { "name": "Ready" },
+                "fromAssignee": null, "toAssignee": null,
+            }] },
+        }] } });
+        let changed = changes_in(&changes_data, SINCE).unwrap();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(
+            changed[0].snapshot,
+            IssueSnapshot {
+                state: Some("Ready".into()),
+                assignee: Some(person("u-ana", "Ana Souza")),
+                labels: vec!["urgent".into()],
+                team_key: "ENG".into(),
+                team_name: "Engineering".into(),
+                project: Some("Core".into()),
+            }
+        );
     }
 }

@@ -210,6 +210,8 @@ pub struct Progress {
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct WorkflowProgress {
     pub since: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trigger_since: BTreeMap<String, String>,
     pub handled: BTreeSet<String>,
     pub created: BTreeMap<String, Filed>,
     pub followed: BTreeMap<String, Followed>,
@@ -263,6 +265,12 @@ impl Progress {
 impl WorkflowProgress {
     fn join(&mut self, other: &WorkflowProgress) {
         self.since = later_since(&self.since, &other.since);
+        for (node, since) in &other.trigger_since {
+            self.trigger_since
+                .entry(node.clone())
+                .and_modify(|ours| *ours = later_since(ours, since))
+                .or_insert_with(|| since.clone());
+        }
         self.handled.extend(other.handled.iter().cloned());
         for (key, filed) in &other.created {
             self.created.entry(key.clone()).and_modify(|ours| *ours = earlier_filed(ours, filed)).or_insert_with(|| filed.clone());

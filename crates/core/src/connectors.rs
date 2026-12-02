@@ -261,7 +261,7 @@ impl Trigger {
 }
 
 /// A name with its accents and case dropped, so `Concluído`, `concluido` and `CONCLUÍDO` compare equal.
-fn fold(s: &str) -> String {
+pub(crate) fn fold(s: &str) -> String {
     s.trim().nfd().filter(|c| !is_combining_mark(*c)).collect::<String>().to_lowercase()
 }
 
@@ -477,6 +477,9 @@ pub struct Connector {
     /// doesn't start sessions for the backlog. Slack connectors move it forward on every check.
     #[serde(default)]
     pub since: String,
+    /// Per-trigger watermarks for multi-trigger graphs, keyed by trigger `NodeId`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trigger_since: BTreeMap<String, String>,
     /// Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.
     #[serde(default)]
     pub handled: Vec<String>,
@@ -588,10 +591,10 @@ fn run_graph(connector: &Connector) -> Graph {
 fn settle_graph(store: &Store, connector: &mut Connector, graph: Option<Graph>) {
     if let Some(graph) = graph {
         refresh_legacy(connector, &graph);
-        connector.graph = (graph != migrate(connector)).then_some(graph);
+        connector.graph = (graph.is_multi_trigger() || graph != migrate(connector)).then_some(graph);
     } else if let Some(existing) = store.connectors.iter().find(|existing| existing.id == connector.id && !connector.id.is_empty()) {
         if let Some(stored) = existing.graph.clone() {
-            if stored == migrate(existing) {
+            if !stored.is_multi_trigger() && stored == migrate(existing) {
                 connector.graph = None;
             } else {
                 refresh_legacy(connector, &stored);
@@ -1634,7 +1637,15 @@ impl Store {
                 continue;
             }
             let change = &fire.change;
-            let issue = linear::Issue { id: change.issue_id.clone(), identifier: change.identifier.clone(), title: change.title.clone(), description: change.description.clone(), url: change.url.clone() };
+            let issue = linear::Issue {
+                id: change.issue_id.clone(),
+                identifier: change.identifier.clone(),
+                title: change.title.clone(),
+                description: change.description.clone(),
+                url: change.url.clone(),
+                snapshot: change.snapshot.clone(),
+                history_id: Some(change.history_id.clone()),
+            };
             work.push((issue_run_for(c, &issue, Some(&issue_change(change)), exe, false), fire.carried()));
         }
         (starts, work, unstarted)
@@ -1991,6 +2002,19 @@ pub enum TriggerInput {
         last_seen: String,
         url: String,
     },
+    /// Several triggers joined together by a `NodeKind::Join` node.
+    Joined {
+        primary: Box<TriggerInput>,
+        triggers: Vec<JoinedTrigger>,
+    },
+}
+
+/// One trigger arrival that participated in a `TriggerInput::Joined` run.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct JoinedTrigger {
+    pub node_id: String,
+    pub node_name: String,
+    pub input: TriggerInput,
 }
 
 /// What a Linear change trigger saw happen to its issue. Every name in it is written in Linear.
@@ -2439,6 +2463,8 @@ pub struct Suggestions {
     labels: Vec<String>,
     columns: Vec<String>,
     teams: Vec<String>,
+    #[serde(default)]
+    pub users: Vec<linear::LinearUser>,
 }
 
 pub trait Storage: Send + Sync {
@@ -4725,6 +4751,7 @@ fn trigger_source(input: &TriggerInput) -> &'static str {
         TriggerInput::Issue { .. } => "a Linear issue",
         TriggerInput::Slack { .. } => crate::untrusted::SLACK_THREAD,
         TriggerInput::Observed { .. } => crate::untrusted::POSTHOG_ERROR,
+        TriggerInput::Joined { primary, .. } => trigger_source(primary),
     }
 }
 
@@ -4732,7 +4759,12 @@ fn trigger_source(input: &TriggerInput) -> &'static str {
 /// where `framed` (`Connectors::framed`), and for a Linear change trigger and an observed error
 /// on a person's account too.
 fn frames(framed: bool, input: &TriggerInput) -> bool {
-    framed || matches!(input, TriggerInput::Issue { change: Some(_), .. } | TriggerInput::Observed { .. })
+    match input {
+        TriggerInput::Joined { primary, triggers } => {
+            frames(framed, primary) || triggers.iter().any(|t| frames(framed, &t.input))
+        }
+        _ => framed || matches!(input, TriggerInput::Issue { change: Some(_), .. } | TriggerInput::Observed { .. }),
+    }
 }
 
 /// The line that says what a change trigger saw: `Moved from Backlog to Ready to Dev by Ana.`,
@@ -4774,15 +4806,40 @@ fn trigger_text(input: &TriggerInput) -> String {
             "{title}\n\n{}\n\nSeen {occurrences} times, first {first_seen}, last {last_seen}.\n{url}",
             description.as_deref().unwrap_or("(no description)")
         ),
+        TriggerInput::Joined { primary, triggers } => {
+            if triggers.is_empty() {
+                trigger_text(primary)
+            } else {
+                triggers
+                    .iter()
+                    .map(|t| {
+                        let heading = if t.node_name.trim().is_empty() { t.node_id.as_str() } else { t.node_name.as_str() };
+                        format!("## {heading}\n{}", trigger_text(&t.input))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            }
+        }
     }
 }
 
 /// The text of the message that started a Slack run: the mention inside a thread that was
 /// already there, else the top-level message. Empty for an issue trigger.
 fn trigger_mention(input: &TriggerInput) -> String {
-    let TriggerInput::Slack { posts, thread, request, .. } = input else { return String::new() };
-    let ts = request.as_deref().unwrap_or(thread);
-    posts.iter().find(|post| post.ts == ts).or_else(|| posts.first()).map(|post| post.text.clone()).unwrap_or_default()
+    match input {
+        TriggerInput::Slack { posts, thread, request, .. } => {
+            let ts = request.as_deref().unwrap_or(thread);
+            posts.iter().find(|post| post.ts == ts).or_else(|| posts.first()).map(|post| post.text.clone()).unwrap_or_default()
+        }
+        TriggerInput::Joined { primary, triggers } => {
+            let found = trigger_mention(primary);
+            if !found.is_empty() {
+                return found;
+            }
+            triggers.iter().map(|t| trigger_mention(&t.input)).find(|m| !m.is_empty()).unwrap_or_default()
+        }
+        _ => String::new(),
+    }
 }
 
 /// Whether a machine refused a run only because Keep memory free holds its memory back.
@@ -4839,14 +4896,23 @@ fn split_at_request<'a>(posts: &'a [TriggerPost], request: Option<&str>) -> (&'a
 
 /// The thread a classify reads as context only, for a run a mention started inside it.
 fn thread_context(trigger: &TriggerInput) -> Option<String> {
-    let TriggerInput::Slack { posts, request, .. } = trigger else { return None };
-    let (earlier, _) = split_at_request(posts, request.as_deref());
-    (!earlier.is_empty()).then(|| post_lines(earlier))
+    match trigger {
+        TriggerInput::Slack { posts, request, .. } => {
+            let (earlier, _) = split_at_request(posts, request.as_deref());
+            (!earlier.is_empty()).then(|| post_lines(earlier))
+        }
+        TriggerInput::Joined { primary, triggers } => {
+            thread_context(primary).or_else(|| triggers.iter().find_map(|t| thread_context(&t.input)))
+        }
+        _ => None,
+    }
 }
 
 fn set_note(trigger: &mut TriggerInput, note: String) {
-    if let TriggerInput::Slack { note: slot, .. } = trigger {
-        *slot = Some(note);
+    match trigger {
+        TriggerInput::Slack { note: slot, .. } => *slot = Some(note),
+        TriggerInput::Joined { primary, .. } => set_note(primary, note),
+        _ => {}
     }
 }
 
@@ -4882,7 +4948,11 @@ fn render_for(text: &str, run: &runner::Run, framed: bool) -> String {
         };
         trigger.insert("text".into(), outside(trigger_text(&input)).into());
         trigger.insert("mention".into(), outside(trigger_mention(&input)).into());
-        match input.clone() {
+        let primary = match &input {
+            TriggerInput::Joined { primary, .. } => primary.as_ref(),
+            other => other,
+        };
+        match primary.clone() {
             TriggerInput::Issue { identifier, title, url, change, .. } => {
                 trigger.insert("identifier".into(), identifier.into());
                 trigger.insert("title".into(), outside(title).into());
@@ -4902,6 +4972,7 @@ fn render_for(text: &str, run: &runner::Run, framed: bool) -> String {
                 trigger.insert("title".into(), outside(title).into());
                 trigger.insert("url".into(), outside(url).into());
             }
+            TriggerInput::Joined { .. } => {}
         }
     }
     let mut answers = serde_json::Map::new();
@@ -4995,7 +5066,9 @@ fn decide_state(trigger: &TriggerInput, framed: bool) -> Value {
             let message = posts.first().map(|post| post.text.as_str()).unwrap_or("");
             json!({ "channel": format!("#{}", outside(channel_name)), "author": outside(author), "message": outside(message) })
         }
-        TriggerInput::Issue { .. } | TriggerInput::Observed { .. } => json!({ "message": outside(&trigger_text(trigger)) }),
+        TriggerInput::Issue { .. } | TriggerInput::Observed { .. } | TriggerInput::Joined { .. } => {
+            json!({ "message": outside(&trigger_text(trigger)) })
+        }
     }
 }
 
@@ -5189,7 +5262,9 @@ fn run_opening(run: &runner::Run, owner: &Connector, prompt: &str, seeded: bool,
     let history = seeded.then(|| runner::history(run));
     let mut opened = graph_opening(owner, &trigger, &direct_answers(run, library), &talk, history.as_deref(), exe, framed)?;
     let names = library.get(&run.connector).map(issue_vars).unwrap_or_default();
-    if matches!(trigger, TriggerInput::Slack { .. }) && !names.is_empty() {
+    let is_slack = matches!(trigger, TriggerInput::Slack { .. })
+        || matches!(&trigger, TriggerInput::Joined { primary, .. } if matches!(primary.as_ref(), TriggerInput::Slack { .. }));
+    if is_slack && !names.is_empty() {
         if let Some(prompt) = opened.args.last_mut() {
             prompt.push_str(&run_set_line(&names, exe));
         }
@@ -5234,7 +5309,15 @@ pub fn graph_opening(owner: &Connector, trigger: &TriggerInput, answers: &[Class
     let framed = frames(framed, trigger);
     let mut opened = match trigger {
         TriggerInput::Issue { id, identifier, title, description, url, change } => {
-            let issue = linear::Issue { id: id.clone(), identifier: identifier.clone(), title: title.clone(), description: description.clone(), url: url.clone() };
+            let issue = linear::Issue {
+                id: id.clone(),
+                identifier: identifier.clone(),
+                title: title.clone(),
+                description: description.clone(),
+                url: url.clone(),
+                snapshot: linear::IssueSnapshot::default(),
+                history_id: None,
+            };
             issue_run_for(owner, &issue, change.as_ref(), exe, framed)
         }
         TriggerInput::Slack { channel, channel_name, thread, posts, note, mentioned, .. } => {
@@ -5244,6 +5327,45 @@ pub fn graph_opening(owner: &Connector, trigger: &TriggerInput, answers: &[Class
             opened
         }
         TriggerInput::Observed { project, id, .. } => observed_opening(owner, project, id, &pinned_lines::guard(&trigger_text(trigger)), exe),
+        TriggerInput::Joined { primary, triggers } => {
+            let mut opened = match primary.as_ref() {
+                TriggerInput::Issue { id, identifier, title, description, url, change } => {
+                    let issue = linear::Issue {
+                        id: id.clone(),
+                        identifier: identifier.clone(),
+                        title: title.clone(),
+                        description: description.clone(),
+                        url: url.clone(),
+                        snapshot: linear::IssueSnapshot::default(),
+                        history_id: None,
+                    };
+                    issue_run_for(owner, &issue, change.as_ref(), exe, framed)
+                }
+                TriggerInput::Slack { channel, channel_name, thread, posts, note, mentioned, .. } => {
+                    let posts: Vec<slack::Post> = posts.iter().map(|post| slack::Post { ts: post.ts.clone(), author: post.author.clone(), text: post.text.clone() }).collect();
+                    let mut opened = thread_session(owner, channel, channel_name, thread, &posts, note.as_deref(), exe, framed);
+                    opened.mentioned = mentioned.clone();
+                    opened
+                }
+                TriggerInput::Observed { project, id, .. } => observed_opening(owner, project, id, &pinned_lines::guard(&trigger_text(primary)), exe),
+                TriggerInput::Joined { .. } => observed_opening(owner, "", "", &pinned_lines::guard(&trigger_text(trigger)), exe),
+            };
+            let extras: Vec<String> = triggers
+                .iter()
+                .filter(|t| &t.input != primary.as_ref())
+                .map(|t| {
+                    let heading = if t.node_name.trim().is_empty() { t.node_id.as_str() } else { t.node_name.as_str() };
+                    format!("Additional trigger ({heading}):\n{}", pinned_lines::guard(&trigger_text(&t.input)))
+                })
+                .collect();
+            if !extras.is_empty() {
+                if let Some(prompt) = opened.args.last_mut() {
+                    prompt.push_str("\n\n");
+                    prompt.push_str(&extras.join("\n\n"));
+                }
+            }
+            opened
+        }
     };
     for group in answers {
         if group.answers.is_empty() {
@@ -5277,13 +5399,19 @@ pub fn graph_opening(owner: &Connector, trigger: &TriggerInput, answers: &[Class
 }
 
 fn note_followed(store: &mut Store, connector: &str, run: &runner::Run) {
-    let Ok(TriggerInput::Slack { channel, thread, posts, .. }) = trigger_of(run) else { return };
+    let Ok(trigger) = trigger_of(run) else { return };
+    let slack = match &trigger {
+        TriggerInput::Slack { .. } => Some(&trigger),
+        TriggerInput::Joined { primary, .. } if matches!(primary.as_ref(), TriggerInput::Slack { .. }) => Some(primary.as_ref()),
+        _ => None,
+    };
+    let Some(TriggerInput::Slack { channel, thread, posts, .. }) = slack else { return };
     let Some(connector) = store.connectors.iter_mut().find(|c| c.id == connector) else { return };
-    let key = thread_key(&channel, &thread);
+    let key = thread_key(channel, thread);
     if connector.followed.contains_key(&key) {
         return;
     }
-    let cursor = posts.last().map(|post| post.ts.clone()).unwrap_or(thread);
+    let cursor = posts.last().map(|post| post.ts.clone()).unwrap_or_else(|| thread.clone());
     connector.followed.insert(key, Followed { cursor, seen: None, replied: false });
 }
 
@@ -6683,6 +6811,7 @@ impl Connectors {
             labels: linear::label_names(&key).await?,
             columns: linear::state_names(&key).await?,
             teams: linear::team_names(&key).await?,
+            users: linear::users(&key).await?,
         })
     }
 
@@ -7445,6 +7574,7 @@ impl Connectors {
         let reset = match store.connectors.iter_mut().find(|c| c.id == connector.id && !c.id.is_empty()) {
             Some(existing) => {
                 connector.since = existing.since.clone();
+                connector.trigger_since = existing.trigger_since.clone();
                 // A Linear change workflow turned on, or turned into one, drops what changed
                 // before: only what changes from now fires it. An observability workflow does
                 // too, so only errors first seen from now start it.
@@ -7478,6 +7608,7 @@ impl Connectors {
                     };
                 }
                 connector.since = chrono::Utc::now().to_rfc3339();
+                connector.trigger_since.clear();
                 connector.handled.clear();
                 connector.created.clear();
                 connector.followed.clear();
@@ -9695,6 +9826,7 @@ mod tests {
             instructions: "Fix it.\n".into(),
             columns: Columns { picked: "Analyzing".into(), coding: "In Dev".into(), review: String::new() },
             since: String::new(),
+            trigger_since: BTreeMap::new(),
             handled: vec![],
             team: String::new(),
             label: String::new(),
@@ -9792,6 +9924,8 @@ mod tests {
             title: "Broken button".into(),
             description: None,
             url: "https://linear.app/x/issue/ENG-7".into(),
+            snapshot: linear::IssueSnapshot::default(),
+            history_id: None,
         }
     }
 
@@ -9832,6 +9966,7 @@ mod tests {
             instructions: "Triage the thread.".into(),
             columns: Columns::default(),
             since: String::new(),
+            trigger_since: BTreeMap::new(),
             handled: vec![],
             team: String::new(),
             label: String::new(),
@@ -16230,6 +16365,7 @@ mod tests {
             team_key: "ENG".into(),
             team_name: "Engineering".into(),
             project: None,
+            snapshot: linear::IssueSnapshot::default(),
         }
     }
 

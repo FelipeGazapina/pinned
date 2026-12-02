@@ -36,7 +36,8 @@ impl PortId {
 }
 
 /// Invariants, checked by `Graph::validate` at save:
-/// - exactly one node is a trigger, and no edge enters it;
+/// - at least one node is a trigger, and no edge enters any trigger;
+/// - every `join` node has at least two distinct eligible triggers wired into it;
 /// - every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;
 /// - node ids are unique; names are labels, not keys;
 /// - `call` targets form no cycle across the connectors that hold graphs.
@@ -79,6 +80,8 @@ pub struct Edge {
 pub enum NodeKind {
     /// What starts a run. The walk begins at its outgoing edges.
     Trigger { watch: Watch },
+    /// Waits for every trigger wired into it to match before starting downstream steps.
+    Join(Join),
     /// One Vercel AI Gateway call that answers every question, and branches on one of them.
     Classify(Classify),
     /// Branches on an answer an earlier classify already gave. No model call.
@@ -229,6 +232,55 @@ pub enum Watch {
     Observability { source: ObservabilitySource },
 }
 
+impl Watch {
+    pub fn is_linear(&self) -> bool {
+        matches!(self, Watch::LinearLabel { .. } | Watch::LinearStatus { .. } | Watch::LinearAssigned { .. })
+    }
+
+    pub fn is_slack(&self) -> bool {
+        matches!(self, Watch::SlackMention { .. } | Watch::SlackMessage { .. } | Watch::Called)
+    }
+
+    pub fn provides_issue(&self) -> bool {
+        self.is_linear()
+    }
+
+    pub fn provides_thread(&self) -> bool {
+        self.is_slack()
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Join {
+    #[serde(default)]
+    pub match_by: JoinMatch,
+    #[serde(default = "default_join_window")]
+    pub window_minutes: u32,
+}
+
+impl Default for Join {
+    fn default() -> Self {
+        Self { match_by: JoinMatch::default(), window_minutes: default_join_window() }
+    }
+}
+
+fn default_join_window() -> u32 {
+    60
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum JoinMatch {
+    /// All-Linear fan-in evaluates sibling Linear triggers against the issue's live snapshot;
+    /// mixed with Linear correlates by issue identifier within `window_minutes`;
+    /// mixed without Linear correlates any arrival per trigger within `window_minutes`.
+    #[default]
+    Auto,
+    /// Correlates any arrival per trigger within `window_minutes`, even when Linear is involved.
+    AnyInWindow,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Classify {
@@ -344,6 +396,7 @@ impl NodeKind {
     pub fn ports(&self) -> Vec<Port> {
         match self {
             NodeKind::Trigger { .. }
+            | NodeKind::Join(_)
             | NodeKind::Page { .. }
             | NodeKind::StagePicked
             | NodeKind::Reply { .. }
@@ -384,15 +437,15 @@ impl Graph {
     /// connector. This callback only answers whether one id is a legal call target.
     pub fn validate(&self, called: &dyn Fn(&str) -> bool) -> Result<(), String> {
         let mut ids = BTreeSet::new();
-        let mut trigger = None;
+        let mut triggers = Vec::new();
         let mut convex = None;
         let mut bunny = None;
         for node in &self.nodes {
             if !ids.insert(node.id.0.clone()) {
                 return Err(format!("\"{}\" reuses the id \"{}\"", node.name, node.id.0));
             }
-            if matches!(node.kind, NodeKind::Trigger { .. }) && trigger.replace(node).is_some() {
-                return Err(format!("\"{}\" is a second trigger", node.name));
+            if matches!(node.kind, NodeKind::Trigger { .. }) {
+                triggers.push(node);
             }
             if let NodeKind::ConvexData { tables, .. } = &node.kind {
                 if convex.replace(node).is_some() {
@@ -412,17 +465,21 @@ impl Graph {
                 }
             }
         }
-        let Some(trigger) = trigger else {
+        if triggers.is_empty() {
             return Err("a workflow needs a trigger".into());
-        };
-        if matches!(trigger.kind, NodeKind::Trigger { watch: Watch::Observability { .. } }) {
-            if let Some(node) = self.nodes.iter().find(|node| node.kind.needs_thread_or_issue()) {
-                return Err(format!("\"{}\" needs a Slack thread or a Linear issue, which an observability trigger does not give it", node.name));
+        }
+        if triggers.len() > 1 {
+            for node in &triggers {
+                if matches!(node.kind, NodeKind::Trigger { watch: Watch::Called | Watch::Manual }) {
+                    return Err(format!("\"{}\" cannot be combined with other triggers", node.name));
+                }
             }
         }
         for edge in &self.edges {
-            if edge.to == trigger.id {
-                return Err(format!("an edge enters the trigger \"{}\"", trigger.name));
+            if let Some(target) = self.node(&edge.to) {
+                if matches!(target.kind, NodeKind::Trigger { .. }) {
+                    return Err(format!("an edge enters the trigger \"{}\"", target.name));
+                }
             }
             let Some(from) = self.node(&edge.from) else {
                 return Err(format!("an edge leaves \"{}\", which is not a node", edge.from.0));
@@ -435,6 +492,9 @@ impl Graph {
             }
         }
         for node in &self.nodes {
+            if let NodeKind::Join(join) = &node.kind {
+                self.check_join(node, join)?;
+            }
             if let NodeKind::Call { workflow } = &node.kind {
                 if !called(workflow) {
                     return Err(format!("\"{name}\" calls \"{workflow}\", which is not a called workflow", name = node.name));
@@ -447,6 +507,79 @@ impl Graph {
                 crate::connectors::parse_permission(&setup.permission).map_err(|e| format!("\"{}\": {e}", node.name))?;
                 if setup.model.trim().starts_with('-') {
                     return Err(format!("\"{}\": its model may not start with -, which claude could read as an option", node.name));
+                }
+            }
+        }
+        self.check_capabilities()?;
+        Ok(())
+    }
+
+    fn check_join(&self, node: &Node, join: &Join) -> Result<(), String> {
+        if !(1..=10_080).contains(&join.window_minutes) {
+            return Err(format!("\"{}\" window must be between 1 and 10080 minutes", node.name));
+        }
+        let mut seen = BTreeSet::new();
+        for edge in self.edges.iter().filter(|e| e.to == node.id) {
+            let from = self.node(&edge.from).expect("edge endpoints already checked");
+            let NodeKind::Trigger { watch } = &from.kind else {
+                return Err(format!("\"{}\" can only join triggers, not \"{}\"", node.name, from.name));
+            };
+            if matches!(watch, Watch::Called | Watch::Manual | Watch::Schedule { .. }) {
+                return Err(format!("\"{}\" cannot join trigger \"{}\"", node.name, from.name));
+            }
+            if !seen.insert(&edge.from) {
+                return Err(format!("\"{}\" has a duplicate edge from \"{}\"", node.name, from.name));
+            }
+        }
+        if seen.len() < 2 {
+            return Err(format!("\"{}\" needs at least two triggers wired into it", node.name));
+        }
+        Ok(())
+    }
+
+    fn check_capabilities(&self) -> Result<(), String> {
+        let mut roots: Vec<(&NodeId, bool, bool)> = Vec::new();
+        for node in &self.nodes {
+            match &node.kind {
+                NodeKind::Trigger { watch } => {
+                    // Manual and Schedule stay exempt so legacy migrated graphs and manual runs keep validating.
+                    if matches!(watch, Watch::Manual | Watch::Schedule { .. }) {
+                        continue;
+                    }
+                    roots.push((&node.id, watch.provides_thread(), watch.provides_issue()));
+                }
+                NodeKind::Join(_) => {
+                    let inputs = self.join_inputs(&node.id);
+                    let has_thread = inputs.iter().any(|n| matches!(&n.kind, NodeKind::Trigger { watch } if watch.provides_thread()));
+                    let has_issue = inputs.iter().any(|n| matches!(&n.kind, NodeKind::Trigger { watch } if watch.provides_issue()));
+                    roots.push((&node.id, has_thread, has_issue));
+                }
+                _ => {}
+            }
+        }
+        for (root, has_thread, has_issue) in roots {
+            let mut visited: BTreeSet<(NodeId, bool, bool)> = BTreeSet::new();
+            let mut stack: Vec<(NodeId, bool, bool)> = self
+                .edges
+                .iter()
+                .filter(|e| &e.from == root)
+                .map(|e| (e.to.clone(), has_thread, has_issue))
+                .collect();
+            while let Some((id, thread, issue)) = stack.pop() {
+                if !visited.insert((id.clone(), thread, issue)) {
+                    continue;
+                }
+                let Some(node) = self.node(&id) else { continue };
+                // A Join is evaluated as its own root with the union of its inputs.
+                if matches!(node.kind, NodeKind::Join(_) | NodeKind::Trigger { .. }) {
+                    continue;
+                }
+                if !thread && !issue && node.kind.needs_thread_or_issue() {
+                    return Err(format!("\"{}\" needs a Slack thread or a Linear issue, which an observability trigger does not give it", node.name));
+                }
+                let next_issue = issue || matches!(node.kind, NodeKind::FileIssue { .. } | NodeKind::TakeIssue { .. });
+                for edge in self.edges.iter().filter(|e| e.from == id) {
+                    stack.push((edge.to.clone(), thread, next_issue));
                 }
             }
         }
@@ -475,8 +608,32 @@ impl Graph {
         Ok(())
     }
 
+    pub fn triggers(&self) -> Vec<&Node> {
+        self.nodes.iter().filter(|node| matches!(node.kind, NodeKind::Trigger { .. })).collect()
+    }
+
     pub fn trigger(&self) -> &Node {
-        self.nodes.iter().find(|node| matches!(node.kind, NodeKind::Trigger { .. })).expect("a graph has one trigger")
+        self.nodes.iter().find(|node| matches!(node.kind, NodeKind::Trigger { .. })).expect("a graph has at least one trigger")
+    }
+
+    pub fn is_multi_trigger(&self) -> bool {
+        self.triggers().len() > 1 || self.nodes.iter().any(|n| matches!(n.kind, NodeKind::Join(_)))
+    }
+
+    pub fn join_inputs(&self, join_id: &NodeId) -> Vec<&Node> {
+        let mut seen = BTreeSet::new();
+        self.edges
+            .iter()
+            .filter(|e| &e.to == join_id && seen.insert(&e.from))
+            .filter_map(|e| self.node(&e.from))
+            .filter(|n| matches!(n.kind, NodeKind::Trigger { .. }))
+            .collect()
+    }
+
+    pub fn is_all_linear_join(&self, join_id: &NodeId) -> bool {
+        let inputs = self.join_inputs(join_id);
+        inputs.len() >= 2
+            && inputs.iter().all(|n| matches!(&n.kind, NodeKind::Trigger { watch } if watch.is_linear()))
     }
 
     pub fn node(&self, id: &NodeId) -> Option<&Node> {
@@ -545,6 +702,7 @@ mod tests {
         assert_eq!(NodeKind::Talk { prompt: String::new() }.ports(), vec![out(), error()], "a talk continues out, or error when its turn fails");
         assert_eq!(NodeKind::Session(SessionSetup::default()).ports(), vec![out(), error()]);
         assert_eq!(NodeKind::StagePicked.ports(), vec![out()]);
+        assert_eq!(NodeKind::Join(Join::default()).ports(), vec![out()]);
         assert_eq!(NodeKind::Stop.ports(), vec![]);
         assert_eq!(NodeKind::ConvexData { connection: String::new(), tables: None }.ports(), vec![out()], "reading Convex has one way on");
         assert_eq!(NodeKind::BunnyStorage { zone: String::new(), prefix: String::new(), mode: crate::bunny::AccessMode::ReadWrite }.ports(), vec![out()]);
@@ -603,7 +761,7 @@ mod tests {
         let second = node("again", "Extra", NodeKind::Trigger { watch: Watch::Called });
         assert_eq!(
             Graph { nodes: vec![trigger.clone(), second], edges: vec![] }.validate(&|_| true),
-            Err("\"Extra\" is a second trigger".into())
+            Err("\"Start\" cannot be combined with other triggers".into())
         );
         assert_eq!(
             Graph { nodes: vec![trigger.clone(), talk.clone()], edges: vec![edge("talk", "out", "trigger")] }.validate(&|_| true),
@@ -729,6 +887,155 @@ mod tests {
         assert_eq!(
             Graph { nodes: vec![trigger, ask, otherwise], edges: vec![] }.validate(&|_| false),
             Err("\"Stops\" uses the port \"out\", which is the otherwise port".into())
+        );
+    }
+
+    #[test]
+    fn join_defaults_and_watch_capabilities() {
+        let parsed: NodeKind = serde_json::from_str(r#"{"type":"join"}"#).unwrap();
+        assert_eq!(parsed, NodeKind::Join(Join { match_by: JoinMatch::Auto, window_minutes: 60 }));
+        assert_eq!(Join::default(), Join { match_by: JoinMatch::Auto, window_minutes: 60 });
+
+        let label = Watch::LinearLabel { label: "bug".into() };
+        assert!(label.is_linear() && label.provides_issue() && !label.is_slack() && !label.provides_thread());
+        let status = Watch::LinearStatus { from: String::new(), to: "Todo".into(), scope: LinearScope::default(), by: By::Anyone };
+        assert!(status.is_linear() && status.provides_issue());
+        let assigned = Watch::LinearAssigned { to: Assignee::Me, scope: LinearScope::default(), by: By::Anyone };
+        assert!(assigned.is_linear() && assigned.provides_issue());
+        let mention = Watch::SlackMention { channel: "#ops".into() };
+        assert!(mention.is_slack() && mention.provides_thread() && !mention.is_linear() && !mention.provides_issue());
+        let msg = Watch::SlackMessage { channel: "#ops".into(), apps: false };
+        assert!(msg.is_slack() && msg.provides_thread());
+        assert!(Watch::Called.is_slack() && Watch::Called.provides_thread());
+        assert!(!Watch::Manual.is_linear() && !Watch::Manual.is_slack());
+        let obs = Watch::Observability { source: ObservabilitySource::Posthog { project: String::new() } };
+        assert!(!obs.is_linear() && !obs.is_slack() && !obs.provides_issue() && !obs.provides_thread());
+    }
+
+    #[test]
+    fn multi_trigger_or_and_join_validation_and_helpers() {
+        let t_label = node("t1", "Bug label", NodeKind::Trigger { watch: Watch::LinearLabel { label: "bug".into() } });
+        let t_status = node(
+            "t2",
+            "Ready",
+            NodeKind::Trigger { watch: Watch::LinearStatus { from: String::new(), to: "Ready".into(), scope: LinearScope::default(), by: By::Anyone } },
+        );
+        let t_slack = node("t3", "Slack", NodeKind::Trigger { watch: Watch::SlackMention { channel: "#ops".into() } });
+        let t_obs = node("t4", "PostHog", NodeKind::Trigger { watch: Watch::Observability { source: ObservabilitySource::Posthog { project: String::new() } } });
+        let talk = node("talk", "Talk", NodeKind::Talk { prompt: String::new() });
+        let mv = node("mv", "Move", NodeKind::MoveColumn { column: "Done".into() });
+        let join = node("j1", "Wait all", NodeKind::Join(Join::default()));
+
+        let or_graph = Graph {
+            nodes: vec![t_label.clone(), t_slack.clone(), talk.clone()],
+            edges: vec![edge("t1", "out", "talk"), edge("t3", "out", "talk")],
+        };
+        assert_eq!(or_graph.validate(&|_| false), Ok(()));
+        assert_eq!(or_graph.triggers().len(), 2);
+        assert!(or_graph.is_multi_trigger());
+        assert_eq!(or_graph.trigger().id, NodeId("t1".into()));
+
+        // Edge entering second trigger is rejected.
+        let bad_edge = Graph {
+            nodes: vec![t_label.clone(), t_slack.clone(), talk.clone()],
+            edges: vec![edge("t1", "out", "talk"), edge("talk", "out", "t3")],
+        };
+        assert_eq!(bad_edge.validate(&|_| false), Err("an edge enters the trigger \"Slack\"".into()));
+
+        // Manual alongside another trigger is rejected.
+        let manual = node("tm", "Manual", NodeKind::Trigger { watch: Watch::Manual });
+        assert!(
+            Graph { nodes: vec![t_label.clone(), manual], edges: vec![] }
+                .validate(&|_| false)
+                .unwrap_err()
+                .contains("\"Manual\"")
+        );
+
+        // Valid all-Linear join.
+        let linear_join = Graph {
+            nodes: vec![t_label.clone(), t_status.clone(), join.clone(), mv.clone()],
+            edges: vec![edge("t1", "out", "j1"), edge("t2", "out", "j1"), edge("j1", "out", "mv")],
+        };
+        assert_eq!(linear_join.validate(&|_| false), Ok(()));
+        assert!(linear_join.is_multi_trigger());
+        assert_eq!(linear_join.join_inputs(&NodeId("j1".into())).len(), 2);
+        assert!(linear_join.is_all_linear_join(&NodeId("j1".into())));
+
+        // Mixed join (Observability + Linear -> MoveColumn) is valid and not all-linear.
+        let mixed_join = Graph {
+            nodes: vec![t_obs.clone(), t_label.clone(), join.clone(), mv.clone()],
+            edges: vec![edge("t4", "out", "j1"), edge("t1", "out", "j1"), edge("j1", "out", "mv")],
+        };
+        assert_eq!(mixed_join.validate(&|_| false), Ok(()));
+        assert!(!mixed_join.is_all_linear_join(&NodeId("j1".into())));
+
+        // Join of two Observability triggers reaching MoveColumn is rejected.
+        let t_obs2 = node("t5", "PostHog 2", NodeKind::Trigger { watch: Watch::Observability { source: ObservabilitySource::Posthog { project: "2".into() } } });
+        let obs_join = Graph {
+            nodes: vec![t_obs.clone(), t_obs2, join.clone(), mv.clone()],
+            edges: vec![edge("t4", "out", "j1"), edge("t5", "out", "j1"), edge("j1", "out", "mv")],
+        };
+        assert_eq!(
+            obs_join.validate(&|_| false),
+            Err("\"Move\" needs a Slack thread or a Linear issue, which an observability trigger does not give it".into())
+        );
+
+        // OR branch from Observability reaching MoveColumn is rejected, while Linear -> MoveColumn + Observability -> Talk is valid.
+        let mixed_or_ok = Graph {
+            nodes: vec![t_obs.clone(), t_label.clone(), talk.clone(), mv.clone()],
+            edges: vec![edge("t4", "out", "talk"), edge("t1", "out", "mv")],
+        };
+        assert_eq!(mixed_or_ok.validate(&|_| false), Ok(()));
+        let mixed_or_bad = Graph {
+            nodes: vec![t_obs.clone(), t_label.clone(), talk.clone(), mv.clone()],
+            edges: vec![edge("t4", "out", "mv"), edge("t1", "out", "talk")],
+        };
+        assert!(mixed_or_bad.validate(&|_| false).unwrap_err().contains("\"Move\""));
+
+        // Join window bounds.
+        for bad_window in [0, 10_081] {
+            let bad_join = node("j1", "Wait", NodeKind::Join(Join { match_by: JoinMatch::Auto, window_minutes: bad_window }));
+            let g = Graph {
+                nodes: vec![t_label.clone(), t_status.clone(), bad_join],
+                edges: vec![edge("t1", "out", "j1"), edge("t2", "out", "j1")],
+            };
+            assert!(g.validate(&|_| false).unwrap_err().contains("\"Wait\""));
+        }
+
+        // Join with fewer than 2 inputs, duplicate input, non-trigger input, or Schedule input.
+        assert!(
+            Graph { nodes: vec![t_label.clone(), join.clone()], edges: vec![edge("t1", "out", "j1")] }
+                .validate(&|_| false)
+                .unwrap_err()
+                .contains("\"Wait all\"")
+        );
+        assert!(
+            Graph { nodes: vec![t_label.clone(), join.clone()], edges: vec![edge("t1", "out", "j1"), edge("t1", "out", "j1")] }
+                .validate(&|_| false)
+                .unwrap_err()
+                .contains("duplicate")
+        );
+        assert!(
+            Graph {
+                nodes: vec![t_label.clone(), t_status.clone(), talk.clone(), join.clone()],
+                edges: vec![edge("t1", "out", "talk"), edge("talk", "out", "j1"), edge("t2", "out", "j1")],
+            }
+            .validate(&|_| false)
+            .unwrap_err()
+            .contains("can only join triggers")
+        );
+        let t_sched = node(
+            "ts",
+            "Cron",
+            NodeKind::Trigger {
+                watch: Watch::Schedule { schedule: crate::schedule::Schedule::Cron { expr: "0 9 * * *".into() }, tz: "UTC".into() },
+            },
+        );
+        assert!(
+            Graph { nodes: vec![t_label, t_sched, join], edges: vec![edge("t1", "out", "j1"), edge("ts", "out", "j1")] }
+                .validate(&|_| false)
+                .unwrap_err()
+                .contains("cannot join trigger")
         );
     }
 }

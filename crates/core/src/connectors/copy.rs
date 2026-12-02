@@ -313,17 +313,24 @@ fn project(store: &super::Store, storage: &dyn Storage, fires: Vec<Fire>) -> (BT
 fn workflow_progress(connector: &Connector) -> Option<WorkflowProgress> {
     let progress = WorkflowProgress {
         since: connector.since.clone(),
+        trigger_since: connector.trigger_since.clone(),
         handled: connector.handled.iter().cloned().collect(),
         created: connector.created.clone(),
         followed: connector.followed.clone(),
         paged: connector.paged.clone(),
     };
-    let empty = progress.since.is_empty() && progress.handled.is_empty() && progress.created.is_empty() && progress.followed.is_empty() && progress.paged.is_empty();
+    let empty = progress.since.is_empty()
+        && progress.trigger_since.is_empty()
+        && progress.handled.is_empty()
+        && progress.created.is_empty()
+        && progress.followed.is_empty()
+        && progress.paged.is_empty();
     (!empty).then_some(progress)
 }
 
 fn clear_progress(connector: &mut Connector) {
     connector.since.clear();
+    connector.trigger_since.clear();
     connector.handled.clear();
     connector.created.clear();
     connector.followed.clear();
@@ -422,6 +429,7 @@ fn apply_items(store: &mut super::Store, existing: Option<&super::Store>, items:
             clear_progress(&mut connector);
             if let Some(part) = progress.workflows.get(id) {
                 connector.since = part.since.clone();
+                connector.trigger_since = part.trigger_since.clone();
                 let mut handled: Vec<String> = part.handled.iter().cloned().collect();
                 handled.sort();
                 connector.handled = handled;
@@ -634,6 +642,7 @@ mod tests {
             instructions: String::new(),
             columns: Columns::default(),
             since: String::new(),
+            trigger_since: BTreeMap::new(),
             handled: vec![],
             team: String::new(),
             label: String::new(),

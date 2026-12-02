@@ -306,6 +306,7 @@ fn talks_connector(folder: &Path) -> Connector {
         instructions: "Do not use tools. Do not read or change files. Answer in the chat only.".into(),
         columns: Default::default(),
         since: String::new(),
+        trigger_since: Default::default(),
         handled: vec![],
         team: String::new(),
         label: String::new(),

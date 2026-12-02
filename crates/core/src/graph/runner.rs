@@ -271,10 +271,8 @@ impl Run {
     }
 }
 
-/// Starts a run at the trigger of `library[connector]`. `input` is the trigger's text: the Linear
-/// issue or the Slack message, which goes into `context.trigger` and the first log entry.
-pub fn start(library: &Library, connector: &str, subject: Subject, input: Value, at: &str) -> Run {
-    let mut run = Run {
+fn blank_run(connector: &str, subject: Subject, input: Value, at: &str) -> Run {
+    Run {
         callable: None,
         reservation: None,
         id: RunId(format!("{connector}:{}:{at}", subject_key(&subject))),
@@ -292,22 +290,28 @@ pub fn start(library: &Library, connector: &str, subject: Subject, input: Value,
         claimed: false,
         sent: Vec::new(),
         follow_up: false,
-    };
+    }
+}
+
+/// Starts a run at `entry` (a trigger or join node) of `library[connector]`. `input` is the
+/// trigger's text: the Linear issue, Slack message, or joined trigger payload, which goes into
+/// `context.trigger` and the first log entry.
+pub fn start_at(library: &Library, connector: &str, entry: NodeId, subject: Subject, input: Value, at: &str) -> Run {
+    let mut run = blank_run(connector, subject, input, at);
     let Some(graph) = library.get(connector) else {
         return failed(run, format!("workflow {connector:?} has no graph"));
     };
-    let Some(trigger) = graph
-        .nodes
-        .iter()
-        .find(|node| matches!(node.kind, NodeKind::Trigger { .. }))
-    else {
-        return failed(run, format!("workflow {connector:?} has no trigger"));
+    let Some(node) = graph.node(&entry) else {
+        return failed(run, format!("node {} is not in workflow {connector:?}", entry.0));
     };
-    let targets = targets_of(graph, &trigger.id, &out_port());
+    if !matches!(node.kind, NodeKind::Trigger { .. } | NodeKind::Join(_)) {
+        return failed(run, format!("node {} in workflow {connector:?} is not a trigger or join", entry.0));
+    }
+    let targets = targets_of(graph, &entry, &out_port());
     run.log.push(Entry {
         at: at.to_owned(),
         connector: connector.to_owned(),
-        node: trigger.id.clone(),
+        node: entry,
         what: run.context["trigger"].clone(),
     });
     run.stack.push(Frame {
@@ -316,6 +320,22 @@ pub fn start(library: &Library, connector: &str, subject: Subject, input: Value,
         phase: Phase::Enter,
     });
     run
+}
+
+/// Starts a run at the first trigger of `library[connector]`. `input` is the trigger's text: the
+/// Linear issue or the Slack message, which goes into `context.trigger` and the first log entry.
+pub fn start(library: &Library, connector: &str, subject: Subject, input: Value, at: &str) -> Run {
+    let Some(graph) = library.get(connector) else {
+        return failed(blank_run(connector, subject, input, at), format!("workflow {connector:?} has no graph"));
+    };
+    let Some(trigger) = graph
+        .nodes
+        .iter()
+        .find(|node| matches!(node.kind, NodeKind::Trigger { .. }))
+    else {
+        return failed(blank_run(connector, subject, input, at), format!("workflow {connector:?} has no trigger"));
+    };
+    start_at(library, connector, trigger.id.clone(), subject, input, at)
 }
 
 /// The next step. Returns the same `Act` until `supply` answers it.
@@ -515,6 +535,7 @@ pub fn branch_without_session(library: &Library, connector: &str, from: &NodeId,
             NodeKind::Talk { .. } | NodeKind::Session(_) | NodeKind::Call { .. } | NodeKind::Trigger { .. } => return false,
             NodeKind::Reply { .. } | NodeKind::FileIssue { .. } | NodeKind::Page { .. } => acts = true,
             NodeKind::Stop
+            | NodeKind::Join(_)
             | NodeKind::StagePicked
             | NodeKind::TakeIssue { .. }
             | NodeKind::MoveColumn { .. }
@@ -606,6 +627,14 @@ fn step(run: &mut Run, library: &Library) -> Next {
             "the walk entered trigger {} in workflow {connector:?}",
             node_id.0
         )),
+        NodeKind::Join(_) => {
+            let at = stamped(run);
+            record(run, &connector, &node_id, json!({ "join": true }), &at);
+            if let Some(frame) = run.stack.last_mut() {
+                frame.phase = Phase::Follow(out_port());
+            }
+            Next::Cont
+        }
         NodeKind::Stop => {
             let at = stamped(run);
             record(run, &connector, &node_id, json!({ "stop": true }), &at);
@@ -1187,6 +1216,7 @@ fn path_pages(
             NodeKind::Page { .. } => return true,
             NodeKind::Talk { .. } | NodeKind::Session { .. } | NodeKind::Call { .. } | NodeKind::Stop => return false,
             NodeKind::Trigger { .. }
+            | NodeKind::Join(_)
             | NodeKind::StagePicked
             | NodeKind::Reply { .. }
             | NodeKind::FileIssue { .. }
@@ -1502,7 +1532,7 @@ mod tests {
     };
     use super::{
         branch_without_session, classify_port, drive, history, port_for, push, routing_classify,
-        start, start_follow_up, supply, view, Drive, Effect, Entry, Library, Session, Status,
+        start, start_at, start_follow_up, supply, view, Drive, Effect, Entry, Library, Session, Status,
         Supplied, Wake,
     };
     use crate::agent::Subject;
@@ -3396,5 +3426,51 @@ mod tests {
         assert!(never.get("started_at").is_none() && never.get("last_step_at").is_none(), "an empty log has no times: {never}");
         assert_eq!(never["trigger"], json!("ENG-8"));
         assert_eq!(never["steps"], json!([]));
+    }
+
+    #[test]
+    fn start_at_enters_a_specific_trigger_or_join_and_refuses_other_nodes() {
+        let g = Graph {
+            nodes: vec![
+                node("t1", "Label", trigger()),
+                node("t2", "Status", trigger()),
+                node("j1", "Wait", NodeKind::Join(super::super::Join::default())),
+                node("r1", "From t1", NodeKind::Reply { text: "one".into() }),
+                node("r2", "From t2", NodeKind::Reply { text: "two".into() }),
+                node("rj", "After join", NodeKind::Reply { text: "joined".into() }),
+            ],
+            edges: vec![
+                edge("t1", "out", "r1"),
+                edge("t2", "out", "r2"),
+                edge("t1", "out", "j1"),
+                edge("t2", "out", "j1"),
+                edge("j1", "out", "rj"),
+            ],
+        };
+        let lib = library(vec![("c1", g)]);
+
+        let mut from_t2 = start_at(&lib, "c1", NodeId("t2".into()), linear(), json!("from-t2"), AT);
+        assert_eq!(from_t2.log[0].node, NodeId("t2".into()));
+        assert_eq!(act(&mut from_t2, &lib), Effect::Reply { connector: "c1".into(), text: "two".into() });
+        supply(&mut from_t2, Supplied::Done, AT);
+        // Passes through j1 to rj if walked directly.
+        assert_eq!(act(&mut from_t2, &lib), Effect::Reply { connector: "c1".into(), text: "joined".into() });
+        supply(&mut from_t2, Supplied::Done, AT);
+        assert_eq!(act(&mut from_t2, &lib), Effect::Claim { connector: "c1".into(), key: "uuid".into() });
+        supply(&mut from_t2, Supplied::Done, AT);
+        assert_eq!(drive(&mut from_t2, &lib), Drive::Done);
+
+        let mut from_join = start_at(&lib, "c1", NodeId("j1".into()), linear(), json!("joined-input"), AT);
+        assert_eq!(from_join.log[0].node, NodeId("j1".into()));
+        assert_eq!(act(&mut from_join, &lib), Effect::Reply { connector: "c1".into(), text: "joined".into() });
+        supply(&mut from_join, Supplied::Done, AT);
+        assert_eq!(act(&mut from_join, &lib), Effect::Claim { connector: "c1".into(), key: "uuid".into() });
+        supply(&mut from_join, Supplied::Done, AT);
+        assert_eq!(drive(&mut from_join, &lib), Drive::Done);
+
+        let bad = start_at(&lib, "c1", NodeId("r1".into()), linear(), json!("x"), AT);
+        assert!(matches!(bad.status, Status::Failed { ref why } if why.contains("not a trigger or join")));
+        let missing = start_at(&lib, "c1", NodeId("nope".into()), linear(), json!("x"), AT);
+        assert!(matches!(missing.status, Status::Failed { ref why } if why.contains("is not in workflow")));
     }
 }

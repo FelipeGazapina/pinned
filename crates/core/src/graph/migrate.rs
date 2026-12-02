@@ -268,6 +268,7 @@ mod tests {
             instructions: String::new(),
             columns: Columns { picked: picked.into(), coding: String::new(), review: String::new() },
             since: String::new(),
+            trigger_since: BTreeMap::new(),
             handled: vec![],
             team: String::new(),
             label: String::new(),
