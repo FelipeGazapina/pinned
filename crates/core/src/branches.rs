@@ -127,7 +127,8 @@ pub fn new_worktree(cwd: &Path, path: Option<&str>) -> Result<PathBuf, String> {
     add_worktree(cwd, path, &format!("pinned-{token}"), &format!("pinned/{token}"))
 }
 
-/// The worktree `name` in that folder, made as claude's own `--worktree` makes it when there is none.
+/// The worktree `name` in that folder, made as claude's own `--worktree` makes it when there is none,
+/// on the branch of an earlier one whose folder is gone.
 pub fn named_worktree(cwd: &Path, name: &str) -> Result<PathBuf, String> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) || name.starts_with(['-', '.']) {
         return Err(format!("{name:?} is not a worktree name"));
@@ -148,7 +149,14 @@ fn add_worktree(cwd: &Path, path: Option<&str>, name: &str, branch: &str) -> Res
         let _ = std::fs::create_dir_all(exclude.parent().unwrap_or(cwd));
         let _ = std::fs::write(&exclude, format!("{listed}{}/.claude/worktrees/\n", if listed.is_empty() || listed.ends_with('\n') { "" } else { "\n" }));
     }
-    git(&["worktree", "add", "-q", "-b", branch, &dir.display().to_string(), "HEAD"])?;
+    let at = dir.display().to_string();
+    if git(&["show-ref", "--verify", "-q", &format!("refs/heads/{branch}")]).is_err() {
+        git(&["worktree", "add", "-q", "-b", branch, &at, "HEAD"])?;
+    } else {
+        // The folder was removed by hand: git holds the branch for it until it is pruned.
+        git(&["worktree", "prune"])?;
+        git(&["worktree", "add", "-q", &at, branch])?;
+    }
     Ok(dir)
 }
 
@@ -327,6 +335,25 @@ mod tests {
         std::fs::write(again.join("work.txt"), "x").unwrap();
         drop_worktree(&again, None);
         assert!(again.join("work.txt").exists(), "a worktree with changes went");
+    }
+
+    #[test]
+    fn a_named_worktree_whose_folder_was_removed_comes_back_on_its_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+
+        let tree = named_worktree(&repo, "eng-7").unwrap();
+        std::fs::write(tree.join("work.txt"), "kept").unwrap();
+        git(&tree, &["add", "."]);
+        git(&tree, &["commit", "-q", "-m", "work"]);
+        std::fs::remove_dir_all(&tree).unwrap();
+
+        assert_eq!(named_worktree(&repo, "eng-7"), Ok(tree.clone()));
+        assert_eq!(std::fs::read_to_string(tree.join("work.txt")).unwrap(), "kept");
+        assert_eq!(of(&tree, None).unwrap().refs[0].name, "worktree-eng-7");
     }
 
     #[test]
