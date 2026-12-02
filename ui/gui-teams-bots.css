@@ -23,6 +23,7 @@ body[data-mode="gui"]:is([data-page="team-bot"], [data-page="team-bot-new"], [da
 .tb-lede { color: var(--g-side-muted); font-size: 14px; line-height: 1.5; }
 .tb-lede.big { font-size: 16px; color: var(--g-text); }
 .tb-note { padding: 8px 12px; border-radius: 10px; background: rgb(var(--g-warning-rgb) / 0.1); color: var(--g-warning-fg); font-size: 13px; }
+.tb-import-note { padding: 8px 12px; border-radius: 10px; border: 1px solid var(--g-border); background: var(--g-raised); color: var(--g-side-muted); font-size: 13px; line-height: 1.45; }
 .tb-error { color: var(--g-error); font-size: 13px; overflow-wrap: anywhere; }
 .tb-empty { display: flex; flex-direction: column; gap: 8px; padding: 32px 0; color: var(--g-muted); }
 .tb-empty h2 { color: var(--g-fg); font-size: 18px; }
