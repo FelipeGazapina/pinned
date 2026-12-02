@@ -5,6 +5,7 @@ use super::ToolCall;
 use crate::agent::{Message, SOCK_ENV, TAB_ENV, TASK_ENV};
 use crate::ipc::UnixStream;
 use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::time::Duration;
 
 const USAGE: &str = "usage:
@@ -76,6 +77,16 @@ fn parse_args(args: &[String]) -> Result<ToolCall, String> {
     }
 }
 
+/// Makes the local path absolute. The machine resolves a relative one from the tab's folder, which the shell may have left.
+fn from_dir(mut call: ToolCall, dir: &Path) -> ToolCall {
+    if let ToolCall::Upload { local_path: Some(path), .. } | ToolCall::Download { local_path: Some(path), .. } = &mut call {
+        if !path.trim().is_empty() && !path.starts_with("~/") && !path.starts_with("~\\") {
+            *path = dir.join(&*path).to_string_lossy().into_owned();
+        }
+    }
+    call
+}
+
 fn env_opt(key: &str) -> Option<String> {
     std::env::var(key).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty() && !v.starts_with('$'))
 }
@@ -91,8 +102,15 @@ fn send(message: &Message, timeout: Duration) -> Result<String, String> {
 }
 
 pub fn run(args: &[String]) -> i32 {
+    let dir = match std::env::current_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("pinned bunny: cannot read the current folder: {e}");
+            return 1;
+        }
+    };
     let call = match parse_args(args) {
-        Ok(call) => call,
+        Ok(call) => from_dir(call, &dir),
         Err(e) => {
             eprintln!("pinned bunny: {e}");
             return 2;
@@ -155,5 +173,20 @@ mod tests {
         );
         assert!(parse_args(&args(&[])).is_err());
         assert!(parse_args(&args(&["unknown"])).is_err());
+    }
+
+    #[test]
+    fn a_relative_local_path_starts_from_the_shells_folder() {
+        let shell = std::env::temp_dir().join("project").join("output");
+        let local = |line: &[&str]| match from_dir(parse_args(&args(line)).unwrap(), &shell) {
+            ToolCall::Upload { local_path, .. } | ToolCall::Download { local_path, .. } => local_path,
+            other => panic!("{other:?}"),
+        };
+        let here = shell.join("clip.mp4").display().to_string();
+        assert_eq!(local(&["upload", "clip.mp4", "clip.mp4", "--delete-local"]), Some(here.clone()));
+        assert_eq!(local(&["download", "clip.mp4", "clip.mp4"]), Some(here.clone()));
+        assert_eq!(local(&["upload", &here, "clip.mp4"]), Some(here));
+        assert_eq!(local(&["upload", "~/clip.mp4", "clip.mp4"]), Some("~/clip.mp4".into()));
+        assert_eq!(local(&["download", "clip.mp4", "--inline"]), None);
     }
 }

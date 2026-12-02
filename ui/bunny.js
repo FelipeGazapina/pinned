@@ -262,7 +262,7 @@ function bunnyStepPanel(node) {
     ? `<p class="hint">No Bunny Storage zone is connected yet. Connect one under Connectors, or disable Bunny Storage for this workflow.</p>
        <div class="actions start"><button type="button" class="secondary" data-action="bunny-open-card">Connect Bunny Storage</button></div>`
     : "";
-  const prefixPlaceholder = node.prefix === null ? "Enter a folder prefix (required)" : BUNNY_PREFIX_HINT;
+  const prefixPlaceholder = node.prefix === null ? "Type a folder, or / for the whole zone" : BUNNY_PREFIX_HINT;
   return `${connectBanner}<label>Storage Zone <select id="bunny-step-zone">${options(ids, zoneLabel, zone)}</select></label>
     <label>Folder prefix <input id="bunny-step-prefix" type="text" value="${esc(node.prefix ?? "")}" placeholder="${esc(prefixPlaceholder)}" autocomplete="off" spellcheck="false"></label>
     <p class="hint">Limits uploads, downloads, listings and deletes to this folder inside the zone.</p>

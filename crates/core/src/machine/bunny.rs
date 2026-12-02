@@ -394,7 +394,8 @@ impl Machine {
 
     fn bunny_control(&self, ctx: &CallerContext, ask: Ask, retry_unknown: bool) -> Result<String, String> {
         if self.hub_http.lock().unwrap().is_none() {
-            if let Some(local) = self.local_bunny.lock().unwrap().clone() {
+            let local = self.local_bunny.lock().unwrap().clone();
+            if let Some(local) = local {
                 return match local.ask(&ctx.owning_tab, ask)? {
                     Value::String(text) => Ok(text),
                     value => text_json(value),
@@ -450,16 +451,18 @@ impl Machine {
         let local_bunny = self.local_bunny.lock().unwrap().clone();
 
         if let Some(raw_local) = local_path {
+            let upload_started = Instant::now();
             let resolved = self.check_bunny_path(ctx, &raw_local, false)?;
             if delete_local {
                 self.check_bunny_path(ctx, &raw_local, true)?;
             }
             let link_before = fs::symlink_metadata(&resolved).map_err(|e| format!("cannot read `{}`: {e}", resolved.display()))?;
-            let mut file = File::open(&resolved).map_err(|e| format!("cannot open `{}`: {e}", resolved.display()))?;
-            let meta = file.metadata().map_err(|e| format!("cannot read `{}`: {e}", resolved.display()))?;
-            if !meta.is_file() {
+            // Before the open, which on a named pipe waits until something writes to it.
+            if !fs::metadata(&resolved).is_ok_and(|m| m.is_file()) {
                 return Err(format!("`{}` is not a regular file", resolved.display()));
             }
+            let mut file = File::open(&resolved).map_err(|e| format!("cannot open `{}`: {e}", resolved.display()))?;
+            let meta = file.metadata().map_err(|e| format!("cannot read `{}`: {e}", resolved.display()))?;
             let before_stamp = FileStamp::of(&meta);
             let size = before_stamp.size;
             if size > MAX_OBJECT_BYTES {
@@ -472,7 +475,6 @@ impl Machine {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| guess_content_type(&clean_remote));
-            let upload_started = Instant::now();
             let mut result = if let Some(http) = hub_http {
                 hub_upload(&http, ctx, zone_opt, &clean_remote, ct, size, &sha256, reqwest::blocking::Body::sized(file.take(size), size))?
             } else if let Some(local) = local_bunny {
@@ -498,8 +500,9 @@ impl Machine {
                         Err(_) => false,
                     };
                     if unchanged {
-                        fs::remove_file(&resolved).map_err(|e| format!("uploaded to Bunny Storage, but failed to remove `{}`: {e}", resolved.display()))?;
-                        result.deleted_local = Some(true);
+                        let removed = fs::remove_file(&resolved);
+                        result.deleted_local = Some(removed.is_ok());
+                        result.warning = removed.err().map(|e| format!("uploaded, but could not delete `{}`: {e}", resolved.display()));
                     } else {
                         result.deleted_local = Some(false);
                         result.warning = Some(format!(
@@ -1503,6 +1506,43 @@ mod tests {
         assert!(res_rep.warning.as_deref().unwrap_or("").contains("changed"), "{res_rep:?}");
         assert!(replaced.exists(), "renamed replacement file must be kept on disk");
         assert_eq!(fs::read(&replaced).unwrap(), b"replaced-v2");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_upload_keeps_its_receipt_when_the_local_file_cannot_be_deleted_and_refuses_a_named_pipe() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let m = Machine::new(launch(), None, None, |_| {});
+        let tab = m.open_tab(Some(dir.path().display().to_string()), false).unwrap();
+        let base = start_http_server(|_, _, body| {
+            let payload = json!({
+                "zone": "media-zone", "path": "clip.mp4", "size": body.len(), "content_type": "video/mp4",
+                "sha256": sha256_bytes(&body), "public_url": "https://cdn.example.com/clip.mp4"
+            });
+            (200, vec![("Content-Type".into(), "application/json".into())], payload.to_string().into_bytes())
+        });
+        m.set_hub_http(Some(HubHttp { base_url: base, machine_token: "tok".into() }));
+        let upload = |local: &str| {
+            let call = ToolCall::Upload { local_path: Some(local.into()), content: None, remote_path: "clip.mp4".into(), zone: None, content_type: None, delete_local: true };
+            m.bunny(Some(&tab), None, call)
+        };
+
+        let locked = dir.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("clip.mp4"), b"video").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let sent = upload("locked/clip.mp4");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let sent: UploadResult = serde_json::from_str(&sent.unwrap()).unwrap();
+        assert_eq!((sent.deleted_local, sent.public_url.as_deref()), (Some(false), Some("https://cdn.example.com/clip.mp4")));
+        assert!(sent.warning.as_deref().unwrap_or("").contains("could not delete"), "{sent:?}");
+        assert!(locked.join("clip.mp4").exists());
+
+        let pipe = std::ffi::CString::new(dir.path().join("pipe").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let err = upload("pipe").unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
     }
 
     #[test]
