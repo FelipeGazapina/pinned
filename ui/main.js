@@ -1289,7 +1289,7 @@ if (!TAURI) {
     if (!dragsFiles(e)) return;
     e.preventDefault();
     delete terms.dataset.dropping;
-    attachFiles(active, [...e.dataTransfer.files]);
+    if (!dialogOpen()) attachFiles(active, [...e.dataTransfer.files]);
   });
 }
 

@@ -256,7 +256,7 @@ test("live pushes: a call opened, a call resolved and a run changed", () => {
 test("the nav: team, calls badge, bots with a dot each, groups, no chat, the person", () => {
   const p = page({ calls: [call(), call({ id: "c2", workflow: "w2", run: "r2", asked: [{ kind: "person", account: ME }] })] });
   const html = p.eval("tcNavHtml(tcCurrent(), 'team-calls')");
-  assert.match(text(html), /^North Studio Calls 2 Bots Test publisher PR reviewer Friday summary Create a bot Groups @publishing @reviewers Projects No projects in the team yet\. Bruno Lima$/);
+  assert.match(text(html), /^North Studio Calls 2 Bots Test publisher PR reviewer Friday summary Create a bot Import a bot Groups @publishing @reviewers Projects No projects in the team yet\. Bruno Lima$/);
   assert.deepEqual(here(p.eval("tcStore.bots.map(tcBotDot)")).map((d) => d.tone), ["call", "call", "off"]);
   assert.ok(!/chat/i.test(html), "no chat item");
   assert.match(html, /data-tc-nav="team-calls"/);
@@ -334,7 +334,7 @@ test("the team nav has no chat item", () => {
   p.set("projects", sitePs);
   const html = p.eval("tcNavHtml(tcCurrent(), 'team-calls')");
   assert.ok(!/chat/i.test(html), "no chat row, link or label");
-  assert.deepEqual([...html.matchAll(/data-tc-nav="([^"]+)"/g)].map((m) => m[1]).filter((k, i, all) => all.indexOf(k) === i).sort(), ["team-bot", "team-bot-new", "team-calls", "team-group"]);
+  assert.deepEqual([...html.matchAll(/data-tc-nav="([^"]+)"/g)].map((m) => m[1]).filter((k, i, all) => all.indexOf(k) === i).sort(), ["team-bot", "team-bot-import", "team-bot-new", "team-calls", "team-group"]);
   assert.ok(!/chat/i.test(read("gui-team-nav.js").replace(/\/\*\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "")), "and no code for one");
 });
 
