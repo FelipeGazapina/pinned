@@ -5,7 +5,8 @@ videos and fullscreen apps. When the agent finishes or needs your approval, the 
 even while you're watching something else. It runs on Windows and Linux too.
 
 pinned hosts the official `claude` CLI in a terminal. It uses your existing Claude Code login,
-and it never reads your credentials or calls the Anthropic API.
+and it never reads your credentials or calls the Anthropic API. It runs Google's Antigravity the
+same way, through its official `agy` CLI.
 
 ## Install
 
@@ -109,7 +110,7 @@ session is idle. Any thread in a project can fan out the same way: it keeps its 
 file tools and can still start workers with the `delegate_task` tool, and a worker's news goes back
 to the thread that started it while no orchestrator runs.
 
-The orchestrator needs a Claude Code account.
+The orchestrator needs a Claude Code or Antigravity account.
 
 ### Project memory
 
@@ -302,18 +303,19 @@ folder. Uploads older than a day are deleted.
 
 ## Accounts
 
-An account is one login of an agent CLI: a Claude Code subscription or a Codex login. Each
-project picks the account that runs its sessions, and pays for them, so a work project and a
-personal one can use different subscriptions on the same Mac.
+An account is one login of an agent CLI: a Claude Code subscription, a Google account in
+Antigravity or a Codex login. Each project picks the account that runs its sessions, and pays for
+them, so a work project and a personal one can use different subscriptions on the same Mac.
 
 Settings → **Accounts** lists them, with the email, organization and plan each CLI reports.
-Three are built in and can't be removed: **Claude Code**, the login in `~/.claude`,
-**Codex**, the login in `~/.codex`, and **Cursor**, the login in Cursor's own home. Without
-changing anything, every project runs under the built-in Claude Code account, as before.
+Four are built in and can't be removed: **Claude Code**, the login in `~/.claude`,
+**Codex**, the login in `~/.codex`, **Cursor**, the login in Cursor's own home, and
+**Antigravity**, the login in `~/.pinned/antigravity`. Without changing anything, every project
+runs under the built-in Claude Code account, as before.
 
 To add one, pick the provider, type a name such as `Work` and click **Add account**. Then click
-**Sign in**: pinned opens a tab running the CLI's own login (`claude auth login` or `codex
-login`) for that account. Finish it in the browser page it opens and close the tab. **Sign in
+**Sign in**: pinned opens a tab running the CLI's own login (`claude auth login`, `codex login`
+or `agy`'s) for that account. Finish it in the browser page it opens and close the tab. **Sign in
 again** switches the login of an account that already has one.
 
 Pick **OpenCode Go** to add a Go subscription. Paste the `oc_sk_...` API key from the OpenCode
@@ -322,8 +324,17 @@ Go's Anthropic gateway, so the orchestrator, workflows, memory, delegation, resu
 work as they do for a Claude Code account. Go is an auth mode of Claude Code, not another CLI.
 **Replace key** changes the key without losing the account's conversations.
 
+An **Antigravity** account runs Google's official `agy` CLI as its Agent Client Protocol server,
+`agy acp`, which Google offers to other apps. Where `agy` isn't installed, **Sign in** offers to
+install it from Google. The sign-in, the models and the tools stay with `agy`, on a profile apart
+from the one `agy` uses in your own terminal. An Antigravity thread works as a Claude Code one
+does: permissions, questions, plans, access modes, models and effort, skills, subagent
+workers, MCP servers, project memory, the orchestrator, workflows, resume and fork. Google reports
+no limits to pinned, so the usage meter stays hidden, and the global orchestrator still needs a
+Claude Code account.
+
 Each added account keeps its credentials in a home of its own, which pinned passes to the CLI
-as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`: on a Mac,
+as `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `PINNED_ANTIGRAVITY_HOME`: on a Mac,
 `~/Library/Application Support/dev.personal-harness.pinned/accounts/<id>`, and on a server,
 `accounts/<id>` in the node's config directory. pinned never reads a CLI login. An OpenCode Go
 key is the one secret pinned reads and passes on, and it lives in that home in a file only its
@@ -336,9 +347,9 @@ account it started with. A tab that runs under an account other than the built-i
 one shows that account's name in the tab bar.
 
 A workflow runs under its project's account unless its **Run a session** step picks one
-under **Account**. Only Claude Code accounts can run a workflow. A machine where that account
-is missing or signed out refuses the run, so it goes to the next online machine where it is
-signed in.
+under **Account**. Only Claude Code and Antigravity accounts can run a workflow. A machine where
+that account is missing or signed out refuses the run, so it goes to the next online machine where
+it is signed in.
 
 The usage meter shows the active tab's account. Each Claude Code account has its own limits. A
 Go account reports the rolling 5-hour and weekly allowances, and Usage → **Limits** also shows
@@ -359,18 +370,20 @@ lists Favorites and every signed-in Claude Code and OpenCode Go account. Pick a 
 account and the same conversation moves there. pinned copies its transcript into that account's
 home and resumes it with `--model`, so the thread continues instead of starting over. A model id
 belongs to one auth, so a move without a new pick drops the old model and lets the account choose.
+A thread with no conversation yet also lists the Antigravity accounts. A conversation stays with
+the provider that started it.
 
 ## Delegating to other providers
 
-pinned wires its MCP server into Claude and Codex tabs only, so a Cursor tab cannot
+pinned wires its MCP server into Claude, Antigravity and Codex tabs only, so a Cursor tab cannot
 delegate unless you add pinned to Cursor's MCP config. `cursor-agent` only loads MCP
-servers from `~/.cursor/mcp.json`, and pinned does not write that file. A Claude or
+servers from `~/.cursor/mcp.json`, and pinned does not write that file. A Claude, Antigravity or
 Codex session can hand a task to another signed-in account. Ask for it in the session.
 
 A child called from a thread is a worker thread nested under it in the sidebar, counted with
-the project's workers. A Claude Code or OpenCode Go child runs in that thread, on the account,
-model and effort the call names, so you can open it and follow it while it works. The task ends
-with the thread's first finished turn, and its summary is that turn's last reply. Cursor and
+the project's workers. A Claude Code, OpenCode Go or Antigravity child runs in that thread, on the
+account, model and effort the call names, so you can open it and follow it while it works. The task
+ends with the thread's first finished turn, and its summary is that turn's last reply. Cursor and
 Codex report no turns to pinned, so their child runs headless: its thread shows the child's
 steps while it works, with **Cancel**, and resumes its conversation once it has finished. A
 child called outside a thread, as from the CLI, runs headless with no thread.
@@ -851,6 +864,10 @@ install, and restart.
 - `crates/core/src/machine.rs` runs each tab's `claude` in a pseudo-terminal
   (`crates/core/src/pty.rs`) and keeps the last 256 KiB of its output for whoever attaches.
   `ui/` renders it with xterm.js.
+- `crates/core/src/antigravity.rs` is what an Antigravity tab runs in that terminal,
+  `pinned antigravity <agy> <flags>`. It speaks the Agent Client Protocol with `agy acp` and takes
+  Claude Code's flags, keys, hooks and settings, and it writes a transcript in Claude Code's form,
+  so the rest of pinned reads both alike.
 - `crates/core/src/hooks.rs` passes Claude Code a `--settings` file with `UserPromptSubmit`, `Stop` and
   `Notification` hooks. Each hook runs `pinned hook <status>`, which forwards the event to the
   window over a Unix socket, which Windows has had since Windows 10 version 1803. Your own
