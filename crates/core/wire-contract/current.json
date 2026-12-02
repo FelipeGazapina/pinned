@@ -8816,6 +8816,28 @@
                   "kind",
                   "source"
                 ]
+              },
+              {
+                "description": "A GitHub issue in `repo` (`owner/name`) created with or given `label`. Empty `label` matches any newly created issue.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-issue"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "label"
+                ]
               }
             ]
           },
@@ -9775,6 +9797,28 @@
                 "required": [
                   "kind",
                   "source"
+                ]
+              },
+              {
+                "description": "`Trigger::GithubIssue`: an open GitHub issue in `repo` (`owner/name`) created with or given `label` (empty matches any new issue).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-issue"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "label"
                 ]
               }
             ]
@@ -23338,6 +23382,27 @@
                   "kind",
                   "source"
                 ]
+              },
+              {
+                "description": "A GitHub issue in `repo` (`owner/name`) created with or given `label`. Empty `label` matches any newly created issue.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-issue"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo"
+                ]
               }
             ]
           },
@@ -24270,6 +24335,27 @@
                 "required": [
                   "kind",
                   "source"
+                ]
+              },
+              {
+                "description": "`Trigger::GithubIssue`: an open GitHub issue in `repo` (`owner/name`) created with or given `label` (empty matches any new issue).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-issue"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo"
                 ]
               }
             ]
@@ -33964,6 +34050,28 @@
                   "kind",
                   "source"
                 ]
+              },
+              {
+                "description": "A GitHub issue in `repo` (`owner/name`) created with or given `label`. Empty `label` matches any newly created issue.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-issue"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "label"
+                ]
               }
             ]
           },
@@ -34932,6 +35040,28 @@
                 "required": [
                   "kind",
                   "source"
+                ]
+              },
+              {
+                "description": "`Trigger::GithubIssue`: an open GitHub issue in `repo` (`owner/name`) created with or given `label` (empty matches any new issue).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-issue"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "label"
                 ]
               }
             ]
@@ -45338,6 +45468,27 @@
                   "kind",
                   "source"
                 ]
+              },
+              {
+                "description": "A GitHub issue in `repo` (`owner/name`) created with or given `label`. Empty `label` matches any newly created issue.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-issue"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo"
+                ]
               }
             ]
           },
@@ -46279,6 +46430,27 @@
                 "required": [
                   "kind",
                   "source"
+                ]
+              },
+              {
+                "description": "`Trigger::GithubIssue`: an open GitHub issue in `repo` (`owner/name`) created with or given `label` (empty matches any new issue).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-issue"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo"
                 ]
               }
             ]
@@ -53763,6 +53935,28 @@
                   "kind",
                   "source"
                 ]
+              },
+              {
+                "description": "A GitHub issue in `repo` (`owner/name`) created with or given `label`. Empty `label` matches any newly created issue.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-issue"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "label"
+                ]
               }
             ]
           },
@@ -54732,6 +54926,28 @@
                   "kind",
                   "source"
                 ]
+              },
+              {
+                "description": "`Trigger::GithubIssue`: an open GitHub issue in `repo` (`owner/name`) created with or given `label` (empty matches any new issue).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-issue"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "label"
+                ]
               }
             ]
           },
@@ -55378,6 +55594,27 @@
                 "required": [
                   "kind",
                   "source"
+                ]
+              },
+              {
+                "description": "A GitHub issue in `repo` (`owner/name`) created with or given `label`. Empty `label` matches any newly created issue.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-issue"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo"
                 ]
               }
             ]
@@ -56320,6 +56557,27 @@
                 "required": [
                   "kind",
                   "source"
+                ]
+              },
+              {
+                "description": "`Trigger::GithubIssue`: an open GitHub issue in `repo` (`owner/name`) created with or given `label` (empty matches any new issue).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-issue"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo"
                 ]
               }
             ]
@@ -64083,6 +64341,28 @@
                   "kind",
                   "source"
                 ]
+              },
+              {
+                "description": "A GitHub issue in `repo` (`owner/name`) created with or given `label`. Empty `label` matches any newly created issue.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-issue"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "label"
+                ]
               }
             ]
           },
@@ -65051,6 +65331,28 @@
                 "required": [
                   "kind",
                   "source"
+                ]
+              },
+              {
+                "description": "`Trigger::GithubIssue`: an open GitHub issue in `repo` (`owner/name`) created with or given `label` (empty matches any new issue).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-issue"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "label"
                 ]
               }
             ]
@@ -66800,6 +67102,27 @@
                   "kind",
                   "source"
                 ]
+              },
+              {
+                "description": "A GitHub issue in `repo` (`owner/name`) created with or given `label`. Empty `label` matches any newly created issue.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-issue"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo"
+                ]
               }
             ]
           },
@@ -67741,6 +68064,27 @@
                 "required": [
                   "kind",
                   "source"
+                ]
+              },
+              {
+                "description": "`Trigger::GithubIssue`: an open GitHub issue in `repo` (`owner/name`) created with or given `label` (empty matches any new issue).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-issue"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo"
                 ]
               }
             ]
@@ -76986,6 +77330,28 @@
                   "kind",
                   "source"
                 ]
+              },
+              {
+                "description": "A GitHub issue in `repo` (`owner/name`) created with or given `label`. Empty `label` matches any newly created issue.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-issue"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "label"
+                ]
               }
             ]
           },
@@ -77954,6 +78320,28 @@
                 "required": [
                   "kind",
                   "source"
+                ]
+              },
+              {
+                "description": "`Trigger::GithubIssue`: an open GitHub issue in `repo` (`owner/name`) created with or given `label` (empty matches any new issue).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-issue"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "label"
                 ]
               }
             ]
@@ -82270,6 +82658,27 @@
                   "kind",
                   "source"
                 ]
+              },
+              {
+                "description": "A GitHub issue in `repo` (`owner/name`) created with or given `label`. Empty `label` matches any newly created issue.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-issue"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo"
+                ]
               }
             ]
           },
@@ -83211,6 +83620,27 @@
                 "required": [
                   "kind",
                   "source"
+                ]
+              },
+              {
+                "description": "`Trigger::GithubIssue`: an open GitHub issue in `repo` (`owner/name`) created with or given `label` (empty matches any new issue).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-issue"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo"
                 ]
               }
             ]

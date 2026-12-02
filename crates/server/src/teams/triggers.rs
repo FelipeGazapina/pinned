@@ -39,6 +39,7 @@ fn kind(trigger: &Trigger) -> &'static str {
         Trigger::LinearStatus { .. } => "linear_status",
         Trigger::LinearAssigned { .. } => "linear_assigned",
         Trigger::Schedule { .. } => "schedule",
+        Trigger::GithubIssue { .. } => "github_issue",
         // Refused before a start: a team bot can't have it yet.
         Trigger::Observability { .. } => "observability",
     }
@@ -179,5 +180,15 @@ fn subject_name(subject: &Subject) -> &'static str {
     match subject {
         Subject::LinearIssue { .. } => "issue",
         Subject::SlackThread { .. } => "thread",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_names_github_issue_trigger() {
+        assert_eq!(kind(&Trigger::GithubIssue { repo: "acme/app".into(), label: "bug".into() }), "github_issue");
     }
 }
