@@ -34,6 +34,7 @@ const TB_TEXT = {
     runNowDraft: "Turn the bot on first: a draft does not run.",
     turnOff: "Turn the bot off",
     turnOn: "Off, turn it on",
+    export: "Export",
     switching: "Working…",
     askToTurnOn: (who) => `Ask ${who} to turn it on.`,
     needKeys: "The team needs its Upstash key and Claude token before a bot can run.",
@@ -140,6 +141,7 @@ const TB_TEXT = {
     ],
     own: "Or describe it in your own words",
     ownPlaceholder: "E.g. whenever a PR is open, check that it has tests",
+    importBtn: "Import workflow",
     s2Title: "Here is the plan. Is it right?",
     s2About: "These are the steps the bot is given, in this order. Nothing was worked out from your words: change any step, add or remove one.",
     s2AboutOwn: "Your description is the only step for now. Write the steps the way you want them done, one by one.",
@@ -382,7 +384,7 @@ const tbFires = (s) => {
 const tbTriggerOk = (s) => (s.trigger === "linear-label" ? !!s.label.trim() : s.trigger === "slack-mention" ? !!s.channel.trim() : true);
 
 /** The workflow the hub stores for a bot made here, as `save_bot`'s `connector`: one Session step and the chosen trigger. A new one has the id made for it. */
-function tbConnector({ id = "", name, steps, repo, trigger }) {
+function tbConnector({ id = "", name, steps, repo, trigger, config = null }) {
   const watch = tbTrigger(trigger);
   return {
     id,
@@ -391,12 +393,12 @@ function tbConnector({ id = "", name, steps, repo, trigger }) {
     trigger: watch,
     folder: "",
     repo,
-    model: "opus",
-    effort: "high",
-    permissionMode: "auto",
-    worktree: false,
-    proof: false,
-    instructions: "",
+    model: config?.model !== undefined ? config.model : "opus",
+    effort: config?.effort || "high",
+    permissionMode: config?.permissionMode || "auto",
+    worktree: config ? Boolean(config.worktree) : false,
+    proof: config ? Boolean(config.proof) : false,
+    instructions: config?.instructions ?? "",
     graph: {
       nodes: [
         { id: "trigger-1", name: "Trigger", position: [0, 0], type: "trigger", watch },
@@ -432,10 +434,10 @@ function tbNewId() {
 
 /** The `save_bot` a save sends: `id` is the bot's workflow, the uuid made for a new bot or the id a bot already has,
  * in the bot and in its connector alike (the hub refuses a bot for another workflow than the one it saves). */
-const tbSavePayload = ({ id, name, steps, repo, trigger, who, once, limits }) => ({
+const tbSavePayload = ({ id, name, steps, repo, trigger, who, once, limits, config = null }) => ({
   op: "save_bot",
   bot: tbBotOf({ workflow: id, name, who, once, limits }),
-  connector: tbConnector({ id, name, steps, repo, trigger }),
+  connector: tbConnector({ id, name, steps, repo, trigger, config }),
 });
 
 /** "today", "yesterday", the weekday for the last week, then the date. */
@@ -626,6 +628,7 @@ function tbBotHtml(ui, team) {
   const toggle = bot.on
     ? tbButton(`data-tb="toggle" aria-pressed="true"`, ui.busy === "toggle" ? t.switching : t.turnOff, "secondary", ui.busy === "toggle")
     : tbButton(`data-tb="toggle" aria-pressed="false"`, ui.busy === "toggle" ? t.switching : t.turnOn, "secondary", ui.busy === "toggle" || !may);
+  const exportBtn = tbButton('data-tb="export"', t.export, "secondary", !workflow || workflowFailed);
 
   const steps = tbStepsOf(tbWorkflowPrompt(workflow));
   const manual = workflow?.trigger?.kind === "manual" || (workflow?.trigger?.kind === "linear-label" && workflow.trigger.label === TB_MANUAL_LABEL);
@@ -670,7 +673,7 @@ function tbBotHtml(ui, team) {
   return `<div class="tb-head">
       <div class="tb-who">${tbMono(name, "big")}<div class="tb-titles"><h1>${tbEsc(name)}${bot.on ? "" : ` <span class="tb-tag draft">${tbEsc(t.draft)}</span>`}</h1>
         <div class="tb-sub">${tbEsc(t.of(project, owner))}${bot.once ? ` <span class="tb-tag">${tbEsc(t.once)}</span>` : ""}</div></div></div>
-      <div class="tb-actions">${runBtn}${toggle}</div>
+      <div class="tb-actions">${runBtn}${toggle}${exportBtn}</div>
     </div>
     ${tbError(ui.error && ui.state === "ready" ? ui.error : "")}${offNote}${notice}${needKeys ? tbNeedKeysHtml(team, members) : ""}
     <section class="tb-section"><h2>${tbEsc(manual ? t.doesManual : firesOn ? t.doesOn(firesOn) : t.does)}</h2>${stepRows.length ? `<ol class="tb-steps">${stepRows.join("")}</ol>` : `<p class="tb-hint">${tbEsc(workflowFailed ? t.stepsFailed : t.noSteps)}</p>`}</section>
@@ -694,6 +697,11 @@ const TB_BOT_ACTS = {
   "connect-ai": () => openTeamConnect(),
   "open-group": (b) => openTeamGroup(b.dataset.handle),
   "open-run": (b) => openTeamRun(b.dataset.run),
+  export() {
+    const data = tbBotUi.data;
+    if (!data?.workflow || data.workflowFailed || typeof downloadWorkflowExport !== "function") return;
+    downloadWorkflowExport(data.workflow, data.bot);
+  },
   async "run-now"() {
     const ui = tbBotUi;
     ui.busy = "run";
@@ -915,6 +923,7 @@ function showGroup() {
 // ---- Create a bot -------------------------------------------------------------------------------
 
 const tbWiz = {};
+let tbPendingImport = null;
 function tbWizReset() {
   Object.assign(tbWiz, {
     step: 1,
@@ -923,6 +932,9 @@ function tbWizReset() {
     name: "",
     steps: [],
     once: false,
+    limits: null,
+    connectorConfig: null,
+    importNote: "",
     trigger: "manual",
     label: "",
     channel: "",
@@ -992,10 +1004,12 @@ function tbWizHtml(team) {
   if (s.step === 1) {
     body = `${kicker(1)}<h1>${tbEsc(w.s1Title)}</h1><p class="tb-lede">${tbEsc(w.s1About)}</p>
       <div class="tb-choices">${w.ideas.map((i) => `<button type="button" class="tb-choice" data-tb="idea" data-idea="${i.id}" aria-pressed="${s.idea === i.id}"><span class="tb-choice-title">${tbEsc(i.title)}</span><span class="tb-choice-text">${tbEsc(i.text)}</span></button>`).join("")}</div>
-      <div class="tb-field"><label for="tb-desc">${tbEsc(w.own)}</label><input id="tb-desc" type="text" data-tb-input="desc" value="${tbEsc(s.desc)}" placeholder="${tbEsc(w.ownPlaceholder)}" autocomplete="off"></div>`;
+      <div class="tb-field"><label for="tb-desc">${tbEsc(w.own)}</label><input id="tb-desc" type="text" data-tb-input="desc" value="${tbEsc(s.desc)}" placeholder="${tbEsc(w.ownPlaceholder)}" autocomplete="off"></div>
+      <div class="tb-actions">${tbButton('data-tb="import"', w.importBtn, "secondary")}</div>`;
   } else if (s.step === 2) {
     const own = !s.idea;
     body = `${kicker(2)}<h1>${tbEsc(w.s2Title)}</h1><p class="tb-lede">${tbEsc(own ? w.s2AboutOwn : w.s2About)}</p>
+      ${s.importNote ? `<p class="tb-import-note" role="status">${tbEsc(s.importNote)}</p>` : ""}
       <div class="tb-field"><label for="tb-name">${tbEsc(w.nameLabel)}</label><input id="tb-name" type="text" data-tb-input="name" value="${tbEsc(s.name)}" autocomplete="off"></div>
       <ol class="tb-steps editable">${s.steps.map((text, i) => `<li class="tb-step edit"><span class="tb-n">${i + 1}</span><input type="text" class="tb-step-input" data-tb-input="step" data-i="${i}" value="${tbEsc(text)}" aria-label="${tbEsc(w.stepLabel(i + 1))}" placeholder="${tbEsc(w.stepPlaceholder)}" autocomplete="off"><button type="button" class="tb-x" data-tb="remove-step" data-i="${i}" aria-label="${tbEsc(w.removeStep(i + 1))}" title="${tbEsc(w.removeStep(i + 1))}">×</button></li>`).join("")}</ol>
       ${s.steps.some((x) => x.trim()) ? "" : `<p class="tb-hint">${tbEsc(w.noSteps)}</p>`}
@@ -1021,7 +1035,7 @@ function tbWizHtml(team) {
         s.data.projects.length
           ? `<span class="tb-pills">${s.data.projects.map((p) => `<button type="button" class="tb-opt" data-tb="project" data-key="${tbEsc(p.key)}" aria-pressed="${s.project === p.key}">${tbEsc(p.name)}</button>`).join("")}</span>`
           : `<span class="tb-value">${tbEsc(w.noProjects)}</span>`
-      }</div><div class="tb-row"><span>${tbEsc(w.time)}</span><span class="tb-value">${tbEsc(w.timeValue(TB_POLICY.minutes))}</span></div><p class="tb-foot tb-limit-note">${tbEsc(w.maxLife)}</p></div>
+      }</div><div class="tb-row"><span>${tbEsc(w.time)}</span><span class="tb-value">${tbEsc(w.timeValue(s.limits?.minutes ?? TB_POLICY.minutes))}</span></div><p class="tb-foot tb-limit-note">${tbEsc(w.maxLife)}</p></div>
       <div class="tb-card tb-guard">${tbAsksHtml()}</div><p class="tb-lede">${tbEsc(w.draftNote(`${who}${groups.length ? " (or the owner)" : ""}`))}</p>`;
   } else {
     const name = s.saved?.name ?? s.name;
@@ -1047,6 +1061,52 @@ function tbWizDraw() {
   if (target) pageView?.querySelector?.(target)?.focus?.();
 }
 
+function tbApplyImported(parsed) {
+  const api = globalThis.PinnedWorkflowTransfer;
+  if (!api) return;
+  const team = tbTeam();
+  const draft = api.toTeamWizardDraft(parsed, {
+    policy: TB_POLICY,
+    ceilingTimes: 4,
+    isOwner: team?.role === "owner",
+  });
+  const notes = ["Imported basic workflow settings. Choose the trigger details, who to call, and project for this team."];
+  if (draft.triggerAdjusted) notes.push("Trigger switched to manual because team bots support manual, Linear label, and Slack mention triggers.");
+  if (draft.hasNonLinearGraph) notes.push("Only basic steps and portable settings were carried into this team bot.");
+  Object.assign(tbWiz, {
+    step: 2,
+    idea: null,
+    desc: "",
+    name: draft.name,
+    steps: draft.steps,
+    trigger: draft.trigger,
+    label: draft.label,
+    channel: draft.channel,
+    once: draft.once,
+    limits: draft.limits,
+    connectorConfig: draft.connectorConfig,
+    importNote: notes.join(" "),
+    error: "",
+  });
+  tbWizDraw();
+}
+
+function openTeamBotImport() {
+  if (typeof openWorkflowImportDialog !== "function") return;
+  openWorkflowImportDialog({
+    target: "team",
+    onImport(parsed) {
+      if (tbShown() === "team-bot-new" && tbWiz.data) {
+        tbApplyImported(parsed);
+        return;
+      }
+      tbPendingImport = parsed;
+      if (tbShown() !== "team-bot-new") openTeamBotNew();
+      else tbWizLoad();
+    },
+  });
+}
+
 async function tbWizLoad() {
   tbWiz.loadError = "";
   tbWiz.data = null;
@@ -1056,7 +1116,14 @@ async function tbWizLoad() {
     const list = (v) => (Array.isArray(v) ? v : []);
     tbWiz.data = { members: list(members), groups: list(groups), projects: list(projects) };
     if (!tbWiz.project && tbWiz.data.projects.length === 1) tbWiz.project = tbWiz.data.projects[0].key;
+    if (tbPendingImport) {
+      const imported = tbPendingImport;
+      tbPendingImport = null;
+      tbApplyImported(imported);
+      return;
+    }
   } catch (e) {
+    tbPendingImport = null;
     tbWiz.loadError = tbErrorText(e);
   }
   tbWizDraw();
@@ -1075,7 +1142,17 @@ async function tbWizCreate() {
   tbWizDraw();
   try {
     if (!s.newId) s.newId = tbNewId();
-    const save = tbSavePayload({ id: s.newId, name, steps, repo: project?.repo ?? "", trigger: s, who: s.who, once: s.once });
+    const save = tbSavePayload({
+      id: s.newId,
+      name,
+      steps,
+      repo: project?.repo ?? "",
+      trigger: s,
+      who: s.who,
+      once: s.once,
+      limits: s.limits,
+      config: s.connectorConfig,
+    });
     const reply = await tbCall(save);
     s.workflow = String(reply?.workflow ?? "");
     if (!s.workflow) throw "the hub did not name the saved bot";
@@ -1093,10 +1170,11 @@ async function tbWizCreate() {
 const TB_WIZ_ACTS = {
   reload: () => tbWizLoad(),
   "back-team": () => tbOpenHome(),
+  import: () => openTeamBotImport(),
   idea(b) {
     const idea = TB_TEXT.wiz.ideas.find((i) => i.id === b.dataset.idea);
     if (!idea) return;
-    Object.assign(tbWiz, { idea: idea.id, desc: "", name: idea.name, steps: [...TB_IDEA_STEPS[idea.id]] });
+    Object.assign(tbWiz, { idea: idea.id, desc: "", name: idea.name, steps: [...TB_IDEA_STEPS[idea.id]], limits: null, connectorConfig: null, importNote: "" });
     tbWizDraw();
   },
   prev() {

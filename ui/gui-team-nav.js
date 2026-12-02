@@ -50,11 +50,14 @@ function tcNavHtml(team, page) {
     ? `<button type="button" class="nav-row tc-row${page === "team-calls" ? " active" : ""}" data-tc-nav="team-calls"><span class="label">Calls</span><span class="count"${open ? "" : " hidden"} title="${open} waiting on you">${open || ""}</span></button>`
     : "";
   const board = tcNavOpens("team-board") ? `<button type="button" class="nav-row tc-row${page === "team-board" ? " active" : ""}" data-tc-nav="team-board"><span class="label">Board</span></button>` : "";
+  const importBot = tcNavOpens("team-bot-new")
+    ? `<button type="button" class="nav-row tc-row" data-tc-nav="team-bot-import"><span class="label">Import a bot</span></button>`
+    : "";
   return `<div class="tc-team"><span class="tc-mark tc-team-mark" aria-hidden="true">${esc(tcInitials(team.name))}</span><span class="tc-team-name">${esc(team.name)}</span></div>
     ${held}
     ${calls}
     ${board}
-    <div class="tc-section"><div class="tc-head">Bots</div>${bots}${row("team-bot-new", `<span class="label">Create a bot</span>`, { attrs: ' data-create="true"' })}</div>
+    <div class="tc-section"><div class="tc-head">Bots</div>${bots}${row("team-bot-new", `<span class="label">Create a bot</span>`, { attrs: ' data-create="true"' })}${importBot}</div>
     <div class="tc-section"><div class="tc-head">Groups</div>${groups}</div>
     ${me.owner && tcNavOpens("team-invites") ? `<div class="tc-section"><div class="tc-head">People</div>${row("team-invites", `<span class="label">Invite people</span>`)}</div>` : ""}
     ${me.owner ? `<div class="tc-section"><div class="tc-head">AI account</div><button type="button" class="nav-row tc-row" data-tc-nav="team-connect"><span class="label">Connect AI account</span></button></div>` : ""}
@@ -101,6 +104,10 @@ function tcNavDraw() {
 function tcNavOpen(button) {
   const key = button.dataset.tcNav;
   if (key === "team-connect") return openTeamConnect();
+  if (key === "team-bot-import") {
+    if (typeof openTeamBotImport === "function") openTeamBotImport();
+    return;
+  }
   if (!tcNavOpens(key)) return;
   if (key === "team-bot" && button.dataset.workflow) openTeamBot(button.dataset.workflow);
   else if (key === "team-group" && button.dataset.handle) openTeamGroup(button.dataset.handle);
