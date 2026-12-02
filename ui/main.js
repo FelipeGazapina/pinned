@@ -853,9 +853,14 @@ function removeTab(tab, forget) {
 }
 
 function activate(tab) {
-  delete document.body.dataset.page;
-  picker.hidden = true;
-  show(tab);
+  const nav = globalThis.pinnedPerf?.startNav("thread:switch");
+  try {
+    delete document.body.dataset.page;
+    picker.hidden = true;
+    show(tab);
+  } finally {
+    nav?.syncDone();
+  }
 }
 
 const AWAKE_EVERY_MS = 60 * 1000;
@@ -933,39 +938,45 @@ function refit(tab) {
 }
 
 function render() {
-  for (const tab of tabs) {
-    const remote = tab.machine !== LOCAL;
-    const where = remote ? `${machineName(tab.machine)}: ` : "";
-    tab.button.dataset.status = statusOf(tab);
-    const name = tab.button.querySelector(".name");
-    name.textContent = tabName(tab);
-    if (tab.view.bypass) name.prepend(Object.assign(document.createElement("span"), { className: "warn", textContent: "⚠ " }));
-    const badge = tab.button.querySelector(".badge");
-    badge.hidden = !remote;
-    badge.textContent = remote ? initials(machineName(tab.machine)) : "";
-    const other = tab.view.account !== DEFAULT_ACCOUNT;
-    if ((other || tab.view.resume_at || tab === active) && !machines.get(tab.machine).accountsAsked) accountsOf(tab.machine).catch(console.warn);
-    const named = accountOf(tab.machine, tab.view.account);
-    const accountBadge = tab.button.querySelector(".badge.account");
-    accountBadge.hidden = !other;
-    accountBadge.textContent = other ? accountName(tab.machine, tab.view.account) : "";
-    accountBadge.title = named ? `${named.name} (${named.provider_name})` : tab.view.account;
-    tab.button.title = `${where}${tab.view.cwd}${tab.view.bypass ? "\nPermissions skipped" : ""}`;
+  const perf = globalThis.pinnedPerf;
+  const t0 = perf ? performance.now() : 0;
+  try {
+    for (const tab of tabs) {
+      const remote = tab.machine !== LOCAL;
+      const where = remote ? `${machineName(tab.machine)}: ` : "";
+      tab.button.dataset.status = statusOf(tab);
+      const name = tab.button.querySelector(".name");
+      name.textContent = tabName(tab);
+      if (tab.view.bypass) name.prepend(Object.assign(document.createElement("span"), { className: "warn", textContent: "⚠ " }));
+      const badge = tab.button.querySelector(".badge");
+      badge.hidden = !remote;
+      badge.textContent = remote ? initials(machineName(tab.machine)) : "";
+      const other = tab.view.account !== DEFAULT_ACCOUNT;
+      if ((other || tab.view.resume_at || tab === active) && !machines.get(tab.machine).accountsAsked) accountsOf(tab.machine).catch(console.warn);
+      const named = accountOf(tab.machine, tab.view.account);
+      const accountBadge = tab.button.querySelector(".badge.account");
+      accountBadge.hidden = !other;
+      accountBadge.textContent = other ? accountName(tab.machine, tab.view.account) : "";
+      accountBadge.title = named ? `${named.name} (${named.provider_name})` : tab.view.account;
+      tab.button.title = `${where}${tab.view.cwd}${tab.view.bypass ? "\nPermissions skipped" : ""}`;
+    }
+    document.body.dataset.empty = !tabs.length;
+    renderGui();
+    renderCarousel();
+    renderUsage();
+    const header = document.querySelector("header");
+    header.dataset.remote = !!active && active.machine !== LOCAL;
+    if (!active) return;
+    header.dataset.status = statusOf(active);
+    document.getElementById("title").textContent =
+      (active.machine === LOCAL ? "" : `${machineName(active.machine)}  `) + (tilde(active.view.cwd) || "claude");
+    document.getElementById("status-text").textContent =
+      active.view.status === "failed" && active.view.resume_at
+        ? `limit, continues ${new Date(active.view.resume_at * 1000).toLocaleTimeString(APP_LOCALE, { hour: "2-digit", minute: "2-digit" })}`
+        : STATUS_TEXT[statusOf(active)];
+  } finally {
+    if (perf) perf.recordRender("render", performance.now() - t0);
   }
-  document.body.dataset.empty = !tabs.length;
-  renderGui();
-  renderCarousel();
-  renderUsage();
-  const header = document.querySelector("header");
-  header.dataset.remote = !!active && active.machine !== LOCAL;
-  if (!active) return;
-  header.dataset.status = statusOf(active);
-  document.getElementById("title").textContent =
-    (active.machine === LOCAL ? "" : `${machineName(active.machine)}  `) + (tilde(active.view.cwd) || "claude");
-  document.getElementById("status-text").textContent =
-    active.view.status === "failed" && active.view.resume_at
-      ? `limit, continues ${new Date(active.view.resume_at * 1000).toLocaleTimeString(APP_LOCALE, { hour: "2-digit", minute: "2-digit" })}`
-      : STATUS_TEXT[statusOf(active)];
 }
 
 const pill = document.getElementById("pill");

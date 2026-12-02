@@ -988,12 +988,19 @@ fn client_frame(server: &Arc<Server>, account: &Arc<Account>, client: u64, text:
             if account.needs_unlock_for(client, |locked| crate::teams::owner_only(&op, locked)) {
                 return locked(id);
             }
+            let op_label = op.label();
             let (hub, account) = (hub.clone(), account.clone());
             tokio::spawn(async move {
+                let start = std::time::Instant::now();
                 let result = match crate::teams::team_id(team) {
                     Ok(team) => crate::teams::call(&hub, &account, team, op).await,
                     Err(e) => Err(e),
                 };
+                let ms = start.elapsed().as_millis() as u64;
+                crate::traffic::team_call(ms);
+                if ms >= crate::traffic::SLOW_CALL_MS {
+                    eprintln!("pinned-server: slow team call op={op_label} ms={ms} ok={}", result.is_ok());
+                }
                 if let Err(e) = &result {
                     eprintln!("pinned-server: client {client}'s team call failed: {e}");
                 }
@@ -1051,9 +1058,16 @@ fn client_frame(server: &Arc<Server>, account: &Arc<Account>, client: u64, text:
             }
         },
         Ok(ClientFrame::Hub { id, call }) => {
+            let cmd = surface::cmd_of(&call);
             let (hub, account) = (hub.clone(), account.clone());
             tokio::spawn(async move {
+                let start = std::time::Instant::now();
                 let result = hub.hub_call(&account, call).await;
+                let ms = start.elapsed().as_millis() as u64;
+                crate::traffic::hub_call(ms);
+                if ms >= crate::traffic::SLOW_CALL_MS {
+                    eprintln!("pinned-server: slow hub call cmd={cmd} ms={ms} ok={}", result.is_ok());
+                }
                 if let Err(e) = &result {
                     eprintln!("pinned-server: client {client}'s hub call failed: {e}");
                 }

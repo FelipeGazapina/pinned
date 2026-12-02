@@ -96,8 +96,14 @@ function tcStopCalls() {
 }
 function tcDrawCalls() {
   if (shellPage() !== "team-calls") return tcStopCalls();
-  const el = pageView.querySelector(".tc-wrap");
-  if (el) tcPaint(el, tcCallsPageHtml());
+  const perf = globalThis.pinnedPerf;
+  const t0 = perf ? performance.now() : 0;
+  try {
+    const el = pageView.querySelector(".tc-wrap");
+    if (el) tcPaint(el, tcCallsPageHtml());
+  } finally {
+    if (perf) perf.recordRender("tcDrawCalls", performance.now() - t0);
+  }
 }
 function tcShowCalls() {
   tcStore.seen.clear();

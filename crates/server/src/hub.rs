@@ -342,6 +342,8 @@ pub struct Hub {
     pub copies: copies::Copies,
     /// Reporting an issue from the app: pinned's GitHub repository and what the hub keeps about it.
     pub(crate) reports: crate::reports::Reports,
+    /// Automatic performance observability triage via JEV and GitHub issues labeled `observability`.
+    pub(crate) observability: crate::observability::Observability,
     /// `hub --dev`'s time scale. Timers it shortens call `dev.scale`; `Dev::OFF` otherwise.
     pub dev: Dev,
 }
@@ -492,7 +494,8 @@ impl Hub {
         let public_url = public_url.trim_end_matches('/').to_owned();
         let boxes = Boxes::new(box_api, box_policy, &public_url);
         let reports = crate::reports::Reports::start(&db, reports).await;
-        Ok(Arc::new_cyclic(|me| Hub { me: me.clone(), db, public_url, signup, boxes, team_policy, team_join_fails: Mutex::default(), convex_http, accounts: Mutex::default(), sockets: AtomicU64::new(1), agent_locks: Mutex::default(), unlocks: Mutex::default(), going_away: tokio::sync::watch::channel(false).0, held_expired: Mutex::default(), refuse_run_saves: Arc::default(), hold_backstop: Mutex::default(), persisted: Mutex::default(), copies: copies::Copies::new(), reports, dev }))
+        let observability = crate::observability::Observability::from_process_env();
+        Ok(Arc::new_cyclic(|me| Hub { me: me.clone(), db, public_url, signup, boxes, team_policy, team_join_fails: Mutex::default(), convex_http, accounts: Mutex::default(), sockets: AtomicU64::new(1), agent_locks: Mutex::default(), unlocks: Mutex::default(), going_away: tokio::sync::watch::channel(false).0, held_expired: Mutex::default(), refuse_run_saves: Arc::default(), hold_backstop: Mutex::default(), persisted: Mutex::default(), copies: copies::Copies::new(), reports, observability, dev }))
     }
 
     /// Tells every socket to close with a going away frame. The hub stops serving afterwards.
@@ -1240,6 +1243,10 @@ impl Hub {
             }
             HubCall::Reports { ask } => return self.reports_ask(account, ask, false).await,
             HubCall::ReportIssue { draft, shown, draft_id, request_id } => return self.report_issue(account, draft, shown, draft_id, request_id, false).await,
+            HubCall::ReportObservability { incident } => {
+                let result = self.observability.triage(account, incident, self.reports.github_client(), env!("CARGO_PKG_VERSION")).await?;
+                return json(result);
+            }
             HubCall::ListMcpServers => return json(c().await?.mcp_servers()),
             HubCall::SaveMcpServer { id, server, secrets } => return json(c().await?.save_mcp_server(id.as_deref(), server, &secrets)?),
             HubCall::EnableMcpServer { id, enabled } => return json(c().await?.enable_mcp_server(&id, enabled)?),

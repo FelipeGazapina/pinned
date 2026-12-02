@@ -7795,6 +7795,23 @@
                 ]
               },
               {
+                "description": "`observability::TriageResult`: classifies a scrubbed performance incident with the hub's JEV\nmodel (from env var) and files a GitHub issue labeled `observability` when classified as a bug.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "report_observability"
+                  },
+                  "incident": {
+                    "$ref": "#/$defs/Incident"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "incident"
+                ]
+              },
+              {
                 "description": "`mcp::Entry`: adds a server, enabled, or with `id` changes that one, keeping its enabled\nstate. `secrets` holds what the user typed in the app; a name left out or blank keeps the\nvalue the server has, and a new name needs one.",
                 "type": "object",
                 "properties": {
@@ -12494,6 +12511,225 @@
               "folders",
               "files",
               "names"
+            ]
+          },
+          "Incident": {
+            "description": "One performance problem detected by the app and sent to the hub for JEV classification.",
+            "type": "object",
+            "properties": {
+              "severity": {
+                "description": "`\"warn\"` or `\"critical\"`.",
+                "type": "string"
+              },
+              "kind": {
+                "description": "`\"interaction\"`, `\"stall\"`, `\"navigation\"`, `\"render-storm\"`, `\"ipc-sync\"`, `\"ipc-async\"`, `\"hub-rpc\"`, `\"ws-frame\"`.",
+                "type": "string"
+              },
+              "label": {
+                "description": "Privacy-safe operation or control identifier, such as `\"click:button[team-switch]\"` or `\"team:calls\"`.",
+                "type": "string"
+              },
+              "ms": {
+                "description": "Measured duration in milliseconds.",
+                "type": "number",
+                "format": "double"
+              },
+              "workspace": {
+                "description": "`\"personal\"` or `\"team\"`.",
+                "type": "string",
+                "default": ""
+              },
+              "page": {
+                "description": "Active screen, such as `\"page:team-calls\"` or `\"thread\"`.",
+                "type": "string",
+                "default": ""
+              },
+              "app_version": {
+                "type": "string",
+                "default": ""
+              },
+              "shell": {
+                "description": "`\"desktop\"` or `\"web\"`.",
+                "type": "string",
+                "default": ""
+              },
+              "dom_nodes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "tabs": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "in_flight": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": []
+              },
+              "trail": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/TrailStep"
+                },
+                "default": []
+              },
+              "summary": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Summary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "severity",
+              "kind",
+              "label",
+              "ms",
+              "workspace",
+              "page",
+              "app_version",
+              "shell",
+              "dom_nodes",
+              "tabs",
+              "in_flight",
+              "trail",
+              "summary"
+            ]
+          },
+          "TrailStep": {
+            "description": "One recent activity breadcrumb leading up to a performance incident.",
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "default": ""
+              },
+              "label": {
+                "type": "string",
+                "default": ""
+              },
+              "ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "workspace": {
+                "type": "string",
+                "default": ""
+              },
+              "page": {
+                "type": "string",
+                "default": ""
+              }
+            },
+            "required": [
+              "kind",
+              "label",
+              "ms",
+              "workspace",
+              "page"
+            ]
+          },
+          "Summary": {
+            "description": "Compact session KPI context attached to an incident so JEV can tell recurring lag from a blip.",
+            "type": "object",
+            "properties": {
+              "health": {
+                "type": "string",
+                "default": ""
+              },
+              "active_ms": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0,
+                "default": 0
+              },
+              "inp_p95_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "inp_max_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "stalls": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "stall_max_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "team_inp_p95_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "personal_inp_p95_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "team_stalls": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "sync_ipc_slow": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "sync_ipc_max_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "dup_rpcs": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "incidents_total": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              }
+            },
+            "required": [
+              "health",
+              "active_ms",
+              "inp_p95_ms",
+              "inp_max_ms",
+              "stalls",
+              "stall_max_ms",
+              "team_inp_p95_ms",
+              "personal_inp_p95_ms",
+              "team_stalls",
+              "sync_ipc_slow",
+              "sync_ipc_max_ms",
+              "dup_rpcs",
+              "incidents_total"
             ]
           },
           "Spec": {
@@ -22124,6 +22360,23 @@
                 ]
               },
               {
+                "description": "`observability::TriageResult`: classifies a scrubbed performance incident with the hub's JEV\nmodel (from env var) and files a GitHub issue labeled `observability` when classified as a bug.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "report_observability"
+                  },
+                  "incident": {
+                    "$ref": "#/$defs/Incident"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "incident"
+                ]
+              },
+              {
                 "description": "`mcp::Entry`: adds a server, enabled, or with `id` changes that one, keeping its enabled\nstate. `secrets` holds what the user typed in the app; a name left out or blank keeps the\nvalue the server has, and a new name needs one.",
                 "type": "object",
                 "properties": {
@@ -26633,6 +26886,194 @@
                   "type": "string"
                 },
                 "default": []
+              }
+            }
+          },
+          "Incident": {
+            "description": "One performance problem detected by the app and sent to the hub for JEV classification.",
+            "type": "object",
+            "properties": {
+              "severity": {
+                "description": "`\"warn\"` or `\"critical\"`.",
+                "type": "string"
+              },
+              "kind": {
+                "description": "`\"interaction\"`, `\"stall\"`, `\"navigation\"`, `\"render-storm\"`, `\"ipc-sync\"`, `\"ipc-async\"`, `\"hub-rpc\"`, `\"ws-frame\"`.",
+                "type": "string"
+              },
+              "label": {
+                "description": "Privacy-safe operation or control identifier, such as `\"click:button[team-switch]\"` or `\"team:calls\"`.",
+                "type": "string"
+              },
+              "ms": {
+                "description": "Measured duration in milliseconds.",
+                "type": "number",
+                "format": "double"
+              },
+              "workspace": {
+                "description": "`\"personal\"` or `\"team\"`.",
+                "type": "string",
+                "default": ""
+              },
+              "page": {
+                "description": "Active screen, such as `\"page:team-calls\"` or `\"thread\"`.",
+                "type": "string",
+                "default": ""
+              },
+              "app_version": {
+                "type": "string",
+                "default": ""
+              },
+              "shell": {
+                "description": "`\"desktop\"` or `\"web\"`.",
+                "type": "string",
+                "default": ""
+              },
+              "dom_nodes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "tabs": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "in_flight": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": []
+              },
+              "trail": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/TrailStep"
+                },
+                "default": []
+              },
+              "summary": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Summary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "severity",
+              "kind",
+              "label",
+              "ms"
+            ]
+          },
+          "TrailStep": {
+            "description": "One recent activity breadcrumb leading up to a performance incident.",
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "default": ""
+              },
+              "label": {
+                "type": "string",
+                "default": ""
+              },
+              "ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "workspace": {
+                "type": "string",
+                "default": ""
+              },
+              "page": {
+                "type": "string",
+                "default": ""
+              }
+            }
+          },
+          "Summary": {
+            "description": "Compact session KPI context attached to an incident so JEV can tell recurring lag from a blip.",
+            "type": "object",
+            "properties": {
+              "health": {
+                "type": "string",
+                "default": ""
+              },
+              "active_ms": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0,
+                "default": 0
+              },
+              "inp_p95_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "inp_max_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "stalls": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "stall_max_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "team_inp_p95_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "personal_inp_p95_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "team_stalls": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "sync_ipc_slow": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "sync_ipc_max_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "dup_rpcs": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "incidents_total": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
               }
             }
           },
@@ -32503,6 +32944,23 @@
                 ]
               },
               {
+                "description": "`observability::TriageResult`: classifies a scrubbed performance incident with the hub's JEV\nmodel (from env var) and files a GitHub issue labeled `observability` when classified as a bug.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "report_observability"
+                  },
+                  "incident": {
+                    "$ref": "#/$defs/Incident"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "incident"
+                ]
+              },
+              {
                 "description": "`mcp::Entry`: adds a server, enabled, or with `id` changes that one, keeping its enabled\nstate. `secrets` holds what the user typed in the app; a name left out or blank keeps the\nvalue the server has, and a new name needs one.",
                 "type": "object",
                 "properties": {
@@ -37927,6 +38385,225 @@
               "folders",
               "files",
               "names"
+            ]
+          },
+          "Incident": {
+            "description": "One performance problem detected by the app and sent to the hub for JEV classification.",
+            "type": "object",
+            "properties": {
+              "severity": {
+                "description": "`\"warn\"` or `\"critical\"`.",
+                "type": "string"
+              },
+              "kind": {
+                "description": "`\"interaction\"`, `\"stall\"`, `\"navigation\"`, `\"render-storm\"`, `\"ipc-sync\"`, `\"ipc-async\"`, `\"hub-rpc\"`, `\"ws-frame\"`.",
+                "type": "string"
+              },
+              "label": {
+                "description": "Privacy-safe operation or control identifier, such as `\"click:button[team-switch]\"` or `\"team:calls\"`.",
+                "type": "string"
+              },
+              "ms": {
+                "description": "Measured duration in milliseconds.",
+                "type": "number",
+                "format": "double"
+              },
+              "workspace": {
+                "description": "`\"personal\"` or `\"team\"`.",
+                "type": "string",
+                "default": ""
+              },
+              "page": {
+                "description": "Active screen, such as `\"page:team-calls\"` or `\"thread\"`.",
+                "type": "string",
+                "default": ""
+              },
+              "app_version": {
+                "type": "string",
+                "default": ""
+              },
+              "shell": {
+                "description": "`\"desktop\"` or `\"web\"`.",
+                "type": "string",
+                "default": ""
+              },
+              "dom_nodes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "tabs": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "in_flight": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": []
+              },
+              "trail": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/TrailStep"
+                },
+                "default": []
+              },
+              "summary": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Summary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "severity",
+              "kind",
+              "label",
+              "ms",
+              "workspace",
+              "page",
+              "app_version",
+              "shell",
+              "dom_nodes",
+              "tabs",
+              "in_flight",
+              "trail",
+              "summary"
+            ]
+          },
+          "TrailStep": {
+            "description": "One recent activity breadcrumb leading up to a performance incident.",
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "default": ""
+              },
+              "label": {
+                "type": "string",
+                "default": ""
+              },
+              "ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "workspace": {
+                "type": "string",
+                "default": ""
+              },
+              "page": {
+                "type": "string",
+                "default": ""
+              }
+            },
+            "required": [
+              "kind",
+              "label",
+              "ms",
+              "workspace",
+              "page"
+            ]
+          },
+          "Summary": {
+            "description": "Compact session KPI context attached to an incident so JEV can tell recurring lag from a blip.",
+            "type": "object",
+            "properties": {
+              "health": {
+                "type": "string",
+                "default": ""
+              },
+              "active_ms": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0,
+                "default": 0
+              },
+              "inp_p95_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "inp_max_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "stalls": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "stall_max_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "team_inp_p95_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "personal_inp_p95_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "team_stalls": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "sync_ipc_slow": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "sync_ipc_max_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "dup_rpcs": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "incidents_total": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              }
+            },
+            "required": [
+              "health",
+              "active_ms",
+              "inp_p95_ms",
+              "inp_max_ms",
+              "stalls",
+              "stall_max_ms",
+              "team_inp_p95_ms",
+              "personal_inp_p95_ms",
+              "team_stalls",
+              "sync_ipc_slow",
+              "sync_ipc_max_ms",
+              "dup_rpcs",
+              "incidents_total"
             ]
           },
           "Spec": {
@@ -43684,6 +44361,23 @@
                 ]
               },
               {
+                "description": "`observability::TriageResult`: classifies a scrubbed performance incident with the hub's JEV\nmodel (from env var) and files a GitHub issue labeled `observability` when classified as a bug.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "report_observability"
+                  },
+                  "incident": {
+                    "$ref": "#/$defs/Incident"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "incident"
+                ]
+              },
+              {
                 "description": "`mcp::Entry`: adds a server, enabled, or with `id` changes that one, keeping its enabled\nstate. `secrets` holds what the user typed in the app; a name left out or blank keeps the\nvalue the server has, and a new name needs one.",
                 "type": "object",
                 "properties": {
@@ -48906,6 +49600,194 @@
                   "type": "string"
                 },
                 "default": []
+              }
+            }
+          },
+          "Incident": {
+            "description": "One performance problem detected by the app and sent to the hub for JEV classification.",
+            "type": "object",
+            "properties": {
+              "severity": {
+                "description": "`\"warn\"` or `\"critical\"`.",
+                "type": "string"
+              },
+              "kind": {
+                "description": "`\"interaction\"`, `\"stall\"`, `\"navigation\"`, `\"render-storm\"`, `\"ipc-sync\"`, `\"ipc-async\"`, `\"hub-rpc\"`, `\"ws-frame\"`.",
+                "type": "string"
+              },
+              "label": {
+                "description": "Privacy-safe operation or control identifier, such as `\"click:button[team-switch]\"` or `\"team:calls\"`.",
+                "type": "string"
+              },
+              "ms": {
+                "description": "Measured duration in milliseconds.",
+                "type": "number",
+                "format": "double"
+              },
+              "workspace": {
+                "description": "`\"personal\"` or `\"team\"`.",
+                "type": "string",
+                "default": ""
+              },
+              "page": {
+                "description": "Active screen, such as `\"page:team-calls\"` or `\"thread\"`.",
+                "type": "string",
+                "default": ""
+              },
+              "app_version": {
+                "type": "string",
+                "default": ""
+              },
+              "shell": {
+                "description": "`\"desktop\"` or `\"web\"`.",
+                "type": "string",
+                "default": ""
+              },
+              "dom_nodes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "tabs": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "in_flight": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": []
+              },
+              "trail": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/TrailStep"
+                },
+                "default": []
+              },
+              "summary": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Summary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "severity",
+              "kind",
+              "label",
+              "ms"
+            ]
+          },
+          "TrailStep": {
+            "description": "One recent activity breadcrumb leading up to a performance incident.",
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "default": ""
+              },
+              "label": {
+                "type": "string",
+                "default": ""
+              },
+              "ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "workspace": {
+                "type": "string",
+                "default": ""
+              },
+              "page": {
+                "type": "string",
+                "default": ""
+              }
+            }
+          },
+          "Summary": {
+            "description": "Compact session KPI context attached to an incident so JEV can tell recurring lag from a blip.",
+            "type": "object",
+            "properties": {
+              "health": {
+                "type": "string",
+                "default": ""
+              },
+              "active_ms": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0,
+                "default": 0
+              },
+              "inp_p95_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "inp_max_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "stalls": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "stall_max_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "team_inp_p95_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "personal_inp_p95_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "team_stalls": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "sync_ipc_slow": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "sync_ipc_max_ms": {
+                "type": "number",
+                "format": "double",
+                "default": 0.0
+              },
+              "dup_rpcs": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "incidents_total": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
               }
             }
           },

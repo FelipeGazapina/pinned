@@ -348,6 +348,7 @@ async function tcRefresh() {
   Object.keys(lists).forEach((key, i) => got[i] && (tcStore[key] = got[i]));
   tcStore.loaded = tcStore.loaded || got.some(Boolean);
   tcNotify();
+  globalThis.pinnedPerf?.markTeamSwitchSettled();
   tcLoadWorkingLogs();
 }
 function tcReset(team) {

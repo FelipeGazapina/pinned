@@ -175,7 +175,7 @@ pub fn box_may_send(call: &HubCall) -> Result<(), String> {
         // An agent's act: the call it carries is classed here too, where the hub admits it.
         | HubCall::Act { .. } => PEOPLE,
         // Its ideas and reports.
-        HubCall::SaveIdea { .. } | HubCall::DeleteIdea { .. } | HubCall::Reports { .. } | HubCall::ReportIssue { .. } => IDEAS,
+        HubCall::SaveIdea { .. } | HubCall::DeleteIdea { .. } | HubCall::Reports { .. } | HubCall::ReportIssue { .. } | HubCall::ReportObservability { .. } => IDEAS,
     };
     Err(refusal(refused))
 }

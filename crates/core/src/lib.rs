@@ -44,6 +44,7 @@ pub mod memory;
 pub mod menu_watch;
 pub mod mirror;
 pub mod model2vec;
+pub mod observability;
 pub mod opencode_go;
 pub mod owner_text_guard;
 pub mod panel;

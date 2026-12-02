@@ -236,10 +236,15 @@ function teamsSelect(team, { home = true } = {}) {
   drawTeamsWhere();
   const now = teamsNow?.id ?? null;
   if (now === before) return;
-  document.dispatchEvent(new CustomEvent("teams:changed", { detail: teamsNow }));
-  if (!home) return;
-  if (now) teamsOpenHome();
-  else if (teamPageShown()) closePage();
+  const nav = globalThis.pinnedPerf?.markTeamSwitchStart(before, now);
+  try {
+    document.dispatchEvent(new CustomEvent("teams:changed", { detail: teamsNow }));
+    if (!home) return;
+    if (now) teamsOpenHome();
+    else if (teamPageShown()) closePage();
+  } finally {
+    nav?.syncDone();
+  }
 }
 
 /** The teams the person belongs to. Also keeps the current team's name, role and keys up to date,

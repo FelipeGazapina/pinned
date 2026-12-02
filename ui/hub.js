@@ -82,7 +82,15 @@ class Hub {
     // A socket given up on stays quiet: only the try's own socket moves the app.
     // The lock makes the login alone, which the app keeps on disk, run no call only the owner makes.
     ws.onopen = () => ws === this.ws && ws.send(JSON.stringify({ type: "auth", token: this.token, lock: true, ...(this.unlock ? { unlock: this.unlock } : {}) }));
-    ws.onmessage = (e) => ws === this.ws && this.receive(JSON.parse(e.data));
+    ws.onmessage = (e) => {
+      if (ws !== this.ws) return;
+      const perf = globalThis.pinnedPerf;
+      const t0 = perf ? performance.now() : 0;
+      const frame = JSON.parse(e.data);
+      const t1 = perf ? performance.now() : 0;
+      this.receive(frame);
+      if (perf) perf.recordWsFrame(typeof e.data === "string" ? e.data.length : 0, t1 - t0, performance.now() - t1, frame?.type ?? "unknown");
+    };
     ws.onclose = (e) => ws === this.ws && this.lost(e.code);
     this.deadline = setTimeout(() => {
       this.ws = null;
@@ -185,8 +193,25 @@ class Hub {
   exchange(frame) {
     if (!this.online) return Promise.reject("not connected to the hub");
     const id = this.nextId++;
+    const perf = globalThis.pinnedPerf;
+    const done = perf
+      ? frame.type === "hub" && frame.call?.cmd === "team"
+        ? perf.startRpc("team", frame.call?.op?.op ?? "unknown")
+        : frame.type === "hub"
+          ? perf.startRpc("hub", frame.call?.cmd ?? "unknown")
+          : perf.startRpc("remote", frame.call?.cmd ?? frame.type ?? "unknown")
+      : null;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      this.pending.set(id, {
+        resolve: (value) => {
+          done?.(true);
+          resolve(value);
+        },
+        reject: (err) => {
+          done?.(false);
+          reject(err);
+        },
+      });
       this.send({ ...frame, id });
     });
   }
