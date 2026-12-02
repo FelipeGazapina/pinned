@@ -55,8 +55,12 @@ impl Settings {
     pub fn read(home: &Path, cwd: &Path, flags: &Flags) -> Settings {
         let json = |path: PathBuf| std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
         let mut settings = Settings { allow: flags.allowed.clone(), deny: flags.disallowed.clone(), ..Settings::default() };
-        for value in json(home.join("settings.json")).into_iter().chain(flags.read_settings()) {
-            settings.add_hooks(&value["hooks"]);
+        let values: Vec<Value> = json(home.join("settings.json")).into_iter().chain(flags.read_settings()).collect();
+        let hooks_run = !values.iter().any(|value| value["disableAllHooks"] == true);
+        for value in values {
+            if hooks_run {
+                settings.add_hooks(&value["hooks"]);
+            }
             settings.allow.extend(strings(&value["permissions"]["allow"]));
             settings.deny.extend(strings(&value["permissions"]["deny"]));
         }
@@ -382,6 +386,8 @@ mod tests {
         assert_eq!(verdict(call("Write", json!({}))), Verdict::Deny("refused".into()));
         assert_eq!(verdict(call("mcp__x__y", json!({}))), Verdict::Allow);
         assert_eq!(settings.run("UserPromptSubmit", "", &json!({})).context, ["remember this"]);
+        let off = Flags { settings: flags.settings.iter().cloned().chain([r#"{"disableAllHooks":true}"#.to_owned()]).collect(), ..Flags::default() };
+        assert_eq!(Settings::read(dir.path(), dir.path(), &off).run("UserPromptSubmit", "", &json!({})), Said::default());
         let failed = vec!["The Stop hook `exit 1` failed: it ended with code 1".to_owned()];
         assert_eq!(settings.run("Stop", "", &json!({})), Said { failed, ..Said::default() }, "a hook that only prints changes nothing, and one that fails is named");
     }

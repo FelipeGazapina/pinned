@@ -24,7 +24,7 @@ mod view;
 
 pub use profile::{saved_models, DEFAULT_HOME, HOME_ENV};
 
-use flags::{Flags, Mode};
+use flags::{Flags, Format, Mode};
 use kit::Kit;
 use policy::Settings;
 use profile::{Profile, Running};
@@ -68,7 +68,7 @@ pub fn main(args: &[String]) -> i32 {
         _ => converse(profile, agy, &flags),
     };
     ended.unwrap_or_else(|why| {
-        if flags.stream {
+        if flags.format != Format::Text {
             println!("{}", json!({ "type": "result", "subtype": "error_during_execution", "is_error": true, "result": why }));
         }
         eprintln!("{why}");
@@ -90,14 +90,14 @@ fn login(profile: &Profile, agy: &Path) -> Result<i32, String> {
 }
 
 fn converse(profile: Profile, agy: &Path, flags: &Flags) -> Result<i32, String> {
-    if flags.print && flags.prompt.is_none() {
-        return Err("a run with --print needs a prompt".into());
-    }
     let here = std::env::current_dir().map_err(|e| e.to_string())?;
     let cwd = flags.worktree.as_ref().map_or(Ok(here.clone()), |name| crate::branches::named_worktree(&here, name))?;
+    let first = if flags.print { Some(asked(flags)?) } else { flags.prompt.clone() };
+    // The transcript of a run nobody goes back to leaves with it.
+    let passing = flags.passing.then(tempfile::tempdir).transpose().map_err(|e| e.to_string())?;
     let (events, inbox) = channel();
     let (front, _raw) = if flags.print {
-        (Front::Print { stream: flags.stream }, None)
+        (Front::Print(flags.format), None)
     } else {
         let raw = tty::Raw::start().map_err(|e| format!("this needs a terminal: {e}"))?;
         let mut screen = Screen::new(Box::new(std::io::stdout()), tty::size().unwrap_or((80, 24)));
@@ -111,6 +111,7 @@ fn converse(profile: Profile, agy: &Path, flags: &Flags) -> Result<i32, String> 
     let from_agent = events.clone();
     let Running { agent, child } = profile.start(agy, &cwd, move |message| drop(from_agent.send(Event::Agent(message)))).map_err(|e| e.to_string())?;
     let start = Start {
+        keeps: passing.as_ref().map_or_else(|| profile.home.clone(), |dir| dir.path().to_owned()),
         profile,
         cwd,
         settings,
@@ -122,9 +123,21 @@ fn converse(profile: Profile, agy: &Path, flags: &Flags) -> Result<i32, String> 
         model: flags.model.clone(),
         effort: flags.effort.clone(),
     };
-    let ended = Session::open(agent, start, front, events).map(|session| session.run(inbox, flags.prompt.clone()));
+    let ended = Session::open(agent, start, front, events).map(|session| session.run(inbox, first));
     profile::stop(child);
     ended
+}
+
+/// The prompt of a headless run, from its arguments or its stdin.
+fn asked(flags: &Flags) -> Result<String, String> {
+    let mut prompt = flags.prompt.clone().unwrap_or_default();
+    if flags.prompt.is_none() {
+        std::io::stdin().read_to_string(&mut prompt).map_err(|e| e.to_string())?;
+    }
+    if let Some(schema) = &flags.schema {
+        prompt.push_str(&format!("\n\nAnswer with JSON alone, in no code block, that fits this JSON schema:\n{schema}"));
+    }
+    Ok(prompt)
 }
 
 fn read_keys(events: Sender<Event>) {

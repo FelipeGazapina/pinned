@@ -41,6 +41,18 @@ impl Mode {
     }
 }
 
+/// What a headless run prints.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Format {
+    /// The answer.
+    #[default]
+    Text,
+    /// One JSON object with the answer in it.
+    Json,
+    /// One JSON line per message, and that object last.
+    Stream,
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct Flags {
     pub mcp: Vec<PathBuf>,
@@ -60,8 +72,11 @@ pub struct Flags {
     pub worktree: Option<String>,
     pub prompt: Option<String>,
     pub print: bool,
-    /// `--output-format stream-json`: one JSON line per message.
-    pub stream: bool,
+    pub format: Format,
+    /// The JSON schema the answer of a headless run fits.
+    pub schema: Option<String>,
+    /// The conversation is not kept.
+    pub passing: bool,
 }
 
 /// The flags that take every value up to the next flag.
@@ -92,6 +107,7 @@ impl Flags {
                 match name {
                     "--dangerously-skip-permissions" => flags.bypass = true,
                     "-p" | "--print" => flags.print = true,
+                    "--no-session-persistence" => flags.passing = true,
                     _ => {}
                 }
             } else if let Some(value) = inline.or_else(|| args.next().cloned()) {
@@ -121,7 +137,14 @@ impl Flags {
             "--name" | "-n" => self.name = Some(value),
             "--append-system-prompt" => self.system.push(value),
             "--worktree" | "-w" => self.worktree = Some(value),
-            "--output-format" => self.stream = value == "stream-json",
+            "--output-format" => {
+                self.format = match value.as_str() {
+                    "json" => Format::Json,
+                    "stream-json" => Format::Stream,
+                    _ => Format::Text,
+                }
+            }
+            "--json-schema" => self.schema = Some(value),
             _ => {}
         }
     }
@@ -196,7 +219,8 @@ mod tests {
     #[test]
     fn a_headless_run_names_its_output() {
         let flags = parse(&["-p", "Say hi", "--output-format", "stream-json", "--verbose"]);
-        assert!(flags.print && flags.stream);
-        assert_eq!(flags.prompt.as_deref(), Some("Say hi"));
+        assert_eq!((flags.print, flags.format, flags.prompt.as_deref()), (true, Format::Stream, Some("Say hi")));
+        let flags = parse(&["-p", "--no-session-persistence", "--model", "haiku", "--tools", "", "--output-format", "json", "--json-schema", "{}"]);
+        assert_eq!((flags.passing, flags.format, flags.schema.as_deref(), flags.prompt), (true, Format::Json, Some("{}"), None));
     }
 }

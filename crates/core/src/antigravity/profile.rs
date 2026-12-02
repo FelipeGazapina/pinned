@@ -6,7 +6,7 @@
 
 use super::acp::{Agent, Incoming, RpcError};
 use crate::claude_models::{ClaudeModel, CLAUDE_EFFORT};
-use crate::delegate::Cost;
+use crate::delegate::cost_in;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -278,7 +278,7 @@ fn models(session: &Value) -> Vec<ClaudeModel> {
                 menu: None,
                 efforts: CLAUDE_EFFORT.iter().filter(|level| levels.contains(&format!("{slug}-{level}").as_str())).map(|l| (*l).into()).collect(),
                 context: 1_048_576,
-                cost: if slug.contains("flash") { Cost::Low } else { Cost::Mid },
+                cost: cost_in(&[], slug),
                 legacy: false,
                 new: false,
                 fast: false,
@@ -296,6 +296,7 @@ pub fn option<'a>(session: &'a Value, id: &str) -> &'a Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::delegate::Cost;
 
     #[test]
     fn models_take_their_levels_from_the_ids_agy_lists_per_level() {

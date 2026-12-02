@@ -3,7 +3,7 @@
 
 use super::acp::{Agent, Answer, Incoming};
 use super::failure;
-use super::flags::Mode;
+use super::flags::{Format, Mode};
 use super::input::Input;
 use super::keys::{Key, Keys};
 use super::kit::Kit;
@@ -15,6 +15,7 @@ use super::screen::{Line, Screen, DIM, ERROR};
 use super::tools::{self, Call, Outcome};
 use super::transcript::{Tokens, Transcript};
 use super::{tty, view};
+use crate::claude_models::CLAUDE_EFFORT;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -35,6 +36,8 @@ const WOKE_QUIET: (Duration, Duration) = (Duration::from_millis(1500), Duration:
 const CANCEL_WAIT: Duration = Duration::from_secs(15);
 /// When Claude Code says that it waits.
 const IDLE_NOTICE: Duration = Duration::from_secs(60);
+/// What Claude Code calls its small model, which pinned asks for where a quick answer will do.
+const LIGHT: &str = "haiku";
 const LEAVE_WAIT: Duration = Duration::from_secs(2);
 const REJECTED: &str = "The user doesn't want to proceed with this tool use. The tool use was rejected, so it did not run.";
 
@@ -57,8 +60,8 @@ pub enum Stage {
 
 pub enum Front {
     Terminal(Screen),
-    /// Nobody is there to ask. With `stream` every message is printed as a JSON line.
-    Print { stream: bool },
+    /// Nobody is there to ask.
+    Print(Format),
 }
 
 /// What the session waits on the user for.
@@ -128,6 +131,8 @@ impl Turn {
 /// What a session is made of before it runs.
 pub struct Start {
     pub profile: Profile,
+    /// Whose `projects` folder the transcript goes to.
+    pub keeps: PathBuf,
     pub cwd: PathBuf,
     pub settings: Settings,
     pub kit: Kit,
@@ -146,6 +151,7 @@ pub struct Session {
     events: Sender<Event>,
     hooks: Sender<Box<dyn FnOnce() + Send>>,
     profile: Profile,
+    keeps: PathBuf,
     cwd: PathBuf,
     settings: Arc<Settings>,
     kit: Kit,
@@ -197,7 +203,7 @@ pub struct Session {
 impl Session {
     /// Opens the conversation `start` names, or a new one.
     pub fn open(agent: Agent, start: Start, front: Front, events: Sender<Event>) -> Result<Session, String> {
-        let Start { profile, cwd, settings, kit, mode, bypass, name, resume, model, effort } = start;
+        let Start { profile, keeps, cwd, settings, kit, mode, bypass, name, resume, model, effort } = start;
         let params = |session: Option<&str>| {
             let mut params = json!({ "cwd": cwd, "mcpServers": kit.servers, "_meta": { "antigravity": { "systemPrompt": { "append": kit.system } } } });
             if let Some(session) = session {
@@ -211,11 +217,11 @@ impl Session {
             None => {
                 let config = fresh()?;
                 let acp = config["sessionId"].as_str().ok_or("Antigravity opened no session.")?.to_owned();
-                let log = Transcript::open(&profile.home, &cwd, &acp);
+                let log = Transcript::open(&keeps, &cwd, &acp);
                 (acp.clone(), acp, config, log)
             }
             Some(id) => {
-                let log = Transcript::open(&profile.home, &cwd, &id);
+                let log = Transcript::open(&keeps, &cwd, &id);
                 if !log.file().is_file() {
                     return Err(format!("No conversation found with session ID: {id}"));
                 }
@@ -233,7 +239,7 @@ impl Session {
             }
         };
         profile.save_models(&config);
-        if matches!(front, Front::Print { stream: true }) {
+        if matches!(front, Front::Print(Format::Stream)) {
             log.mirror();
         }
         let logged = log.agent_session().as_deref() == Some(acp.as_str());
@@ -275,14 +281,18 @@ impl Session {
             leaving: None,
             over: None,
             profile,
+            keeps,
             cwd,
             kit,
         };
         session.set_agent_mode();
+        let model = model.map(|model| if model == LIGHT { session.light_model().unwrap_or(model) } else { model });
         for (id, value, what) in [("model", model, "model"), ("thought_level", effort, "effort level")] {
-            let Some(value) = value.filter(|value| profile::option(&session.config, id)["currentValue"] != value.as_str()) else { continue };
+            let option = profile::option(&session.config, id);
+            // A project's effort also goes to the models that have no levels to set.
+            let Some(value) = value.filter(|value| option["currentValue"] != value.as_str() && (id == "model" || !option.is_null())) else { continue };
             match session.set_option(id, &value, what) {
-                Err(why) if matches!(session.front, Front::Print { .. }) => return Err(why),
+                Err(why) if matches!(session.front, Front::Print(_)) => return Err(why),
                 Err(why) => session.done.push(Line::of(why, ERROR)),
                 Ok(_) => {}
             }
@@ -297,7 +307,7 @@ impl Session {
             let names = self.kit.unapproved.join(", ");
             self.done.push(Line::of(format!("The project's MCP servers {names} are off until someone approves them in a Claude session of this project."), DIM));
         }
-        if let Front::Print { stream: true } = self.front {
+        if let Front::Print(Format::Stream) = self.front {
             println!("{}", json!({ "type": "system", "subtype": "init", "session_id": self.id, "cwd": self.cwd, "model": self.model(), "permissionMode": self.mode.name() }));
         }
     }
@@ -535,7 +545,7 @@ impl Session {
         self.agent.notify("session/close", json!({ "sessionId": self.acp }));
         self.acp = config["sessionId"].as_str().unwrap_or_default().to_owned();
         self.id = self.acp.clone();
-        self.log = Transcript::open(&self.profile.home, &self.cwd, &self.id);
+        self.log = Transcript::open(&self.keeps, &self.cwd, &self.id);
         (self.config, self.logged, self.used, self.history) = (config, false, 0, None);
         self.background.clear();
         self.children.clear();
@@ -860,12 +870,12 @@ impl Session {
     /// Nothing runs: the session waits for the user, or goes on with what they typed meanwhile.
     fn finish(&mut self, turn: Turn) {
         self.idle = Some(Instant::now());
-        if let (Front::Print { stream }, true) = (&self.front, self.queued.is_empty()) {
-            if *stream {
+        if let (Front::Print(format), true) = (&self.front, self.queued.is_empty()) {
+            if *format == Format::Text {
+                println!("{}", turn.last_text);
+            } else {
                 let ms = turn.began.elapsed().as_millis() as u64;
                 println!("{}", json!({ "type": "result", "subtype": "success", "is_error": self.failed, "result": turn.last_text, "session_id": self.id, "duration_ms": ms, "usage": self.log.spent().json() }));
-            } else {
-                println!("{}", turn.last_text);
             }
             self.over = Some(i32::from(self.failed));
         }
@@ -1057,7 +1067,7 @@ impl Session {
         self.done.extend(view::message(&plan));
         match self.front {
             Front::Terminal(_) => self.ask(Ask::Plan { call, menu: Plan::new(self.bypass) }),
-            Front::Print { .. } => {
+            Front::Print(_) => {
                 self.log.result(&call, &Outcome { text: "Nobody is here to approve the plan, so it was not carried out.".into(), error: false });
                 self.turn().last_text = plan;
                 self.completed();
@@ -1132,9 +1142,9 @@ impl Session {
     /// `/model` and `/effort`, and the flags of the same names.
     fn set_option(&mut self, id: &str, value: &str, name: &str) -> Result<String, String> {
         let options: Vec<String> = profile::option(&self.config, id)["options"].as_array().into_iter().flatten().filter_map(|o| o["value"].as_str().map(str::to_owned)).collect();
-        if !options.iter().any(|o| o == value) {
+        let Some(value) = offered(&options, value) else {
             return Err(format!("{value:?} is not a {name} here. Choose one of: {}", options.join(", ")));
-        }
+        };
         self.set_config(id, value).map_err(|e| format!("Could not set the {name}: {e}"))?;
         if self.logged {
             let model = self.model_name();
@@ -1151,6 +1161,10 @@ impl Session {
         let model = profile::option(&self.config, "model");
         let named = model["options"].as_array().into_iter().flatten().find(|o| o["value"] == model["currentValue"]).and_then(|o| o["name"].as_str());
         named.unwrap_or("Antigravity").to_owned()
+    }
+
+    fn light_model(&self) -> Option<String> {
+        profile::option(&self.config, "model")["options"].as_array()?.iter().filter_map(|o| o["value"].as_str()).find(|id| id.contains("flash")).map(str::to_owned)
     }
 
     fn effort(&self) -> Option<String> {
@@ -1204,6 +1218,19 @@ fn branch(cwd: &Path) -> String {
     out.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()).unwrap_or_default()
 }
 
+/// Which of `options` stands for `asked`. Claude Code has more effort levels than most models here,
+/// so one that is not offered becomes the next one up, or else the highest.
+fn offered<'a>(options: &'a [String], asked: &str) -> Option<&'a str> {
+    let level = |name: &str| CLAUDE_EFFORT.iter().position(|known| *known == name);
+    if let Some(exact) = options.iter().find(|o| *o == asked) {
+        return Some(exact);
+    }
+    let asked = level(asked)?;
+    let mut levels: Vec<(usize, &str)> = options.iter().filter_map(|o| Some((level(o)?, o.as_str()))).collect();
+    levels.sort_unstable();
+    levels.iter().find(|(at, _)| *at > asked).or(levels.last()).map(|(_, level)| *level)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::flags::Flags;
@@ -1239,6 +1266,7 @@ mod tests {
                     settings: Settings::read(&cwd, &cwd, &flags),
                     kit: Kit::read(&cwd, &cwd, &flags),
                     profile: Profile { home: cwd.clone() },
+                    keeps: cwd.clone(),
                     cwd,
                     mode: flags.mode.unwrap_or_default(),
                     bypass: flags.bypass,
@@ -1247,7 +1275,7 @@ mod tests {
                     model: flags.model,
                     effort: None,
                 };
-                let front = if flags.print { Front::Print { stream: false } } else { Front::Terminal(screen) };
+                let front = if flags.print { Front::Print(flags.format) } else { Front::Terminal(screen) };
                 Session::open(agent, start, front, to).unwrap().run(inbox, flags.prompt)
             });
             let mut played = Played { heard: BufReader::new(agent_in).lines(), says, events, term, run, dir };
@@ -1337,6 +1365,13 @@ mod tests {
 
     fn text(prompt: &Value) -> String {
         prompt["params"]["prompt"].as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect()
+    }
+
+    #[test]
+    fn an_effort_the_model_lacks_is_the_next_one_up_or_its_highest() {
+        let levels = ["low".to_owned(), "high".to_owned()];
+        let given = ["low", "medium", "max", "gemini-3.1-pro"].map(|asked| offered(&levels, asked));
+        assert_eq!(given, [Some("low"), Some("high"), Some("high"), None]);
     }
 
     #[test]
