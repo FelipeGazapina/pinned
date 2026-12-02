@@ -456,6 +456,8 @@ const sourceOf = (source) => ({ kind: source?.kind ?? "posthog", ...(source?.pro
 /** The graph watch for a workflow trigger. Unknown kinds stay Called, as a graph with no watch does. */
 export function watchOf(trigger) {
   const kind = trigger?.kind ?? "called";
+  if (kind === "manual") return { kind };
+  if (kind === "schedule") return { kind, schedule: { kind: "cron", expr: trigger.schedule?.expr ?? "" }, tz: trigger.tz ?? "" };
   if (kind === "linear-label") return { kind, label: trigger.label ?? "" };
   if (kind === "linear-status") return { kind, from: trigger.from ?? "", to: typeof trigger.to === "string" ? trigger.to : "", scope: scopeOf(trigger.scope), by: trigger.by || "anyone" };
   if (kind === "linear-assigned") return { kind, to: assigneeOf(trigger.to), scope: scopeOf(trigger.scope), by: trigger.by || "anyone" };
@@ -468,6 +470,8 @@ export function watchOf(trigger) {
 /** The workflow trigger a graph watch projects, without a Slack message workflow's `decide`. */
 export function triggerFromWatch(watch) {
   const kind = watch?.kind ?? "called";
+  if (kind === "manual") return { kind };
+  if (kind === "schedule") return { kind, schedule: { kind: "cron", expr: watch.schedule?.expr ?? "" }, tz: watch.tz ?? "" };
   if (kind === "linear-label") return { kind, label: watch.label ?? "" };
   if (kind === "linear-status") return { kind, from: watch.from ?? "", to: watch.to ?? "", scope: scopeOf(watch.scope), by: watch.by || "anyone" };
   if (kind === "linear-assigned") return { kind, to: assigneeOf(watch.to), scope: scopeOf(watch.scope), by: watch.by || "anyone" };
