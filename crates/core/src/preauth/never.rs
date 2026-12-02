@@ -343,15 +343,13 @@ impl WordBuilder {
     }
 }
 
-/// What a `'` is in arithmetic and between the double quotes of a `"${...}"`, where shells disagree.
+/// Those that disagree on what is quoted in arithmetic and in a `"${...}"`.
 #[derive(Clone, Copy, PartialEq)]
-enum Apostrophe {
-    /// bash 3.2, as a Mac has it.
-    Quotes,
-    /// Later ones.
-    QuotesInPattern,
-    /// zsh.
-    Plain,
+enum Shell {
+    /// As a Mac has it.
+    Bash3,
+    Bash,
+    Zsh,
 }
 
 struct Lexer<'h> {
@@ -359,7 +357,7 @@ struct Lexer<'h> {
     i: usize,
     /// Where the text that is read ends.
     stop: usize,
-    apostrophe: Apostrophe,
+    shell: Shell,
     home: &'h str,
     claude_home: Option<&'h str>,
     out: Vec<Segment>,
@@ -431,8 +429,8 @@ fn blank(c: char) -> bool {
 /// The commands of a line as each shell reads it, once where they agree.
 fn readings(src: &str, home: &str, claude_home: Option<&str>) -> Vec<Vec<Segment>> {
     let mut readings = vec![];
-    for apostrophe in [Apostrophe::Quotes, Apostrophe::QuotesInPattern, Apostrophe::Plain] {
-        let mut lx = Lexer::new(src, home, claude_home, 0, apostrophe);
+    for shell in [Shell::Bash3, Shell::Bash, Shell::Zsh] {
+        let mut lx = Lexer::new(src, home, claude_home, 0, shell);
         lx.list(0, false);
         if !readings.contains(&lx.out) {
             readings.push(lx.out);
@@ -446,9 +444,9 @@ fn is_fetch(seg: &Segment) -> bool {
 }
 
 impl<'h> Lexer<'h> {
-    fn new(src: &str, home: &'h str, claude_home: Option<&'h str>, next_id: usize, apostrophe: Apostrophe) -> Self {
+    fn new(src: &str, home: &'h str, claude_home: Option<&'h str>, next_id: usize, shell: Shell) -> Self {
         let c: Vec<char> = src.chars().collect();
-        Lexer { stop: c.len(), c, i: 0, apostrophe, home, claude_home, out: vec![], next_id, pending: vec![], not_arithmetic: HashSet::new(), fetches: 0 }
+        Lexer { stop: c.len(), c, i: 0, shell, home, claude_home, out: vec![], next_id, pending: vec![], not_arithmetic: HashSet::new(), fetches: 0 }
     }
 
     /// The value of a variable the lexer knows: `HOME`, and `CLAUDE_CONFIG_DIR` when the session's
@@ -546,7 +544,7 @@ impl<'h> Lexer<'h> {
                     }
                     self.end(&mut cur, d, !or);
                 }
-                '(' if self.at(1) == Some('(') && (self.i == 0 || self.c[self.i - 1] != '=') && self.arithmetic(&mut WordBuilder::default(), d, 2, '(', "))") => {}
+                '(' if self.at(1) == Some('(') && !(self.shell == Shell::Zsh && self.i > 0 && self.c[self.i - 1] == '=') && self.arithmetic(&mut WordBuilder::default(), d, 2, '(', "))") => {}
                 '(' => {
                     self.i += 1;
                     self.end(&mut cur, d, false);
@@ -713,7 +711,7 @@ impl<'h> Lexer<'h> {
         // A line that ends in here is not the one before the bodies of the here-documents outside.
         let outside = std::mem::take(&mut self.pending);
         self.list(d, true);
-        self.pending.splice(0..0, outside);
+        self.pending = outside;
         self.fetches > before
     }
 
@@ -840,18 +838,18 @@ impl<'h> Lexer<'h> {
         }
         self.i += skip;
         // zsh takes no `)` inside a subscript.
-        let subscripted = self.apostrophe == Apostrophe::Plain && open == '(';
+        let subscripted = self.shell == Shell::Zsh && open == '(';
         let (mut opened, mut subscripts) = (vec![], 0);
         while let Some(c) = self.peek() {
             match c {
                 '$' => self.dollar(w, d, true),
                 '`' => self.backtick(w, d),
                 '\\' => self.i += 2,
-                '"' => {
+                '"' if self.shell != Shell::Zsh => {
                     self.i += 1;
                     self.dq(w, d, true);
                 }
-                '\'' if self.apostrophe != Apostrophe::Plain => self.quoted(),
+                '\'' if self.shell != Shell::Zsh => self.quoted(),
                 ']' if subscripted && subscripts == 0 => break,
                 '[' | ']' if subscripted => {
                     subscripts = if c == '[' { subscripts + 1 } else { subscripts - 1 };
@@ -913,8 +911,8 @@ impl<'h> Lexer<'h> {
                     self.i += 1;
                     self.dq(&mut inner, d, true);
                 }
-                '\'' if !in_dq || self.apostrophe == Apostrophe::Quotes => self.quoted(),
-                '\'' if self.apostrophe == Apostrophe::QuotesInPattern && operator.is_some_and(|c| "#%/^,".contains(c)) => self.quoted(),
+                '\'' if !in_dq || self.shell == Shell::Bash3 => self.quoted(),
+                '\'' if self.shell == Shell::Bash && operator.is_some_and(|c| "#%/^,".contains(c)) => self.quoted(),
                 _ => self.i += 1,
             }
         }
@@ -1059,7 +1057,7 @@ impl<'h> Lexer<'h> {
                 c => inner.push(c),
             }
         }
-        let mut sub = Lexer::new(&inner, self.home, self.claude_home, self.next_id, self.apostrophe);
+        let mut sub = Lexer::new(&inner, self.home, self.claude_home, self.next_id, self.shell);
         sub.list(d + 1, false);
         self.next_id = sub.next_id;
         w.word.fetch |= sub.fetches > 0;
@@ -1259,13 +1257,15 @@ struct Scan<'c, 'a> {
     hits: Vec<NeverHit>,
     tagged: bool,
     pushed: bool,
+    /// The lines it went through, each with the folder it runs in.
+    read: HashSet<(String, Option<PathBuf>)>,
 }
 
 const DEV_OK: &[&str] = &["/dev/null", "/dev/stdout", "/dev/stderr", "/dev/stdin", "/dev/tty", "/dev/zero"];
 
 impl<'c, 'a> Scan<'c, 'a> {
     fn new(ctx: &'c AskCtx<'a>) -> Self {
-        let mut scan = Scan { ctx, work: PathBuf::new(), scratch: None, claude: None, hits: vec![], tagged: false, pushed: false };
+        let mut scan = Scan { ctx, work: PathBuf::new(), scratch: None, claude: None, hits: vec![], tagged: false, pushed: false, read: HashSet::new() };
         scan.work = walk(&scan.abs(ctx.worktree));
         scan.scratch = ctx.scratch.map(|s| walk(&scan.abs(s)));
         scan.claude = ctx.claude_home.map(|c| walk(&scan.abs(c)));
@@ -1381,7 +1381,7 @@ impl<'c, 'a> Scan<'c, 'a> {
     // -- a Bash line --------------------------------------------------------------------------
 
     fn line(&mut self, line: &str, cwd: Option<PathBuf>, nest: u8) {
-        if nest > 8 {
+        if nest > 8 || !self.read.insert((line.to_owned(), cwd.clone())) {
             return;
         }
         self.production(line);
@@ -2137,6 +2137,9 @@ mod tests {
             ("printf '%s\\n' \"${a[@]//'\"'/}\"; git push -f", Some(ForcePush)),
             ("(( ok['))'] )); git push -f; echo ''", Some(ForcePush)),
             ("cat =(((git push -f) ))", Some(ForcePush)),
+            ("x=((1 << 2))\ngit push -f", Some(ForcePush)),
+            ("((echo \"1) first\"; git push -f))", Some(ForcePush)),
+            ("git commit -m \"$(cat <<E)\"\ngit push -f\nE", Some(ForcePush)),
             ("cat <<A <<B; git push -f\nno end", Some(ForcePush)),
         ]);
     }
