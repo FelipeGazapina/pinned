@@ -9,6 +9,7 @@ use super::{db, queue};
 use crate::hub::{Account, Hub};
 use pinned_core::agent::Subject;
 use pinned_core::connectors::{Admission, Admitted, Delivery, Event, Pending, Placement, Replies, Run, Trigger, Work};
+use pinned_core::github::PrEvent;
 use pinned_core::teams::SkipReason;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -40,6 +41,14 @@ fn kind(trigger: &Trigger) -> &'static str {
         Trigger::LinearAssigned { .. } => "linear_assigned",
         Trigger::Schedule { .. } => "schedule",
         Trigger::GithubIssue { .. } => "github_issue",
+        Trigger::GithubPr { on, .. } => match on {
+            PrEvent::Opened => "github_pr_opened",
+            PrEvent::ChecksPassed => "github_pr_checks_passed",
+            PrEvent::ChecksFailed => "github_pr_checks_failed",
+            PrEvent::ChangesRequested => "github_pr_changes_requested",
+            PrEvent::Approved => "github_pr_approved",
+            PrEvent::Merged => "github_pr_merged",
+        },
         // Refused before a start: a team bot can't have it yet.
         Trigger::Observability { .. } => "observability",
     }
@@ -177,6 +186,9 @@ impl Admission for TeamAdmission {
 }
 
 fn subject_name(subject: &Subject) -> &'static str {
+    if pinned_core::connectors::is_github_pr(subject) {
+        return "pull request";
+    }
     match subject {
         Subject::LinearIssue { .. } => "issue",
         Subject::SlackThread { .. } => "thread",
@@ -190,5 +202,34 @@ mod tests {
     #[test]
     fn kind_names_github_issue_trigger() {
         assert_eq!(kind(&Trigger::GithubIssue { repo: "acme/app".into(), label: "bug".into() }), "github_issue");
+    }
+
+    #[test]
+    fn kind_names_github_pr_triggers() {
+        for (on, expected) in [
+            (PrEvent::Opened, "github_pr_opened"),
+            (PrEvent::ChecksPassed, "github_pr_checks_passed"),
+            (PrEvent::ChecksFailed, "github_pr_checks_failed"),
+            (PrEvent::ChangesRequested, "github_pr_changes_requested"),
+            (PrEvent::Approved, "github_pr_approved"),
+            (PrEvent::Merged, "github_pr_merged"),
+        ] {
+            let trigger = Trigger::GithubPr {
+                repo: "acme/app".into(),
+                on,
+                base: String::new(),
+                label: String::new(),
+                drafts: false,
+            };
+            assert_eq!(kind(&trigger), expected);
+        }
+    }
+
+    #[test]
+    fn subject_name_handles_github_pr_issues_and_threads() {
+        assert_eq!(subject_name(&Subject::LinearIssue { issue: "github-pr:acme/app#42:opened".into() }), "pull request");
+        assert_eq!(subject_name(&Subject::LinearIssue { issue: "github:acme/app#7".into() }), "issue");
+        assert_eq!(subject_name(&Subject::LinearIssue { issue: "ENG-123".into() }), "issue");
+        assert_eq!(subject_name(&Subject::SlackThread { channel: "C1".into(), thread: "1.2".into() }), "thread");
     }
 }

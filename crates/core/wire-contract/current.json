@@ -8838,6 +8838,42 @@
                   "repo",
                   "label"
                 ]
+              },
+              {
+                "description": "A GitHub pull request event (`on`) in `repo` (`owner/name`).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-pr"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "on": {
+                    "$ref": "#/$defs/PrEvent"
+                  },
+                  "base": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "on",
+                  "base",
+                  "label",
+                  "drafts"
+                ]
               }
             ]
           },
@@ -9062,6 +9098,40 @@
                 "required": [
                   "kind"
                 ]
+              }
+            ]
+          },
+          "PrEvent": {
+            "oneOf": [
+              {
+                "description": "PR opened, converted from draft to ready-for-review (when `drafts == false`), or labeled (when `label` is set).",
+                "type": "string",
+                "const": "opened"
+              },
+              {
+                "description": "All check runs and commit statuses on `head_sha` completed and passed (`total > 0`, 0 pending, 0 failed, 0 stale).",
+                "type": "string",
+                "const": "checks-passed"
+              },
+              {
+                "description": "Checks on `head_sha` completed (`pending == 0`) with at least one failure.",
+                "type": "string",
+                "const": "checks-failed"
+              },
+              {
+                "description": "A review with state `CHANGES_REQUESTED` was submitted after `since`.",
+                "type": "string",
+                "const": "changes-requested"
+              },
+              {
+                "description": "A review with state `APPROVED` was submitted after `since`.",
+                "type": "string",
+                "const": "approved"
+              },
+              {
+                "description": "PR was merged (`merged_at > since`).",
+                "type": "string",
+                "const": "merged"
               }
             ]
           },
@@ -9819,6 +9889,42 @@
                   "kind",
                   "repo",
                   "label"
+                ]
+              },
+              {
+                "description": "`Trigger::GithubPr`: a GitHub pull request event (`on`) in `repo` (`owner/name`).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-pr"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "on": {
+                    "$ref": "#/$defs/PrEvent"
+                  },
+                  "base": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "on",
+                  "base",
+                  "label",
+                  "drafts"
                 ]
               }
             ]
@@ -23403,6 +23509,39 @@
                   "kind",
                   "repo"
                 ]
+              },
+              {
+                "description": "A GitHub pull request event (`on`) in `repo` (`owner/name`).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-pr"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "on": {
+                    "$ref": "#/$defs/PrEvent"
+                  },
+                  "base": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "on"
+                ]
               }
             ]
           },
@@ -23620,6 +23759,40 @@
                 "required": [
                   "kind"
                 ]
+              }
+            ]
+          },
+          "PrEvent": {
+            "oneOf": [
+              {
+                "description": "PR opened, converted from draft to ready-for-review (when `drafts == false`), or labeled (when `label` is set).",
+                "type": "string",
+                "const": "opened"
+              },
+              {
+                "description": "All check runs and commit statuses on `head_sha` completed and passed (`total > 0`, 0 pending, 0 failed, 0 stale).",
+                "type": "string",
+                "const": "checks-passed"
+              },
+              {
+                "description": "Checks on `head_sha` completed (`pending == 0`) with at least one failure.",
+                "type": "string",
+                "const": "checks-failed"
+              },
+              {
+                "description": "A review with state `CHANGES_REQUESTED` was submitted after `since`.",
+                "type": "string",
+                "const": "changes-requested"
+              },
+              {
+                "description": "A review with state `APPROVED` was submitted after `since`.",
+                "type": "string",
+                "const": "approved"
+              },
+              {
+                "description": "PR was merged (`merged_at > since`).",
+                "type": "string",
+                "const": "merged"
               }
             ]
           },
@@ -24356,6 +24529,39 @@
                 "required": [
                   "kind",
                   "repo"
+                ]
+              },
+              {
+                "description": "`Trigger::GithubPr`: a GitHub pull request event (`on`) in `repo` (`owner/name`).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-pr"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "on": {
+                    "$ref": "#/$defs/PrEvent"
+                  },
+                  "base": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "on"
                 ]
               }
             ]
@@ -34072,6 +34278,42 @@
                   "repo",
                   "label"
                 ]
+              },
+              {
+                "description": "A GitHub pull request event (`on`) in `repo` (`owner/name`).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-pr"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "on": {
+                    "$ref": "#/$defs/PrEvent"
+                  },
+                  "base": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "on",
+                  "base",
+                  "label",
+                  "drafts"
+                ]
               }
             ]
           },
@@ -34296,6 +34538,40 @@
                 "required": [
                   "kind"
                 ]
+              }
+            ]
+          },
+          "PrEvent": {
+            "oneOf": [
+              {
+                "description": "PR opened, converted from draft to ready-for-review (when `drafts == false`), or labeled (when `label` is set).",
+                "type": "string",
+                "const": "opened"
+              },
+              {
+                "description": "All check runs and commit statuses on `head_sha` completed and passed (`total > 0`, 0 pending, 0 failed, 0 stale).",
+                "type": "string",
+                "const": "checks-passed"
+              },
+              {
+                "description": "Checks on `head_sha` completed (`pending == 0`) with at least one failure.",
+                "type": "string",
+                "const": "checks-failed"
+              },
+              {
+                "description": "A review with state `CHANGES_REQUESTED` was submitted after `since`.",
+                "type": "string",
+                "const": "changes-requested"
+              },
+              {
+                "description": "A review with state `APPROVED` was submitted after `since`.",
+                "type": "string",
+                "const": "approved"
+              },
+              {
+                "description": "PR was merged (`merged_at > since`).",
+                "type": "string",
+                "const": "merged"
               }
             ]
           },
@@ -35062,6 +35338,42 @@
                   "kind",
                   "repo",
                   "label"
+                ]
+              },
+              {
+                "description": "`Trigger::GithubPr`: a GitHub pull request event (`on`) in `repo` (`owner/name`).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-pr"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "on": {
+                    "$ref": "#/$defs/PrEvent"
+                  },
+                  "base": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "on",
+                  "base",
+                  "label",
+                  "drafts"
                 ]
               }
             ]
@@ -45489,6 +45801,39 @@
                   "kind",
                   "repo"
                 ]
+              },
+              {
+                "description": "A GitHub pull request event (`on`) in `repo` (`owner/name`).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-pr"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "on": {
+                    "$ref": "#/$defs/PrEvent"
+                  },
+                  "base": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "on"
+                ]
               }
             ]
           },
@@ -45706,6 +46051,40 @@
                 "required": [
                   "kind"
                 ]
+              }
+            ]
+          },
+          "PrEvent": {
+            "oneOf": [
+              {
+                "description": "PR opened, converted from draft to ready-for-review (when `drafts == false`), or labeled (when `label` is set).",
+                "type": "string",
+                "const": "opened"
+              },
+              {
+                "description": "All check runs and commit statuses on `head_sha` completed and passed (`total > 0`, 0 pending, 0 failed, 0 stale).",
+                "type": "string",
+                "const": "checks-passed"
+              },
+              {
+                "description": "Checks on `head_sha` completed (`pending == 0`) with at least one failure.",
+                "type": "string",
+                "const": "checks-failed"
+              },
+              {
+                "description": "A review with state `CHANGES_REQUESTED` was submitted after `since`.",
+                "type": "string",
+                "const": "changes-requested"
+              },
+              {
+                "description": "A review with state `APPROVED` was submitted after `since`.",
+                "type": "string",
+                "const": "approved"
+              },
+              {
+                "description": "PR was merged (`merged_at > since`).",
+                "type": "string",
+                "const": "merged"
               }
             ]
           },
@@ -46451,6 +46830,39 @@
                 "required": [
                   "kind",
                   "repo"
+                ]
+              },
+              {
+                "description": "`Trigger::GithubPr`: a GitHub pull request event (`on`) in `repo` (`owner/name`).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-pr"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "on": {
+                    "$ref": "#/$defs/PrEvent"
+                  },
+                  "base": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "on"
                 ]
               }
             ]
@@ -53957,6 +54369,42 @@
                   "repo",
                   "label"
                 ]
+              },
+              {
+                "description": "A GitHub pull request event (`on`) in `repo` (`owner/name`).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-pr"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "on": {
+                    "$ref": "#/$defs/PrEvent"
+                  },
+                  "base": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "on",
+                  "base",
+                  "label",
+                  "drafts"
+                ]
               }
             ]
           },
@@ -54181,6 +54629,40 @@
                 "required": [
                   "kind"
                 ]
+              }
+            ]
+          },
+          "PrEvent": {
+            "oneOf": [
+              {
+                "description": "PR opened, converted from draft to ready-for-review (when `drafts == false`), or labeled (when `label` is set).",
+                "type": "string",
+                "const": "opened"
+              },
+              {
+                "description": "All check runs and commit statuses on `head_sha` completed and passed (`total > 0`, 0 pending, 0 failed, 0 stale).",
+                "type": "string",
+                "const": "checks-passed"
+              },
+              {
+                "description": "Checks on `head_sha` completed (`pending == 0`) with at least one failure.",
+                "type": "string",
+                "const": "checks-failed"
+              },
+              {
+                "description": "A review with state `CHANGES_REQUESTED` was submitted after `since`.",
+                "type": "string",
+                "const": "changes-requested"
+              },
+              {
+                "description": "A review with state `APPROVED` was submitted after `since`.",
+                "type": "string",
+                "const": "approved"
+              },
+              {
+                "description": "PR was merged (`merged_at > since`).",
+                "type": "string",
+                "const": "merged"
               }
             ]
           },
@@ -54948,6 +55430,42 @@
                   "repo",
                   "label"
                 ]
+              },
+              {
+                "description": "`Trigger::GithubPr`: a GitHub pull request event (`on`) in `repo` (`owner/name`).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-pr"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "on": {
+                    "$ref": "#/$defs/PrEvent"
+                  },
+                  "base": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "on",
+                  "base",
+                  "label",
+                  "drafts"
+                ]
               }
             ]
           },
@@ -55616,6 +56134,39 @@
                   "kind",
                   "repo"
                 ]
+              },
+              {
+                "description": "A GitHub pull request event (`on`) in `repo` (`owner/name`).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-pr"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "on": {
+                    "$ref": "#/$defs/PrEvent"
+                  },
+                  "base": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "on"
+                ]
               }
             ]
           },
@@ -55833,6 +56384,40 @@
                 "required": [
                   "kind"
                 ]
+              }
+            ]
+          },
+          "PrEvent": {
+            "oneOf": [
+              {
+                "description": "PR opened, converted from draft to ready-for-review (when `drafts == false`), or labeled (when `label` is set).",
+                "type": "string",
+                "const": "opened"
+              },
+              {
+                "description": "All check runs and commit statuses on `head_sha` completed and passed (`total > 0`, 0 pending, 0 failed, 0 stale).",
+                "type": "string",
+                "const": "checks-passed"
+              },
+              {
+                "description": "Checks on `head_sha` completed (`pending == 0`) with at least one failure.",
+                "type": "string",
+                "const": "checks-failed"
+              },
+              {
+                "description": "A review with state `CHANGES_REQUESTED` was submitted after `since`.",
+                "type": "string",
+                "const": "changes-requested"
+              },
+              {
+                "description": "A review with state `APPROVED` was submitted after `since`.",
+                "type": "string",
+                "const": "approved"
+              },
+              {
+                "description": "PR was merged (`merged_at > since`).",
+                "type": "string",
+                "const": "merged"
               }
             ]
           },
@@ -56578,6 +57163,39 @@
                 "required": [
                   "kind",
                   "repo"
+                ]
+              },
+              {
+                "description": "`Trigger::GithubPr`: a GitHub pull request event (`on`) in `repo` (`owner/name`).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-pr"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "on": {
+                    "$ref": "#/$defs/PrEvent"
+                  },
+                  "base": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "on"
                 ]
               }
             ]
@@ -64363,6 +64981,42 @@
                   "repo",
                   "label"
                 ]
+              },
+              {
+                "description": "A GitHub pull request event (`on`) in `repo` (`owner/name`).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-pr"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "on": {
+                    "$ref": "#/$defs/PrEvent"
+                  },
+                  "base": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "on",
+                  "base",
+                  "label",
+                  "drafts"
+                ]
               }
             ]
           },
@@ -64587,6 +65241,40 @@
                 "required": [
                   "kind"
                 ]
+              }
+            ]
+          },
+          "PrEvent": {
+            "oneOf": [
+              {
+                "description": "PR opened, converted from draft to ready-for-review (when `drafts == false`), or labeled (when `label` is set).",
+                "type": "string",
+                "const": "opened"
+              },
+              {
+                "description": "All check runs and commit statuses on `head_sha` completed and passed (`total > 0`, 0 pending, 0 failed, 0 stale).",
+                "type": "string",
+                "const": "checks-passed"
+              },
+              {
+                "description": "Checks on `head_sha` completed (`pending == 0`) with at least one failure.",
+                "type": "string",
+                "const": "checks-failed"
+              },
+              {
+                "description": "A review with state `CHANGES_REQUESTED` was submitted after `since`.",
+                "type": "string",
+                "const": "changes-requested"
+              },
+              {
+                "description": "A review with state `APPROVED` was submitted after `since`.",
+                "type": "string",
+                "const": "approved"
+              },
+              {
+                "description": "PR was merged (`merged_at > since`).",
+                "type": "string",
+                "const": "merged"
               }
             ]
           },
@@ -65353,6 +66041,42 @@
                   "kind",
                   "repo",
                   "label"
+                ]
+              },
+              {
+                "description": "`Trigger::GithubPr`: a GitHub pull request event (`on`) in `repo` (`owner/name`).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-pr"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "on": {
+                    "$ref": "#/$defs/PrEvent"
+                  },
+                  "base": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "on",
+                  "base",
+                  "label",
+                  "drafts"
                 ]
               }
             ]
@@ -67123,6 +67847,39 @@
                   "kind",
                   "repo"
                 ]
+              },
+              {
+                "description": "A GitHub pull request event (`on`) in `repo` (`owner/name`).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-pr"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "on": {
+                    "$ref": "#/$defs/PrEvent"
+                  },
+                  "base": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "on"
+                ]
               }
             ]
           },
@@ -67340,6 +68097,40 @@
                 "required": [
                   "kind"
                 ]
+              }
+            ]
+          },
+          "PrEvent": {
+            "oneOf": [
+              {
+                "description": "PR opened, converted from draft to ready-for-review (when `drafts == false`), or labeled (when `label` is set).",
+                "type": "string",
+                "const": "opened"
+              },
+              {
+                "description": "All check runs and commit statuses on `head_sha` completed and passed (`total > 0`, 0 pending, 0 failed, 0 stale).",
+                "type": "string",
+                "const": "checks-passed"
+              },
+              {
+                "description": "Checks on `head_sha` completed (`pending == 0`) with at least one failure.",
+                "type": "string",
+                "const": "checks-failed"
+              },
+              {
+                "description": "A review with state `CHANGES_REQUESTED` was submitted after `since`.",
+                "type": "string",
+                "const": "changes-requested"
+              },
+              {
+                "description": "A review with state `APPROVED` was submitted after `since`.",
+                "type": "string",
+                "const": "approved"
+              },
+              {
+                "description": "PR was merged (`merged_at > since`).",
+                "type": "string",
+                "const": "merged"
               }
             ]
           },
@@ -68085,6 +68876,39 @@
                 "required": [
                   "kind",
                   "repo"
+                ]
+              },
+              {
+                "description": "`Trigger::GithubPr`: a GitHub pull request event (`on`) in `repo` (`owner/name`).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-pr"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "on": {
+                    "$ref": "#/$defs/PrEvent"
+                  },
+                  "base": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "on"
                 ]
               }
             ]
@@ -77352,6 +78176,42 @@
                   "repo",
                   "label"
                 ]
+              },
+              {
+                "description": "A GitHub pull request event (`on`) in `repo` (`owner/name`).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-pr"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "on": {
+                    "$ref": "#/$defs/PrEvent"
+                  },
+                  "base": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "on",
+                  "base",
+                  "label",
+                  "drafts"
+                ]
               }
             ]
           },
@@ -77576,6 +78436,40 @@
                 "required": [
                   "kind"
                 ]
+              }
+            ]
+          },
+          "PrEvent": {
+            "oneOf": [
+              {
+                "description": "PR opened, converted from draft to ready-for-review (when `drafts == false`), or labeled (when `label` is set).",
+                "type": "string",
+                "const": "opened"
+              },
+              {
+                "description": "All check runs and commit statuses on `head_sha` completed and passed (`total > 0`, 0 pending, 0 failed, 0 stale).",
+                "type": "string",
+                "const": "checks-passed"
+              },
+              {
+                "description": "Checks on `head_sha` completed (`pending == 0`) with at least one failure.",
+                "type": "string",
+                "const": "checks-failed"
+              },
+              {
+                "description": "A review with state `CHANGES_REQUESTED` was submitted after `since`.",
+                "type": "string",
+                "const": "changes-requested"
+              },
+              {
+                "description": "A review with state `APPROVED` was submitted after `since`.",
+                "type": "string",
+                "const": "approved"
+              },
+              {
+                "description": "PR was merged (`merged_at > since`).",
+                "type": "string",
+                "const": "merged"
               }
             ]
           },
@@ -78342,6 +79236,42 @@
                   "kind",
                   "repo",
                   "label"
+                ]
+              },
+              {
+                "description": "`Trigger::GithubPr`: a GitHub pull request event (`on`) in `repo` (`owner/name`).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-pr"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "on": {
+                    "$ref": "#/$defs/PrEvent"
+                  },
+                  "base": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "on",
+                  "base",
+                  "label",
+                  "drafts"
                 ]
               }
             ]
@@ -82679,6 +83609,39 @@
                   "kind",
                   "repo"
                 ]
+              },
+              {
+                "description": "A GitHub pull request event (`on`) in `repo` (`owner/name`).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-pr"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "on": {
+                    "$ref": "#/$defs/PrEvent"
+                  },
+                  "base": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "on"
+                ]
               }
             ]
           },
@@ -82896,6 +83859,40 @@
                 "required": [
                   "kind"
                 ]
+              }
+            ]
+          },
+          "PrEvent": {
+            "oneOf": [
+              {
+                "description": "PR opened, converted from draft to ready-for-review (when `drafts == false`), or labeled (when `label` is set).",
+                "type": "string",
+                "const": "opened"
+              },
+              {
+                "description": "All check runs and commit statuses on `head_sha` completed and passed (`total > 0`, 0 pending, 0 failed, 0 stale).",
+                "type": "string",
+                "const": "checks-passed"
+              },
+              {
+                "description": "Checks on `head_sha` completed (`pending == 0`) with at least one failure.",
+                "type": "string",
+                "const": "checks-failed"
+              },
+              {
+                "description": "A review with state `CHANGES_REQUESTED` was submitted after `since`.",
+                "type": "string",
+                "const": "changes-requested"
+              },
+              {
+                "description": "A review with state `APPROVED` was submitted after `since`.",
+                "type": "string",
+                "const": "approved"
+              },
+              {
+                "description": "PR was merged (`merged_at > since`).",
+                "type": "string",
+                "const": "merged"
               }
             ]
           },
@@ -83641,6 +84638,39 @@
                 "required": [
                   "kind",
                   "repo"
+                ]
+              },
+              {
+                "description": "`Trigger::GithubPr`: a GitHub pull request event (`on`) in `repo` (`owner/name`).",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "github-pr"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "on": {
+                    "$ref": "#/$defs/PrEvent"
+                  },
+                  "base": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "label": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "kind",
+                  "repo",
+                  "on"
                 ]
               }
             ]
