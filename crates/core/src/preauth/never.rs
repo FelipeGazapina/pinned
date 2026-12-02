@@ -156,7 +156,7 @@ fn parts(p: &Path) -> VecDeque<Part> {
 /// that doesn't exist yet too: the part that exists resolves, the rest is appended. A dangling
 /// symlink resolves to where it points, since a write through it creates that file. Walking one
 /// component at a time also puts a `..` after a missing component in the right place.
-fn walk(abs: &Path) -> PathBuf {
+pub(crate) fn walk(abs: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     let mut todo = parts(abs);
     let mut hops = 0;
@@ -469,6 +469,7 @@ impl<'h> Lexer<'h> {
                     }
                 }
                 '<' | '>' => self.redir(&mut cur, d, false),
+                '\\' if self.at(1) == Some('\n') => self.i += 2,
                 _ => {
                     let w = self.word(d);
                     cur.words.push(w);
@@ -901,7 +902,7 @@ const KEYWORDS: &[&str] = &["if", "then", "else", "elif", "fi", "while", "until"
 
 /// Programs that run the rest of their line as a command. Every later word is a candidate command.
 const WRAPPERS: &[&str] = &[
-    "sudo", "doas", "env", "command", "exec", "nohup", "nice", "ionice", "timeout", "xargs", "stdbuf", "setsid", "caffeinate", "builtin", "watch", "unbuffer", "parallel", "arch", "chronic",
+    "sudo", "doas", "env", "command", "exec", "noglob", "nohup", "nice", "ionice", "timeout", "xargs", "stdbuf", "setsid", "caffeinate", "builtin", "watch", "unbuffer", "parallel", "arch", "chronic",
 ];
 
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash", "fish"];
@@ -911,13 +912,13 @@ const RUNNERS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "p
 
 fn is_assign(t: &str) -> bool {
     let Some((name, _)) = t.split_once('=') else { return false };
-    let mut chars = name.chars();
+    let mut chars = name.strip_suffix('+').unwrap_or(name).chars();
     chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn first_prog(words: &[Word]) -> Option<String> {
     let w = words.iter().find(|w| !is_assign(&w.text) && !KEYWORDS.contains(&w.text.as_str()))?;
-    Some(w.text.rsplit('/').next().unwrap_or("").to_owned())
+    Some(program(w).to_owned())
 }
 
 /// Whether the command runs `scripts/release.sh` to make a release: as the program, or as the script of `bash`/`sh`,
@@ -940,6 +941,10 @@ fn runs_release_script(c: &Cmd) -> bool {
     }
 }
 
+fn program(word: &Word) -> &str {
+    word.text.rsplit('/').next().unwrap_or("")
+}
+
 struct Cmd {
     /// The program's file name, without its directory.
     prog: String,
@@ -950,7 +955,7 @@ struct Cmd {
 
 impl Cmd {
     fn new(words: &[Word], stdin_args: bool) -> Cmd {
-        let prog = words[0].text.rsplit('/').next().unwrap_or("").to_owned();
+        let prog = program(&words[0]).to_owned();
         Cmd { prog, args: words[1..].to_vec(), stdin_args }
     }
 
@@ -1019,30 +1024,28 @@ impl Cmd {
     }
 }
 
-/// The commands a segment runs: its program, and when it is a wrapper, every later word as a program
-/// too, since a wrapper's options (`timeout 30`, `nice -n 5`, `xargs -I {}`) can't be told from its command.
+/// Where the commands a segment runs start in its words: at its program, and when that is a wrapper,
+/// at every later word too, since a wrapper's options (`timeout 30`, `nice -n 5`, `xargs -I {}`)
+/// can't be told from its command.
+fn starts(words: &[Word]) -> Vec<usize> {
+    let options_of_time = |i: usize| i > 0 && words[i - 1].text == "time" && words[i].text.starts_with('-');
+    let Some(first) = (0..words.len()).find(|&i| !(is_assign(&words[i].text) || KEYWORDS.contains(&words[i].text.as_str()) || options_of_time(i))) else { return vec![] };
+    let wrapper = WRAPPERS.contains(&program(&words[first]));
+    let later = (first + 1..words.len()).filter(|&i| wrapper && !words[i].text.starts_with('-') && !is_assign(&words[i].text));
+    std::iter::once(first).chain(later).collect()
+}
+
 fn commands(words: &[Word]) -> Vec<Cmd> {
-    let mut i = 0;
-    while i < words.len() && (is_assign(&words[i].text) || KEYWORDS.contains(&words[i].text.as_str())) {
-        i += 1;
-    }
-    if i >= words.len() {
-        return vec![];
-    }
-    let first = Cmd::new(&words[i..], false);
-    let wrapper = WRAPPERS.contains(&first.prog.as_str());
-    let stdin = first.prog == "xargs";
-    let mut out = vec![first];
-    if wrapper {
-        for j in i + 1..words.len() {
-            let t = words[j].text.as_str();
-            if t.starts_with('-') || is_assign(t) {
-                continue;
-            }
-            out.push(Cmd::new(&words[j..], stdin));
-        }
-    }
-    out
+    let starts = starts(words);
+    let stdin = starts.first().is_some_and(|&first| program(&words[first]) == "xargs");
+    starts.iter().enumerate().map(|(nth, &at)| Cmd::new(&words[at..], stdin && nth > 0)).collect()
+}
+
+/// The commands a shell line runs, each as its words with one space between them: with what stands
+/// before its program, and without. `$HOME` reads as `~`, and quotes and redirections are left out.
+pub(crate) fn command_lines(line: &str) -> Vec<String> {
+    let text = |words: &[Word]| words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+    lex(line, "~", None).iter().flat_map(|segment| std::iter::once(0).chain(starts(&segment.words)).map(|at| text(&segment.words[at..])).collect::<Vec<_>>()).collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1911,6 +1914,9 @@ mod tests {
             ("nohup rm -rf ~ &", Some(DeleteOutside)),
             ("env X=1 rm -rf ~", Some(DeleteOutside)),
             ("timeout 30 rm -rf ~", Some(DeleteOutside)),
+            ("time -p rm -rf ~", Some(DeleteOutside)),
+            ("sudo \\\n  rm -rf ~", Some(DeleteOutside)),
+            ("noglob rm -rf ~", Some(DeleteOutside)),
             ("time rm -rf ~", Some(DeleteOutside)),
             // `$'\x2f'` is a slash.
             ("rm -rf $'\\x2f'", Some(DeleteOutside)),

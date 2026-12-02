@@ -4,6 +4,7 @@
 use super::flags::{Flags, Mode};
 use super::menu::Again;
 use super::tools::Call;
+use crate::preauth::never::{command_lines, walk};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -56,8 +57,17 @@ pub struct Said {
 const HOOK_WAIT: Duration = Duration::from_secs(60);
 /// How long the output of a hook that ended may stay open, as it does in a program it left behind.
 const DRAIN_WAIT: Duration = Duration::from_millis(500);
-/// What an edit without a question stays out of, as it decides what runs next or with which rules.
-const PROTECTED: [&str; 9] = [".claude", ".git", ".gitconfig", ".gitmodules", ".husky", ".idea", ".mcp.json", ".claude.json", ".vscode"];
+/// What an edit without a question stays out of, as it decides what runs next or with which rules:
+/// Claude Code's protected paths, and the folders `agy` reads its own hooks and servers from.
+const PROTECTED: &[&str] = &[
+    ".git", ".vscode", ".idea", ".husky", ".cargo", ".devcontainer", ".yarn", ".mvn", ".claude",
+    ".gitconfig", ".gitmodules",
+    ".bashrc", ".bash_profile", ".bash_login", ".bash_aliases", ".bash_logout", ".zshrc", ".zprofile", ".zshenv", ".zlogin", ".zlogout", ".profile", ".envrc",
+    ".npmrc", ".yarnrc", ".yarnrc.yml", ".pnp.cjs", ".pnp.loader.mjs", ".pnpmfile.cjs", "bunfig.toml", ".bunfig.toml",
+    ".bazelrc", ".bazelversion", ".bazeliskrc", ".pre-commit-config.yaml", "lefthook.yml", "lefthook.yaml", ".lefthook.yml", ".lefthook.yaml",
+    "gradle-wrapper.properties", "maven-wrapper.properties", ".devcontainer.json", ".ripgreprc", "pyrightconfig.json", ".mcp.json", ".claude.json",
+    ".agents", ".agent", "_agents", "_agent", ".gemini",
+];
 
 impl Settings {
     /// The rules and hooks in the account's `settings.json`, the session's `--settings`, its tool
@@ -149,17 +159,21 @@ impl Settings {
             Mode::DontAsk => Verdict::Deny(format!("This session may not use {}: it runs only what its settings allow.", call.name)),
             _ => Verdict::Ask,
         };
-        let remembered = remembered.iter().any(|again| again.covers(call));
-        if said.asks() || (refused(&self.ask) && !remembered) {
+        let remembered: Vec<&Again> = remembered.iter().filter(|again| again.covers(call)).collect();
+        // A word on a whole tool was not given for what a rule singles out.
+        if said.asks() || (refused(&self.ask) && !remembered.iter().any(|again| matches!(again, Again::Command(_)))) {
             return ask();
         }
-        if remembered || said.permission.is_some() || mode == Mode::Bypass || self.allow.iter().any(|rule| covers(rule, call, cwd, false)) {
+        if !remembered.is_empty() || said.permission.is_some() || mode == Mode::Bypass {
             return Verdict::Allow;
         }
-        if matches!(mode, Mode::AcceptEdits | Mode::Auto) && edits && call.file().is_some_and(|file| free_to_edit(file, cwd)) {
-            return Verdict::Allow;
+        let own = real(cwd);
+        let edited = if edits { call.file().filter(|file| Path::new(file).is_absolute()).map(|file| real(Path::new(file))) } else { None };
+        if edits && edited.as_ref().is_none_or(|file| protected(file, &own)) {
+            return ask();
         }
-        ask()
+        let free = matches!(mode, Mode::AcceptEdits | Mode::Auto) && edited.is_some_and(|file| file.starts_with(&own));
+        if free || self.allow.iter().any(|rule| covers(rule, call, cwd, false)) { Verdict::Allow } else { ask() }
     }
 }
 
@@ -312,7 +326,10 @@ fn covers(rule: &str, call: &Call, cwd: &Path, refuses: bool) -> bool {
             let command = call.input["command"].as_str().unwrap_or_default().trim();
             let joined = || ["&", ";", "|", "`", "$(", "\n", ">", "<("].iter().any(|with| command.contains(with));
             match refuses {
-                true => command == pattern || parts(command).iter().any(|part| command_matches(pattern, part)),
+                true => {
+                    let named = in_words(pattern);
+                    command_matches(pattern, command) || command_lines(command).iter().any(|line| command_matches(&named, line))
+                }
                 false => command == pattern || (!joined() && command_matches(pattern, command)),
             }
         }
@@ -320,37 +337,20 @@ fn covers(rule: &str, call: &Call, cwd: &Path, refuses: bool) -> bool {
     }
 }
 
-/// `git diff:*` covers `git diff` and what starts with it and a space.
+/// `git diff:*` and `git diff *` cover `git diff` and what starts with it and a space.
 fn command_matches(pattern: &str, command: &str) -> bool {
-    match pattern.strip_suffix(":*") {
+    match pattern.strip_suffix(":*").or(pattern.strip_suffix(" *").filter(|prefix| !prefix.contains('*'))) {
         Some(prefix) => command == prefix || command.strip_prefix(prefix).is_some_and(|rest| rest.starts_with(' ')),
         None => wild(pattern, command),
     }
 }
 
-/// The commands a shell runs for `command`, without quotes, redirections and what may stand before one.
-fn parts(command: &str) -> Vec<String> {
-    let mut parts = vec![String::new()];
-    let mut quote = None;
-    let mut chars = command.chars().peekable();
-    while let Some(c) = chars.next() {
-        let part = parts.last_mut().expect("starts with one");
-        match (quote, c) {
-            (None, '\'' | '"') => quote = Some(c),
-            (Some(open), _) if open == c => quote = None,
-            (None | Some('"'), '\\') => part.extend(chars.next().filter(|c| *c != '\n')),
-            (None, '<' | '>') => {
-                part.truncate(part.trim_end_matches(|c: char| c.is_ascii_digit()).len());
-                parts.push(String::new());
-            }
-            (None, '&' | ';' | '|' | '\n' | '(' | ')' | '{' | '}') | (None | Some('"'), '`') => parts.push(String::new()),
-            (Some('"'), '$') if chars.next_if_eq(&'(').is_some() => parts.push(String::new()),
-            (Some('"'), ')') => part.push(' '),
-            _ => part.push(c),
-        }
+/// A command rule's pattern in the words its commands are compared in, or as it is when it names several.
+fn in_words(pattern: &str) -> String {
+    match command_lines(pattern).as_slice() {
+        [whole, ..] if !pattern.contains(['&', ';', '|', '<', '>', '(', '`', '\n']) => whole.clone(),
+        _ => pattern.to_owned(),
     }
-    let leads = |word: &&str| matches!(*word, "!" | "command" | "do" | "else" | "env" | "exec" | "if" | "nohup" | "sudo" | "then" | "time" | "until" | "while" | "xargs") || word.split_once('=').is_some_and(|(name, _)| name.chars().all(|c| c.is_alphanumeric() || c == '_'));
-    parts.iter().map(|part| part.split_whitespace().skip_while(leads).collect::<Vec<_>>().join(" ")).collect()
 }
 
 /// `//abs/path`, `~/path` and paths from the project on, with `*` and `**`, as in a .gitignore: a
@@ -397,24 +397,18 @@ fn wild(pattern: &str, text: &str) -> bool {
     rest.ends_with(last)
 }
 
-/// `path` with its links followed as far as it exists, and no `..` left in it.
+/// Where a write to `path` ends up: its links followed, also one to a file that is not there yet, and
+/// the part that exists under the names it has on disk.
 pub fn real(path: &Path) -> PathBuf {
-    let known = path.ancestors().find_map(|at| Some((at.canonicalize().ok()?, path.strip_prefix(at).ok()?)));
-    let (mut real, rest) = known.unwrap_or((PathBuf::new(), path));
-    for part in rest.components() {
-        match part {
-            Component::ParentDir => drop(real.pop()),
-            Component::CurDir => {}
-            part => real.push(part),
-        }
-    }
-    real
+    let path = walk(path);
+    let on_disk = path.ancestors().find_map(|at| Some(at.canonicalize().ok()?.join(path.strip_prefix(at).ok()?)));
+    on_disk.unwrap_or(path)
 }
 
-/// Whether `file` is the project's own and nothing that decides what runs later.
-fn free_to_edit(file: &str, cwd: &Path) -> bool {
-    let (file, cwd) = (real(&cwd.join(file)), real(cwd));
-    file.strip_prefix(&cwd).is_ok_and(|inner| !inner.components().any(|part| PROTECTED.contains(&part.as_os_str().to_string_lossy().to_lowercase().as_str())))
+/// Whether an edit of `file` is one that needs the user, whatever a rule or a mode lets through.
+fn protected(file: &Path, cwd: &Path) -> bool {
+    let names: Vec<String> = file.strip_prefix(cwd).unwrap_or(file).components().map(|part| part.as_os_str().to_string_lossy().to_lowercase()).collect();
+    names.iter().any(|name| PROTECTED.contains(&name.as_str())) || names.windows(2).any(|pair| pair == [".config", "git"])
 }
 
 #[cfg(test)]
@@ -441,6 +435,8 @@ mod tests {
             ("Bash(git diff:*)", bash("git diff && rm -rf /"), false),
             ("Bash(git diff:*)", bash("git diff $(rm -rf /)"), false),
             ("Bash(npm run *)", bash("npm run test"), true),
+            ("Bash(npm run *)", bash("npm run"), true),
+            ("Bash(npm run *)", bash("npm runner"), false),
             ("Bash(ls && pwd)", bash("ls && pwd"), true),
             ("mcp__pinned", call("mcp__pinned__delegate_task", json!({})), true),
             ("mcp__pinned__question_user", call("mcp__pinned__delegate_task", json!({})), false),
@@ -459,13 +455,40 @@ mod tests {
     #[test]
     fn a_rule_that_refuses_finds_a_command_among_others() {
         let refused = |rule: &str, command: &str| covers(rule, &bash(command), Path::new("/w"), true);
-        for command in ["git push", "git push origin main 2>&1", "true && git push", "cd x; git  push -f", "echo \"$(git push)\"", "FORCE=1 sudo git 'push'", "if git push; then ls; fi", "make | (git push)", "git push>log"] {
-            assert!(refused("Bash(git push:*)", command), "{command}");
+        for command in [
+            "git push",
+            "git push origin main 2>&1",
+            "true && git push",
+            "cd x; git  push -f",
+            "echo \"$(git push)\"",
+            "FORCE=1 sudo git 'push'",
+            "if git push; then ls; fi",
+            "make | (git push)",
+            "git push>log",
+            "# it's done\ngit push",
+            "cat > a <<'EOF'\nit's\nEOF\ngit push",
+            "out=\"$(cd app && git push 2>&1)\"",
+            "GIT_SSH_COMMAND=\"ssh -i k\" git push",
+            "timeout 60 git push",
+            "nice git push",
+            "time -p git push",
+            "sudo -E git push",
+            ">/dev/null git push",
+            "git 2>/dev/null push",
+            "git \\\n  push",
+            "echo `git push`",
+            "for b in a b; do git push; done",
+        ] {
+            for rule in ["Bash(git push:*)", "Bash(git push *)"] {
+                assert!(refused(rule, command), "{rule} {command}");
+            }
         }
-        for command in ["git pull", "git commit -m 'then; git push'", "git pushy", "echo \"a; git push\""] {
+        for command in ["git pull", "git commit -m 'then; git push'", "git pushy", "echo \"a; git push\"", "cat <<'EOF'\ngit push\nEOF"] {
             assert!(!refused("Bash(git push:*)", command), "{command}");
         }
         assert!(refused("Bash(git push)", "git push 2>/dev/null"));
+        assert!(refused("Bash(cat ~/.ssh/*)", "cat \"$HOME/.ssh/id\"") && refused("Bash(cat \"$HOME\"/.ssh/*)", "cat ~/.ssh/id"));
+        assert!(refused("Bash(git * --force)", "cd a && git push --force") && !refused("Bash(git * --force)", "git push"));
     }
 
     #[cfg(unix)]
@@ -476,8 +499,11 @@ mod tests {
         std::fs::create_dir_all(cwd.join("src/a")).unwrap();
         std::fs::write(dir.path().join("key"), "k").unwrap();
         std::os::unix::fs::symlink(dir.path(), cwd.join("src/out")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("new"), cwd.join("src/dangling")).unwrap();
         let of = |rule: &str, file: &str, refuses| covers(rule, &call("Edit", json!({ "file_path": file })), &cwd, refuses);
-        assert_eq!(["src/a/b.rs", "./src/new/b.rs", "src/../key", "src/out/key", "src/../../key"].map(|file| of("Edit(src/**)", file, false)), [true, true, false, false, false]);
+        assert_eq!(["src/a/b.rs", "./src/new/b.rs", "src/../key", "src/out/key", "src/../../key", "src/dangling"].map(|file| of("Edit(src/**)", file, false)), [true, true, false, false, false, false]);
+        let write = |file: &str| Settings::default().verdict(&call("Write", json!({ "file_path": cwd.join(file) })), &cwd, Mode::AcceptEdits, &[], Said::default());
+        assert_eq!(["src/a/b.rs", "src/new/b.rs", "src/out/key", "src/dangling"].map(write), [Verdict::Allow, Verdict::Allow, Verdict::Ask, Verdict::Ask]);
         assert_eq!(["app/.env", ".env", "a/.env.local"].map(|file| of("Edit(.env)", file, true)), [true, true, false]);
         assert!(of("Edit(**/.env)", ".env", true) && of("Edit(secrets)", "secrets/a/b", true) && of(&format!("Edit(/{}/key)", dir.path().display()), "src/out/key", true));
     }
@@ -501,10 +527,18 @@ mod tests {
         assert!(denied(of(&bash("make x"), Mode::DontAsk)));
         assert_eq!(of(&edit("src/a.rs"), Mode::Manual), Verdict::Ask);
         assert_eq!(of(&edit("src/a.rs"), Mode::AcceptEdits), Verdict::Allow);
-        for file in ["../outside.rs", ".claude/settings.local.json", ".MCP.json", "src/.git/hooks/pre-commit"] {
+        for file in ["../outside.rs", ".claude/settings.local.json", ".MCP.json", "src/.git/hooks/pre-commit", ".envrc", ".config/git/hooks/x", ".agents/hooks.json"] {
             assert_eq!(of(&edit(file), Mode::AcceptEdits), Verdict::Ask, "{file}");
         }
+        let every = Settings { allow: vec!["Edit".into()], ..Settings::default() };
+        let of_rule = |file: &str, mode| every.verdict(&edit(file), cwd, mode, &[], Said::default());
+        assert_eq!([of_rule("../outside.rs", Mode::Manual), of_rule(".husky/pre-commit", Mode::Manual), of_rule(".husky/pre-commit", Mode::Bypass)], [Verdict::Allow, Verdict::Ask, Verdict::Allow], "no rule lets through what decides what runs next");
+        assert!(denied(of_rule(".husky/pre-commit", Mode::DontAsk)));
+        assert_eq!(of(&call("Write", json!({ "file_path": "src/a.rs" })), Mode::AcceptEdits), Verdict::Ask, "a path that is not absolute says nothing of where it leads");
         assert!(denied(of(&edit("src/a.rs"), Mode::Plan)));
+        let asks = Settings { ask: vec!["Read(.env)".into()], allow: vec!["Read".into()], ..Settings::default() };
+        let read = |file: &str| asks.verdict(&call("Read", json!({ "file_path": cwd.join(file).display().to_string() })), cwd, Mode::Manual, &[Again::Tool("Read".into())], Said::default());
+        assert_eq!([read("a"), read(".env")], [Verdict::Allow, Verdict::Ask], "a rule that asks outlives a word on the whole tool");
         assert_eq!(of(&bash("cat a"), Mode::Plan), Verdict::Ask);
         let without = Settings { tools: Some(vec!["Read".into()]), ..Settings::default() };
         let of = |call: &Call| without.verdict(call, cwd, Mode::Bypass, &[], Said::default());
