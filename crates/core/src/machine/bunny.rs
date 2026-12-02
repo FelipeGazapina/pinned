@@ -610,7 +610,7 @@ fn hub_upload(
         .header("X-Bunny-Sha256", sha256)
         .body(body)
         .send()
-        .map_err(|e| upload_transport_error(size, started.elapsed(), &e))?;
+        .map_err(|e| upload_transport_error(size, started.elapsed(), e))?;
     let status = resp.status();
     if !status.is_success() {
         let msg = extract_hub_error(status, resp);
@@ -625,9 +625,10 @@ fn hub_upload(
         .map_err(|e| format!("the hub returned an unreadable upload response: {e}"))
 }
 
-fn upload_transport_error(size: u64, elapsed: Duration, err: &reqwest::Error) -> String {
+fn upload_transport_error(size: u64, elapsed: Duration, err: reqwest::Error) -> String {
+    let slow = size >= LARGE_UPLOAD_HINT_BYTES || elapsed >= Duration::from_secs(60) || err.is_timeout();
     let base = format!("{HUB_DOWN} ({})", err.without_url());
-    if size >= LARGE_UPLOAD_HINT_BYTES || elapsed >= Duration::from_secs(60) || err.is_timeout() {
+    if slow {
         format!(
             "{base}. A hosted hub proxy (such as Railway's ~5-minute request body timeout) may have closed the connection during this {} MB upload; do not retry blindly with the same oversized file.",
             size / (1024 * 1024)
