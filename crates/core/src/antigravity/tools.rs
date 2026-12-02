@@ -3,7 +3,7 @@
 
 use crate::mcp::shell_quote;
 use serde_json::{json, Map, Value};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 /// A tool call under Claude Code's name for it, with that tool's input.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,7 +35,7 @@ impl Call {
         };
         let raw = if update["rawInput"].is_object() { &update["rawInput"] } else { &update["args"] };
         let (name, mut input) = named(update["name"].as_str().unwrap_or("Tool"), raw, servers);
-        if let Some(path) = input["file_path"].as_str().filter(|path| !Path::new(path).is_absolute()) {
+        if let Some(path) = input["file_path"].as_str() {
             input["file_path"] = json!(absolute(path, update["locations"][0]["path"].as_str()));
         }
         Call { id: id.to_owned(), agent, name, input }
@@ -47,11 +47,20 @@ impl Call {
     }
 }
 
-/// The file `agy` reads a `file://` address as. It is in the `locations` of a call it asks about.
+/// The file `agy` opens for `path`. One it reads as a `file://` address is in the `locations` of a
+/// call it asks about, and a `..` takes back the name before it, also that of a link.
 fn absolute(path: &str, location: Option<&str>) -> String {
-    let location = location.filter(|at| Path::new(at).is_absolute()).map(str::to_owned);
-    let address = || reqwest::Url::parse(path).ok()?.to_file_path().ok()?.into_os_string().into_string().ok();
-    location.or_else(address).unwrap_or_else(|| path.to_owned())
+    let named = |path: &str| Path::new(path).is_absolute().then(|| PathBuf::from(path));
+    let address = || reqwest::Url::parse(path).ok()?.to_file_path().ok();
+    let Some(file) = named(path).or_else(|| named(location?)).or_else(address) else { return path.to_owned() };
+    let mut plain = PathBuf::new();
+    for part in file.components() {
+        match part {
+            Component::ParentDir => drop(plain.pop()),
+            part => plain.push(part),
+        }
+    }
+    plain.into_os_string().into_string().unwrap_or_else(|_| path.to_owned())
 }
 
 /// `text` as one word of a command.
@@ -245,6 +254,7 @@ mod tests {
         assert_eq!(of("file:///w/.claude/a%20b", json!("file:///w/.claude/a%20b")).as_deref(), Some("/w/.claude/a b"));
         assert_eq!(of("file://localhost/x", json!("/localhost/x")).as_deref(), Some("/localhost/x"));
         assert_eq!([of("/w/a%20b", json!("/w/a%20b")), of("a", Value::Null)].map(Option::unwrap), ["/w/a%20b", "a"]);
+        assert_eq!([of("/w/link/../.env", Value::Null), of("file:///w/a/../../../b", Value::Null), of("../b", json!("/w/a/../b"))].map(Option::unwrap), ["/w/.env", "/b", "/w/b"]);
     }
 
     #[test]
