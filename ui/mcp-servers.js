@@ -96,7 +96,7 @@ function mcpPageHtml() {
   const { list, loaded, error, form, from } = mcpUi;
   const servers = list.length ? list.map(mcpRowHtml).join("") : `<p class="hint">${loaded ? "No MCP servers yet." : "Loading…"}</p>`;
   return `<h2>MCP servers</h2>
-    <p class="hint">Servers every session pinned starts loads, for Claude Code and Codex, on every machine and box of the account. A server its Claude account already configures keeps the account's own.</p>
+    <p class="hint">Servers every session pinned starts loads, for Claude Code, Antigravity and Codex, on every machine and box of the account. A server its Claude account already configures keeps the account's own.</p>
     ${error ? `<p class="error">${esc(error)}</p>` : ""}
     ${form ? mcpFormHtml(form, mcpUi.repos) : `<div class="actions start"><button type="button" class="primary" data-action="mcp-add">Add a server</button>
       <button type="button" class="secondary" data-action="mcp-from">Import from a Claude account</button></div>`}

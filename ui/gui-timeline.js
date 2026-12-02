@@ -1056,7 +1056,7 @@ function pendingHtml({ rows, busy, stale }) {
       const lost = p.state === "unconfirmed";
       const late = stale.includes(p.id);
       const state = lost ? "unconfirmed" : late ? "stale" : busy ? "queued" : "sending";
-      const label = lost ? PENDING_UNCONFIRMED : late ? "Sent · not in the session yet" : busy ? "Queued · claude is busy; it goes in when it's free" : "Sending…";
+      const label = lost ? PENDING_UNCONFIRMED : late ? "Sent · not in the session yet" : busy ? "Queued · the agent is busy; it goes in when it's free" : "Sending…";
       const again = lost || late;
       return `<section class="pending-turn" data-pending="${esc(p.id)}" data-state="${state}"><div class="user"><div class="bubble"><div class="body md">${markdown(p.text, promptMarked)}</div></div>
         <div class="pending-note" role="status"><span>${esc(label)}</span>${again ? `<button type="button" class="pending-again" data-send-again="${esc(p.id)}">Send again</button>` : ""}</div></div></section>`;

@@ -228,7 +228,7 @@ test("Approve on add_account fills the Add an account form with the name and pro
   await click(context, "approve", "c-5");
   const html = dom["settings-page"].innerHTML;
   assert.match(html, /<p class="agent-asking" id="agent-asking" role="status">Asked by “Wire up the tracker” on MacBook\. Entering the key here approves it\./);
-  assert.match(html, /<select name="provider" disabled><option value="claude">Claude Code<\/option><option value="codex">Codex<\/option><option value="cursor">Cursor<\/option><option value="opencode-go" selected>OpenCode Go<\/option><\/select>/);
+  assert.match(html, /<select name="provider" disabled><option value="claude">Claude Code<\/option><option value="antigravity">Antigravity<\/option><option value="codex">Codex<\/option><option value="cursor">Cursor<\/option><option value="opencode-go" selected>OpenCode Go<\/option><\/select>/);
   assert.match(html, /<input name="name" placeholder="Work" autocomplete="off" spellcheck="false" value="Side Go" readonly>/);
   Object.assign(form.provider, { value: "opencode-go" });
   Object.assign(form.name, { value: "Side Go" });

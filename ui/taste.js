@@ -380,15 +380,20 @@ function tasteSpeed(taste) {
   return Math.min(3, 1 + (taste.parallel >= 3 ? 1 : 0) + (taste.autonomy === "report_at_end" || taste.strategy === "strongest_first" ? 1 : 0));
 }
 
-/** The models the page offers, in two groups: Claude's current ones, then OpenCode Go's, without
- * the ones Claude already lists. Pass the composer's claudeModels() and goModels(). */
-function tasteCatalog(claudeModels, opencodeModels) {
-  const claude = claudeModels.filter((m) => !m.legacy);
-  const listed = new Set(claude.map((m) => m.slug));
-  const pick = ({ slug, name }) => ({ slug, name });
+/** The models the page offers, in groups: Claude's current ones, Antigravity's where an account
+ * lists any, then OpenCode Go's, each without the ones a group before it has. Pass the composer's
+ * claudeModels(), antigravityModels() and goModels(). */
+function tasteCatalog(claudeModels, antigravityModels, opencodeModels) {
+  const listed = new Set();
+  const group = (label, models) => {
+    const own = models.filter((m) => !listed.has(m.slug)).map(({ slug, name }) => ({ slug, name }));
+    for (const m of own) listed.add(m.slug);
+    return { label, models: own };
+  };
   return [
-    { label: "Claude", models: claude.map(pick) },
-    { label: "OpenCode Go", models: opencodeModels.filter((m) => !listed.has(m.slug)).map(pick) },
+    group("Claude", claudeModels.filter((m) => !m.legacy)),
+    ...(antigravityModels.length ? [group("Antigravity", antigravityModels)] : []),
+    group("OpenCode Go", opencodeModels),
   ];
 }
 

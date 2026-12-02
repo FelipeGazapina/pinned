@@ -82,8 +82,11 @@ const initials = (name) => name.split(/[\s._-]+/).filter(Boolean).slice(0, 2).ma
 const tilde = (path) => path.replace(/^(\/Users\/[^/]+|\/home\/[^/]+|\/root)(?=\/|$)/, "~");
 const accountOf = (machine, id) => machines.get(machine)?.accounts?.find((a) => a.id === id);
 const accountName = (machine, id) => accountOf(machine, id)?.name ?? id;
-/** A tab with no Claude Code transcript to show as a thread: a sign-in, or a provider that is not the harness. */
-const HARNESS = new Set(["claude"]);
+/** What `tab` runs, as the app names it to the user, and the icon its account is drawn with. */
+const agentOf = (tab) => (accountOf(tab.machine, tab.view.account)?.provider === "antigravity" ? "Antigravity" : "Claude");
+const accountIcon = (account) => (account?.auth === "opencode-go" ? "opencode" : account?.provider === "antigravity" ? "antigravity" : "claude");
+/** A tab with no transcript to show as a thread: a sign-in, or a provider that is not the harness. */
+const HARNESS = new Set(["claude", "antigravity"]);
 const terminalOnly = (tab) => {
   const provider = accountOf(tab.machine, tab.view.account)?.provider;
   return tab.view.program === "sign-in" || (provider != null && !HARNESS.has(provider));
@@ -774,7 +777,7 @@ async function startClaude(tab) {
       activate(restored);
       return;
     }
-    const text = kept ? `could not start claude: ${e}` : "That session ended when the machine restarted. Open it again to continue.";
+    const text = kept ? `could not start ${agentOf(tab)}: ${e}` : "That session ended when the machine restarted. Open it again to continue.";
     if (guiOn()) showComposerNote(text, true);
     if (kept) tab.term.write(`\r\n\x1b[31m[${text}]\x1b[0m\r\n`);
   }
@@ -786,16 +789,19 @@ async function setBypass(tab, on) {
     await callOn(tab.machine, { cmd: "set_bypass", tab: tab.view.id, on, cols: tab.term.cols, rows: tab.term.rows });
     await refreshTabs(tab.machine);
   } catch (e) {
-    tab.term.write(`\r\n\x1b[31m[could not restart claude: ${e}]\x1b[0m\r\n`);
+    tab.term.write(`\r\n\x1b[31m[could not restart ${agentOf(tab)}: ${e}]\x1b[0m\r\n`);
   }
   focusInput();
 }
 
-/** The other Claude Code accounts signed in on the tab's machine, which can take its conversation over. */
-const switchTargets = (tab) =>
-  tab.view.program === "sign-in" || terminalOnly(tab)
-    ? []
-    : (machines.get(tab.machine)?.accounts ?? []).filter((a) => a.provider === "claude" && a.signed_in && a.id !== tab.view.account);
+/** The other accounts signed in on the tab's machine that can take it over. Only one of the same
+ * provider can take over a conversation. */
+const switchTargets = (tab) => {
+  if (tab.view.program === "sign-in" || terminalOnly(tab)) return [];
+  const provider = accountOf(tab.machine, tab.view.account)?.provider ?? "claude";
+  const takes = (a) => (tab.view.session || tab.view.orchestrator_global ? a.provider === provider : HARNESS.has(a.provider));
+  return (machines.get(tab.machine)?.accounts ?? []).filter((a) => takes(a) && a.signed_in && a.id !== tab.view.account);
+};
 
 /** Session menu items that move the tab's conversation to another account, to continue past a usage limit. */
 const switchItems = (tab) =>
@@ -1224,7 +1230,7 @@ const base64Of = (file) =>
 // The session reads a path on its own machine, so each file is saved there first.
 async function attachFiles(tab, files) {
   if (!tab || !files.length) return;
-  if (!tab.view.running) return showAttachNote("Start claude in this tab first.", true);
+  if (!tab.view.running) return showAttachNote(`Start ${agentOf(tab)} in this tab first.`, true);
   const paths = [];
   try {
     for (const file of files) {
@@ -1289,7 +1295,7 @@ document.addEventListener("paste", (e) => {
   e.stopPropagation();
   // A clipboard image has no text for xterm to paste. On this computer Claude Code reads the image itself
   // on Ctrl+V, or Alt+V on Windows. The app view attaches it instead, so it shows in the composer before it's sent.
-  if (active.machine === LOCAL && !guiOn()) callOn(LOCAL, { cmd: "write_input", tab: active.view.id, data: IS_MAC ? "\x16" : "\x1bv" });
+  if (active.machine === LOCAL && !guiOn() && agentOf(active) === "Claude") callOn(LOCAL, { cmd: "write_input", tab: active.view.id, data: IS_MAC ? "\x16" : "\x1bv" });
   else attachFiles(active, [...e.clipboardData.files]);
 }, true);
 
@@ -1308,7 +1314,7 @@ function onMachineEvent(machine, event) {
   const tab = tabByKey(keyOf(machine, event.tab));
   if (!tab) return;
   tab.view = { ...tab.view, running: false };
-  tab.exitNote = `\r\n\x1b[2m[${tab.view.program !== "sign-in" ? "claude exited, press Enter to restart" : "sign-in ended, press Enter to run it again"}]\x1b[0m\r\n`;
+  tab.exitNote = `\r\n\x1b[2m[${tab.view.program !== "sign-in" ? `${agentOf(tab)} exited, press Enter to restart` : "sign-in ended, press Enter to run it again"}]\x1b[0m\r\n`;
   tab.term.write(tab.exitNote);
   if (tab.view.program !== "sign-in") return;
   accountsOf(machine, true).then(() => settingsOpen() && page === "accounts" && showAccountsPage(), console.warn);
@@ -1435,8 +1441,8 @@ function openSessionMenu(tab) {
   };
   sessionMenu.replaceChildren(
     tab.view.bypass
-      ? item("Ask for permissions again", "Restarts claude and resumes this conversation.", () => setBypass(tab, false))
-      : item("⚠ Skip all permissions", "Restarts claude with no permission checks and resumes this conversation.", () => setBypass(tab, true), "danger"),
+      ? item("Ask for permissions again", `Restarts ${agentOf(tab)} and resumes this conversation.`, () => setBypass(tab, false))
+      : item("⚠ Skip all permissions", `Restarts ${agentOf(tab)} with no permission checks and resumes this conversation.`, () => setBypass(tab, true), "danger"),
     ...switchItems(tab).map((s) => item(s.label, `${s.hint}.`, s.run)),
     item("Attach files…", "", () => document.getElementById("attach").click()),
     item("Change folder…", "", () => document.getElementById("folder").click()),

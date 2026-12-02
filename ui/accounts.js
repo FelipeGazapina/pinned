@@ -1,5 +1,5 @@
 /** The Accounts page: the agent accounts of one machine, each signed in to its CLI in a home of its own. */
-const PROVIDERS = { claude: "Claude Code", codex: "Codex", cursor: "Cursor", "opencode-go": "OpenCode Go" };
+const PROVIDERS = { claude: "Claude Code", antigravity: "Antigravity", codex: "Codex", cursor: "Cursor", "opencode-go": "OpenCode Go" };
 
 let accountsUi = { machine: LOCAL, removing: null, replacing: null, error: "" };
 
@@ -86,7 +86,7 @@ function accountCardHtml(a) {
     : `<button class="${a.signed_in ? "secondary" : "primary"}" data-action="sign-in-account">${a.signed_in ? "Sign in again" : "Sign in"}</button>`;
   const limit = a.limited ? `<p class="limit-note" data-limit>${esc(limitText(a))}</p>` : "";
   return `<div class="card" data-account="${esc(a.id)}">
-      <div class="card-head"><span class="logo ${go ? "opencode" : esc(a.provider)}">${go ? icon("opencode") : a.provider === "codex" ? "◎" : a.provider === "cursor" ? "▸" : "✳"}</span>
+      <div class="card-head"><span class="logo ${go ? "opencode" : esc(a.provider)}">${go || a.provider === "antigravity" ? icon(go ? "opencode" : "antigravity") : a.provider === "codex" ? "◎" : a.provider === "cursor" ? "▸" : "✳"}</span>
         <div><b>${esc(a.name)}</b><div class="hint">${esc(a.provider_name)}${a.builtin ? " · built in" : ""}</div></div>${a.limited ? `<span class="pill limited">Limited</span>` : ""}</div>
       <p>${esc(status)}</p>
       ${limit}
@@ -189,4 +189,4 @@ Object.assign(actions, {
     drawAccountList();
   },
 });
-settingsSection({ page: "accounts", label: "Accounts", icon: "users", show: () => showAccountsPage(), search: [{ title: "Accounts", terms: ["claude code codex cursor opencode go api key sign in login add remove agent account home"] }] });
+settingsSection({ page: "accounts", label: "Accounts", icon: "users", show: () => showAccountsPage(), search: [{ title: "Accounts", terms: ["claude code antigravity google gemini codex cursor opencode go api key sign in login add remove agent account home"] }] });

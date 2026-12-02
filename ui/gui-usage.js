@@ -16,6 +16,13 @@ const CLAUDE_COLOR = "#d97757";
 const GO_COLOR = "#4c8dff";
 const providerColor = (account) => (account.go ? GO_COLOR : CLAUDE_COLOR);
 const providerName = (account) => (account.go ? "OpenCode Go" : "Claude Code");
+/** The icon of what ran `model`, and the names of what ran `models`, by the models Antigravity's accounts list. */
+const usageModelIcon = (model) => (antigravityModels().some((m) => m.slug === model) ? "antigravity" : "claude");
+function usageAgents(models) {
+  const ran = new Set([...models].map(usageModelIcon));
+  if (!ran.has("antigravity")) return { icon: "claude", name: "Claude Code" };
+  return ran.size > 1 ? { icon: "claude", name: "Claude Code and Antigravity" } : { icon: "antigravity", name: "Antigravity" };
+}
 /** `envs` holds each machine's transcripts and `limits` its claude's limits check; `selected` is null for every machine, as T3 Code's environment filter. */
 const usageState = { metric: "limits", days: 30, breakdown: "model", selected: null, envs: new Map(), limits: new Map(), limitsNow: 0, refreshing: false, now: 0, seq: 0, box: { data: null, error: "", loading: false, seq: 0 }, stuck: [] };
 try {
@@ -307,7 +314,8 @@ function renderUsagePage() {
           : !selected.some(envReadable)
             ? `<div class="env-errors">${selected.map((m) => `<p>${selected.length > 1 ? `${esc(machineName(m))}: ` : ""}${esc(usageState.envs.get(m)?.error || "Offline")}</p>`).join("")}</div>`
             : spendHtml(s);
-  setPage(`${headHtml("Usage", `<span class="crumb-sep">›</span>${envButton}<span class="crumb-sep">›</span><span class="provider">${icon("claude")}<span class="text">Claude Code</span></span>
+  const agents = usageAgents(limits ? [] : s.models.keys());
+  setPage(`${headHtml("Usage", `<span class="crumb-sep">›</span>${envButton}<span class="crumb-sep">›</span><span class="provider">${icon(agents.icon)}<span class="text">${agents.name}</span></span>
       ${limits ? "" : `<span class="range">${usageRange(s.buckets, days)}</span>`}<span class="spacer"></span>
       <span class="controls wide">${segmented("metric", metricOptions(), metric, "Usage metric")}${segmented("days", periodOptions(), days, "Usage period", limits)}${refresh}</span>
       <span class="controls narrow">${pickButton("metric", metricOptions(), metric, "Usage metric")}${pickButton("days", periodOptions(), days, "Usage period", limits)}${refresh}</span>`)}
@@ -324,12 +332,13 @@ function spendHtml(s) {
   const unpricedShare = s.rows.length ? s.unpriced / s.rows.length : 0;
   const unit = days === 1 ? "Hourly" : "Daily";
   const active = s.tokens > 0 || s.cost > 0;
+  const agents = usageAgents(s.models.keys());
   const models = [...s.models.values()].sort((a, b) => (cost ? b.cost - a.cost || b.tokens - a.tokens : b.tokens - a.tokens || b.cost - a.cost));
   const peak = Math.max(0, ...models.map((m) => (cost ? m.cost : m.tokens)));
   const modelRows = models.map((m, i) => {
     const value = cost ? m.cost : m.tokens;
     const share = cost ? (costUnknown(m) ? "" : percentText(s.cost ? m.cost / s.cost : 0)) : percentText(s.tokens ? m.tokens / s.tokens : 0);
-    return `<tr data-model="${esc(m.model)}"><td class="n">${i + 1}</td><td class="model"><button type="button"${value > 0 && peak > 0 ? "" : ` class="bare"`}>${icon("claude")}<span>${esc(m.model)}</span></button>${
+    return `<tr data-model="${esc(m.model)}"><td class="n">${i + 1}</td><td class="model"><button type="button"${value > 0 && peak > 0 ? "" : ` class="bare"`}>${icon(usageModelIcon(m.model))}<span>${esc(m.model)}</span></button>${
       value > 0 && peak > 0 ? `<i style="width:max(8px, ${((value / peak) * 100).toFixed(2)}%)"></i>` : ""}</td>
       <td class="num fig strong">${costUnknown(m) ? `<span class="muted">Unpriced</span>` : usd(m.cost)}</td><td class="num fig share-col">${share}</td><td class="num fig">${tokensText(m.tokens)}</td></tr>`;
   }).join("");
@@ -341,12 +350,12 @@ function spendHtml(s) {
     ? `<table class="by-model"><thead><tr><th class="n">#</th><th class="model">Model</th><th class="num">Cost</th><th class="num share-col">Share</th><th class="num">Tokens</th></tr></thead><tbody>${modelRows || empty(5)}</tbody></table>`
     : usageState.breakdown === "session"
       ? `<table class="by-model by-session"><thead><tr><th class="n">#</th><th class="model">Session</th><th class="num">Cost</th><th class="num share-col">Share</th><th class="num">Tokens</th></tr></thead><tbody>${sessionRowsHtml(s) || empty(5)}</tbody></table>`
-      : `<div class="table-region" role="region" aria-label="Usage breakdown by time" tabindex="0"><table class="by-time"><colgroup><col class="when"></colgroup><thead><tr><th>${days === 1 ? "Hour" : "Day"}</th>${active ? `<th class="num">Claude Code</th>` : ""}<th class="num">Total</th><th class="num">Tokens</th></tr></thead><tbody>${dayRows || empty(providerCols + 3)}</tbody></table></div>`;
+      : `<div class="table-region" role="region" aria-label="Usage breakdown by time" tabindex="0"><table class="by-time"><colgroup><col class="when"></colgroup><thead><tr><th>${days === 1 ? "Hour" : "Day"}</th>${active ? `<th class="num">${agents.name}</th>` : ""}<th class="num">Total</th><th class="num">Tokens</th></tr></thead><tbody>${dayRows || empty(providerCols + 3)}</tbody></table></div>`;
   const premium = `<span class="aside">Premium <b>${usd(s.premium)}</b></span>`;
   return `<section class="overview">
       <div class="lead"><div class="headline"><div class="total fig">${total}</div>
         <p class="muted"><span><span class="fig">${sessions}</span>${cost ? " · API estimate" : ""}</span>${cost && unpricedShare > 0 ? `<button type="button" class="info" aria-label="Unpriced usage details"${popAttr(`API estimate excludes ${percentText(unpricedShare)} unpriced records.`)}>${icon("info")}</button>` : ""}</p></div>
-        ${active ? `<div class="provider-row"><div class="line1"><span class="who"><span class="dot" style="background:${CLAUDE_COLOR}"></span>${icon("claude")}<span class="name"><span>Claude Code</span><small class="fig">${sessions}</small></span></span><b class="fig">${total}</b></div>
+        ${active ? `<div class="provider-row"><div class="line1"><span class="who"><span class="dot" style="background:${CLAUDE_COLOR}"></span>${icon(agents.icon)}<span class="name"><span>${agents.name}</span><small class="fig">${sessions}</small></span></span><b class="fig">${total}</b></div>
           <small class="line fig">${cost ? `${percentText(s.cost ? 1 : 0)} of cost · ${tokensText(s.tokens)} tokens` : `${percentText(s.tokens ? 1 : 0)} of tokens · ${usd(s.cost)}`}</small></div>` : ""}</div>
       <div class="chart-col"><h2>${unit} ${cost ? "cost" : "processed tokens"}</h2><div class="chart"></div></div></section>
     <section><h2>Totals</h2><dl class="tiles">
@@ -850,6 +859,7 @@ function drawChart(holder, s, metric, loading = false) {
   const values = s.series.map((p) => (cost ? p.cost : p.tokens));
   const peak = Math.max(0, ...values);
   const active = peak > 0 || s.rows.length > 0;
+  const agents = usageAgents(s.models.keys());
   const placeholder = peak === 0 && loading;
   const scale = placeholder ? { max: 4, ticks: [0, 1, 2, 3, 4] } : niceScale(peak);
   const y = (v) => (scale.max === 0 ? CHART_H : CHART_H - (v / scale.max) * (CHART_H - CHART_TOP));
@@ -886,7 +896,7 @@ function drawChart(holder, s, metric, loading = false) {
     cursor.setAttribute("x2", i * step);
     cursor.setAttribute("visibility", "visible");
     tip.hidden = false;
-    tip.innerHTML = `<p>${when(s.buckets[i])}</p>${active ? `<p class="row"><span>${icon("claude")}Claude Code</span><b${loading ? ` class="muted"` : ""}>${fmt(values[i])}</b></p>` : ""}<p class="row sum"><span>Total</span><b${loading ? ` class="muted"` : ""}>${fmt(values[i])}</b></p>`;
+    tip.innerHTML = `<p>${when(s.buckets[i])}</p>${active ? `<p class="row"><span>${icon(agents.icon)}${agents.name}</span><b${loading ? ` class="muted"` : ""}>${fmt(values[i])}</b></p>` : ""}<p class="row sum"><span>Total</span><b${loading ? ` class="muted"` : ""}>${fmt(values[i])}</b></p>`;
     const [w, h] = [tip.offsetWidth, tip.offsetHeight];
     const left = px + 12 + w <= r.width ? px + 12 : px - 12 - w;
     const top = py + 12 + h <= r.height ? py + 12 : py - 12 - h;
@@ -1000,7 +1010,7 @@ function openModel(model) {
     !unknown && pricedTokens > 0 && ["Per 1M tokens", usd((s.cost / pricedTokens) * 1e6)],
     inputs > 0 && ["Cache hit", percentText(s.cached / inputs)],
   ].filter(Boolean);
-  showDialog(`<div class="dialog-head"><h2>${icon("claude")}<span>${esc(model)}</span></h2><p class="muted">Claude Code${unknown ? "" : ` · ${percentText(all.cost ? s.cost / all.cost : 0)} of cost`}</p></div>
+  showDialog(`<div class="dialog-head"><h2>${icon(usageModelIcon(model))}<span>${esc(model)}</span></h2><p class="muted">${usageAgents([model]).name}${unknown ? "" : ` · ${percentText(all.cost ? s.cost / all.cost : 0)} of cost`}</p></div>
     <div class="dialog-body usage"><dl class="stats">${stats.map(([label, value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`).join("")}</dl>
       <div class="chart"></div>
       <div class="dialog-shares">${unknown ? "" : sharesHtml("Cost by type", costByType(s), usd)}${sharesHtml("Tokens by type", tokensByType(s), tokensText)}${

@@ -46,7 +46,7 @@ function tasteProfilesHtml(_t) {
   if (tasteUi.draft.worker_profiles == null) return section(`<p class="taste-quiet">Update pinned on the hub to set worker profiles.</p>`);
   const repo = tasteProfileRepo();
   const list = tasteProfileList(repo);
-  const catalog = tasteCatalog(claudeModels(), goModels());
+  const catalog = tasteCatalog(claudeModels(), antigravityModels(), goModels());
   const names = new Map(catalog.flatMap((group) => group.models.map((m) => [m.slug, m.name])));
   const open = tasteProfileForm?.repo === repo;
   const hint = repo == null ? "" : `<p class="taste-quiet">The account's profiles, under Captains (all), apply here too. A profile here wins over the account's profile of the same name.</p>`;

@@ -40,8 +40,9 @@ function placeLabel(c) {
 }
 function onePlaceLabel(c, p) {
   const who = (provider) => (readerNames(c, provider) ? ` (${readerNames(c, provider)})` : "");
+  const antigravity = readerNames(c, "antigravity") && `Antigravity${who("antigravity")}`;
   return {
-    "claude-personal": `Claude${who("claude")}`,
+    "claude-personal": [(!antigravity || readerNames(c, "claude")) && `Claude${who("claude")}`, antigravity].filter(Boolean).join(" + "),
     "claude-project": `Project ${baseName(p.checkout)}`,
     "plugin-cache": `Plugin cache ${p.version ? `v${p.version}` : ""}`.trim(),
     "plugin-source": `Plugin source in ${p.marketplace}`,

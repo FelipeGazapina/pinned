@@ -1200,10 +1200,10 @@ function runOnHtml(c) {
 
 const connectorAccountName = (c) => !isBox(c) && c.account && accountName(folderMachine(c), c.account);
 
-/** The Claude Code accounts of the connector's machine; Codex can't run a connector, whose prompts rely on Claude Code's hooks. */
+/** The accounts of the connector's machine that can run one. Its prompts rely on the hooks of Claude Code, which Codex has not. */
 function accountSelectHtml(c) {
   const machine = folderMachine(c);
-  const ids = ["", ...(machines.get(machine)?.accounts ?? []).filter((a) => a.provider === "claude").map((a) => a.id)];
+  const ids = ["", ...(machines.get(machine)?.accounts ?? []).filter((a) => HARNESS.has(a.provider)).map((a) => a.id)];
   if (c.account && !ids.includes(c.account)) ids.push(c.account);
   const label = (id) => (!id ? "Project's account" : accountOf(machine, id)?.name ?? `${id} (not on ${machineName(machine)})`);
   return select("account", ids, label, c.account);
@@ -2092,7 +2092,9 @@ function blank(kind) {
 }
 
 function commandPreview(c) {
-  const parts = [connectorAccountName(c) && c.account !== DEFAULT_ACCOUNT ? `CLAUDE_CONFIG_DIR=<${connectorAccountName(c)}'s home> claude` : "claude"];
+  const own = connectorAccountName(c) && c.account !== DEFAULT_ACCOUNT;
+  const antigravity = own && accountOf(folderMachine(c), c.account)?.provider === "antigravity";
+  const parts = [antigravity ? "antigravity" : own ? `CLAUDE_CONFIG_DIR=<${connectorAccountName(c)}'s home> claude` : "claude"];
   if (c.model) parts.push(`--model ${c.model}`);
   parts.push(`--effort ${c.effort}`, `--permission-mode ${c.permissionMode}`);
   if (c.worktree) parts.push(`--worktree=<${subject(c)}>`);

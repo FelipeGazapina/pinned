@@ -154,7 +154,7 @@ actions["workflow-run-fork"] = (button) =>
     const { tab, turns, why } = await workflowRunTurns(button);
     if (why) return workflowRunSay(button, why);
     const answer = turns.findLast((turn) => turn.answer)?.answer;
-    if (!answer) return workflowRunSay(button, "Nothing to fork yet: claude hasn't finished a response.");
+    if (!answer) return workflowRunSay(button, `Nothing to fork yet: ${agentOf(tab)} hasn't finished a response.`);
     try {
       await forkTab(tab, answer.id);
     } catch (err) {
