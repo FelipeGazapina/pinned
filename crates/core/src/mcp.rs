@@ -440,10 +440,10 @@ fn private_file(name: &str, bytes: &[u8]) -> std::io::Result<(tempfile::TempDir,
 pub fn carried_approvals(cwd: &Path) -> Vec<String> {
     let listed = read_json(&cwd.join(".mcp.json")).unwrap_or(Value::Null);
     let Some(listed) = listed["mcpServers"].as_object().filter(|servers| !servers.is_empty()) else { return vec![] };
-    let Some(root) = main_checkout(cwd) else { return vec![] };
+    let root = approvals_root(cwd);
     let approved = read_json(&root.join(".mcp.json")).unwrap_or(Value::Null);
     let Some(approved) = approved["mcpServers"].as_object() else { return vec![] };
-    let local = read_json(&root.join(".claude").join("settings.local.json")).unwrap_or(Value::Null);
+    let local = read_json(&root.join(LOCAL_SETTINGS)).unwrap_or(Value::Null);
     let names = |key: &str| local[key].as_array().map(|names| names.iter().filter_map(Value::as_str).collect::<Vec<_>>()).unwrap_or_default();
     let declined = names("disabledMcpjsonServers");
     let mut carried: Vec<String> = vec![];
@@ -454,6 +454,45 @@ pub fn carried_approvals(cwd: &Path) -> Vec<String> {
         }
     }
     carried
+}
+
+/// The MCP servers the project in `cwd` lists that the person neither approved nor declined.
+pub fn undecided_servers(cwd: &Path) -> Vec<String> {
+    let listed = read_json(&cwd.join(".mcp.json")).unwrap_or(Value::Null);
+    let Some(listed) = listed["mcpServers"].as_object() else { return vec![] };
+    let local = read_json(&approvals_root(cwd).join(LOCAL_SETTINGS)).unwrap_or(Value::Null);
+    let declined = |name: &String| local["disabledMcpjsonServers"].as_array().is_some_and(|names| names.iter().any(|n| n == name));
+    let approved = carried_approvals(cwd);
+    listed.keys().filter(|name| !approved.contains(name) && !declined(name)).cloned().collect()
+}
+
+/// Files the person's word on the servers `names` of the project in `cwd` where Claude Code does,
+/// so both know it.
+pub fn decide_servers(cwd: &Path, names: &[String], approved: bool) -> Result<(), String> {
+    let file = approvals_root(cwd).join(LOCAL_SETTINGS);
+    let mut local = match std::fs::read(&file) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).map_err(|e| format!("could not read {}: {e}", file.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(format!("could not read {}: {e}", file.display())),
+    };
+    let object = local.as_object_mut().ok_or_else(|| format!("{} is not a JSON object", file.display()))?;
+    let list = object.entry(if approved { "enabledMcpjsonServers" } else { "disabledMcpjsonServers" }).or_insert_with(|| json!([]));
+    let list = list.as_array_mut().ok_or_else(|| format!("{} lists its MCP servers in another way", file.display()))?;
+    for name in names {
+        if !list.iter().any(|n| n == name) {
+            list.push(json!(name));
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&local).map_err(|e| e.to_string())?;
+    crate::fsx::replace(&file, &bytes, None, None)
+}
+
+const LOCAL_SETTINGS: &str = ".claude/settings.local.json";
+
+/// The folder Claude Code files a project's approvals under: the main checkout, or the folder
+/// itself where there is none.
+fn approvals_root(cwd: &Path) -> PathBuf {
+    main_checkout(cwd).unwrap_or_else(|| cwd.to_owned())
 }
 
 /// The main checkout of the repository `cwd` is in, as Claude Code finds it: the folder holding

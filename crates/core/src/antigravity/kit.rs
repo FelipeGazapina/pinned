@@ -12,8 +12,6 @@ const IMPORTS: usize = 3;
 pub struct Kit {
     /// The MCP servers, as `session/new` takes them.
     pub servers: Vec<Value>,
-    /// The project's servers the user approved in no session of it.
-    pub unapproved: Vec<String>,
     pub commands: Vec<Found>,
     plugins: Vec<PathBuf>,
     /// What the model is told beyond its own system prompt.
@@ -21,11 +19,12 @@ pub struct Kit {
 }
 
 impl Kit {
-    pub fn read(home: &Path, cwd: &Path, flags: &Flags) -> Kit {
+    /// `approved` names the servers of the project's `.mcp.json` to bring.
+    pub fn read(home: &Path, cwd: &Path, approved: &[String], flags: &Flags) -> Kit {
         let commands = on_disk(home, cwd, &flags.plugins);
-        let (servers, unapproved) = servers(cwd, flags);
+        let servers = servers(cwd, approved, flags);
         let system = [flags.system.join("\n\n"), naming(&servers), skills(&commands), instructions(home, cwd)];
-        Kit { servers, unapproved, commands, plugins: flags.plugins.clone(), system: system.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n") }
+        Kit { servers, commands, plugins: flags.plugins.clone(), system: system.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n") }
     }
 
     /// Reads the commands and the skills again, and names the skills.
@@ -61,9 +60,8 @@ impl Kit {
     }
 }
 
-/// The servers of the `--mcp-config` files, then the project's own that the user approved, and the
-/// names of those not approved.
-fn servers(cwd: &Path, flags: &Flags) -> (Vec<Value>, Vec<String>) {
+/// The servers of the `--mcp-config` files, then the project's own that the user approved.
+fn servers(cwd: &Path, approved: &[String], flags: &Flags) -> Vec<Value> {
     let read = |file: &PathBuf| std::fs::read(file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_default();
     let mut found: Vec<Value> = vec![];
     let mut add = |name: &str, config: &Value| {
@@ -74,11 +72,9 @@ fn servers(cwd: &Path, flags: &Flags) -> (Vec<Value>, Vec<String>) {
     for config in flags.mcp.iter().map(read) {
         config["mcpServers"].as_object().into_iter().flatten().for_each(|(name, server)| add(name, server));
     }
-    let approved = crate::mcp::carried_approvals(cwd);
     let project = read(&cwd.join(".mcp.json"));
-    let (taken, left): (Vec<_>, Vec<_>) = project["mcpServers"].as_object().into_iter().flatten().partition(|(name, _)| approved.contains(name));
-    taken.into_iter().for_each(|(name, server)| add(name, server));
-    (found, left.into_iter().map(|(name, _)| name.clone()).collect())
+    project["mcpServers"].as_object().into_iter().flatten().filter(|(name, _)| approved.contains(name)).for_each(|(name, server)| add(name, server));
+    found
 }
 
 /// A server of a Claude Code config in the Agent Client Protocol's form.
@@ -165,17 +161,16 @@ mod tests {
         } });
         write(dir.path().join("a.json"), &config.to_string());
         write(dir.path().join("b.json"), &json!({ "mcpServers": { "db": { "command": "other" } } }).to_string());
-        write(dir.path().join(".mcp.json"), &json!({ "mcpServers": { "project": { "command": "p" } } }).to_string());
+        write(dir.path().join(".mcp.json"), &json!({ "mcpServers": { "fs": { "command": "fs-mcp" }, "new": { "command": "n" } } }).to_string());
         let flags = Flags { mcp: vec![dir.path().join("a.json"), dir.path().join("b.json")], ..Flags::default() };
-        let (found, unapproved) = servers(dir.path(), &flags);
         assert_eq!(
-            found,
+            servers(dir.path(), &["fs".into()], &flags),
             [
                 json!({ "name": "db", "command": "db-mcp", "args": ["--url", "local"], "env": [{ "name": "KEY", "value": "k" }] }),
                 json!({ "type": "http", "name": "web", "url": "https://x/mcp", "headers": [{ "name": "Authorization", "value": "Bearer k" }] }),
+                json!({ "name": "fs", "command": "fs-mcp", "args": [], "env": [] }),
             ]
         );
-        assert_eq!(unapproved, ["project"], "a project's server runs only once the user approved it");
         let env = |name: &str| (name == "A").then(|| "1".to_owned());
         assert_eq!(filled("x${A}${B:-2}${C}$D", &env), "x12${C}$D");
     }
@@ -194,7 +189,7 @@ mod tests {
         write(home.path().join("p/.claude-plugin/plugin.json"), r#"{"name":"pinned"}"#);
         write(home.path().join("p/skills/bro/SKILL.md"), "---\nname: bro\ndescription: Says it plainly\n---\nPlain words.\n");
         let flags = Flags { plugins: vec![home.path().join("p")], system: vec!["Be a worker.".into()], ..Flags::default() };
-        let kit = Kit::read(home.path(), &cwd, &flags);
+        let kit = Kit::read(home.path(), &cwd, &[], &flags);
         assert!(kit.system.starts_with("Be a worker.\n\n"), "{}", kit.system);
         assert!(kit.system.contains("\n- ship: Ships it (") && kit.system.contains("\n- pinned:bro: Says it plainly ("), "{}", kit.system);
         assert!(kit.system.ends_with(&format!("Contents of {}:\n\nBe brief.\nUse tabs.", repo.path().join("CLAUDE.md").display())), "{}", kit.system);

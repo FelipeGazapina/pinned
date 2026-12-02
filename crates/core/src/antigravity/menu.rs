@@ -42,6 +42,38 @@ fn boxed(text: &str, cols: usize, room: usize) -> Vec<Line> {
     std::iter::once(dashes.clone()).chain(lines[..shown].iter().map(|l| Line::from(format!(" {l}").as_str()))).chain(more).chain([dashes]).collect()
 }
 
+/// One choice to make before a session starts, under what it is about.
+pub struct Pick {
+    about: Vec<String>,
+    options: Vec<Choice>,
+    at: usize,
+}
+
+impl Pick {
+    pub fn new(about: Vec<String>, options: &[&str]) -> Pick {
+        Pick { about, options: options.iter().map(|head| (head.to_string(), String::new())).collect(), at: 0 }
+    }
+
+    pub fn draw(&self, cols: usize) -> Vec<Line> {
+        let mut lines = vec![Line::of("─".repeat(cols), ACCENT)];
+        lines.extend(self.about.iter().flat_map(|text| block(" ", text, "")));
+        lines.extend(choices(&self.options, self.at));
+        lines.push(Line::of(" Enter to confirm · Esc to cancel", DIM));
+        lines
+    }
+
+    /// The option picked, or None inside when the user dismissed the menu.
+    pub fn key(&mut self, key: &Key) -> Option<Option<usize>> {
+        match key {
+            Key::Esc | Key::Ctrl('c') => return Some(None),
+            Key::Enter => return Some(Some(self.at)),
+            Key::Text(text) => return digit(text, self.options.len()).map(Some),
+            _ => self.at = stepped(self.at, self.options.len(), key),
+        }
+        None
+    }
+}
+
 /// Whether a call may run.
 pub struct Permission {
     title: String,

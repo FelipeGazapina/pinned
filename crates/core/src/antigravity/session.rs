@@ -23,9 +23,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const TICK: Duration = Duration::from_millis(200);
+pub const TICK: Duration = Duration::from_millis(200);
 /// How long an Esc may be the start of a longer sequence.
-const ESC_WAIT: Duration = Duration::from_millis(50);
+pub const ESC_WAIT: Duration = Duration::from_millis(50);
 const CONFIG_WAIT: Duration = Duration::from_secs(30);
 /// A message with no word for this long is written, so the app shows it while a long call is made.
 const QUIET: Duration = Duration::from_secs(1);
@@ -303,10 +303,6 @@ impl Session {
 
     fn greet(&mut self) {
         self.done.push(Line::from("Antigravity").and(format!(" · {} · {}", self.model_name(), self.cwd.display()), DIM));
-        if !self.kit.unapproved.is_empty() {
-            let names = self.kit.unapproved.join(", ");
-            self.done.push(Line::of(format!("The project's MCP servers {names} are off until someone approves them in a Claude session of this project."), DIM));
-        }
         if let Front::Print(Format::Stream) = self.front {
             println!("{}", json!({ "type": "system", "subtype": "init", "session_id": self.id, "cwd": self.cwd, "model": self.model(), "permissionMode": self.mode.name() }));
         }
@@ -1263,8 +1259,8 @@ mod tests {
             let run = std::thread::spawn(move || {
                 let agent = Agent::over(client_in, client_out, move |m| drop(from_agent.send(Event::Agent(m))));
                 let start = Start {
-                    settings: Settings::read(&cwd, &cwd, &flags),
-                    kit: Kit::read(&cwd, &cwd, &flags),
+                    settings: Settings::read(&cwd, &cwd, false, &flags),
+                    kit: Kit::read(&cwd, &cwd, &[], &flags),
                     profile: Profile { home: cwd.clone() },
                     keeps: cwd.clone(),
                     cwd,

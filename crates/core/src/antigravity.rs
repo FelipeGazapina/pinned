@@ -19,6 +19,7 @@ mod screen;
 mod session;
 mod tools;
 mod transcript;
+mod trust;
 mod tty;
 mod view;
 
@@ -28,12 +29,13 @@ use flags::{Flags, Format, Mode};
 use kit::Kit;
 use policy::Settings;
 use profile::{Profile, Running};
-use screen::{Line, Screen, DIM};
+use screen::Screen;
 use serde_json::json;
 use session::{Event, Front, Session, Start};
 use std::io::Read;
 use std::path::Path;
 use std::sync::mpsc::{channel, Sender};
+use trust::Trust;
 
 pub const SUBCOMMAND: &str = "antigravity";
 pub const LOGIN: &str = "--login";
@@ -96,17 +98,22 @@ fn converse(profile: Profile, agy: &Path, flags: &Flags) -> Result<i32, String> 
     // The transcript of a run nobody goes back to leaves with it.
     let passing = flags.passing.then(tempfile::tempdir).transpose().map_err(|e| e.to_string())?;
     let (events, inbox) = channel();
-    let (front, _raw) = if flags.print {
+    let (mut front, _raw) = if flags.print {
         (Front::Print(flags.format), None)
     } else {
         let raw = tty::Raw::start().map_err(|e| format!("this needs a terminal: {e}"))?;
-        let mut screen = Screen::new(Box::new(std::io::stdout()), tty::size().unwrap_or((80, 24)));
-        screen.draw(&[], &[Line::of("Starting Antigravity…", DIM)]);
         read_keys(events.clone());
-        (Front::Terminal(screen), Some(raw))
+        (Front::Terminal(Screen::new(Box::new(std::io::stdout()), tty::size().unwrap_or((80, 24)))), Some(raw))
     };
-    let kit = Kit::read(&profile.home, &cwd, flags);
-    let mut settings = Settings::read(&profile.home, &cwd, flags);
+    let trust = match &mut front {
+        Front::Terminal(screen) => match Trust::ask(&profile.home, &cwd, screen, &inbox) {
+            Some(trust) => trust,
+            None => return Ok(0),
+        },
+        Front::Print(_) => Trust::read(&profile.home, &cwd),
+    };
+    let kit = Kit::read(&profile.home, &cwd, &trust.servers, flags);
+    let mut settings = Settings::read(&profile.home, &cwd, trust.folder, flags);
     settings.read_freely(kit.skill_dirs());
     let from_agent = events.clone();
     let Running { agent, child } = profile.start(agy, &cwd, move |message| drop(from_agent.send(Event::Agent(message)))).map_err(|e| e.to_string())?;

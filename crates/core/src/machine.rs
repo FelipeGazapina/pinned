@@ -2891,9 +2891,9 @@ impl Machine {
             args.extend(["--append-system-prompt".to_owned(), prompt.join("\n\n")]);
         }
         self.save_sessions();
-        let first_run = program == Program::Agent && account.provider == Provider::Claude;
+        let first_run = program == Program::Agent && account.provider.spec().harness;
         let mut env = self.launch_env(&account, env);
-        if first_run && !tastes.as_ref().map_or(true, |tastes| claude_memory_on(tastes, &env, &cwd)) {
+        if first_run && account.provider == Provider::Claude && !tastes.as_ref().map_or(true, |tastes| claude_memory_on(tastes, &env, &cwd)) {
             env.push((AUTO_MEMORY_OFF.0.to_owned(), AUTO_MEMORY_OFF.1.to_owned()));
         }
         let plugin_dirs = self.shared_plugin_dirs(&account);
@@ -2917,9 +2917,10 @@ impl Machine {
         Ok(cwd.display().to_string())
     }
 
-    /// The config file Claude Code keeps `account`'s onboarding and folder trust in.
+    /// The config file Claude Code keeps `account`'s onboarding and folder trust in, and an
+    /// Antigravity session its folder trust.
     fn claude_config(&self, account: &Account) -> PathBuf {
-        if account.is_builtin() {
+        if account.is_builtin() && account.provider == Provider::Claude {
             self.builtin_claude_config.clone()
         } else {
             self.accounts.home(account).join(".claude.json")
@@ -2936,7 +2937,7 @@ impl Machine {
         }
     }
 
-    /// Reads the screen of a Claude Code session still starting after `first_run_wait`. A
+    /// Reads the screen of a session still starting after `first_run_wait`. A
     /// first-run screen there is answered when that is safe, and otherwise ends the start with
     /// what the user has to do.
     fn watch_first_run(&self, tab: &str) {
@@ -2957,12 +2958,12 @@ impl Machine {
                 if screen.lock().unwrap().session != session {
                     return;
                 }
-                let Ok(Some((cwd, bypass))) = machine.tab(&tab, |t| (t.session.is_some() && (t.status.is_none() || t.owes_turn)).then(|| (t.cwd.clone(), t.bypass))) else { return };
+                let Ok(Some((cwd, bypass, agent))) = machine.tab(&tab, |t| (t.session.is_some() && (t.status.is_none() || t.owes_turn)).then(|| (t.cwd.clone(), t.bypass, t.account.provider.spec().name))) else { return };
                 let Some(found) = crate::first_run::showing(&machine.screen_text(&tab)) else { continue };
                 if answered.contains(&found) {
                     continue;
                 }
-                match crate::first_run::answer(found, &cwd, machine.made_folders.covers(&cwd), bypass) {
+                match crate::first_run::answer(found, agent, &cwd, machine.made_folders.covers(&cwd), bypass) {
                     Ok(keys) => {
                         for (i, key) in keys.iter().enumerate() {
                             // Each key alone, or the TUI takes them as one paste.

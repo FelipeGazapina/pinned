@@ -50,12 +50,14 @@ pub struct Said {
 const HOOK_WAIT: Duration = Duration::from_secs(60);
 
 impl Settings {
-    /// The rules and hooks in the account's `settings.json`, the session's `--settings` and its
-    /// tool flags, and what the project's own settings deny.
-    pub fn read(home: &Path, cwd: &Path, flags: &Flags) -> Settings {
+    /// The rules and hooks in the account's `settings.json`, the session's `--settings`, its tool
+    /// flags and the project's own settings, of which only the denials hold in a folder the user
+    /// has not `trusted`.
+    pub fn read(home: &Path, cwd: &Path, trusted: bool, flags: &Flags) -> Settings {
         let json = |path: PathBuf| std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
         let mut settings = Settings { allow: flags.allowed.clone(), deny: flags.disallowed.clone(), ..Settings::default() };
-        let values: Vec<Value> = json(home.join("settings.json")).into_iter().chain(flags.read_settings()).collect();
+        let (project, denials): (Vec<Value>, Vec<Value>) = ["settings.json", "settings.local.json"].into_iter().filter_map(|name| json(cwd.join(".claude").join(name))).partition(|_| trusted);
+        let values: Vec<Value> = json(home.join("settings.json")).into_iter().chain(project).chain(flags.read_settings()).collect();
         let hooks_run = !values.iter().any(|value| value["disableAllHooks"] == true);
         for value in values {
             if hooks_run {
@@ -64,11 +66,7 @@ impl Settings {
             settings.allow.extend(strings(&value["permissions"]["allow"]));
             settings.deny.extend(strings(&value["permissions"]["deny"]));
         }
-        for name in ["settings.json", "settings.local.json"] {
-            if let Some(value) = json(cwd.join(".claude").join(name)) {
-                settings.deny.extend(strings(&value["permissions"]["deny"]));
-            }
-        }
+        denials.iter().for_each(|value| settings.deny.extend(strings(&value["permissions"]["deny"])));
         settings
     }
 
@@ -361,6 +359,20 @@ mod tests {
         assert_eq!(of(&bash("cat a"), Mode::Plan), Verdict::Ask);
     }
 
+    #[test]
+    fn a_project_s_own_hooks_and_allowed_calls_hold_once_it_is_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, cwd) = (dir.path().join("home"), dir.path().join("app"));
+        std::fs::create_dir_all(cwd.join(".claude")).unwrap();
+        let hook = json!({ "hooks": [{ "type": "command", "command": "true" }] });
+        std::fs::write(cwd.join(".claude/settings.json"), json!({ "permissions": { "allow": ["Bash(make)"], "deny": ["Bash(rm:*)"] }, "hooks": { "PreToolUse": [hook] } }).to_string()).unwrap();
+        let of = |trusted, command| Settings::read(&home, &cwd, trusted, &Flags::default()).verdict(&bash(command), &cwd, Mode::Manual, &[], Said::default());
+        assert_eq!([of(false, "make"), of(true, "make")], [Verdict::Ask, Verdict::Allow]);
+        assert!([of(false, "rm x"), of(true, "rm x")].iter().all(|v| matches!(v, Verdict::Deny(_))), "what it denies holds either way");
+        let hooks = |trusted| Settings::read(&home, &cwd, trusted, &Flags::default()).hooks.len();
+        assert_eq!([hooks(false), hooks(true)], [0, 1]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn hooks_refuse_answer_and_add_context() {
@@ -376,7 +388,7 @@ mod tests {
             "Stop": [hook("", "echo ignored"), hook("", "exit 1")],
         } });
         let flags = Flags { settings: vec![settings.to_string()], ..Flags::default() };
-        let settings = Settings::read(dir.path(), dir.path(), &flags);
+        let settings = Settings::read(dir.path(), dir.path(), false, &flags);
         let verdict = |call: Call| {
             let said = settings.run("PreToolUse", &call.name, &json!({ "tool_name": call.name, "tool_input": call.input }));
             settings.verdict(&call, dir.path(), Mode::Manual, &[], said)
@@ -387,7 +399,7 @@ mod tests {
         assert_eq!(verdict(call("mcp__x__y", json!({}))), Verdict::Allow);
         assert_eq!(settings.run("UserPromptSubmit", "", &json!({})).context, ["remember this"]);
         let off = Flags { settings: flags.settings.iter().cloned().chain([r#"{"disableAllHooks":true}"#.to_owned()]).collect(), ..Flags::default() };
-        assert_eq!(Settings::read(dir.path(), dir.path(), &off).run("UserPromptSubmit", "", &json!({})), Said::default());
+        assert_eq!(Settings::read(dir.path(), dir.path(), false, &off).run("UserPromptSubmit", "", &json!({})), Said::default());
         let failed = vec!["The Stop hook `exit 1` failed: it ended with code 1".to_owned()];
         assert_eq!(settings.run("Stop", "", &json!({})), Said { failed, ..Said::default() }, "a hook that only prints changes nothing, and one that fails is named");
     }
