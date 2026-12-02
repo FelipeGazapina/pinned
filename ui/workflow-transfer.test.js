@@ -325,6 +325,8 @@ test("a workflow this app can't carry whole is refused, never exported or import
     assert.throws(() => exportWorkflow(flow(over)), why);
     assert.throws(() => parseWorkflowImport({ ...exportWorkflow(flow({})), ...over }), why);
   }
+  const effortOf = (effort) => exportWorkflow(flow({ graph: graph({ id: "s", name: "S", position: [0, 0], type: "session", prompt: "go", effort }) })).graph.nodes[1].effort;
+  assert.deepEqual([" High ", "ultra", ""].map(effortOf), ["high", "", ""], "a step's effort is read as the hub reads it");
   const all = graph({ id: "c", name: "C", position: [0, 0], type: "convex-data", connection: "dep", tables: null });
   assert.equal(toPersonalDraft(exportWorkflow(flow({ graph: all }))).graph.nodes[1].tables, null);
 });
@@ -1338,6 +1340,9 @@ test("a team import takes its steps in the order they run and keeps a session's 
   const stop = { id: "stop", name: "Stop", position: [0, 0], type: "stop" };
   const withStop = draft([bypass, look, stop], [["t", "look"], ["look", "stop", "error"], ["look", "later"]]);
   assert.deepEqual([withStop.steps, withStop.connectorConfig.permissionMode, withStop.hasNonLinearGraph], [["Look only", "Deploy"], "plan", true], "an error path does not change which step opens");
+  const [build, lint, notify] = ["Build", "Lint", "Notify"].map((name) => session(name, name));
+  const branched = draft([build, notify, lint, deploy], [["t", "Build"], ["Build", "Lint"], ["Build", "Notify", "error"], ["Lint", "deploy"]]);
+  assert.deepEqual(branched.steps, ["Build", "Lint", "Deploy", "Notify"], "a branch is listed to its end before the next one");
   const classify = { id: "c", name: "C", position: [0, 0], type: "classify", model: "m", questions: [] };
   const branches = draft([classify, bypass, look], [["t", "c"], ["c", "later", "bug"], ["c", "look", "question"]]);
   assert.equal(branches.connectorConfig.permissionMode, "plan", "a bot takes the narrowest step a branch can open with");

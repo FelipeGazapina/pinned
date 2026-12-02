@@ -239,17 +239,20 @@ function sanitizeNode(raw) {
     }
     case "talk":
       return { ...base, type: "talk", prompt: str(raw.prompt) };
-    case "session":
+    case "session": {
+      // The hub keeps a step's effort as text, ignores its case, and takes the workflow's for one it does not know.
+      const effort = str(raw.effort).trim().toLowerCase();
       return {
         ...base,
         type: "session",
         prompt: str(raw.prompt),
         model: sanitizeModel(raw.model),
-        effort: oneOf(EFFORTS, raw.effort, "", "effort"),
+        effort: EFFORTS.has(effort) ? effort : "",
         permission: oneOf(PERMISSIONS, raw.permission, "", "permission mode"),
         worktree: Boolean(raw.worktree),
         instructions: str(raw.instructions),
       };
+    }
     case "page":
       // The hub names a Page step after its Slack group (`lay_decide` in migrate.rs).
       return { ...base, name: "Page a group", type: "page" };
@@ -622,13 +625,16 @@ function extractSteps(promptText) {
 
 const speaks = (node) => node.type === "session" || node.type === "talk";
 
-/** The nodes a run can reach from the trigger, nearest first, going no further than the ones `until` picks. */
+/** The nodes a run can reach from the trigger, each branch to its end as the hub runs them, going no further than the ones `until` picks. */
 function reached({ nodes, edges }, until = () => false) {
   const byId = new Map(nodes.map((n) => [n.id, n]));
-  const found = new Set(nodes.filter((n) => n.type === "trigger"));
-  for (const node of found) {
-    if (!until(node)) for (const edge of edges) if (edge.from === node.id) found.add(byId.get(edge.to));
-  }
+  const found = new Set();
+  const visit = (node) => {
+    if (found.has(node)) return;
+    found.add(node);
+    if (!until(node)) for (const edge of edges) if (edge.from === node.id) visit(byId.get(edge.to));
+  };
+  nodes.filter((n) => n.type === "trigger").forEach(visit);
   return [...found];
 }
 
