@@ -341,6 +341,31 @@ pub fn encode_path_segments(clean: &str) -> String {
     out
 }
 
+/// Inverse of `encode_path_segments` for decoding ASCII header values back to UTF-8 paths.
+pub fn percent_decode_path(encoded: &str) -> Result<String, String> {
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("truncated percent escape in Bunny path".into());
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            let (Some(hi), Some(lo)) = (hi, lo) else {
+                return Err("invalid percent escape in Bunny path".into());
+            };
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "Bunny path header was not valid UTF-8".into())
+}
+
 pub fn guess_content_type(path: &str) -> &'static str {
     let filename = path.rsplit('/').next().unwrap_or(path);
     let ext = filename.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase());
@@ -494,16 +519,16 @@ pub fn tool_definitions(offer: &Offer) -> Vec<Value> {
     if offer.mode.can_write() {
         tools.push(json!({
             "name": "bunny_upload",
-            "description": format!("Uploads a local file (streamed from disk, up to 2 GiB) or inline text (up to 4 MiB) to Bunny Edge Storage. Pass either local_path or content, never both. Returns zone, path, size, content_type, sha256, and public_url if a Pull Zone is set.{scope}"),
+            "description": format!("Uploads a local file (streamed from disk, up to 2 GiB; hosted hub proxies such as Railway enforce about a 5-minute upload timeout) or inline text (up to 4 MiB) to Bunny Edge Storage. Overwrites any existing object at remote_path. Pass either local_path or content, never both. Returns zone, path, size, content_type, sha256, and public_url if a Pull Zone is set.{scope}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "local_path": { "type": "string", "description": "Local file path to stream (absolute or relative to the session working directory)." },
                     "content": { "type": "string", "description": "Inline UTF-8 text to upload (up to 4 MiB). Mutually exclusive with local_path." },
-                    "remote_path": { "type": "string", "description": "Destination object path inside the zone, e.g. reels/ep01.mp4." },
+                    "remote_path": { "type": "string", "description": "Destination object path inside the zone, e.g. reels/ep01.mp4. Overwrites any existing object at this path." },
                     "zone": { "type": "string", "description": "Storage Zone name. Omit to use the default zone." },
                     "content_type": { "type": "string", "description": "Optional MIME type override; inferred from remote_path when omitted." },
-                    "delete_local": { "type": "boolean", "description": "When true with local_path, deletes the local file only after the upload succeeds." },
+                    "delete_local": { "type": "boolean", "description": "When true with local_path, deletes the local file only after the upload succeeds and only if the file did not change during upload." },
                 },
                 "required": ["remote_path"],
             },
@@ -512,12 +537,12 @@ pub fn tool_definitions(offer: &Offer) -> Vec<Value> {
     if offer.mode.can_read() {
         tools.push(json!({
             "name": "bunny_download",
-            "description": format!("Downloads an object from Bunny Edge Storage to a local file (streamed atomically) or inline UTF-8 text (up to 256 KiB). Pass either local_path or inline: true, never both.{scope}"),
+            "description": format!("Downloads an object from Bunny Edge Storage to a local file (streamed atomically; overwrites any existing file at local_path) or inline UTF-8 text (up to 256 KiB). Pass either local_path or inline: true, never both.{scope}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "remote_path": { "type": "string", "description": "Object path inside the zone." },
-                    "local_path": { "type": "string", "description": "Local destination path (absolute or relative to the session working directory)." },
+                    "local_path": { "type": "string", "description": "Local destination path (absolute or relative to the session working directory). Overwrites any existing file at this path." },
                     "inline": { "type": "boolean", "description": "Return UTF-8 text directly in the tool answer (up to 256 KiB). Mutually exclusive with local_path." },
                     "zone": { "type": "string", "description": "Storage Zone name. Omit to use the default zone." },
                 },

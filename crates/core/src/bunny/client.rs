@@ -43,6 +43,10 @@ pub struct UploadResult {
     pub sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_local: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -132,10 +136,8 @@ pub async fn list(zone: &Zone, key: &AccessKey, prefix: &str, limit: u32) -> Res
     list_at(&zone.region.base_url(), zone, key, prefix, limit).await
 }
 
-pub(crate) async fn list_at(base_url: &str, zone: &Zone, key: &AccessKey, prefix: &str, limit: u32) -> Result<ListResult, String> {
-    let clean_prefix = normalize_prefix(prefix)?;
-    let cap = if limit == 0 { DEFAULT_LIMIT } else { limit.min(MAX_LIMIT) } as usize;
-    let url = format!("{}/{}/{}", base_url.trim_end_matches('/'), zone.id, encode_path_segments(&clean_prefix));
+async fn list_raw_at(base_url: &str, zone: &Zone, key: &AccessKey, clean_prefix: &str) -> Result<Vec<RawObject>, String> {
+    let url = format!("{}/{}/{}", base_url.trim_end_matches('/'), zone.id, encode_path_segments(clean_prefix));
     let response = control_client()?
         .get(&url)
         .header("AccessKey", key.secret())
@@ -146,7 +148,7 @@ pub(crate) async fn list_at(base_url: &str, zone: &Zone, key: &AccessKey, prefix
     let status = response.status();
     if !status.is_success() {
         let body = read_bounded(response, MAX_ERROR_BODY).await;
-        return Err(map_error(status, &body, key, zone.region, (!clean_prefix.is_empty()).then_some(clean_prefix.as_str())));
+        return Err(map_error(status, &body, key, zone.region, (!clean_prefix.is_empty()).then_some(clean_prefix)));
     }
     let mut body = Vec::new();
     let mut response = response;
@@ -160,8 +162,14 @@ pub(crate) async fn list_at(base_url: &str, zone: &Zone, key: &AccessKey, prefix
         }
         body.extend_from_slice(&chunk);
     }
-    let raw: Vec<RawObject> = serde_json::from_slice(&body)
-        .map_err(|e| format!("Bunny Storage returned an unreadable listing: {}", key.scrub(&e.to_string())))?;
+    serde_json::from_slice(&body)
+        .map_err(|e| format!("Bunny Storage returned an unreadable listing: {}", key.scrub(&e.to_string())))
+}
+
+pub(crate) async fn list_at(base_url: &str, zone: &Zone, key: &AccessKey, prefix: &str, limit: u32) -> Result<ListResult, String> {
+    let clean_prefix = normalize_prefix(prefix)?;
+    let cap = if limit == 0 { DEFAULT_LIMIT } else { limit.min(MAX_LIMIT) } as usize;
+    let raw = list_raw_at(base_url, zone, key, &clean_prefix).await?;
     let truncated = raw.len() > cap;
     let entries = raw
         .into_iter()
@@ -194,6 +202,17 @@ pub async fn delete(zone: &Zone, key: &AccessKey, path: &str) -> Result<(), Stri
 
 pub(crate) async fn delete_at(base_url: &str, zone: &Zone, key: &AccessKey, path: &str) -> Result<(), String> {
     let clean = normalize_remote_path(path, false)?;
+    // Bunny deletes a directory recursively even without a trailing slash; inspect its parent listing first.
+    let (parent_prefix, leaf) = match clean.rsplit_once('/') {
+        Some((parent, name)) => (format!("{parent}/"), name),
+        None => (String::new(), clean.as_str()),
+    };
+    let siblings = list_raw_at(base_url, zone, key, &parent_prefix).await?;
+    if let Some(entry) = siblings.iter().find(|obj| obj.object_name == leaf) {
+        if entry.is_directory {
+            return Err(format!("cannot delete directory `{clean}`: bunny_delete only deletes a single file"));
+        }
+    }
     let url = format!("{}/{}/{}", base_url.trim_end_matches('/'), zone.id, encode_path_segments(&clean));
     let response = control_client()?
         .delete(&url)
@@ -261,6 +280,8 @@ pub(crate) async fn upload_stream_at(
         content_type: content_type.to_owned(),
         sha256: checksum_sha256.unwrap_or_default().to_ascii_lowercase(),
         public_url: zone.public_url(&clean),
+        deleted_local: None,
+        warning: None,
     })
 }
 
@@ -383,6 +404,12 @@ mod tests {
                     vec![("Content-Type".into(), "application/json".into())],
                     br#"[{"ObjectName":"reels","IsDirectory":true,"Length":0,"LastChanged":"2026-01-01T00:00:00Z","ContentType":""},{"ObjectName":"a.mp4","IsDirectory":false,"Length":12,"LastChanged":"2026-01-02T00:00:00Z","ContentType":"video/mp4"}]"#.to_vec(),
                 ),
+                "GET /media-zone/reels/ HTTP/1.1" => (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    br#"[{"ObjectName":"ep 1.mp4","IsDirectory":false,"Length":11,"LastChanged":"2026-01-02T00:00:00Z","ContentType":"video/mp4"}]"#.to_vec(),
+                ),
+                "DELETE /media-zone/reels HTTP/1.1" => panic!("directory delete must never send DELETE"),
                 "PUT /media-zone/reels/ep%201.mp4 HTTP/1.1" => {
                     let ct = headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).unwrap_or("");
                     let chk = headers.iter().find(|(k, _)| k == "checksum").map(|(_, v)| v.as_str()).unwrap_or("");
@@ -448,6 +475,8 @@ mod tests {
         delete_at(&base, &zone, &key, "reels/ep 1.mp4").await.unwrap();
         assert!(delete_at(&base, &zone, &key, "").await.is_err());
         assert!(delete_at(&base, &zone, &key, "reels/").await.is_err());
+        let dir_err = delete_at(&base, &zone, &key, "reels").await.unwrap_err();
+        assert!(dir_err.contains("cannot delete directory"), "{dir_err}");
 
         let redir_err = download_stream_at(&base, &zone, &key, "redir.txt").await.unwrap_err();
         assert!(redir_err.contains("redirect") && !redir_err.contains("super-secret-key-9999"), "{redir_err}");

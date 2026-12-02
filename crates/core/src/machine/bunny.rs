@@ -5,24 +5,28 @@
 use super::{needs_update, text_json, Machine, CONVEX_OFFER_RETRY, CONVEX_OFFER_WAIT, NOT_LINKED};
 use crate::agent::TAB_ENV;
 use crate::bunny::{
-    access::Op, client::UploadResult, encode_path_segments, guess_content_type, normalize_remote_path, AccessKey, Ask, ToolCall, Zone,
+    access::Op, client::UploadResult, encode_path_segments, guess_content_type, normalize_remote_path, percent_decode_path, AccessKey, Ask, ToolCall, Zone,
     HUB_DOWN, INLINE_DOWNLOAD_MAX, INLINE_UPLOAD_MAX, MAX_OBJECT_BYTES, SIGNED_OUT, UNKNOWN_TAB,
 };
 use crate::connectors::Connectors;
-use crate::delegate::Parent;
+use crate::delegate::{Access, Parent};
 use crate::link::HubHttp;
 use crate::wire::HubCall;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs::{self, File, Metadata};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-const STREAM_TIMEOUT: Duration = Duration::from_secs(1800);
+/// 60s shorter than `reminders.rs`'s 1800s socket read timeout so a timed-out HTTP transfer fails
+/// before the MCP caller disconnects, preventing post-timeout `delete_local` removals.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(1740);
+const DELETE_LOCAL_WINDOW: Duration = Duration::from_secs(1760);
+const LARGE_UPLOAD_HINT_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_ERROR_BODY: usize = 64 * 1024;
 const TASK_WALK_MAX: usize = 32;
 
@@ -137,6 +141,8 @@ impl ConnectorsBunny {
             content_type: content_type.to_owned(),
             sha256: sha256.to_ascii_lowercase(),
             public_url: zone.public_url(effective_path),
+            deleted_local: None,
+            warning: None,
         })
     }
 
@@ -185,7 +191,7 @@ impl LocalBunny for ConnectorsBunny {
         let (listed, find) = self.tab_finder();
         let (grant, effective_path, key) = self.connectors.bunny_grant(&listed, tab, &find, Op::Upload { zone, remote_path })?;
         let file = File::open(local_path).map_err(|e| format!("could not open {}: {e}", local_path.display()))?;
-        self.upload_direct(&grant.active, &key, &effective_path, size, content_type, sha256, reqwest::blocking::Body::sized(file, size))
+        self.upload_direct(&grant.active, &key, &effective_path, size, content_type, sha256, reqwest::blocking::Body::sized(file.take(size), size))
     }
 
     fn upload_bytes(
@@ -231,6 +237,39 @@ struct CallerContext {
     owning_tab: String,
     task: Option<String>,
     cwd: PathBuf,
+    global: bool,
+    bypass: bool,
+    read_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileStamp {
+    fn of(meta: &Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            size: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+        }
+    }
+}
+
+fn tab_has_codex_read_only(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--sandbox=read-only")
+        || args.windows(2).any(|w| matches!(w[0].as_str(), "-s" | "--sandbox") && w[1] == "read-only")
 }
 
 impl Machine {
@@ -239,11 +278,24 @@ impl Machine {
         match call {
             ToolCall::Offer => self.bunny_control(&ctx, Ask::Offer, true),
             ToolCall::List { prefix, zone, limit } => self.bunny_control(&ctx, Ask::List { zone, prefix, limit }, false),
-            ToolCall::Delete { remote_path, zone } => self.bunny_control(&ctx, Ask::Delete { zone, remote_path }, false),
+            ToolCall::Delete { remote_path, zone } => {
+                if ctx.read_only {
+                    return Err("This session is read-only, so bunny_delete is refused.".into());
+                }
+                self.bunny_control(&ctx, Ask::Delete { zone, remote_path }, false)
+            }
             ToolCall::Upload { local_path, content, remote_path, zone, content_type, delete_local } => {
+                if ctx.read_only {
+                    return Err("This session is read-only, so bunny_upload is refused.".into());
+                }
                 self.bunny_upload(&ctx, local_path, content, remote_path, zone, content_type, delete_local)
             }
-            ToolCall::Download { remote_path, local_path, inline, zone } => self.bunny_download(&ctx, remote_path, local_path, inline, zone),
+            ToolCall::Download { remote_path, local_path, inline, zone } => {
+                if ctx.read_only {
+                    return Err("This session is read-only, so bunny_download is refused.".into());
+                }
+                self.bunny_download(&ctx, remote_path, local_path, inline, zone)
+            }
         }
     }
 
@@ -255,11 +307,54 @@ impl Machine {
             let owning_tab = self
                 .owning_tab_of_task(&info)
                 .ok_or_else(|| format!("delegated task `{task_id}` has no owning tab"))?;
-            return Ok(CallerContext { owning_tab, task: Some(task_id.to_owned()), cwd: info.cwd });
+            let (global, tab_read_only) = self.tab(&owning_tab, |t| {
+                (
+                    super::global::is_global(&t.env),
+                    t.read_only || t.reads_only() || t.permission_unknown || tab_has_codex_read_only(&t.launch),
+                )
+            })?;
+            let read_only = tab_read_only || info.access == Access::ReadOnly;
+            let bypass = !read_only && !global && info.access == Access::Full;
+            return Ok(CallerContext { owning_tab, task: Some(task_id.to_owned()), cwd: info.cwd, global, bypass, read_only });
         }
         let tab_id = tab_opt.ok_or_else(|| format!("{TAB_ENV} is not set: run this inside a pinned tab"))?;
-        let cwd = self.tab(tab_id, |t| t.cwd.clone())?;
-        Ok(CallerContext { owning_tab: tab_id.to_owned(), task: None, cwd })
+        let (cwd, global, tab_bypass, read_only) = self.tab(tab_id, |t| {
+            let global = super::global::is_global(&t.env);
+            let ro = t.read_only || t.reads_only() || t.permission_unknown || tab_has_codex_read_only(&t.launch);
+            (t.cwd.clone(), global, t.bypass, ro)
+        })?;
+        let bypass = tab_bypass && !read_only && !global;
+        Ok(CallerContext { owning_tab: tab_id.to_owned(), task: None, cwd, global, bypass, read_only })
+    }
+
+    fn check_bunny_path(&self, ctx: &CallerContext, raw_path: &str, write: bool) -> Result<PathBuf, String> {
+        let resolved = resolve_local_path(&ctx.cwd, raw_path);
+        if !ctx.bypass {
+            let mut cursor = resolved.as_path();
+            loop {
+                if let Ok(sym) = fs::symlink_metadata(cursor) {
+                    if sym.file_type().is_symlink() && dunce::canonicalize(cursor).is_err() {
+                        return Err(format!("`{raw_path}` traverses a broken symlink and is refused outside full-access mode"));
+                    }
+                }
+                match cursor.parent() {
+                    Some(parent) if parent != cursor => cursor = parent,
+                    _ => break,
+                }
+            }
+        }
+        let tool = if write { "Write" } else { "Read" };
+        self.guard(&ctx.owning_tab, tool, &json!({ "file_path": resolved.to_string_lossy() }))?;
+        if !ctx.global && !ctx.bypass {
+            let real_cwd = crate::repo_look::resolve(&ctx.cwd)
+                .ok_or_else(|| format!("cannot resolve session working directory `{}`", ctx.cwd.display()))?;
+            let real_path = crate::repo_look::resolve(&resolved)
+                .ok_or_else(|| format!("`{raw_path}` is outside this session's working directory `{}`", ctx.cwd.display()))?;
+            if !real_path.starts_with(&real_cwd) {
+                return Err(format!("`{raw_path}` resolves outside this session's working directory `{}`", ctx.cwd.display()));
+            }
+        }
+        Ok(resolved)
     }
 
     fn owning_tab_of_task(&self, task: &crate::delegate::Task) -> Option<String> {
@@ -350,31 +445,65 @@ impl Machine {
         let local_bunny = self.local_bunny.lock().unwrap().clone();
 
         if let Some(raw_local) = local_path {
-            let resolved = resolve_local_path(&ctx.cwd, &raw_local);
-            let meta = fs::metadata(&resolved).map_err(|e| format!("cannot read `{}`: {e}", resolved.display()))?;
+            let resolved = self.check_bunny_path(ctx, &raw_local, false)?;
+            if delete_local {
+                self.check_bunny_path(ctx, &raw_local, true)?;
+            }
+            let link_before = fs::symlink_metadata(&resolved).map_err(|e| format!("cannot read `{}`: {e}", resolved.display()))?;
+            let mut file = File::open(&resolved).map_err(|e| format!("cannot open `{}`: {e}", resolved.display()))?;
+            let meta = file.metadata().map_err(|e| format!("cannot read `{}`: {e}", resolved.display()))?;
             if !meta.is_file() {
                 return Err(format!("`{}` is not a regular file", resolved.display()));
             }
-            let size = meta.len();
+            let before_stamp = FileStamp::of(&meta);
+            let size = before_stamp.size;
             if size > MAX_OBJECT_BYTES {
                 return Err(format!("file is {size} bytes, exceeding the {MAX_OBJECT_BYTES}-byte limit"));
             }
-            let sha256 = sha256_file(&resolved)?;
+            let sha256 = sha256_reader(&mut file, size)?;
+            file.seek(SeekFrom::Start(0)).map_err(|e| format!("cannot rewind `{}`: {e}", resolved.display()))?;
             let ct = content_type
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| guess_content_type(&clean_remote));
-            let result = if let Some(http) = hub_http {
-                let file = File::open(&resolved).map_err(|e| format!("cannot open `{}`: {e}", resolved.display()))?;
-                hub_upload(&http, ctx, zone_opt, &clean_remote, ct, size, &sha256, reqwest::blocking::Body::sized(file, size))?
+            let upload_started = Instant::now();
+            let mut result = if let Some(http) = hub_http {
+                hub_upload(&http, ctx, zone_opt, &clean_remote, ct, size, &sha256, reqwest::blocking::Body::sized(file.take(size), size))?
             } else if let Some(local) = local_bunny {
+                drop(file);
                 local.upload_file(&ctx.owning_tab, zone_opt, &clean_remote, &resolved, size, ct, &sha256)?
             } else {
                 return Err(SIGNED_OUT.into());
             };
             if delete_local {
-                fs::remove_file(&resolved).map_err(|e| format!("uploaded to Bunny Storage, but failed to remove `{}`: {e}", resolved.display()))?;
+                if upload_started.elapsed() >= DELETE_LOCAL_WINDOW {
+                    result.deleted_local = Some(false);
+                    result.warning = Some(format!(
+                        "upload finished after the safe delete window; kept `{}` on disk instead of deleting it",
+                        resolved.display()
+                    ));
+                } else {
+                    let unchanged = match fs::symlink_metadata(&resolved) {
+                        Ok(link_after) => {
+                            let same_kind = link_after.file_type().is_symlink() == link_before.file_type().is_symlink();
+                            let after_meta = if link_after.file_type().is_symlink() { fs::metadata(&resolved).ok() } else { Some(link_after) };
+                            same_kind && after_meta.is_some_and(|m| FileStamp::of(&m) == before_stamp)
+                        }
+                        Err(_) => false,
+                    };
+                    if unchanged {
+                        fs::remove_file(&resolved).map_err(|e| format!("uploaded to Bunny Storage, but failed to remove `{}`: {e}", resolved.display()))?;
+                        result.deleted_local = Some(true);
+                    } else {
+                        result.deleted_local = Some(false);
+                        result.warning = Some(format!(
+                            "kept `{}` because the file changed or was replaced during upload (uploaded {} bytes)",
+                            resolved.display(),
+                            size
+                        ));
+                    }
+                }
             }
             return text_json(serde_json::to_value(result).map_err(|e| e.to_string())?);
         }
@@ -430,7 +559,7 @@ impl Machine {
             return text_json(serde_json::to_value(result).map_err(|e| e.to_string())?);
         }
 
-        let dest = resolve_local_path(&ctx.cwd, local_path.as_deref().expect("checked XOR"));
+        let dest = self.check_bunny_path(ctx, local_path.as_deref().expect("checked XOR"), true)?;
         let result = if let Some(http) = hub_http {
             hub_download_file(&http, ctx, zone_opt, &clean_remote, &dest)?
         } else if let Some(local) = local_bunny {
@@ -472,6 +601,7 @@ fn hub_upload(
     body: reqwest::blocking::Body,
 ) -> Result<UploadResult, String> {
     let url = hub_object_url(http, ctx, zone, remote_path)?;
+    let started = Instant::now();
     let resp = blocking_client()?
         .put(url)
         .bearer_auth(&http.machine_token)
@@ -480,13 +610,37 @@ fn hub_upload(
         .header("X-Bunny-Sha256", sha256)
         .body(body)
         .send()
-        .map_err(|e| format!("{HUB_DOWN} ({})", e.without_url()))?;
+        .map_err(|e| upload_transport_error(size, started.elapsed(), &e))?;
     let status = resp.status();
     if !status.is_success() {
-        return Err(extract_hub_error(status, resp));
+        let msg = extract_hub_error(status, resp);
+        if matches!(status.as_u16(), 408 | 502 | 504) && (size >= LARGE_UPLOAD_HINT_BYTES || started.elapsed() >= Duration::from_secs(60)) {
+            return Err(format!(
+                "{msg}. Large uploads through a hosted hub proxy (such as Railway's ~5-minute request body timeout) can time out on slow uplinks; avoid retrying the same oversized file unchanged."
+            ));
+        }
+        return Err(msg);
     }
     resp.json::<UploadResult>()
         .map_err(|e| format!("the hub returned an unreadable upload response: {e}"))
+}
+
+fn upload_transport_error(size: u64, elapsed: Duration, err: &reqwest::Error) -> String {
+    let base = format!("{HUB_DOWN} ({})", err.without_url());
+    if size >= LARGE_UPLOAD_HINT_BYTES || elapsed >= Duration::from_secs(60) || err.is_timeout() {
+        format!(
+            "{base}. A hosted hub proxy (such as Railway's ~5-minute request body timeout) may have closed the connection during this {} MB upload; do not retry blindly with the same oversized file.",
+            size / (1024 * 1024)
+        )
+    } else {
+        base
+    }
+}
+
+fn decode_bunny_path_header(resp: &reqwest::blocking::Response, fallback: &str) -> String {
+    header_str(resp, "x-bunny-path")
+        .and_then(|raw| percent_decode_path(&raw).ok())
+        .unwrap_or_else(|| fallback.to_owned())
 }
 
 fn hub_download_inline(http: &HubHttp, ctx: &CallerContext, zone: Option<&str>, remote_path: &str) -> Result<DownloadInline, String> {
@@ -501,7 +655,7 @@ fn hub_download_inline(http: &HubHttp, ctx: &CallerContext, zone: Option<&str>, 
         return Err(extract_hub_error(status, resp));
     }
     let resolved_zone = header_str(&resp, "x-bunny-zone").or_else(|| zone.map(str::to_owned)).unwrap_or_default();
-    let resolved_path = header_str(&resp, "x-bunny-path").unwrap_or_else(|| remote_path.to_owned());
+    let resolved_path = decode_bunny_path_header(&resp, remote_path);
     let content_type = header_str(&resp, "content-type").unwrap_or_else(|| "application/octet-stream".into());
     let content = read_inline_utf8(resp)?;
     let size = content.len() as u64;
@@ -520,7 +674,7 @@ fn hub_download_file(http: &HubHttp, ctx: &CallerContext, zone: Option<&str>, re
         return Err(extract_hub_error(status, resp));
     }
     let resolved_zone = header_str(&resp, "x-bunny-zone").or_else(|| zone.map(str::to_owned)).unwrap_or_default();
-    let resolved_path = header_str(&resp, "x-bunny-path").unwrap_or_else(|| remote_path.to_owned());
+    let resolved_path = decode_bunny_path_header(&resp, remote_path);
     let content_type = header_str(&resp, "content-type").unwrap_or_else(|| "application/octet-stream".into());
     let size = write_atomic_stream(&mut resp, dest)?;
     Ok(DownloadSaved {
@@ -622,16 +776,21 @@ fn resolve_local_path(cwd: &Path, raw: &str) -> PathBuf {
     }
 }
 
-fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path).map_err(|e| format!("cannot open `{}`: {e}", path.display()))?;
+fn sha256_reader(reader: &mut impl Read, limit: u64) -> Result<String, String> {
     let mut hasher = Sha256::new();
+    let mut limited = reader.take(limit);
     let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
     loop {
-        let n = file.read(&mut buf).map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
+        let n = limited.read(&mut buf).map_err(|e| format!("cannot read local file: {e}"))?;
         if n == 0 {
             break;
         }
+        total += n as u64;
         hasher.update(&buf[..n]);
+    }
+    if total != limit {
+        return Err(format!("local file shrank while hashing ({total} vs {limit} bytes)"));
     }
     Ok(hex_lower(&hasher.finalize()))
 }
@@ -989,5 +1148,376 @@ mod tests {
             .unwrap();
         let res: UploadResult = serde_json::from_str(&out).unwrap();
         assert_eq!(res.size, 13);
+    }
+
+    #[test]
+    fn local_paths_are_confined_for_non_bypass_and_global_orchestrator() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("project");
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let inside_file = workspace.join("ok.txt");
+        let outside_file = outside.join("secret.txt");
+        fs::write(&inside_file, b"inside-ok").unwrap();
+        fs::write(&outside_file, b"top-secret").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_file, workspace.join("link-file.txt")).unwrap();
+            std::os::unix::fs::symlink(&outside, workspace.join("link-dir")).unwrap();
+            std::os::unix::fs::symlink(outside.join("dangling.txt"), workspace.join("broken-link.txt")).unwrap();
+        }
+
+        let m = Machine::new(launch(), None, None, |_| {});
+        let tab = m.open_tab(Some(workspace.display().to_string()), false).unwrap();
+        let base = start_http_server(|req_line, _, body| {
+            if req_line.starts_with("PUT ") {
+                let payload = json!({
+                    "zone": "media-zone",
+                    "path": "ok.txt",
+                    "size": body.len(),
+                    "content_type": "text/plain; charset=utf-8",
+                    "sha256": sha256_bytes(&body),
+                    "public_url": null
+                });
+                return (200, vec![("Content-Type".into(), "application/json".into())], payload.to_string().into_bytes());
+            }
+            (
+                200,
+                vec![
+                    ("Content-Type".into(), "text/plain; charset=utf-8".into()),
+                    ("X-Bunny-Zone".into(), "media-zone".into()),
+                    ("X-Bunny-Path".into(), "ok.txt".into()),
+                ],
+                b"downloaded".to_vec(),
+            )
+        });
+        m.set_hub_http(Some(HubHttp { base_url: base.clone(), machine_token: "tok-confine".into() }));
+
+        let bad_paths = [
+            "~/.ssh/id_ed25519".to_owned(),
+            outside_file.display().to_string(),
+            "../outside/secret.txt".to_owned(),
+            #[cfg(unix)]
+            "link-file.txt".to_owned(),
+            #[cfg(unix)]
+            "broken-link.txt".to_owned(),
+        ];
+        for bad in &bad_paths {
+            assert!(
+                m.bunny(
+                    Some(&tab),
+                    None,
+                    ToolCall::Upload {
+                        local_path: Some(bad.clone()),
+                        content: None,
+                        remote_path: "stolen.txt".into(),
+                        zone: None,
+                        content_type: None,
+                        delete_local: false,
+                    },
+                )
+                .is_err(),
+                "upload must refuse {bad}"
+            );
+            assert!(
+                m.bunny(
+                    Some(&tab),
+                    None,
+                    ToolCall::Download {
+                        remote_path: "ok.txt".into(),
+                        local_path: Some(bad.clone()),
+                        inline: false,
+                        zone: None,
+                    },
+                )
+                .is_err(),
+                "download must refuse {bad}"
+            );
+        }
+        #[cfg(unix)]
+        assert!(
+            m.bunny(
+                Some(&tab),
+                None,
+                ToolCall::Download {
+                    remote_path: "ok.txt".into(),
+                    local_path: Some("link-dir/new.txt".into()),
+                    inline: false,
+                    zone: None,
+                },
+            )
+            .is_err(),
+            "download must refuse symlinked parent directory escaping cwd"
+        );
+
+        let uploaded = m
+            .bunny(
+                Some(&tab),
+                None,
+                ToolCall::Upload {
+                    local_path: Some("ok.txt".into()),
+                    content: None,
+                    remote_path: "ok.txt".into(),
+                    zone: None,
+                    content_type: None,
+                    delete_local: false,
+                },
+            )
+            .unwrap();
+        let res: UploadResult = serde_json::from_str(&uploaded).unwrap();
+        assert_eq!(res.size, 9);
+
+        let downloaded = m
+            .bunny(
+                Some(&tab),
+                None,
+                ToolCall::Download {
+                    remote_path: "ok.txt".into(),
+                    local_path: Some("sub/fetched.txt".into()),
+                    inline: false,
+                    zone: None,
+                },
+            )
+            .unwrap();
+        let saved: DownloadSaved = serde_json::from_str(&downloaded).unwrap();
+        assert_eq!(saved.size, 10);
+        assert_eq!(fs::read_to_string(workspace.join("sub/fetched.txt")).unwrap(), "downloaded");
+
+        let global_dir = root.path().join("global-orch");
+        fs::create_dir_all(&global_dir).unwrap();
+        fs::write(global_dir.join("note.txt"), b"from-orch").unwrap();
+        let global_account = m.account_for(None, &global_dir).unwrap();
+        let global_tab = m.add_tab(
+            global_dir.clone(),
+            global_account,
+            vec![],
+            vec![(crate::agent::ROLE_ENV.into(), crate::global_orchestrator::ROLE.into())],
+            true,
+            None,
+        );
+        assert!(
+            m.bunny(
+                Some(&global_tab),
+                None,
+                ToolCall::Upload {
+                    local_path: Some(outside_file.display().to_string()),
+                    content: None,
+                    remote_path: "stolen.txt".into(),
+                    zone: None,
+                    content_type: None,
+                    delete_local: false,
+                },
+            )
+            .is_err(),
+            "global orchestrator must be blocked outside its roots even when bypass=true"
+        );
+        assert!(
+            m.bunny(
+                Some(&global_tab),
+                None,
+                ToolCall::Download {
+                    remote_path: "ok.txt".into(),
+                    local_path: Some(outside.join("drop.txt").display().to_string()),
+                    inline: false,
+                    zone: None,
+                },
+            )
+            .is_err(),
+            "global orchestrator must not write outside its roots"
+        );
+        let orch_ok = m
+            .bunny(
+                Some(&global_tab),
+                None,
+                ToolCall::Upload {
+                    local_path: Some("note.txt".into()),
+                    content: None,
+                    remote_path: "note.txt".into(),
+                    zone: None,
+                    content_type: None,
+                    delete_local: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(serde_json::from_str::<UploadResult>(&orch_ok).unwrap().size, 9);
+    }
+
+    #[test]
+    fn read_only_sessions_and_codex_read_only_refuse_upload_download_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), b"hello").unwrap();
+        let m = Machine::new(launch(), None, None, |_| {});
+
+        let ro_tab = m.open_tab(Some(dir.path().display().to_string()), false).unwrap();
+        m.tabs.lock().unwrap().get_mut(&ro_tab).unwrap().make_read_only();
+
+        let codex_account = m.account_for(None, dir.path()).unwrap();
+        let codex_ro_tab = m.add_tab(
+            dir.path().to_path_buf(),
+            codex_account,
+            vec!["-s".into(), "read-only".into()],
+            vec![],
+            false,
+            None,
+        );
+
+        let parent_tab = m.open_tab(Some(dir.path().display().to_string()), true).unwrap();
+        let ro_task_id = m
+            .delegates
+            .begin(crate::delegate::NewTask {
+                parent: Parent::Tab(parent_tab.clone()),
+                tool: None,
+                title: "codex-ro".into(),
+                account: "codex".into(),
+                provider: crate::accounts::Provider::Codex,
+                model: None,
+                cwd: dir.path().to_path_buf(),
+                mode: crate::delegate::Mode::Async,
+                access: Access::ReadOnly,
+                isolated: false,
+                caller_key: format!("tab:{parent_tab}"),
+                client_request_id: None,
+                role: None,
+            })
+            .id;
+
+        for (tab_arg, task_arg, label) in [
+            (Some(ro_tab.as_str()), None, "read-only tab"),
+            (Some(codex_ro_tab.as_str()), None, "codex -s read-only tab"),
+            (None, Some(ro_task_id.as_str()), "delegated Access::ReadOnly task"),
+        ] {
+            for call in [
+                ToolCall::Upload {
+                    local_path: Some("a.txt".into()),
+                    content: None,
+                    remote_path: "a.txt".into(),
+                    zone: None,
+                    content_type: None,
+                    delete_local: false,
+                },
+                ToolCall::Download {
+                    remote_path: "a.txt".into(),
+                    local_path: None,
+                    inline: true,
+                    zone: None,
+                },
+                ToolCall::Delete { remote_path: "a.txt".into(), zone: None },
+            ] {
+                let err = m.bunny(tab_arg, task_arg, call).unwrap_err();
+                assert!(err.contains("read-only"), "{label}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn delete_local_keeps_file_when_it_grows_or_is_replaced_during_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Machine::new(launch(), None, None, |_| {});
+        let tab = m.open_tab(Some(dir.path().display().to_string()), false).unwrap();
+
+        let growing = dir.path().join("growing.mp4");
+        fs::write(&growing, b"first-chunk").unwrap();
+        let growing_clone = growing.clone();
+
+        let replaced = dir.path().join("replaced.mp4");
+        fs::write(&replaced, b"original-v1").unwrap();
+        let replaced_clone = replaced.clone();
+        let staging = dir.path().join("replaced.new");
+
+        let base = start_http_server(move |req_line, _, body| {
+            if req_line.contains("growing.mp4") {
+                let mut f = fs::OpenOptions::new().append(true).open(&growing_clone).unwrap();
+                f.write_all(b"-more-bytes-after-start").unwrap();
+            } else if req_line.contains("replaced.mp4") {
+                fs::write(&staging, b"replaced-v2").unwrap();
+                fs::rename(&staging, &replaced_clone).unwrap();
+            }
+            let payload = json!({
+                "zone": "media-zone",
+                "path": "clip.mp4",
+                "size": body.len(),
+                "content_type": "video/mp4",
+                "sha256": sha256_bytes(&body),
+                "public_url": null
+            });
+            (200, vec![("Content-Type".into(), "application/json".into())], payload.to_string().into_bytes())
+        });
+        m.set_hub_http(Some(HubHttp { base_url: base, machine_token: "tok-race".into() }));
+
+        let out_grow = m
+            .bunny(
+                Some(&tab),
+                None,
+                ToolCall::Upload {
+                    local_path: Some("growing.mp4".into()),
+                    content: None,
+                    remote_path: "growing.mp4".into(),
+                    zone: None,
+                    content_type: None,
+                    delete_local: true,
+                },
+            )
+            .unwrap();
+        let res_grow: UploadResult = serde_json::from_str(&out_grow).unwrap();
+        assert_eq!(res_grow.deleted_local, Some(false));
+        assert!(res_grow.warning.as_deref().unwrap_or("").contains("changed"), "{res_grow:?}");
+        assert!(growing.exists(), "growing file must be kept on disk");
+        assert_eq!(fs::read(&growing).unwrap(), b"first-chunk-more-bytes-after-start");
+
+        let out_rep = m
+            .bunny(
+                Some(&tab),
+                None,
+                ToolCall::Upload {
+                    local_path: Some("replaced.mp4".into()),
+                    content: None,
+                    remote_path: "replaced.mp4".into(),
+                    zone: None,
+                    content_type: None,
+                    delete_local: true,
+                },
+            )
+            .unwrap();
+        let res_rep: UploadResult = serde_json::from_str(&out_rep).unwrap();
+        assert_eq!(res_rep.deleted_local, Some(false));
+        assert!(res_rep.warning.as_deref().unwrap_or("").contains("changed"), "{res_rep:?}");
+        assert!(replaced.exists(), "renamed replacement file must be kept on disk");
+        assert_eq!(fs::read(&replaced).unwrap(), b"replaced-v2");
+    }
+
+    #[test]
+    fn download_decodes_non_ascii_bunny_path_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Machine::new(launch(), None, None, |_| {});
+        let tab = m.open_tab(Some(dir.path().display().to_string()), false).unwrap();
+        let base = start_http_server(|_, _, _| {
+            (
+                200,
+                vec![
+                    ("Content-Type".into(), "video/mp4".into()),
+                    ("X-Bunny-Zone".into(), "media-zone".into()),
+                    ("X-Bunny-Path".into(), "v%C3%ADdeo.mp4".into()),
+                ],
+                b"utf8-video".to_vec(),
+            )
+        });
+        m.set_hub_http(Some(HubHttp { base_url: base, machine_token: "tok-utf8".into() }));
+
+        let out = m
+            .bunny(
+                Some(&tab),
+                None,
+                ToolCall::Download {
+                    remote_path: "vídeo.mp4".into(),
+                    local_path: Some("local.mp4".into()),
+                    inline: false,
+                    zone: None,
+                },
+            )
+            .unwrap();
+        let saved: DownloadSaved = serde_json::from_str(&out).unwrap();
+        assert_eq!(saved.path, "vídeo.mp4");
     }
 }

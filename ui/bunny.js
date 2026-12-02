@@ -211,9 +211,10 @@ function bunnyStepSummary(node) {
   if (mode === "off") return "Disabled";
   const zones = bunnyZones();
   if (!zones.length) return "Connect Bunny Storage";
+  if (node.zone === null) return "Choose a zone";
   const zone = (node.zone ?? "").trim();
   if (zone && !zones.some((z) => z.id === zone)) return "Missing zone";
-  const prefix = (node.prefix ?? "").trim();
+  const prefix = node.prefix === null ? "choose folder" : (node.prefix ?? "").trim();
   return [zone || "Default zone", prefix, bunnyModeShort(mode)].filter(Boolean).join(" · ");
 }
 
@@ -224,24 +225,34 @@ function bunnyStepIssues(node) {
   if (prefixErr) issues.push(prefixErr);
   if (mode === "off") return issues;
   const zones = bunnyZones();
-  if (!zones.length) return ["Connect Bunny Storage under Connectors.", ...issues];
-  const zone = (node.zone ?? "").trim();
-  if (zone && !zones.some((z) => z.id === zone)) {
-    issues.push(`${zone} is no longer connected. Choose another zone.`);
+  if (!zones.length) issues.push("Connect Bunny Storage under Connectors.");
+  if (node.zone === null) {
+    issues.push("Choose the Bunny Storage zone for this step.");
+  } else {
+    const zone = (node.zone ?? "").trim();
+    if (zones.length && zone && !zones.some((z) => z.id === zone)) {
+      issues.push(`${zone} is no longer connected. Choose another zone.`);
+    }
+  }
+  if (node.prefix === null) {
+    issues.push("Enter the folder prefix for this step.");
   }
   return issues;
 }
 
+const BUNNY_UNSET_ZONE = "__bunny_unset__";
 const bunnyOpenNode = () => view.draft?.graph?.nodes?.find((n) => n.id === view.open && graphNodeKind(n) === "bunny-storage") ?? null;
 
 function bunnyStepPanel(node) {
   const zones = bunnyZones();
-  const zone = (node.zone ?? "").trim();
+  const unsetZone = node.zone === null;
+  const zone = unsetZone ? BUNNY_UNSET_ZONE : (node.zone ?? "").trim();
   const mode = node.mode || "read_write";
-  const ids = ["", ...zones.map((z) => z.id)];
-  if (zone && !ids.includes(zone)) ids.push(zone);
+  const ids = [...(unsetZone ? [BUNNY_UNSET_ZONE] : []), "", ...zones.map((z) => z.id)];
+  if (!unsetZone && zone && !ids.includes(zone)) ids.push(zone);
   const defaultId = zones[0]?.id;
   const zoneLabel = (id) => {
+    if (id === BUNNY_UNSET_ZONE) return "Choose a storage zone…";
     if (!id) return defaultId ? `Account default (${defaultId})` : "Account default";
     const found = zones.find((z) => z.id === id);
     return found ? `${found.id} (${String(found.region ?? "").toUpperCase()})` : `${id} (disconnected)`;
@@ -250,8 +261,9 @@ function bunnyStepPanel(node) {
     ? `<p class="hint">No Bunny Storage zone is connected yet. Connect one under Connectors, or disable Bunny Storage for this workflow.</p>
        <div class="actions start"><button type="button" class="secondary" data-action="bunny-open-card">Connect Bunny Storage</button></div>`
     : "";
+  const prefixPlaceholder = node.prefix === null ? "Enter a folder prefix (required)" : "workflows/reels/ (empty = zone root)";
   return `${connectBanner}<label>Storage Zone <select id="bunny-step-zone">${options(ids, zoneLabel, zone)}</select></label>
-    <label>Folder prefix <input id="bunny-step-prefix" type="text" value="${esc(node.prefix ?? "")}" placeholder="workflows/reels/ (empty = zone root)" autocomplete="off" spellcheck="false"></label>
+    <label>Folder prefix <input id="bunny-step-prefix" type="text" value="${esc(node.prefix ?? "")}" placeholder="${esc(prefixPlaceholder)}" autocomplete="off" spellcheck="false"></label>
     <p class="hint">Limits uploads, downloads, listings and deletes to this folder inside the zone.</p>
     <label>Access <select id="bunny-step-mode">${options(BUNNY_MODES.map(([m]) => m), (m) => BUNNY_MODES.find(([k]) => k === m)?.[1] ?? m, mode)}</select></label>`;
 }
@@ -260,7 +272,7 @@ settingsPage.addEventListener("change", (e) => {
   if (e.target.id !== "bunny-step-zone" && e.target.id !== "bunny-step-mode") return;
   const node = bunnyOpenNode();
   if (!node) return;
-  if (e.target.id === "bunny-step-zone") node.zone = e.target.value;
+  if (e.target.id === "bunny-step-zone") node.zone = e.target.value === BUNNY_UNSET_ZONE ? null : e.target.value;
   if (e.target.id === "bunny-step-mode") node.mode = e.target.value;
   refresh();
 });
@@ -269,6 +281,7 @@ settingsPage.addEventListener("input", (e) => {
   if (e.target.id !== "bunny-step-prefix") return;
   const node = bunnyOpenNode();
   if (!node) return;
+  if (node.prefix === null && !e.target.value.trim()) return;
   node.prefix = e.target.value;
   refresh();
 });

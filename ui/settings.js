@@ -401,7 +401,7 @@ function integrationsHtml() {
     ${elevenlabsCardHtml()}
     ${upstashCardHtml()}
     ${convexCardHtml()}
-    ${typeof bunnyCardHtml === "function" ? bunnyCardHtml() : ""}
+    ${bunnyCardHtml()}
     ${externalAgentsCardHtml()}`;
 }
 
@@ -1535,7 +1535,7 @@ function graphNodeUi(node) {
   if (type === "move-column") return { tone: "linear", icon: "⇥", app: "Linear", title: "Move issue", about: "Moves the run's Linear issue to the named column." };
   if (type === "proof") return { tone: "proof", icon: "▶", app: "Playwright", title: "Proof video", about: "Requires a proof video on the pull request." };
   if (type === "convex-data") return CONVEX_STEP;
-  if (type === "bunny-storage") return typeof BUNNY_STEP !== "undefined" ? BUNNY_STEP : { tone: "bunny", icon: "⬡", app: "Bunny", title: "Bunny Storage", about: "Pins this workflow's Bunny storage zone, folder prefix and permissions." };
+  if (type === "bunny-storage") return BUNNY_STEP;
   if (type === "stage-picked") return { ...STEPS.picked, title: "Stage picked", about: "Moves the issue to the picked column when the session opens." };
   if (type === "call") return { tone: "called", icon: "↳", app: "Workflow", title: "Call workflow", about: "Runs another workflow's map with this run's session." };
   if (type === "stop") return { tone: "", icon: "■", app: "", title: "Stop", about: "Ends this branch on purpose." };
@@ -1579,7 +1579,7 @@ function graphNodeSummary(node, c) {
   if (type === "move-column") return (node.column ?? "").trim() ? `Move to ${(node.column ?? "").trim()}` : "Name a column";
   if (type === "proof") return "Require proof video";
   if (type === "convex-data") return convexStepSummary(node);
-  if (type === "bunny-storage") return typeof bunnyStepSummary === "function" ? bunnyStepSummary(node) : node.name ?? "Bunny Storage";
+  if (type === "bunny-storage") return bunnyStepSummary(node);
   if (type === "stage-picked") return c.columns.picked.trim() ? `Move to ${c.columns.picked.trim()}` : "Move to the picked column";
   if (type === "call") {
     const target = settings.connectors.find((k) => k.id === node.workflow);
@@ -1641,7 +1641,7 @@ function graphNodeIssues(node, c) {
   if (type === "stage-picked") return [noSubject(c)].filter(Boolean);
   if (type === "proof") return [];
   if (type === "convex-data") return convexStepIssues(node);
-  if (type === "bunny-storage") return typeof bunnyStepIssues === "function" ? bunnyStepIssues(node) : [];
+  if (type === "bunny-storage") return bunnyStepIssues(node);
   if (type === "call") {
     const target = settings.connectors.find((k) => k.id === node.workflow);
     return [!node.workflow && "Choose a workflow.", node.workflow && !target && "That workflow was deleted."].filter(Boolean);
@@ -1997,7 +1997,7 @@ function graphNodePanel(c) {
   } else if (type === "convex-data") {
     body = convexStepPanel(node);
   } else if (type === "bunny-storage") {
-    body = typeof bunnyStepPanel === "function" ? bunnyStepPanel(node) : "";
+    body = bunnyStepPanel(node);
   } else if (type === "call") {
     const i = graphNodeIndex(node.id);
     const targets = settings.connectors.filter((k) => k.id !== c.id);

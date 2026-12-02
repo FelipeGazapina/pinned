@@ -288,7 +288,7 @@ async fn get_object_with(
     if let Ok(zone_hdr) = HeaderValue::from_str(&grant.active.id) {
         resp_headers.insert(HEADER_BUNNY_ZONE, zone_hdr);
     }
-    if let Ok(path_hdr) = HeaderValue::from_str(&effective_path).or_else(|_| HeaderValue::from_str(&encode_path_segments(&effective_path))) {
+    if let Ok(path_hdr) = HeaderValue::from_str(&encode_path_segments(&effective_path)) {
         resp_headers.insert(HEADER_BUNNY_PATH, path_hdr);
     }
     response
@@ -444,6 +444,8 @@ mod tests {
                     content_type: ct,
                     sha256: sha.unwrap_or_default(),
                     public_url: zone.public_url(&path),
+                    deleted_local: None,
+                    warning: None,
                 })
             })
         }

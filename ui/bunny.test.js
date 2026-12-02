@@ -462,6 +462,16 @@ test("workflow add-step menu offers Bunny Storage, summaries and issues reflect 
   assert.deepEqual(issues({ ...node, mode: "off", zone: "gone-zone" }), []);
   assert.equal(summary({ ...node, zone: "gone-zone" }), "Missing zone");
   assert.deepEqual(issues({ ...node, zone: "gone-zone" }), ["gone-zone is no longer connected. Choose another zone."]);
+  assert.equal(summary({ ...node, zone: null, prefix: null }), "Choose a zone");
+  assert.deepEqual(issues({ ...node, zone: null, prefix: null }), [
+    "Choose the Bunny Storage zone for this step.",
+    "Enter the folder prefix for this step.",
+  ]);
+  assert.deepEqual(issues({ ...node, zone: null, prefix: null, mode: "off" }), []);
+  assert.match(
+    context.graphNodePanel(editing(context, { ...node, zone: null, prefix: null }).draft),
+    /<option value="__bunny_unset__" selected>Choose a storage zone…<\/option>/,
+  );
   assert.deepEqual(issues({ ...node, prefix: "../escape" }), ["Prefix cannot contain `..`."]);
   assert.deepEqual(issues({ ...node, prefix: "a//b" }), ["Prefix cannot contain empty segments (`//`)."]);
 
