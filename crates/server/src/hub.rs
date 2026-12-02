@@ -941,9 +941,27 @@ impl Hub {
         self.connectors(account).await?.convex(&*self.convex_http, machine, tab, repo, &find, ask).await
     }
 
+    async fn bunny_box_opener(&self, account: &Arc<Account>, machine: &str, dedicated: bool) -> Result<Option<(String, String)>, String> {
+        if !dedicated && !account.dedicated(machine) {
+            return Ok(None);
+        }
+        let Ok(machine_id) = Uuid::parse_str(machine) else { return Ok(None) };
+        Ok(self.db.agent_box_opener_by_machine(account.id, machine_id).await?.map(|(m, tab)| (m.to_string(), tab)))
+    }
+
     /// A Bunny Storage control-plane ask (`offer`, `list`, `delete`) from the session in `tab` on `machine`.
     pub async fn bunny_ask(&self, account: &Arc<Account>, machine: &str, tab: &str, ask: pinned_core::bunny::Ask) -> Result<Value, String> {
-        let find = |on: &str, id: &str| account.tab(on, id);
+        let opener = self.bunny_box_opener(account, machine, false).await?;
+        let find = move |on: &str, id: &str| {
+            let mut view = account.tab(on, id)?;
+            if on == machine && view.connector.as_deref() == Some(pinned_core::agent::INTERACTIVE_CONNECTOR) && view.spawned_by.is_none() {
+                if let Some((opener_machine, opener_tab)) = &opener {
+                    view.spawned_on = Some(opener_machine.clone());
+                    view.spawned_by = Some(opener_tab.clone());
+                }
+            }
+            Some(view)
+        };
         self.connectors(account).await?.bunny_ask(machine, tab, &find, ask).await
     }
 
@@ -952,11 +970,22 @@ impl Hub {
         &self,
         account: &Arc<Account>,
         machine: &str,
+        dedicated: bool,
         tab: &str,
         op: pinned_core::bunny::access::Op<'_>,
     ) -> Result<(pinned_core::bunny::access::Grant, String, pinned_core::bunny::AccessKey), crate::bunny::GrantError> {
         let connectors = self.connectors(account).await.map_err(crate::bunny::GrantError::Internal)?;
-        let find = |on: &str, id: &str| account.tab(on, id);
+        let opener = self.bunny_box_opener(account, machine, dedicated).await.map_err(crate::bunny::GrantError::Internal)?;
+        let find = move |on: &str, id: &str| {
+            let mut view = account.tab(on, id)?;
+            if on == machine && view.connector.as_deref() == Some(pinned_core::agent::INTERACTIVE_CONNECTOR) && view.spawned_by.is_none() {
+                if let Some((opener_machine, opener_tab)) = &opener {
+                    view.spawned_on = Some(opener_machine.clone());
+                    view.spawned_by = Some(opener_tab.clone());
+                }
+            }
+            Some(view)
+        };
         connectors.bunny_grant(machine, tab, &find, op).map_err(crate::bunny::GrantError::Refused)
     }
 

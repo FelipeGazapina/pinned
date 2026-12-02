@@ -199,9 +199,6 @@ impl AccessKey {
     }
 
     pub fn scrub(&self, text: &str) -> String {
-        if self.secret.is_empty() {
-            return text.to_owned();
-        }
         text.replace(&self.secret, "[hidden]")
     }
 }

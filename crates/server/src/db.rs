@@ -1996,6 +1996,24 @@ impl Db {
         }))
     }
 
+    /// The `(machine, tab)` of the agent session that opened the box backed by `machine_id`, if any.
+    pub async fn agent_box_opener_by_machine(&self, account: Uuid, machine_id: Uuid) -> Result<Option<(Uuid, String)>, String> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(
+                "select a.machine, a.tab
+                 from boxes b
+                 join agent_boxes a on a.box = b.id and a.account = b.account
+                 where b.account = $1 and b.machine = $2
+                 limit 1",
+                &[&account, &machine_id],
+            )
+            .await
+            .map_err(err)?;
+        Ok(row.map(|r| (r.get(0), r.get(1))))
+    }
+
     /// The account's ideas, newest change first; with `project`, only that project's.
     pub async fn ideas(&self, account: Uuid, project: Option<&str>) -> Result<Vec<Idea>, String> {
         let rows = self

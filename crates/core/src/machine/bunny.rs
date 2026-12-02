@@ -253,7 +253,7 @@ impl Machine {
         if let Some(task_id) = task_opt {
             let info = self.delegates.get(task_id).ok_or_else(|| format!("no delegated task `{task_id}`"))?;
             let owning_tab = self
-                .owning_tab_of_task(&info, tab_opt)
+                .owning_tab_of_task(&info)
                 .ok_or_else(|| format!("delegated task `{task_id}` has no owning tab"))?;
             return Ok(CallerContext { owning_tab, task: Some(task_id.to_owned()), cwd: info.cwd });
         }
@@ -262,7 +262,7 @@ impl Machine {
         Ok(CallerContext { owning_tab: tab_id.to_owned(), task: None, cwd })
     }
 
-    fn owning_tab_of_task(&self, task: &crate::delegate::Task, fallback_tab: Option<&str>) -> Option<String> {
+    fn owning_tab_of_task(&self, task: &crate::delegate::Task) -> Option<String> {
         let has_tab = |id: &str| self.tabs.lock().unwrap().contains_key(id);
         if let Some(thread) = &task.thread {
             if has_tab(&thread.tab) {
@@ -289,10 +289,18 @@ impl Machine {
                 }
             }
         }
-        fallback_tab.filter(|id| has_tab(id)).map(str::to_owned)
+        None
     }
 
     fn bunny_control(&self, ctx: &CallerContext, ask: Ask, retry_unknown: bool) -> Result<String, String> {
+        if self.hub_http.lock().unwrap().is_none() {
+            if let Some(local) = self.local_bunny.lock().unwrap().clone() {
+                return match local.ask(&ctx.owning_tab, ask)? {
+                    Value::String(text) => Ok(text),
+                    value => text_json(value),
+                };
+            }
+        }
         let started = Instant::now();
         let answer = loop {
             match self.call_hub(HubCall::Bunny {
@@ -445,9 +453,6 @@ fn blocking_client() -> Result<reqwest::blocking::Client, String> {
 
 fn hub_object_url(http: &HubHttp, ctx: &CallerContext, zone: Option<&str>, remote_path: &str) -> Result<reqwest::Url, String> {
     let mut params: Vec<(&str, &str)> = vec![("tab", &ctx.owning_tab), ("path", remote_path)];
-    if let Some(task) = ctx.task.as_deref() {
-        params.push(("task", task));
-    }
     if let Some(z) = zone {
         params.push(("zone", z));
     }
@@ -564,10 +569,13 @@ fn read_inline_utf8(resp: reqwest::blocking::Response) -> Result<String, String>
 }
 
 fn write_atomic_stream(reader: &mut impl Read, dest: &Path) -> Result<u64, String> {
-    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| format!("cannot create directory `{}`: {e}", parent.display()))?;
-    }
-    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let parent = match dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => {
+            fs::create_dir_all(parent).map_err(|e| format!("cannot create directory `{}`: {e}", parent.display()))?;
+            parent
+        }
+        None => Path::new("."),
+    };
     let tmp = parent.join(format!(".pinned-bunny-{}.tmp", uuid::Uuid::new_v4()));
     let write_res = (|| -> Result<u64, String> {
         let mut file = File::create(&tmp).map_err(|e| format!("cannot create temp file `{}`: {e}", tmp.display()))?;
@@ -754,7 +762,6 @@ mod tests {
         let src = dir.path().join("clip.mp4");
         fs::write(&src, b"mp4-content").unwrap();
 
-        // Failed upload must NOT delete local file
         let err = m
             .bunny(
                 Some(&tab),
@@ -772,7 +779,6 @@ mod tests {
         assert_eq!(err, "denied");
         assert!(src.exists(), "local file must stay when upload fails");
 
-        // Successful upload with delete_local removes the file and returns UploadResult
         let out = m
             .bunny(
                 Some(&tab),
@@ -793,7 +799,6 @@ mod tests {
         assert_eq!(parsed.content_type, "video/mp4");
         assert_eq!(parsed.sha256, sha256_bytes(b"mp4-content"));
 
-        // Inline upload
         let inline_out = m
             .bunny(
                 Some(&tab),
@@ -811,7 +816,6 @@ mod tests {
         let inline_parsed: UploadResult = serde_json::from_str(&inline_out).unwrap();
         assert_eq!(inline_parsed.size, 12);
 
-        // Inline download
         let dl_inline = m
             .bunny(
                 Some(&tab),
@@ -823,7 +827,6 @@ mod tests {
         assert_eq!(dl_inline.content, "hello bunny");
         assert_eq!(dl_inline.zone, "media-zone");
 
-        // Inline download rejects objects above INLINE_DOWNLOAD_MAX
         let too_big = m
             .bunny(
                 Some(&tab),
@@ -833,7 +836,6 @@ mod tests {
             .unwrap_err();
         assert!(too_big.contains("inline download limit"), "{too_big}");
 
-        // Atomic download to nested relative local_path
         let dl_file = m
             .bunny(
                 Some(&tab),
@@ -956,10 +958,8 @@ mod tests {
             .id;
 
         let expected_tab = tab.clone();
-        let expected_task = task_id.clone();
         let base = start_http_server(move |req_line, _, body| {
             assert!(req_line.contains(&format!("tab={expected_tab}")), "{req_line}");
-            assert!(req_line.contains(&format!("task={expected_task}")), "{req_line}");
             assert_eq!(body, b"from-worktree");
             let payload = json!({
                 "zone": "media-zone",

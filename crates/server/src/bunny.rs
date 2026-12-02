@@ -68,8 +68,6 @@ pub struct ObjectQuery {
     pub tab: String,
     pub path: String,
     #[serde(default)]
-    pub task: Option<String>,
-    #[serde(default)]
     pub zone: Option<String>,
 }
 
@@ -77,7 +75,7 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 trait Backend: Send + Sync {
     fn authenticate<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<Option<MachineAuth>, String>>;
-    fn grant<'a>(&'a self, account: Uuid, machine: &'a str, tab: &'a str, op: Op<'a>) -> BoxFuture<'a, Result<(Grant, String, AccessKey), GrantError>>;
+    fn grant<'a>(&'a self, account: Uuid, machine: &'a str, dedicated: bool, tab: &'a str, op: Op<'a>) -> BoxFuture<'a, Result<(Grant, String, AccessKey), GrantError>>;
     #[allow(clippy::too_many_arguments)]
     fn upload<'a>(
         &'a self,
@@ -103,10 +101,10 @@ impl<'a> Backend for HubBackend<'a> {
         Box::pin(self.0.db.machine_by_token(token))
     }
 
-    fn grant<'b>(&'b self, account: Uuid, machine: &'b str, tab: &'b str, op: Op<'b>) -> BoxFuture<'b, Result<(Grant, String, AccessKey), GrantError>> {
+    fn grant<'b>(&'b self, account: Uuid, machine: &'b str, dedicated: bool, tab: &'b str, op: Op<'b>) -> BoxFuture<'b, Result<(Grant, String, AccessKey), GrantError>> {
         Box::pin(async move {
             let acc = self.0.account(account).await.map_err(GrantError::Internal)?;
-            self.0.bunny_grant(&acc, machine, tab, op).await
+            self.0.bunny_grant(&acc, machine, dedicated, tab, op).await
         })
     }
 
@@ -188,7 +186,7 @@ async fn put_object_with(
     let zone_opt = query.zone.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let machine_id = auth.machine_id.to_string();
     let (grant, effective_path, key) = match backend
-        .grant(auth.account_id, &machine_id, &query.tab, Op::Upload { zone: zone_opt, remote_path: &query.path })
+        .grant(auth.account_id, &machine_id, auth.dedicated, &query.tab, Op::Upload { zone: zone_opt, remote_path: &query.path })
         .await
     {
         Ok(resolved) => resolved,
@@ -254,7 +252,7 @@ async fn get_object_with(
     let zone_opt = query.zone.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let machine_id = auth.machine_id.to_string();
     let (grant, effective_path, key) = match backend
-        .grant(auth.account_id, &machine_id, &query.tab, Op::Download { zone: zone_opt, remote_path: &query.path })
+        .grant(auth.account_id, &machine_id, auth.dedicated, &query.tab, Op::Download { zone: zone_opt, remote_path: &query.path })
         .await
     {
         Ok(resolved) => resolved,
@@ -298,7 +296,6 @@ async fn get_object_with(
 
 fn parse_query(query: Result<Query<ObjectQuery>, QueryRejection>) -> Result<ObjectQuery, Response> {
     let Query(query) = query.map_err(|e| json_error(StatusCode::BAD_REQUEST, format!("invalid query parameters: {}", e.body_text())))?;
-    let _ = &query.task;
     if query.tab.trim().is_empty() {
         return Err(json_error(StatusCode::BAD_REQUEST, "missing tab query parameter"));
     }
@@ -373,7 +370,7 @@ mod tests {
     use axum::handler::Handler;
     use axum::routing::{get, put};
     use axum::Router;
-    use pinned_core::bunny::{AccessMode, Region};
+    use pinned_core::bunny::AccessMode;
     use pinned_core::connectors::{Connector, Connectors, FileStorage};
     use pinned_core::wire::TabView;
     use serde_json::{json, Value};
@@ -398,7 +395,7 @@ mod tests {
             Box::pin(async move { Ok(found) })
         }
 
-        fn grant<'a>(&'a self, _account: Uuid, machine: &'a str, tab: &'a str, op: Op<'a>) -> BoxFuture<'a, Result<(Grant, String, AccessKey), GrantError>> {
+        fn grant<'a>(&'a self, _account: Uuid, machine: &'a str, _dedicated: bool, tab: &'a str, op: Op<'a>) -> BoxFuture<'a, Result<(Grant, String, AccessKey), GrantError>> {
             let find = |on: &str, id: &str| self.tabs.iter().find(|(m, t)| m == on && t.id == id).map(|(_, t)| t.clone());
             let res = self.connectors.bunny_grant(machine, tab, &find, op).map_err(GrantError::Refused);
             Box::pin(async move { res })
@@ -671,7 +668,6 @@ mod tests {
         }))
         .unwrap();
         let wf_ro_id = connectors.save_connector(wf_ro).unwrap().id;
-        let _ = Region::Ny;
         (connectors, wf_default_id, wf_ro_id)
     }
 

@@ -77,14 +77,15 @@ pub fn decide(
                 if s.mode == AccessMode::Off {
                     return Err("This workflow's Bunny Storage step turns Bunny Storage off.".into());
                 }
-                let picked = if s.zone.trim().is_empty() {
+                let wanted_zone = s.zone.trim();
+                let picked = if wanted_zone.is_empty() {
                     zones[0].clone()
                 } else {
                     zones
                         .iter()
-                        .find(|z| z.id == s.zone)
+                        .find(|z| z.id == wanted_zone)
                         .cloned()
-                        .ok_or_else(|| format!("This workflow's Bunny Storage step uses zone `{}`, which is not connected.", s.zone))?
+                        .ok_or_else(|| format!("This workflow's Bunny Storage step uses zone `{wanted_zone}`, which is not connected."))?
                 };
                 let prefix = if s.prefix.trim().is_empty() {
                     None
@@ -269,10 +270,8 @@ mod tests {
         };
         let zones = [zone("primary", Region::Ny), zone("assets", Region::De)];
 
-        // No zones connected
         assert!(decide("m1", "thread", &find, &[], &step, Op::Offer).is_err());
 
-        // Interactive, Global Orchestrator, Captain, Worker, Upstash Box session & captain -> Full, all zones, no prefix
         for id in ["thread", "global", "captain", "worker", "box-session", "box-captain"] {
             let (grant, path) = decide("m1", id, &find, &zones, &step, Op::Delete { zone: Some("assets"), remote_path: "a/b.mp4" }).unwrap();
             assert_eq!(grant.mode, AccessMode::Full, "{id}");
@@ -282,7 +281,6 @@ mod tests {
             assert_eq!(path, "a/b.mp4", "{id}");
         }
 
-        // Zero-config workflow default: default zone only, workflows/{id}/ prefix, ReadWrite (delete refused)
         let (grant, path) = decide("m1", "wf-default-tab", &find, &zones, &step, Op::Upload { zone: None, remote_path: "clip.mp4" }).unwrap();
         assert_eq!(grant.active.id, "primary");
         assert_eq!(grant.mode, AccessMode::ReadWrite);
@@ -291,7 +289,6 @@ mod tests {
         assert!(decide("m1", "wf-default-tab", &find, &zones, &step, Op::Delete { zone: None, remote_path: "clip.mp4" }).is_err());
         assert!(decide("m1", "wf-default-tab", &find, &zones, &step, Op::List { zone: Some("assets"), prefix: None }).is_err());
 
-        // Worker and cross-machine delegate box inherit workflow jail
         let (grant, path) = decide("m1", "wf-default-worker", &find, &zones, &step, Op::Upload { zone: None, remote_path: "out.png" }).unwrap();
         assert_eq!(grant.prefix.as_deref(), Some("workflows/wf-default/"));
         assert_eq!(path, "workflows/wf-default/out.png");
@@ -299,7 +296,6 @@ mod tests {
         assert_eq!(grant.prefix.as_deref(), Some("workflows/wf-default/"));
         assert_eq!(path, "workflows/wf-default/");
 
-        // Explicit workflow steps: Full, ReadOnly, Off, disconnected zone
         let (grant, path) = decide("m1", "wf-full-tab", &find, &zones, &step, Op::Delete { zone: None, remote_path: "ep1.mp4" }).unwrap();
         assert_eq!(grant.active.id, "assets");
         assert_eq!(path, "reels/ep1.mp4");
@@ -312,7 +308,6 @@ mod tests {
         assert!(decide("m1", "wf-off-tab", &find, &zones, &step, Op::Offer).is_err());
         assert!(decide("m1", "wf-gone-tab", &find, &zones, &step, Op::Offer).is_err());
 
-        // Denied actors: taste chat, taste child, external mcp:*, orphan worker, orphan delegate box, unknown workflow, unknown tab
         for id in ["taste", "taste-child", "external", "orphan-worker", "orphan-delegate-box", "unknown-wf"] {
             assert!(decide("m1", id, &find, &zones, &step, Op::Offer).is_err(), "{id} should be denied");
         }

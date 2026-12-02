@@ -9,6 +9,7 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(1800);
 const MAX_ERROR_BODY: usize = 64 * 1024;
+const MAX_LIST_BODY: usize = 16 * 1024 * 1024;
 const DEFAULT_LIMIT: u32 = 100;
 const MAX_LIMIT: u32 = 500;
 
@@ -147,9 +148,19 @@ pub(crate) async fn list_at(base_url: &str, zone: &Zone, key: &AccessKey, prefix
         let body = read_bounded(response, MAX_ERROR_BODY).await;
         return Err(map_error(status, &body, key, zone.region, (!clean_prefix.is_empty()).then_some(clean_prefix.as_str())));
     }
-    let raw: Vec<RawObject> = response
-        .json()
+    let mut body = Vec::new();
+    let mut response = response;
+    while let Some(chunk) = response
+        .chunk()
         .await
+        .map_err(|e| format!("Bunny Storage listing failed: {}", key.scrub(&e.without_url().to_string())))?
+    {
+        if body.len().saturating_add(chunk.len()) > MAX_LIST_BODY {
+            return Err(format!("Bunny Storage listing exceeded {} MB; narrow the prefix", MAX_LIST_BODY / (1024 * 1024)));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let raw: Vec<RawObject> = serde_json::from_slice(&body)
         .map_err(|e| format!("Bunny Storage returned an unreadable listing: {}", key.scrub(&e.to_string())))?;
     let truncated = raw.len() > cap;
     let entries = raw

@@ -144,8 +144,8 @@ Object.assign(actions, {
     const asking = agentAsking("connect_bunny");
     const args = { zone, region, key };
     if (pullUrl) args.pull_url = pullUrl;
-    // Match an explicit null pull_url in an agent confirmation so agentApproval's `same` check passes.
-    else if (asking && asking.args?.pull_url === null) args.pull_url = null;
+    // Match an explicit null or empty pull_url in an agent confirmation so agentApproval's `same` check passes.
+    else if (asking && (asking.args?.pull_url === null || asking.args?.pull_url === "")) args.pull_url = asking.args.pull_url;
     try {
       const saved = await connectorCall("connect_bunny", args);
       bunnyUi.editingPull = null;

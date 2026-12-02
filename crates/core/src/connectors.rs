@@ -8180,25 +8180,14 @@ impl Connectors {
     /// (or over the zero-config default for a new workflow): widening `mode`, changing `zone`, or
     /// broadening `prefix`.
     pub fn widens_bunny(&self, incoming: &Connector) -> bool {
+        if incoming.graph.is_none() {
+            return false;
+        }
         let store = self.store.lock().unwrap();
         let existing = store.connectors.iter().find(|c| !incoming.id.is_empty() && c.id == incoming.id);
         let asked = bunny_step(incoming);
         match existing {
-            None => {
-                let Some(step) = asked else { return false };
-                if step.mode == bunny::AccessMode::Off {
-                    return false;
-                }
-                if step.mode.rank() > bunny::AccessMode::ReadWrite.rank() {
-                    return true;
-                }
-                if !step.zone.trim().is_empty() {
-                    return true;
-                }
-                // A brand-new workflow has no id yet; any explicit prefix (including empty = whole zone)
-                // leaves its default `workflows/{id}/` jail.
-                true
-            }
+            None => asked.is_some_and(|step| step.mode != bunny::AccessMode::Off),
             Some(old) => {
                 let default_prefix = format!("workflows/{}/", old.id);
                 let (old_zone, old_prefix, old_mode) = match bunny_step(old) {
@@ -8238,10 +8227,11 @@ impl Connectors {
                 if step.mode == bunny::AccessMode::Off {
                     return None;
                 }
-                let zone = if step.zone.trim().is_empty() {
+                let wanted_zone = step.zone.trim();
+                let zone = if wanted_zone.is_empty() {
                     &store.bunny[0]
                 } else {
-                    store.bunny.iter().find(|z| z.id == step.zone)?
+                    store.bunny.iter().find(|z| z.id == wanted_zone)?
                 };
                 let prefix = (!step.prefix.trim().is_empty())
                     .then(|| bunny::normalize_prefix(&step.prefix).ok())
@@ -16424,6 +16414,9 @@ mod tests {
                 let turned_off = connectors.save_connector(narrower_off).unwrap();
                 assert_eq!(connectors.bunny_note(&turned_off.id), None);
                 assert!(connectors.widens_bunny(&wf_with_bunny(&turned_off.id, Some(("", "workflows/", AccessMode::ReadOnly)))));
+                let mut metadata_only = turned_off.clone();
+                metadata_only.graph = None;
+                assert!(!connectors.widens_bunny(&metadata_only));
 
                 connectors.disconnect_bunny("backup-zone").unwrap();
                 assert!(storage.key(&bunny::key_name("backup-zone")).is_none());
