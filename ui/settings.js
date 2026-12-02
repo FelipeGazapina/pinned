@@ -649,9 +649,11 @@ let posthogAdding = false;
 
 /** Every connected PostHog project, the default first. An older hub only answers the one `posthog`. */
 const posthogProjects = () => (settings.posthog_projects?.length ? settings.posthog_projects : settings.posthog ? [settings.posthog] : []);
-/** The project a workflow's PostHog trigger reads: the one it names, or the default when it names none. */
+/** The project a workflow's PostHog trigger reads: the one it names, or the default when it names none.
+ * An imported file leaves the name out as null, which reads none until one is picked. */
 const posthogProjectOf = (c) => {
   const id = c.trigger?.source?.project;
+  if (id === null) return undefined;
   return id ? posthogProjects().find((p) => p.project === id) : posthogProjects()[0];
 };
 const posthogProjectName = (p) => p.project_name || `project ${p.project}`;
@@ -853,8 +855,9 @@ function slackBotSelect(c) {
  * names none, and reads the default until it is saved here. */
 function posthogProjectSelect(c) {
   const projects = posthogProjects();
+  const unpicked = c.trigger.source?.project === null;
   const named = c.trigger.source?.project ?? "";
-  if (projects.length < 2 && !named) return "";
+  if (projects.length < (unpicked ? 1 : 2) && !named) return "";
   const ids = projects.map((p) => p.project);
   if (named && !ids.includes(named)) ids.push(named);
   const label = (id) => {
@@ -862,7 +865,8 @@ function posthogProjectSelect(c) {
     if (!p) return `Project ${id} (not connected)`;
     return `${posthogProjectName(p)} on ${posthogHostName(p.host)}${p === projects[0] ? " (default)" : ""}`;
   };
-  return `<label>Project ${select("trigger.source.project", ids, label, named || projects[0].project)}</label>`;
+  const ask = unpicked ? `<option value="" disabled selected>Pick a project</option>` : "";
+  return `<label>Project <select data-bind="trigger.source.project">${ask}${options(ids, label, unpicked ? "" : named || projects[0].project)}</select></label>`;
 }
 
 const kindHtml = (c) => `<label>Starts when ${select("trigger.kind", Object.keys(TRIGGERS), (t) => TRIGGERS[t].text, c.trigger.kind)}</label>`;
@@ -1037,7 +1041,7 @@ ${slackBotSelect(c)}
     issues: (c) =>
       [
         !posthogProjects().length && "Connect PostHog under Connectors.",
-        posthogProjects().length && !posthogProjectOf(c) && `PostHog project ${c.trigger.source.project} is not connected: pick another one.`,
+        posthogProjects().length && !posthogProjectOf(c) && (c.trigger.source.project === null ? "Pick a PostHog project." : `PostHog project ${c.trigger.source.project} is not connected: pick another one.`),
       ].filter(Boolean),
     fields: (c) => {
       const project = posthogProjectOf(c);
@@ -2205,7 +2209,8 @@ function tidyTrigger(trigger) {
     out.source = { kind: trigger.source?.kind ?? "posthog" };
     // With a choice of projects, the default is saved by its id, so removing it never moves the workflow.
     const project = trimmed(trigger.source?.project) || (posthogProjects().length > 1 ? posthogProjects()[0].project : "");
-    if (project) out.source.project = project;
+    if (trigger.source?.project === null) out.source.project = null;
+    else if (project) out.source.project = project;
   }
   if (decide) {
     out.decide = {

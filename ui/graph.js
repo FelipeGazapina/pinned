@@ -453,8 +453,8 @@ function assigneeOf(to) {
   return { kind: "me" };
 }
 
-/** An observability trigger's source. PostHog is the only one today; a project id it names stays, and none reads the default project. */
-const sourceOf = (source) => ({ kind: source?.kind ?? "posthog", ...(source?.project ? { project: source.project } : {}) });
+/** An observability trigger's source. PostHog is the only one today; a project id it names stays, and none reads the default project. Null is one an imported file leaves out. */
+const sourceOf = (source) => ({ kind: source?.kind ?? "posthog", ...(source?.project || source?.project === null ? { project: source.project } : {}) });
 
 /** The graph watch for a workflow trigger. Unknown kinds stay Called, as a graph with no watch does. */
 export function watchOf(trigger) {

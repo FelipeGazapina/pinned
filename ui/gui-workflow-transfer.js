@@ -74,7 +74,7 @@ function wfTransferTriggerSummary(trigger) {
   return base;
 }
 
-function wfTransferPreviewHtml(parsed) {
+function wfTransferPreviewHtml(parsed, target) {
   if (!parsed) return "";
   const nodes = parsed.graph?.nodes ?? [];
   const stepCount = nodes.length ? `${nodes.length} ${nodes.length === 1 ? "node" : "nodes"}` : "Default steps";
@@ -91,7 +91,8 @@ function wfTransferPreviewHtml(parsed) {
     const parts = [];
     if (parsed.bot.limits) parts.push(`up to ${parsed.bot.limits.minutes} min · $${parsed.bot.limits.usd}`);
     if (parsed.bot.once) parts.push("Runs once, then discarded");
-    rows.push(["Bot settings", parts.length ? parts.join(" · ") : "Repeatable"]);
+    if (target === "team") rows.push(["Bot settings", parts.length ? parts.join(" · ") : "Repeatable"]);
+    else if (parts.length) rows.push(["Not imported", `${parts.join(" · ")} (only bots have this)`]);
   }
   return `<div class="wf-import-preview" role="status">${rows
     .map(([k, v]) => `<div class="wf-import-row"><span class="wf-import-k">${wfTransferEsc(k)}</span><span class="wf-import-v">${wfTransferEsc(v)}</span></div>`)
@@ -134,7 +135,7 @@ function wfTransferRender() {
   const area = body.querySelector("#wf-import-json");
   if (area && area.value !== s.json) area.value = s.json;
   const preview = body.querySelector(".wf-import-preview-slot");
-  if (preview) preview.innerHTML = wfTransferPreviewHtml(s.parsed);
+  if (preview) preview.innerHTML = wfTransferPreviewHtml(s.parsed, s.target);
   const errEl = body.querySelector(".wf-import-error");
   if (errEl) errEl.innerHTML = s.error ? `<p class="error" role="alert">${wfTransferEsc(s.error)}</p>` : "";
   const confirm = shellDialog.querySelector("[data-wf-import]");

@@ -5,10 +5,14 @@ export const WORKFLOW_EXPORT_VERSION = 1;
 export const MAX_WORKFLOW_FILE_BYTES = 1024 * 1024;
 
 const EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
-const PERMISSIONS = new Set(["manual", "acceptEdits", "auto", "dontAsk", "bypassPermissions", "plan"]);
+/** From the narrowest to the widest. */
+const PERMISSIONS = new Set(["plan", "manual", "dontAsk", "acceptEdits", "auto", "bypassPermissions"]);
 const FIXES = new Set(["off", "ask", "auto"]);
 const BY_VALUES = new Set(["anyone", "me", "not-me"]);
 const ASSIGNEE_KINDS = new Set(["anyone", "me", "nobody", "user"]);
+const SOURCES = new Set(["posthog"]);
+const GATES = new Set(["direct", "decide"]);
+const FALLBACKS = new Set(["none", "extra", "existing"]);
 const TRIGGER_KINDS = new Set([
   "manual",
   "called",
@@ -61,10 +65,10 @@ function sanitizeModel(raw) {
   return model;
 }
 
-/** A mode this app does not know is refused, since any mode put in its place could allow more. */
-function sanitizePermission(raw, unset) {
+/** A value this app does not know is refused, since any other put in its place could allow more. */
+function oneOf(known, raw, unset, what) {
   if (raw === undefined || raw === null || raw === "") return unset;
-  if (!PERMISSIONS.has(raw)) throw new Error(`Unsupported permission mode "${String(raw)}".`);
+  if (!known.has(raw)) throw new Error(`Unsupported ${what} "${String(raw)}".`);
   return raw;
 }
 
@@ -127,10 +131,9 @@ function sanitizeTrigger(raw) {
     case "linear-label":
       return { kind: "linear-label" };
     case "linear-status":
-      return { kind: "linear-status", from: linearName(raw.from), to: linearName(raw.to), scope: linearScope(raw.scope), by: BY_VALUES.has(raw.by) ? raw.by : "anyone" };
+      return { kind: "linear-status", from: linearName(raw.from), to: linearName(raw.to), scope: linearScope(raw.scope), by: oneOf(BY_VALUES, raw.by, "anyone", "trigger author") };
     case "linear-assigned": {
-      const toKind = ASSIGNEE_KINDS.has(raw.to?.kind) ? raw.to.kind : "me";
-      return { kind: "linear-assigned", to: { kind: toKind }, scope: linearScope(raw.scope), by: BY_VALUES.has(raw.by) ? raw.by : "anyone" };
+      return { kind: "linear-assigned", to: { kind: oneOf(ASSIGNEE_KINDS, raw.to?.kind, "me", "assignee") }, scope: linearScope(raw.scope), by: oneOf(BY_VALUES, raw.by, "anyone", "trigger author") };
     }
     case "slack-mention":
       return { kind: "slack-mention" };
@@ -139,33 +142,30 @@ function sanitizeTrigger(raw) {
       return { kind: "slack-message", ...(raw.apps ? { apps: true } : {}), ...(decide ? { decide } : {}) };
     }
     case "observability":
-      return { kind: "observability", source: { kind: "posthog" } };
+      // Null says the workflow named its PostHog project, so an import asks for one.
+      return { kind: "observability", source: { kind: oneOf(SOURCES, raw.source?.kind, "posthog", "error source"), ...(raw.source?.project === null || str(raw.source?.project).trim() ? { project: null } : {}) } };
   }
 }
 
 function sanitizeGate(raw) {
-  if (isRecord(raw) && raw.kind === "decide") {
-    const unsureBelow = Number.isFinite(raw.unsureBelow)
-      ? raw.unsureBelow
-      : Number.isFinite(raw.unsure_below)
-        ? raw.unsure_below
-        : 0.6;
-    const pageAt = Number.isFinite(raw.pageAt)
-      ? raw.pageAt
-      : Number.isFinite(raw.page_at)
-        ? raw.page_at
-        : 0.85;
-    return { kind: "decide", unsureBelow, pageAt };
-  }
-  return { kind: "direct" };
+  const kind = oneOf(GATES, raw?.kind, "direct", "classify gate");
+  if (kind === "direct") return { kind };
+  const unsureBelow = Number.isFinite(raw.unsureBelow)
+    ? raw.unsureBelow
+    : Number.isFinite(raw.unsure_below)
+      ? raw.unsure_below
+      : 0.6;
+  const pageAt = Number.isFinite(raw.pageAt)
+    ? raw.pageAt
+    : Number.isFinite(raw.page_at)
+      ? raw.page_at
+      : 0.85;
+  return { kind, unsureBelow, pageAt };
 }
 
 function sanitizeFallback(raw) {
-  if (isRecord(raw) && raw.kind === "extra") return { kind: "extra" };
-  if (isRecord(raw) && raw.kind === "existing" && typeof raw.port === "string" && raw.port.trim()) {
-    return { kind: "existing", port: raw.port.trim() };
-  }
-  return { kind: "none" };
+  const kind = oneOf(FALLBACKS, raw?.kind, "none", "classify fallback");
+  return kind === "existing" ? { kind, port: str(raw.port).trim() } : { kind };
 }
 
 function sanitizePosition(raw) {
@@ -245,8 +245,8 @@ function sanitizeNode(raw) {
         type: "session",
         prompt: str(raw.prompt),
         model: sanitizeModel(raw.model),
-        effort: EFFORTS.has(raw.effort) ? raw.effort : "",
-        permission: sanitizePermission(raw.permission, ""),
+        effort: oneOf(EFFORTS, raw.effort, "", "effort"),
+        permission: oneOf(PERMISSIONS, raw.permission, "", "permission mode"),
         worktree: Boolean(raw.worktree),
         instructions: str(raw.instructions),
       };
@@ -354,18 +354,22 @@ function portable(raw, name, trigger, bot) {
   const ask = sanitizeAsk(raw.ask);
   const graph = sanitizeGraph(raw.graph);
   const botOut = sanitizeBot(bot);
+  const watched = sanitizeTrigger(trigger);
+  if (!graph && (ask?.questions.length || watched.decide?.categories.length)) {
+    throw new Error("This workflow asks a question before it runs, and has no steps that ask it.");
+  }
   return {
     kind: WORKFLOW_EXPORT_KIND,
     version: WORKFLOW_EXPORT_VERSION,
     name,
     model: sanitizeModel(raw.model),
-    effort: EFFORTS.has(raw.effort) ? raw.effort : "high",
-    permissionMode: sanitizePermission(raw.permissionMode, "auto"),
+    effort: oneOf(EFFORTS, raw.effort, "high", "effort"),
+    permissionMode: oneOf(PERMISSIONS, raw.permissionMode, "auto", "permission mode"),
     worktree: Boolean(raw.worktree),
     proof: raw.proof === undefined ? true : Boolean(raw.proof),
-    fix: FIXES.has(raw.fix) ? raw.fix : "off",
+    fix: oneOf(FIXES, raw.fix, "off", "fix setting"),
     instructions: str(raw.instructions),
-    trigger: sanitizeTrigger(trigger),
+    trigger: watched,
     ...(ask ? { ask } : {}),
     ...(graph ? { graph } : {}),
     ...(botOut ? { bot: botOut } : {}),
@@ -457,7 +461,7 @@ function expandTrigger(trigger) {
           : { model: "", instructions: "", categories: [], fallback: null },
       };
     case "observability":
-      return { kind: "observability", source: { kind: "posthog" } };
+      return { kind: "observability", source: { ...clean.source } };
     default:
       return { kind: "manual" };
   }
@@ -616,24 +620,34 @@ function extractSteps(promptText) {
     .filter(Boolean);
 }
 
-/** The nodes in the order they run when one line joins them all, or null when the graph branches, loops or leaves one out. */
-function singleLine({ nodes, edges }) {
+const speaks = (node) => node.type === "session" || node.type === "talk";
+
+/** The nodes a run can reach from the trigger, nearest first, going no further than the ones `until` picks. */
+function reached({ nodes, edges }, until = () => false) {
   const byId = new Map(nodes.map((n) => [n.id, n]));
-  const next = new Map(edges.filter((e) => e.port === "out").map((e) => [e.from, byId.get(e.to)]));
-  const line = new Set();
-  for (let node = nodes.find((n) => n.type === "trigger"); node && !line.has(node); node = next.get(node.id)) line.add(node);
-  return line.size === nodes.length && edges.length === nodes.length - 1 ? [...line] : null;
+  const found = new Set(nodes.filter((n) => n.type === "trigger"));
+  for (const node of found) {
+    if (!until(node)) for (const edge of edges) if (edge.from === node.id) found.add(byId.get(edge.to));
+  }
+  return [...found];
 }
+
+/** Whether one line of `out` edges joins every node. */
+const isLine = ({ nodes, edges }, found) =>
+  found.length === nodes.length && edges.length === nodes.length - 1 && edges.every((e) => e.port === "out") && new Set(edges.map((e) => e.from)).size === edges.length;
 
 export function toTeamWizardDraft(portable, { policy = { usd: 5, minutes: 30 }, ceilingTimes = 4, isOwner = false } = {}) {
   const clean = parseWorkflowImport(portable);
-  const line = clean.graph ? singleLine(clean.graph) : [];
-  const nodes = line ?? clean.graph.nodes;
+  const graph = clean.graph ?? { nodes: [], edges: [] };
+  const nodes = reached(graph);
   // The run's session opens with the setup of the first step that speaks to it, and a talk step has none of its own.
-  const opener = nodes.find((n) => n.type === "session" || n.type === "talk");
+  // Each branch can open with another step. The one bot then takes the narrowest of them.
+  const modes = [...PERMISSIONS];
+  const modeOf = (node) => node.permission || clean.permissionMode;
+  const [opener] = reached(graph, speaks).filter(speaks).sort((a, b) => modes.indexOf(modeOf(a)) - modes.indexOf(modeOf(b)));
   const firstSession = opener?.type === "session" ? opener : null;
   const instructions = firstSession?.instructions || clean.instructions;
-  const promptNodes = nodes.filter((n) => (n.type === "session" || n.type === "talk") && str(n.prompt).trim());
+  const promptNodes = nodes.filter((n) => speaks(n) && str(n.prompt).trim());
   const promptSource = promptNodes.length ? promptNodes.map((n) => n.prompt).join("\n") : instructions;
   const extracted = extractSteps(promptSource);
   const steps = extracted.length ? extracted : [""];
@@ -673,7 +687,7 @@ export function toTeamWizardDraft(portable, { policy = { usd: 5, minutes: 30 }, 
     instructions: promptNodes.length ? instructions : "",
   };
 
-  const hasNonLinearGraph = !line || nodes.some((n) => !LINEAR_NODE_TYPES.has(n.type));
+  const hasNonLinearGraph = Boolean(clean.graph && !isLine(graph, nodes)) || nodes.some((n) => !LINEAR_NODE_TYPES.has(n.type));
 
   return {
     name: clean.name,

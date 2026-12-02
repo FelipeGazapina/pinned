@@ -90,6 +90,7 @@ test("exportWorkflow strips all connector, account, machine, repo, team, and run
       instructions: "Classify item",
       questions: [{ name: "kind", ask: "Bug or question?", choices: ["bug", "question"], stopOn: ["question"] }],
     },
+    graph: { nodes: [{ id: "t", name: "Trigger", position: [0, 0], type: "trigger", watch: { kind: "slack-message", channel: "ops-alerts" } }], edges: [] },
   };
   const dirtyBot = {
     workflow: "c-secret-123",
@@ -139,6 +140,7 @@ test("exportWorkflow strips all connector, account, machine, repo, team, and run
       instructions: "Classify item",
       questions: [{ name: "kind", ask: "Bug or question?", choices: ["bug", "question"], stopOn: ["question"] }],
     },
+    graph: { nodes: [{ id: "t", name: "Trigger", position: [0, 0], type: "trigger" }], edges: [] },
     bot: {
       once: true,
       limits: { usd: 12.5, minutes: 45 },
@@ -188,8 +190,9 @@ test("exportWorkflow sanitizes every trigger kind and omits invalid bot limits",
   assert.deepEqual(exportWorkflow({ name: "C", trigger: { kind: "called" } }).trigger, { kind: "called" });
   assert.deepEqual(
     exportWorkflow({ name: "O", trigger: { kind: "observability", source: { kind: "posthog", project: "12345" } } }).trigger,
-    { kind: "observability", source: { kind: "posthog" } },
+    { kind: "observability", source: { kind: "posthog", project: null } },
   );
+  assert.deepEqual(exportWorkflow({ name: "O2", trigger: { kind: "observability", source: { kind: "posthog" } } }).trigger, { kind: "observability", source: { kind: "posthog" } });
   assert.deepEqual(
     exportWorkflow({ name: "CR", trigger: { kind: "schedule", schedule: { kind: "cron", expr: "0 9 * * 1-5" }, tz: "UTC" } }).trigger,
     { kind: "schedule", schedule: { kind: "cron", expr: "0 9 * * 1-5" }, tz: "UTC" },
@@ -307,6 +310,16 @@ test("a workflow this app can't carry whole is refused, never exported or import
     [{ permissionMode: "Plan" }, /Unsupported permission mode "Plan"/],
     [{ graph: graph({ id: "s", name: "S", position: [0, 0], type: "session", prompt: "go", permission: "Plan" }) }, /Unsupported permission mode "Plan"/],
     [{ model: "--danger" }, /cannot start with "-"/],
+    [{ effort: "huge" }, /Unsupported effort "huge"/],
+    [{ fix: "always" }, /Unsupported fix setting "always"/],
+    [{ trigger: { kind: "linear-status", from: "", to: "", by: "not-bots" } }, /Unsupported trigger author "not-bots"/],
+    [{ trigger: { kind: "linear-assigned", to: { kind: "me" }, by: "Me" } }, /Unsupported trigger author "Me"/],
+    [{ trigger: { kind: "linear-assigned", to: { kind: "team" } } }, /Unsupported assignee "team"/],
+    [{ trigger: { kind: "observability", source: { kind: "sentry" } } }, /Unsupported error source "sentry"/],
+    [{ graph: graph({ id: "c", name: "C", position: [0, 0], type: "classify", questions: [], gate: { kind: "vote" } }) }, /Unsupported classify gate "vote"/],
+    [{ graph: graph({ id: "c", name: "C", position: [0, 0], type: "classify", questions: [], fallback: { kind: "retry" } }) }, /Unsupported classify fallback "retry"/],
+    [{ ask: { model: "m", questions: [{ name: "kind", ask: "Bug?", choices: ["bug", "other"], stopOn: ["other"] }] } }, /no steps that ask it/],
+    [{ trigger: { kind: "slack-message", channel: "", decide: { model: "m", categories: [{ name: "bug" }] } } }, /no steps that ask it/],
   ];
   for (const [over, why] of refused) {
     assert.throws(() => exportWorkflow(flow(over)), why);
@@ -770,6 +783,17 @@ test("openWorkflowImportDialog validates live, supports file/paste/Tauri drop, c
   await drop;
   assert.equal(area.value, "", "a drop on a closed dialog does not land in the next one");
   assert.equal(importBtn.disabled, true);
+
+  const previewFor = (target, bot) => {
+    ctx.openWorkflowImportDialog({ target, onImport() {} });
+    area.value = formatWorkflowExport({ name: "Bot", trigger: { kind: "manual" } }, bot);
+    body.emit("input", { target: area });
+    return [...previewSlot.innerHTML.matchAll(/wf-import-k">([^<]*)<\/span><span class="wf-import-v">([^<]*)</g)].map(([, k, v]) => [k, v]).slice(5);
+  };
+  const capped = { once: true, limits: { usd: 5, minutes: 30 } };
+  assert.deepEqual(previewFor("team", capped), [["Bot settings", "up to 30 min · $5 · Runs once, then discarded"]]);
+  assert.deepEqual(previewFor("personal", capped), [["Not imported", "up to 30 min · $5 · Runs once, then discarded (only bots have this)"]]);
+  assert.deepEqual(previewFor("personal", { once: false }), []);
 });
 
 test("a file dropped in a browser dialog is not also attached to the open thread", () => {
@@ -938,6 +962,14 @@ test("personal Workflows UI supports manual triggers, export/import controls, an
     await saveImported({ kind: "linear-assigned", to: { kind: "user", id: "u1", name: "Ada" }, scope: { team: "", project: "" }, by: "anyone" }, [["trigger.to.kind", "me"]]),
     ["Name the person.", { kind: "linear-assigned", to: { kind: "me" }, scope: { team: "", project: "" }, by: "anyone" }],
   );
+
+  const errors = (project) => ({ kind: "observability", source: { kind: "posthog", ...(project ? { project } : {}) } });
+  const posthog_projects = ["11", "22"].map((project) => ({ project, project_name: `App ${project}`, host: "https://us.posthog.com" }));
+  ctx.__setSettings({ linear: null, slack: null, slack_bots: [], posthog_projects, connectors: [], checked: null });
+  assert.deepEqual(await saveImported(errors("22"), [["trigger.source.project", "22"]]), ["Pick a PostHog project.", errors("22")]);
+  assert.deepEqual(await saveImported(errors(), []), [errors("11")]);
+  importOpts.onImport(parseWorkflowImport(formatWorkflowExport({ name: "Errors", trigger: errors("22") })));
+  assert.match(ctx.__connectorsHtml(), /data-bind="trigger\.source\.project"><option value="" disabled selected>Pick a project<\/option><option value="11">/);
 });
 
 test("Team workspace exports bots, imports via wizard and sidebar, preserves portable config/limits, and updates Step 4", async () => {
@@ -1292,6 +1324,7 @@ test("a team import takes its steps in the order they run and keeps a session's 
     "error path": [["t", "tests"], ["tests", "deploy", "error"]],
     loop: [["t", "tests"], ["tests", "deploy"], ["deploy", "tests"]],
     "step nothing leads to": [["t", "tests"]],
+    "step that only leads to itself": [["t", "tests"], ["deploy", "deploy"]],
   };
   for (const [shape, edges] of Object.entries(notOneLine)) assert.equal(draft([deploy, tests], edges).hasNonLinearGraph, true, shape);
 
@@ -1299,6 +1332,16 @@ test("a team import takes its steps in the order they run and keeps a session's 
   const bypass = { ...session("later", "Deploy", "Deploy rules"), model: "sonnet", permission: "bypassPermissions" };
   const opensWithTalk = draft([talk, bypass], [["t", "talk"], ["talk", "later"]]).connectorConfig;
   assert.deepEqual([opensWithTalk.model, opensWithTalk.permissionMode, opensWithTalk.instructions], ["", "auto", ""], "a later step's setup never opens the session");
+
+  const look = { ...session("look", "Look only"), permission: "plan" };
+  assert.equal(draft([bypass, look], [["t", "later"], ["later", "look"]]).connectorConfig.permissionMode, "bypassPermissions", "a later narrower step does not open the session");
+  const stop = { id: "stop", name: "Stop", position: [0, 0], type: "stop" };
+  const withStop = draft([bypass, look, stop], [["t", "look"], ["look", "stop", "error"], ["look", "later"]]);
+  assert.deepEqual([withStop.steps, withStop.connectorConfig.permissionMode, withStop.hasNonLinearGraph], [["Look only", "Deploy"], "plan", true], "an error path does not change which step opens");
+  const classify = { id: "c", name: "C", position: [0, 0], type: "classify", model: "m", questions: [] };
+  const branches = draft([classify, bypass, look], [["t", "c"], ["c", "later", "bug"], ["c", "look", "question"]]);
+  assert.equal(branches.connectorConfig.permissionMode, "plan", "a bot takes the narrowest step a branch can open with");
+  assert.deepEqual(draft([bypass, look], [["t", "look"]]).steps, ["Look only"], "a step nothing leads to never runs");
 
   const noPrompt = draft([session("s", "", "Check the changelog")], [["t", "s"]]);
   assert.deepEqual(noPrompt.steps, ["Check the changelog"]);
