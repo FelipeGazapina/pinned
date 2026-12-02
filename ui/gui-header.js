@@ -103,22 +103,28 @@ let fittingHead = false;
 function fitHead() {
   if (fittingHead || narrow(768) || !chatHeadEl.offsetWidth) return;
   fittingHead = true;
-  chatHeadEl.removeAttribute("data-cut");
-  const need = Math.min(crumbNeed(), CRUMB_ROOM);
-  let fold = 0;
-  const foldTo = (step) => (chatHeadEl.dataset.fold = String((fold = step)));
-  foldTo(0);
-  while (fold < HEAD_FOLDS && crumbEl.clientWidth < need) foldTo(fold + 1);
-  const overrun = () => crumbEl.scrollWidth > crumbEl.clientWidth;
-  if (fold < HEAD_FOLDS - 1 && overrun()) {
-    const [from, width] = [fold, crumbEl.clientWidth];
-    foldTo(HEAD_FOLDS - 1);
-    const roomier = crumbEl.clientWidth > width;
-    foldTo(from);
-    while (roomier && fold < HEAD_FOLDS - 1 && overrun()) foldTo(fold + 1);
+  const perf = globalThis.pinnedPerf;
+  const t0 = perf ? performance.now() : 0;
+  try {
+    chatHeadEl.removeAttribute("data-cut");
+    const need = Math.min(crumbNeed(), CRUMB_ROOM);
+    let fold = 0;
+    const foldTo = (step) => (chatHeadEl.dataset.fold = String((fold = step)));
+    foldTo(0);
+    while (fold < HEAD_FOLDS && crumbEl.clientWidth < need) foldTo(fold + 1);
+    const overrun = () => crumbEl.scrollWidth > crumbEl.clientWidth;
+    if (fold < HEAD_FOLDS - 1 && overrun()) {
+      const [from, width] = [fold, crumbEl.clientWidth];
+      foldTo(HEAD_FOLDS - 1);
+      const roomier = crumbEl.clientWidth > width;
+      foldTo(from);
+      while (roomier && fold < HEAD_FOLDS - 1 && overrun()) foldTo(fold + 1);
+    }
+    chatHeadEl.toggleAttribute("data-cut", overrun());
+  } finally {
+    fittingHead = false;
+    if (perf) perf.recordRender("fitHead", performance.now() - t0);
   }
-  chatHeadEl.toggleAttribute("data-cut", overrun());
-  fittingHead = false;
 }
 new ResizeObserver(fitHead).observe(chatHeadEl);
 // Where the panel turns into an overlay the layout group moves into its tab row, and on a phone the

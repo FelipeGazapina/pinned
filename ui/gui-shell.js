@@ -44,17 +44,22 @@ const pageView = document.getElementById("page-view");
 const shellPage = () => (document.body.dataset.page in SHELL_PAGES ? document.body.dataset.page : null);
 
 function openPage(name) {
-  if (!guiOn()) setMode("gui");
-  if (narrow(768)) toggleSidebar(false);
-  closePalette();
-  closeSideMenu();
-  picker.hidden = true;
-  if (!pageView.contains(document.activeElement)) document.activeElement?.blur();
-  document.body.dataset.page = name;
-  pageView.replaceChildren();
-  delete pageView.dataset.condensed;
-  SHELL_PAGES[name].show();
-  noteVisit();
+  const nav = globalThis.pinnedPerf?.startNav(`page:${name}`);
+  try {
+    if (!guiOn()) setMode("gui");
+    if (narrow(768)) toggleSidebar(false);
+    closePalette();
+    closeSideMenu();
+    picker.hidden = true;
+    if (!pageView.contains(document.activeElement)) document.activeElement?.blur();
+    document.body.dataset.page = name;
+    pageView.replaceChildren();
+    delete pageView.dataset.condensed;
+    SHELL_PAGES[name].show();
+    noteVisit();
+  } finally {
+    nav?.syncDone();
+  }
 }
 function closePage() {
   if (!shellPage()) return;
@@ -277,6 +282,7 @@ function actionItems() {
     { icon: "folder-git-2", title: "Open the account's projects", terms: ["projects", "projetos", "global", "account", "machines", "captain", "capitão", "capitao", "orquestrador", "orchestrator", "workers"], run: () => openGlobalProjects() },
     { icon: "sparkles", title: "Open skills", terms: ["skills", "plugins", "edit skill", "skill.md", "reload skills"], run: () => openPage("skills") },
     { icon: "chart-no-axes-column", title: "Open usage", command: "usage.open", terms: ["usage", "use", "tokens", "cost", "spend", "limits", "stats", "analytics"], run: () => openPage("usage") },
+    { icon: "gauge", title: "Open performance report", terms: ["performance", "perf", "lag", "slow", "freeze", "stalls", "kpi", "observability", "latency", "report"], run: () => openSettings("performance") },
     { icon: "settings", title: "Open settings", terms: ["settings", "preferences", "configuration", "keybindings"], run: () => openSettings() },
     here && { icon: "folder", title: "Project settings", sub: here.name, terms: ["project", "settings", "name", "icon", "scripts", "model", "workspace", "grouping", "checkout", "remove", "t3.json"], run: () => openSettings("projects") },
   ].filter(Boolean);

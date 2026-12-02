@@ -194,7 +194,7 @@ let settings = { linear: null, slack: null, connectors: [], checked: null };
  * with `settingsSection({ page, label, icon, show, search })`: `show` draws the page into settingsPage,
  * and `search` lists the settings it holds as `{ title, terms, id }`. A result scrolls to the element
  * `id`, or else to the heading or label on the page that reads `title`. */
-const SETTINGS_ORDER = ["general", "appearance", "projects", "keybindings", "integrations", "accounts", "mcp-servers", "connectors", "workflow-runs", "account", "machines", "memory", "agent-activity", "archive"];
+const SETTINGS_ORDER = ["general", "appearance", "projects", "keybindings", "integrations", "accounts", "mcp-servers", "connectors", "workflow-runs", "account", "machines", "memory", "performance", "agent-activity", "archive"];
 const settingsSections = [];
 function settingsSection(section) {
   const rank = (p) => (SETTINGS_ORDER.includes(p) ? SETTINGS_ORDER.indexOf(p) : SETTINGS_ORDER.length - 1.5);
@@ -293,6 +293,7 @@ function renderSettingsNav() {
 function showPage(name) {
   const section = settingsSectionOf(name) ?? settingsSections[0];
   name = page = section.page;
+  const nav = globalThis.pinnedPerf?.startNav(`settings:${name}`);
   document.body.dataset.settingsPage = name;
   save("settings-page", name);
   if (name === "connectors") pendingWorkflow = null;
@@ -321,7 +322,11 @@ function showPage(name) {
     }, console.warn);
   }
   settingsPage.scrollTop = 0;
-  return section.show();
+  try {
+    return section.show();
+  } finally {
+    nav?.syncDone();
+  }
 }
 
 function fillList(id, names) {

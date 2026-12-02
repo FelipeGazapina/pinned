@@ -460,6 +460,7 @@ impl LocalHub<'_> {
             | HubCall::DeleteIdea { .. }
             | HubCall::Reports { .. }
             | HubCall::ReportIssue { .. }
+            | HubCall::ReportObservability { .. }
             | HubCall::RecordGlobalOrchestratorSave { .. }
             | HubCall::GlobalOrchestratorSave
             | HubCall::Team { .. } => Answer::HubOnly,

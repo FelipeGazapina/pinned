@@ -174,12 +174,18 @@ function tcStopRun() {
 }
 function tcDrawRun() {
   if (shellPage() !== "team-run") return tcStopRun();
-  if (tcRunShown && tcStore.runs.some((r) => r.id === tcRunShown) && !tcStore.logs.has(tcRunShown) && !tcLoadingLogs.has(tcRunShown)) {
-    tcLoadingLogs.add(tcRunShown);
-    tcLoadLog(tcRunShown).finally(() => tcLoadingLogs.delete(tcRunShown));
+  const perf = globalThis.pinnedPerf;
+  const t0 = perf ? performance.now() : 0;
+  try {
+    if (tcRunShown && tcStore.runs.some((r) => r.id === tcRunShown) && !tcStore.logs.has(tcRunShown) && !tcLoadingLogs.has(tcRunShown)) {
+      tcLoadingLogs.add(tcRunShown);
+      tcLoadLog(tcRunShown).finally(() => tcLoadingLogs.delete(tcRunShown));
+    }
+    const el = pageView.querySelector(".tc-wrap");
+    if (el) tcPaint(el, tcRunPageHtml());
+  } finally {
+    if (perf) perf.recordRender("tcDrawRun", performance.now() - t0);
   }
-  const el = pageView.querySelector(".tc-wrap");
-  if (el) tcPaint(el, tcRunPageHtml());
 }
 function tcShowRun() {
   for (const [id, answer] of tcStore.answers) if (answer.state !== "sending") tcStore.answers.delete(id);

@@ -1,0 +1,63 @@
+/* gui-performance.js's styles: Settings -> Performance dashboard, KPI cards, bottleneck tables and incident timeline. */
+
+#settings-page #performance { display: flex; flex-direction: column; gap: 20px; }
+#settings-page #performance .perf-head { align-items: center; gap: 12px; }
+#settings-page #performance .perf-head > div:first-child { min-width: 0; }
+#settings-page #performance .perf-actions { display: flex; flex-wrap: wrap; gap: 6px; flex: none; }
+#settings-page #performance .perf-actions button { display: inline-flex; align-items: center; gap: 6px; }
+
+#settings-page #performance .perf-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+#settings-page #performance .perf-card { padding: 14px 16px; border: 1px solid var(--g-border); border-radius: 12px; background: rgb(var(--g-ink-rgb) / 0.02); display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+#settings-page #performance .perf-card[data-tone="warn"] { border-color: color-mix(in srgb, var(--g-warning-fg) 40%, var(--g-border)); }
+#settings-page #performance .perf-card[data-tone="bad"] { border-color: color-mix(in srgb, var(--g-error) 45%, var(--g-border)); }
+#settings-page #performance .perf-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--g-muted); }
+#settings-page #performance .perf-kpi { font-size: 22px; font-weight: 600; color: var(--g-fg); font-variant-numeric: tabular-nums; line-height: 1.2; }
+#settings-page #performance .perf-kpi small { font-size: 12px; font-weight: 500; color: var(--g-muted); }
+#settings-page #performance .perf-sub { font-size: 12px; color: var(--g-muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+#settings-page #performance .perf-pill { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; border: 1px solid var(--g-input); color: var(--g-muted); vertical-align: middle; }
+#settings-page #performance .perf-pill[data-tone="good"] { border-color: color-mix(in srgb, var(--g-success) 35%, transparent); background: color-mix(in srgb, var(--g-success) 10%, transparent); color: var(--g-success); }
+#settings-page #performance .perf-pill[data-tone="warn"] { border-color: color-mix(in srgb, var(--g-warning-fg) 40%, transparent); background: rgb(var(--g-warning-rgb) / 0.14); color: var(--g-warning-fg); }
+#settings-page #performance .perf-pill[data-tone="bad"] { border-color: color-mix(in srgb, var(--g-error) 45%, transparent); background: rgb(var(--g-error-rgb) / 0.12); color: var(--g-error); }
+
+#settings-page #performance .perf-val[data-tone="warn"] { color: var(--g-warning-fg); font-weight: 600; }
+#settings-page #performance .perf-val[data-tone="bad"] { color: var(--g-error); font-weight: 600; }
+#settings-page #performance .perf-tag { display: inline-block; margin-left: 4px; padding: 0 6px; border-radius: 4px; font-size: 10px; font-weight: 600; background: var(--g-hover); color: var(--g-muted); }
+#settings-page #performance .perf-tag.warn { background: rgb(var(--g-warning-rgb) / 0.16); color: var(--g-warning-fg); }
+#settings-page #performance .perf-tag.bad { background: rgb(var(--g-error-rgb) / 0.14); color: var(--g-error); }
+
+#settings-page #performance .perf-block { display: flex; flex-direction: column; gap: 10px; }
+#settings-page #performance .perf-block h3 { margin: 0; font-size: 14px; font-weight: 600; color: var(--g-fg); }
+#settings-page #performance .perf-block-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+#settings-page #performance .perf-tabs, #settings-page #performance .perf-filters { display: flex; flex-wrap: wrap; gap: 6px; }
+
+#settings-page #performance .perf-table-wrap { overflow-x: auto; border: 1px solid var(--g-border); border-radius: 12px; background: rgb(var(--g-ink-rgb) / 0.02); }
+#settings-page #performance .perf-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+#settings-page #performance .perf-table th { text-align: left; padding: 8px 12px; font-weight: 500; color: var(--g-muted); border-bottom: 1px solid var(--g-border); white-space: nowrap; }
+#settings-page #performance .perf-table td { padding: 8px 12px; border-bottom: 1px solid color-mix(in srgb, var(--g-border) 55%, transparent); color: var(--g-fg); white-space: nowrap; }
+#settings-page #performance .perf-table tr:last-child td { border-bottom: 0; }
+#settings-page #performance .perf-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+
+#settings-page #performance .perf-subdetails summary { cursor: pointer; font-size: 12px; color: var(--g-muted); margin-bottom: 8px; }
+#settings-page #performance .perf-subdetails summary:hover { color: var(--g-fg); }
+
+#settings-page #performance .perf-incident { border: 1px solid var(--g-border); border-radius: 10px; background: rgb(var(--g-ink-rgb) / 0.02); }
+#settings-page #performance .perf-incident[data-severity="critical"] { border-color: color-mix(in srgb, var(--g-error) 40%, var(--g-border)); }
+#settings-page #performance .perf-incident summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px; cursor: pointer; font-size: 12px; list-style: none; }
+#settings-page #performance .perf-incident summary::-webkit-details-marker { display: none; }
+#settings-page #performance .perf-inc-kind { font-weight: 600; color: var(--g-fg); }
+#settings-page #performance .perf-inc-label { font-family: var(--g-mono); font-size: 11.5px; color: var(--g-fg); overflow-wrap: anywhere; }
+#settings-page #performance .perf-inc-where { color: var(--g-muted); }
+#settings-page #performance .perf-inc-ms { margin-left: auto; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--g-fg); }
+#settings-page #performance .perf-inc-at { font-variant-numeric: tabular-nums; }
+#settings-page #performance .perf-inc-body { padding: 0 12px 12px; border-top: 1px solid color-mix(in srgb, var(--g-border) 60%, transparent); display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+#settings-page #performance .perf-inc-meta { padding-top: 8px; color: var(--g-muted); display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+#settings-page #performance .perf-link-btn { height: 24px; padding: 0 8px; font-size: 11px; border-radius: 6px; }
+#settings-page #performance .perf-inc-trail-title { margin-top: 4px; font-weight: 600; font-size: 11px; color: var(--g-muted); text-transform: uppercase; letter-spacing: 0.03em; }
+#settings-page #performance .perf-trail { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; }
+
+@media (max-width: 639px) {
+  #settings-page #performance .perf-cards { grid-template-columns: 1fr; }
+  #settings-page #performance .perf-head { flex-wrap: wrap; }
+  #settings-page #performance .perf-actions { flex: 1 1 100%; }
+}
