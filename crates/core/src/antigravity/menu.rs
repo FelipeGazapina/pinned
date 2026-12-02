@@ -119,7 +119,7 @@ impl Permission {
             "Edit" => ("Edit file".into(), file.clone(), diff(&field("old_string"), &field("new_string")), format!("Do you want to make this edit to {file}?"), Again::Edits),
             "Write" => ("Write file".into(), file.clone(), field("content"), format!("Do you want to make this edit to {file}?"), Again::Edits),
             "Read" => ("Read file".into(), String::new(), file, proceed, same),
-            name => (format!("Use {name}"), String::new(), serde_json::to_string_pretty(&call.input).unwrap_or_default(), proceed, same),
+            name => ("Tool use".into(), String::new(), format!("{name} {}", serde_json::to_string_pretty(&call.input).unwrap_or_default()), proceed, same),
         };
         let title = if call.agent.is_some() { format!("{title} · a subagent asks") } else { title };
         Permission { title, about, detail, question, again, at: 0, note: None }

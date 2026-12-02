@@ -287,6 +287,11 @@ impl Session {
         };
         session.set_agent_mode();
         let model = model.map(|model| if model == LIGHT { session.light_model().unwrap_or(model) } else { model });
+        // agy keeps what the last prompt ran with, and starts a copy at its defaults.
+        let (kept_model, kept_effort) = session.log.chosen();
+        let still_offered = |model: &String| profile::option(&session.config, "model")["options"].as_array().into_iter().flatten().any(|o| o["value"] == model.as_str());
+        let model = model.or(kept_model.filter(still_offered));
+        let effort = effort.or(kept_effort);
         for (id, value, what) in [("model", model, "model"), ("thought_level", effort, "effort level")] {
             let option = profile::option(&session.config, id);
             // A project's effort also goes to the models that have no levels to set.
@@ -485,7 +490,7 @@ impl Session {
         if std::mem::replace(&mut self.logged, true) {
             return;
         }
-        self.log.set_agent_session(&self.acp);
+        self.log.set_agent_session(&self.acp, &self.model(), self.effort().as_deref());
         if let Some(name) = self.name.take() {
             self.log.title("custom-title", &name);
         }
@@ -1145,6 +1150,7 @@ impl Session {
         if self.logged {
             let model = self.model_name();
             self.log.model(&model);
+            self.log.set_agent_session(&self.acp, &self.model(), self.effort().as_deref());
         }
         Ok(format!("Set {name} to {}", if id == "model" { self.model_name() } else { value.to_owned() }))
     }

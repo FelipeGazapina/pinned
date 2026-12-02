@@ -109,14 +109,16 @@ impl Profile {
     /// `agy acp` on this profile, with nothing of another login around it.
     pub fn command(&self, agy: &Path) -> Command {
         let mut cmd = crate::process::command(agy);
-        cmd.arg("acp").arg("--gemini-dir").arg(self.gemini()).args(["--app-data-dir", APP_DIR]);
+        // agy asks before it writes its own plans in a folder that a symbolic link leads to.
+        let gemini = dunce::canonicalize(self.gemini()).unwrap_or_else(|_| self.gemini());
+        cmd.arg("acp").arg("--gemini-dir").arg(&gemini).args(["--app-data-dir", APP_DIR]);
         let google = self.method() == GOOGLE_LOGIN;
         for key in DROPPED_ENV {
             if google || !matches!(key, "GEMINI_API_KEY" | "GOOGLE_API_KEY") {
                 cmd.env_remove(key);
             }
         }
-        cmd.env("GEMINI_HOME", self.gemini()).env("AGY_ACP_FORCE_FILE_STORAGE", "1").env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+        cmd.env("GEMINI_HOME", &gemini).env("AGY_ACP_FORCE_FILE_STORAGE", "1").env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
         // Without an SSH session agy keeps every profile's Google login in one entry of the OS keyring.
         if google && std::env::var_os("SSH_CONNECTION").is_none() {
             cmd.env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0");
@@ -157,9 +159,13 @@ impl Profile {
         Ok(status.code().unwrap_or(1))
     }
 
+    /// Whether the profile has a login. The models of one that has none kept are read with it.
     pub fn signed_in(&self, agy: &Path) -> bool {
         let started = self.start(agy, &self.home, |_| {});
         started.is_ok_and(|Running { agent, child }| {
+            if saved_models(&self.home).is_empty() {
+                let _ = self.ask_models(&agent);
+            }
             drop(agent);
             stop(child);
             true
@@ -191,18 +197,21 @@ impl Profile {
         }
     }
 
-    /// Opens a session that says nothing, for the models the account has, and drops it.
     pub fn read_models(&self, agy: &Path) -> Result<(), StartError> {
-        let cwd = tempfile::tempdir().map_err(|e| StartError::Failed(e.to_string()))?;
-        let Running { agent, child } = self.start(agy, cwd.path(), |_| {})?;
-        let session = agent.call("session/new", json!({ "cwd": cwd.path(), "mcpServers": [] }), START_WAIT);
-        if let Ok(session) = &session {
-            self.save_models(session);
-            let _ = agent.call("session/close", json!({ "sessionId": session["sessionId"] }), START_WAIT);
-        }
+        let Running { agent, child } = self.start(agy, &self.home, |_| {})?;
+        let read = self.ask_models(&agent);
         drop(agent);
         stop(child);
-        session.map(|_| ()).map_err(auth_error)
+        read
+    }
+
+    /// Opens a session that says nothing, for the models the account has, and drops it.
+    fn ask_models(&self, agent: &Agent) -> Result<(), StartError> {
+        let cwd = tempfile::tempdir().map_err(|e| StartError::Failed(e.to_string()))?;
+        let session = agent.call("session/new", json!({ "cwd": cwd.path(), "mcpServers": [] }), START_WAIT).map_err(auth_error)?;
+        self.save_models(&session);
+        let _ = agent.call("session/close", json!({ "sessionId": session["sessionId"] }), START_WAIT);
+        Ok(())
     }
 }
 

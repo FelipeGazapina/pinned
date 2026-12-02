@@ -4,8 +4,9 @@ use super::flags::Mode;
 use super::screen::{block, Line, BOLD, DIM, ERROR};
 use super::tools::{Call, Outcome};
 
-/// The lines of a result that are shown.
+/// The lines of a result that are shown, and the characters of each.
 const RESULT_LINES: usize = 4;
+const RESULT_CHARS: usize = 400;
 
 pub fn prompt(text: &str) -> Vec<Line> {
     std::iter::once(Line::default()).chain(block("❯ ", text, BOLD)).collect()
@@ -27,7 +28,8 @@ pub fn outcome(outcome: &Outcome) -> Vec<Line> {
     let lines: Vec<&str> = outcome.text.lines().collect();
     let shown = lines.len().min(RESULT_LINES);
     let mut out = block("  ⎿  ", if lines.is_empty() { "(no output)" } else { "" }, DIM);
-    out.extend(block("  ⎿  ", &lines[..shown].join("\n"), color));
+    let cut = |line: &&str| line.char_indices().nth(RESULT_CHARS).map_or(line.to_string(), |(at, _)| format!("{}…", &line[..at]));
+    out.extend(block("  ⎿  ", &lines[..shown].iter().map(cut).collect::<Vec<_>>().join("\n"), color));
     out.extend((lines.len() > shown).then(|| Line::of(format!("     … {} more lines", lines.len() - shown), DIM)));
     out
 }
@@ -83,6 +85,7 @@ mod tests {
         assert_eq!(drawn(&call(&bash)), ["", "● Bash(ls …)"]);
         assert_eq!(drawn(&outcome(&Outcome { text: "1\n2\n3\n4\n5\n6".into(), error: false })), ["  ⎿  1", "     2", "     3", "     4", "     … 2 more lines"]);
         assert_eq!(drawn(&outcome(&Outcome { text: String::new(), error: false })), ["  ⎿  (no output)"]);
+        assert_eq!(drawn(&outcome(&Outcome { text: "é".repeat(9000), error: false })).concat().matches('é').count(), RESULT_CHARS);
     }
 
     #[test]

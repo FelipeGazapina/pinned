@@ -253,16 +253,28 @@ impl Transcript {
         self.write(&json!({ "type": kind, key: title, "sessionId": self.session }));
     }
 
-    pub fn set_agent_session(&self, agent: &str) {
-        self.write(&json!({ "type": AGENT_LINE, "sessionId": self.session, "agentSession": agent, "owner": self.session }));
+    /// Keeps the conversation `agy` has for this one, with the model and the effort it is set to.
+    pub fn set_agent_session(&self, agent: &str, model: &str, effort: Option<&str>) {
+        self.write(&json!({ "type": AGENT_LINE, "sessionId": self.session, "agentSession": agent, "owner": self.session, "model": model, "effort": effort }));
+    }
+
+    fn agent_line(&self) -> Option<Value> {
+        let text = std::fs::read_to_string(&self.file).ok()?;
+        let mark = format!("\"{AGENT_LINE}\"");
+        text.lines().rev().filter(|l| l.contains(&mark)).filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|l| l["type"] == AGENT_LINE)
     }
 
     /// The conversation `agy` keeps for this one, unless this is a copy of another.
     pub fn agent_session(&self) -> Option<String> {
-        let text = std::fs::read_to_string(&self.file).ok()?;
-        let mark = format!("\"{AGENT_LINE}\"");
-        let line: Value = text.lines().rev().filter(|l| l.contains(&mark)).filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|l| l["type"] == AGENT_LINE)?;
-        (line["owner"] == self.session.as_str()).then(|| line["agentSession"].as_str().map(str::to_owned)).flatten()
+        let line = self.agent_line().filter(|line| line["owner"] == self.session.as_str())?;
+        line["agentSession"].as_str().map(str::to_owned)
+    }
+
+    /// The model and the effort this conversation was last set to, or the one it is a copy of.
+    pub fn chosen(&self) -> (Option<String>, Option<String>) {
+        let line = self.agent_line().unwrap_or_default();
+        let text = |key: &str| line[key].as_str().map(str::to_owned);
+        (text("model"), text("effort"))
     }
 
     /// What was said so far, for an agent that starts without it.
@@ -306,7 +318,7 @@ mod tests {
     fn the_app_reads_the_conversation_back() {
         let home = tempfile::tempdir().unwrap();
         let mut log = Transcript::open(home.path(), Path::new("/w/my app"), "s-1");
-        log.set_agent_session("acp-1");
+        log.set_agent_session("acp-1", "neon", None);
         log.set_branch("main".into());
         log.model("Gemini 4 Neon");
         log.user("Fix it [Image #1]", &[Picture { kind: "image/png", base64: "aGk=".into() }]);
@@ -334,7 +346,8 @@ mod tests {
     fn a_copy_of_a_conversation_has_no_agent_session_of_its_own() {
         let home = tempfile::tempdir().unwrap();
         let mut log = Transcript::open(home.path(), Path::new("/w"), "s-1");
-        log.set_agent_session("acp-1");
+        log.set_agent_session("acp-1", "neon", None);
+        log.set_agent_session("acp-1", "argon", Some("high"));
         log.user("Name a color", &[]);
         log.end("Blue.", "m", Tokens::default(), 0);
         assert_eq!(log.agent_session().as_deref(), Some("acp-1"));
@@ -342,8 +355,9 @@ mod tests {
         thread::fork(log.file(), thread::Cut::Through(&last), "s-2", None).unwrap();
         let copy = Transcript::open(home.path(), Path::new("/elsewhere"), "s-2");
         assert_eq!(copy.agent_session(), None);
+        assert_eq!(copy.chosen(), (Some("argon".into()), Some("high".into())), "it goes on with the model of the other");
         assert_eq!(copy.history(), "User: Name a color\n\nAssistant: Blue.");
-        copy.set_agent_session("acp-2");
+        copy.set_agent_session("acp-2", "argon", None);
         assert_eq!(copy.agent_session().as_deref(), Some("acp-2"));
     }
 
