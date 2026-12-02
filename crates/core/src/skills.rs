@@ -24,7 +24,8 @@ impl std::ops::Deref for CanonicalPath {
 
 pub struct Places {
     pub home: PathBuf,
-    pub claude_homes: Vec<(AccountId, PathBuf)>,
+    /// The homes laid out as Claude Code's, which Antigravity accounts have too.
+    pub claude_homes: Vec<(Reader, PathBuf)>,
     pub codex_homes: Vec<(AccountId, PathBuf)>,
     pub cursor: Option<AccountId>,
     pub projects: Vec<CanonicalPath>,
@@ -431,7 +432,7 @@ pub struct CopyView {
     pub edited: bool,
 }
 
-#[derive(Serialize, Debug, PartialEq)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Reader {
     pub provider: Provider,
     pub account: AccountId,
@@ -507,7 +508,7 @@ pub fn list(places: &Places) -> Listing {
         .into_iter()
         .map(|c| {
             let all = c.places();
-            let readers = sessions.iter().filter(|(_, s)| all.iter().any(|p| nudge_if_loaded(p, &s.session(p, &places.projects)).is_some())).map(|(r, _)| Reader { provider: r.provider, account: r.account.clone() }).collect();
+            let readers = sessions.iter().filter(|(_, s)| all.iter().any(|p| nudge_if_loaded(p, &s.session(p, &places.projects)).is_some())).map(|(r, _)| r.clone()).collect();
             let edit = c.edit();
             let edited = edit == Edit::LostOnUpdate
                 && files(&c.dir).iter().any(|(_, path)| original(&places.installed_plugin_files, path).is_some_and(|kept| std::fs::read_to_string(path).ok() != Some(kept)));
@@ -536,9 +537,9 @@ impl AccountSession {
 
 fn account_sessions(places: &Places) -> Vec<(Reader, AccountSession)> {
     let mut out = vec![];
-    for (account, home) in &places.claude_homes {
+    for (reader, home) in &places.claude_homes {
         let plugin_dirs = places.synced_plugins.as_ref().map(|dir| crate::sync::plugin_dirs(home, dir)).unwrap_or_default();
-        out.push((Reader { provider: Provider::Claude, account: account.clone() }, AccountSession { provider: Provider::Claude, home: home.clone(), plugin_dirs }));
+        out.push((reader.clone(), AccountSession { provider: reader.provider, home: home.clone(), plugin_dirs }));
     }
     for (account, home) in &places.codex_homes {
         out.push((Reader { provider: Provider::Codex, account: account.clone() }, AccountSession { provider: Provider::Codex, home: home.clone(), plugin_dirs: vec![] }));
@@ -665,7 +666,7 @@ fn write_copy(copy: &SkillCopy<Writable>, file: &SkillFile, text: &str, precondi
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Nudge {
-    /// Claude Code reloads personal, project and plugin skills with `/reload-skills`.
+    /// Claude Code and Antigravity reload personal, project and plugin skills with `/reload-skills`.
     ReloadSkills,
     NextStart,
 }
@@ -681,7 +682,7 @@ pub fn nudge_if_loaded(place: &Place, session: &Session) -> Option<Nudge> {
     use Place::{OwnedElsewhere as O, Writable as W};
     let same_home = |home: &Path| home == session.home;
     let reached = match session.provider {
-        Provider::Claude => match place {
+        Provider::Claude | Provider::Antigravity => match place {
             W(Writable::ClaudePersonal { home }) | O(OwnedElsewhere::ClaudeAccountSynced { home }) => same_home(home),
             W(Writable::ClaudeProject { checkout }) => session.cwd.is_some_and(|cwd| cwd.starts_with(checkout)),
             W(Writable::PluginCache { home, loaded, .. }) => *loaded && same_home(home),
@@ -697,7 +698,7 @@ pub fn nudge_if_loaded(place: &Place, session: &Session) -> Option<Nudge> {
         },
         Provider::Cursor => matches!(place, W(Writable::CursorPersonal | Writable::CursorPlugin { .. } | Writable::Agents) | O(OwnedElsewhere::CursorBuiltin)),
     };
-    reached.then_some(if session.provider == Provider::Claude { Nudge::ReloadSkills } else { Nudge::NextStart })
+    reached.then_some(if session.provider.spec().harness { Nudge::ReloadSkills } else { Nudge::NextStart })
 }
 
 pub fn pulled_by_plugin_sync(share: &crate::sync::PluginShare, pulled: &[String]) -> Vec<Place> {
@@ -749,6 +750,10 @@ mod tests {
         }
     }
 
+    fn reader(account: &str) -> Reader {
+        Reader { provider: Provider::Claude, account: account.into() }
+    }
+
     fn fixture() -> Fixture {
         let temp = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(temp.path()).unwrap();
@@ -790,7 +795,7 @@ mod tests {
         skill(&home.join(".agents/skills/use-railway"), "use-railway");
         let places = Places {
             home: home.clone(),
-            claude_homes: vec![("claude".into(), claude), ("bloom".into(), bloom)],
+            claude_homes: vec![(reader("claude"), claude), (reader("bloom"), bloom)],
             codex_homes: vec![("codex".into(), home.join(".codex"))],
             cursor: Some("cursor".into()),
             projects: vec![CanonicalPath::new(root.join("app")).unwrap()],
@@ -898,7 +903,7 @@ mod tests {
         std::fs::create_dir_all(&work).unwrap();
         std::os::unix::fs::symlink(f.root.join("home/.claude/skills"), work.join("skills")).unwrap();
         std::os::unix::fs::symlink(f.root.join("home/.claude/skills/unslop"), f.root.join("home/.agents/skills/unslop")).unwrap();
-        f.places.claude_homes.push(("work".into(), work.clone()));
+        f.places.claude_homes.push((reader("work"), work.clone()));
         let listing = list(&f.places);
         let dirs: Vec<&str> = listing.copies.iter().map(|c| c.dir.as_str()).collect();
         let unique: std::collections::BTreeSet<&str> = dirs.iter().copied().collect();

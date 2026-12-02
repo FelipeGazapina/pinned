@@ -41,8 +41,7 @@ pub struct ModelChoice {
 pub fn provider_models(provider: Provider) -> Vec<ModelChoice> {
     match provider {
         Provider::Claude => claude_choices(&crate::claude_models::known()),
-        Provider::Codex => vec![],
-        Provider::Cursor => vec![],
+        Provider::Codex | Provider::Cursor | Provider::Antigravity => vec![],
     }
 }
 
@@ -291,6 +290,10 @@ fn model_json(model: &ModelChoice) -> Value {
 
 pub fn codex_constraints() -> Vec<String> {
     vec!["Any model id works. Pass it as target.model.".into()]
+}
+
+pub fn antigravity_constraints() -> Vec<String> {
+    vec!["With auto access a child edits files in its folder and the user answers for every command it runs. Give it full-access to run commands by itself.".into()]
 }
 
 pub fn cursor_constraints() -> Vec<String> {

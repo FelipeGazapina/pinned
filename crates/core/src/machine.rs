@@ -1,4 +1,4 @@
-use crate::accounts::{self, Account, Accounts, Auth, Provider};
+use crate::accounts::{self, Account, Accounts, Auth, Cli, Provider};
 use crate::agent::{role_env, role_of, session_of, AgentEvent, AgentStatus, LimitWindow, Message, ProjectTool, Role, Usage, BOX_ENV, CONNECTOR_ENV, ISSUE_ENV, PROJECT_ENV, ROLE_ENV, SLACK_CHANNEL_ENV, SLACK_THREAD_ENV, SOCK_ENV, TAB_ENV, TASK_ENV};
 use crate::team_call::TEAM_BOX_ENV;
 use crate::stats::{ThreadStats, Tally};
@@ -222,6 +222,16 @@ impl Launch {
         self.bins.get(&provider).cloned().unwrap_or_else(|| if cfg!(test) { Path::new("/nonexistent").join(bin) } else { bin.into() })
     }
 
+    /// How the provider's sessions, sign-in and headless runs start. Antigravity's go through
+    /// pinned, which speaks to the CLI for them.
+    pub fn cli(&self, provider: Provider) -> Cli {
+        let bin = self.bin(provider);
+        match provider {
+            Provider::Antigravity => Cli { program: self.exe.clone(), lead: vec![crate::antigravity::SUBCOMMAND.into(), bin.display().to_string()] },
+            Provider::Claude | Provider::Codex | Provider::Cursor => Cli::from(bin),
+        }
+    }
+
     /// The settings file every Claude Code session started with `env` loads. The global
     /// orchestrator's own: no Bash, and its file tools held to its folders. A worker's own: its
     /// Bash calls go to the worker guard first.
@@ -271,7 +281,9 @@ impl Launch {
     fn command(&self, program: Program, account: &Account, tab: &str, cwd: &Path, bypass: bool, args: Vec<String>, env: &[(String, String)], plugin_dirs: &[PathBuf], mcp: Option<&mcp::SessionFiles>, settings: Option<&mcp::SessionSettings>) -> CommandBuilder {
         let provider = account.provider;
         let spec = provider.spec();
-        let mut cmd = crate::process::pty_command(self.bin(provider));
+        let cli = self.cli(provider);
+        let mut cmd = crate::process::pty_command(cli.program);
+        cmd.args(cli.lead);
         match program {
             Program::Agent => {
                 if spec.harness {
@@ -328,7 +340,7 @@ impl Launch {
 /// is meant to have, so a nested Claude session is not mistaken for this one, a node started from
 /// inside a worker hands no role or project to its threads, a stale Go marker cannot make a login
 /// account report Go usage, and a built-in account never runs on another account's home.
-pub const INHERITED_SESSION_ENV: [&str; 27] = [
+pub const INHERITED_SESSION_ENV: [&str; 28] = [
     "CLAUDECODE",
     "CLAUDE_PID",
     "CLAUDE_EFFORT",
@@ -356,6 +368,7 @@ pub const INHERITED_SESSION_ENV: [&str; 27] = [
     TEAM_BOX_ENV,
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
+    crate::antigravity::HOME_ENV,
 ];
 
 /// Facts about the machine the node runs on rather than about a session: a box's sessions are
@@ -363,29 +376,37 @@ pub const INHERITED_SESSION_ENV: [&str; 27] = [
 /// as the node's own `1`.
 const MACHINE_FACTS: [&str; 2] = [BOX_ENV, TEAM_BOX_ENV];
 
-/// The environment a headless `claude -p` gets, and the variables it must drop before applying it.
-pub struct Headless<'a> {
-    pub env: &'a [(String, String)],
-    pub strip: &'a [&'a str],
+/// A headless `claude -p`, or another CLI that takes its command line: the environment it gets,
+/// and the variables it must drop before applying it.
+pub struct Headless {
+    pub cli: Cli,
+    pub env: Vec<(String, String)>,
+    pub strip: &'static [&'static str],
 }
 
-impl Headless<'_> {
-    /// What the headless `claude -p` starts with: its account's env and nothing a parent left.
+impl Headless {
+    /// What it starts with: its account's env and nothing a parent left.
     pub(crate) fn child_env(&self) -> ChildEnv<'_> {
-        ChildEnv::new(self.strip, self.env.to_vec())
+        ChildEnv::new(self.strip, self.env.clone())
     }
 
-    /// Runs `claude -p` with `args`, `prompt` on its stdin, and answers its stdout. Past `wait` it
-    /// kills claude, since a wedged one would hold the call forever.
-    pub fn run(&self, claude: &Path, cwd: &Path, path: Option<&str>, args: &[&str], prompt: &str, wait: Duration) -> Result<String, String> {
-        use std::io::{Read, Write};
-        let mut command = process::command(claude);
-        command.arg("-p").args(args).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    /// `-p` with `args`, in `cwd` and on the PATH `path`.
+    pub fn command(&self, cwd: &Path, path: Option<&str>, args: &[&str]) -> std::process::Command {
+        let mut command = self.cli.command();
+        command.arg("-p").args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         self.child_env().apply(&mut command);
         if let Some(path) = path {
             command.env("PATH", path);
         }
-        let mut child = command.spawn().map_err(|e| format!("couldn't run claude: {e}"))?;
+        command
+    }
+
+    /// Runs it with `args`, `prompt` on its stdin, and answers its stdout. Past `wait` it is
+    /// killed, since a wedged one would hold the call forever.
+    pub fn run(&self, cwd: &Path, path: Option<&str>, args: &[&str], prompt: &str, wait: Duration) -> Result<String, String> {
+        use std::io::{Read, Write};
+        let name = self.cli.name();
+        let mut child = self.command(cwd, path, args).stdin(Stdio::piped()).spawn().map_err(|e| format!("couldn't run {name}: {e}"))?;
         let mut stdin = child.stdin.take().expect("piped");
         let prompt = prompt.to_owned();
         std::thread::spawn(move || stdin.write_all(prompt.as_bytes()));
@@ -407,16 +428,16 @@ impl Headless<'_> {
                     let _ = child.kill();
                     let _ = child.wait();
                     // Not joined: a grandchild may still hold the pipes open.
-                    return Err("claude did not answer in time".into());
+                    return Err(format!("{name} did not answer in time"));
                 }
-                Err(e) => return Err(format!("couldn't run claude: {e}")),
+                Err(e) => return Err(format!("couldn't run {name}: {e}")),
             }
         };
         let stdout = stdout.join().unwrap_or_default();
         if !status.success() {
             let stderr = stderr.join().unwrap_or_default();
             let why = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
-            return Err(format!("claude: {why}"));
+            return Err(format!("{name}: {why}"));
         }
         Ok(stdout)
     }
@@ -1074,10 +1095,10 @@ impl Tab {
         self.bare && self.status.is_none() && self.session.as_ref().is_some_and(pty::Session::untouched)
     }
 
-    /// A submit waits for its turn, unless it is a local command the user sent to Claude Code that
+    /// A submit waits for its turn, unless it is a local command the user sent to the session that
     /// no hook answered within `IDLE_NOTICE_GRACE`, with no compaction running: no Stop hook would end it.
     fn submit_pending(&self) -> bool {
-        self.turn_pending.is_some_and(|at| !(self.typed_local() && self.account.provider == Provider::Claude && at.elapsed() >= IDLE_NOTICE_GRACE && !self.compacting()))
+        self.turn_pending.is_some_and(|at| !(self.typed_local() && self.account.provider.spec().harness && at.elapsed() >= IDLE_NOTICE_GRACE && !self.compacting()))
     }
 
     /// The pending submit is the user's local command: no submit went in after it.
@@ -1843,9 +1864,7 @@ impl Machine {
             Call::RegenerateTitle { tab, previous, thread } => {
                 let thread = if thread.is_empty() { titles::thread_text(&self.thread(&tab, 0)?.items) } else { thread };
                 let cwd = self.tab(&tab, |t| t.cwd.clone())?;
-                let env = self.headless_env(&tab)?;
-                let headless = Headless { env: &env, strip: self.headless_strip(&tab)? };
-                json(titles::regenerate(&self.launch.bin(Provider::Claude), &headless, &cwd, self.launch.path_env.as_deref(), &previous, &thread)?)
+                json(titles::regenerate(&self.headless(&tab)?, &cwd, self.launch.path_env.as_deref(), &previous, &thread)?)
             }
             Call::Favicon { tab } => json(favicon::of(&history::project_of(&self.tab(&tab, |t| t.cwd.clone())?))),
             Call::PrStatus { tab, pr } => json(workspace::pr_status(&self.tab(&tab, |t| t.cwd.clone())?, &pr, self.launch.path_env.as_deref())?),
@@ -1866,7 +1885,11 @@ impl Machine {
             Call::Commands { tab } => {
                 let (cwd, account) = self.tab(&tab, |t| (t.cwd.clone(), t.account.clone()))?;
                 let shared = self.shared_plugin_dirs(&account);
-                json(commands::list(&self.accounts.home(&account), &cwd, &shared))
+                let home = self.accounts.home(&account);
+                json(match account.provider {
+                    Provider::Antigravity => commands::with_builtin(crate::antigravity::COMMANDS, &home, &cwd, &shared),
+                    _ => commands::list(&home, &cwd, &shared),
+                })
             }
             Call::Files { tab } => json(files::list(&self.tab(&tab, |t| t.cwd.clone())?, self.launch.path_env.as_deref())),
             Call::Branches { tab } => json(branches::of(&self.tab(&tab, |t| t.cwd.clone())?, self.launch.path_env.as_deref())?),
@@ -1886,9 +1909,7 @@ impl Machine {
             }
             Call::Git { tab, step } => {
                 let cwd = self.idle_folder(&tab, "Run git")?;
-                let env = self.headless_env(&tab)?;
-                let headless = Headless { env: &env, strip: self.headless_strip(&tab)? };
-                json(branches::run_step(&cwd, &step, &self.launch.bin(Provider::Claude), &headless, self.launch.path_env.as_deref())?)
+                json(branches::run_step(&cwd, &step, &self.headless(&tab)?, self.launch.path_env.as_deref())?)
             }
             Call::SetWorkspace { tab, worktree, cols, rows } => json(self.set_workspace(&tab, worktree.as_deref(), cols, rows)?),
             Call::PullRequests { paths, state, involvement, query, filters, limit } => {
@@ -1897,7 +1918,7 @@ impl Machine {
             }
             Call::PullRequestStack { repo, number } => json(pulls::stack(&home(), self.launch.path_env.as_deref(), &repo, number)?),
             Call::TokenUsage { since } => {
-                let homes: Vec<PathBuf> = self.accounts.list().iter().filter(|a| a.provider == Provider::Claude).map(|a| self.accounts.home(a).join("projects")).collect();
+                let homes: Vec<PathBuf> = self.accounts.list().iter().filter(|a| a.provider.spec().harness).map(|a| self.accounts.home(a).join("projects")).collect();
                 json(usage::read(&homes, since, &usage::rates(self.rates_file.as_deref()), &usage::PriceBook::load(self.prices_file().as_deref())))
             }
             Call::SessionCosts { since } => json(self.session_costs.lock().unwrap().since(since)),
@@ -1927,9 +1948,7 @@ impl Machine {
             Call::PrReview { tab, pr, event, body, comments } => json(panel::pr_review(&self.tab(&tab, |t| t.cwd.clone())?, &pr, event, &body, &comments, self.launch.path_env.as_deref())?),
             Call::PrRerun { tab, check } => json(panel::pr_rerun(&self.tab(&tab, |t| t.cwd.clone())?, &check, self.launch.path_env.as_deref())?),
             Call::PrGuide { tab, pr, write } => {
-                let env = self.headless_env(&tab)?;
-                let headless = Headless { env: &env, strip: self.headless_strip(&tab)? };
-                json(panel::guide(&self.tab(&tab, |t| t.cwd.clone())?, &pr, write, &self.guides, &self.launch.bin(Provider::Claude), &headless, self.launch.path_env.as_deref())?)
+                json(panel::guide(&self.tab(&tab, |t| t.cwd.clone())?, &pr, write, &self.guides, &self.headless(&tab)?, self.launch.path_env.as_deref())?)
             }
             Call::PrChange { tab, pr, change } => json(panel::pr_change(&self.tab(&tab, |t| t.cwd.clone())?, &pr, &change, self.launch.path_env.as_deref())?),
             Call::PrCandidates { tab, pr, of } => json(panel::pr_candidates(&self.tab(&tab, |t| t.cwd.clone())?, &pr, of, self.launch.path_env.as_deref())?),
@@ -2291,11 +2310,14 @@ impl Machine {
         Ok(chosen.and_then(|id| self.accounts.get(&id)).unwrap_or_else(|| Account::builtin(Provider::Claude)))
     }
 
-    /// The env of a headless `claude -p` beside the tab: its account's, or the built-in one's
-    /// when the tab runs Codex.
-    fn headless_env(&self, tab: &str) -> Result<Vec<(String, String)>, String> {
+    /// The headless run beside the tab: on its account, or on the built-in Claude Code login when
+    /// its CLI takes another command line, as Codex does. A Go tab's drops a parent shell's
+    /// Anthropic key and provider flag.
+    fn headless(&self, tab: &str) -> Result<Headless, String> {
         let account = self.tab(tab, |t| t.account.clone())?;
-        Ok(self.accounts.env(&if account.provider == Provider::Claude { account } else { Account::builtin(Provider::Claude) }))
+        let account = if account.provider.spec().harness { account } else { Account::builtin(Provider::Claude) };
+        let strip: &'static [&'static str] = if account.auth == Auth::OpenCodeGo { &crate::opencode_go::STRIP_ENV } else { &[] };
+        Ok(Headless { cli: self.launch.cli(account.provider), env: self.accounts.env(&account), strip })
     }
 
     /// The env a tab's session runs with: its account's, then the tab's own.
@@ -2315,13 +2337,6 @@ impl Machine {
         }
         let strip: &'static [&'static str] = if account.auth == Auth::OpenCodeGo { &crate::opencode_go::STRIP_ENV } else { &[] };
         ChildEnv::new(strip, env)
-    }
-
-    /// What a headless call must strip before it applies `headless_env`. A Go tab must not keep a
-    /// parent shell's Anthropic key or provider flag.
-    fn headless_strip(&self, tab: &str) -> Result<&'static [&'static str], String> {
-        let account = self.tab(tab, |t| t.account.clone())?;
-        Ok(if account.auth == Auth::OpenCodeGo { &crate::opencode_go::STRIP_ENV } else { &[] })
     }
 
     /// The long-lived token `claude setup-token` prints for this machine's Claude account `id`,
@@ -2349,11 +2364,12 @@ impl Machine {
     fn view_account(&self, account: Account) -> accounts::View {
         let status = self.status(&account);
         let mut view = accounts::View::new(account, status);
-        if view.account.provider == Provider::Claude && view.account.auth != Auth::OpenCodeGo {
-            view.models = self.claude_models();
-        } else if view.account.provider == Provider::Claude {
-            view.models = self.go_models();
-        }
+        view.models = match view.account.provider {
+            Provider::Claude if view.account.auth == Auth::OpenCodeGo => self.go_models(),
+            Provider::Claude => self.claude_models(),
+            Provider::Antigravity => crate::antigravity::saved_models(&self.accounts.home(&view.account)),
+            Provider::Codex | Provider::Cursor => vec![],
+        };
         if let Some((limit, true)) = self.standing(&view.account) {
             (view.limited, view.limit_reason, view.limit_resume_at) = (true, Some(limit.reason), limit.resume_at);
         }
@@ -2432,7 +2448,7 @@ impl Machine {
 
     /// Asks the account's CLI now, and keeps the answer for the report.
     fn status(&self, account: &Account) -> accounts::Status {
-        let status = self.accounts.status(account, &self.launch.bin(account.provider), self.launch.path_env.as_deref());
+        let status = self.accounts.status(account, &self.launch.cli(account.provider), self.launch.path_env.as_deref());
         self.statuses.put(&account.id, status.clone());
         status
     }
@@ -2476,7 +2492,7 @@ impl Machine {
     }
 
     fn ask_status(&self, account: &Account, ticket: u64) {
-        let status = self.accounts.status(account, &self.launch.bin(account.provider), self.launch.path_env.as_deref());
+        let status = self.accounts.status(account, &self.launch.cli(account.provider), self.launch.path_env.as_deref());
         self.statuses.finish(&account.id, ticket, status);
     }
 
@@ -2515,7 +2531,7 @@ impl Machine {
     pub fn open_run(&self, run: &RunSpec) -> Result<TabId, String> {
         let cwd = self.find_folder(&run.folder, run.repo.as_deref(), run.token.as_deref())?;
         let account = self.account_for(run.account.as_deref(), &cwd)?;
-        // The prompt reports through pinned's hooks and commands, which only reach Claude Code.
+        // The prompt reports through pinned's hooks and commands, which reach no Codex or Cursor session.
         if !account.provider.spec().harness {
             return Err(format!("account {} runs {}, which can't run a connector's session", account.id, account.provider.spec().name));
         }
@@ -2775,11 +2791,11 @@ impl Machine {
             return self.tab(tab, |t| t.cwd.display().to_string());
         }
         let idle = |t: &Tab| !replace && (t.session.is_some() || t.starting) && t.launch.is_empty();
-        // A fresh Claude Code or OpenCode Go session, other than the global orchestrator's, starts on
+        // A fresh session that takes Claude Code's flags, other than the global orchestrator's, starts on
         // its project's default model and effort when it names neither. The tastes are read outside
         // the tabs lock, once, for those defaults and for the orchestrators' prompts below.
         let starting = self.tab(tab, |t| {
-            let fresh = t.program == Program::Agent && t.account.provider == Provider::Claude && !global::is_global(&t.env) && !t.launch.iter().any(|a| a == "--resume");
+            let fresh = t.program == Program::Agent && t.account.provider.spec().harness && !global::is_global(&t.env) && !t.launch.iter().any(|a| a == "--resume");
             (!idle(t)).then(|| (fresh.then(|| (t.account.clone(), t.cwd.clone())), global::is_global(&t.env) || role_of(&t.env).is_some_and(|(role, _)| role == Role::Orchestrator)))
         })?;
         let Some((fresh, orchestrates)) = starting else {
@@ -2814,7 +2830,7 @@ impl Machine {
             t.bare = t.claude_session.as_deref().is_some_and(|session| args == crate::delegate::resume_args(t.account.provider, session));
             // Every start of a read-only worker refuses its tools, whatever path asked for it. A
             // role's own --disallowedTools comes after this.
-            if t.read_only && t.account.provider == Provider::Claude {
+            if t.read_only && t.account.provider.spec().harness {
                 crate::delegate::keep_read_only(&mut args);
             }
             if let Some((model, effort)) = defaults.as_ref().filter(|_| !args.iter().any(|a| a == "--resume")) {
@@ -2854,7 +2870,7 @@ impl Machine {
             let scoped = tastes.as_ref().filter(|_| role == Role::Orchestrator).map(|t| t.resolve(&captain_scope(&cwd)));
             let manage_only = scoped.as_ref().is_some_and(|t| t.manage_only);
             let mut refused = role.disallowed_tools().to_vec();
-            if manage_only && account.provider == Provider::Claude {
+            if manage_only && account.provider.spec().harness {
                 refused.extend(crate::agent::MANAGE_ONLY_TOOLS);
             }
             if !refused.is_empty() {
@@ -3269,15 +3285,15 @@ impl Machine {
             // cut off before waits for the user, as it did while the session ran.
             t.launch = crate::delegate::resume_args(t.account.provider, &saved.session);
             // A resume starts in the default mode and at the default effort, and this session may have left both.
-            let claude = t.account.provider == Provider::Claude;
-            let mode = t.permission_mode.clone().filter(|mode| claude && t.mode_live && !t.bypass && !t.permission_unknown && matches!(mode.as_str(), "acceptEdits" | "auto" | "dontAsk" | "plan"));
+            let harness = t.account.provider.spec().harness;
+            let mode = t.permission_mode.clone().filter(|mode| harness && t.mode_live && !t.bypass && !t.permission_unknown && matches!(mode.as_str(), "acceptEdits" | "auto" | "dontAsk" | "plan"));
             // A read-only worker resumes with the same tools refused as when it started.
             if t.read_only && mode.as_deref() == Some(crate::delegate::READ_ONLY_MODE) {
                 t.launch.extend(crate::delegate::claude_read_only_args());
             } else {
                 t.launch.extend(mode.into_iter().flat_map(|mode| ["--permission-mode".to_owned(), mode]));
             }
-            t.launch.extend(t.effort.clone().filter(|_| claude).into_iter().flat_map(|effort| ["--effort".to_owned(), effort]));
+            t.launch.extend(t.effort.clone().filter(|_| harness).into_iter().flat_map(|effort| ["--effort".to_owned(), effort]));
             (t.asleep, t.mcp, t.own_settings, t.started) = (true, None, None, None);
             // The screen moves on before the tab is let go: the exit of the session dropped below
             // reaches no one, and a start that follows counts from here, so its output is its own.
@@ -3327,7 +3343,7 @@ impl Machine {
             if !held {
                 return;
             }
-            // The screen lock is taken alone, with the tabs lock let go. Only Claude Code's screens are read.
+            // The screen lock is taken alone, with the tabs lock let go.
             let blocked = machine.blocker(&tab).is_some();
             let since = *clear_since.get_or_insert_with(Instant::now);
             if blocked {
@@ -3550,7 +3566,7 @@ impl Machine {
             return Ok(id);
         }
         let account = self.account_for(None, &project)?;
-        // Its tools and its workers' reports reach it through pinned's MCP server and hooks, which only Claude Code loads.
+        // Its tools and its workers' reports reach it through pinned's MCP server and hooks, and its role through a flag, which Codex and Cursor lack.
         if !account.provider.spec().harness {
             return Err(format!("account {} runs {}, which can't be a project's orchestrator", account.id, account.provider.spec().name));
         }
@@ -3569,7 +3585,8 @@ impl Machine {
             return Ok(id);
         }
         let account = self.account_for(None, &folder)?;
-        if !account.provider.spec().harness {
+        // Its settings hold its file tools to its folders. Antigravity reads some files without asking them.
+        if account.provider != Provider::Claude {
             return Err(format!("account {} runs {}, which can't be the global orchestrator", account.id, account.provider.spec().name));
         }
         let id = self.add_tab(folder, account, vec![], global::env(), false, None);
@@ -3589,7 +3606,7 @@ impl Machine {
             }
         };
         let account = self.account_for(None, &cwd)?;
-        // The taste tools reach it through pinned's MCP server, which only Claude Code loads.
+        // Its first prompt and the taste tools are for a session that takes Claude Code's flags.
         if !account.provider.spec().harness {
             return Err(format!("account {} runs {}, which can't adjust the way of working", account.id, account.provider.spec().name));
         }
@@ -5061,7 +5078,7 @@ impl Machine {
                 seen.insert(key.clone()).then(|| sync::Checkout {
                     project: sync::Project { key, name, repo },
                     history: self.history_dir.as_ref().map(|dir| history::file_for(dir, &path)),
-                    claude_home: (account.provider == Provider::Claude).then(|| self.accounts.home(&account)),
+                    claude_home: account.provider.spec().harness.then(|| self.accounts.home(&account)),
                     path,
                 })
             })
@@ -5105,7 +5122,8 @@ impl Machine {
         let config = self.sync_file.as_ref().and_then(|file| file.parent()).map(Path::to_path_buf);
         let accounts = self.accounts.list();
         let inside = |path: &Path| !test_binary() || config.as_ref().is_some_and(|c| path.starts_with(c));
-        let homes = |provider| accounts.iter().filter(|a| a.provider == provider).map(|a| (a.id.clone(), self.accounts.home(a))).filter(|(_, home)| inside(home)).collect();
+        let homes = |provider| accounts.iter().filter(move |a| a.provider == provider).map(|a| (a.id.clone(), self.accounts.home(a))).filter(|(_, home)| inside(home));
+        let readers = |provider| homes(provider).map(move |(account, home)| (skills::Reader { provider, account }, home));
         let mut projects: Vec<PathBuf> = projects::recent(&self.projects.lock().unwrap()).into_iter().map(|p| p.path.clone()).collect();
         projects.extend(self.tabs.lock().unwrap().values().map(|t| t.cwd.clone()));
         let mut projects: Vec<skills::CanonicalPath> = projects.iter().filter_map(|p| skills::CanonicalPath::new(p).ok()).collect();
@@ -5114,8 +5132,8 @@ impl Machine {
         let home = if test_binary() { config.clone().unwrap_or_default().join("home") } else { home() };
         skills::Places {
             home,
-            claude_homes: homes(Provider::Claude),
-            codex_homes: homes(Provider::Codex),
+            claude_homes: readers(Provider::Claude).chain(readers(Provider::Antigravity)).collect(),
+            codex_homes: homes(Provider::Codex).collect(),
             cursor: accounts.iter().find(|a| a.provider == Provider::Cursor).map(|a| a.id.clone()),
             projects,
             synced_plugins: config.as_ref().map(|c| c.join("synced-plugins")),
@@ -5226,7 +5244,10 @@ impl Machine {
         let repo = git_remote(&history::project_of(cwd)).and_then(|remote| repo_key(&remote));
         let taken: Vec<String> = match account.provider {
             Provider::Claude => mcp::servers(&self.accounts.home(account), Some(cwd)).into_iter().map(|s| s.name).collect(),
-            _ => mcp::codex_servers(&std::fs::read_to_string(self.accounts.home(account).join("config.toml")).unwrap_or_default()),
+            // A session of pinned's own loads no server by itself but the project's, which
+            // `antigravity::kit` drops for one of these with its name.
+            Provider::Antigravity => vec![],
+            Provider::Codex | Provider::Cursor => mcp::codex_servers(&std::fs::read_to_string(self.accounts.home(account).join("config.toml")).unwrap_or_default()),
         };
         match mcp::SessionFiles::write(&mcp::for_session(&loads, repo.as_deref(), &taken)) {
             Ok(files) => files,
@@ -5379,10 +5400,11 @@ impl Machine {
 
     /// The menu or dialog the tab's screen shows, if any. The screen lock is taken alone, after the
     /// tabs lock is let go, as the reader thread takes it.
-    /// Only Claude Code's screens are known: another provider's tab is never held back.
+    /// Only Claude Code's screens, and Antigravity's drawn like them, are known: another
+    /// provider's tab is never held back.
     fn blocker(&self, tab: &str) -> Option<Blocker> {
-        let (screen, claude) = self.tab(tab, |t| (t.screen.clone(), t.account.provider == Provider::Claude)).ok()?;
-        if !claude {
+        let (screen, harness) = self.tab(tab, |t| (t.screen.clone(), t.account.provider.spec().harness)).ok()?;
+        if !harness {
             return None;
         }
         let blocker = screen.lock().unwrap().blocker();
@@ -5937,7 +5959,7 @@ impl Machine {
         } else {
             limits.admit(&account, request.target.model.as_deref(), request.target.effort.as_deref(), &self.claude_models())?
         };
-        if provider == Provider::Claude {
+        if provider.spec().harness {
             self.require_priced(&limits, request.target.model.as_deref())?;
         }
         let (budget_ms, limit_ms) = crate::delegate::run_limits(request.budget_ms, request.limit_ms, limits.time_limit_ms())?;
@@ -6589,12 +6611,12 @@ impl Machine {
     }
 
     /// The model and the effort a new session in `folder` on `account` starts on when its start
-    /// names neither: its project's default model, when the account is a Claude Code login or an
-    /// OpenCode Go key that lists it and is the provider the default names, and its project's
+    /// names neither: its project's default model, when the account's sessions take Claude Code's
+    /// flags and it lists the model and is the provider the default names, and its project's
     /// default effort. A Codex or Cursor account gets neither. Never asks a CLI whether it is
     /// signed in.
     fn session_defaults(&self, tastes: &Tastes, account: &Account, folder: &Path) -> (Option<String>, Option<String>) {
-        if account.provider != Provider::Claude {
+        if !account.provider.spec().harness {
             return (None, None);
         }
         let taste = tastes.resolve(&captain_scope(&history::project_of(folder)));
@@ -6620,6 +6642,7 @@ impl Machine {
         if !bin.is_file() {
             return Err(format!("{} is not installed on this machine", account.provider.spec().name));
         }
+        let cli = self.launch.cli(account.provider);
         if !self.status(&account).signed_in {
             return Err(format!("account {} is not signed in on this machine", account.id));
         }
@@ -6630,13 +6653,13 @@ impl Machine {
         // A worker with no model named or inherited is a new session: it starts on the project's
         // default, and every check below sees that model.
         let model = match model {
-            None if account.provider == Provider::Claude => self.session_defaults(&self.tastes(), &account, &cwd).0,
+            None if account.provider.spec().harness => self.session_defaults(&self.tastes(), &account, &cwd).0,
             model => model,
         };
         let (account, mut model, moved) = self.route_around_limits(account, model, &limits, &cwd, request.target.effort.as_deref())?;
         let mut effort = limits.admit(&account, model.as_deref(), request.target.effort.as_deref(), &self.claude_models())?;
-        // Only a Claude thread is metered; a Cursor or Codex child is held by its time limit.
-        if account.provider == Provider::Claude {
+        // Only a thread with a transcript is metered; a Cursor or Codex child is held by its time limit.
+        if account.provider.spec().harness {
             self.require_priced(&limits, model.as_deref())?;
         }
         let (budget_ms, limit_ms) = crate::delegate::run_limits(request.budget_ms, request.limit_ms, limits.time_limit_ms())?;
@@ -6691,11 +6714,12 @@ impl Machine {
             effort = None;
         }
         self.ensure_parent(parent_tab.as_deref(), Some(&task.id))?;
-        // A child called from a tab is a worker thread under it. Claude Code runs in that thread's
-        // own session; Cursor and Codex report no turns to pinned, so they run headless and the
-        // thread shows their steps. A child for a tab on another machine is a thread here.
+        // A child called from a tab is a worker thread under it. Claude Code and Antigravity run in
+        // that thread's own session; Cursor and Codex report no turns to pinned, so they run
+        // headless and the thread shows their steps. A child for a tab on another machine is a
+        // thread here.
         let from = parent_tab.clone().or_else(|| origin.as_ref().map(crate::delegate::Origin::parent_key));
-        let runs_in_thread = from.is_some() && account.provider == Provider::Claude;
+        let runs_in_thread = from.is_some() && account.provider.spec().harness;
         if isolated {
             match self.new_worktree(&cwd) {
                 Ok(dir) => {
@@ -6723,7 +6747,7 @@ impl Machine {
             self.watch_thread(child, account.clone());
         }
         let mcp = self.session_mcp(&account, &cwd);
-        let argv = driver_args(
+        let argv = [cli.lead, driver_args(
             account.provider,
             &SpawnSpec {
                 task: &brief,
@@ -6737,14 +6761,15 @@ impl Machine {
                 task_id: &task.id,
                 reminders: self.launch.reminders,
             },
-        );
+        )]
+        .concat();
         let claude_memory = account.provider != Provider::Claude || self.tastes().resolve(&captain_scope(&history::project_of(&cwd))).worker_claude_memory;
         let child = self.delegate_env(&account, &task.id, claude_memory);
         let id = task.id.clone();
         let me = self.me.clone();
         let path_env = self.launch.path_env.clone();
         let pid = match spawn(
-            ChildSpec { bin: &bin, argv: &argv, cwd: &cwd, env: &child.set, path: self.launch.path_env.as_deref(), strip: child.strip },
+            ChildSpec { bin: &cli.program, argv: &argv, cwd: &cwd, env: &child.set, path: self.launch.path_env.as_deref(), strip: child.strip },
             move |event| {
                 // The child's MCP config lives as long as its output does, which ends with it.
                 let _ = &mcp;
@@ -6768,7 +6793,7 @@ impl Machine {
         self.delegates.started_json(&task.id).map(|value| value.to_string())
     }
 
-    /// Opens the worker thread a delegated Claude Code child runs in: a Worker tab under `from`,
+    /// Opens the worker thread a delegated Claude Code or Antigravity child runs in: a Worker tab under `from`,
     /// on `account` with the task's model, effort and access, started on the brief. The task ends
     /// with the thread's first finished turn.
     fn run_in_thread(&self, child: ThreadChild, account: Account, effort: Option<&str>, access: crate::delegate::Access, brief: &str) -> Result<String, String> {
@@ -7082,7 +7107,7 @@ impl Machine {
             }
             let failed = matches!(info.state, crate::delegate::WorkState::Failed | crate::delegate::WorkState::Cancelled);
             // A read-only child's conversation resumes read-only, as `open_delegated` opens it.
-            let read_only = info.access == crate::delegate::Access::ReadOnly && info.provider == Provider::Claude;
+            let read_only = info.access == crate::delegate::Access::ReadOnly && info.provider.spec().harness;
             let mut launch = info.conversation.as_deref().map(|id| crate::delegate::resume_args(info.provider, id)).unwrap_or_default();
             if read_only && !launch.is_empty() {
                 launch.extend(crate::delegate::claude_read_only_args());
@@ -7259,6 +7284,7 @@ impl Machine {
                 }
                 (crate::delegate::cursor_models(&list), constraints)
             }
+            Provider::Antigravity => (crate::delegate::claude_choices(&crate::antigravity::saved_models(&self.accounts.home(account))), crate::delegate::antigravity_constraints()),
         }
     }
 
@@ -7428,11 +7454,11 @@ impl Machine {
         let account = self.accounts.get(&info.account).ok_or_else(|| format!("no account {} on this machine", info.account))?;
         let bypass = info.access == Access::Full;
         let mut launch = crate::delegate::resume_args(info.provider, &info.conversation);
-        let read_only = info.access == Access::ReadOnly && info.provider == Provider::Claude;
+        let read_only = info.access == Access::ReadOnly && info.provider.spec().harness;
         if read_only {
             launch.extend(crate::delegate::claude_read_only_args());
         }
-        let session = (info.provider == Provider::Claude).then(|| info.conversation.clone());
+        let session = info.provider.spec().harness.then(|| info.conversation.clone());
         let id = self.add_tab(info.cwd.clone(), account, launch, vec![], bypass, session);
         let _ = self.tab(&id, |t| t.spawned_by = Some(tab.to_owned()));
         if read_only {
@@ -8241,12 +8267,20 @@ fn refusal(marks: &[&str]) -> Option<String> {
     (!marks.is_empty()).then(|| format!("pinned tests refuse to run in a real home: found {}; run them with a temporary HOME and without these variables", marks.join(", ")))
 }
 
-/// One share per Claude home of `accounts`, pulled into `config`: the built-in account's is the
+/// One share per home of `accounts` laid out as Claude Code's, pulled into `config`: the built-in account's is the
 /// one its sessions run on, an exported home when the node keeps one. `inside` keeps only the
 /// homes inside `config`.
 fn plugin_shares(accounts: &Accounts, config: &Path, inside: bool) -> Vec<sync::PluginShare> {
     let dir = config.join("synced-plugins");
-    let mut homes: Vec<PathBuf> = accounts.list().iter().filter(|account| account.provider == Provider::Claude).map(|account| accounts.home(account)).collect();
+    let mut homes: Vec<PathBuf> = accounts
+        .list()
+        .iter()
+        .filter(|account| account.provider.spec().harness)
+        .map(|account| (account.provider, accounts.home(account)))
+        // Antigravity's home comes with its first sign-in.
+        .filter(|(provider, home)| *provider != Provider::Antigravity || home.is_dir())
+        .map(|(_, home)| home)
+        .collect();
     homes.sort();
     homes.dedup();
     if inside {
@@ -11016,7 +11050,7 @@ pub(crate) mod tests {
     }
 
     /// Every variable that names who or what a session is, as a parent could leave it.
-    pub(crate) const SESSION_NAMES: [&str; 27] = [
+    pub(crate) const SESSION_NAMES: [&str; 28] = [
         "PINNED_ROLE",
         "PINNED_PROJECT",
         "PINNED_TAB",
@@ -11033,6 +11067,7 @@ pub(crate) mod tests {
         "PINNED_OPENCODE_GO_KEY",
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
+        "PINNED_ANTIGRAVITY_HOME",
         "CLAUDECODE",
         "CLAUDE_PID",
         "CLAUDE_EFFORT",
@@ -11122,9 +11157,8 @@ pub(crate) mod tests {
     fn a_title_run_starts_only_with_what_its_kind_sets() {
         let dir = tempfile::tempdir().unwrap();
         let bin = env_recorder(dir.path(), "claude");
-        let env = [("PINNED_ACCOUNT".to_owned(), "claude".to_owned())];
-        let headless = Headless { env: &env, strip: &[] };
-        let _ = parent::with(every_session_variable(), || crate::titles::regenerate(&bin, &headless, dir.path(), None, "", "a thread"));
+        let headless = Headless { cli: bin.clone().into(), env: vec![("PINNED_ACCOUNT".into(), "claude".into())], strip: &[] };
+        let _ = parent::with(every_session_variable(), || crate::titles::regenerate(&headless, dir.path(), None, "", "a thread"));
         assert_spawned_with_only(&bin, &[("PINNED_ACCOUNT", "claude")]);
     }
 
@@ -11137,11 +11171,10 @@ pub(crate) mod tests {
         let view = r#"{"number":1,"title":"t","body":"","baseRefName":"main","headRefOid":"abc","reviews":[]}"#;
         std::fs::write(&gh, format!("#!/bin/sh\ncase \"$2\" in view) echo '{view}';; *) echo 'diff';; esac\n")).unwrap();
         std::fs::set_permissions(&gh, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        let env = [("PINNED_ACCOUNT".to_owned(), "claude".to_owned())];
-        let headless = Headless { env: &env, strip: &[] };
+        let headless = Headless { cli: bin.clone().into(), env: vec![("PINNED_ACCOUNT".into(), "claude".into())], strip: &[] };
         let path = dir.path().display().to_string();
         let store = dir.path().join("guides");
-        parent::with(every_session_variable(), || crate::panel::guide(dir.path(), "https://github.com/acme/app/pull/1", true, &store, &bin, &headless, Some(&path))).unwrap();
+        parent::with(every_session_variable(), || crate::panel::guide(dir.path(), "https://github.com/acme/app/pull/1", true, &store, &headless, Some(&path))).unwrap();
         assert_spawned_with_only(&bin, &[("PINNED_ACCOUNT", "claude")]);
     }
 
@@ -11154,9 +11187,8 @@ pub(crate) mod tests {
         git(&repo, &["init", "-q", "-b", "main"]);
         std::fs::write(repo.join("a.txt"), "a\n").unwrap();
         let bin = env_recorder(dir.path(), "claude");
-        let env = [("PINNED_ACCOUNT".to_owned(), "claude".to_owned())];
-        let headless = Headless { env: &env, strip: &[] };
-        parent::with(every_session_variable(), || crate::branches::run_step(&repo, &crate::branches::GitStep::Message { files: vec![] }, &bin, &headless, None)).unwrap();
+        let headless = Headless { cli: bin.clone().into(), env: vec![("PINNED_ACCOUNT".into(), "claude".into())], strip: &[] };
+        parent::with(every_session_variable(), || crate::branches::run_step(&repo, &crate::branches::GitStep::Message { files: vec![] }, &headless, None)).unwrap();
         assert_spawned_with_only(&bin, &[("PINNED_ACCOUNT", "claude")]);
     }
 
@@ -11166,7 +11198,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bin = env_recorder(dir.path(), "claude");
         let accounts = Accounts::load(None, "/Users/ana".into());
-        parent::with(every_session_variable(), || accounts.status(&Account::builtin(Provider::Claude), &bin, None));
+        parent::with(every_session_variable(), || accounts.status(&Account::builtin(Provider::Claude), &bin.clone().into(), None));
         assert_spawned_with_only(&bin, &[("PINNED_ACCOUNT", "claude")]);
     }
 
@@ -11291,9 +11323,7 @@ pub(crate) mod tests {
     fn a_headless_claude_beside_a_tab_starts_only_with_its_accounts_env() {
         let m = machine();
         let tab = m.add_tab("/repo".into(), Account::builtin(Provider::Codex), vec![], role_env(Role::Worker, Path::new("/repo")), false, None);
-        let env = m.headless_env(&tab).unwrap();
-        let headless = Headless { env: &env, strip: m.headless_strip(&tab).unwrap() };
-        assert_starts_with_only(&headless.child_env(), &[("PINNED_ACCOUNT", "claude")]);
+        assert_starts_with_only(&m.headless(&tab).unwrap().child_env(), &[("PINNED_ACCOUNT", "claude")]);
     }
 
     #[test]
@@ -12103,6 +12133,73 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A machine with the project `app` on the Antigravity account `google`, which is signed in and
+    /// was offered two models. Returns the machine, its folder and the pinned its sessions run through.
+    #[cfg(unix)]
+    fn antigravity_machine(name: &str) -> (Arc<Machine>, PathBuf, PathBuf) {
+        let dir = temp(name);
+        let (app, agy, pinned) = (dir.join("app"), dir.join("agy"), dir.join("pinned"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(&agy, "").unwrap();
+        std::fs::write(
+            &pinned,
+            "#!/bin/sh\n[ \"$1\" = antigravity ] || exit 9\ncase \"$3\" in\n--status) echo '{\"loggedIn\":true}'; exit;;\n-p) echo \"{\\\"title\\\":\\\"as $PINNED_ACCOUNT\\\"}\"; exit;;\nesac\nprintf '%s\\0' \"$PINNED_ANTIGRAVITY_HOME\" \"$@\" > \"$0.tmp.$PINNED_TAB\" && mv \"$0.tmp.$PINNED_TAB\" \"$0.$PINNED_TAB\"\nexec sleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&pinned, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let m = Machine::new(Launch { exe: pinned.clone(), bins: BTreeMap::from([(Provider::Antigravity, agy)]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        m.call(Call::AddAccount { provider: Provider::Antigravity, name: "Google".into(), auth: None, key: None }).unwrap();
+        let model = |slug: &str, efforts: &[&str]| json!({ "slug": slug, "name": slug, "efforts": efforts, "context": 1_048_576, "cost": crate::delegate::cost_of(slug) });
+        let models = json!([model("gemini-3.1-pro", &["low", "high"]), model("gemini-3.8-flash", &["low", "medium", "high"])]);
+        std::fs::write(dir.join("config/accounts/google/models.json"), models.to_string()).unwrap();
+        let path = m.open_project(app).display().to_string();
+        m.call(Call::SetProjectAccount { path, account: Some("google".into()) }).unwrap();
+        (m, dir, pinned)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_antigravity_session_its_sign_in_and_its_workers_run_through_pinned() {
+        let (m, dir, pinned) = antigravity_machine("antigravity-sessions");
+        let (home, agy, app) = (dir.join("config/accounts/google").display().to_string(), dir.join("agy").display().to_string(), dir.join("app").display().to_string());
+        let captain = m.open_orchestrator(&app).unwrap();
+        m.start_claude(&captain, 80, 24).unwrap();
+        let args = started(&pinned, &captain);
+        assert_eq!(args[..7], [home.as_str(), "antigravity", agy.as_str(), "--settings", "s", "--plugin-dir", "p"]);
+        assert!(args.iter().any(|a| a == "--append-system-prompt"), "the Captain knows its role: {args:?}");
+
+        let target = json!({ "providerInstanceId": "google", "model": "gemini-3.8-flash", "options": { "effort": "low" } });
+        let worker = delegate_task(&m, &captain, json!({ "title": "Fix the form", "task": "Fix the form.", "mode": "async", "runtimeMode": "auto", "target": target }));
+        let tab = m.tabs.lock().unwrap().iter().find(|(_, t)| t.task.is_some()).map(|(id, _)| id.clone()).expect("a worker thread");
+        let args = started(&pinned, &tab);
+        let has = |pair: &[&str]| args.windows(pair.len()).any(|w| w == pair);
+        assert!(has(&["--model", "gemini-3.8-flash"]) && has(&["--effort", "low"]) && has(&["--permission-mode", "auto", "Fix the form\n\nFix the form."]), "{worker} {args:?}");
+
+        let sign_in = m.sign_in("google").unwrap();
+        assert_eq!(started(&pinned, &sign_in), [home.as_str(), "antigravity", agy.as_str(), "--login"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_antigravity_account_has_its_own_models_commands_and_titles() {
+        let (m, dir, _) = antigravity_machine("antigravity-account");
+        let listed = m.call(Call::ListAccounts).unwrap();
+        let google = listed.as_array().unwrap().iter().find(|a| a["id"] == "google").unwrap();
+        assert_eq!((google["signed_in"].clone(), google["models"][0]["slug"].clone(), google["models"][1]["slug"].clone()), (json!(true), json!("gemini-3.1-pro"), json!("gemini-3.8-flash")));
+
+        let tab = m.open_tab(Some(dir.join("app").display().to_string()), false).unwrap();
+        let offered = serde_json::from_str::<Value>(&m.capabilities(Some(&tab), None, "google").unwrap()).unwrap();
+        let google = provider(&offered, "google");
+        assert_eq!((google["driverKind"].clone(), google["canRunChildTask"].clone(), google["models"][1]["options"][0]["values"].clone()), (json!("antigravity"), json!(true), json!(["low", "medium", "high"])));
+
+        let commands = m.call(Call::Commands { tab: tab.clone() }).unwrap();
+        let names: Vec<&str> = commands.as_array().unwrap().iter().filter(|c| c["source"] == "builtin").map(|c| c["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["clear", "compact", "effort", "exit", "model", "plan", "reload-skills", "rename"]);
+        assert_eq!(m.call(Call::RegenerateTitle { tab, previous: String::new(), thread: "USER: hi".into() }), Ok(json!("as google")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     #[cfg(unix)]
     fn a_headless_claude_that_does_not_answer_in_time_is_killed() {
@@ -12111,7 +12208,7 @@ pub(crate) mod tests {
         std::fs::write(&claude, "#!/bin/sh\nexec sleep 30\n").unwrap();
         std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let started = Instant::now();
-        let answer = Headless { env: &[], strip: &[] }.run(&claude, &root, None, &[], "hi", Duration::from_millis(300));
+        let answer = Headless { cli: claude.into(), env: vec![], strip: &[] }.run(&root, None, &[], "hi", Duration::from_millis(300));
         assert_eq!(answer, Err("claude did not answer in time".into()));
         assert!(started.elapsed() < Duration::from_secs(10), "the call came back without waiting for claude");
         let _ = std::fs::remove_dir_all(root);
@@ -12143,7 +12240,7 @@ pub(crate) mod tests {
         assert_eq!(m.call(Call::AddAccount { provider: Provider::Codex, name: "work".into(), auth: None, key: None }), Err("an account work already exists".into()));
         let (listed, firsts) = without_models(m.call(Call::ListAccounts).unwrap());
         let fable = Some(json!("claude-fable-5-2"));
-        assert_eq!(firsts, [fable.clone(), None, None, fable]);
+        assert_eq!(firsts, [fable.clone(), None, None, None, fable]);
         assert_eq!(
             Ok::<_, String>(listed),
             Ok(json!([
@@ -12158,6 +12255,10 @@ pub(crate) mod tests {
                 {
                     "id": "cursor", "provider": "cursor", "name": "Cursor", "auth": "login", "provider_name": "Cursor", "builtin": true,
                     "signed_in": true, "email": "ana@acme.dev", "org": null, "plan": null,
+                },
+                {
+                    "id": "antigravity", "provider": "antigravity", "name": "Antigravity", "auth": "login", "provider_name": "Antigravity", "builtin": true,
+                    "signed_in": false, "email": null, "org": null, "plan": null,
                 },
                 work,
             ]))
@@ -13143,7 +13244,7 @@ exec sleep 30
                 role: None,
             });
             let started = match provider {
-                Provider::Claude | Provider::Cursor => json!({"type":"system","subtype":"init","session_id":session}).to_string(),
+                Provider::Claude | Provider::Cursor | Provider::Antigravity => json!({"type":"system","subtype":"init","session_id":session}).to_string(),
                 Provider::Codex => json!({"type":"thread.started","thread_id":session}).to_string(),
             };
             m.delegates.apply(&task.id, crate::delegate::ChildEvent::Line(started), None);

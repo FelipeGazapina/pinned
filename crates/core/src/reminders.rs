@@ -360,7 +360,7 @@ fn delegation_tools() -> Vec<Value> {
                                 ],
                             },
                             "providerInstanceId": { "type": "string", "description": "An account id from orchestrator_capabilities." },
-                            "driverKind": { "type": "string", "description": "claude, codex, or cursor. When providerInstanceId is omitted, this is that provider's builtin account." },
+                            "driverKind": { "type": "string", "description": "claude, codex, cursor or antigravity. When providerInstanceId is omitted, this is that provider's builtin account." },
                             "model": { "type": "string", "description": "A model id that account lists. Omit it on the same provider to keep this session's model. Omit it on a different provider to use that provider's default." },
                             "options": {
                                 "description": "Model options. An object with effort or reasoning_effort, or an array of {id, value}. Pass one effort, not both.",

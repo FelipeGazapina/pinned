@@ -2,7 +2,6 @@ use crate::history;
 use crate::workspace::{run, Failure};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 /// A folder's branches and where its own stands, for the composer's branch picker and Git action.
 #[derive(Serialize, Debug, PartialEq, schemars::JsonSchema)]
@@ -191,8 +190,8 @@ pub enum GitStep {
 }
 
 /// Runs `step` in `cwd`: what it answers is the commit message, the pull request's URL, or `null`.
-/// `claude` is the binary that writes a commit message.
-pub fn run_step(cwd: &Path, step: &GitStep, claude: &Path, headless: &crate::machine::Headless<'_>, path: Option<&str>) -> Result<Option<String>, String> {
+/// `headless` writes a commit message.
+pub fn run_step(cwd: &Path, step: &GitStep, headless: &crate::machine::Headless, path: Option<&str>) -> Result<Option<String>, String> {
     let git = |args: &[&str]| run(cwd, path, "git", args).map_err(said);
     let stage = |files: &[String]| -> Result<(), String> {
         if files.iter().any(|f| f.starts_with('-')) {
@@ -209,13 +208,7 @@ pub fn run_step(cwd: &Path, step: &GitStep, claude: &Path, headless: &crate::mac
             let mut diff = git(&["diff", "--cached"])?;
             diff.truncate((0..=diff.len().min(20_000)).rev().find(|i| diff.is_char_boundary(*i)).unwrap_or(0));
             let ask = format!("Write the git commit message for the change below. Answer with the message alone: an imperative subject of at most 72 characters, then a blank line and a short body only if it helps.\n\n{stat}\n{diff}");
-            let mut command = crate::process::command(claude);
-            command.args(["-p", "--model", "haiku", &ask]).current_dir(cwd).stdin(Stdio::null());
-            headless.child_env().apply(&mut command);
-            if let Some(path) = path {
-                command.env("PATH", path);
-            }
-            let written = command.output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()).filter(|m| !m.is_empty());
+            let written = headless.command(cwd, path, &["--model", "haiku", &ask]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()).filter(|m| !m.is_empty());
             let count = stat.lines().count().saturating_sub(1).max(1);
             Ok(Some(written.unwrap_or_else(|| format!("Update {count} file{}", if count == 1 { "" } else { "s" }))))
         }
@@ -251,10 +244,9 @@ fn said(e: Failure) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Stdio;
-
+    
     fn git(dir: &Path, args: &[&str]) {
-        let ok = crate::process::command("git").args(["-c", "user.email=a@b", "-c", "user.name=a"]).args(args).current_dir(dir).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().success();
+        let ok = crate::process::command("git").args(["-c", "user.email=a@b", "-c", "user.name=a"]).args(args).current_dir(dir).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().unwrap().success();
         assert!(ok, "git {args:?}");
     }
 
@@ -345,7 +337,9 @@ mod tests {
         git(dir.path(), &["init", "-q", "--bare", "-b", "main", remote.to_str().unwrap()]);
         let repo = dir.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
-        run_step(&repo, &GitStep::Init, Path::new("/bin/false"), &crate::machine::Headless { env: &[], strip: &[] }, None).unwrap();
+        let writes = |cli: &Path| crate::machine::Headless { cli: cli.to_owned().into(), env: vec![], strip: &[] };
+        let nothing = writes(Path::new("/bin/false"));
+        run_step(&repo, &GitStep::Init, &nothing, None).unwrap();
         git(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
         git(&repo, &["remote", "add", "origin", remote.to_str().unwrap()]);
         git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
@@ -356,17 +350,18 @@ mod tests {
         let claude = dir.path().join("claude");
         std::fs::write(&claude, "#!/bin/sh\necho 'Add the a file'\n").unwrap();
         std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let claude = writes(&claude);
         let files = vec!["a.txt".to_owned()];
-        let message = run_step(&repo, &GitStep::Message { files: files.clone() }, &claude, &crate::machine::Headless { env: &[], strip: &[] }, None).unwrap().unwrap();
+        let message = run_step(&repo, &GitStep::Message { files: files.clone() }, &claude, None).unwrap().unwrap();
         assert_eq!(message, "Add the a file");
-        assert_eq!(run_step(&repo, &GitStep::Message { files: vec![] }, Path::new("/bin/false"), &crate::machine::Headless { env: &[], strip: &[] }, None).unwrap().unwrap(), "Update 2 files", "with no claude");
+        assert_eq!(run_step(&repo, &GitStep::Message { files: vec![] }, &nothing, None).unwrap().unwrap(), "Update 2 files", "with no claude");
         git(&repo, &["reset", "-q"]);
-        run_step(&repo, &GitStep::Commit { message, files }, &claude, &crate::machine::Headless { env: &[], strip: &[] }, None).unwrap();
+        run_step(&repo, &GitStep::Commit { message, files }, &claude, None).unwrap();
         let b = of(&repo, None).unwrap();
         assert_eq!((b.changed, b.remote, b.detached), (vec!["b.txt".to_owned()], true, false), "b stayed out of the commit");
-        run_step(&repo, &GitStep::Push, &claude, &crate::machine::Headless { env: &[], strip: &[] }, None).unwrap();
+        run_step(&repo, &GitStep::Push, &claude, None).unwrap();
         let b = of(&repo, None).unwrap();
         assert_eq!((b.upstream.as_deref(), b.ahead), (Some("origin/main"), 0));
-        assert!(run_step(&repo, &GitStep::Commit { message: "x".into(), files: vec!["--all".into()] }, &claude, &crate::machine::Headless { env: &[], strip: &[] }, None).is_err());
+        assert!(run_step(&repo, &GitStep::Commit { message: "x".into(), files: vec!["--all".into()] }, &claude, None).is_err());
     }
 }

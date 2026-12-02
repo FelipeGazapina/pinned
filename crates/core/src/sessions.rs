@@ -52,7 +52,7 @@ impl Saved {
     pub fn reopen(&self, now: u64, provider: crate::accounts::Provider) -> (Vec<String>, Option<u64>) {
         let mut args = crate::delegate::resume_args(provider, &self.session);
         // A read-only worker resumes with the same tools refused as when it started.
-        if self.read_only && provider == crate::accounts::Provider::Claude {
+        if self.read_only && provider.spec().harness {
             args.extend(crate::delegate::claude_read_only_args());
         }
         let waiting = self.resume_at.filter(|&at| self.interrupted && at > now);

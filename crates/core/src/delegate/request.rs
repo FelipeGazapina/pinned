@@ -182,7 +182,8 @@ fn driver_provider(kind: &str) -> Result<Provider, String> {
         "claude" => Ok(Provider::Claude),
         "codex" => Ok(Provider::Codex),
         "cursor" => Ok(Provider::Cursor),
-        other => Err(format!("driverKind must be claude, codex, or cursor, not {other:?}")),
+        "antigravity" => Ok(Provider::Antigravity),
+        other => Err(format!("driverKind must be claude, codex, cursor or antigravity, not {other:?}")),
     }
 }
 
