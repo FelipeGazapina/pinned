@@ -280,7 +280,7 @@ fn short(s: &str) -> String {
 // A small shell lexer. It splits a line into simple commands with quote-aware words, and never
 // fails: what it can't follow it keeps as text, so the checks still see the words.
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Word {
     text: String,
     /// Byte offset of the first `$`, command substitution or brace expansion: the word names a path
@@ -292,13 +292,13 @@ struct Word {
     fetch: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct Redir {
     write: bool,
     target: Word,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 struct Segment {
     id: usize,
     words: Vec<Word>,
@@ -343,9 +343,23 @@ impl WordBuilder {
     }
 }
 
+/// What a `'` is in arithmetic and between the double quotes of a `"${...}"`, where shells disagree.
+#[derive(Clone, Copy, PartialEq)]
+enum Apostrophe {
+    /// bash 3.2, as a Mac has it.
+    Quotes,
+    /// Later ones.
+    QuotesInPattern,
+    /// zsh.
+    Plain,
+}
+
 struct Lexer<'h> {
     c: Vec<char>,
     i: usize,
+    /// Where the text that is read ends.
+    stop: usize,
+    apostrophe: Apostrophe,
     home: &'h str,
     claude_home: Option<&'h str>,
     out: Vec<Segment>,
@@ -394,7 +408,7 @@ impl Cases {
                 self.begin();
             }
             _ => {
-                let on = |before: &str| BEFORE_COMMANDS.contains(&word) || matches!((before, word), ("time", "-p") | ("function" | "coproc", _));
+                let on = |before: &str| BEFORE_KEYWORDS.contains(&word) || matches!((before, word), ("time", "-p") | ("function" | "coproc", _));
                 self.before = before.filter(|before| on(before)).map(|_| word.to_owned());
             }
         }
@@ -414,10 +428,17 @@ fn blank(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\r')
 }
 
-fn lex(src: &str, home: &str, claude_home: Option<&str>) -> Vec<Segment> {
-    let mut lx = Lexer::new(src, home, claude_home, 0);
-    lx.list(0, false);
-    lx.out
+/// The commands of a line as each shell reads it, once where they agree.
+fn readings(src: &str, home: &str, claude_home: Option<&str>) -> Vec<Vec<Segment>> {
+    let mut readings = vec![];
+    for apostrophe in [Apostrophe::Quotes, Apostrophe::QuotesInPattern, Apostrophe::Plain] {
+        let mut lx = Lexer::new(src, home, claude_home, 0, apostrophe);
+        lx.list(0, false);
+        if !readings.contains(&lx.out) {
+            readings.push(lx.out);
+        }
+    }
+    readings
 }
 
 fn is_fetch(seg: &Segment) -> bool {
@@ -425,8 +446,9 @@ fn is_fetch(seg: &Segment) -> bool {
 }
 
 impl<'h> Lexer<'h> {
-    fn new(src: &str, home: &'h str, claude_home: Option<&'h str>, next_id: usize) -> Self {
-        Lexer { c: src.chars().collect(), i: 0, home, claude_home, out: vec![], next_id, pending: vec![], not_arithmetic: HashSet::new(), fetches: 0 }
+    fn new(src: &str, home: &'h str, claude_home: Option<&'h str>, next_id: usize, apostrophe: Apostrophe) -> Self {
+        let c: Vec<char> = src.chars().collect();
+        Lexer { stop: c.len(), c, i: 0, apostrophe, home, claude_home, out: vec![], next_id, pending: vec![], not_arithmetic: HashSet::new(), fetches: 0 }
     }
 
     /// The value of a variable the lexer knows: `HOME`, and `CLAUDE_CONFIG_DIR` when the session's
@@ -440,16 +462,16 @@ impl<'h> Lexer<'h> {
     }
 
     fn peek(&self) -> Option<char> {
-        self.c.get(self.i).copied()
+        self.at(0)
     }
 
     fn at(&self, k: usize) -> Option<char> {
-        self.c.get(self.i + k).copied()
+        self.c[..self.stop].get(self.i + k).copied()
     }
 
     /// The source from `start` up to here.
     fn text(&self, start: usize) -> String {
-        self.c[start..self.i.min(self.c.len())].iter().collect()
+        self.c[start..self.i.min(self.stop)].iter().collect()
     }
 
     fn fresh(&mut self, depth: usize, piped: bool) -> Segment {
@@ -482,6 +504,7 @@ impl<'h> Lexer<'h> {
             let Some(ch) = self.peek() else { break };
             match ch {
                 '\n' if cases.head == Head::In => {}
+                '(' if self.i > 0 && self.c[self.i - 1] == '=' && cur.words.last().is_some_and(|w| is_assign(&w.text)) => cases.before = None,
                 ';' | '\n' | '&' | '|' | '(' | ')' => cases.begin(),
                 '<' | '>' => cases.before = None,
                 _ => {}
@@ -523,7 +546,7 @@ impl<'h> Lexer<'h> {
                     }
                     self.end(&mut cur, d, !or);
                 }
-                '(' if self.at(1) == Some('(') && self.arithmetic(&mut WordBuilder::default(), d, 2, '(', "))") => {}
+                '(' if self.at(1) == Some('(') && (self.i == 0 || self.c[self.i - 1] != '=') && self.arithmetic(&mut WordBuilder::default(), d, 2, '(', "))") => {}
                 '(' => {
                     self.i += 1;
                     self.end(&mut cur, d, false);
@@ -565,29 +588,28 @@ impl<'h> Lexer<'h> {
     /// The bodies of the here-documents the line just ended opened.
     fn heredocs(&mut self, d: usize) {
         for p in std::mem::take(&mut self.pending) {
-            let mut body = String::new();
-            while self.i < self.c.len() {
+            let begin = self.i.min(self.stop);
+            let mut end = begin;
+            while self.i < self.stop {
                 let start = self.i;
                 while self.peek().is_some_and(|c| c != '\n') {
                     self.i += 1;
                 }
-                let line: String = self.c[start..self.i].iter().collect();
+                let line = self.text(start);
                 self.i += 1;
                 let cmp = if p.strip_tabs { line.trim_start_matches('\t') } else { line.as_str() };
                 if cmp == p.delim {
                     break;
                 }
-                body.push_str(&line);
-                body.push('\n');
+                end = self.i.min(self.stop);
             }
+            let body: String = self.c[begin..end].iter().collect();
             if !p.quoted {
                 // An unquoted body runs its `$(...)` and backticks, and nothing else of it.
-                let mut sub = Lexer::new(&body, self.home, self.claude_home, self.next_id);
-                let mut w = WordBuilder::default();
-                sub.dq(&mut w, d + 1, false);
-                self.next_id = sub.next_id;
-                self.fetches += sub.fetches;
-                self.out.append(&mut sub.out);
+                let after = (std::mem::replace(&mut self.i, begin), std::mem::replace(&mut self.stop, end));
+                self.dq(&mut WordBuilder::default(), d + 1, false);
+                (self.i, self.stop) = after;
+                self.pending.clear();
             }
             if let Some(seg) = self.out.iter_mut().rev().find(|s| s.id == p.id) {
                 seg.heredoc.push(body);
@@ -688,7 +710,10 @@ impl<'h> Lexer<'h> {
     /// Whether they fetch from the network.
     fn sub(&mut self, d: usize) -> bool {
         let before = self.fetches;
+        // A line that ends in here is not the one before the bodies of the here-documents outside.
+        let outside = std::mem::take(&mut self.pending);
         self.list(d, true);
+        self.pending.splice(0..0, outside);
         self.fetches > before
     }
 
@@ -762,13 +787,13 @@ impl<'h> Lexer<'h> {
 
     /// Whether the `{` at `self.i` opens a brace expansion such as `{a,b}` or `{1..3}`.
     fn brace_expansion(&self) -> bool {
-        let mut k = self.i + 1;
+        let mut k = 1;
         let mut list = false;
-        while let Some(&c) = self.c.get(k) {
+        while let Some(c) = self.at(k) {
             match c {
                 '}' => return list,
                 ',' => list = true,
-                '.' if self.c.get(k + 1) == Some(&'.') => list = true,
+                '.' if self.at(k + 1) == Some('.') => list = true,
                 c if blank(c) || matches!(c, '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')' | '{') => return false,
                 _ => {}
             }
@@ -814,14 +839,26 @@ impl<'h> Lexer<'h> {
             return false;
         }
         self.i += skip;
-        let mut opened = vec![];
+        // zsh takes no `)` inside a subscript.
+        let subscripted = self.apostrophe == Apostrophe::Plain && open == '(';
+        let (mut opened, mut subscripts) = (vec![], 0);
         while let Some(c) = self.peek() {
             match c {
                 '$' => self.dollar(w, d, true),
                 '`' => self.backtick(w, d),
                 '\\' => self.i += 2,
+                '"' => {
+                    self.i += 1;
+                    self.dq(w, d, true);
+                }
+                '\'' if self.apostrophe != Apostrophe::Plain => self.quoted(),
+                ']' if subscripted && subscripts == 0 => break,
+                '[' | ']' if subscripted => {
+                    subscripts = if c == '[' { subscripts + 1 } else { subscripts - 1 };
+                    self.i += 1;
+                }
                 _ if close.starts_with(c) && opened.is_empty() => {
-                    if !close.chars().enumerate().all(|(k, c)| self.at(k) == Some(c)) {
+                    if subscripts > 0 || !close.chars().enumerate().all(|(k, c)| self.at(k) == Some(c)) {
                         break;
                     }
                     self.i += close.len();
@@ -846,14 +883,27 @@ impl<'h> Lexer<'h> {
         false
     }
 
+    /// Passes over the `'...'` at `self.i`.
+    fn quoted(&mut self) {
+        self.i += 1;
+        while self.peek().is_some_and(|c| c != '\'') {
+            self.i += 1;
+        }
+        self.i += 1;
+    }
+
     /// The rest of a `${...}`, which runs the commands of its substitutions.
     fn parameter(&mut self, w: &mut WordBuilder, d: usize, in_dq: bool) {
         let start = self.i;
         let mut inner = WordBuilder::default();
-        let mut operator = None;
+        let (mut subscripts, mut operator) = (0, None);
         while let Some(c) = self.peek().filter(|c| *c != '}') {
-            if self.i > start && operator.is_none() && ":-+=?#%/^,@".contains(c) {
-                operator = Some(c);
+            match c {
+                _ if operator.is_some() => {}
+                '[' => subscripts += 1,
+                ']' if subscripts > 0 => subscripts -= 1,
+                _ if subscripts == 0 && self.i > start && ":-+=?#%/^,@".contains(c) => operator = Some(c),
+                _ => {}
             }
             match c {
                 '$' => self.dollar(&mut inner, d, in_dq),
@@ -863,14 +913,8 @@ impl<'h> Lexer<'h> {
                     self.i += 1;
                     self.dq(&mut inner, d, true);
                 }
-                // Inside double quotes a single one quotes in a pattern alone.
-                '\'' if !in_dq || operator.is_some_and(|c| "#%/^,".contains(c)) => {
-                    self.i += 1;
-                    while self.peek().is_some_and(|c| c != '\'') {
-                        self.i += 1;
-                    }
-                    self.i += 1;
-                }
+                '\'' if !in_dq || self.apostrophe == Apostrophe::Quotes => self.quoted(),
+                '\'' if self.apostrophe == Apostrophe::QuotesInPattern && operator.is_some_and(|c| "#%/^,".contains(c)) => self.quoted(),
                 _ => self.i += 1,
             }
         }
@@ -1015,7 +1059,7 @@ impl<'h> Lexer<'h> {
                 c => inner.push(c),
             }
         }
-        let mut sub = Lexer::new(&inner, self.home, self.claude_home, self.next_id);
+        let mut sub = Lexer::new(&inner, self.home, self.claude_home, self.next_id, self.apostrophe);
         sub.list(d + 1, false);
         self.next_id = sub.next_id;
         w.word.fetch |= sub.fetches > 0;
@@ -1031,8 +1075,8 @@ impl<'h> Lexer<'h> {
 
 const KEYWORDS: &[&str] = &["if", "then", "else", "elif", "fi", "while", "until", "do", "done", "for", "case", "esac", "select", "function", "time", "!", "{", "}", "[[", "coproc"];
 
-/// Keywords a command follows, which may start with another keyword.
-const BEFORE_COMMANDS: &[&str] = &["if", "then", "else", "elif", "while", "until", "do", "!", "{", "}", "time", "function", "coproc"];
+/// Keywords that another keyword may follow.
+const BEFORE_KEYWORDS: &[&str] = &["if", "then", "else", "elif", "fi", "while", "until", "do", "done", "esac", "!", "{", "}", "time", "function", "coproc"];
 
 /// Programs that run the rest of their line as a command. Every later word is a candidate command.
 const WRAPPERS: &[&str] = &[
@@ -1046,7 +1090,8 @@ const RUNNERS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "p
 
 fn is_assign(t: &str) -> bool {
     let Some((name, _)) = t.split_once('=') else { return false };
-    let mut chars = name.strip_suffix('+').unwrap_or(name).chars();
+    let name = name.strip_suffix('+').unwrap_or(name);
+    let mut chars = name.split_once('[').filter(|_| name.ends_with(']')).map_or(name, |(array, _)| array).chars();
     chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
@@ -1164,6 +1209,9 @@ impl Cmd {
 fn starts(words: &[Word]) -> Vec<usize> {
     let options_of_time = |i: usize| i > 0 && words[i - 1].text == "time" && words[i].text.starts_with('-');
     let Some(first) = (0..words.len()).find(|&i| !(is_assign(&words[i].text) || KEYWORDS.contains(&words[i].text.as_str()) || options_of_time(i))) else { return vec![] };
+    if let Some(body) = words.iter().position(|w| w.text == "{").filter(|&at| at > first && words[..first].iter().any(|w| w.text == "function")) {
+        return starts(&words[body + 1..]).into_iter().map(|at| body + 1 + at).collect();
+    }
     let looks_up = program(&words[first]) == "command" && words[first + 1..].iter().take_while(|w| w.text.starts_with('-')).any(|w| w.text.contains(['v', 'V']));
     let named = words[..first].iter().any(|w| matches!(w.text.as_str(), "function" | "coproc"));
     let wrapper = named || (WRAPPERS.contains(&program(&words[first])) && !looks_up);
@@ -1181,7 +1229,7 @@ fn commands(words: &[Word]) -> Vec<Cmd> {
 /// before its program, and without. `$HOME` reads as `~`, and quotes and redirections are left out.
 pub(crate) fn command_lines(line: &str) -> Vec<String> {
     let text = |words: &[Word]| words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
-    lex(line, "~", None).iter().flat_map(|segment| std::iter::once(0).chain(starts(&segment.words)).map(|at| text(&segment.words[at..])).collect::<Vec<_>>()).collect()
+    readings(line, "~", None).iter().flatten().flat_map(|segment| std::iter::once(0).chain(starts(&segment.words)).map(|at| text(&segment.words[at..])).collect::<Vec<_>>()).collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1338,15 +1386,16 @@ impl<'c, 'a> Scan<'c, 'a> {
         }
         self.production(line);
         let claude_home = self.ctx.claude_home.map(|c| c.to_string_lossy().into_owned());
-        let segs = lex(line, &self.home(), claude_home.as_deref());
-        let mut frames = vec![Frame { cwd, fetched: false }];
-        for seg in &segs {
-            while frames.len() <= seg.depth {
-                let last = frames.last().map(|f| Frame { cwd: f.cwd.clone(), fetched: false });
-                frames.extend(last);
+        for segs in readings(line, &self.home(), claude_home.as_deref()) {
+            let mut frames = vec![Frame { cwd: cwd.clone(), fetched: false }];
+            for seg in &segs {
+                while frames.len() <= seg.depth {
+                    let last = frames.last().map(|f| Frame { cwd: f.cwd.clone(), fetched: false });
+                    frames.extend(last);
+                }
+                frames.truncate(seg.depth + 1);
+                self.segment(seg, &mut frames, nest);
             }
-            frames.truncate(seg.depth + 1);
-            self.segment(seg, &mut frames, nest);
         }
     }
 
@@ -2083,6 +2132,12 @@ mod tests {
             ("out=$(case $1 in up) git push -f;; esac)", Some(ForcePush)),
             ("n=$((1 << 2))\ngit push -f", Some(ForcePush)),
             ("function up { git push -f; }", Some(ForcePush)),
+            ("function usage { echo usage: git push -f; }; usage", None),
+            ("title=\"${title//'/}\"; git push -f", Some(ForcePush)),
+            ("printf '%s\\n' \"${a[@]//'\"'/}\"; git push -f", Some(ForcePush)),
+            ("(( ok['))'] )); git push -f; echo ''", Some(ForcePush)),
+            ("cat =(((git push -f) ))", Some(ForcePush)),
+            ("cat <<A <<B; git push -f\nno end", Some(ForcePush)),
         ]);
     }
 

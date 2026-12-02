@@ -509,12 +509,22 @@ mod tests {
             "echo \"$(echo case $a in)\"; git push; echo \"\"",
             "function publish { git push; }",
             "coproc up { git push; }",
+            "echo \"${x//'/}\"; git push",
+            "echo \"${x%'}\"; git push; echo \"it's\"",
+            "echo \"${a[@]//'\"'/}\"; git push",
+            "echo \"${a[0+1]%'\"'}\"; git push; echo",
+            "((m[\"))\"])); git push; echo \"\"",
+            "echo \"$(case $a in a) if b; then c; fi esac)\"; git push; echo \"\"",
+            "echo \"$(a=(case b in); echo)\"; git push; echo \"\"",
+            "cat <<E \"$(true\n)\"; git push\nit's\nE",
+            "cat <<E\n$(git push)\nE",
+            "a[1]=x git push",
         ] {
             for rule in ["Bash(git push:*)", "Bash(git push *)"] {
                 assert!(refused(rule, command), "{rule} {command}");
             }
         }
-        for command in ["command -v git push", "echo $((git push))", "git pull", "git commit -m 'then; git push'", "git pushy", "echo \"a; git push\"", "cat <<'EOF'\ngit push\nEOF"] {
+        for command in ["command -v git push", "echo $((git push))", "git pull", "git commit -m 'then; git push'", "git pushy", "echo \"a; git push\"", "cat <<'EOF'\ngit push\nEOF", "function usage { echo git push; }"] {
             assert!(!refused("Bash(git push:*)", command), "{command}");
         }
         assert!(refused("Bash(git push)", "git push 2>/dev/null"));

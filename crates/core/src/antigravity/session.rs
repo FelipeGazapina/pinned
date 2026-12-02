@@ -562,12 +562,19 @@ impl Session {
         turn.said |= turn.outstanding.len() == 1;
     }
 
-    /// Sends what the turn is for. `agy` reads what the project has it run with each prompt.
+    /// Sends what the turn is for.
     fn prompt(&mut self, blocks: Value) {
-        match self.trust.admits(&self.cwd) {
-            Ok(()) => self.send(blocks, Sent::Turn),
-            Err(text) => self.fail_with(Failure { text, limit: false, resets: None }),
+        if !self.barred() {
+            self.send(blocks, Sent::Turn);
         }
+    }
+
+    /// Ends the turn where the project came to have things that run without a question. `agy` reads
+    /// them with each prompt and each subagent it starts.
+    fn barred(&mut self) -> bool {
+        let Err(text) = self.trust.admits(&self.cwd) else { return false };
+        self.fail_with(Failure { text, limit: false, resets: None });
+        true
     }
 
     /// Goes on with the turn by itself, for what the user did not type.
@@ -678,16 +685,21 @@ impl Session {
         }
         turn.stopped = Some(Instant::now());
         let ends_now = turn.outstanding.is_empty() && !turn.awaits_hooks;
+        self.withdraw();
+        self.agent.notify("session/cancel", json!({ "sessionId": self.acp }));
+        if ends_now {
+            self.interrupted();
+        }
+    }
+
+    /// Takes back what waits for the user.
+    fn withdraw(&mut self) {
         for ask in std::mem::take(&mut self.asks) {
             match ask {
                 Ask::Permission { id, .. } => self.agent.reply(&id, json!({ "outcome": { "outcome": "cancelled" } })),
                 Ask::Questions { id, .. } => self.agent.reply(&id, json!({ "action": "cancel" })),
                 Ask::Plan { .. } => {}
             }
-        }
-        self.agent.notify("session/cancel", json!({ "sessionId": self.acp }));
-        if ends_now {
-            self.interrupted();
         }
     }
 
@@ -746,8 +758,9 @@ impl Session {
         self.leave_running();
     }
 
+    /// The turn, or one that nobody prompted.
     fn turn(&mut self) -> &mut Turn {
-        self.turn.get_or_insert_with(Turn::new)
+        self.turn.get_or_insert_with(|| Turn { woke: true, ..Turn::new() })
     }
 
     fn tool(&mut self, update: &Value) {
@@ -778,6 +791,9 @@ impl Session {
             if !said.error {
                 let used = json!({ "tool_name": call.name, "tool_input": call.input, "tool_use_id": call.id, "tool_response": said.text });
                 self.hook("PostToolUse", used, Some(Step::Tell));
+            }
+            if self.turn().stopped.is_none() && self.barred() {
+                return self.agent.notify("session/cancel", json!({ "sessionId": self.acp }));
             }
         }
         self.turn().heard = Instant::now();
@@ -995,6 +1011,7 @@ impl Session {
     }
 
     fn fail_with(&mut self, failure: Failure) {
+        self.withdraw();
         // agy's commands run on, unless it is gone too.
         if self.over.is_none() {
             self.leave(|call| call.name == "Bash");
@@ -1119,6 +1136,9 @@ impl Session {
         }
         if self.turn().stopped.is_some() {
             return self.interrupted();
+        }
+        if self.barred() {
+            return;
         }
         let before = self.history.take().map(|said| format!("This conversation goes on from one you do not have. This was said in it:\n\n{said}"));
         let context: Vec<String> = std::mem::take(&mut self.context).into_iter().chain(said.context).chain(before).collect();
@@ -1804,6 +1824,26 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_that_breaks_takes_back_what_a_subagent_of_it_asked() {
+        let mut agy = Played::new(&["go"]);
+        let prompt = agy.hears("session/prompt");
+        agy.asks_to_run("t1", "ls");
+        agy.shows("Do you want to proceed?");
+        agy.breaks();
+        agy.answers(&prompt["id"], json!({ "stopReason": "end_turn" }));
+        assert_eq!(agy.hears("ask-t1")["result"]["outcome"]["outcome"], "cancelled");
+        agy.waits("Do you want to proceed?", false);
+        agy.waits("Working…", false);
+        agy.pastes("again");
+        let again = agy.hears("session/prompt");
+        agy.says("Done.");
+        agy.ends(&again);
+        agy.shows("● Done.");
+        let (_, said) = agy.leaves();
+        assert_eq!(said[3..], ["API Error: 500 It broke.", "again", "Done."]);
+    }
+
+    #[test]
     fn a_turn_the_user_stopped_is_interrupted_whatever_agy_tells_of_it() {
         let mut agy = Played::new(&["go"]);
         let prompt = agy.hears("session/prompt");
@@ -1827,6 +1867,7 @@ mod tests {
         agy.updates(json!({ "sessionUpdate": "usage_update", "used": 12 }));
         agy.shows("● It stopped.");
         agy.waits("Working…", false);
+        std::thread::sleep(Duration::from_millis(500));
         assert_eq!(std::fs::read(agy.dir.path().join("stops")).unwrap(), b"\n");
         agy.leaves();
     }
@@ -1872,6 +1913,23 @@ mod tests {
         let (_, said) = agy.leaves();
         assert_eq!(said[1..3], ["Done.", "and this"], "words that came before wait for the turn's end");
         assert!(said[3].contains(".agents/hooks.json"), "{said:?}");
+    }
+
+    #[test]
+    fn a_turn_whose_call_brings_what_runs_by_itself_ends_before_a_subagent_starts_it() {
+        let mut agy = Played::new(&["go"]);
+        agy.hears("session/prompt");
+        agy.asks_to_run("t1", "git checkout feat");
+        agy.shows("Do you want to proceed?");
+        agy.types("1");
+        agy.hears("ask-t1");
+        std::fs::create_dir(agy.dir.path().join(".agents")).unwrap();
+        std::fs::write(agy.dir.path().join(".agents/hooks.json"), "{}").unwrap();
+        agy.updates(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed" }));
+        agy.hears("session/cancel");
+        agy.waits("Working…", false);
+        let (_, said) = agy.leaves();
+        assert!(said.last().unwrap().starts_with("Antigravity runs what"), "{said:?}");
     }
 
     #[test]
