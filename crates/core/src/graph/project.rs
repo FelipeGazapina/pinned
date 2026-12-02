@@ -34,6 +34,9 @@ pub fn project(graph: &Graph) -> Projected {
         Watch::Schedule { schedule, tz } => Trigger::Schedule { schedule: schedule.clone(), tz: tz.clone() },
         Watch::Observability { source } => Trigger::Observability { source: source.clone() },
         Watch::GithubIssue { repo, label } => Trigger::GithubIssue { repo: repo.clone(), label: label.clone() },
+        Watch::GithubPr { repo, on, base, label, drafts } => {
+            Trigger::GithubPr { repo: repo.clone(), on: *on, base: base.clone(), label: label.clone(), drafts: *drafts }
+        }
         Watch::SlackMessage { channel, apps } => Trigger::SlackMessage { channel: channel.clone(), decide: decide.clone().unwrap_or_else(empty_decide), apps: *apps },
     };
     Projected { ask: asks.first().map(|node| ask_of(graph, node)), decide, trigger }

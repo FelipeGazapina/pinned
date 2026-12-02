@@ -16,6 +16,9 @@ pub const POSTHOG_ERROR: &str = "a PostHog error";
 /// The source of a GitHub issue's text, which a GitHub issue run is triggered by.
 pub const GITHUB_ISSUE: &str = "a GitHub issue";
 
+/// The source of a GitHub pull request's text, which a GitHub PR run is triggered by.
+pub const GITHUB_PR: &str = "a GitHub pull request";
+
 /// What a reader may take for a line break though `str::lines` keeps it inside a line: a lone
 /// carriage return, the Unicode line and paragraph separators, next line, vertical tab, form feed.
 const BREAKS: [char; 6] = ['\r', '\u{2028}', '\u{2029}', '\u{85}', '\u{0B}', '\u{0C}'];
