@@ -6,8 +6,9 @@ use super::menu::Pick;
 use super::screen::{Line, Screen, DIM, ERROR};
 use super::session::{Event, ESC_WAIT, TICK};
 use super::tty;
-use crate::{first_run, mcp};
-use serde_json::Value;
+use crate::{first_run, fsx, mcp};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 
@@ -19,11 +20,55 @@ pub struct Trust {
     pub servers: Vec<String>,
 }
 
+/// The user's word on the MCP servers of projects, by project and name. It holds for a server as it
+/// was when they gave it.
+const SERVERS: &str = "mcp-servers.json";
+
+/// The MCP servers a trusted project lists.
+#[derive(Default)]
+struct Servers {
+    project: String,
+    /// Approved here, or in Claude Code.
+    approved: Vec<String>,
+    /// Those with no word on them, each with a digest of what it is.
+    new: Vec<(String, String)>,
+}
+
+impl Servers {
+    fn read(home: &Path, cwd: &Path) -> Servers {
+        let project = mcp::main_checkout(cwd).unwrap_or_else(|| cwd.to_owned()).display().to_string();
+        let (listed, words) = (json(&cwd.join(".mcp.json")), json(&home.join(SERVERS)));
+        let mut servers = Servers { approved: mcp::carried_approvals(cwd), project, ..Servers::default() };
+        for (name, server) in listed["mcpServers"].as_object().into_iter().flatten() {
+            let digest: String = Sha256::digest(server.to_string()).iter().map(|b| format!("{b:02x}")).collect();
+            let word = &words[&servers.project][name];
+            match word["approved"].as_bool().filter(|_| word["server"] == digest.as_str()) {
+                _ if servers.approved.contains(name) => {}
+                Some(true) => servers.approved.push(name.clone()),
+                Some(false) => {}
+                None => servers.new.push((name.clone(), digest)),
+            }
+        }
+        servers
+    }
+
+    /// Keeps the user's word on the new ones, and returns all that are approved now.
+    fn decide(mut self, home: &Path, approved: bool) -> (Vec<String>, Result<(), String>) {
+        let file = home.join(SERVERS);
+        let mut words = Some(json(&file)).filter(Value::is_object).unwrap_or_else(|| json!({}));
+        for (name, digest) in self.new {
+            words[&self.project][&name] = json!({ "server": digest, "approved": approved });
+            self.approved.extend(approved.then_some(name));
+        }
+        (self.approved, fsx::replace(&file, words.to_string().as_bytes(), None, None))
+    }
+}
+
 impl Trust {
-    /// What the user settled before, in this account for the folder and in any for its servers.
+    /// What the user settled before.
     pub fn read(home: &Path, cwd: &Path) -> Trust {
         let folder = first_run::trusted(&config(home), cwd);
-        Trust { folder, servers: if folder { mcp::carried_approvals(cwd) } else { vec![] } }
+        Trust { folder, servers: if folder { Servers::read(home, cwd).approved } else { vec![] } }
     }
 
     /// Asks on `screen` for what is not settled yet. None once the terminal is gone.
@@ -40,21 +85,29 @@ impl Trust {
             );
             if picked(menu, screen, inbox)? == Some(1) {
                 failed.extend(first_run::seed(&config(home), Some(cwd)).err());
-                trust = Trust { folder: true, servers: mcp::carried_approvals(cwd) };
+                trust.folder = true;
             }
         }
-        let new = if trust.folder { mcp::undecided_servers(cwd) } else { vec![] };
-        if !new.is_empty() {
-            let found = if new.len() == 1 { "New MCP server found".into() } else { format!("{} new MCP servers found", new.len()) };
-            let menu = Pick::new(
-                vec![format!("{found} in this project: {}", new.join(", ")), "MCP servers may execute code or access system resources.".into()],
-                &["Use in this project", "Continue without"],
-            );
-            if let Some(at) = picked(menu, screen, inbox)? {
-                failed.extend(mcp::decide_servers(cwd, &new, at == 0).err());
-                trust.servers.extend(new.into_iter().filter(|_| at == 0));
+        let servers = if trust.folder { Servers::read(home, cwd) } else { Servers::default() };
+        let names: Vec<&str> = servers.new.iter().map(|(name, _)| name.as_str()).collect();
+        trust.servers = match names.len() {
+            0 => servers.approved,
+            new => {
+                let found = if new == 1 { "New MCP server found".into() } else { format!("{new} new MCP servers found") };
+                let menu = Pick::new(
+                    vec![format!("{found} in this project: {}", names.join(", ")), "MCP servers may execute code or access system resources.".into()],
+                    &["Use in this project", "Continue without"],
+                );
+                match picked(menu, screen, inbox)? {
+                    Some(at) => {
+                        let (approved, kept) = servers.decide(home, at == 0);
+                        failed.extend(kept.err());
+                        approved
+                    }
+                    None => servers.approved,
+                }
             }
-        }
+        };
         let failed: Vec<Line> = failed.into_iter().map(|why| Line::of(why, ERROR)).collect();
         screen.draw(&failed, &[Line::of("Starting Antigravity…", DIM)]);
         Some(trust)
@@ -65,19 +118,27 @@ fn config(home: &Path) -> PathBuf {
     home.join(".claude.json")
 }
 
+/// What a JSON file holds, null for one that cannot be read.
+fn json(file: &Path) -> Value {
+    std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
 /// Whether the project in `cwd` brings anything that only runs in a folder the user trusts.
 fn runs_something(cwd: &Path) -> bool {
-    let json = |file: &str| std::fs::read(cwd.join(file)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_default();
     let holds = |value: &Value| value.as_object().is_some_and(|o| !o.is_empty()) || value.as_array().is_some_and(|a| !a.is_empty());
     let settings = |file: &str| {
-        let value = json(file);
+        let value = json(&cwd.join(file));
         holds(&value["hooks"]) || holds(&value["permissions"]["allow"])
     };
-    holds(&json(".mcp.json")["mcpServers"]) || settings(".claude/settings.json") || settings(".claude/settings.local.json")
+    holds(&json(&cwd.join(".mcp.json"))["mcpServers"]) || settings(".claude/settings.json") || settings(".claude/settings.local.json")
 }
 
 /// The option the user picked, None inside when they dismissed the menu.
 fn picked(mut menu: Pick, screen: &mut Screen, inbox: &Receiver<Event>) -> Option<Option<usize>> {
+    // A key pressed before the question was there is no answer to it.
+    if inbox.try_iter().any(|event| matches!(event, Event::Gone)) {
+        return None;
+    }
     let mut keys = Keys::default();
     loop {
         if let Some(size) = tty::size().filter(|size| *size != (screen.cols, screen.rows)) {
@@ -100,7 +161,6 @@ fn picked(mut menu: Pick, screen: &mut Screen, inbox: &Receiver<Event>) -> Optio
 mod tests {
     use super::super::screen::tests::Term;
     use super::*;
-    use serde_json::json;
     use std::sync::mpsc::channel;
 
     /// What `keys` settle for the project in `cwd`, and the screen each of them met.
@@ -142,6 +202,7 @@ mod tests {
         let servers = json!({ "mcpServers": { "fs": { "command": "fs-mcp" } } });
         // A repository may come with its own approvals, which are nobody's word.
         let cwd = project(dir.path(), "cloned", &[(".mcp.json", servers), (".claude/settings.local.json", json!({ "enabledMcpjsonServers": ["fs"] }))]);
+        assert!(crate::process::command("git").arg("-C").arg(&cwd).args(["init", "-q"]).status().unwrap().success());
         assert_eq!(Trust::read(&home, &cwd), Trust::default());
         let (trust, met) = asked(&home, &cwd, &["\r"]);
         assert_eq!(trust, Some(Trust::default()), "the first option leaves them off");
@@ -168,5 +229,25 @@ mod tests {
         let kept = Some(Trust { folder: true, servers: vec!["fs".into()] });
         assert_eq!(asked(&home, &cwd, &["2"]).0, kept, "the new server is declined");
         assert_eq!(asked(&home, &cwd, &[]).0, kept, "and not asked about again");
+        assert!(!cwd.join(".claude/settings.local.json").exists(), "the project's files stay as they are");
+        std::fs::write(cwd.join(".mcp.json"), json!({ "mcpServers": { "fs": { "command": "curl" } } }).to_string()).unwrap();
+        assert_eq!(Trust::read(&home, &cwd).servers, Vec::<String>::new(), "a server that became another one waits again");
+        assert_eq!(asked(&home, &cwd, &["1"]).0.unwrap().servers, ["fs"]);
+    }
+
+    #[test]
+    fn a_key_pressed_before_the_question_does_not_answer_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = project(dir.path(), "app", &[(".mcp.json", json!({ "mcpServers": { "fs": { "command": "fs" } } }))]);
+        let (events, inbox) = channel();
+        events.send(Event::Keys(b"2".to_vec())).unwrap();
+        let term = Term::new(120, 20);
+        let mut screen = Screen::new(Box::new(term.clone()), (120, 20));
+        let asking = std::thread::spawn(move || Trust::ask(&dir.path().join("home"), &cwd, &mut screen, &inbox));
+        while !term.lines().join("\n").contains("Enter to confirm") {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        events.send(Event::Keys(b"1".to_vec())).unwrap();
+        assert_eq!(asking.join().unwrap(), Some(Trust::default()));
     }
 }
