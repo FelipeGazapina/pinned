@@ -183,7 +183,7 @@ function promptText(tab, t) {
   if (menu && menuKind(menu) === "plan") return "Add feedback to refine the plan, or leave this blank to implement it";
   if (menu) return freeOption(menu) ? "Type your own answer, or leave this blank to use the selected option" : "Choose an option above";
   if (machines.get(tab.machine)?.view.online === false) return "Ask for changes, send follow-ups, or attach images";
-  if (!tab.view.running) return `${agentOf(tab)} isn't running. ${touchComposer() ? "Use the send button" : "Press Enter"} to start it.`;
+  if (!tab.view.running) return `${tab.startError || `${agentOf(tab)} isn't running.`} ${touchComposer() ? "Use the send button" : "Press Enter"} to start it.`;
   const captain = tab.view.role === "orchestrator" && !tab.view.orchestrator_global;
   if (!desk) return captain ? "Message the Captain" : "Ask anything, @tag files/folders, $use skills, or / for commands";
   if (captain) return "Message the Captain. It keeps working while you type.";
@@ -298,6 +298,7 @@ function watchMenu(tab) {
       const covered = menu || dialog || tab.answering;
       const mode = modeOn(lines) ?? (covered ? tab.mode ?? null : null);
       const traits = traitsOn(lines) ?? (covered ? tab.traits ?? null : null);
+      const startError = tab.view.running ? "" : startErrorOn(lines);
       if (dialog !== (tab.dialog ?? null)) {
         const opened = !tab.dialog;
         tab.dialog = dialog;
@@ -306,10 +307,13 @@ function watchMenu(tab) {
           renderComposer(tab);
         }
       }
-      if (JSON.stringify([menu, mode, traits]) === JSON.stringify([tab.menu ?? null, tab.mode ?? null, tab.traits ?? null])) return;
+      if (JSON.stringify([menu, mode, traits, startError]) === JSON.stringify([tab.menu ?? null, tab.mode ?? null, tab.traits ?? null, tab.startError ?? ""])) return;
       tab.menu = menu;
       tab.mode = mode;
       tab.traits = traits;
+      tab.startError = startError;
+      // A draft hides the prompt that says it.
+      if (startError && tab === active && prompt.value.trim()) showComposerNote(startError, true);
       // Shift+Tab passes other modes on its way to the one picked; only where it stops counts.
       if (mode && mode !== "plan" && !tab.cycling) threadOf(tab).access = mode;
       if (tab === active) renderComposer(tab);

@@ -12,6 +12,11 @@ function screenLines(tab) {
 }
 const terminalMenu = (tab) => menuOn(screenLines(tab));
 const terminalMode = (tab) => modeOn(screenLines(tab));
+/** The line a session of Antigravity that could not start ends with, "" where `lines` end otherwise. */
+function startErrorOn(lines) {
+  const said = lines.slice(lines.findLastIndex((l) => l === "Starting Antigravity…")).filter((l) => l.trim() && !/^\[.* exited, press Enter to restart\]$/.test(l));
+  return said.length === 2 && said[0] === "Starting Antigravity…" ? said[1] : "";
+}
 
 /** The menu claude shows on a screen of `lines`, if one is up: the folder trust check, a permission
  * request, or any other choice. It is a column of options at the bottom of the screen, one marked

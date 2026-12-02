@@ -187,3 +187,14 @@ test("an option that names Settings › Archive is not the chosen one", () => {
     ["Chat about this", false],
   ]);
 });
+
+test("the reason Antigravity did not start is the one line its last start ends with", () => {
+  const refused = ["Starting Antigravity…", "Not signed in to Antigravity. Sign in in Settings › Accounts.", ""];
+  const why = "Not signed in to Antigravity. Sign in in Settings › Accounts.";
+  assert.equal(context.startErrorOn(refused), why);
+  assert.equal(context.startErrorOn([...refused, "[Antigravity exited, press Enter to restart]", ""]), why);
+  assert.equal(context.startErrorOn(["Starting Antigravity…", "Antigravity 1.4.0 serves only some editors.", ...refused]), why, "an earlier start had another reason");
+  assert.equal(context.startErrorOn(["Starting Antigravity…", ""]), "", "it is still starting");
+  assert.equal(context.startErrorOn([...refused, "> hi", "Hello."]), "", "a later start ran a session");
+  assert.equal(context.startErrorOn(["> hi", "Hello.", "[Claude exited, press Enter to restart]"]), "");
+});
