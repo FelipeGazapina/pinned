@@ -331,10 +331,22 @@ test("under an observability trigger, steps that need a thread or an issue say s
   const env = load({});
   const draft = env.context.blank("observability");
   draft.graph = env.context.PinnedGraph.startingGraph(draft);
-  for (const type of ["reply", "page", "file-issue", "take-issue", "move-column", "stage-picked"]) {
+  for (const type of ["reply", "page", "file-issue", "take-issue", "move-column", "labels", "stage-picked"]) {
     const issues = env.context.graphNodeIssues({ id: "n", type }, draft);
     assert.ok(issues.includes("This step needs a Slack thread or a Linear issue, which an observability trigger does not give it."), `${type}: ${issues}`);
   }
+});
+
+test("a labels step sums up its names and asks for one when it has none", () => {
+  const env = load({});
+  const draft = env.context.blank("linear-label");
+  draft.graph = env.context.PinnedGraph.startingGraph(draft);
+  const labelled = { id: "n", type: "labels", add: ["{{answers.size}}", " "], remove: ["triage"] };
+  assert.equal(env.context.graphNodeSummary(labelled, draft), "+{{answers.size}} −triage");
+  assert.equal(JSON.stringify(env.context.graphNodeIssues(labelled, draft)), "[]");
+  const empty = { id: "n", type: "labels", add: [""], remove: [] };
+  assert.equal(env.context.graphNodeSummary(empty, draft), "Name a label");
+  assert.equal(JSON.stringify(env.context.graphNodeIssues(empty, draft)), JSON.stringify(["Name a label to add or remove."]));
 });
 
 test("the PostHog card: not connected it asks for host, project and key; connected it shows the project and key hint, never the key", () => {

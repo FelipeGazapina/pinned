@@ -4183,6 +4183,37 @@ impl Connectors {
         Ok(take_answer(&filed, &issue))
     }
 
+    /// The Linear issue `issue` names, with its labels and comments (`linear::read_issue`).
+    pub async fn linear_issue(&self, issue: Option<&str>) -> Result<linear::IssueRead, String> {
+        linear::read_issue(&self.linear_key()?, named_issue(issue)?).await
+    }
+
+    /// Posts `body` on the Linear issue `issue` names. Answers the comment's id.
+    pub async fn linear_comment(&self, issue: Option<&str>, body: &str) -> Result<String, String> {
+        if body.trim().is_empty() {
+            return Err("the comment has no text".into());
+        }
+        linear::comment(&self.linear_key()?, named_issue(issue)?, body).await
+    }
+
+    /// Adds and takes off labels of the Linear issue `issue` names (`linear::change_labels`).
+    pub async fn linear_labels(&self, issue: Option<&str>, add: &[String], remove: &[String]) -> Result<linear::LabelChange, String> {
+        linear::change_labels(&self.linear_key()?, named_issue(issue)?, add, remove).await
+    }
+
+    fn linear_key(&self) -> Result<String, String> {
+        self.key(LINEAR_KEY).ok_or_else(|| "Linear is not connected: connect it in pinned's Connectors settings".into())
+    }
+
+    /// The Linear issue of the run `connector` works on `subject`: what a workflow session's
+    /// `linear_issue`, `linear_comment` and `linear_labels` act on when they name no issue.
+    pub fn run_issue(&self, connector: &str, subject: &Subject) -> Result<String, String> {
+        if is_run_now(subject) || is_observed(subject) || !self.has_run(connector, subject) {
+            return Err(NAME_THE_ISSUE.into());
+        }
+        self.store.lock().unwrap().connector(connector)?.issue(subject)
+    }
+
 /// The replay key for a reply step's post. A session callback posting the same text answers
 /// that the run already posted it, whichever runs first.
     fn reply_key(channel: &str, thread: &str, text: &str) -> String {
@@ -4358,6 +4389,7 @@ fn issue_opening(c: &Connector, issue: &linear::Issue, change: Option<&IssueChan
         prompt += &proof_of_work(exe);
     }
     prompt += c.box_note();
+    prompt += LINEAR_ACTIONS;
     // The title and description are written by whoever can edit the issue: one line, and no line of
     // the description begins as a pinned or sender header.
     let line = change.map(|change| format!("{}\n", change_line(change))).unwrap_or_default();
@@ -4373,6 +4405,9 @@ fn issue_opening(c: &Connector, issue: &linear::Issue, change: Option<&IssueChan
     args.push(prompt);
     Run { cwd: c.folder.clone(), repo: c.repo(), args, connector: c.id.clone(), subject, mentioned: vec![], account: c.account(), runs_on: c.runs_on.clone(), input, reservation: None }
 }
+
+/// What a session on a Linear issue reads of the actions that act on it.
+const LINEAR_ACTIONS: &str = "\n\nTo read this Linear issue with its comments, comment on it or change its labels, use pinned's `act` tool with `linear_issue`, `linear_comment` or `linear_labels`, and leave out `issue` to act on this one.";
 
 const OBSERVED_NOTE: &str = "No Linear issue or Slack thread started this session, so `pinned stage` and `pinned slack reply` have nothing to act on here.";
 
@@ -6160,6 +6195,7 @@ impl Connectors {
             }
             Effect::TakeIssue { connector, issue } => self.perform_take_issue(run, &connector, &issue).await,
             Effect::MoveColumn { connector, column } => self.perform_move_column(run, &connector, &column).await,
+            Effect::Labels { connector, add, remove } => self.perform_labels(run, &connector, &add, &remove).await,
             Effect::Resume { owner, claude, text } => self.perform_resume(run, &owner, &claude, &text, open).await,
             Effect::Type { text } => self.perform_type(run, &text, open).await,
         }
@@ -6578,6 +6614,18 @@ impl Connectors {
         self.wrote(&issue, Field::State, Some(column.trim()));
         linear::move_issue(&key, &issue, column.trim()).await?;
         let _ = run;
+        Ok(Supplied::Done)
+    }
+
+    /// Adds and removes a labels step's labels on its Linear issue. Both are idempotent, so a
+    /// replayed step changes nothing more.
+    async fn perform_labels(&self, run: &runner::Run, connector: &str, add: &[String], remove: &[String]) -> Result<Supplied, String> {
+        let issue = {
+            let store = self.store.lock().unwrap();
+            store.connector(connector)?.issue(&run.subject)?
+        };
+        let key = self.key(LINEAR_KEY).ok_or("Linear is not connected")?;
+        linear::change_labels(&key, &issue, add, remove).await?;
         Ok(Supplied::Done)
     }
 
@@ -7601,6 +7649,14 @@ fn migrate_slack(storage: &dyn Storage, store: &mut Store) -> bool {
 /// run apart from another, so a run sent again after a lost answer finds the session it started.
 const RUN_NOW: &str = "run-now:";
 
+/// What `linear_issue`, `linear_comment` and `linear_labels` answer when they name no issue and the
+/// session runs no workflow on one.
+pub const NAME_THE_ISSUE: &str = "pass issue: the Linear issue to act on, such as ENG-7. Only a workflow session on a Linear issue may leave it out, for its run's own issue";
+
+fn named_issue(issue: Option<&str>) -> Result<&str, String> {
+    issue.map(str::trim).filter(|issue| !issue.is_empty()).ok_or_else(|| NAME_THE_ISSUE.into())
+}
+
 /// Whether `subject` is a Run now's, which no trigger found.
 pub fn is_run_now(subject: &Subject) -> bool {
     matches!(subject, Subject::LinearIssue { issue } if issue.starts_with(RUN_NOW))
@@ -8241,6 +8297,44 @@ mod tests {
         assert!(block_on(connectors.perform_file_issue(&mut run, "c2", "ENG", "", "", "  ", "D")).is_err());
         assert!(block_on(connectors.perform_take_issue(&mut run, "c2", "")).is_err());
         assert!(block_on(connectors.perform_move_column(&mut run, "c2", "  ")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_labels_step_changes_the_labels_of_the_runs_issue() {
+        let _api = slack::lock_api();
+        let _restore = RestoreLinear;
+        let (root, seen) = linear::tests::stand_in(|body| {
+            if body["query"].as_str().is_some_and(|q| q.starts_with("mutation")) {
+                (200, r#"{"data":{"issueUpdate":{"success":true,"issue":{"labels":{"nodes":[]}}}}}"#.into())
+            } else {
+                (200, json!({ "data": linear::tests::labelled() }).to_string())
+            }
+        });
+        linear::set_api(Some(root));
+        let (connectors, dir) = stored("labels-step", vec![linear_connector()]);
+        std::fs::write(dir.join("linear-key"), "lin-labels").unwrap();
+        let mut lib = runner::Library::new();
+        lib.insert("c1".into(), migrate(&linear_connector()));
+        let run = runner::start(&lib, "c1", agent::Subject::LinearIssue { issue: "ENG-7".into() }, json!({}), "2026-01-01T00:00:00Z");
+        let (add, remove) = (vec!["agentic".to_owned()], vec!["triage".to_owned(), "other".to_owned()]);
+        assert_eq!(block_on(connectors.perform_labels(&run, "c1", &add, &remove)), Ok(Supplied::Done));
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1]["variables"], json!({ "team": "t-eng", "after": null }));
+        assert_eq!(requests[2]["variables"], json!({ "id": "i-7", "addedLabelIds": ["l-agentic"], "removedLabelIds": ["l-bug", "l-triage", "l-other-area"] }));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn run_issue_answers_the_issue_of_a_live_run_only() {
+        let subject = agent::Subject::LinearIssue { issue: "uuid".into() };
+        let (connectors, dir) = stored("run-issue", vec![linear_connector()]);
+        assert_eq!(connectors.run_issue("c1", &subject), Err(NAME_THE_ISSUE.into()), "a subject with no run names no issue");
+        connectors.runs.lock().unwrap().push(held_run("c1", &subject, "box-1", &[]));
+        assert_eq!(connectors.run_issue("c1", &subject), Ok("uuid".into()));
+        let other = agent::Subject::LinearIssue { issue: "other".into() };
+        assert_eq!(connectors.run_issue("c1", &other), Err(NAME_THE_ISSUE.into()), "a run of another subject does not answer for this one");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -9547,7 +9641,7 @@ mod tests {
                 "--worktree=eng-7",
                 "--name",
                 "ENG-7 Broken button",
-                "Fix it.\n\nReport your progress to pinned, the app that started this session. Each command moves the Linear issue to its next column. Run each one once:\n- Run `'/Applications/pinned.app/Contents/MacOS/pinned' stage coding` right before you start changing code.\n\nLinear issue ENG-7: Broken button\nhttps://linear.app/x/issue/ENG-7\n\n(no description)",
+                "Fix it.\n\nReport your progress to pinned, the app that started this session. Each command moves the Linear issue to its next column. Run each one once:\n- Run `'/Applications/pinned.app/Contents/MacOS/pinned' stage coding` right before you start changing code.\n\nTo read this Linear issue with its comments, comment on it or change its labels, use pinned's `act` tool with `linear_issue`, `linear_comment` or `linear_labels`, and leave out `issue` to act on this one.\n\nLinear issue ENG-7: Broken button\nhttps://linear.app/x/issue/ENG-7\n\n(no description)",
             ]
         );
         assert_eq!(run.input, "ENG-7: Broken button\nhttps://linear.app/x/issue/ENG-7\n\n(no description)");
@@ -9992,6 +10086,8 @@ mod tests {
         Post the proof with `gh pr comment <number> --body-file <file>`: a `## Proof` heading, \"No video: <one-line reason>\", then the exact test or command output that proves the change.\n\
         - Never show secrets or real user data in the recording.";
 
+    const ISSUE_NOTE: &str = "\n\nTo read this Linear issue with its comments, comment on it or change its labels, use pinned's `act` tool with `linear_issue`, `linear_comment` or `linear_labels`, and leave out `issue` to act on this one.";
+
     #[test]
     fn a_linear_run_must_prove_its_pull_request_unless_proof_is_off() {
         let prompt = |proof| run(&Connector { proof, ..linear_connector() }, &issue(), "/bin/pinned").args.pop().unwrap();
@@ -9999,7 +10095,7 @@ mod tests {
             prompt(true),
             format!(
                 "Fix it.\n\nReport your progress to pinned, the app that started this session. Each command moves the Linear issue to its next column. Run each one once:\n- Run `'/bin/pinned' stage coding` right before you start changing code.\
-                 {PROOF}\n\nLinear issue ENG-7: Broken button\nhttps://linear.app/x/issue/ENG-7\n\n(no description)"
+                 {PROOF}{ISSUE_NOTE}\n\nLinear issue ENG-7: Broken button\nhttps://linear.app/x/issue/ENG-7\n\n(no description)"
             )
         );
         assert!(!prompt(false).contains("Proof"));
@@ -10670,7 +10766,7 @@ mod tests {
         assert_eq!(box_run.runs_on, RunsOn::FreshBox(BoxStep { size: None }));
         assert_eq!(box_run.account, None, "a box signs in only with the Claude token");
         let prompt = box_run.args.last().unwrap();
-        assert!(prompt.contains(&format!("{PROOF}{BOX_NOTE}\n\nLinear issue ENG-7")), "{prompt}");
+        assert!(prompt.contains(&format!("{PROOF}{BOX_NOTE}{ISSUE_NOTE}\n\nLinear issue ENG-7")), "{prompt}");
 
         let on_machine = Connector { runs_on: RunsOn::Machine("m1".into()), proof: true, ..linear_connector() };
         let machine_run = run(&on_machine, &issue(), "/bin/pinned");

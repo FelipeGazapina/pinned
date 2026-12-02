@@ -277,7 +277,7 @@ async fn admit(hub: &Hub, account: &Account, origin: &str, boxed: bool, caller: 
     if let Some(field) = surface::secret_arg(&act.args, action.sends) {
         return Err(format!("{}: {field}. The user enters it in the app.", surface::SECRET_REFUSAL));
     }
-    let call = surface::parse(action, &surface::with_blank_asks(action, &act.args))?;
+    let mut call = surface::parse(action, &surface::with_blank_asks(action, &act.args))?;
     // Only the user changes a review setting, approved or not: an agent's change to one is refused here, before
     // any confirmation is held. The user's own app calls the hub's SetTaste directly and is not an agent's act.
     if let Parsed::Hub(hub_call) = &call {
@@ -291,6 +291,14 @@ async fn admit(hub: &Hub, account: &Account, origin: &str, boxed: bool, caller: 
             if !account.runs_in_tab(&connector, &subject, origin, &caller.tab) {
                 return Err("only the session that runs this workflow can do that".into());
             }
+        }
+    }
+    // A Linear action that names no issue acts on the issue of the workflow run this session runs.
+    if let Parsed::Hub(HubCall::LinearIssue { issue } | HubCall::LinearComment { issue, .. } | HubCall::LinearLabels { issue, .. }) = &mut call {
+        if issue.as_deref().is_none_or(|issue| issue.trim().is_empty()) {
+            let run = account.tab(origin, &caller.tab).filter(|tab| tab.running).and_then(|tab| tab.connector.zip(tab.subject));
+            let (connector, subject) = run.ok_or(pinned_core::connectors::NAME_THE_ISSUE)?;
+            *issue = Some(hub.connectors(account).await?.run_issue(&connector, &subject)?);
         }
     }
     if surface::skips_prompts(&call) && !caller.bypass {

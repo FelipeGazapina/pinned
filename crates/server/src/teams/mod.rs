@@ -373,6 +373,10 @@ pub fn hub_rule(call: &HubCall) -> Rule {
         | HubCall::LinearCreate { .. }
         | HubCall::LinearTake { .. }
         | HubCall::RunSet { .. }
+        // A session's reads and writes of Linear issues with the account's connection.
+        | HubCall::LinearIssue { .. }
+        | HubCall::LinearComment { .. }
+        | HubCall::LinearLabels { .. }
         // External agents and the acts, confirmations and audit of agents.
         | HubCall::ExternalAgents { .. }
         | HubCall::AgentRequest { .. }

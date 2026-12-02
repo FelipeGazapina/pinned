@@ -125,6 +125,13 @@ pub enum NodeKind {
         #[serde(default)]
         column: String,
     },
+    /// Adds and removes labels on the run's Linear issue, by name. Each name may hold templates.
+    Labels {
+        #[serde(default)]
+        add: Vec<String>,
+        #[serde(default)]
+        remove: Vec<String>,
+    },
     /// Requires a proof video on the pull request: like the connector's proof flag, it appends
     /// the proof instructions to the session's opening prompt. The session still records the video.
     Proof,
@@ -340,6 +347,7 @@ impl NodeKind {
             | NodeKind::FileIssue { .. }
             | NodeKind::TakeIssue { .. }
             | NodeKind::MoveColumn { .. }
+            | NodeKind::Labels { .. }
             | NodeKind::Proof
             | NodeKind::ConvexData { .. }
             | NodeKind::Call { .. } => {
@@ -360,7 +368,7 @@ impl NodeKind {
     fn needs_thread_or_issue(&self) -> bool {
         matches!(
             self,
-            NodeKind::Reply { .. } | NodeKind::Page { .. } | NodeKind::FileIssue { .. } | NodeKind::TakeIssue { .. } | NodeKind::MoveColumn { .. } | NodeKind::StagePicked
+            NodeKind::Reply { .. } | NodeKind::Page { .. } | NodeKind::FileIssue { .. } | NodeKind::TakeIssue { .. } | NodeKind::MoveColumn { .. } | NodeKind::Labels { .. } | NodeKind::StagePicked
         )
     }
 }
@@ -634,6 +642,7 @@ mod tests {
             ("File", NodeKind::FileIssue { team: String::new(), label: String::new(), assignee: String::new(), title: String::new(), description: String::new() }),
             ("Take", NodeKind::TakeIssue { issue: String::new() }),
             ("Move", NodeKind::MoveColumn { column: "Done".into() }),
+            ("Label", NodeKind::Labels { add: vec!["Large".into()], remove: Vec::new() }),
             ("Picked", NodeKind::StagePicked),
         ];
         for (name, kind) in steps {

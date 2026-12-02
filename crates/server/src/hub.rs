@@ -1148,6 +1148,9 @@ impl Hub {
             HubCall::LinearTake { connector, channel, thread, issue } => {
                 (json(c().await?.linear_take(&connector, &channel, &thread, &issue).await?), true)
             }
+            HubCall::LinearIssue { issue } => return json(c().await?.linear_issue(issue.as_deref()).await?),
+            HubCall::LinearComment { issue, body } => return json(c().await?.linear_comment(issue.as_deref(), &body).await?),
+            HubCall::LinearLabels { issue, add, remove } => return json(c().await?.linear_labels(issue.as_deref(), &add, &remove).await?),
             HubCall::RunSet { connector, subject, name, value } => (json(c().await?.run_set(&connector, &subject, &name, &value)?), false),
             HubCall::ExternalAgents => return json(crate::oauth::agents(self, account).await?),
             HubCall::AgentRequest { request } => return json(crate::oauth::request(self, &request).await?),
