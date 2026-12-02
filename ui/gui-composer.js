@@ -1767,11 +1767,11 @@ function renderModels(tab) {
       <div class="sub">${icon(accountIcon(account))}<span>${esc(providerLabel(account))}</span></div></div>${checked ? icon("check", "check") : ""}
       <button type="button" class="fav${favorited ? " on" : ""}" data-fav="${esc(m.slug)}" aria-label="${favorited ? "Remove from favorites" : "Add to favorites"}" title="${favorited ? "Remove from favorites" : "Add to favorites"}">${icon("star")}</button></div>`;
   };
-  // A model id can exist under both auths. Prefer the tab's own account for repetition.
+  // A model id can exist under two providers or auths. Prefer the tab's own account for repetition.
   const grouped = () => {
     const found = new Map();
     for (const account of accounts) for (const model of modelsForAccount(account)) {
-      const key = `${account.auth}:${model.slug}`;
+      const key = `${account.provider}:${account.auth}:${model.slug}`;
       if (!found.has(key) || account.id === tab.view.account) found.set(key, { model, account });
     }
     return [...found.values()];

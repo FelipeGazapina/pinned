@@ -16,8 +16,9 @@ const CLAUDE_COLOR = "#d97757";
 const GO_COLOR = "#4c8dff";
 const providerColor = (account) => (account.go ? GO_COLOR : CLAUDE_COLOR);
 const providerName = (account) => (account.go ? "OpenCode Go" : "Claude Code");
-/** The icon of what ran `model`, and the names of what ran `models`, by the models Antigravity's accounts list. */
-const usageModelIcon = (model) => (antigravityModels().some((m) => m.slug === model) ? "antigravity" : "claude");
+/** The icon of what ran `model`, and the names of what ran `models`. A row names no account, so the
+ * model's own name says it, and Antigravity's lists only what neither provider's name is in. */
+const usageModelIcon = (model) => (/^gemini-/.test(model) || (!/^claude-/.test(model) && antigravityModels().some((m) => m.slug === model)) ? "antigravity" : "claude");
 function usageAgents(models) {
   const ran = new Set([...models].map(usageModelIcon));
   if (!ran.has("antigravity")) return { icon: "claude", name: "Claude Code" };

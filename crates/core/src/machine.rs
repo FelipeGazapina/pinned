@@ -977,6 +977,24 @@ impl Tab {
         })
     }
 
+    /// How a message names what runs here.
+    fn agent(&self) -> &'static str {
+        match self.account.provider {
+            Provider::Claude => "claude",
+            other => other.spec().name,
+        }
+    }
+
+    /// Makes the next start resume the tab's conversation, if it has one. `model` is one just picked:
+    /// an Antigravity conversation goes on with the one it keeps unless it is told another.
+    fn reopen(&mut self, model: Option<&str>) {
+        let Some(saved) = self.saved() else { return };
+        (self.launch, self.resume_at) = saved.reopen(unix_now(), self.account.provider);
+        if let Some(model) = model.filter(|_| self.account.provider == Provider::Antigravity) {
+            self.launch.extend(["--model".to_owned(), model.to_owned()]);
+        }
+    }
+
     /// Makes the tab a read-only worker. Read-only wins over bypass: the tab never holds both, so
     /// its launch, its save and its restore all go without the flag that skips every prompt.
     fn make_read_only(&mut self) {
@@ -2030,7 +2048,7 @@ impl Machine {
     fn transcript(&self, tab: &str) -> Result<PathBuf, String> {
         let (session, account, kept) = self.tab(tab, |t| (t.claude_session.clone(), t.account.clone(), t.last_found_transcript.clone()))?;
         let session = session.ok_or("this thread has no conversation yet")?;
-        self.kept_transcript(tab, &account, &session, kept, || self.find_transcript(&account, &session)).ok_or_else(|| "Claude Code's transcript of this conversation is gone".into())
+        self.kept_transcript(tab, &account, &session, kept, || self.find_transcript(&account, &session)).ok_or_else(|| format!("{}'s transcript of this conversation is gone", account.provider.spec().name))
     }
 
     /// Copies the tab's conversation up to `cut` under a new session id, with the turns pinned saved for
@@ -2060,9 +2078,9 @@ impl Machine {
     /// Restarts the tab's claude on its conversation as it was before the prompt `before`, as T3 Code's
     /// "Edit from here" reverts to that prompt's checkpoint, and returns the tab's folder.
     pub fn rewind(&self, tab: &str, before: &str, files: bool, cols: u16, rows: u16) -> Result<String, String> {
-        let (cwd, working) = self.tab(tab, |t| (t.cwd.clone(), t.status == Some(AgentStatus::Working)))?;
+        let (cwd, working, agent) = self.tab(tab, |t| (t.cwd.clone(), t.status == Some(AgentStatus::Working), t.agent()))?;
         if working {
-            return Err("claude is working. Rewind when the turn ends.".into());
+            return Err(format!("{agent} is working. Rewind when the turn ends."));
         }
         let checkpoint = if files { self.checkpoint(tab, &cwd, before)? } else { None };
         let new = self.fork_session(tab, thread::Cut::Before(before), false)?;
@@ -2535,14 +2553,21 @@ impl Machine {
         if !account.provider.spec().harness {
             return Err(format!("account {} runs {}, which can't run a connector's session", account.id, account.provider.spec().name));
         }
-        // The built-in login ran every run before accounts existed, so only an added one is asked.
-        if !account.is_builtin() && !self.status(&account).signed_in {
+        // The built-in Claude Code login ran every run before accounts existed, so it alone is not asked.
+        if account.id != accounts::DEFAULT && !self.status(&account).signed_in {
             return Err(format!("account {} is not signed in on this machine", account.id));
         }
+        let flag = |name: &str| run.args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone());
+        self.require_listed(&account, flag("--model").as_deref())?;
         let exe = self.launch.exe.display().to_string();
         let args = run.args.iter().map(|a| a.replace(EXE_PLACEHOLDER, &exe)).collect();
         // A run resuming a conversation shows its transcript before claude's first hook names it.
-        let resumed = run.args.windows(2).find(|w| w[0] == "--resume").map(|w| w[1].clone());
+        let resumed = flag("--resume");
+        // An Antigravity session paints at once and looks for its conversation only when `agy` is up,
+        // after `resume_missing` would have taken it for a live one.
+        if account.provider == Provider::Antigravity && resumed.as_ref().is_some_and(|session| self.find_transcript(&account, session).is_none()) {
+            return Err("No conversation found".into());
+        }
         let id = self.add_tab(cwd, account, args, run.env.clone(), false, resumed);
         self.emit_tabs();
         Ok(id)
@@ -2570,7 +2595,7 @@ impl Machine {
         }
         // `claude --resume` exits 1 and prints this when the conversation is gone. The hub then
         // opens a new session seeded with the run's history. A live resume stays up, so the wait ends.
-        if run.args.windows(2).any(|w| w[0] == "--resume") {
+        if run.args.windows(2).any(|w| w[0] == "--resume") && self.tab(&id, |t| t.account.provider != Provider::Antigravity)? {
             if let Err(e) = self.resume_missing(&id) {
                 self.close_tab(&id);
                 return Err(e);
@@ -2843,7 +2868,9 @@ impl Machine {
             }
             t.mode_live = args.iter().any(|a| a == "--permission-mode");
             t.effort = args.iter().position(|a| a == "--effort").and_then(|at| args.get(at + 1).cloned());
-            if let Some(model) = t.model.clone().filter(|_| !args.iter().any(|a| a == "--model")) {
+            // An Antigravity conversation keeps its own model, which the user may have changed in it since.
+            let keeps_model = t.account.provider == Provider::Antigravity && args.iter().any(|a| a == "--resume");
+            if let Some(model) = t.model.clone().filter(|_| !keeps_model && !args.iter().any(|a| a == "--model")) {
                 args.extend(["--model".to_owned(), model]);
             }
             Some((t.cwd.clone(), t.account.clone(), t.program, args, t.env.clone(), t.bypass, asked, slept))
@@ -3036,7 +3063,7 @@ impl Machine {
             return self.tab(tab, |t| t.cwd.display().to_string());
         }
         if working {
-            return Err("claude is working in this tab. Switch accounts when the turn ends.".into());
+            return Err(format!("{} is working in this tab. Switch accounts when the turn ends.", self.tab(tab, |t| t.agent())?));
         }
         if !self.status(&to).signed_in {
             return Err(format!("account {} is not signed in on this machine", to.id));
@@ -3057,9 +3084,7 @@ impl Machine {
             }
             t.account = to;
             t.resume_at = None;
-            if let Some(saved) = t.saved() {
-                (t.launch, t.resume_at) = saved.reopen(unix_now(), t.account.provider);
-            }
+            t.reopen(model);
         })?;
         self.relaunch(tab, cols, rows)
     }
@@ -3097,12 +3122,12 @@ impl Machine {
         self.sessions_file.as_ref().map(|f| f.with_file_name("scripts.json"))
     }
 
-    /// The tab's folder, refused while claude works there: `what` names what to do once the turn ends.
+    /// The tab's folder, refused while its agent works there: `what` names what to do once the turn ends.
     fn idle_folder(&self, tab: &str, what: &str) -> Result<PathBuf, String> {
         // A permission prompt mid-turn reports NeedsInput with the turn still open.
-        let (cwd, working) = self.tab(tab, |t| (t.cwd.clone(), t.status == Some(AgentStatus::Working) || (t.status == Some(AgentStatus::NeedsInput) && t.interrupted)))?;
+        let (cwd, working, agent) = self.tab(tab, |t| (t.cwd.clone(), t.status == Some(AgentStatus::Working) || (t.status == Some(AgentStatus::NeedsInput) && t.interrupted), t.agent()))?;
         if working {
-            return Err(format!("claude is working in this folder. {what} when the turn ends."));
+            return Err(format!("{agent} is working in this folder. {what} when the turn ends."));
         }
         Ok(cwd)
     }
@@ -3158,9 +3183,7 @@ impl Machine {
         }
         self.tab(tab, |t| {
             t.model = Some(model.to_owned());
-            if let Some(saved) = t.saved() {
-                (t.launch, t.resume_at) = saved.reopen(unix_now(), t.account.provider);
-            }
+            t.reopen(Some(model));
         })?;
         self.relaunch(tab, cols, rows)
     }
@@ -3201,11 +3224,7 @@ impl Machine {
     /// Starts claude again on the tab's conversation and returns its folder; a tab with no
     /// conversation yet starts a fresh one.
     pub fn restart_claude(&self, tab: &str, cols: u16, rows: u16) -> Result<String, String> {
-        self.tab(tab, |t| {
-            if let Some(saved) = t.saved() {
-                (t.launch, t.resume_at) = saved.reopen(unix_now(), t.account.provider);
-            }
-        })?;
+        self.tab(tab, |t| t.reopen(None))?;
         self.relaunch(tab, cols, rows)
     }
 
@@ -3295,7 +3314,7 @@ impl Machine {
             // The session rested at its prompt, so its next start types nothing: a turn that was
             // cut off before waits for the user, as it did while the session ran.
             t.launch = crate::delegate::resume_args(t.account.provider, &saved.session);
-            // A resume starts in the default mode and at the default effort, and this session may have left both.
+            // A resume starts in the default mode, and one of claude's at the default effort, and this session may have left both.
             let harness = t.account.provider.spec().harness;
             let mode = t.permission_mode.clone().filter(|mode| harness && t.mode_live && !t.bypass && !t.permission_unknown && matches!(mode.as_str(), "acceptEdits" | "auto" | "dontAsk" | "plan"));
             // A read-only worker resumes with the same tools refused as when it started.
@@ -3304,7 +3323,7 @@ impl Machine {
             } else {
                 t.launch.extend(mode.into_iter().flat_map(|mode| ["--permission-mode".to_owned(), mode]));
             }
-            t.launch.extend(t.effort.clone().filter(|_| harness).into_iter().flat_map(|effort| ["--effort".to_owned(), effort]));
+            t.launch.extend(t.effort.clone().filter(|_| t.account.provider == Provider::Claude).into_iter().flat_map(|effort| ["--effort".to_owned(), effort]));
             (t.asleep, t.mcp, t.own_settings, t.started) = (true, None, None, None);
             // The screen moves on before the tab is let go: the exit of the session dropped below
             // reaches no one, and a start that follows counts from here, so its output is its own.
@@ -4969,6 +4988,18 @@ impl Machine {
         }
     }
 
+    /// Refuses a model an Antigravity account was not offered, which its session would run without,
+    /// on Google's default. An account with no list yet takes any.
+    fn require_listed(&self, account: &Account, model: Option<&str>) -> Result<(), String> {
+        let Some(model) = model.filter(|m| !m.is_empty() && account.provider == Provider::Antigravity) else { return Ok(()) };
+        let listed = self.catalog_of(account, true).0;
+        if listed.is_empty() || listed.iter().any(|m| m.id == model) {
+            return Ok(());
+        }
+        let names: Vec<&str> = listed.iter().map(|m| m.id.as_str()).collect();
+        Err(format!("account {} does not offer the model {model}. Pick one of: {}", account.id, names.join(", ")))
+    }
+
     /// What the thread in `tab` cost: its own session and every worker it delegated, theirs in turn included.
     fn work_cost(&self, tab: &str) -> Result<crate::delegate::WorkCost, String> {
         let own = self.tab(tab, |t| t.tally.stats().cost_usd)?;
@@ -5860,22 +5891,41 @@ impl Machine {
         });
     }
 
-    /// Sends the hub the records it lacks, on this thread, until it holds them all or refuses.
+    /// Sends the hub the records it lacks, on this thread, until it holds them all or refuses. A hub
+    /// older than a record's provider can't read the batch that holds it, so the others of that batch
+    /// go one by one and the one it can't read waits for a newer hub.
     fn record_now(&self) {
-        loop {
-            let records = self.delegates.unrecorded(RECORDS_PER_SEND);
+        let mut passed: HashSet<String> = HashSet::new();
+        let failed = loop {
+            let mut records = self.delegates.unrecorded(RECORDS_PER_SEND + passed.len());
+            records.retain(|r| !passed.contains(&r.id));
             if records.is_empty() {
-                return;
+                break (!passed.is_empty()).then(|| format!("it can't read {} of them", passed.len()));
             }
-            match self.call_hub(HubCall::RecordTasks { records: records.clone() }) {
-                Ok(_) => self.delegates.mark_recorded(&records),
-                Err(e) => {
-                    eprintln!("pinned: the hub did not take {} task records: {e}", records.len());
-                    *self.records_retry.lock().unwrap() = Some(Instant::now() + RECORDS_RETRY);
-                    return;
+            let Err(e) = self.send_batch(&records) else { continue };
+            // A hub that lacks the call refuses each of them alike.
+            if !crate::link::is_unknown_command(&e) || e.contains("record_tasks") {
+                break Some(e);
+            }
+            for record in &records {
+                if let Err(e) = self.send_batch(std::slice::from_ref(record)) {
+                    if crate::link::is_unanswered(&e) {
+                        break;
+                    }
+                    passed.insert(record.id.clone());
                 }
             }
+        };
+        if let Some(why) = failed {
+            eprintln!("pinned: the hub did not take every task record: {why}");
+            *self.records_retry.lock().unwrap() = Some(Instant::now() + RECORDS_RETRY);
         }
+    }
+
+    fn send_batch(&self, records: &[crate::delegate::TaskRecord]) -> Result<(), String> {
+        self.call_hub(HubCall::RecordTasks { records: records.to_vec() })?;
+        self.delegates.mark_recorded(records);
+        Ok(())
     }
 
     fn task_review(&self, tab: Option<String>, task: Option<String>, id: &str, verdict: &str, note: Option<String>) -> Result<String, String> {
@@ -6613,12 +6663,11 @@ impl Machine {
     }
 
     /// Whether `next` can run ladder rung `rung` here: it names the rung's provider when the rung
-    /// does, lists the model, is signed in and its CLI is installed.
+    /// does, lists the model, is signed in and its CLI is installed. The sign-in comes last, as only
+    /// its CLI knows, which can take seconds to say.
     fn rung_runs_on(&self, rung: &taste::ModelRef, next: &Account) -> bool {
-        if !names_account(rung, next) || !self.launch.bin(next.provider).is_file() || !self.status(next).signed_in {
-            return false;
-        }
-        next.provider == Provider::Codex || self.catalog_of(next, true).0.iter().any(|model| model.id == rung.model)
+        let lists = || next.provider == Provider::Codex || self.catalog_of(next, true).0.iter().any(|model| model.id == rung.model);
+        names_account(rung, next) && self.launch.bin(next.provider).is_file() && lists() && self.status(next).signed_in
     }
 
     /// The model and the effort a new session in `folder` on `account` starts on when its start
@@ -6668,6 +6717,7 @@ impl Machine {
             model => model,
         };
         let (account, mut model, moved) = self.route_around_limits(account, model, &limits, &cwd, request.target.effort.as_deref())?;
+        self.require_listed(&account, model.as_deref())?;
         let mut effort = limits.admit(&account, model.as_deref(), request.target.effort.as_deref(), &self.claude_models())?;
         // Only a thread with a transcript is metered; a Cursor or Codex child is held by its time limit.
         if account.provider.spec().harness {
@@ -7427,32 +7477,33 @@ impl Machine {
         }
     }
 
-    /// This machine's accounts as a delegated child sees them, by how much `look` asks for.
+    /// This machine's accounts as a delegated child sees them, by how much `look` asks for, asked all
+    /// at once.
     fn listed_accounts(&self, look: Look) -> Vec<crate::delegate::ListedAccount> {
+        std::thread::scope(|scope| {
+            let asked: Vec<_> = self.accounts.list().into_iter().map(|account| scope.spawn(move || self.listed_account(account, look))).collect();
+            asked.into_iter().filter_map(|h| h.join().unwrap()).collect()
+        })
+    }
+
+    fn listed_account(&self, account: Account, look: Look) -> Option<crate::delegate::ListedAccount> {
         use crate::delegate::{LimitNote, ListedAccount};
-        let fresh = look == Look::Full;
-        self.accounts
-            .list()
-            .into_iter()
-            .filter_map(|account| {
-                let status = if look == Look::Reported { self.reported_status(&account)? } else { self.status(&account) };
-                let found = self.launch.bin(account.provider).is_file();
-                let (models, mut constraints) = self.catalog_of(&account, found);
-                if !status.signed_in {
-                    constraints.push("not signed in on this machine".into());
-                }
-                if !found {
-                    constraints.push(format!("{} is not installed on this machine", account.provider.spec().name));
-                }
-                let standing = if fresh { self.standing(&account) } else { self.standing_known(&account) };
-                if let Some((limit, blocked)) = &standing {
-                    constraints.push(if *blocked { limit.note() } else { format!("{} A task may try it now.", limit.note()) });
-                }
-                let limited = standing.as_ref().is_some_and(|(_, blocked)| *blocked);
-                let limit = standing.filter(|(_, blocked)| *blocked).map(|(limit, _)| LimitNote { reason: limit.reason, resume_at: limit.resume_at, retry_at: Some(limit.retry_at).filter(|_| limit.resume_at.is_none()) });
-                Some(ListedAccount { id: account.id, provider: account.provider, name: account.name, signed_in: status.signed_in, bin_found: found, limited, limit, models, constraints })
-            })
-            .collect()
+        let status = if look == Look::Reported { self.reported_status(&account)? } else { self.status(&account) };
+        let found = self.launch.bin(account.provider).is_file();
+        let (models, mut constraints) = self.catalog_of(&account, found);
+        if !status.signed_in {
+            constraints.push("not signed in on this machine".into());
+        }
+        if !found {
+            constraints.push(format!("{} is not installed on this machine", account.provider.spec().name));
+        }
+        let standing = if look == Look::Full { self.standing(&account) } else { self.standing_known(&account) };
+        if let Some((limit, blocked)) = &standing {
+            constraints.push(if *blocked { limit.note() } else { format!("{} A task may try it now.", limit.note()) });
+        }
+        let limited = standing.as_ref().is_some_and(|(_, blocked)| *blocked);
+        let limit = standing.filter(|(_, blocked)| *blocked).map(|(limit, _)| LimitNote { reason: limit.reason, resume_at: limit.resume_at, retry_at: Some(limit.retry_at).filter(|_| limit.resume_at.is_none()) });
+        Some(ListedAccount { id: account.id, provider: account.provider, name: account.name, signed_in: status.signed_in, bin_found: found, limited, limit, models, constraints })
     }
 
     /// Opens a finished delegated task's conversation as a thread nested under `tab`, its owner.
@@ -8288,7 +8339,7 @@ fn plugin_shares(accounts: &Accounts, config: &Path, inside: bool) -> Vec<sync::
         .iter()
         .filter(|account| account.provider.spec().harness)
         .map(|account| (account.provider, accounts.home(account)))
-        // Antigravity's home comes with its first sign-in.
+        // Antigravity's home is made once `agy` is there to ask who is signed in.
         .filter(|(provider, home)| *provider != Provider::Antigravity || home.is_dir())
         .map(|(_, home)| home)
         .collect();
@@ -12145,7 +12196,8 @@ pub(crate) mod tests {
     }
 
     /// A machine with the project `app` on the Antigravity account `google`, which is signed in and
-    /// was offered two models. Returns the machine, its folder and the pinned its sessions run through.
+    /// was offered two models; the built-in account is signed out. Returns the machine, its folder and
+    /// the pinned its sessions run through.
     #[cfg(unix)]
     fn antigravity_machine(name: &str) -> (Arc<Machine>, PathBuf, PathBuf) {
         let dir = temp(name);
@@ -12154,7 +12206,7 @@ pub(crate) mod tests {
         std::fs::write(&agy, "").unwrap();
         std::fs::write(
             &pinned,
-            "#!/bin/sh\n[ \"$1\" = antigravity ] || exit 9\ncase \"$3\" in\n--status) echo '{\"loggedIn\":true}'; exit;;\n-p) echo \"{\\\"title\\\":\\\"as $PINNED_ACCOUNT\\\"}\"; exit;;\nesac\nprintf '%s\\0' \"$PINNED_ANTIGRAVITY_HOME\" \"$@\" > \"$0.tmp.$PINNED_TAB\" && mv \"$0.tmp.$PINNED_TAB\" \"$0.$PINNED_TAB\"\nexec sleep 30\n",
+            "#!/bin/sh\n[ \"$1\" = antigravity ] || exit 9\ncase \"$3 $PINNED_ANTIGRAVITY_HOME\" in\n--status*/google) echo '{\"loggedIn\":true}'; exit;;\n--status*) exit 1;;\n-p*) echo \"{\\\"title\\\":\\\"as $PINNED_ACCOUNT\\\"}\"; exit;;\nesac\nprintf '%s\\0' \"$PINNED_ANTIGRAVITY_HOME\" \"$@\" > \"$0.tmp.$PINNED_TAB\" && mv \"$0.tmp.$PINNED_TAB\" \"$0.$PINNED_TAB\"\nexec sleep 30\n",
         )
         .unwrap();
         std::fs::set_permissions(&pinned, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
@@ -12229,7 +12281,118 @@ pub(crate) mod tests {
         m.tab(&tab, |t| t.claude_session = Some("s1".into())).unwrap();
         let back = m.call(Call::SwitchAccount { tab: tab.clone(), account: "claude".into(), cols: 80, rows: 24 });
         assert_eq!(back, Err("account claude runs Claude Code, which can't resume a conversation of Antigravity".into()));
+        m.tab(&tab, |t| t.status = Some(AgentStatus::Working)).unwrap();
+        let away = m.call(Call::SwitchAccount { tab: tab.clone(), account: "antigravity".into(), cols: 80, rows: 24 });
+        assert_eq!(away, Err("Antigravity is working in this tab. Switch accounts when the turn ends.".into()));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_antigravity_run_needs_a_sign_in_a_model_it_is_offered_and_the_conversation_it_resumes() {
+        let (m, dir, pinned) = antigravity_machine("antigravity-run");
+        let app = dir.join("app").display().to_string();
+        let run = |account: &str, args: &[&str]| m.run(&RunSpec { folder: app.clone(), repo: None, args: args.iter().map(|a| (*a).to_owned()).collect(), env: vec![], token: None, account: Some(account.into()), budget_usd: None });
+        let not_offered = "account google does not offer the model opus. Pick one of: gemini-3.1-pro, gemini-3.8-flash";
+        assert_eq!(run("antigravity", &["Go."]), Err("account antigravity is not signed in on this machine".into()));
+        assert_eq!(run("google", &["--model", "opus", "Go."]), Err(not_offered.into()));
+        assert_eq!(run("google", &["--resume", "s1"]), Err("No conversation found".into()));
+        assert!(m.tabs().is_empty(), "a refused run left a tab");
+
+        let captain = m.open_orchestrator(&app).unwrap();
+        let request = crate::delegate::parse_request(&work_on("google", Some("opus"))).unwrap();
+        assert_eq!(m.start_delegate(Some(captain), None, None, request), Err(not_offered.into()));
+
+        let transcripts = dir.join("config/accounts/google/projects/app");
+        std::fs::create_dir_all(&transcripts).unwrap();
+        std::fs::write(transcripts.join("s1.jsonl"), "{}\n").unwrap();
+        let tab = run("google", &["--resume", "s1", "--model", "gemini-3.1-pro"]).unwrap();
+        assert!(started(&pinned, &tab).windows(4).any(|w| w == ["--resume", "s1", "--model", "gemini-3.1-pro"]));
+
+        std::fs::remove_file(dir.join("config/accounts/google/models.json")).unwrap();
+        assert!(run("google", &["--model", "opus", "Go."]).is_ok(), "an account with no list yet takes any model");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_antigravity_conversation_goes_on_with_the_model_and_effort_it_keeps_until_another_is_picked() {
+        let (m, dir, pinned) = antigravity_machine("antigravity-resume");
+        std::fs::write(dir.join("config/usage-model-rates.json"), r#"{"gemini-3.8-flash": {"input_cost_per_token": 3e-7, "output_cost_per_token": 2.5e-6}}"#).unwrap();
+        let captain = m.open_orchestrator(&dir.join("app").display().to_string()).unwrap();
+        let target = json!({ "providerInstanceId": "google", "model": "gemini-3.8-flash", "options": { "effort": "low" } });
+        let worker = delegate_task(&m, &captain, json!({ "title": "Fix the form", "task": "Fix the form.", "mode": "async", "runtimeMode": "auto", "target": target }));
+        let tab = worker["tabId"].as_str().unwrap().to_owned();
+        let picked = || {
+            let args = started(&pinned, &tab);
+            let value = |flag: &str| args.iter().position(|a| a == flag).map(|at| args[at + 1].clone());
+            (value("--resume"), value("--model"), value("--effort"))
+        };
+        let on = |session: Option<&str>, model: Option<&str>, effort: Option<&str>| (session.map(String::from), model.map(String::from), effort.map(String::from));
+        let sleeps = || {
+            m.record_event(AgentEvent { session: Some("s1".into()), ..hook(&tab, AgentStatus::Done) });
+            m.rest_sessions(SystemTime::now() + REST_AFTER);
+            assert!(m.tab(&tab, |t| t.asleep).unwrap());
+        };
+        assert_eq!(picked(), on(None, Some("gemini-3.8-flash"), Some("low")));
+
+        sleeps();
+        m.wake(&tab, 80, 24).unwrap();
+        assert_eq!(picked(), on(Some("s1"), None, None), "woken");
+        m.restart_claude(&tab, 80, 24).unwrap();
+        assert_eq!(picked(), on(Some("s1"), None, None), "restarted");
+
+        sleeps();
+        m.set_model(&tab, "gemini-3.1-pro", 80, 24, None).unwrap();
+        assert_eq!(picked(), on(Some("s1"), Some("gemini-3.1-pro"), None), "picked while it slept");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn accounts_are_asked_for_their_sign_in_at_once_and_one_that_lacks_the_model_never() {
+        let (m, dir, pinned) = antigravity_machine("antigravity-asked");
+        // Signed in only if the other Antigravity account is asked before this one has answered.
+        std::fs::write(&pinned, "#!/bin/sh\n: > \"$0.asked.${PINNED_ANTIGRAVITY_HOME##*/}\"\nfor _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do\nset -- \"$0\".asked.*\n[ $# -ge 2 ] && { echo '{\"loggedIn\":true}'; exit; }\nsleep 0.1\ndone\nexit 1\n").unwrap();
+        let asked = || std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("pinned.asked.")).count();
+        let opus = taste::ModelRef { provider: None, model: "claude-opus-5-5".into() };
+        assert!(!m.rung_runs_on(&opus, &m.accounts.get("google").unwrap()));
+        assert_eq!(asked(), 0);
+
+        let offered = caps(&m);
+        assert_eq!(["antigravity", "google"].map(|id| provider(&offered, id)["canRunChildTask"].clone()), [json!(true), json!(true)]);
+        assert_eq!(asked(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_record_an_older_hub_cannot_read_holds_back_none_behind_it() {
+        use crate::delegate::{Access, Mode, NewTask, Parent, TaskRecord};
+        let m = machine();
+        for (title, provider) in [("First", Provider::Claude), ("Second", Provider::Antigravity), ("Third", Provider::Claude)] {
+            let task = m.delegates.begin(NewTask { parent: Parent::Tab("tab-x".into()), tool: None, title: title.into(), account: provider.spec().builtin.into(), provider, model: None, cwd: "/app".into(), mode: Mode::Async, access: Access::Auto, isolated: false, caller_key: "tab:tab-x".into(), client_request_id: None, role: None });
+            m.delegates.fail(&task.id, "stopped".into(), None);
+        }
+        let titles = |records: &[TaskRecord]| records.iter().map(|r| r.title.clone()).collect::<Vec<_>>();
+        let kept: Arc<Mutex<Vec<TaskRecord>>> = Arc::default();
+        let hub = |reads_antigravity: bool| {
+            let kept = kept.clone();
+            m.set_hub(Arc::new(move |call| match call {
+                HubCall::RecordTasks { records } if reads_antigravity || records.iter().all(|r| r.provider != Provider::Antigravity) => {
+                    kept.lock().unwrap().extend(records);
+                    Ok(Value::Null)
+                }
+                _ => Err("this hub runs pinned 0.19.0, which can't answer that: unknown variant `antigravity`, expected one of `claude`, `codex`, `cursor`".into()),
+            }));
+        };
+        hub(false);
+        m.record_now();
+        assert_eq!(titles(&kept.lock().unwrap()), ["First", "Third"]);
+        assert_eq!(titles(&m.delegates.unrecorded(10)), ["Second"]);
+
+        hub(true);
+        m.record_now();
+        assert_eq!(titles(&kept.lock().unwrap()), ["First", "Third", "Second"], "a newer hub gets the one that waited");
     }
 
     #[test]

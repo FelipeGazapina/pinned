@@ -491,3 +491,49 @@ test("Settings search finds Workflows by posthog, error and observability", () =
   const workflows = env.context.__sections.find((s) => s.page === "connectors").search.find((item) => item.title === "Workflows");
   for (const word of ["posthog", "error", "observability"]) assert.ok(workflows.terms.join(" ").split(" ").includes(word), word);
 });
+
+test("a workflow of an Antigravity project offers its account's models in every model field and names Antigravity", async () => {
+  const env = load({ linear: LINEAR });
+  const accounts = [{ id: "claude", name: "Claude Code", provider: "claude" }, { id: "google", name: "Google", provider: "antigravity", models: [{ slug: "gemini-3.1-pro" }, { slug: "gemini-3.8-flash" }] }];
+  Object.assign(env.context.machines.get("local"), { accounts, projects: [{ path: "/code/app", account: "google" }] });
+  Object.assign(env.context, {
+    active: { view: { cwd: "/code/app" } },
+    HARNESS: new Set(["claude", "antigravity"]),
+    DEFAULT_ACCOUNT: "claude",
+    machineName: () => "this Mac",
+    onlineMachines: () => ["local"],
+    accountOf: (_machine, id) => accounts.find((a) => a.id === id),
+    accountName: (_machine, id) => accounts.find((a) => a.id === id)?.name ?? id,
+  });
+  const values = (html) => [...html.matchAll(/value="([^"]+)"/g)].map((m) => m[1]);
+  const offered = (list) => values(env.html().match(new RegExp(`<datalist id="${list}">(.*?)</datalist>`))[1]);
+  const modelField = (bind) => env.html().match(new RegExp(`<input data-bind="${bind}"[^>]*>`))[0];
+  const sends = (type, bind, value) => env.context.document.getElementById("settings-page").listeners[type].forEach((run) => run({ target: { id: "", dataset: { bind }, value } }));
+  const GEMINI = ["gemini-3.1-pro", "gemini-3.8-flash"];
+  const CLAUDE = ["opus", "sonnet", "haiku", "fable"];
+  await openPicker(env);
+  await env.click("linear-label");
+  const draft = () => env.state().view.draft;
+  assert.equal(draft().model, "", "a new workflow starts on the account's default, not on a Claude alias");
+  assert.equal(draft().graph.nodes[1].model, "");
+  assert.equal(env.context.who(draft()), "Antigravity");
+
+  env.context.__actions["graph-open-node"]({ dataset: { node: draft().graph.nodes[1].id } });
+  assert.deepEqual([offered("models"), offered("step-models")], [GEMINI, GEMINI]);
+  assert.match(modelField("graph.nodes.1.model"), /list="step-models" placeholder="Antigravity&#39;s default"/);
+  assert.match(env.html(), /<svg data-icon="antigravity"><\/svg><\/span><span class="text"><span class="app">Antigravity<\/span>/);
+
+  env.context.__actions["graph-open-session"]();
+  assert.match(modelField("model"), /placeholder="Antigravity's default"/);
+  draft().model = draft().graph.nodes[1].model = "gemini-3.1-pro";
+  sends("change", "account", "claude");
+  assert.deepEqual([draft().account, draft().model, draft().graph.nodes[1].model], ["claude", "", ""], "Claude has no such model");
+  assert.deepEqual(offered("models"), CLAUDE);
+  assert.match(modelField("model"), /placeholder="claude's default"/);
+  assert.equal(env.context.who(draft()), "Claude");
+
+  env.context.__actions["graph-open-node"]({ dataset: { node: draft().graph.nodes[1].id } });
+  assert.deepEqual(offered("step-models"), CLAUDE);
+  sends("input", "graph.nodes.1.account", "google");
+  assert.deepEqual(values(env.context.document.getElementById("step-models").innerHTML), GEMINI, "a step typed onto an account of its own");
+});

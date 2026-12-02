@@ -41,6 +41,7 @@ function thread(view, items = []) {
     icon: (name) => `<i ${name}></i>`,
     markModelJumps() {},
     refit() {},
+    focusInput() {},
     renderComposer() {},
     fetchThread() {},
     setTimeout() {},
@@ -53,7 +54,7 @@ function thread(view, items = []) {
     callOn: async (_machine, call) => sent.push({ ...call }),
   };
   vm.createContext(context);
-  const fromMain = ["const accountOf", "const agentOf", "const accountIcon", "const HARNESS", "const terminalOnly", "const switchTargets"];
+  const fromMain = ["const accountOf", "const agentOf", "const accountIcon", "const HARNESS", "const terminalOnly", "const switchTargets", "async function switchAccount"];
   const fromComposer = ["const REASONING", "const ALL_REASONING", "const ULTRATHINK", "const modelsForAccount", "const modelsFor =", "const modelOf", "function modelName", "function modelAccounts", "const providerLabel", "function renderModels", "function pickModel", "function pickEffort", "function traitEntries", "const ultrathinking", "const ultrathinkInText", "const effortChoice", "function whenIdle", "function sendSlash"];
   vm.runInContext([...fromMain.map((d) => decl(main, d)), ...fromComposer.map((d) => decl(composer, d))].join("\n"), context);
   const run = (code) => vm.runInContext(code, Object.assign(context, { tab }));
@@ -73,6 +74,19 @@ test("Antigravity's models are listed under its mark, with no empty Legacy row",
   run("renderModels(tab)");
   assert.deepEqual([...list.innerHTML.matchAll(/data-row="([^"]+)"/g)].map((m) => m[1]), ["gemini-3.1-pro", "gemini-3.8-flash"]);
   assert.match(list.innerHTML, /<i antigravity><\/i><span>Antigravity<\/span>/);
+});
+
+test("a search lists a model that Claude and Antigravity both serve once for each", () => {
+  const { run, list } = thread({ account: "claude" });
+  run(`accountOf("mac", "antigravity").models.push(accountOf("mac", "claude").models[0]); modelPicker.search = "opus 5.5"; renderModels(tab)`);
+  assert.deepEqual([...list.innerHTML.matchAll(/data-row="([^"]+)" data-account="([^"]+)"/g)].map(([, model, account]) => [model, account]), [["claude-opus-5-5", "claude"], ["claude-opus-5-5", "antigravity"]]);
+});
+
+test("a thread moved to another account no longer shows the model picked on the one it left", async () => {
+  const { run, sent } = thread({ account: "claude" });
+  await run(`threadOf(tab).picked = "Opus 5.5"; switchAccount(tab, "antigravity")`);
+  assert.deepEqual(sent, [{ cmd: "switch_account", tab: "t1", account: "antigravity", cols: 80, rows: 24 }]);
+  assert.equal(run("modelName(tab)"), "Default");
 });
 
 test("a model of Antigravity is set by the machine, on the account that serves it", async () => {

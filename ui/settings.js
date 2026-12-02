@@ -1042,7 +1042,7 @@ ${slackBotSelect(c)}
       <label>Repository ${input("repo", c.repo, `list="github-repos" placeholder="${settings.github ? "owner/name, from your GitHub" : "git URL"}" spellcheck="false"`)}</label>
       <p class="hint" id="repo">${repoHint(c)}</p>
       <div class="grid">
-        <label>Model ${input("model", c.model, `list="models" placeholder="claude's default"`)}</label>
+        <label>Model ${input("model", c.model, `list="models" placeholder="${defaultModelHint(c)}"`)}</label>
         <label>Effort ${select("effort", EFFORTS, undefined, c.effort)}</label>
         <label>Permissions ${select("permissionMode", Object.keys(PERMISSIONS), (p) => PERMISSIONS[p], c.permissionMode)}</label>
         ${isBox(c) ? "" : `<label>Account ${accountSelectHtml(c)}</label>`}
@@ -1199,6 +1199,19 @@ function runOnHtml(c) {
 }
 
 const connectorAccountName = (c) => !isBox(c) && c.account && accountName(folderMachine(c), c.account);
+
+/** The Antigravity account that a session of the workflow runs on, `step`'s own session when one is
+ * given; nothing when claude runs it. Its account is the step's, the workflow's or the folder's project's. */
+function antigravityFor(c, step) {
+  if (isBox(c)) return undefined;
+  const machine = folderMachine(c);
+  const folder = step?.folder?.trim() || c.folder?.trim();
+  const id = step?.account?.trim() || c.account || machines.get(machine)?.projects?.find((p) => p.path === folder)?.account;
+  const runs = id && accountOf(machine, id);
+  return runs?.provider === "antigravity" ? runs : undefined;
+}
+const sessionModels = (c, step) => antigravityFor(c, step)?.models?.map((m) => m.slug) ?? MODELS;
+const defaultModelHint = (c, step) => (antigravityFor(c, step) ? "Antigravity's default" : "claude's default");
 
 /** The accounts of the connector's machine that can run one. Its prompts rely on the hooks of Claude Code, which Codex has not. */
 function accountSelectHtml(c) {
@@ -1374,7 +1387,10 @@ function runNowHtml(c) {
   return { button, outcome: "" };
 }
 
-const who = (c) => (c.ask ? `${c.ask.model.trim() || "a model"} classifies it, then Claude` : "Claude");
+function who(c) {
+  const agent = antigravityFor(c) ? "Antigravity" : "Claude";
+  return c.ask ? `${c.ask.model.trim() || "a model"} classifies it, then ${agent}` : agent;
+}
 
 function sentence(c) {
   // An unknown trigger still gets a card, so the workflow can be opened and fixed.
@@ -1407,7 +1423,7 @@ function workflowEditorHtml() {
     <datalist id="linear-columns">${options(suggestions.columns)}</datalist>
     <datalist id="linear-teams">${options(suggestions.teams)}</datalist>
     <datalist id="slack-channels">${options(suggestions.channels)}</datalist>
-    <datalist id="models">${options(MODELS)}</datalist>
+    <datalist id="models">${options(sessionModels(c))}</datalist>
     <datalist id="folders">${options(suggestions.folders)}</datalist>
     <datalist id="github-repos">${options(suggestions.repos)}</datalist>
     <datalist id="vercel-models">${vercelModelOptions(suggestions.models)}</datalist>
@@ -1473,13 +1489,14 @@ function syncWatchFromTrigger(c) {
 const OLDER_HUB = "This workflow comes from an older hub; update the hub.";
 
 /** What each node does, in its own words on the canvas picker and at the top of its panel. */
-function graphNodeUi(node) {
+function graphNodeUi(node, c) {
   const type = graphNodeKind(node);
+  const agent = antigravityFor(c, node) ? { tone: "", icon: icon("antigravity"), app: "Antigravity" } : { tone: "claude", icon: "✳", app: "Claude Code" };
   if (type === "trigger") return { ...(STEPS[WATCH_STEP[node.watch?.kind ?? "called"]] ?? STEPS["called-trigger"]), about: "Starts the run when something happens." };
   if (type === "classify") return { tone: "vercel", icon: "▲", app: "Vercel AI Gateway", title: "Classify", about: "Asks a model about the trigger, then continues down the matching answer." };
   if (type === "switch") return { tone: "switch", icon: "⇉", app: "Workflow", title: "Switch", about: "Continues down the first case matching an earlier answer. Asks nothing itself." };
-  if (type === "talk") return { tone: "claude", icon: "✳", app: "Claude Code", title: "Talk to the session", about: "Types text into the run's session, opening it first." };
-  if (type === "session") return { tone: "claude", icon: "✳", app: "Claude Code", title: "Run a session", about: "Opens the run's session with this setup. Later session steps type into it." };
+  if (type === "talk") return { ...agent, title: "Talk to the session", about: "Types text into the run's session, opening it first." };
+  if (type === "session") return { ...agent, title: "Run a session", about: "Opens the run's session with this setup. Later session steps type into it." };
   if (type === "page") return { tone: "slack", icon: "@", app: "Slack", title: "Page a group", about: "Pings a Slack user group in the run's thread." };
   if (type === "reply") return { tone: "slack", icon: "↩", app: "Slack", title: "Reply in thread", about: "Posts text in the run's Slack thread, hub-side." };
   if (type === "file-issue") return { tone: "linear", icon: "⚑", app: "Linear", title: "File an issue", about: "Files a Linear issue for the run's Slack thread, linking back to it." };
@@ -1666,7 +1683,7 @@ function graphPickerHtml(c, anchor, flowWidth) {
   const types = api?.PICKER_TYPES ?? ["talk", "stop"];
   const items = types
     .map((type) => {
-      const ui = graphNodeUi({ type, watch: { kind: "called" } });
+      const ui = graphNodeUi({ type, watch: { kind: "called" } }, c);
       return `<button data-action="graph-pick-type" data-type="${type}">${iconHtml(ui)}<span class="pick-text"><b>${esc(ui.title)}</b>${ui.about ? `<small>${esc(ui.about)}</small>` : ""}</span></button>`;
     })
     .join("");
@@ -1727,7 +1744,7 @@ function graphEdgeAddButton(edge) {
 const nodeAt = (n) => `left:${n.cx - TEXT_W / 2}px;top:${n.cy - n.h / 2}px`;
 
 function graphNodeHtml(c, n) {
-  const ui = graphNodeUi(n.node);
+  const ui = graphNodeUi(n.node, c);
   const issues = graphNodeIssues(n.node, c);
   const open = view.open === n.id;
   const trigger = graphNodeKind(n.node) === "trigger";
@@ -1878,15 +1895,16 @@ function sessionFields(c) {
 const TEMPLATE_HINT = `<p class="hint">Fill values from the run with {{trigger.text}}, {{trigger.title}}, {{trigger.url}}, {{answers.question}}, {{issue.identifier}} and {{issue.url}}. Unknown spans stay as written.</p>`;
 function graphNodePanel(c) {
   if (view.open === "session") {
+    const ui = graphNodeUi({ type: "session" }, c);
     return `<aside class="node-panel" aria-label="Session">
-      <div class="node-panel-head">${iconHtml(STEPS.agent)}<span class="text"><span class="app">Claude Code</span><b>Session defaults</b></span>
+      <div class="node-panel-head">${iconHtml(ui)}<span class="text"><span class="app">${ui.app}</span><b>Session defaults</b></span>
         <button class="secondary close" data-action="close-step" title="Close (Esc)">✕</button></div>
       <div class="details"><p class="hint">New session steps copy these settings. Older apps run the workflow from here. Box and run-on stay here for every step.</p>${sessionFields(c)}</div>
     </aside>`;
   }
   const node = view.draft.graph?.nodes?.find((n) => n.id === view.open);
   if (!node) return "";
-  const ui = graphNodeUi(node);
+  const ui = graphNodeUi(node, c);
   const type = graphNodeKind(node);
   let body = "";
   if (type === "trigger") body = (STEPS[WATCH_STEP[c.trigger?.kind] ?? WATCH_STEP[node.watch?.kind ?? "called"]] ?? STEPS["called-trigger"]).fields(c);
@@ -1905,7 +1923,7 @@ function graphNodePanel(c) {
       <label>Folder <span class="row">${input(b("folder"), node.folder ?? "", `placeholder="${esc(c.folder)}" spellcheck="false"`)}</span></label>
       <label>Repository ${input(b("repo"), node.repo ?? "", `placeholder="${esc(c.repo)}" spellcheck="false"`)}</label>
       <div class="grid">
-        <label>Model ${input(b("model"), node.model ?? "", `placeholder="${esc(c.model.trim() || "claude's default")}"`)}</label>
+        <label>Model ${input(b("model"), node.model ?? "", `list="step-models" placeholder="${esc(c.model.trim() || defaultModelHint(c, node))}"`)}<datalist id="step-models">${options(sessionModels(c, node))}</datalist></label>
         <label>Effort ${select(b("effort"), ["", ...EFFORTS], (v) => v || c.effort, node.effort ?? "")}</label>
         <label>Permissions ${select(b("permission"), ["", ...Object.keys(PERMISSIONS)], (v) => (v ? PERMISSIONS[v] : PERMISSIONS[c.permissionMode]), node.permission ?? "")}</label>
         <label>Account ${input(b("account"), node.account ?? "", `placeholder="Project's account" spellcheck="false"`)}</label>
@@ -2088,13 +2106,13 @@ function blank(kind) {
     columns: { picked: "", coding: "", review: "" },
     ...clone(defaults ?? {}),
   };
+  if (antigravityFor(c)) c.model = "";
   return { ...c, instructions: defaultText(c) };
 }
 
 function commandPreview(c) {
   const own = connectorAccountName(c) && c.account !== DEFAULT_ACCOUNT;
-  const antigravity = own && accountOf(folderMachine(c), c.account)?.provider === "antigravity";
-  const parts = [antigravity ? "antigravity" : own ? `CLAUDE_CONFIG_DIR=<${connectorAccountName(c)}'s home> claude` : "claude"];
+  const parts = [antigravityFor(c) ? "antigravity" : own ? `CLAUDE_CONFIG_DIR=<${connectorAccountName(c)}'s home> claude` : "claude"];
   if (c.model) parts.push(`--model ${c.model}`);
   parts.push(`--effort ${c.effort}`, `--permission-mode ${c.permissionMode}`);
   if (c.worktree) parts.push(`--worktree=<${subject(c)}>`);
@@ -2231,6 +2249,13 @@ const RESHAPES = {
     return { ...c, trigger: { ...c.trigger, to: { kind: value } } };
   },
   fix: (c, fix) => ({ ...c, fix }),
+  // A model of one provider is none of the other's, and the steps that run on this account copied it.
+  account: (c, account) => {
+    const next = { ...c, account };
+    if (!antigravityFor(next) === !antigravityFor(c)) return next;
+    for (const step of next.graph?.nodes ?? []) if (graphNodeKind(step) === "session" && !step.account?.trim() && step.model === c.model) step.model = "";
+    return { ...next, model: "" };
+  },
   machine: (c, machine) => ({ ...c, machine: machine === BOX ? { kind: BOX, size: "medium" } : machine }),
 };
 
@@ -2911,6 +2936,7 @@ settingsPage.addEventListener("input", (e) => {
   }
   if (path.startsWith("trigger.")) syncWatchFromTrigger(view.draft);
   if (path.startsWith("graph.nodes") && path.includes(".watch.")) syncLegacyFromGraph(view.draft);
+  if (/^graph\.nodes\.\d+\.(account|folder)$/.test(path)) fillList("step-models", sessionModels(view.draft, boundGraphNode(path)));
   refresh();
 });
 

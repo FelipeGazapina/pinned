@@ -815,6 +815,8 @@ async function switchAccount(tab, account) {
   refit(tab);
   try {
     await callOn(tab.machine, { cmd: "switch_account", tab: tab.view.id, account, cols: tab.term.cols, rows: tab.term.rows });
+    // A picked model names one of the account it was picked on.
+    threadOf(tab).picked = null;
     await refreshTabs(tab.machine);
   } catch (e) {
     tab.term.write(`\r\n\x1b[31m[could not switch accounts: ${e}]\x1b[0m\r\n`);

@@ -130,17 +130,23 @@ async function untilClaudeStarts(tab) {
   for (let i = 0; i < 100 && !tabByKey(tab.key)?.view.session; i++) await new Promise((r) => setTimeout(r, 200));
   return !!tabByKey(tab.key)?.view.session;
 }
-/** The link's model on the first account of its provider, picked the way the composer's model menu
- * picks one once the session is up to read it; returns at once with what to tell about them. */
-function pickLinkedModel(tab, link) {
+/** The link's model on the first account of its provider, or that account alone, picked the way the
+ * composer's model menu picks one; returns what to tell about them. The machine sets them before the
+ * first prompt, which a thread can't change providers after. Only a model on claude's own /model menu
+ * waits for the session that shows the menu. */
+async function pickLinkedModel(tab, link) {
   if (!link.provider) return [];
+  await accountsOf(tab.machine).catch(() => {});
   const provider = link.provider === "claudeagent" ? "claude" : link.provider;
   const account = modelAccounts(tab).find((a) => a.provider === provider && a.auth !== "opencode-go");
   if (!account) return [`The link asks for ${link.provider}; this thread runs ${agentOf(tab)}.`];
   const models = modelsForAccount(account);
   const pick = link.model ? linkedModel(link.model, models) : null;
   if (link.model && !pick) return [`The model ${link.model} isn't one ${account.provider_name} offers here, so your default stands in.`];
-  if (pick) untilClaudeStarts(tab).then((up) => up && pickModel(tab, pick, account));
+  const here = account.id === tab.view.account;
+  if (here && pick?.menu) untilClaudeStarts(tab).then((up) => up && pickModel(tab, pick, account));
+  else if (pick) await pickModel(tab, pick, account);
+  else if (!here) await switchAccount(tab, account.id);
   return [];
 }
 
@@ -154,7 +160,7 @@ async function openThreadWith(machine, path, link) {
   const tab = await (machine === LOCAL || path === null ? openTab(machine, path) : openRemote(machine, path, false));
   if (active !== tab) activate(tab);
   linkLanding.state = OPENED;
-  if (link.prompt) placeLinkedPrompt(tab, link.prompt, link.kind === "new" ? pickLinkedModel(tab, link) : []);
+  if (link.prompt) placeLinkedPrompt(tab, link.prompt, link.kind === "new" ? await pickLinkedModel(tab, link) : []);
   return tab;
 }
 
