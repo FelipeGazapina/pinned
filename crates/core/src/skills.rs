@@ -178,7 +178,8 @@ pub(crate) fn claude_roots(home: &Path, project: Option<&Path>, plugin_dirs: &[P
     }
     for dir in plugin_dirs {
         let Some(id) = dir.file_name().and_then(|s| s.to_str()) else { continue };
-        let Some(name) = id.split('@').next().filter(|name| !name.is_empty()) else { continue };
+        let manifest = read_json(&dir.join(".claude-plugin/plugin.json"));
+        let Some(name) = manifest["name"].as_str().or(id.split('@').next()).filter(|name| !name.is_empty()) else { continue };
         out.push(root(dir.clone(), format!("{name}:"), Place::OwnedElsewhere(OwnedElsewhere::SyncedPlugin { plugin: id.to_owned() })));
     }
     if let Some(account) = crate::commands::account(home) {

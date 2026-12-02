@@ -3458,6 +3458,7 @@ dependencies = [
  "tokio-tungstenite 0.28.0",
  "uds_windows",
  "unicode-normalization",
+ "unicode-width",
  "uuid",
  "vt100",
  "windows-native-keyring-store",

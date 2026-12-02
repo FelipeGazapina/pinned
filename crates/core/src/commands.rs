@@ -61,15 +61,32 @@ const BUILTIN: &[(&str, &str)] = &[
     ("usage", "Show session cost, plan usage, and activity stats"),
 ];
 
-/// The commands claude offers in `cwd` when its home is `claude`: its own, then the user's, the
-/// project's, and the enabled plugins', each with its skills, then plugins synced from the
-/// account's other machines (`shared`), then those claude.ai syncs for the signed-in account.
-/// A name seen before is skipped, as claude shows it once.
+/// A command or skill that a file on disk defines.
+pub(crate) struct Found {
+    pub command: Command,
+    pub file: PathBuf,
+}
+
+/// The commands claude offers in `cwd` when its home is `claude`: its own, then those on disk.
 pub fn list(claude: &Path, cwd: &Path, shared: &[PathBuf]) -> Vec<Command> {
-    let mut out: Vec<Command> = BUILTIN
+    with_builtin(BUILTIN, claude, cwd, shared)
+}
+
+/// `builtin`, the commands a session runs itself, then those on disk that no builtin hides.
+pub fn with_builtin(builtin: &[(&str, &str)], home: &Path, cwd: &Path, shared: &[PathBuf]) -> Vec<Command> {
+    let mut out: Vec<Command> = builtin
         .iter()
         .map(|(name, description)| Command { name: (*name).into(), description: (*description).into(), source: "builtin", skill: false })
         .collect();
+    out.extend(on_disk(home, cwd, shared).into_iter().map(|found| found.command).filter(|c| builtin.iter().all(|(name, _)| *name != c.name)));
+    out
+}
+
+/// The user's commands, the project's, and the enabled plugins', each with its skills, then plugins
+/// synced from the account's other machines (`shared`), then those claude.ai syncs for the
+/// signed-in account. A name seen before is skipped, as claude shows it once.
+pub(crate) fn on_disk(claude: &Path, cwd: &Path, shared: &[PathBuf]) -> Vec<Found> {
+    let mut out = vec![];
     for root in crate::skills::claude_roots(claude, Some(cwd), shared).into_iter().filter(|root| root.loaded()) {
         let source = match &root.place {
             _ if !root.prefix.is_empty() => "plugin",
@@ -109,37 +126,37 @@ pub(crate) fn synced_plugins(dir: &Path) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-fn add_commands(out: &mut Vec<Command>, dir: &Path, prefix: &str, source: &'static str) {
+fn add_commands(out: &mut Vec<Found>, dir: &Path, prefix: &str, source: &'static str) {
     let mut found = vec![];
     for file in files(dir, 3, &|p| p.extension().is_some_and(|e| e == "md")) {
         let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else { continue };
         let text = std::fs::read_to_string(&file).unwrap_or_default();
         let (meta, body) = front_matter(&text);
         let description = meta("description").unwrap_or_else(|| body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").trim_start_matches('#').trim().to_owned());
-        found.push((stem.to_owned(), description, false));
+        found.push((stem.to_owned(), description, false, file.clone()));
     }
     add(out, found, prefix, source);
 }
 
 /// The skills under `dir`, but not the synced ones in its `synced` folder, which belong to accounts.
-fn add_skills(out: &mut Vec<Command>, dir: &Path, prefix: &str, source: &'static str) {
+fn add_skills(out: &mut Vec<Found>, dir: &Path, prefix: &str, source: &'static str) {
     let mut found = vec![];
     let synced = dir.join("synced");
     for file in files(dir, 3, &|p| p.file_name().is_some_and(|n| n == "SKILL.md") && !p.starts_with(&synced)) {
         let text = std::fs::read_to_string(&file).unwrap_or_default();
         let (meta, _) = front_matter(&text);
         let Some(name) = meta("name").or_else(|| file.parent()?.file_name()?.to_str().map(str::to_owned)) else { continue };
-        found.push((name, meta("description").unwrap_or_default(), true));
+        found.push((name, meta("description").unwrap_or_default(), true, file.clone()));
     }
     add(out, found, prefix, source);
 }
 
-fn add(out: &mut Vec<Command>, mut found: Vec<(String, String, bool)>, prefix: &str, source: &'static str) {
+fn add(out: &mut Vec<Found>, mut found: Vec<(String, String, bool, PathBuf)>, prefix: &str, source: &'static str) {
     found.sort();
-    for (name, description, skill) in found {
+    for (name, description, skill, file) in found {
         let name = format!("{prefix}{name}");
-        if !out.iter().any(|c| c.name == name) {
-            out.push(Command { name, description, source, skill });
+        if !out.iter().any(|f| f.command.name == name) {
+            out.push(Found { command: Command { name, description, source, skill }, file });
         }
     }
 }

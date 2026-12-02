@@ -30,6 +30,7 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
             worker_guard::run(first);
             return Some(0);
         }
+        crate::antigravity::SUBCOMMAND => return Some(crate::antigravity::main(rest)),
         team_call::SUBCOMMAND => return Some(team_call::main(rest)),
         crate::work_board::SUBCOMMAND => return Some(crate::work_board::main(rest)),
         reminders::SUBCOMMAND => {

@@ -31,6 +31,13 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
+/// Lets `command` use the terminal this process runs on, which on Windows it would start without.
+pub fn attached(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(command, 0);
+    command
+}
+
 /// A session or agent pinned runs on a terminal of its own, starting from pinned's environment.
 pub fn pty_command(program: impl AsRef<OsStr>) -> portable_pty::CommandBuilder {
     #[allow(unused_mut)]

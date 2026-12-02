@@ -123,18 +123,33 @@ pub fn checkout(cwd: &Path, branch: &str, create: bool, from: Option<&str>, path
 /// has checked out, in the `.claude/worktrees` folder claude's own --worktree uses, which git is
 /// told to leave out of the repository's status.
 pub fn new_worktree(cwd: &Path, path: Option<&str>) -> Result<PathBuf, String> {
-    let git = |args: &[&str]| run(cwd, path, "git", args).map(|out| out.trim().to_owned()).map_err(said);
-    let root = history::project_of(Path::new(&git(&["rev-parse", "--show-toplevel"])?));
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
     let token = format!("{:08x}", (nanos as u64 ^ (u64::from(std::process::id()) << 20)) as u32);
-    let dir = root.join(".claude/worktrees").join(format!("pinned-{token}"));
+    add_worktree(cwd, path, &format!("pinned-{token}"), &format!("pinned/{token}"))
+}
+
+/// The worktree `name` in that folder, made as claude's own `--worktree` makes it when there is none.
+pub fn named_worktree(cwd: &Path, name: &str) -> Result<PathBuf, String> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) || name.starts_with(['-', '.']) {
+        return Err(format!("{name:?} is not a worktree name"));
+    }
+    add_worktree(cwd, None, name, &format!("worktree-{name}"))
+}
+
+fn add_worktree(cwd: &Path, path: Option<&str>, name: &str, branch: &str) -> Result<PathBuf, String> {
+    let git = |args: &[&str]| run(cwd, path, "git", args).map(|out| out.trim().to_owned()).map_err(said);
+    let root = history::project_of(Path::new(&git(&["rev-parse", "--show-toplevel"])?));
+    let dir = root.join(".claude/worktrees").join(name);
+    if dir.join(".git").is_file() {
+        return Ok(dir);
+    }
     let exclude = cwd.join(git(&["rev-parse", "--git-common-dir"])?).join("info/exclude");
     let listed = std::fs::read_to_string(&exclude).unwrap_or_default();
     if !listed.lines().any(|l| l.trim() == "/.claude/worktrees/") {
         let _ = std::fs::create_dir_all(exclude.parent().unwrap_or(cwd));
         let _ = std::fs::write(&exclude, format!("{listed}{}/.claude/worktrees/\n", if listed.is_empty() || listed.ends_with('\n') { "" } else { "\n" }));
     }
-    git(&["worktree", "add", "-q", "-b", &format!("pinned/{token}"), &dir.display().to_string(), "HEAD"])?;
+    git(&["worktree", "add", "-q", "-b", branch, &dir.display().to_string(), "HEAD"])?;
     Ok(dir)
 }
 
