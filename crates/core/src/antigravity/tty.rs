@@ -42,59 +42,17 @@ mod sys {
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(unix))]
 mod sys {
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::System::Console::*;
-
-    /// The console hands over each key as a terminal's bytes and takes escape sequences, until this is dropped.
-    pub struct Raw([(STD_HANDLE, CONSOLE_MODE); 2]);
-
-    fn handle(of: STD_HANDLE) -> HANDLE {
-        // SAFETY: only asks for a handle the process already has.
-        unsafe { GetStdHandle(of) }
-    }
+    pub struct Raw;
 
     impl Raw {
         pub fn start() -> std::io::Result<Raw> {
-            let mode = |of| {
-                let mut mode = 0;
-                // SAFETY: writes the one mode it is given.
-                if unsafe { GetConsoleMode(handle(of), &mut mode) } == 0 { Err(std::io::Error::last_os_error()) } else { Ok(mode) }
-            };
-            let before = [(STD_INPUT_HANDLE, mode(STD_INPUT_HANDLE)?), (STD_OUTPUT_HANDLE, mode(STD_OUTPUT_HANDLE)?)];
-            let raw = Raw(before);
-            let input = before[0].1 & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT) | ENABLE_VIRTUAL_TERMINAL_INPUT;
-            let output = before[1].1 | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
-            for (of, mode) in [(STD_INPUT_HANDLE, input), (STD_OUTPUT_HANDLE, output)] {
-                // SAFETY: sets a mode on a console handle of this process.
-                if unsafe { SetConsoleMode(handle(of), mode) } == 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            // SAFETY: changes how this console reads and writes bytes, which is UTF-8 here.
-            unsafe { (SetConsoleCP(65001), SetConsoleOutputCP(65001)) };
-            Ok(raw)
+            Err(std::io::ErrorKind::Unsupported.into())
         }
     }
 
-    impl Drop for Raw {
-        fn drop(&mut self) {
-            for (of, mode) in self.0 {
-                // SAFETY: restores the mode `start` read from the same handle.
-                unsafe { SetConsoleMode(handle(of), mode) };
-            }
-        }
-    }
-
-    /// Its columns and rows.
     pub fn size() -> Option<(usize, usize)> {
-        // SAFETY: an all-zero CONSOLE_SCREEN_BUFFER_INFO is valid, and the call writes one.
-        let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
-        if unsafe { GetConsoleScreenBufferInfo(handle(STD_OUTPUT_HANDLE), &mut info) } == 0 {
-            return None;
-        }
-        let window = info.srWindow;
-        Some(((window.Right - window.Left + 1).max(1) as usize, (window.Bottom - window.Top + 1).max(1) as usize))
+        None
     }
 }

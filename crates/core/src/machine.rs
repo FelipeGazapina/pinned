@@ -2811,6 +2811,10 @@ impl Machine {
         if self.is_room_tab(tab) {
             return self.tab(tab, |t| t.cwd.display().to_string());
         }
+        // Its sessions run in pinned itself, which is no console program there and gets no terminal.
+        if cfg!(windows) && self.tab(tab, |t| t.account.provider == Provider::Antigravity)? {
+            return Err("Antigravity is not available on Windows yet. Use it on a Mac or a Linux machine.".into());
+        }
         // A headless child's thread has no session of its own while the child works.
         if self.thread_task(tab, false).is_some_and(|task| self.delegates.get(&task).is_some_and(|t| t.thread.is_some_and(|thread| !thread.runs))) {
             return self.tab(tab, |t| t.cwd.display().to_string());

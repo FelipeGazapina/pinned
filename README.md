@@ -331,8 +331,10 @@ from the one `agy` uses in your own terminal. An Antigravity thread works as a C
 does: permissions, questions, plans, access modes, models and effort, skills, subagent
 workers, MCP servers, project memory, the orchestrator, workflows, resume and fork. In a folder with
 hooks, allow rules or MCP servers of its own, its first thread asks whether you trust the folder, and
-leaves them off until you do. Google reports no limits to pinned, so the usage meter stays hidden,
-and the global orchestrator still needs a Claude Code account.
+leaves them off until you do. `agy` reads some files without asking pinned, so a rule that denies
+`Read` does not hold for those. Google reports no limits to pinned, so the usage meter stays hidden,
+and the global orchestrator still needs a Claude Code account. Antigravity is not available on
+Windows yet.
 
 Each added account keeps its credentials in a home of its own, which pinned passes to the CLI
 as `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `PINNED_ANTIGRAVITY_HOME`: on a Mac,
