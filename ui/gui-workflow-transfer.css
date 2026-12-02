@@ -1,0 +1,58 @@
+/* Shared workflow import modal styles (gui-workflow-transfer.js). */
+
+#shell-dialog .wf-import { gap: 14px; }
+.wf-import-drop {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px dashed var(--g-border);
+  background: var(--g-raised);
+}
+.wf-import-drop.over {
+  border-color: var(--g-primary);
+  background: color-mix(in srgb, var(--g-hover) 60%, transparent);
+}
+.wf-import-drop > div { min-width: 0; font-size: 13px; }
+.wf-import-drop p { margin: 2px 0 0; font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+.wf-import-field { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--g-muted); }
+.wf-import-field textarea {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 150px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--g-input);
+  background: var(--g-field);
+  color: var(--g-fg);
+  font: 12px/1.5 var(--g-mono);
+  resize: vertical;
+}
+.wf-import-field textarea:focus {
+  outline: none;
+  border-color: var(--g-primary);
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--g-primary) 24%, transparent);
+}
+
+.wf-import-preview {
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 1px solid var(--g-border);
+  background: var(--g-raised);
+  font-size: 13px;
+}
+.wf-import-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px 14px;
+  padding: 8px 12px;
+}
+.wf-import-row + .wf-import-row { border-top: 1px solid var(--g-border); }
+.wf-import-k { color: var(--g-muted); }
+.wf-import-v { color: var(--g-fg); font-weight: 500; overflow-wrap: anywhere; }

@@ -174,6 +174,17 @@ const TRIGGERS = {
     sentence: (c, where) =>
       `When a new error shows up in PostHog, ${who(c)} judges it${where}${c.team.trim() ? ` and files a ticket in ${c.team.trim()} when it is worth one` : ""}.`,
   },
+  manual: {
+    text: "Only when you run it",
+    pitch: "Runs only when you click Run now.",
+    step: "manual-trigger",
+    steps: () => [["agent", "run now"]],
+    subject: "run",
+    name: "Manual workflow",
+    trigger: () => ({ kind: "manual" }),
+    instructions: () => "",
+    sentence: (c, where) => `Runs only when you click Run now; ${who(c)} runs it${where}.`,
+  },
 };
 const orList = (names) => new Intl.ListFormat("en", { type: "disjunction" }).format(names);
 
@@ -638,9 +649,11 @@ let posthogAdding = false;
 
 /** Every connected PostHog project, the default first. An older hub only answers the one `posthog`. */
 const posthogProjects = () => (settings.posthog_projects?.length ? settings.posthog_projects : settings.posthog ? [settings.posthog] : []);
-/** The project a workflow's PostHog trigger reads: the one it names, or the default when it names none. */
+/** The project a workflow's PostHog trigger reads: the one it names, or the default when it names none.
+ * An imported file leaves the name out as null, which reads none until one is picked. */
 const posthogProjectOf = (c) => {
   const id = c.trigger?.source?.project;
+  if (id === null) return undefined;
   return id ? posthogProjects().find((p) => p.project === id) : posthogProjects()[0];
 };
 const posthogProjectName = (p) => p.project_name || `project ${p.project}`;
@@ -842,8 +855,9 @@ function slackBotSelect(c) {
  * names none, and reads the default until it is saved here. */
 function posthogProjectSelect(c) {
   const projects = posthogProjects();
+  const unpicked = c.trigger.source?.project === null;
   const named = c.trigger.source?.project ?? "";
-  if (projects.length < 2 && !named) return "";
+  if (projects.length < (unpicked ? 1 : 2) && !named) return "";
   const ids = projects.map((p) => p.project);
   if (named && !ids.includes(named)) ids.push(named);
   const label = (id) => {
@@ -851,7 +865,8 @@ function posthogProjectSelect(c) {
     if (!p) return `Project ${id} (not connected)`;
     return `${posthogProjectName(p)} on ${posthogHostName(p.host)}${p === projects[0] ? " (default)" : ""}`;
   };
-  return `<label>Project ${select("trigger.source.project", ids, label, named || projects[0].project)}</label>`;
+  const ask = unpicked ? `<option value="" disabled selected>Pick a project</option>` : "";
+  return `<label>Project <select data-bind="trigger.source.project">${ask}${options(ids, label, unpicked ? "" : named || projects[0].project)}</select></label>`;
 }
 
 const kindHtml = (c) => `<label>Starts when ${select("trigger.kind", Object.keys(TRIGGERS), (t) => TRIGGERS[t].text, c.trigger.kind)}</label>`;
@@ -868,6 +883,8 @@ const moveStep = (stage) => ({
   fields: (c) => `<label>Column ${input(`columns.${stage}`, c.columns[stage], 'list="linear-columns" placeholder="In Dev"')}</label>
     <p class="hint">Matched by name, ignoring case, within the issue's team.${subject(c) === "thread" ? " A thread has no issue until the session files one, so this applies from then on." : ""}</p>`,
 });
+
+const linearScopeIssues = ({ trigger }) => [trigger.scope?.team === null && "Name the Linear team.", trigger.scope?.project === null && "Name the Linear project."];
 
 const linearScopeFields = (c) => {
   const scope = c.trigger.scope ?? LINEAR_SCOPE();
@@ -913,6 +930,7 @@ const STEPS = {
     title: "Issue changes status",
     trigger: true,
     summary: (c) => {
+      if (c.trigger.from === null || c.trigger.to === null) return "Name a status";
       const from = (c.trigger.from ?? "").trim();
       const to = (c.trigger.to ?? "").trim();
       if (from && to) return `From “${from}” to “${to}”`;
@@ -920,7 +938,13 @@ const STEPS = {
       if (from) return `Leaves “${from}”`;
       return "Any status change";
     },
-    issues: (c) => [!settings.linear && "Connect Linear under Connectors."].filter(Boolean),
+    issues: (c) =>
+      [
+        !settings.linear && "Connect Linear under Connectors.",
+        c.trigger.from === null && "Name the status the issue leaves.",
+        c.trigger.to === null && "Name the status the issue moves to.",
+        ...linearScopeIssues(c),
+      ].filter(Boolean),
     fields: (c) => `${kindHtml(c)}${connectForHtml("linear-status")}
       <div class="grid">
         <label>From ${input("trigger.from", c.trigger.from ?? "", 'list="linear-columns" placeholder="Any column"')}</label>
@@ -942,7 +966,7 @@ const STEPS = {
       if (to.kind === "user") return (to.name ?? "").trim() ? `Assigned to ${(to.name ?? "").trim()}` : "Assigned to a person";
       return "Assigned to me";
     },
-    issues: (c) => [!settings.linear && "Connect Linear under Connectors.", c.trigger.to?.kind === "user" && !(c.trigger.to.id ?? "").trim() && "Name the person."].filter(Boolean),
+    issues: (c) => [!settings.linear && "Connect Linear under Connectors.", c.trigger.to?.kind === "user" && !(c.trigger.to.id ?? "").trim() && "Name the person.", ...linearScopeIssues(c)].filter(Boolean),
     fields: (c) => `${kindHtml(c)}${connectForHtml("linear-assigned")}
       ${assignedToHtml(c)}
       ${linearScopeFields(c)}
@@ -993,6 +1017,17 @@ ${slackBotSelect(c)}
         }</p>`;
     },
   },
+  "manual-trigger": {
+    tone: "called",
+    icon: "▶",
+    app: "Workflow",
+    title: "Run manually",
+    trigger: true,
+    summary: () => "Only when you click Run now",
+    issues: () => [],
+    fields: (c) => `${kindHtml(c)}
+      <p class="hint">This workflow does not watch any integration. Start it whenever you want with Run now.</p>`,
+  },
   "observability-trigger": {
     tone: "posthog",
     icon: "◆",
@@ -1006,7 +1041,7 @@ ${slackBotSelect(c)}
     issues: (c) =>
       [
         !posthogProjects().length && "Connect PostHog under Connectors.",
-        posthogProjects().length && !posthogProjectOf(c) && `PostHog project ${c.trigger.source.project} is not connected: pick another one.`,
+        posthogProjects().length && !posthogProjectOf(c) && (c.trigger.source.project === null ? "Pick a PostHog project." : `PostHog project ${c.trigger.source.project} is not connected: pick another one.`),
       ].filter(Boolean),
     fields: (c) => {
       const project = posthogProjectOf(c);
@@ -1339,13 +1374,17 @@ function connectorsHtml() {
   const intro = `<h2>Workflows</h2>
     <p class="hint">A workflow watches a connector and opens a Claude Code tab on its own when something happens, so the agent starts before you ask.</p>
     ${workflowNotice()}`;
-  if (!settings.linear && !hasSlack() && !settings.posthog) {
+  if (!settings.linear && !hasSlack() && !settings.posthog && !settings.connectors.length) {
     return `${intro}<div class="card"><p>Connect Linear, Slack or PostHog first.</p>
-      <div class="actions"><button class="primary" data-action="go-integrations">Go to Connectors</button></div></div>`;
+      <div class="actions"><button class="primary" data-action="go-integrations">Go to Connectors</button>
+      <button class="secondary" data-action="import-connector">Import workflow</button></div></div>`;
   }
   return `${intro}
     ${settings.connectors.map(cardHtml).join("")}
-    <button class="new-card" data-action="new-connector">＋ New workflow</button>
+    <div class="workflow-list-actions">
+      <button class="new-card" data-action="new-connector">＋ New workflow</button>
+      <button class="new-card import-card" data-action="import-connector">Import workflow</button>
+    </div>
     <p class="hint${checkedStale() ? " stale" : ""}" id="checked">${esc(checkedText())}</p>`;
 }
 
@@ -1358,6 +1397,7 @@ function cardHtml(c, i) {
       <b>${esc(c.name)}</b>
       <span class="hint">${esc(sentence(c))}</span>
     </button>
+    <button class="secondary export-flow" data-action="export-connector" title="Export basic workflow configuration">Export</button>
     ${run.button}
     ${switchHtml('data-toggle="enabled"', c.enabled)}
     ${run.outcome}
@@ -1436,6 +1476,7 @@ function workflowEditorHtml() {
       <button class="secondary" data-action="close-editor" title="Back to workflows">←</button>
       ${input("name", c.name, 'class="title" placeholder="Workflow name"')}
       ${switchHtml('data-bind="enabled"', c.enabled)}
+      <button class="secondary" data-action="export-connector" title="Export basic workflow configuration">Export</button>
       ${c.id ? `<button class="secondary danger" data-action="delete-connector">Delete</button>` : ""}
       <button class="primary" id="save-connector" data-action="save-connector" title="Save (⌘S)"></button>
     </div>
@@ -1471,6 +1512,7 @@ const WATCH_STEP = {
   "slack-message": "message-trigger",
   called: "called-trigger",
   observability: "observability-trigger",
+  manual: "manual-trigger",
 };
 const LINEAR_TRIGGER = new Set(["linear-label", "linear-status", "linear-assigned"]);
 
@@ -2170,17 +2212,25 @@ function tidyAssignee(to) {
   return { kind: "me" };
 }
 
+/** Null is a name an imported file leaves out, which `STEPS` asks for before a save. */
+const tidyLinearName = (name) => (name === null ? null : trimmed(name));
+
 function tidyTrigger(trigger) {
   const { kind, label, channel, decide, apps } = trigger ?? {};
   const out = { kind };
   if (label !== undefined) out.label = trimmed(label);
   if (channel !== undefined) out.channel = trimmed(channel);
   if (kind === "slack-message" && apps) out.apps = true;
+  if (kind === "schedule" && trigger?.schedule?.kind === "cron") {
+    out.schedule = { kind: "cron", expr: trimmed(trigger.schedule.expr) };
+    out.tz = trimmed(trigger.tz);
+  }
   if (kind === "observability") {
     out.source = { kind: trigger.source?.kind ?? "posthog" };
     // With a choice of projects, the default is saved by its id, so removing it never moves the workflow.
     const project = trimmed(trigger.source?.project) || (posthogProjects().length > 1 ? posthogProjects()[0].project : "");
-    if (project) out.source.project = project;
+    if (trigger.source?.project === null) out.source.project = null;
+    else if (project) out.source.project = project;
   }
   if (decide) {
     out.decide = {
@@ -2196,12 +2246,12 @@ function tidyTrigger(trigger) {
     };
   }
   if (kind === "linear-status" || kind === "linear-assigned") {
-    out.scope = { team: trimmed(trigger.scope?.team), project: trimmed(trigger.scope?.project) };
+    out.scope = { team: tidyLinearName(trigger.scope?.team), project: tidyLinearName(trigger.scope?.project) };
     out.by = trigger.by || "anyone";
   }
   if (kind === "linear-status") {
-    out.from = trimmed(trigger.from);
-    out.to = trimmed(trigger.to);
+    out.from = tidyLinearName(trigger.from);
+    out.to = tidyLinearName(trigger.to);
   }
   if (kind === "linear-assigned") out.to = tidyAssignee(trigger.to);
   return out;
@@ -2240,7 +2290,7 @@ function tidy(c) {
   return out;
 }
 
-const defaultText = (c) => TRIGGERS[c.trigger.kind].instructions(c);
+const defaultText = (c) => TRIGGERS[c.trigger?.kind]?.instructions?.(c) ?? "";
 
 /** Fields that change which steps the flow has, so the draft is reshaped and the editor redrawn. */
 const RESHAPES = {
@@ -2267,7 +2317,9 @@ const RESHAPES = {
 function reshape(change) {
   const before = view.draft;
   const after = change(clone(before));
-  if (before.name === TRIGGERS[before.trigger.kind].name) after.name = TRIGGERS[after.trigger.kind].name;
+  const beforeName = TRIGGERS[before.trigger?.kind]?.name;
+  const afterName = TRIGGERS[after.trigger?.kind]?.name;
+  if (beforeName && afterName && before.name === beforeName) after.name = afterName;
   if (before.instructions.trim() === defaultText(before).trim()) after.instructions = defaultText(after);
   if (before.trigger.kind !== after.trigger.kind) view.open = after.graph?.nodes?.find((n) => graphNodeKind(n) === "trigger")?.id ?? view.open;
   if (after.graph) syncWatchFromTrigger(after);
@@ -2547,6 +2599,26 @@ const actions = {
   "new-connector"() {
     view = { name: "pick" };
     redraw();
+  },
+  "export-connector"(button) {
+    const card = button?.closest?.(".flow-card");
+    const connector = card ? settings.connectors[Number(card.dataset.index)] : view.name === "edit" ? view.draft : null;
+    if (!connector || typeof downloadWorkflowExport !== "function") return;
+    downloadWorkflowExport(connector);
+  },
+  "import-connector"() {
+    if (typeof openWorkflowImportDialog !== "function") return;
+    openWorkflowImportDialog({
+      target: "personal",
+      onImport(parsed) {
+        const api = globalThis.PinnedWorkflowTransfer;
+        if (!api) return;
+        const draft = api.toPersonalDraft(parsed, { startingGraph: graphApi()?.startingGraph });
+        edit(-1, draft);
+        view.original = "";
+        redraw();
+      },
+    });
   },
   "connect-for-trigger"(button) {
     pendingWorkflow = { kind: button.dataset.kind };

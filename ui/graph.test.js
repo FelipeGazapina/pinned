@@ -442,6 +442,16 @@ test("an observability trigger round-trips through the graph watch with its sour
   assert.deepEqual(triggerFromWatch(watchOf(observes)), observes);
 });
 
+test("manual and schedule triggers round-trip through the graph watch", () => {
+  const manual = { kind: "manual" };
+  assert.deepEqual(watchOf(manual), manual);
+  assert.deepEqual(triggerFromWatch(watchOf(manual)), manual);
+
+  const scheduled = { kind: "schedule", schedule: { kind: "cron", expr: "0 9 * * 1-5" }, tz: "America/Sao_Paulo" };
+  assert.deepEqual(watchOf(scheduled), scheduled);
+  assert.deepEqual(triggerFromWatch(watchOf(scheduled)), scheduled);
+});
+
 test("starting graph keeps a linear status watch", () => {
   const graph = startingGraph({ trigger: { kind: "linear-status", from: "", to: "Ready", scope: { team: "ENG", project: "" }, by: "anyone" } });
   assert.deepEqual(graph.nodes[0].watch, { kind: "linear-status", from: "", to: "Ready", scope: { team: "ENG", project: "" }, by: "anyone" });
