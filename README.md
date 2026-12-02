@@ -329,9 +329,10 @@ An **Antigravity** account runs Google's official `agy` CLI as its Agent Client 
 install it from Google. The sign-in, the models and the tools stay with `agy`, on a profile apart
 from the one `agy` uses in your own terminal. An Antigravity thread works as a Claude Code one
 does: permissions, questions, plans, access modes, models and effort, skills, subagent
-workers, MCP servers, project memory, the orchestrator, workflows, resume and fork. Google reports
-no limits to pinned, so the usage meter stays hidden, and the global orchestrator still needs a
-Claude Code account.
+workers, MCP servers, project memory, the orchestrator, workflows, resume and fork. In a folder with
+hooks, allow rules or MCP servers of its own, its first thread asks whether you trust the folder, and
+leaves them off until you do. Google reports no limits to pinned, so the usage meter stays hidden,
+and the global orchestrator still needs a Claude Code account.
 
 Each added account keeps its credentials in a home of its own, which pinned passes to the CLI
 as `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `PINNED_ANTIGRAVITY_HOME`: on a Mac,
