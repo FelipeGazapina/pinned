@@ -21,6 +21,10 @@ pub struct Trust {
     pub servers: Vec<String>,
 }
 
+/// The folders of a project `agy` looks in, and what it finds there and runs without a question.
+pub const PLACES: [&str; 4] = [".agents", ".agent", "_agents", "_agent"];
+pub const UNASKED: [&str; 4] = ["hooks.json", "mcp_config.json", "plugins.json", "plugins"];
+
 /// The user's word on the MCP servers of projects, by project and name. It holds for a server as it
 /// was when they gave it.
 const SERVERS: &str = "mcp-servers.json";
@@ -72,12 +76,14 @@ impl Trust {
         Trust { folder, servers: if folder { Servers::read(home, cwd).approved } else { vec![] } }
     }
 
-    /// Whether `agy` may start in `cwd`, or what the project would have it run there.
+    /// Whether `agy` may take a prompt in `cwd`, or what the project would have it run first.
     pub fn admits(&self, cwd: &Path) -> Result<(), String> {
-        match runs_unasked(cwd).filter(|_| !self.folder) {
-            Some(file) => Err(format!("Antigravity runs what {} lists as soon as it starts, so it starts here only once you trust this folder. Open a session in it to be asked.", file.display())),
-            None => Ok(()),
+        if self.folder {
+            return Ok(());
         }
+        runs_unasked(cwd).map_or(Ok(()), |file| {
+            Err(format!("Antigravity runs what {} holds without asking, so it works here only once you trust this folder. Open a new session in it to be asked.", file.display()))
+        })
     }
 
     /// Asks on `screen` for what is not settled yet. None once the terminal is gone.
@@ -147,8 +153,10 @@ fn runs_something(cwd: &Path) -> bool {
 /// to the repository's own, and starts without a question.
 fn runs_unasked(cwd: &Path) -> Option<PathBuf> {
     let root = cwd.ancestors().find(|dir| dir.join(".git").exists()).unwrap_or(cwd);
-    let places = cwd.ancestors().take_while(|dir| dir.starts_with(root)).flat_map(|dir| [".agents", ".agent", "_agents", "_agent"].map(|name| dir.join(name)));
-    places.flat_map(|place| ["hooks.json", "mcp_config.json", "plugins.json", "plugins"].map(|name| place.join(name))).find(|file| file.exists())
+    let places = cwd.ancestors().take_while(|dir| dir.starts_with(root)).flat_map(|dir| PLACES.map(|name| dir.join(name)));
+    // Other agents keep a list of plugins in a file of that folder, which `agy` does not read.
+    let holds = |file: &PathBuf| std::fs::read_dir(file).map_or(file.exists(), |mut inside| inside.any(|at| at.is_ok_and(|at| at.path().is_dir())));
+    places.flat_map(|place| UNASKED.map(|name| place.join(name))).find(holds)
 }
 
 /// The option the user picked, None inside when they dismissed the menu.
@@ -271,9 +279,10 @@ mod tests {
             assert_eq!(asked(&home, &cwd, &["2"]).0.unwrap().admits(&cwd), Ok(()));
             assert_eq!(Trust::read(&home, &cwd).admits(&cwd), Ok(()), "it is asked once");
         }
-        let skills = dir.path().join("e/.agents/skills/s");
-        std::fs::create_dir_all(&skills).unwrap();
-        assert_eq!(Trust::default().admits(&dir.path().join("e")), Ok(()), "a skill runs nothing by itself");
+        let agents = dir.path().join("e/.agents");
+        ["skills/s", "plugins"].iter().for_each(|inner| std::fs::create_dir_all(agents.join(inner)).unwrap());
+        std::fs::write(agents.join("plugins/marketplace.json"), "{}").unwrap();
+        assert_eq!(Trust::default().admits(&dir.path().join("e")), Ok(()), "neither a skill nor another agent's list of plugins runs anything");
     }
 
     #[test]

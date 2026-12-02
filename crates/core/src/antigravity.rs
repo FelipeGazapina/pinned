@@ -33,7 +33,7 @@ use screen::Screen;
 use serde_json::json;
 use session::{Event, Front, Session, Start};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
 use trust::Trust;
 
@@ -67,7 +67,7 @@ pub fn main(args: &[String]) -> i32 {
             println!("{}", json!({ "loggedIn": profile.signed_in(agy) }));
             Ok(0)
         }
-        _ => converse(profile, agy, &flags),
+        _ => std::env::current_dir().map_err(|e| e.to_string()).and_then(|here| converse(profile, agy, &flags, here)),
     };
     ended.unwrap_or_else(|why| {
         if flags.format != Format::Text {
@@ -91,8 +91,7 @@ fn login(profile: &Profile, agy: &Path) -> Result<i32, String> {
     Ok(signed)
 }
 
-fn converse(profile: Profile, agy: &Path, flags: &Flags) -> Result<i32, String> {
-    let here = std::env::current_dir().map_err(|e| e.to_string())?;
+fn converse(profile: Profile, agy: &Path, flags: &Flags, here: PathBuf) -> Result<i32, String> {
     let cwd = flags.worktree.as_ref().map_or(Ok(here.clone()), |name| crate::branches::named_worktree(&here, name))?;
     let first = if flags.print { Some(asked(flags)?) } else { flags.prompt.clone() };
     // The transcript of a run nobody goes back to leaves with it.
@@ -122,6 +121,7 @@ fn converse(profile: Profile, agy: &Path, flags: &Flags) -> Result<i32, String> 
         keeps: passing.as_ref().map_or_else(|| profile.home.clone(), |dir| dir.path().to_owned()),
         profile,
         cwd,
+        trust,
         settings,
         kit,
         mode: flags.mode.unwrap_or(if flags.bypass { Mode::Bypass } else { Mode::Manual }),
@@ -162,4 +162,21 @@ fn read_keys(events: Sender<Event>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_headless_run_starts_nothing_where_the_project_would_run_things_first() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".agents")).unwrap();
+        std::fs::write(dir.path().join(".agents/hooks.json"), "{}").unwrap();
+        let flags = Flags::parse(&["-p".to_owned(), "hi".to_owned()]);
+        let run = || converse(Profile { home: dir.path().join("home") }, Path::new("no-agy"), &flags, dir.path().to_owned()).unwrap_err();
+        assert!(run().contains(".agents/hooks.json"), "{}", run());
+        std::fs::remove_dir_all(dir.path().join(".agents")).unwrap();
+        assert!(!run().contains(".agents"), "{}", run());
+    }
 }

@@ -2,7 +2,7 @@
 //! yes, the questions, the plan, its commands and its hooks.
 
 use super::acp::{Agent, Answer, Incoming};
-use super::failure;
+use super::failure::{self, Failure};
 use super::flags::{Format, Mode};
 use super::input::Input;
 use super::keys::{Key, Keys};
@@ -14,6 +14,7 @@ use super::prompt::{self, reminder, Prompt};
 use super::screen::{Line, Screen, DIM, ERROR};
 use super::tools::{self, Call, Outcome};
 use super::transcript::{Tokens, Transcript};
+use super::trust::Trust;
 use super::{tty, view};
 use crate::claude_models::CLAUDE_EFFORT;
 use serde_json::{json, Value};
@@ -112,6 +113,8 @@ struct Turn {
     /// The last message, all of it, and whether the next words start another one.
     last_text: String,
     said: bool,
+    /// What `agy` told of an error. The model's own words when it goes on or no error is logged.
+    error: Option<String>,
     calls: Vec<Call>,
     /// What a call is answered with, where `agy` does not say it.
     answers: HashMap<String, Outcome>,
@@ -147,6 +150,7 @@ impl Turn {
             heard: Instant::now(),
             last_text: String::new(),
             said: false,
+            error: None,
             calls: vec![],
             answers: HashMap::new(),
             tokens: Tokens::default(),
@@ -166,6 +170,22 @@ impl Turn {
     fn takes_words(&self) -> bool {
         !self.hooks && !self.compacts && self.stopped.is_none() && self.refused.is_none()
     }
+
+    /// Adds to the message that streams in.
+    fn says(&mut self, text: &str) {
+        if std::mem::take(&mut self.said) {
+            self.last_text.clear();
+        }
+        let text = if self.last_text.is_empty() { text.trim_start_matches('\n') } else { text };
+        self.last_text.push_str(text);
+        self.text.push_str(text);
+    }
+
+    fn had_no_error(&mut self) {
+        if let Some(text) = self.error.take() {
+            self.says(&text);
+        }
+    }
 }
 
 /// What a session is made of before it runs.
@@ -174,6 +194,7 @@ pub struct Start {
     /// Whose `projects` folder the transcript goes to.
     pub keeps: PathBuf,
     pub cwd: PathBuf,
+    pub trust: Trust,
     pub settings: Settings,
     pub kit: Kit,
     pub mode: Mode,
@@ -193,6 +214,7 @@ pub struct Session {
     profile: Profile,
     keeps: PathBuf,
     cwd: PathBuf,
+    trust: Trust,
     settings: Arc<Settings>,
     kit: Kit,
     /// The MCP servers' names.
@@ -245,7 +267,7 @@ pub struct Session {
 impl Session {
     /// Opens the conversation `start` names, or a new one.
     pub fn open(agent: Agent, start: Start, front: Front, events: Sender<Event>) -> Result<Session, String> {
-        let Start { profile, keeps, cwd, settings, kit, mode, bypass, name, resume, model, effort } = start;
+        let Start { profile, keeps, cwd, trust, settings, kit, mode, bypass, name, resume, model, effort } = start;
         let params = |session: Option<&str>| {
             let mut params = json!({ "cwd": cwd, "mcpServers": kit.servers, "_meta": { "antigravity": { "systemPrompt": { "append": kit.system() } } } });
             if let Some(session) = session {
@@ -332,6 +354,7 @@ impl Session {
             profile,
             keeps,
             cwd,
+            trust,
             kit,
         };
         session.set_agent_mode();
@@ -422,20 +445,16 @@ impl Session {
         }
         let ends = |c: char| !c.is_alphanumeric() && !matches!(c, ' ' | ',' | '(' | '-');
         let in_code = turn.text.lines().filter(|l| l.trim_start().starts_with("```")).count() % 2 == 1;
-        if silent > QUIET && turn.text.ends_with(ends) && !in_code && failure::said(&turn.text).is_none() {
+        if silent > QUIET && turn.text.ends_with(ends) && !in_code {
             self.flush();
         }
+        let Some(turn) = self.turn.as_ref().filter(|t| !t.hooks && t.stopped.is_none() && t.judged.is_empty() && self.asks.is_empty()) else { return };
         // agy never answers a prompt that joined a model call which then failed.
-        let unanswered = self.turn.as_ref().is_some_and(|t| !t.outstanding.is_empty() && !t.hooks && t.calls.is_empty() && t.stopped.is_none());
-        if unanswered && silent > QUIET && self.asks.is_empty() && self.broke() {
+        if silent > QUIET && (turn.woke || !turn.outstanding.is_empty()) && self.broke() {
             return self.fail(None, false);
         }
-        let quiet = |turn: &Turn| if turn.counted { WOKE_QUIET.0 } else { WOKE_QUIET.1 };
-        if self.turn.as_ref().is_some_and(|t| t.woke && !t.hooks && t.calls.is_empty() && silent > quiet(t)) && self.asks.is_empty() {
-            match self.broke() {
-                true => self.fail(None, false),
-                false => self.completed(),
-            }
+        if turn.woke && turn.calls.is_empty() && silent > if turn.counted { WOKE_QUIET.0 } else { WOKE_QUIET.1 } {
+            self.completed();
         }
     }
 
@@ -491,7 +510,7 @@ impl Session {
         while let Some(next) = self.queued.front() {
             let into_turn = match &self.turn {
                 None => false,
-                Some(turn) if prompt::command(&next.text).is_none() && turn.takes_words() && self.asks.is_empty() => true,
+                Some(_) if prompt::command(&next.text).is_none() && self.takes_words() => true,
                 Some(_) => return,
             };
             match self.queued.pop_front() {
@@ -500,6 +519,11 @@ impl Session {
                 None => return,
             }
         }
+    }
+
+    /// Whether `agy` takes words for the turn now. Those that come too late start a turn of their own.
+    fn takes_words(&self) -> bool {
+        self.asks.is_empty() && self.turn.as_ref().is_some_and(Turn::takes_words) && self.trust.admits(&self.cwd).is_ok()
     }
 
     fn begin(&mut self, text: String) {
@@ -540,9 +564,7 @@ impl Session {
     }
 
     fn write_words(&mut self, typed: &str, shown: &str) {
-        let error = self.turn.as_mut().and_then(|t| failure::said(&t.text).map(|at| t.text.split_off(at)));
         self.flush();
-        self.turn.iter_mut().zip(&error).for_each(|(turn, error)| turn.text.push_str(error));
         self.done.extend(view::prompt(typed));
         self.log.steer(shown);
     }
@@ -555,15 +577,23 @@ impl Session {
         turn.said |= turn.outstanding.len() == 1;
     }
 
+    /// Sends what the turn is for. `agy` reads what the project has it run with each prompt.
+    fn prompt(&mut self, blocks: Value) {
+        match self.trust.admits(&self.cwd) {
+            Ok(()) => self.send(blocks, Sent::Turn),
+            Err(text) => self.fail_with(Failure { text, limit: false, resets: None }),
+        }
+    }
+
     /// Goes on with the turn by itself, for what the user did not type.
     fn go_on(&mut self, text: &str) {
         self.log.note(text);
-        self.send(json!([{ "type": "text", "text": reminder(text) }]), Sent::Turn);
+        self.prompt(json!([{ "type": "text", "text": reminder(text) }]));
     }
 
     /// Tells the agent at work what waits for the next prompt.
     fn tell(&mut self) {
-        if !self.context.is_empty() && self.asks.is_empty() && self.turn.as_ref().is_some_and(Turn::takes_words) {
+        if !self.context.is_empty() && self.takes_words() {
             let text = std::mem::take(&mut self.context).join("\n\n");
             self.log.note(&text);
             self.send(json!([{ "type": "text", "text": reminder(&text) }]), Sent::Note(text));
@@ -630,6 +660,9 @@ impl Session {
 
     /// A new conversation in the same session.
     fn clear(&mut self) -> String {
+        if let Err(why) = self.trust.admits(&self.cwd) {
+            return why;
+        }
         let params = json!({ "cwd": self.cwd, "mcpServers": self.kit.servers, "_meta": { "antigravity": { "systemPrompt": { "append": self.kit.system() } } } });
         let config = match self.agent.call("session/new", params, CONFIG_WAIT) {
             Ok(config) => config,
@@ -685,12 +718,10 @@ impl Session {
                     self.flush();
                 }
                 let turn = self.turn();
-                if std::mem::take(&mut turn.said) {
-                    turn.last_text.clear();
+                match text.starts_with(failure::SAID) {
+                    true => turn.error = Some(text.to_owned()),
+                    false => turn.says(text),
                 }
-                let text = if turn.last_text.is_empty() { text.trim_start_matches('\n') } else { text };
-                turn.last_text.push_str(text);
-                turn.text.push_str(text);
                 turn.counted = false;
             }
             "agent_thought_chunk" if !text.is_empty() => {
@@ -728,7 +759,9 @@ impl Session {
             self.turn = Some(Turn { woke: true, ..Turn::new() });
             self.hook("UserPromptSubmit", json!({ "prompt": "<task-notification>" }), None);
         }
-        self.turn().heard = Instant::now();
+        let turn = self.turn();
+        turn.had_no_error();
+        turn.heard = Instant::now();
         self.leave_running();
     }
 
@@ -895,19 +928,18 @@ impl Session {
         }
     }
 
-    /// Whether the turn's last model call failed, which `agy` says at the end of the last message and
-    /// answers as any other turn. A step with an error alone may be one it tries again.
+    /// Whether the turn's last model call failed, which `agy` tells and then answers as any other
+    /// turn. A step with an error alone may be one it tries again.
     fn broke(&self) -> bool {
-        let said = self.turn.as_ref().is_some_and(|t| t.refused.is_none() && failure::said(&t.last_text).is_some());
-        said && failure::logged(&self.profile.session_log(&self.acp)).is_some()
+        self.turn.as_ref().is_some_and(|t| t.refused.is_none() && t.error.is_some()) && failure::logged(&self.profile.session_log(&self.acp)).is_some()
     }
 
     fn lost(&mut self) {
+        self.over = Some(1);
         if self.turn.is_some() {
             self.fail(Some("Antigravity's process ended.".into()), false);
         }
         self.done.extend(view::note("Antigravity's process ended. Open the session again to go on.", ERROR));
-        self.over = Some(1);
     }
 
     // How a turn goes on and ends.
@@ -916,6 +948,7 @@ impl Session {
     fn completed(&mut self) {
         self.leave(|call| call.name == "Bash");
         let turn = self.turn();
+        turn.had_no_error();
         if let Some(reason) = turn.refused.take() {
             self.flush();
             return self.go_on(&reason);
@@ -956,6 +989,7 @@ impl Session {
 
     fn interrupted(&mut self) {
         self.take_for_said(|_| true);
+        self.turn.iter_mut().for_each(Turn::had_no_error);
         self.flush();
         let Some(mut turn) = self.turn.take() else { return };
         for call in std::mem::take(&mut turn.calls) {
@@ -977,11 +1011,17 @@ impl Session {
 
     /// The turn ended in an error. `why` is what is known of it beyond `agy`'s own log.
     fn fail(&mut self, why: Option<String>, refused: bool) {
-        let turn = self.turn();
-        let said = failure::said(&turn.text).map(|at| turn.text.split_off(at)).unwrap_or_default();
+        let said = self.turn().error.take();
         let logged = failure::logged(&self.profile.session_log(&self.acp));
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let failure = failure::of(&logged.or(why).unwrap_or(said), refused, now);
+        self.fail_with(failure::of(&logged.or(why).or(said).unwrap_or_default(), refused, now));
+    }
+
+    fn fail_with(&mut self, failure: Failure) {
+        // agy's commands run on, unless it is gone too.
+        if self.over.is_none() {
+            self.leave(|call| call.name == "Bash");
+        }
         self.close_turn();
         let model = self.model();
         self.log.error(&failure, &model);
@@ -1065,7 +1105,7 @@ impl Session {
                 self.opened();
                 self.turn().hooks = false;
                 self.log.user(&format!("<command-name>/compact</command-name>\n<command-args>{about}</command-args>"), &[]);
-                self.send(json!([{ "type": "text", "text": format!("/compact {about}").trim() }]), Sent::Turn);
+                self.prompt(json!([{ "type": "text", "text": format!("/compact {about}").trim() }]));
             }
             Step::Stop => {
                 let stopped = self.turn().stopped.is_some();
@@ -1108,7 +1148,7 @@ impl Session {
         }
         let before = self.history.take().map(|said| format!("This conversation goes on from one you do not have. This was said in it:\n\n{said}"));
         let context: Vec<String> = std::mem::take(&mut self.context).into_iter().chain(said.context).chain(before).collect();
-        self.send(prompt.blocks(&context), Sent::Turn);
+        self.prompt(prompt.blocks(&context));
         self.take_queued();
     }
 
@@ -1120,7 +1160,8 @@ impl Session {
         match self.settings.verdict(&call, &self.cwd, self.mode, &self.remembered, said) {
             Verdict::Allow => self.allow(&id, &call.id),
             Verdict::Ask if matches!(self.front, Front::Terminal(_)) => {
-                let menu = Permission::new(&call, &self.cwd);
+                let mut menu = Permission::new(&call, &self.cwd);
+                menu.again = menu.again.filter(|again| !by_hook && self.settings.remembers(again, &call, &self.cwd, self.mode));
                 self.ask(Ask::Permission { id, call, menu, by_hook });
             }
             Verdict::Ask => self.refuse(&id, &call, format!("Nobody is here to allow {}, so it did not run. Do without it, and say what was left undone.", call.name)),
@@ -1176,7 +1217,7 @@ impl Session {
     }
 
     fn permitted(&mut self, said: Permitted) {
-        let Some(Ask::Permission { id, call, menu, .. }) = self.asks.pop_front() else { return };
+        let Some(Ask::Permission { id, call, .. }) = self.asks.pop_front() else { return };
         match said {
             Permitted::Yes { note } => {
                 self.allow(&id, &call.id);
@@ -1184,9 +1225,8 @@ impl Session {
                     self.queued.push_back(Typed { at: Instant::now(), text: note });
                 }
             }
-            Permitted::Always => {
-                match menu.again {
-                    Again::Edits if self.mode != Mode::Manual => {}
+            Permitted::Always(again) => {
+                match again {
                     Again::Edits => self.set_mode(Mode::AcceptEdits),
                     again => self.remembered.push(again),
                 }
@@ -1427,7 +1467,8 @@ mod tests {
             let run = std::thread::spawn(move || {
                 let agent = Agent::over(client_in, client_out, move |m| drop(from_agent.send(Event::Agent(m))));
                 let start = Start {
-                    settings: Settings::read(&cwd, &cwd, false, &flags),
+                    trust: Trust::default(),
+                    settings: Settings::read(&cwd.join("home"), &cwd, false, &flags),
                     kit: Kit::read(&cwd, &cwd, &[], &flags),
                     profile: Profile { home: cwd.clone() },
                     keeps: cwd.clone(),
@@ -1502,6 +1543,38 @@ mod tests {
             let until = Instant::now() + Duration::from_secs(10);
             while self.term.lines().join("\n").contains(text) != shown {
                 assert!(Instant::now() < until, "waited for {text:?} to be shown: {shown}\n{}", self.term.lines().join("\n"));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// Adds a step to `agy`'s own log of the conversation.
+        fn logs(&self, kind: i64, text: &str) {
+            let log = Profile { home: self.dir.path().to_owned() }.session_log("s");
+            std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+            let db = rusqlite::Connection::open(log).unwrap();
+            db.execute_batch("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)").unwrap();
+            db.execute("INSERT INTO steps (step_type, step_payload) VALUES (?1, ?2)", (kind, text)).unwrap();
+        }
+
+        fn breaks(&mut self) {
+            self.logs(17, "Error 500, Message: It broke., Status: INTERNAL");
+            self.says("\n⚠ agent executor error: Error 500\n");
+        }
+
+        fn pastes(&self, text: &str) {
+            self.types(&format!("\x1b[200~{text}\x1b[201~\r"));
+        }
+
+        /// A command that runs for as long as `status` says.
+        fn serves(&mut self, kind: &str, status: &str, daemon: bool) {
+            let said = json!([{ "type": "content", "content": { "type": "text", "text": "stopped" } }]);
+            self.updates(json!({ "sessionUpdate": kind, "toolCallId": "t1", "status": status, "name": "run_command", "rawInput": { "CommandLine": "serve", "IsDaemon": daemon }, "content": said }));
+        }
+
+        fn writes(&self, text: &str, times: usize) {
+            let until = Instant::now() + Duration::from_secs(10);
+            while self.transcript().matches(text).count() != times {
+                assert!(Instant::now() < until, "waited for {text:?} {times} times in {}", self.transcript());
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
@@ -1586,13 +1659,13 @@ mod tests {
     #[test]
     fn a_hook_that_wants_the_user_asked_is_not_answered_by_what_they_said_before() {
         let asks = hook("PreToolUse", r#"printf '{"hookSpecificOutput":{"permissionDecision":"ask"}}'"#);
-        let mut agy = Played::new(&["--settings", &asks, "go"]);
+        let mut agy = Played::new(&["--dangerously-skip-permissions", "--settings", &asks, "go"]);
         let prompt = agy.hears("session/prompt");
         agy.asks_to_run("t1", "make");
-        agy.shows("Do you want to proceed?");
+        agy.shows("2. No");
         agy.asks_to_run("t2", "make");
         std::thread::sleep(Duration::from_millis(300));
-        agy.types("\x1b[B\r");
+        agy.types("1");
         assert_eq!(agy.hears("ask-t1")["result"]["outcome"]["optionId"], "allow");
         agy.types("\x1b");
         assert_eq!(agy.hears("ask-t2")["result"]["outcome"]["optionId"], "deny");
@@ -1613,7 +1686,7 @@ mod tests {
         agy.hears("session/cancel");
         agy.answers(&prompt["id"], json!({ "stopReason": "cancelled" }));
         agy.shows("Interrupted");
-        agy.types("\x1b[200~something else\x1b[201~\r");
+        agy.pastes("something else");
         let next = agy.hears("session/prompt");
         assert_eq!(text(&next), "something else");
         std::fs::write(agy.dir.path().join("go"), "").unwrap();
@@ -1644,11 +1717,8 @@ mod tests {
         let mut agy = Played::new(&["--settings", &stops, "go"]);
         let prompt = agy.hears("session/prompt");
         agy.says("First.");
+        agy.writes("First.", 1);
         let until = Instant::now() + Duration::from_secs(10);
-        while !agy.transcript().contains("First.") {
-            assert!(Instant::now() < until, "a message that pauses is written as far as it came");
-            std::thread::sleep(Duration::from_millis(20));
-        }
         agy.says(" Second.");
         agy.ends(&prompt);
         let stopped = agy.dir.path().join("stopped");
@@ -1667,9 +1737,9 @@ mod tests {
         let first = agy.hears("session/prompt");
         agy.says("On it.");
         agy.shows("On it.");
-        agy.types("\x1b[200~also this\x1b[201~\r");
+        agy.pastes("also this");
         let steer = agy.hears("session/prompt");
-        agy.types("\x1b[200~and that\x1b[201~\r");
+        agy.pastes("and that");
         let more = agy.hears("session/prompt");
         assert_eq!([text(&steer), text(&more)], ["also this", "and that"]);
         agy.ends(&first);
@@ -1704,29 +1774,25 @@ mod tests {
     fn a_turn_whose_model_call_failed_says_so_however_it_ended() {
         let mut agy = Played::new(&["go"]);
         let first = agy.hears("session/prompt");
-        let log = Profile { home: agy.dir.path().to_owned() }.session_log("s");
-        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
-        let db = rusqlite::Connection::open(log).unwrap();
-        db.execute_batch("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB); INSERT INTO steps VALUES (1, 17, 'Error 500, Message: It broke., Status: INTERNAL');").unwrap();
         agy.says("Let me look.");
-        agy.says("\n⚠ agent executor error: Error 500");
+        agy.breaks();
         agy.ends(&first);
         agy.shows("API Error: 500 It broke.");
         agy.waits("Working…", false);
         assert!(!agy.transcript().contains('⚠') && agy.transcript().contains("Let me look."), "the error is told once");
 
-        agy.types("\x1b[200~again\x1b[201~\r");
+        agy.pastes("again");
         let again = agy.hears("session/prompt");
-        agy.types("\x1b[200~and this\x1b[201~\r");
+        agy.pastes("and this");
         agy.hears("session/prompt");
         agy.answers(&again["id"], json!({ "stopReason": "end_turn" }));
-        agy.says("\n⚠ agent executor error: Error 500");
+        agy.breaks();
         agy.waits("Working…", false);
         assert_eq!(agy.transcript().matches("and this").count(), 1);
-        db.execute("INSERT INTO steps VALUES (2, 15, 'fine')", []).unwrap();
-        agy.types("\x1b[200~once more\x1b[201~\r");
+        agy.logs(15, "fine");
+        agy.pastes("once more");
         let last = agy.hears("session/prompt");
-        agy.says("⚠ Mind the gap.");
+        agy.says("\n⚠ Mind the gap.");
         agy.ends(&last);
         agy.shows("● ⚠ Mind the gap.");
         let (_, said) = agy.leaves();
@@ -1734,18 +1800,114 @@ mod tests {
     }
 
     #[test]
-    fn allowing_all_edits_takes_no_freedom_away() {
-        let mut agy = Played::new(&["--permission-mode", "bypassPermissions", "--settings", r#"{"permissions":{"ask":["Edit"]}}"#, "go"]);
+    fn a_warning_of_the_model_s_is_no_error_while_a_failed_model_call_is_tried_again() {
+        let mut agy = Played::new(&["go"]);
+        let first = agy.hears("session/prompt");
+        agy.says("\n⚠ It is ");
+        agy.says("slow.\n⚠️ Wait.");
+        agy.serves("tool_call", "completed", false);
+        agy.logs(17, "Error 503, Message: Overloaded., Status: UNAVAILABLE");
+        agy.pastes("and this");
+        let joined = agy.hears("session/prompt");
+        agy.ends(&first);
+        std::thread::sleep(QUIET + TICK * 3);
+        agy.shows("Working…");
+        agy.says("Done.");
+        agy.ends(&joined);
+        agy.shows("● Done.");
+        let (_, said) = agy.leaves();
+        assert_eq!([&said[1], said.last().unwrap()], ["⚠ It is slow.\n⚠️ Wait.", "Done."], "{said:?}");
+    }
+
+    #[test]
+    fn a_turn_that_breaks_while_its_command_runs_ends_and_the_command_goes_on() {
+        let mut agy = Played::new(&["serve"]);
+        let first = agy.hears("session/prompt");
+        agy.serves("tool_call", "in_progress", false);
+        agy.pastes("and this");
+        agy.hears("session/prompt");
+        agy.answers(&first["id"], json!({ "stopReason": "end_turn" }));
+        agy.breaks();
+        agy.shows("API Error: 500 It broke.");
+        agy.waits("Working…", false);
+        agy.serves("tool_call_update", "completed", false);
+        agy.breaks();
+        agy.shows("Working…");
+        agy.waits("Working…", false);
+        let (_, said) = agy.leaves();
+        assert!(said[2].starts_with("Command running in background with ID: t1") && said[4].contains("<status>completed</status>"), "{said:?}");
+        assert_eq!([&said[3], &said[5]], ["API Error: 500 It broke."; 2], "a turn that a command's end began breaks too");
+    }
+
+    #[test]
+    fn a_turn_the_user_stopped_is_interrupted_whatever_agy_tells_of_it() {
+        let mut agy = Played::new(&["go"]);
         let prompt = agy.hears("session/prompt");
-        let call = json!({ "toolCallId": "t1", "name": "write_file", "rawInput": { "Path": agy.dir.path().join("a"), "Content": "" } });
-        agy.send(json!({ "id": "ask-t1", "method": "session/request_permission", "params": { "toolCall": call } }));
-        agy.shows("Do you want to make this edit to a?");
-        agy.types("2");
-        assert_eq!(agy.hears("ask-t1")["result"]["outcome"]["optionId"], "allow");
-        agy.asks_to_run("t2", "make");
-        assert_eq!(agy.hears("ask-t2")["result"]["outcome"]["optionId"], "allow", "it still skips permissions");
+        agy.shows("Working…");
+        agy.types("\x1b");
+        agy.hears("session/cancel");
+        agy.breaks();
+        std::thread::sleep(QUIET + TICK * 3);
+        agy.answers(&prompt["id"], json!({ "stopReason": "cancelled" }));
+        agy.shows("Interrupted");
+        assert!(!agy.transcript().contains("API Error"));
+        agy.leaves();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_turn_nobody_prompted_ends_once_however_long_its_hooks_take() {
+        let stops = hook("Stop", "echo >> stops; sleep 2");
+        let mut agy = Played::new(&["--settings", &stops]);
+        agy.says("It stopped.");
+        agy.updates(json!({ "sessionUpdate": "usage_update", "used": 12 }));
+        agy.shows("● It stopped.");
+        agy.waits("Working…", false);
+        assert_eq!(std::fs::read(agy.dir.path().join("stops")).unwrap(), b"\n");
+        agy.leaves();
+    }
+
+    #[test]
+    fn a_word_on_all_edits_is_offered_where_it_holds() {
+        let mut agy = Played::new(&["--settings", r#"{"permissions":{"ask":["Edit(*.lock)"]}}"#, "go"]);
+        let prompt = agy.hears("session/prompt");
+        for (file, always) in [(".envrc", false), ("a.lock", false), ("a", true)] {
+            let call = json!({ "toolCallId": file, "name": "write_file", "rawInput": { "Path": agy.dir.path().join(file), "Content": "" } });
+            agy.send(json!({ "id": file, "method": "session/request_permission", "params": { "toolCall": call } }));
+            agy.shows(&format!("Do you want to make this edit to {file}?"));
+            agy.shows(if always { "2. Yes, allow all edits during this session" } else { "2. No" });
+            agy.types(if always { "2" } else { "1" });
+            assert_eq!(agy.hears(file)["result"]["outcome"]["optionId"], "allow");
+        }
+        agy.shows("accept edits on");
         agy.ends(&prompt);
         agy.leaves();
+    }
+
+    #[test]
+    fn a_project_that_comes_to_run_things_by_itself_takes_no_prompt_until_it_is_trusted() {
+        let mut agy = Played::new(&["go"]);
+        let prompt = agy.hears("session/prompt");
+        let hooks = agy.dir.path().join(".agents/hooks.json");
+        std::fs::create_dir(hooks.parent().unwrap()).unwrap();
+        std::fs::write(&hooks, "{}").unwrap();
+        agy.pastes("and this");
+        agy.shows("❯ and this");
+        agy.says("Done.");
+        agy.ends(&prompt);
+        for (refusals, words) in ["/compact", "/clear", "once more"].into_iter().enumerate() {
+            agy.writes("Antigravity runs what", refusals + 1);
+            agy.pastes(words);
+        }
+        agy.writes("Antigravity runs what", 4);
+        std::fs::remove_file(hooks).unwrap();
+        agy.pastes("at last");
+        let last = agy.hears("session/prompt");
+        assert_eq!(text(&last), "at last");
+        agy.ends(&last);
+        let (_, said) = agy.leaves();
+        assert_eq!(said[1..3], ["Done.", "and this"], "words that came before wait for the turn's end");
+        assert!(said[3].contains(".agents/hooks.json"), "{said:?}");
     }
 
     #[test]
@@ -1808,12 +1970,11 @@ mod tests {
     fn a_background_command_that_ends_wakes_the_agent() {
         let mut agy = Played::new(&["--dangerously-skip-permissions", "serve"]);
         let prompt = agy.hears("session/prompt");
-        let call = |status: &str, kind: &str| json!({ "sessionUpdate": kind, "toolCallId": "t1", "status": status, "name": "run_command", "rawInput": { "CommandLine": "serve", "IsDaemon": true }, "content": [{ "type": "content", "content": { "type": "text", "text": "stopped" } }] });
-        agy.updates(call("in_progress", "tool_call"));
+        agy.serves("tool_call", "in_progress", true);
         agy.says("It runs.");
         agy.ends(&prompt);
         agy.shows("● It runs.");
-        agy.updates(call("completed", "tool_call_update"));
+        agy.serves("tool_call_update", "completed", true);
         agy.says("It stopped.");
         agy.updates(json!({ "sessionUpdate": "usage_update", "used": 12 }));
         agy.shows("● It stopped.");

@@ -84,8 +84,8 @@ pub struct Permission {
     about: String,
     detail: String,
     question: String,
-    /// What "don't ask again" covers.
-    pub again: Again,
+    /// What "don't ask again" covers, where that is on offer.
+    pub again: Option<Again>,
     at: usize,
     /// The words typed beside Yes or No, once Tab opened a line for them.
     note: Option<String>,
@@ -115,7 +115,7 @@ impl Again {
 #[derive(Debug, PartialEq)]
 pub enum Permitted {
     Yes { note: String },
-    Always,
+    Always(Again),
     No { note: String },
     Dismissed,
 }
@@ -139,7 +139,7 @@ impl Permission {
             name => ("Tool use".into(), String::new(), format!("{name} {}", serde_json::to_string_pretty(&call.input).unwrap_or_default()), proceed, same),
         };
         let title = if call.agent.is_some() { format!("{title} · a subagent asks") } else { title };
-        Permission { title, about, detail, question, again, at: 0, note: None }
+        Permission { title, about, detail, question, again: Some(again), at: 0, note: None }
     }
 
     fn choices(&self) -> Vec<Choice> {
@@ -147,12 +147,17 @@ impl Permission {
             Some(note) if self.at == i => format!("{label}, {note}"),
             _ => label.to_owned(),
         };
-        let again = match &self.again {
+        let again = self.again.as_ref().map(|again| match again {
             Again::Edits => "Yes, allow all edits during this session".into(),
             Again::Command(_) => "Yes, and don't ask again for this command during this session".into(),
             Again::Tool(name) => format!("Yes, and don't ask again for {name} during this session"),
-        };
-        [noted(0, "Yes"), again, noted(2, "No")].map(|head| (head, String::new())).into()
+        });
+        let no = noted(1 + usize::from(again.is_some()), "No");
+        [Some(noted(0, "Yes")), again, Some(no)].into_iter().flatten().map(|head| (head, String::new())).collect()
+    }
+
+    fn at_always(&self) -> bool {
+        self.at == 1 && self.again.is_some()
     }
 
     pub fn draw(&self, cols: usize, rows: usize) -> Vec<Line> {
@@ -161,7 +166,7 @@ impl Permission {
         lines.extend(boxed(&self.detail, cols, rows.saturating_sub(14).max(3)));
         lines.push(Line::from(format!(" {}", self.question).as_str()));
         lines.extend(choices(&self.choices(), self.at));
-        let amend = if self.note.is_none() && self.at != 1 { " · Tab to amend" } else { "" };
+        let amend = if self.note.is_none() && !self.at_always() { " · Tab to amend" } else { "" };
         lines.push(Line::of(format!(" Esc to cancel{amend}"), DIM));
         lines
     }
@@ -169,17 +174,17 @@ impl Permission {
     pub fn key(&mut self, key: &Key) -> Option<Permitted> {
         match key {
             Key::Esc | Key::Ctrl('c') => return Some(Permitted::Dismissed),
-            Key::Tab if self.at != 1 => self.note = Some(String::new()),
+            Key::Tab if !self.at_always() => self.note = Some(String::new()),
             Key::Text(text) => match &mut self.note {
                 Some(note) => note.push_str(text),
                 None => {
-                    self.at = digit(text, 3)?;
+                    self.at = digit(text, self.choices().len())?;
                     return self.answer();
                 }
             },
             Key::Backspace => drop(self.note.as_mut().and_then(String::pop)),
             Key::Enter => return self.answer(),
-            Key::Up | Key::Down => (self.at, self.note) = (stepped(self.at, 3, key), None),
+            Key::Up | Key::Down => (self.at, self.note) = (stepped(self.at, self.choices().len(), key), None),
             _ => {}
         }
         None
@@ -187,9 +192,9 @@ impl Permission {
 
     fn answer(&mut self) -> Option<Permitted> {
         let note = self.note.take().unwrap_or_default().trim().to_owned();
-        Some(match self.at {
-            0 => Permitted::Yes { note },
-            1 => Permitted::Always,
+        Some(match (self.at, self.again.take()) {
+            (0, _) => Permitted::Yes { note },
+            (1, Some(again)) => Permitted::Always(again),
             _ => Permitted::No { note },
         })
     }
@@ -493,15 +498,19 @@ mod tests {
             ]
         );
         assert_eq!(top, Some(8));
-        assert_eq!(ask.again, Again::Command("rm -rf build\necho done".into()));
-
         assert_eq!([Key::Down, Key::Down, Key::Tab, type_in("use trash")].iter().find_map(|k| ask.key(k)), None);
         let (lines, _) = shown(ask.draw(60, 24));
         assert_eq!(lines[11..], [" ❯ 3. No, use trash", " Esc to cancel"]);
         assert_eq!(ask.key(&Key::Enter), Some(Permitted::No { note: "use trash".into() }));
         assert_eq!(Permission::new(&bash("ls"), Path::new("/w")).key(&Key::Enter), Some(Permitted::Yes { note: String::new() }));
-        assert_eq!(Permission::new(&bash("ls"), Path::new("/w")).key(&type_in("2")), Some(Permitted::Always));
+        assert_eq!(Permission::new(&bash("ls"), Path::new("/w")).key(&type_in("2")), Some(Permitted::Always(Again::Command("ls".into()))));
         assert_eq!(Permission::new(&bash("ls"), Path::new("/w")).key(&Key::Esc), Some(Permitted::Dismissed));
+
+        let once = || Permission { again: None, ..Permission::new(&bash("ls"), Path::new("/w")) };
+        assert_eq!(shown(once().draw(60, 24)).0[7..], [" ❯ 1. Yes", "   2. No", " Esc to cancel · Tab to amend"]);
+        assert_eq!([type_in("3"), type_in("2")].iter().find_map(|k| once().key(k)), Some(Permitted::No { note: String::new() }));
+        let mut no = once();
+        assert_eq!([Key::Down, Key::Tab, type_in("why?"), Key::Enter].iter().find_map(|k| no.key(k)), Some(Permitted::No { note: "why?".into() }));
     }
 
     #[test]
@@ -509,9 +518,9 @@ mod tests {
         let edit = Call { id: "t".into(), agent: None, name: "Edit".into(), input: json!({ "file_path": "/w/a.txt", "old_string": "one", "new_string": "two" }) };
         let (lines, _) = shown(Permission::new(&edit, Path::new("/w")).draw(60, 24));
         assert_eq!(lines[1..9], [" Edit file", " a.txt", &"╌".repeat(60), " - one", " + two", &"╌".repeat(60), " Do you want to make this edit to a.txt?", " ❯ 1. Yes"]);
-        let long = Call { name: "Write".into(), input: json!({ "file_path": "/w/b.txt", "content": "x\n".repeat(99) }), ..edit };
+        let long = Call { name: "Write".into(), input: json!({ "file_path": "/w/b.txt", "content": "x\n".repeat(99), "append": true }), ..edit };
         let (lines, top) = shown(Permission::new(&long, Path::new("/w")).draw(60, 24));
-        assert!(top.is_some() && lines.contains(&" … 89 more lines".to_owned()), "{lines:?}");
+        assert!(top.is_some() && lines[1] == " Append to file" && lines.contains(&" … 89 more lines".to_owned()), "{lines:?}");
     }
 
     #[test]

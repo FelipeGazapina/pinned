@@ -4,6 +4,7 @@
 use super::flags::{Flags, Mode};
 use super::menu::Again;
 use super::tools::Call;
+use super::trust::{PLACES, UNASKED};
 use crate::preauth::never::{command_lines, walk};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -21,6 +22,8 @@ pub struct Settings {
     deny: Vec<String>,
     /// The only tools of `agy`'s own that may run, where a session names them.
     tools: Option<Vec<String>>,
+    /// The account's own folder, whose settings every later session has.
+    home: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -58,7 +61,7 @@ const HOOK_WAIT: Duration = Duration::from_secs(60);
 /// How long the output of a hook that ended may stay open, as it does in a program it left behind.
 const DRAIN_WAIT: Duration = Duration::from_millis(500);
 /// What an edit without a question stays out of, as it decides what runs next or with which rules:
-/// Claude Code's protected paths, and the folders `agy` reads its own hooks and servers from.
+/// Claude Code's protected paths, and the folder `agy` reads its own settings from.
 const PROTECTED: &[&str] = &[
     ".git", ".vscode", ".idea", ".husky", ".cargo", ".devcontainer", ".yarn", ".mvn", ".claude",
     ".gitconfig", ".gitmodules",
@@ -66,7 +69,7 @@ const PROTECTED: &[&str] = &[
     ".npmrc", ".yarnrc", ".yarnrc.yml", ".pnp.cjs", ".pnp.loader.mjs", ".pnpmfile.cjs", "bunfig.toml", ".bunfig.toml",
     ".bazelrc", ".bazelversion", ".bazeliskrc", ".pre-commit-config.yaml", "lefthook.yml", "lefthook.yaml", ".lefthook.yml", ".lefthook.yaml",
     "gradle-wrapper.properties", "maven-wrapper.properties", ".devcontainer.json", ".ripgreprc", "pyrightconfig.json", ".mcp.json", ".claude.json",
-    ".agents", ".agent", "_agents", "_agent", ".gemini",
+    ".gemini",
 ];
 
 impl Settings {
@@ -75,7 +78,7 @@ impl Settings {
     /// has not `trusted`.
     pub fn read(home: &Path, cwd: &Path, trusted: bool, flags: &Flags) -> Settings {
         let json = |path: PathBuf| std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        let mut settings = Settings { allow: flags.allowed.clone(), deny: flags.disallowed.clone(), tools: flags.tools.clone(), ..Settings::default() };
+        let mut settings = Settings { allow: flags.allowed.clone(), deny: flags.disallowed.clone(), tools: flags.tools.clone(), home: Some(real(home)), ..Settings::default() };
         let (project, refusals): (Vec<Value>, Vec<Value>) = ["settings.json", "settings.local.json"].into_iter().filter_map(|name| json(cwd.join(".claude").join(name))).partition(|_| trusted);
         let values: Vec<Value> = json(home.join("settings.json")).into_iter().chain(project).chain(flags.read_settings()).collect();
         let hooks_run = !values.iter().any(|value| value["disableAllHooks"] == true);
@@ -167,13 +170,24 @@ impl Settings {
         if !remembered.is_empty() || said.permission.is_some() || mode == Mode::Bypass {
             return Verdict::Allow;
         }
-        let own = real(cwd);
-        let edited = if edits { call.file().filter(|file| Path::new(file).is_absolute()).map(|file| real(Path::new(file))) } else { None };
-        if edits && edited.as_ref().is_none_or(|file| protected(file, &own)) {
+        let edited = if edits { call.file().map(Path::new).filter(|file| file.is_absolute()) } else { None };
+        if edits && edited.is_none_or(|file| self.protects(file, cwd)) {
             return ask();
         }
-        let free = matches!(mode, Mode::AcceptEdits | Mode::Auto) && edited.is_some_and(|file| file.starts_with(&own));
+        let free = matches!(mode, Mode::AcceptEdits | Mode::Auto) && edited.is_some_and(|file| real(file).starts_with(real(cwd)));
         if free || self.allow.iter().any(|rule| covers(rule, call, cwd, false)) { Verdict::Allow } else { ask() }
+    }
+
+    /// Whether the user's word that `again` stands for answers for the next call like this one.
+    pub fn remembers(&self, again: &Again, call: &Call, cwd: &Path, mode: Mode) -> bool {
+        let (mode, remembered) = if *again == Again::Edits { (Mode::AcceptEdits, None) } else { (mode, Some(again.clone())) };
+        self.verdict(call, cwd, mode, remembered.as_slice(), Said::default()) == Verdict::Allow
+    }
+
+    /// Whether an edit of `file` is one that needs the user, whatever a rule or a mode lets through.
+    fn protects(&self, file: &Path, cwd: &Path) -> bool {
+        let followed = real(file);
+        self.home.as_ref().is_some_and(|home| followed.starts_with(home)) || decides(file, cwd) || decides(&followed, &real(cwd))
     }
 }
 
@@ -405,10 +419,17 @@ pub fn real(path: &Path) -> PathBuf {
     on_disk.unwrap_or(path)
 }
 
-/// Whether an edit of `file` is one that needs the user, whatever a rule or a mode lets through.
-fn protected(file: &Path, cwd: &Path) -> bool {
+/// Whether a file under that name decides what runs next, or with which rules.
+fn decides(file: &Path, cwd: &Path) -> bool {
     let names: Vec<String> = file.strip_prefix(cwd).unwrap_or(file).components().map(|part| part.as_os_str().to_string_lossy().to_lowercase()).collect();
-    names.iter().any(|name| PROTECTED.contains(&name.as_str())) || names.windows(2).any(|pair| pair == [".config", "git"])
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    (0..names.len()).any(|at| match &names[at..] {
+        [".claude", "worktrees", _, _, ..] => false,
+        [".config", "git", ..] => true,
+        [place, inside, ..] if PLACES.contains(place) => UNASKED.contains(inside),
+        [name, ..] => PROTECTED.contains(name),
+        [] => false,
+    })
 }
 
 #[cfg(test)]
@@ -478,6 +499,21 @@ mod tests {
             "git \\\n  push",
             "echo `git push`",
             "for b in a b; do git push; done",
+            "PATH+=:/x git push",
+            "echo ${x:-$(git push)}",
+            "echo \"${x:-it's}$(git push)\"",
+            "echo \"${x#'}'}$(git push)\"",
+            "echo $((1 + $(git push)))",
+            "echo $((git push); echo)",
+            "echo $((1 << 2))\ngit push",
+            "echo $[1 << 2]\ngit push",
+            "((1 << 2))\ngit push",
+            "((git push); echo)",
+            "echo $(case $a in a) git push;; esac)",
+            "echo \"$(case $a\nin (a|b) ;; c) case b in b) ;; esac; git push;; esac)\"",
+            "echo \"$(echo case $a in)\"; git push; echo \"\"",
+            "function publish { git push; }",
+            "coproc up { git push; }",
         ] {
             for rule in ["Bash(git push:*)", "Bash(git push *)"] {
                 assert!(refused(rule, command), "{rule} {command}");
@@ -499,26 +535,12 @@ mod tests {
         std::fs::create_dir_all(cwd.join("src/a")).unwrap();
         std::fs::write(dir.path().join("key"), "k").unwrap();
         std::os::unix::fs::symlink(dir.path(), cwd.join("src/out")).unwrap();
-            "PATH+=:/x git push",
-            "echo ${x:-$(git push)}",
-            "echo \"${x:-it's}$(git push)\"",
-            "echo \"${x#'}'}$(git push)\"",
-            "echo $((1 + $(git push)))",
-            "echo $((git push); echo)",
-            "echo $((1 << 2))\ngit push",
-            "echo $[1 << 2]\ngit push",
-            "((1 << 2))\ngit push",
-            "((git push); echo)",
-            "echo $(case $a in a) git push;; esac)",
-            "echo \"$(case $a\nin (a|b) ;; c) case b in b) ;; esac; git push;; esac)\"",
-            "echo \"$(echo case $a in)\"; git push; echo \"\"",
-            "function publish { git push; }",
-            "coproc up { git push; }",
         std::os::unix::fs::symlink(dir.path().join("new"), cwd.join("src/dangling")).unwrap();
         let of = |rule: &str, file: &str, refuses| covers(rule, &call("Edit", json!({ "file_path": file })), &cwd, refuses);
         assert_eq!(["src/a/b.rs", "./src/new/b.rs", "src/../key", "src/out/key", "src/../../key", "src/dangling"].map(|file| of("Edit(src/**)", file, false)), [true, true, false, false, false, false]);
         let write = |file: &str| Settings::default().verdict(&call("Write", json!({ "file_path": cwd.join(file) })), &cwd, Mode::AcceptEdits, &[], Said::default());
-        assert_eq!(["src/a/b.rs", "src/new/b.rs", "src/out/key", "src/dangling"].map(write), [Verdict::Allow, Verdict::Allow, Verdict::Ask, Verdict::Ask]);
+        std::os::unix::fs::symlink(cwd.join("src"), cwd.join(".husky")).unwrap();
+        assert_eq!(["src/a/b.rs", "src/new/b.rs", "src/out/key", "src/dangling", ".husky/pre-commit"].map(write), [Verdict::Allow, Verdict::Allow, Verdict::Ask, Verdict::Ask, Verdict::Ask]);
         assert_eq!(["app/.env", ".env", "a/.env.local"].map(|file| of("Edit(.env)", file, true)), [true, true, false]);
         assert!(of("Edit(**/.env)", ".env", true) && of("Edit(secrets)", "secrets/a/b", true) && of(&format!("Edit(/{}/key)", dir.path().display()), "src/out/key", true));
     }
@@ -542,8 +564,11 @@ mod tests {
         assert!(denied(of(&bash("make x"), Mode::DontAsk)));
         assert_eq!(of(&edit("src/a.rs"), Mode::Manual), Verdict::Ask);
         assert_eq!(of(&edit("src/a.rs"), Mode::AcceptEdits), Verdict::Allow);
-        for file in ["../outside.rs", ".claude/settings.local.json", ".MCP.json", "src/.git/hooks/pre-commit", ".envrc", ".config/git/hooks/x", ".agents/hooks.json"] {
+        for file in ["../outside.rs", ".claude/settings.local.json", ".claude/worktrees/a/.claude/settings.json", ".MCP.json", "src/.git/hooks/pre-commit", ".envrc", ".config/git/hooks/x", ".agents/hooks.json", "a/_agent/Plugins/p/x"] {
             assert_eq!(of(&edit(file), Mode::AcceptEdits), Verdict::Ask, "{file}");
+        }
+        for file in [".claude/worktrees/a/src/b.rs", ".agents/skills/s/SKILL.md"] {
+            assert_eq!(of(&edit(file), Mode::AcceptEdits), Verdict::Allow, "{file}");
         }
         let every = Settings { allow: vec!["Edit".into()], ..Settings::default() };
         let of_rule = |file: &str, mode| every.verdict(&edit(file), cwd, mode, &[], Said::default());
@@ -572,6 +597,9 @@ mod tests {
         assert!([of(false, "rm x"), of(true, "rm x")].iter().all(|v| matches!(v, Verdict::Deny(_))), "what it denies holds either way");
         let hooks = |trusted| Settings::read(&home, &cwd, trusted, &Flags::default()).hooks.len();
         assert_eq!([hooks(false), hooks(true)], [0, 1]);
+        let every = Settings::read(&home, &cwd, true, &Flags { allowed: vec!["Edit".into()], ..Flags::default() });
+        let write = |file: PathBuf| every.verdict(&call("Write", json!({ "file_path": file })), &cwd, Mode::AcceptEdits, &[], Said::default());
+        assert_eq!([write(home.join("settings.json")), write(dir.path().join("settings.json"))], [Verdict::Ask, Verdict::Allow], "nor does a rule reach the account's own settings");
     }
 
     #[cfg(unix)]
