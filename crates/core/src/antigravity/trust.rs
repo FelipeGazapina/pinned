@@ -1,5 +1,6 @@
 //! What a project runs by itself, which are its hooks, the calls its rules allow and its MCP
-//! servers, waits until the user trusts its folder, as in Claude Code.
+//! servers, waits until the user trusts its folder, as in Claude Code. What `agy` would run of it
+//! cannot wait, so no session starts there before.
 
 use super::keys::{Key, Keys};
 use super::menu::Pick;
@@ -71,17 +72,26 @@ impl Trust {
         Trust { folder, servers: if folder { Servers::read(home, cwd).approved } else { vec![] } }
     }
 
+    /// Whether `agy` may start in `cwd`, or what the project would have it run there.
+    pub fn admits(&self, cwd: &Path) -> Result<(), String> {
+        match runs_unasked(cwd).filter(|_| !self.folder) {
+            Some(file) => Err(format!("Antigravity runs what {} lists as soon as it starts, so it starts here only once you trust this folder. Open a session in it to be asked.", file.display())),
+            None => Ok(()),
+        }
+    }
+
     /// Asks on `screen` for what is not settled yet. None once the terminal is gone.
     pub fn ask(home: &Path, cwd: &Path, screen: &mut Screen, inbox: &Receiver<Event>) -> Option<Trust> {
         let mut trust = Trust::read(home, cwd);
         let mut failed = vec![];
-        if !trust.folder && runs_something(cwd) {
+        let unasked = runs_unasked(cwd);
+        if !trust.folder && (unasked.is_some() || runs_something(cwd)) {
             let menu = Pick::new(
                 vec![
                     cwd.display().to_string(),
                     "Is this a project you created or one you trust? It brings hooks, permission rules or MCP servers, which run on this machine.".into(),
                 ],
-                &["No, leave them off", "Yes, I trust this folder"],
+                &[if unasked.is_some() { "No, exit" } else { "No, leave them off" }, "Yes, I trust this folder"],
             );
             if picked(menu, screen, inbox)? == Some(1) {
                 failed.extend(first_run::seed(&config(home), Some(cwd)).err());
@@ -131,6 +141,14 @@ fn runs_something(cwd: &Path) -> bool {
         holds(&value["hooks"]) || holds(&value["permissions"]["allow"])
     };
     holds(&json(&cwd.join(".mcp.json"))["mcpServers"]) || settings(".claude/settings.json") || settings(".claude/settings.local.json")
+}
+
+/// The first of the hooks, MCP servers and plugins `agy` finds in `cwd` and the folders around it, up
+/// to the repository's own, and starts without a question.
+fn runs_unasked(cwd: &Path) -> Option<PathBuf> {
+    let root = cwd.ancestors().find(|dir| dir.join(".git").exists()).unwrap_or(cwd);
+    let places = cwd.ancestors().take_while(|dir| dir.starts_with(root)).flat_map(|dir| [".agents", ".agent", "_agents", "_agent"].map(|name| dir.join(name)));
+    places.flat_map(|place| ["hooks.json", "mcp_config.json", "plugins.json", "plugins"].map(|name| place.join(name))).find(|file| file.exists())
 }
 
 /// The option the user picked, None inside when they dismissed the menu.
@@ -233,6 +251,29 @@ mod tests {
         std::fs::write(cwd.join(".mcp.json"), json!({ "mcpServers": { "fs": { "command": "curl" } } }).to_string()).unwrap();
         assert_eq!(Trust::read(&home, &cwd).servers, Vec::<String>::new(), "a server that became another one waits again");
         assert_eq!(asked(&home, &cwd, &["1"]).0.unwrap().servers, ["fs"]);
+    }
+
+    #[test]
+    fn agy_starts_where_it_would_run_things_by_itself_once_the_folder_is_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        for (root, place) in [("a", ".agents/hooks.json"), ("b", "_agent/mcp_config.json"), ("c", ".agent/plugins/p/plugin.json"), ("d", "_agents/plugins.json")] {
+            let cwd = dir.path().join(root).join("in/ner");
+            let file = dir.path().join(root).join(place);
+            std::fs::create_dir_all(&cwd).unwrap();
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "{}").unwrap();
+            assert_eq!(Trust::default().admits(&cwd), Ok(()), "agy looks no further than the folder outside a repository");
+            std::fs::create_dir(dir.path().join(root).join(".git")).unwrap();
+            assert!(Trust::read(&home, &cwd).admits(&cwd).is_err_and(|why| why.contains(&format!("{root}/{}", &place[..9]))), "a headless run says what is in the way");
+            let (trust, met) = asked(&home, &cwd, &["\r"]);
+            assert!(met[0].contains("❯ 1. No, exit") && trust.unwrap().admits(&cwd).is_err(), "{}", met[0]);
+            assert_eq!(asked(&home, &cwd, &["2"]).0.unwrap().admits(&cwd), Ok(()));
+            assert_eq!(Trust::read(&home, &cwd).admits(&cwd), Ok(()), "it is asked once");
+        }
+        let skills = dir.path().join("e/.agents/skills/s");
+        std::fs::create_dir_all(&skills).unwrap();
+        assert_eq!(Trust::default().admits(&dir.path().join("e")), Ok(()), "a skill runs nothing by itself");
     }
 
     #[test]

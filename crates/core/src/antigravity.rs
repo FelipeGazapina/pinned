@@ -112,6 +112,7 @@ fn converse(profile: Profile, agy: &Path, flags: &Flags) -> Result<i32, String> 
         },
         Front::Print(_) => Trust::read(&profile.home, &cwd),
     };
+    trust.admits(&cwd)?;
     let kit = Kit::read(&profile.home, &cwd, &trust.servers, flags);
     let mut settings = Settings::read(&profile.home, &cwd, trust.folder, flags);
     settings.read_freely(kit.skill_dirs());
