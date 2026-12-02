@@ -25,6 +25,13 @@ static SENT: Mutex<Option<HashMap<&'static str, Tally>>> = Mutex::new(None);
 static RECEIVED: Mutex<Option<HashMap<&'static str, Tally>>> = Mutex::new(None);
 static SYNC_PULLS: AtomicU64 = AtomicU64::new(0);
 static SYNC_PULL_BYTES: AtomicU64 = AtomicU64::new(0);
+static SLOW_TEAM_CALLS: AtomicU64 = AtomicU64::new(0);
+static MAX_TEAM_CALL_MS: AtomicU64 = AtomicU64::new(0);
+static SLOW_HUB_CALLS: AtomicU64 = AtomicU64::new(0);
+static MAX_HUB_CALL_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Calls on the hub slower than this are counted in the census and logged with their op name.
+pub const SLOW_CALL_MS: u64 = 500;
 
 fn count(tallies: &Mutex<Option<HashMap<&'static str, Tally>>>, label: &'static str, bytes: usize) {
     tallies.lock().unwrap().get_or_insert_with(HashMap::new).entry(label).or_default().add(bytes as u64);
@@ -46,12 +53,32 @@ pub fn sync_pulled(bytes: usize) {
     SYNC_PULL_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
 }
 
+/// A team call answered in `ms` milliseconds.
+pub fn team_call(ms: u64) {
+    MAX_TEAM_CALL_MS.fetch_max(ms, Ordering::Relaxed);
+    if ms >= SLOW_CALL_MS {
+        SLOW_TEAM_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A personal hub call answered in `ms` milliseconds.
+pub fn hub_call(ms: u64) {
+    MAX_HUB_CALL_MS.fetch_max(ms, Ordering::Relaxed);
+    if ms >= SLOW_CALL_MS {
+        SLOW_HUB_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// The interval's counts, which start again from zero.
 pub struct Interval {
     pub sent: Vec<(&'static str, Tally)>,
     pub received: Vec<(&'static str, Tally)>,
     pub sync_pulls: u64,
     pub sync_pull_bytes: u64,
+    pub slow_team_calls: u64,
+    pub max_team_call_ms: u64,
+    pub slow_hub_calls: u64,
+    pub max_hub_call_ms: u64,
 }
 
 pub fn take() -> Interval {
@@ -60,12 +87,21 @@ pub fn take() -> Interval {
         list.sort_by_key(|(label, _)| *label);
         list
     };
-    Interval { sent: sorted(&SENT), received: sorted(&RECEIVED), sync_pulls: SYNC_PULLS.swap(0, Ordering::Relaxed), sync_pull_bytes: SYNC_PULL_BYTES.swap(0, Ordering::Relaxed) }
+    Interval {
+        sent: sorted(&SENT),
+        received: sorted(&RECEIVED),
+        sync_pulls: SYNC_PULLS.swap(0, Ordering::Relaxed),
+        sync_pull_bytes: SYNC_PULL_BYTES.swap(0, Ordering::Relaxed),
+        slow_team_calls: SLOW_TEAM_CALLS.swap(0, Ordering::Relaxed),
+        max_team_call_ms: MAX_TEAM_CALL_MS.swap(0, Ordering::Relaxed),
+        slow_hub_calls: SLOW_HUB_CALLS.swap(0, Ordering::Relaxed),
+        max_hub_call_ms: MAX_HUB_CALL_MS.swap(0, Ordering::Relaxed),
+    }
 }
 
 impl Interval {
     /// ` sent_bytes=… sent_max=… sent_<type>_n=… sent_<type>_bytes=… sent_<type>_max=…`, the same
-    /// for `recv`, and the sync pulls, for the census line.
+    /// for `recv`, the sync pulls, and the slow hub/team call counters, for the census line.
     pub fn fields(&self) -> String {
         let mut line = String::new();
         for (side, tallies) in [("sent", &self.sent), ("recv", &self.received)] {
@@ -75,7 +111,10 @@ impl Interval {
                 line.push_str(&format!(" {side}_{label}_n={} {side}_{label}_bytes={} {side}_{label}_max={}", t.count, t.bytes, t.max));
             }
         }
-        line.push_str(&format!(" sync_pulls={} sync_pull_bytes={}", self.sync_pulls, self.sync_pull_bytes));
+        line.push_str(&format!(
+            " sync_pulls={} sync_pull_bytes={} slow_team_calls={} max_team_call_ms={} slow_hub_calls={} max_hub_call_ms={}",
+            self.sync_pulls, self.sync_pull_bytes, self.slow_team_calls, self.max_team_call_ms, self.slow_hub_calls, self.max_hub_call_ms
+        ));
         line
     }
 }
@@ -162,3 +201,25 @@ impl Labeled for MachineFrame {
 
 /// A frame read from a peer whose text does not parse.
 pub const UNREADABLE: &str = "unreadable";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_call_counters_report_and_reset_on_take() {
+        let _ = take();
+        team_call(120);
+        team_call(740);
+        hub_call(520);
+        let interval = take();
+        assert_eq!(interval.slow_team_calls, 1);
+        assert_eq!(interval.max_team_call_ms, 740);
+        assert_eq!(interval.slow_hub_calls, 1);
+        assert_eq!(interval.max_hub_call_ms, 520);
+        let fields = interval.fields();
+        assert!(fields.contains(" slow_team_calls=1 max_team_call_ms=740 slow_hub_calls=1 max_hub_call_ms=520"), "{fields}");
+        let next = take();
+        assert_eq!((next.slow_team_calls, next.max_team_call_ms, next.slow_hub_calls, next.max_hub_call_ms), (0, 0, 0, 0));
+    }
+}

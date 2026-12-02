@@ -92,6 +92,17 @@ impl Op {
             op => Ok(Op::Team(op)),
         }
     }
+
+    /// Static-like op name for slow-call logging, never carrying any user text.
+    pub fn label(&self) -> String {
+        match self {
+            Op::Hub(call) => format!("hub:{}", surface::cmd_of(call)),
+            Op::Team(op) => serde_json::to_value(op)
+                .ok()
+                .and_then(|v| v["op"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| "unknown".into()),
+        }
+    }
 }
 
 /// The team a `HubCall::Team` names, read as an id.
@@ -405,6 +416,7 @@ pub fn hub_rule(call: &HubCall) -> Rule {
         // A person's reports to pinned's issues.
         | HubCall::Reports { .. }
         | HubCall::ReportIssue { .. }
+        | HubCall::ReportObservability { .. }
         // The password, and a team inside a team.
         | HubCall::Unlock { .. }
         | HubCall::Team { .. }

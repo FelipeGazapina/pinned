@@ -9,6 +9,7 @@ pub mod http;
 pub mod hub;
 pub mod mcp;
 pub mod oauth;
+pub mod observability;
 pub mod relay;
 pub mod reports;
 pub mod remote;

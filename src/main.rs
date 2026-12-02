@@ -9,6 +9,7 @@ mod dictation;
 mod fn_key;
 mod fonts;
 mod navigation;
+mod perf;
 mod ram;
 
 use background::{Background, Moment};
@@ -155,13 +156,21 @@ fn set_dock_shown(app: AppHandle, shown: bool) -> Result<(), String> {
 /// Sync commands run one at a time on the main thread, which keeps keystrokes in order.
 #[tauri::command]
 fn machine_call(machine: State<Arc<Machine>>, call: Call) -> Result<serde_json::Value, String> {
-    finish_local(&machine, call)
+    let label = perf::call_label(&call);
+    let start = std::time::Instant::now();
+    let result = finish_local(&machine, call);
+    perf::record_call(perf::Lane::Sync, label, start.elapsed().as_millis() as u64, result.is_ok());
+    result
 }
 
 #[tauri::command]
 async fn machine_call_slow(machine: State<'_, Arc<Machine>>, call: Call) -> Result<serde_json::Value, String> {
     let machine = machine.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || finish_local(&machine, call)).await.map_err(|e| e.to_string())?
+    let label = perf::call_label(&call);
+    let start = std::time::Instant::now();
+    let result = tauri::async_runtime::spawn_blocking(move || finish_local(&machine, call)).await.map_err(|e| e.to_string())?;
+    perf::record_call(perf::Lane::Slow, label, start.elapsed().as_millis() as u64, result.is_ok());
+    result
 }
 
 fn finish_local(machine: &Machine, call: Call) -> Result<serde_json::Value, String> {
@@ -289,6 +298,34 @@ fn get_tastes(machine: State<Arc<Machine>>) -> Tastes {
 async fn memory_report(machine: State<'_, Arc<Machine>>) -> Result<ram::Report, String> {
     let machine = machine.inner().clone();
     tauri::async_runtime::spawn_blocking(move || ram::read(&machine)).await.map_err(|e| e.to_string())?
+}
+
+/// Backend IPC timings and persisted local lag incidents, read on demand by Settings -> Performance.
+#[tauri::command]
+async fn perf_backend_report(app: AppHandle) -> Result<perf::BackendReport, String> {
+    let dir = app.path().app_config_dir().ok();
+    tauri::async_runtime::spawn_blocking(move || perf::read_report(dir.as_deref())).await.map_err(|e| e.to_string())
+}
+
+/// Appends one scrubbed frontend lag incident to the rotated local diagnostics log.
+#[tauri::command]
+async fn perf_record_incident(app: AppHandle, incident: serde_json::Value) -> Result<(), String> {
+    let Some(path) = perf::log_path(app.path().app_config_dir().ok().as_deref()) else {
+        return Ok(());
+    };
+    tauri::async_runtime::spawn_blocking(move || perf::append_incident(&path, &incident)).await.map_err(|e| e.to_string())?
+}
+
+/// Clears backend IPC counters and optionally removes the persisted local incident log.
+#[tauri::command]
+async fn perf_reset(app: AppHandle, clear_log: bool) -> Result<(), String> {
+    perf::reset_memory();
+    if clear_log {
+        if let Some(path) = perf::log_path(app.path().app_config_dir().ok().as_deref()) {
+            tauri::async_runtime::spawn_blocking(move || perf::clear_log(&path)).await.map_err(|e| e.to_string())??;
+        }
+    }
+    Ok(())
 }
 
 /// A signed-out app's delegation totals, from this machine's tasks, as `HubCall::DelegationStats`
@@ -500,6 +537,7 @@ fn add_tray_or_go_without(app: &tauri::App) -> tauri::Result<()> {
 
 fn main() {
     ram::started();
+    perf::started();
     // GTK's native Wayland backend can't keep a window above others, on every workspace, or where
     // the app puts it, all of which the panel needs. XWayland can, so run there unless the user
     // chose a backend. This must happen before GTK starts. The programs pinned starts don't get it.
@@ -551,6 +589,9 @@ fn main() {
             get_tastes,
             delegation_stats,
             memory_report,
+            perf_backend_report,
+            perf_record_incident,
+            perf_reset,
             set_taste,
             reset_taste_field,
             commands::local_call,

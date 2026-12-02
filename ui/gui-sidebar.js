@@ -506,21 +506,27 @@ async function openGlobalChat() {
 
 function renderSidebar() {
   if (document.activeElement?.matches("#thread-list input.rename") || rowDrag?.started) return;
-  snoozeLimitStops();
-  for (const tab of tabs) if (!firstSeen.has(tab.key)) firstSeen.set(tab.key, nowS());
-  for (const key of selected) if (!tabByKey(key)) selected.delete(key);
-  noteReturns();
-  const scope = projectGroups().find((g) => g.key === ui.project);
-  // A render that drew without projects keeps the filter, to be checked by the render the loader sends.
-  if (!scope && !projectsWaiting && !projectListsPending()) ui.project = "";
-  for (const id of machines.keys()) noteThreadsSeen(id, tabs.filter((t) => t.machine === id).length);
-  if (threadListShown()) drawThreadList(scope);
-  else threadListStale = true;
-  renderSyncAlert();
-  drawSidebarToggle();
-  tickDurations();
-  scheduleWake();
-  modelChanged();
+  const perf = globalThis.pinnedPerf;
+  const t0 = perf ? performance.now() : 0;
+  try {
+    snoozeLimitStops();
+    for (const tab of tabs) if (!firstSeen.has(tab.key)) firstSeen.set(tab.key, nowS());
+    for (const key of selected) if (!tabByKey(key)) selected.delete(key);
+    noteReturns();
+    const scope = projectGroups().find((g) => g.key === ui.project);
+    // A render that drew without projects keeps the filter, to be checked by the render the loader sends.
+    if (!scope && !projectsWaiting && !projectListsPending()) ui.project = "";
+    for (const id of machines.keys()) noteThreadsSeen(id, tabs.filter((t) => t.machine === id).length);
+    if (threadListShown()) drawThreadList(scope);
+    else threadListStale = true;
+    renderSyncAlert();
+    drawSidebarToggle();
+    tickDurations();
+    scheduleWake();
+    modelChanged();
+  } finally {
+    if (perf) perf.recordRender("renderSidebar", performance.now() - t0);
+  }
 }
 
 /** The thread list is on screen: the phone's Threads screen, or the open sidebar on a wider one. A

@@ -63,31 +63,37 @@ function tcNavHtml(team, page) {
 }
 
 function tcNavDraw() {
-  const team = tcCurrent();
-  if (!team) {
-    tcNavEl?.remove();
-    tcNavEl = null;
-    delete document.body.dataset.team;
-    return;
-  }
-  if (tcStore.team !== team.id) tcRefresh();
-  if (!tcNavEl) {
-    tcNavEl = document.createElement("nav");
-    tcNavEl.id = "team-nav";
-    tcNavEl.setAttribute("aria-label", "Team");
-    document.getElementById("side-nav").before(tcNavEl);
-  }
-  document.body.dataset.team = "on";
-  const page = typeof shellPage === "function" ? shellPage() : null;
-  const html = tcNavHtml(team, page);
-  if (tcNavEl.dataset.tcHtml !== html) {
-    tcNavEl.dataset.tcHtml = html;
-    tcNavEl.innerHTML = html;
-  }
-  if (tcNavFocus) {
-    const find = tcNavFocus;
-    tcNavFocus = null;
-    find(tcNavEl)?.focus?.();
+  const perf = globalThis.pinnedPerf;
+  const t0 = perf ? performance.now() : 0;
+  try {
+    const team = tcCurrent();
+    if (!team) {
+      tcNavEl?.remove();
+      tcNavEl = null;
+      delete document.body.dataset.team;
+      return;
+    }
+    if (tcStore.team !== team.id) tcRefresh();
+    if (!tcNavEl) {
+      tcNavEl = document.createElement("nav");
+      tcNavEl.id = "team-nav";
+      tcNavEl.setAttribute("aria-label", "Team");
+      document.getElementById("side-nav").before(tcNavEl);
+    }
+    document.body.dataset.team = "on";
+    const page = typeof shellPage === "function" ? shellPage() : null;
+    const html = tcNavHtml(team, page);
+    if (tcNavEl.dataset.tcHtml !== html) {
+      tcNavEl.dataset.tcHtml = html;
+      tcNavEl.innerHTML = html;
+    }
+    if (tcNavFocus) {
+      const find = tcNavFocus;
+      tcNavFocus = null;
+      find(tcNavEl)?.focus?.();
+    }
+  } finally {
+    if (perf) perf.recordRender("tcNavDraw", performance.now() - t0);
   }
 }
 

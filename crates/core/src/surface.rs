@@ -382,6 +382,7 @@ pub const ACTIONS: &[Action] = &[
     h("team", Excluded, "a member's own calls about a team, which only the app sends"),
     h("reports", Write, "Report drafts and the account's reports: op status, similar {title}, list, save_draft, delete_draft. Preview is the app's.").wired().checks(crate::reports::agent_check_reports),
     h("report_issue", Confirm, "Sends a report to pinned's public GitHub issues, only when the user asked you to report. Args: draft {kind (problem|idea), title, happened, expected, repeat, attach {environment}, to_issue (the number of an open issue to add this case to)}. Write no project, file, folder or person names. The user reads the exact public text and approves it in the app.").wired().checks(crate::reports::agent_check_report_issue),
+    h("report_observability", Excluded, "the app's automatic performance incident triage via JEV and GitHub observability issues"),
     h("convex", Excluded, "a session's Convex read, which its machine sends: call the convex_ tools"),
     h("mirror", Excluded, "a signed-in desktop's copy of the account, which that desktop sends with its login"),
     h("handback", Excluded, "a signed-in desktop hands its copy's edits back with its login"),

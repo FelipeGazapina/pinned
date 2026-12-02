@@ -1,0 +1,473 @@
+//! Hub-side automatic performance observability triage: reads the JEV decision-model credentials
+//! from environment variables, classifies scrubbed lag incidents with `typesafe-ai/jev` (via Vercel
+//! AI Gateway), and opens deduplicated GitHub issues tagged `observability` when JEV classifies an
+//! incident as a bug.
+
+use crate::hub::Account;
+use crate::reports::github::Github;
+use pinned_core::classify::DEFAULT_MODEL;
+use pinned_core::observability::{self, Incident, TriageResult, CHOICES, INSTRUCTIONS};
+use pinned_core::reports::Context;
+use pinned_core::vercel::{self, Chosen};
+use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+/// Primary env var for the Vercel AI Gateway API key (`AI_GATEWAY_API_KEY`).
+pub const JEV_KEY_ENV: &str = "AI_GATEWAY_API_KEY";
+/// Alternate env vars accepted for the Vercel AI Gateway API key, checked in order.
+const KEY_FALLBACKS: &[&str] = &["PINNED_VERCEL_API_KEY", "VERCEL_AI_GATEWAY_API_KEY", "PINNED_JEV_API_KEY", "JEV_API_KEY"];
+/// Plain `JEV` env var: accepted as API key unless it looks like `<provider>/<model>`.
+const JEV_SHORTHAND_ENV: &str = "JEV";
+/// Optional model override env vars (defaults to Vercel AI Gateway's `typesafe-ai/jev`).
+const MODEL_ENVS: &[&str] = &["PINNED_JEV_MODEL", "JEV_MODEL"];
+
+/// Max JEV classifications per account per rolling hour.
+const CLASSIFY_PER_HOUR: usize = 10;
+/// Max observability GitHub issues opened per account per rolling 24 hours.
+const ISSUES_PER_DAY: usize = 5;
+/// Deduplication cooldown per `(account, signature)` so repeated hits skip JEV and GitHub.
+const SIGNATURE_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+/// Cooldown before adding another occurrence comment to an already-open GitHub issue.
+const COMMENT_COOLDOWN: Duration = Duration::from_secs(6 * 60 * 60);
+
+const HOUR: Duration = Duration::from_secs(60 * 60);
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// JEV gateway configuration loaded from environment variables.
+#[derive(Clone, PartialEq, Eq)]
+pub struct JevConfig {
+    pub api_key: String,
+    pub model: String,
+    pub source_env: &'static str,
+}
+
+// Never derived, so the API key never reaches logs.
+impl std::fmt::Debug for JevConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JevConfig").field("model", &self.model).field("source_env", &self.source_env).finish_non_exhaustive()
+    }
+}
+
+fn looks_like_model_id(value: &str) -> bool {
+    let part = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    matches!(value.split_once('/'), Some((provider, name)) if part(provider) && part(name))
+}
+
+impl JevConfig {
+    /// Reads the Vercel AI Gateway API key and decision model from `env`.
+    ///
+    /// Key lookup order: `AI_GATEWAY_API_KEY`, `PINNED_VERCEL_API_KEY`,
+    /// `VERCEL_AI_GATEWAY_API_KEY`, `PINNED_JEV_API_KEY`, `JEV_API_KEY`, then `JEV` (if not
+    /// formatted as `<provider>/<model>`).
+    /// Model lookup order: `PINNED_JEV_MODEL`, `JEV_MODEL`, `JEV` (if `<provider>/<model>`),
+    /// else Vercel AI Gateway's `typesafe-ai/jev`.
+    pub fn from_env(env: &dyn Fn(&str) -> Option<String>) -> Option<JevConfig> {
+        let given = |name: &str| env(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        let jev_raw = given(JEV_SHORTHAND_ENV);
+        let jev_is_model = jev_raw.as_deref().is_some_and(looks_like_model_id);
+
+        let (api_key, source_env) = if let Some(k) = given(JEV_KEY_ENV) {
+            (k, JEV_KEY_ENV)
+        } else if let Some((k, name)) = KEY_FALLBACKS.iter().find_map(|name| given(name).map(|k| (k, *name))) {
+            (k, name)
+        } else if let Some(k) = jev_raw.as_ref().filter(|_| !jev_is_model) {
+            (k.clone(), JEV_SHORTHAND_ENV)
+        } else {
+            return None;
+        };
+
+        let model = MODEL_ENVS
+            .iter()
+            .find_map(|name| given(name))
+            .or_else(|| jev_is_model.then(|| jev_raw.clone()).flatten())
+            .unwrap_or_else(|| DEFAULT_MODEL.to_owned());
+
+        Some(JevConfig { api_key, model, source_env })
+    }
+}
+
+/// Abstracts the JEV gateway call so tests can verify classification and GitHub filing offline.
+pub trait Classifier: Send + Sync {
+    fn classify<'a>(&'a self, config: &'a JevConfig, state: &'a Value) -> Pin<Box<dyn Future<Output = Result<Chosen, String>> + Send + 'a>>;
+}
+
+struct VercelJev;
+
+impl Classifier for VercelJev {
+    fn classify<'a>(&'a self, config: &'a JevConfig, state: &'a Value) -> Pin<Box<dyn Future<Output = Result<Chosen, String>> + Send + 'a>> {
+        Box::pin(async move { vercel::choose(&config.api_key, &config.model, INSTRUCTIONS, &CHOICES, state).await })
+    }
+}
+
+#[derive(Default)]
+struct Guard {
+    classify_times: HashMap<Uuid, VecDeque<Instant>>,
+    filed_times: HashMap<Uuid, VecDeque<Instant>>,
+    cooldowns: HashMap<(Uuid, String), (Instant, TriageResult)>,
+    commented: HashMap<String, Instant>,
+}
+
+fn prune(queue: &mut VecDeque<Instant>, now: Instant, window: Duration) {
+    while queue.front().is_some_and(|at| now.saturating_duration_since(*at) >= window) {
+        queue.pop_front();
+    }
+}
+
+/// Hub-side observability triage service.
+pub struct Observability {
+    jev: Option<JevConfig>,
+    classifier: Arc<dyn Classifier>,
+    guard: Mutex<Guard>,
+}
+
+impl Observability {
+    pub fn from_process_env() -> Observability {
+        let jev = JevConfig::from_env(&|name| std::env::var(name).ok());
+        match &jev {
+            Some(cfg) => eprintln!("pinned-server: observability JEV triage enabled (model={} via {})", cfg.model, cfg.source_env),
+            None => eprintln!("pinned-server: observability JEV triage disabled (set {JEV_KEY_ENV} or JEV to enable)"),
+        }
+        Observability { jev, classifier: Arc::new(VercelJev), guard: Mutex::default() }
+    }
+
+    pub fn with_classifier(jev: Option<JevConfig>, classifier: Arc<dyn Classifier>) -> Observability {
+        Observability { jev, classifier, guard: Mutex::default() }
+    }
+
+    /// Classifies `incident` via JEV and files (or comments on) a GitHub issue labeled
+    /// `observability` when JEV classifies it as a bug.
+    pub async fn triage(&self, account: &Account, incident: Incident, github: Option<&Github>, hub_version: &str) -> Result<TriageResult, String> {
+        let ctx = Context { names: account_names(account), ..Context::default() };
+        self.triage_with_context(account.id, &ctx, incident, github, hub_version).await
+    }
+
+    pub async fn triage_with_context(&self, account_id: Uuid, ctx: &Context, incident: Incident, github: Option<&Github>, hub_version: &str) -> Result<TriageResult, String> {
+        observability::validate(&incident)?;
+        let sig = observability::signature(&incident);
+        let now = Instant::now();
+
+        // 1. Per-account signature cooldown avoids duplicate JEV calls during a lag burst.
+        if let Some(prev) = self.check_cooldown(account_id, &sig, now) {
+            return Ok(TriageResult {
+                status: "deduplicated".into(),
+                signature: Some(sig),
+                classification: prev.classification,
+                probability: prev.probability,
+                confidence: prev.confidence,
+                issue_number: prev.issue_number,
+                issue_url: prev.issue_url,
+                reason: Some("Already triaged recently for this signature".into()),
+            });
+        }
+
+        let Some(jev) = &self.jev else {
+            return Ok(TriageResult {
+                status: "unavailable".into(),
+                signature: Some(sig),
+                classification: None,
+                probability: None,
+                confidence: None,
+                issue_number: None,
+                issue_url: None,
+                reason: Some(format!("Vercel AI Gateway key is not configured on this hub (set {JEV_KEY_ENV} to classify with {DEFAULT_MODEL})")),
+            });
+        };
+
+        // 2. Enforce per-account hourly JEV budget.
+        if !self.take_classify_slot(account_id, now) {
+            return Ok(TriageResult {
+                status: "rate_limited".into(),
+                signature: Some(sig),
+                classification: None,
+                probability: None,
+                confidence: None,
+                issue_number: None,
+                issue_url: None,
+                reason: Some("Hourly JEV classification limit reached for this account".into()),
+            });
+        }
+
+        // 3. Scrub incident and ask JEV (`typesafe-ai/jev`) to classify it.
+        let state = observability::classify_state(&incident, ctx)?;
+        let chosen = self.classifier.classify(jev, &state).await?;
+        let decision = observability::decide(&chosen);
+
+        if !decision.is_bug {
+            let result = TriageResult {
+                status: "ignored".into(),
+                signature: Some(sig.clone()),
+                classification: Some(decision.classification.into()),
+                probability: Some(decision.probability),
+                confidence: Some(decision.confidence),
+                issue_number: None,
+                issue_url: None,
+                reason: Some(format!("JEV classified as {} ({:.0}%)", decision.classification, decision.probability * 100.0)),
+            };
+            self.remember_cooldown(account_id, sig, now, result.clone());
+            return Ok(result);
+        }
+
+        // 4. JEV classified this as a bug -> file (or update) a GitHub issue labeled `observability`.
+        let Some(github) = github else {
+            return Ok(TriageResult {
+                status: "unavailable".into(),
+                signature: Some(sig),
+                classification: Some(decision.classification.into()),
+                probability: Some(decision.probability),
+                confidence: Some(decision.confidence),
+                issue_number: None,
+                issue_url: None,
+                reason: Some("Classified as bug by JEV, but GitHub reporting is not configured on this hub (PINNED_REPORTS_GITHUB_TOKEN)".into()),
+            });
+        };
+
+        if !self.has_daily_issue_slot(account_id, now) {
+            return Ok(TriageResult {
+                status: "rate_limited".into(),
+                signature: Some(sig),
+                classification: Some(decision.classification.into()),
+                probability: Some(decision.probability),
+                confidence: Some(decision.confidence),
+                issue_number: None,
+                issue_url: None,
+                reason: Some("Daily observability GitHub issue limit reached".into()),
+            });
+        }
+
+        let hub_label = format!("hub {hub_version}");
+        let existing = match github.search_open(&sig).await {
+            Ok(hits) => hits.into_iter().next(),
+            Err(e) => {
+                eprintln!("pinned-server: observability search for {sig} failed: {e}");
+                None
+            }
+        };
+
+        let result = if let Some(hit) = existing {
+            if self.take_comment_slot(&sig, now) {
+                let comment = observability::render_comment(&incident, &decision, ctx, Some(&hub_label))?;
+                if let Err(e) = github.add_comment(hit.number, &comment).await {
+                    eprintln!("pinned-server: observability comment on #{} failed: {e}", hit.number);
+                }
+                TriageResult {
+                    status: "commented".into(),
+                    signature: Some(sig.clone()),
+                    classification: Some(decision.classification.into()),
+                    probability: Some(decision.probability),
+                    confidence: Some(decision.confidence),
+                    issue_number: Some(hit.number),
+                    issue_url: Some(hit.html_url),
+                    reason: None,
+                }
+            } else {
+                TriageResult {
+                    status: "deduplicated".into(),
+                    signature: Some(sig.clone()),
+                    classification: Some(decision.classification.into()),
+                    probability: Some(decision.probability),
+                    confidence: Some(decision.confidence),
+                    issue_number: Some(hit.number),
+                    issue_url: Some(hit.html_url),
+                    reason: Some(format!("Open issue #{} already tracks {sig}", hit.number)),
+                }
+            }
+        } else {
+            let (title, body, labels) = observability::render_issue(&incident, &decision, ctx, Some(&hub_label))?;
+            let issue = github.create_issue(&title, &body, &labels).await.map_err(|e| format!("GitHub observability issue failed: {}", e.public()))?;
+            self.record_issue_filed(account_id, now);
+            eprintln!("pinned-server: observability filed GitHub issue #{} ({sig}, JEV {:.0}%)", issue.number, decision.probability * 100.0);
+            TriageResult {
+                status: "filed".into(),
+                signature: Some(sig.clone()),
+                classification: Some(decision.classification.into()),
+                probability: Some(decision.probability),
+                confidence: Some(decision.confidence),
+                issue_number: Some(issue.number),
+                issue_url: Some(issue.html_url),
+                reason: None,
+            }
+        };
+
+        self.remember_cooldown(account_id, sig, now, result.clone());
+        Ok(result)
+    }
+
+    fn check_cooldown(&self, account: Uuid, sig: &str, now: Instant) -> Option<TriageResult> {
+        let mut g = self.guard.lock().unwrap();
+        g.cooldowns.retain(|_, (at, _)| now.saturating_duration_since(*at) < SIGNATURE_COOLDOWN);
+        g.cooldowns.get(&(account, sig.to_owned())).map(|(_, r)| r.clone())
+    }
+
+    fn remember_cooldown(&self, account: Uuid, sig: String, now: Instant, result: TriageResult) {
+        self.guard.lock().unwrap().cooldowns.insert((account, sig), (now, result));
+    }
+
+    fn take_classify_slot(&self, account: Uuid, now: Instant) -> bool {
+        let mut g = self.guard.lock().unwrap();
+        let q = g.classify_times.entry(account).or_default();
+        prune(q, now, HOUR);
+        if q.len() >= CLASSIFY_PER_HOUR {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
+
+    fn has_daily_issue_slot(&self, account: Uuid, now: Instant) -> bool {
+        let mut g = self.guard.lock().unwrap();
+        let q = g.filed_times.entry(account).or_default();
+        prune(q, now, DAY);
+        q.len() < ISSUES_PER_DAY
+    }
+
+    fn record_issue_filed(&self, account: Uuid, now: Instant) {
+        let mut g = self.guard.lock().unwrap();
+        let q = g.filed_times.entry(account).or_default();
+        prune(q, now, DAY);
+        q.push_back(now);
+    }
+
+    fn take_comment_slot(&self, sig: &str, now: Instant) -> bool {
+        let mut g = self.guard.lock().unwrap();
+        g.commented.retain(|_, at| now.saturating_duration_since(*at) < COMMENT_COOLDOWN);
+        if g.commented.contains_key(sig) {
+            return false;
+        }
+        g.commented.insert(sig.to_owned(), now);
+        true
+    }
+}
+
+fn account_names(account: &Account) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(local) = account.email.split('@').next().filter(|s| s.len() >= 2) {
+        names.push(local.to_owned());
+    }
+    names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reports::fake_github;
+    use pinned_core::observability::Summary;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn env_map<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned())
+    }
+
+    struct StubClassifier {
+        answer: Chosen,
+        calls: AtomicUsize,
+    }
+
+    impl StubClassifier {
+        fn new(index: usize, probabilities: Vec<f64>) -> Arc<Self> {
+            Arc::new(Self { answer: Chosen { index, probabilities }, calls: AtomicUsize::new(0) })
+        }
+    }
+
+    impl Classifier for StubClassifier {
+        fn classify<'a>(&'a self, _config: &'a JevConfig, _state: &'a Value) -> Pin<Box<dyn Future<Output = Result<Chosen, String>> + Send + 'a>> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let answer = Chosen { index: self.answer.index, probabilities: self.answer.probabilities.clone() };
+            Box::pin(async move { Ok(answer) })
+        }
+    }
+
+    fn sample_incident() -> Incident {
+        Incident {
+            severity: "critical".into(),
+            kind: "navigation".into(),
+            label: "workspace:personal->team (settled)".into(),
+            ms: 2300.0,
+            workspace: "team".into(),
+            page: "page:team-calls".into(),
+            app_version: "0.18.11".into(),
+            shell: "desktop".into(),
+            dom_nodes: 900,
+            tabs: 4,
+            in_flight: vec!["team:calls×2".into()],
+            trail: vec![],
+            summary: Some(Summary { health: "laggy".into(), active_ms: 90_000, team_inp_p95_ms: 280.0, personal_inp_p95_ms: 40.0, dup_rpcs: 3, ..Summary::default() }),
+        }
+    }
+
+    #[test]
+    fn jev_config_reads_pinned_jev_and_fallback_env_vars() {
+        assert_eq!(JevConfig::from_env(&env_map(&[])), None);
+
+        let from_shorthand = JevConfig::from_env(&env_map(&[("JEV", "vck_live_key")])).unwrap();
+        assert_eq!((from_shorthand.api_key.as_str(), from_shorthand.model.as_str(), from_shorthand.source_env), ("vck_live_key", "typesafe-ai/jev", "JEV"));
+
+        let model_and_gateway = JevConfig::from_env(&env_map(&[("JEV", "typesafe-ai/jev-1.14.0"), ("AI_GATEWAY_API_KEY", "vck_gw")])).unwrap();
+        assert_eq!((model_and_gateway.api_key.as_str(), model_and_gateway.model.as_str(), model_and_gateway.source_env), ("vck_gw", "typesafe-ai/jev-1.14.0", "AI_GATEWAY_API_KEY"));
+
+        let primary = JevConfig::from_env(&env_map(&[("AI_GATEWAY_API_KEY", "vck_primary"), ("JEV", "vck_ignored")])).unwrap();
+        assert_eq!((primary.api_key.as_str(), primary.model.as_str(), primary.source_env), ("vck_primary", "typesafe-ai/jev", "AI_GATEWAY_API_KEY"));
+        assert!(!format!("{primary:?}").contains("vck_primary"), "Debug never prints the key");
+    }
+
+    #[tokio::test]
+    async fn bug_classification_files_github_issue_with_observability_tag_and_deduplicates() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let fake = fake_github::serve("127.0.0.1:0").await.unwrap();
+        let github = Github::with_api(&fake.url, "FelipeGazapina/pinned", "fake-token");
+        let jev = JevConfig { api_key: "fake-jev".into(), model: "typesafe-ai/jev".into(), source_env: "JEV" };
+        let stub = StubClassifier::new(0, vec![0.92, 0.05, 0.03]);
+        let obs = Observability::with_classifier(Some(jev), stub.clone());
+
+        let alice = Uuid::new_v4();
+        let first = obs.triage_with_context(alice, &Context::default(), sample_incident(), Some(&github), "0.18.11").await.unwrap();
+        assert_eq!(first.status, "filed");
+        assert_eq!(first.classification.as_deref(), Some("bug"));
+        assert_eq!(first.issue_number, Some(1));
+        assert_eq!(stub.calls.load(Ordering::Relaxed), 1);
+
+        // Check the issue on fake GitHub has the `observability` label.
+        assert_eq!(fake.issue_count(), 1);
+        let labels = fake.labels(1);
+        assert!(labels.iter().any(|l| l == "observability"), "labels: {labels:?}");
+        assert!(labels.iter().any(|l| l == "bug"), "labels: {labels:?}");
+
+        // Repeating from the same account within cooldown skips JEV and GitHub.
+        let dup = obs.triage_with_context(alice, &Context::default(), sample_incident(), Some(&github), "0.18.11").await.unwrap();
+        assert_eq!(dup.status, "deduplicated");
+        assert_eq!(dup.issue_number, Some(1));
+        assert_eq!(stub.calls.load(Ordering::Relaxed), 1);
+
+        // Another account hitting the same bug adds a comment on issue #1 instead of filing #2.
+        let bob = Uuid::new_v4();
+        let second = obs.triage_with_context(bob, &Context::default(), sample_incident(), Some(&github), "0.18.11").await.unwrap();
+        assert_eq!(second.status, "commented");
+        assert_eq!(second.issue_number, Some(1));
+        assert_eq!(fake.issue_count(), 1, "no duplicate issue opened");
+        assert_eq!(fake.comment_bodies(1).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn transient_classification_or_missing_jev_files_no_github_issue() {
+        let fake = fake_github::serve("127.0.0.1:0").await.unwrap();
+        let github = Github::with_api(&fake.url, "FelipeGazapina/pinned", "fake-token");
+        let jev = JevConfig { api_key: "fake-jev".into(), model: "typesafe-ai/jev".into(), source_env: "JEV" };
+        let stub = StubClassifier::new(1, vec![0.12, 0.81, 0.07]);
+        let obs = Observability::with_classifier(Some(jev), stub);
+
+        let res = obs.triage_with_context(Uuid::new_v4(), &Context::default(), sample_incident(), Some(&github), "0.18.11").await.unwrap();
+        assert_eq!(res.status, "ignored");
+        assert_eq!(res.classification.as_deref(), Some("transient"));
+        assert!(res.issue_number.is_none());
+        assert_eq!(fake.issue_count(), 0);
+
+        let disabled = Observability::with_classifier(None, StubClassifier::new(0, vec![0.95, 0.03, 0.02]));
+        let unavail = disabled.triage_with_context(Uuid::new_v4(), &Context::default(), sample_incident(), Some(&github), "0.18.11").await.unwrap();
+        assert_eq!(unavail.status, "unavailable");
+        assert_eq!(fake.issue_count(), 0);
+    }
+}

@@ -267,6 +267,11 @@ impl Reports {
         self.github.is_some()
     }
 
+    /// The hub's configured GitHub client, for automatic observability bug filing.
+    pub(crate) fn github_client(&self) -> Option<&Github> {
+        self.github.as_ref()
+    }
+
     fn github(&self) -> Result<&Github, String> {
         self.github.as_ref().ok_or_else(|| NOT_AVAILABLE.to_owned())
     }
