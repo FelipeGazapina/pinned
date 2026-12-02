@@ -3430,6 +3430,8 @@ impl Connectors {
         work.extend(fire_work.into_iter().map(|(run, fire)| (Work::Run(run), Some(fire))));
         for start in settled.starts {
             let fire = start.fire.map(|fire| (start.connector.clone(), fire));
+            let connector_id = start.connector.clone();
+            let subject = start.subject.clone();
             let event = Event::Graph { connector: start.connector, subject: start.subject, input: start.input, at: now.to_rfc3339() };
             match (self.start_graph(event).await, fire) {
                 // A team's Held or Waiting answer would count as a start here too; change triggers
@@ -3440,6 +3442,8 @@ impl Connectors {
                     errors.push(e);
                     if let Some((workflow, fire)) = fire {
                         self.fire_not_started(&workflow, &fire);
+                    } else if is_github(&subject) {
+                        let _ = self.unclaim_subject(&connector_id, &subject);
                     }
                 }
             }
@@ -3687,6 +3691,13 @@ impl Connectors {
         }
     }
 
+    fn unclaim_subject(&self, connector: &str, subject: &Subject) -> Result<(), String> {
+        let mut store = self.store.lock().unwrap();
+        let Some(c) = store.connectors.iter_mut().find(|c| c.id == connector) else { return Ok(()) };
+        c.unclaim(subject);
+        self.save(&store)
+    }
+
     fn unclaim(&self, connector: &str, subject: &Subject, folder: &Path, why: &str) -> String {
         let booted = self.boot_failed.lock().unwrap().remove(&subject_key(subject));
         let mut error = open_again(folder, why);
@@ -3873,7 +3884,19 @@ impl Connectors {
                 }
                 let slug = github::parse_repo(repo)?;
                 let skip = |number: u64| self.busy(&github_issue_key(&slug, number));
-                let issues = github::labeled_issues(&token, &slug, label, &c.since, &skip).await?;
+                let mut issues = github::labeled_issues(&token, &slug, label, &c.since, &skip).await?;
+                let prefix = format!("{GITHUB_ISSUE_PREFIX}{}#", slug.to_ascii_lowercase());
+                let mut seen: std::collections::HashSet<u64> = issues.iter().map(|i| i.number).collect();
+                for key in self.released_github_keys(&c.id) {
+                    let Some(num_str) = key.strip_prefix(&prefix) else { continue };
+                    let Ok(number) = num_str.parse::<u64>() else { continue };
+                    if !seen.insert(number) || self.busy(&key) {
+                        continue;
+                    }
+                    if let Some(issue) = github::issue_if_matching(&token, &slug, number, label).await? {
+                        issues.push(issue);
+                    }
+                }
                 Ok(Some(issues.into_iter().map(Found::GithubIssue).collect()))
             }
         }
@@ -3928,6 +3951,49 @@ impl Connectors {
             return true;
         }
         self.runs.lock().unwrap().iter().any(|run| !matches!(run.status, Status::Failed { .. } | Status::Done) && subject_key(&run.subject) == key)
+    }
+
+    /// Handled by `workflow`, or already inside a run of `workflow` that has not failed or finished.
+    fn busy_for(&self, workflow: &str, key: &str) -> bool {
+        if self.store.lock().unwrap().connectors.iter().find(|c| c.id == workflow).is_some_and(|c| c.handled.iter().any(|h| h == key)) {
+            return true;
+        }
+        self.runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.connector == workflow && !matches!(run.status, Status::Failed { .. } | Status::Done) && subject_key(&run.subject) == key)
+    }
+
+    /// Released or failed GitHub keys for `workflow` that are not currently busy, so a retry after
+    /// a quiet poll still re-checks the item even if `since` advanced past its original timestamp.
+    fn released_github_keys(&self, workflow: &str) -> Vec<String> {
+        let mut keys = std::collections::BTreeSet::new();
+        {
+            let store = self.store.lock().unwrap();
+            if let Some(released) = store.box_released_at.get(workflow) {
+                for key in released.keys() {
+                    if key.starts_with(GITHUB_ISSUE_PREFIX) {
+                        keys.insert(key.clone());
+                    }
+                }
+            }
+        }
+        {
+            let mut latest: HashMap<String, bool> = HashMap::new();
+            for run in self.runs.lock().unwrap().iter().filter(|run| run.connector == workflow) {
+                let key = subject_key(&run.subject);
+                if key.starts_with(GITHUB_ISSUE_PREFIX) {
+                    latest.insert(key, matches!(run.status, Status::Failed { .. }));
+                }
+            }
+            for (key, failed) in latest {
+                if failed {
+                    keys.insert(key);
+                }
+            }
+        }
+        keys.into_iter().filter(|key| !self.busy_for(workflow, key)).collect()
     }
 
     /// Whether the thread `key` came back after a check took its post: the newest run on it
@@ -7762,6 +7828,11 @@ const GITHUB_ISSUE_PREFIX: &str = "github:";
 /// Whether `subject` is a GitHub issue run's.
 pub fn is_github_issue(subject: &Subject) -> bool {
     matches!(subject, Subject::LinearIssue { issue } if issue.starts_with(GITHUB_ISSUE_PREFIX))
+}
+
+/// Whether `subject` is any GitHub run's.
+pub fn is_github(subject: &Subject) -> bool {
+    is_github_issue(subject)
 }
 
 fn same_github_watch(a: &Trigger, b: &Trigger) -> bool {
@@ -12206,6 +12277,231 @@ mod tests {
             assert!(work.is_empty());
             assert!(err.as_deref().is_some_and(github::is_rate_limited), "{err:?}");
             assert_eq!(seen.lock().unwrap().len(), 1, "second GitHub workflow must be skipped after rate limit");
+
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn released_issue_retries_after_quiet_poll_advances_since() {
+            let issue_json = Arc::new(Mutex::new(json!({
+                "id": 90042,
+                "number": 42,
+                "state": "open",
+                "title": "Login fails",
+                "body": "Stack trace here",
+                "html_url": "https://github.com/acme/app/issues/42",
+                "user": { "login": "bob" },
+                "labels": [{ "name": "bug" }],
+                "created_at": "2026-10-19T10:05:00Z"
+            })));
+            let issue_for_server = issue_json.clone();
+            let (addr, _seen) = spawn_mock_github(move |target| {
+                let current = issue_for_server.lock().unwrap().clone();
+                if target.starts_with("/repos/acme/app/issues?") {
+                    (200, None, json!([current]))
+                } else if target == "/repos/acme/app/issues/42" {
+                    (200, None, current)
+                } else if target.starts_with("/repos/acme/app/issues/42/events") {
+                    (200, None, json!([]))
+                } else {
+                    (500, None, json!({ "message": format!("unexpected {target}") }))
+                }
+            });
+            let _guard = github::TestApiGuard::set(addr);
+
+            let (connectors, dir) = stored_with("gh-box-retry", vec![watching("acme/app", "bug")], true);
+            let handed = Arc::new(Mutex::new(Vec::<Run>::new()));
+            let handed_cb = handed.clone();
+            let open = move |work: Work| {
+                let handed_cb = handed_cb.clone();
+                async move {
+                    if let Work::Run(run) = work {
+                        handed_cb.lock().unwrap().push(run);
+                    }
+                    Ok::<(), String>(())
+                }
+            };
+
+            assert_eq!(block_on(connectors.check_once(&open)).error, None);
+            assert_eq!(handed.lock().unwrap().len(), 1, "first poll starts #42");
+
+            // Quiet check advances `since` past #42's created_at.
+            assert_eq!(block_on(connectors.check_once(&open)).error, None);
+            assert_eq!(handed.lock().unwrap().len(), 1);
+            let advanced = DateTime::parse_from_rfc3339(&connectors.store.lock().unwrap().connectors[0].since).unwrap();
+            let created = DateTime::parse_from_rfc3339("2026-10-19T10:05:00Z").unwrap();
+            assert!(advanced > created, "quiet check advanced since past created_at");
+
+            // Simulate box failure releasing the key once and failing the run.
+            let subject = Subject::LinearIssue { issue: SUBJECT.into() };
+            {
+                let mut runs = connectors.runs.lock().unwrap();
+                runs[0].status = Status::Failed { why: "box vanished".into() };
+            }
+            {
+                let mut store = connectors.store.lock().unwrap();
+                assert!(store.release_after_box_end("c1", &subject, BoxEndRelease::Once, unix_millis()));
+                assert!(store.connectors[0].handled.is_empty());
+                assert!(store.box_released_at.get("c1").is_some_and(|keys| keys.contains_key(SUBJECT)));
+            }
+
+            // Third poll must retry #42 even though `since` already passed its created_at.
+            assert_eq!(block_on(connectors.check_once(&open)).error, None);
+            assert_eq!(handed.lock().unwrap().len(), 2, "released issue #42 must start again after box end");
+
+            // A second box end within the release window keeps #42 handled so it never loops infinitely.
+            {
+                let mut runs = connectors.runs.lock().unwrap();
+                runs.last_mut().unwrap().status = Status::Failed { why: "box vanished again".into() };
+            }
+            {
+                let mut store = connectors.store.lock().unwrap();
+                assert!(!store.release_after_box_end("c1", &subject, BoxEndRelease::Once, unix_millis()));
+                assert!(store.connectors[0].handled.iter().any(|k| k == SUBJECT));
+            }
+            assert_eq!(block_on(connectors.check_once(&open)).error, None);
+            assert_eq!(handed.lock().unwrap().len(), 2, "second box failure does not retry infinitely");
+
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn released_issue_does_not_retry_when_closed_or_label_removed() {
+            let issue_json = Arc::new(Mutex::new(json!({
+                "id": 90042,
+                "number": 42,
+                "state": "open",
+                "title": "Login fails",
+                "body": "Stack trace here",
+                "html_url": "https://github.com/acme/app/issues/42",
+                "user": { "login": "bob" },
+                "labels": [{ "name": "bug" }],
+                "created_at": "2026-10-19T10:05:00Z"
+            })));
+            let issue_for_server = issue_json.clone();
+            let (addr, _seen) = spawn_mock_github(move |target| {
+                let current = issue_for_server.lock().unwrap().clone();
+                if target.starts_with("/repos/acme/app/issues?") {
+                    if current["state"] == "open" && current["labels"].as_array().is_some_and(|a| !a.is_empty()) {
+                        (200, None, json!([current]))
+                    } else {
+                        (200, None, json!([]))
+                    }
+                } else if target == "/repos/acme/app/issues/42" {
+                    (200, None, current)
+                } else {
+                    (500, None, json!({ "message": format!("unexpected {target}") }))
+                }
+            });
+            let _guard = github::TestApiGuard::set(addr);
+
+            let (connectors, dir) = stored_with("gh-box-retry-closed", vec![watching("acme/app", "bug")], true);
+            let handed = Arc::new(Mutex::new(Vec::<Run>::new()));
+            let handed_cb = handed.clone();
+            let open = move |work: Work| {
+                let handed_cb = handed_cb.clone();
+                async move {
+                    if let Work::Run(run) = work {
+                        handed_cb.lock().unwrap().push(run);
+                    }
+                    Ok::<(), String>(())
+                }
+            };
+
+            assert_eq!(block_on(connectors.check_once(&open)).error, None);
+            assert_eq!(handed.lock().unwrap().len(), 1);
+            assert_eq!(block_on(connectors.check_once(&open)).error, None);
+
+            let subject = Subject::LinearIssue { issue: SUBJECT.into() };
+            connectors.runs.lock().unwrap()[0].status = Status::Failed { why: "box vanished".into() };
+            assert!(connectors.store.lock().unwrap().release_after_box_end("c1", &subject, BoxEndRelease::Once, unix_millis()));
+
+            // Label removed -> must not restart.
+            issue_json.lock().unwrap()["labels"] = json!([]);
+            assert_eq!(block_on(connectors.check_once(&open)).error, None);
+            assert_eq!(handed.lock().unwrap().len(), 1, "unlabeled released issue must not retry");
+
+            // Label restored, but issue is closed -> must not restart.
+            {
+                let mut cur = issue_json.lock().unwrap();
+                cur["labels"] = json!([{ "name": "bug" }]);
+                cur["state"] = json!("closed");
+            }
+            assert_eq!(block_on(connectors.check_once(&open)).error, None);
+            assert_eq!(handed.lock().unwrap().len(), 1, "closed released issue must not retry");
+
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn failed_start_graph_unclaims_github_issue_so_next_poll_retries() {
+            struct FailOnceAdmission(Arc<AtomicBool>);
+
+            impl Admission for FailOnceAdmission {
+                fn admit(&self, _event: Event) -> Pending<Result<Admitted, String>> {
+                    let already_failed = self.0.swap(true, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async move {
+                        if already_failed {
+                            Ok(Admitted::Go)
+                        } else {
+                            Err("needs keys".into())
+                        }
+                    })
+                }
+
+                fn release(&self, _connector: String, _subject: Subject) -> Pending<()> {
+                    Box::pin(async {})
+                }
+            }
+
+            let (addr, _seen) = spawn_mock_github(|target| {
+                if target.starts_with("/repos/acme/app/issues?") {
+                    (
+                        200,
+                        None,
+                        json!([{
+                            "id": 90042,
+                            "number": 42,
+                            "state": "open",
+                            "title": "Login fails",
+                            "body": "Stack trace here",
+                            "html_url": "https://github.com/acme/app/issues/42",
+                            "user": { "login": "bob" },
+                            "labels": [{ "name": "bug" }],
+                            "created_at": "2026-10-19T10:05:00Z"
+                        }]),
+                    )
+                } else {
+                    (500, None, json!({ "message": format!("unexpected {target}") }))
+                }
+            });
+            let _guard = github::TestApiGuard::set(addr);
+
+            let (connectors, dir) = stored_with("gh-start-err", vec![watching("acme/app", "bug")], true);
+            connectors.set_admission(Arc::new(FailOnceAdmission(Arc::new(AtomicBool::new(false)))));
+            let handed = Arc::new(Mutex::new(Vec::<Run>::new()));
+            let handed_cb = handed.clone();
+            let open = move |work: Work| {
+                let handed_cb = handed_cb.clone();
+                async move {
+                    if let Work::Run(run) = work {
+                        handed_cb.lock().unwrap().push(run);
+                    }
+                    Ok::<(), String>(())
+                }
+            };
+
+            let first = block_on(connectors.check_once(&open));
+            assert!(first.error.as_deref().is_some_and(|e| e.contains("needs keys")), "{:?}", first.error);
+            assert!(handed.lock().unwrap().is_empty(), "first poll failed admission");
+            assert!(
+                connectors.store.lock().unwrap().connectors[0].handled.is_empty(),
+                "failed start_graph must unclaim github issue key"
+            );
+
+            let second = block_on(connectors.check_once(&open));
+            assert_eq!(second.error, None);
+            assert_eq!(handed.lock().unwrap().len(), 1, "second poll must start #42 after admission recovers");
 
             let _ = std::fs::remove_dir_all(dir);
         }

@@ -301,6 +301,53 @@ fn validate_slug(raw: &str, path: &str, strip_git: bool) -> Result<String, Strin
     Ok(format!("{owner}/{name}"))
 }
 
+fn parse_issue(slug: &str, item: &Value) -> Option<Issue> {
+    if !item["pull_request"].is_null() {
+        return None;
+    }
+    let id = item["id"].as_u64()?;
+    let number = item["number"].as_u64()?;
+    let title = item["title"].as_str()?.to_owned();
+    let url = item["html_url"].as_str()?.to_owned();
+    let created_at = item["created_at"].as_str()?.to_owned();
+    let labels = item["labels"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|l| l["name"].as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    let body = item["body"].as_str().filter(|b| !b.is_empty()).map(str::to_owned);
+    let author = item["user"]["login"].as_str().unwrap_or_default().to_owned();
+    Some(Issue { id, number, repo: slug.to_owned(), title, body, url, author, labels, created_at })
+}
+
+fn map_repo_error(slug: &str, err: Error) -> String {
+    match err {
+        Error::Answered { status: 404, .. } => format!("GitHub repository {slug} was not found or this token cannot read it"),
+        Error::Answered { status: 301 | 302, .. } => format!("GitHub repository {slug} moved: update the workflow's repository"),
+        other => other.to_string(),
+    }
+}
+
+/// Fetches a single issue by number and returns it only if it is still open, is not a pull request,
+/// and still carries `label` (case-insensitive) when `label` is non-empty. A 404 returns `Ok(None)`.
+pub async fn issue_if_matching(token: &str, repo: &str, number: u64, label: &str) -> Result<Option<Issue>, String> {
+    let slug = parse_repo(repo)?;
+    let wanted_label = label.trim();
+    let client = Client::new(token);
+    let item = match client.get(&format!("/repos/{slug}/issues/{number}")).await {
+        Ok(item) => item,
+        Err(Error::Answered { status: 404, .. }) => return Ok(None),
+        Err(err) => return Err(map_repo_error(&slug, err)),
+    };
+    if item["state"].as_str() != Some("open") {
+        return Ok(None);
+    }
+    let Some(issue) = parse_issue(&slug, &item) else { return Ok(None) };
+    if !wanted_label.is_empty() && !issue.labels.iter().any(|l| l.eq_ignore_ascii_case(wanted_label)) {
+        return Ok(None);
+    }
+    Ok(Some(issue))
+}
+
 /// Open issues (PRs excluded) in `repo` (`owner/name`) matching `label` (case-insensitive; empty matches
 /// any newly created issue) that were created after `since` (RFC 3339) or — when `label` is non-empty —
 /// received `label` after `since`. `skip` lets callers omit already-handled issue numbers before any `/events` lookup.
@@ -315,11 +362,7 @@ pub async fn labeled_issues(
     let since_dt = DateTime::parse_from_rfc3339(since).map_err(|e| format!("invalid GitHub watermark {since:?}: {e}"))?;
     let wanted_label = label.trim();
     let client = Client::new(token);
-    let map_err = |e: Error| match e {
-        Error::Answered { status: 404, .. } => format!("GitHub repository {slug} was not found or this token cannot read it"),
-        Error::Answered { status: 301 | 302, .. } => format!("GitHub repository {slug} moved: update the workflow's repository"),
-        other => other.to_string(),
-    };
+    let map_err = |e: Error| map_repo_error(&slug, e);
     let mut matched = Vec::new();
     let mut seen = HashSet::new();
     let mut events_lookups = 0;
@@ -347,42 +390,29 @@ pub async fn labeled_issues(
         let last = raw_items.len() < 100;
 
         for item in raw_items {
-            if !item["pull_request"].is_null() {
+            let Some(issue) = parse_issue(&slug, item) else { continue };
+            if !seen.insert(issue.number) {
                 continue;
             }
-            let Some(id) = item["id"].as_u64() else { continue };
-            let Some(number) = item["number"].as_u64() else { continue };
-            if !seen.insert(number) {
+            if !wanted_label.is_empty() && !issue.labels.iter().any(|l| l.eq_ignore_ascii_case(wanted_label)) {
                 continue;
             }
-            let Some(title) = item["title"].as_str().map(str::to_owned) else { continue };
-            let Some(url) = item["html_url"].as_str().map(str::to_owned) else { continue };
-            let Some(created_at) = item["created_at"].as_str().map(str::to_owned) else { continue };
-            let labels: Vec<String> = item["labels"]
-                .as_array()
-                .map(|arr| arr.iter().filter_map(|l| l["name"].as_str().map(str::to_owned)).collect())
-                .unwrap_or_default();
-            if !wanted_label.is_empty() && !labels.iter().any(|l| l.eq_ignore_ascii_case(wanted_label)) {
+            if skip(issue.number) {
                 continue;
             }
-            if skip(number) {
-                continue;
-            }
-            let Ok(created_dt) = DateTime::parse_from_rfc3339(&created_at) else { continue };
+            let Ok(created_dt) = DateTime::parse_from_rfc3339(&issue.created_at) else { continue };
             let include = if created_dt > since_dt {
                 true
             } else if wanted_label.is_empty() {
                 false
             } else if events_lookups < EVENTS_LOOKUPS_MAX {
                 events_lookups += 1;
-                labeled_after(&client, &slug, number, wanted_label, since_dt).await.map_err(&map_err)?
+                labeled_after(&client, &slug, issue.number, wanted_label, since_dt).await.map_err(&map_err)?
             } else {
                 false
             };
             if include {
-                let body = item["body"].as_str().filter(|b| !b.is_empty()).map(str::to_owned);
-                let author = item["user"]["login"].as_str().unwrap_or_default().to_owned();
-                matched.push(Issue { id, number, repo: slug.clone(), title, body, url, author, labels, created_at });
+                matched.push(issue);
             }
         }
         if last {
