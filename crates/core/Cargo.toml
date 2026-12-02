@@ -32,6 +32,8 @@ unicode-normalization = "0.1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 # fancy-regex instead of the default onig, and no esaxx C++, so the musl and Windows builds stay pure Rust.
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+# The matchers of Claude Code's hooks, which are JavaScript's regular expressions (antigravity/policy.rs).
+fancy-regex = "0.14"
 # Reads a session's screen only while it waits on a menu, to tell when the user answered (menu_watch.rs).
 vt100 = "0.15"
 # The columns text takes on the screen of an Antigravity session (antigravity/screen.rs).

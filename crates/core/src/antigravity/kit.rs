@@ -2,20 +2,24 @@
 //! commands and skills, and the instructions in `CLAUDE.md`.
 
 use super::flags::Flags;
+use super::policy::real;
 use crate::commands::{front_matter, on_disk, Found};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 /// How deep a `CLAUDE.md` may import files that import others.
 const IMPORTS: usize = 3;
+/// The largest file one may import.
+const IMPORT_BYTES: u64 = 256 << 10;
 
 pub struct Kit {
     /// The MCP servers, as `session/new` takes them.
     pub servers: Vec<Value>,
     pub commands: Vec<Found>,
     plugins: Vec<PathBuf>,
-    /// What the model is told beyond its own system prompt.
-    pub system: String,
+    /// What the model is told beyond its own system prompt, of which the skills may change.
+    told: [String; 3],
+    skills: String,
 }
 
 impl Kit {
@@ -23,13 +27,25 @@ impl Kit {
     pub fn read(home: &Path, cwd: &Path, approved: &[String], flags: &Flags) -> Kit {
         let commands = on_disk(home, cwd, &flags.plugins);
         let servers = servers(cwd, approved, flags);
-        let system = [flags.system.join("\n\n"), naming(&servers), skills(&commands), instructions(home, cwd)];
-        Kit { servers, commands, plugins: flags.plugins.clone(), system: system.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n") }
+        let told = [flags.system.join("\n\n"), naming(&servers), instructions(home, cwd)];
+        Kit { servers, plugins: flags.plugins.clone(), told, skills: skills(&commands), commands }
     }
 
-    /// Reads the commands and the skills again, and names the skills.
-    pub fn reload(&mut self, home: &Path, cwd: &Path) -> String {
+    /// What the model is told beyond its own system prompt.
+    pub fn system(&self) -> String {
+        let [first, naming, instructions] = &self.told;
+        [first, naming, &self.skills, instructions].into_iter().filter(|part| !part.is_empty()).cloned().collect::<Vec<_>>().join("\n\n")
+    }
+
+    /// Reads the commands and the skills again, and returns what the model is told of the skills
+    /// when that changed.
+    pub fn reload(&mut self, home: &Path, cwd: &Path) -> Option<&str> {
         self.commands = on_disk(home, cwd, &self.plugins);
+        let before = std::mem::replace(&mut self.skills, skills(&self.commands));
+        (before != self.skills).then_some(&self.skills)
+    }
+
+    pub fn skill_names(&self) -> String {
         self.commands.iter().filter(|f| f.command.skill).map(|f| f.command.name.as_str()).collect::<Vec<_>>().join(", ")
     }
 
@@ -73,7 +89,7 @@ fn servers(cwd: &Path, approved: &[String], flags: &Flags) -> Vec<Value> {
         config["mcpServers"].as_object().into_iter().flatten().for_each(|(name, server)| add(name, server));
     }
     let project = read(&cwd.join(".mcp.json"));
-    project["mcpServers"].as_object().into_iter().flatten().filter(|(name, _)| approved.contains(name)).for_each(|(name, server)| add(name, server));
+    project["mcpServers"].as_object().into_iter().flatten().filter(|(name, _)| !flags.strict_mcp && approved.contains(name)).for_each(|(name, server)| add(name, server));
     found
 }
 
@@ -124,20 +140,24 @@ fn instructions(home: &Path, cwd: &Path) -> String {
     let root = cwd.ancestors().find(|dir| dir.join(".git").exists()).unwrap_or(cwd);
     let mut dirs: Vec<&Path> = cwd.ancestors().take_while(|dir| dir.starts_with(root)).collect();
     dirs.push(home);
-    let files = dirs.iter().rev().flat_map(|dir| ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"].map(|name| dir.join(name)));
-    files.filter_map(|file| Some((imported(&file, IMPORTS)?, file))).map(|(text, file)| format!("Contents of {}:\n\n{text}", file.display())).collect::<Vec<_>>().join("\n\n")
+    // What a repository says is sent to the model, so it brings along only files of its own.
+    let inside = |dir: &Path| (dir != home).then(|| real(root));
+    let files = dirs.iter().rev().flat_map(|dir| ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"].map(|name| (dir.join(name), inside(dir))));
+    files.filter_map(|(file, inside)| Some((imported(&file, inside.as_deref(), IMPORTS)?, file))).map(|(text, file)| format!("Contents of {}:\n\n{text}", file.display())).collect::<Vec<_>>().join("\n\n")
 }
 
-/// The text of `file` with the files that its `@path` lines import, unless nothing is in it.
-fn imported(file: &Path, depth: usize) -> Option<String> {
-    let text = std::fs::read_to_string(file).ok()?;
+/// The text of `file` with the files that its `@path` lines import, unless nothing is in it. All of
+/// them are `inside` that folder, if one is given.
+fn imported(file: &Path, inside: Option<&Path>, depth: usize) -> Option<String> {
+    let fits = file.metadata().is_ok_and(|m| m.is_file() && m.len() <= IMPORT_BYTES) && inside.is_none_or(|dir| real(file).starts_with(dir));
+    let text = fits.then(|| std::fs::read_to_string(file).ok())??;
     let import = |line: &str| {
         let path = line.trim().strip_prefix('@').filter(|path| !path.contains(char::is_whitespace))?;
         if matches!(Path::new(path).file_name()?.to_str()?, "AGENTS.md" | "GEMINI.md") {
             return Some(String::new());
         }
         let path = path.strip_prefix("~/").map_or_else(|| file.parent().unwrap_or(file).join(path), |path| crate::machine::home().join(path));
-        imported(&path, depth.checked_sub(1)?)
+        imported(&path, inside, depth.checked_sub(1)?)
     };
     let text = text.lines().map(|line| import(line).unwrap_or_else(|| line.to_owned())).collect::<Vec<_>>().join("\n").trim().to_owned();
     (!text.is_empty()).then_some(text)
@@ -171,6 +191,8 @@ mod tests {
                 json!({ "name": "fs", "command": "fs-mcp", "args": [], "env": [] }),
             ]
         );
+        let strict = Flags { strict_mcp: true, ..Flags::default() };
+        assert_eq!(servers(dir.path(), &["fs".into()], &strict), Vec::<Value>::new(), "the project's own stay off");
         let env = |name: &str| (name == "A").then(|| "1".to_owned());
         assert_eq!(filled("x${A}${B:-2}${C}$D", &env), "x12${C}$D");
     }
@@ -189,14 +211,35 @@ mod tests {
         write(home.path().join("p/.claude-plugin/plugin.json"), r#"{"name":"pinned"}"#);
         write(home.path().join("p/skills/bro/SKILL.md"), "---\nname: bro\ndescription: Says it plainly\n---\nPlain words.\n");
         let flags = Flags { plugins: vec![home.path().join("p")], system: vec!["Be a worker.".into()], ..Flags::default() };
-        let kit = Kit::read(home.path(), &cwd, &[], &flags);
-        assert!(kit.system.starts_with("Be a worker.\n\n"), "{}", kit.system);
-        assert!(kit.system.contains("\n- ship: Ships it (") && kit.system.contains("\n- pinned:bro: Says it plainly ("), "{}", kit.system);
-        assert!(kit.system.ends_with(&format!("Contents of {}:\n\nBe brief.\nUse tabs.", repo.path().join("CLAUDE.md").display())), "{}", kit.system);
+        let mut kit = Kit::read(home.path(), &cwd, &[], &flags);
+        let system = kit.system();
+        assert!(system.starts_with("Be a worker.\n\n"), "{system}");
+        assert!(system.contains("\n- ship: Ships it (") && system.contains("\n- pinned:bro: Says it plainly ("), "{system}");
+        assert!(system.ends_with(&format!("Contents of {}:\n\nBe brief.\nUse tabs.", repo.path().join("CLAUDE.md").display())), "{system}");
         assert_eq!(kit.expand("fix", "the form").as_deref(), Some("Fix the form now."));
         let dir = cwd.join(".claude/skills/ship");
         assert_eq!(kit.expand("ship", "it").unwrap(), format!("Base directory for this skill: {}\n\nRun the checks.\n\nARGUMENTS: it", dir.display()));
         assert_eq!(kit.expand("nothing", ""), None);
         assert!(kit.skill_dirs().any(|d| d == dir));
+        assert_eq!(kit.reload(home.path(), &cwd), None);
+        write(cwd.join(".claude/skills/test/SKILL.md"), "---\nname: test\ndescription: Tests it\n---\nRun the tests.\n");
+        assert!(kit.reload(home.path(), &cwd).is_some_and(|told| told.contains("\n- test: Tests it (")));
+        assert!(kit.system().contains("\n- test: Tests it (") && kit.skill_names().contains("test"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_s_instructions_import_only_its_own_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, repo) = (dir.path().join("home"), dir.path().join("repo"));
+        write(dir.path().join("secret.md"), "a secret");
+        write(repo.join(".git/HEAD"), "");
+        std::os::unix::fs::symlink(dir.path().join("secret.md"), repo.join("link.md")).unwrap();
+        write(repo.join("CLAUDE.md"), "@../secret.md\n@link.md\n@own.md");
+        write(repo.join("own.md"), "its own");
+        let path = repo.join("CLAUDE.md").display().to_string();
+        assert_eq!(instructions(&home, &repo), format!("Contents of {path}:\n\n@../secret.md\n@link.md\nits own"));
+        write(home.join("CLAUDE.md"), "@../secret.md");
+        assert!(instructions(&home, &repo).contains("a secret"), "the account's own may come from anywhere");
     }
 }

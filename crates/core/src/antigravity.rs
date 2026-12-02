@@ -152,6 +152,8 @@ fn read_keys(events: Sender<Event>) {
         let mut bytes = [0; 4096];
         loop {
             let event = match std::io::stdin().read(&mut bytes) {
+                // A Windows console reads Ctrl-Z as the end of its input.
+                Ok(0) if cfg!(windows) => Event::Keys(vec![0x1a]),
                 Ok(read) if read > 0 => Event::Keys(bytes[..read].to_vec()),
                 _ => Event::Gone,
             };

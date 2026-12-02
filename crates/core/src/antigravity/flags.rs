@@ -68,6 +68,10 @@ pub struct Flags {
     pub name: Option<String>,
     pub allowed: Vec<String>,
     pub disallowed: Vec<String>,
+    /// The only tools of `agy`'s own that may run. None leaves every one.
+    pub tools: Option<Vec<String>>,
+    /// The project's own MCP servers stay off.
+    pub strict_mcp: bool,
     pub system: Vec<String>,
     pub worktree: Option<String>,
     pub prompt: Option<String>,
@@ -108,6 +112,7 @@ impl Flags {
                     "--dangerously-skip-permissions" => flags.bypass = true,
                     "-p" | "--print" => flags.print = true,
                     "--no-session-persistence" => flags.passing = true,
+                    "--strict-mcp-config" => flags.strict_mcp = true,
                     _ => {}
                 }
             } else if let Some(value) = inline.or_else(|| args.next().cloned()) {
@@ -122,7 +127,8 @@ impl Flags {
             "--mcp-config" => self.mcp.extend(values.into_iter().map(PathBuf::from)),
             "--allowedTools" => self.allowed.extend(values.iter().flat_map(|v| rules(v))),
             "--disallowedTools" => self.disallowed.extend(values.iter().flat_map(|v| rules(v))),
-            _ => {}
+            _ if values == ["default"] => {}
+            _ => self.tools = Some(values.iter().flat_map(|v| rules(v)).collect()),
         }
     }
 
@@ -222,5 +228,6 @@ mod tests {
         assert_eq!((flags.print, flags.format, flags.prompt.as_deref()), (true, Format::Stream, Some("Say hi")));
         let flags = parse(&["-p", "--no-session-persistence", "--model", "haiku", "--tools", "", "--output-format", "json", "--json-schema", "{}"]);
         assert_eq!((flags.passing, flags.format, flags.schema.as_deref(), flags.prompt), (true, Format::Json, Some("{}"), None));
+        assert_eq!(flags.tools, Some(vec![]));
     }
 }

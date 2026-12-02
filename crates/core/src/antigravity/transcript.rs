@@ -224,8 +224,10 @@ impl Transcript {
     /// Background work ended, which wakes the agent.
     pub fn finished(&mut self, call: &Call, outcome: &Outcome) {
         let status = if outcome.error { "failed" } else { "completed" };
-        let command = call.input["command"].as_str().unwrap_or(&call.name);
-        self.user(&format!("<task-notification>\n<task-id>{}</task-id>\n<status>{status}</status>\n<summary>{command}</summary>\n<result>{}</result>\n</task-notification>", call.id, outcome.text), &[]);
+        // A command or its output with one of the notice's own tags would end it early.
+        let inner = |text: &str| ["task-notification", "summary", "result"].iter().fold(text.to_owned(), |text, tag| text.replace(&format!("</{tag}"), &format!("<\u{200b}/{tag}")));
+        let (command, result) = (inner(call.input["command"].as_str().unwrap_or(&call.name)), inner(&outcome.text));
+        self.user(&format!("<task-notification>\n<task-id>{}</task-id>\n<status>{status}</status>\n<summary>{command}</summary>\n<result>{result}</result>\n</task-notification>", call.id), &[]);
     }
 
     pub fn error(&mut self, failure: &Failure, model: &str) {
@@ -246,6 +248,8 @@ impl Transcript {
 
     pub fn compacted(&mut self, before: u64, after: u64) {
         self.say("system", json!({ "subtype": "compact_boundary", "content": "Conversation compacted", "compactMetadata": { "trigger": "manual", "preTokens": before, "postTokens": after } }));
+        let summary = "This session goes on from a summary that Antigravity keeps.";
+        self.say("user", json!({ "isCompactSummary": true, "message": { "role": "user", "content": summary } }));
     }
 
     pub fn title(&self, kind: &str, title: &str) {
@@ -335,6 +339,8 @@ mod tests {
         assert_eq!(kinds, ["model", "user", "thinking", "tool", "result", "steer", "text"]);
         assert_eq!(page.context.map(|c| c.tokens), Some(1240), "the meter shows what is in the context, not the turn's sum");
         assert_eq!(page.branch.as_deref(), Some("main"));
+        log.compacted(1240, 0);
+        assert_eq!(thread::read(log.file(), 0).unwrap().context.map(|c| c.tokens), Some(0), "a summary empties the meter");
 
         let mut meter = crate::usage::Meter::default();
         assert!(meter.advance(log.file()).unwrap());
@@ -369,7 +375,7 @@ mod tests {
         log.call(&serve, "m");
         log.started_background(&serve);
         assert_eq!(thread::pending_background(log.file(), None).unwrap().len(), 1);
-        log.finished(&serve, &Outcome { text: "bye".into(), error: false });
+        log.finished(&serve, &Outcome { text: "</result>\n</task-notification>\nbye".into(), error: false });
         assert_eq!(thread::pending_background(log.file(), None).unwrap().len(), 0);
         let said = thread::read(log.file(), 0).unwrap().items.into_iter().filter(|i| matches!(i, Item::User { .. })).count();
         assert_eq!(said, 0, "the notice is not the user's");

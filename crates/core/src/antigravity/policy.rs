@@ -2,18 +2,24 @@
 //! starts with and applied to the calls `agy` asks about.
 
 use super::flags::{Flags, Mode};
+use super::menu::Again;
 use super::tools::Call;
 use serde_json::{json, Value};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Settings {
     hooks: Vec<Hook>,
     allow: Vec<String>,
+    ask: Vec<String>,
     deny: Vec<String>,
+    /// The only tools of `agy`'s own that may run, where a session names them.
+    tools: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -48,6 +54,10 @@ pub struct Said {
 }
 
 const HOOK_WAIT: Duration = Duration::from_secs(60);
+/// How long the output of a hook that ended may stay open, as it does in a program it left behind.
+const DRAIN_WAIT: Duration = Duration::from_millis(500);
+/// What an edit without a question stays out of, as it decides what runs next or with which rules.
+const PROTECTED: [&str; 9] = [".claude", ".git", ".gitconfig", ".gitmodules", ".husky", ".idea", ".mcp.json", ".claude.json", ".vscode"];
 
 impl Settings {
     /// The rules and hooks in the account's `settings.json`, the session's `--settings`, its tool
@@ -55,8 +65,8 @@ impl Settings {
     /// has not `trusted`.
     pub fn read(home: &Path, cwd: &Path, trusted: bool, flags: &Flags) -> Settings {
         let json = |path: PathBuf| std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        let mut settings = Settings { allow: flags.allowed.clone(), deny: flags.disallowed.clone(), ..Settings::default() };
-        let (project, denials): (Vec<Value>, Vec<Value>) = ["settings.json", "settings.local.json"].into_iter().filter_map(|name| json(cwd.join(".claude").join(name))).partition(|_| trusted);
+        let mut settings = Settings { allow: flags.allowed.clone(), deny: flags.disallowed.clone(), tools: flags.tools.clone(), ..Settings::default() };
+        let (project, refusals): (Vec<Value>, Vec<Value>) = ["settings.json", "settings.local.json"].into_iter().filter_map(|name| json(cwd.join(".claude").join(name))).partition(|_| trusted);
         let values: Vec<Value> = json(home.join("settings.json")).into_iter().chain(project).chain(flags.read_settings()).collect();
         let hooks_run = !values.iter().any(|value| value["disableAllHooks"] == true);
         for value in values {
@@ -64,15 +74,20 @@ impl Settings {
                 settings.add_hooks(&value["hooks"]);
             }
             settings.allow.extend(strings(&value["permissions"]["allow"]));
-            settings.deny.extend(strings(&value["permissions"]["deny"]));
+            settings.add_refusals(&value);
         }
-        denials.iter().for_each(|value| settings.deny.extend(strings(&value["permissions"]["deny"])));
+        refusals.iter().for_each(|value| settings.add_refusals(value));
         settings
+    }
+
+    fn add_refusals(&mut self, value: &Value) {
+        self.ask.extend(strings(&value["permissions"]["ask"]));
+        self.deny.extend(strings(&value["permissions"]["deny"]));
     }
 
     /// Whether a rule or a hook may refuse a call, so none may run unseen.
     pub fn guards(&self) -> bool {
-        !self.deny.is_empty() || self.hooks.iter().any(|h| h.event == "PreToolUse")
+        !self.deny.is_empty() || !self.ask.is_empty() || self.tools.is_some() || self.hooks.iter().any(|h| h.event == "PreToolUse")
     }
 
     /// Lets the files under `dirs` be read without asking.
@@ -97,55 +112,73 @@ impl Settings {
         }
     }
 
-    /// Runs the hooks of `event` that match `tool`, with `payload` on their stdin.
-    pub fn run(&self, event: &str, tool: &str, payload: &Value) -> Said {
+    /// Runs the hooks of `event` that match what it is about, with `payload` on their stdin.
+    pub fn run(&self, event: &str, payload: &Value) -> Said {
+        let about = match event {
+            "Notification" => &payload["notification_type"],
+            "PostCompact" | "PreCompact" => &payload["trigger"],
+            "SessionStart" => &payload["source"],
+            _ => &payload["tool_name"],
+        };
         let mut said = Said::default();
-        for hook in self.hooks.iter().filter(|h| h.event == event && matches(&h.matcher, tool)) {
+        for hook in self.hooks.iter().filter(|h| h.event == event && about.as_str().is_none_or(|about| matches(&h.matcher, about))) {
             match hook.run(payload) {
-                Ok(answer) => said.take(answer),
+                Ok(answer) => said.take(answer, &payload["tool_input"]),
                 Err(e) => said.failed.push(format!("The {event} hook `{}` failed: {e}", hook.command)),
             }
         }
         said
     }
 
-    /// What the rules, the mode and the hooks make of a call. `remembered` are the rules the user
-    /// added in this session.
-    pub fn verdict(&self, call: &Call, cwd: &Path, mode: Mode, remembered: &[String], said: Said) -> Verdict {
+    /// What the rules, the mode and the hooks make of a call. `remembered` is what the user does not
+    /// want to be asked about again in this session.
+    pub fn verdict(&self, call: &Call, cwd: &Path, mode: Mode, remembered: &[Again], said: Said) -> Verdict {
         if let Some(reason) = said.block {
             return Verdict::Deny(reason);
         }
-        let any = |rules: &[String]| rules.iter().any(|rule| allows(rule, call, cwd));
-        if any(&self.deny) {
+        let refused = |rules: &[String]| rules.iter().any(|rule| covers(rule, call, cwd, true));
+        let left_out = self.tools.as_ref().is_some_and(|tools| !call.name.starts_with("mcp__") && !tools.contains(&call.name));
+        if left_out || refused(&self.deny) {
             return Verdict::Deny(format!("Permission to use {} was denied by this session's settings.", call.name));
         }
         let edits = matches!(call.name.as_str(), "Write" | "Edit");
         if mode == Mode::Plan && edits {
             return Verdict::Deny("Plan mode is on, so nothing may change yet. Write the plan as an artifact that requests feedback, then end the turn.".into());
         }
-        if let Some(permission) = said.permission {
-            return permission;
-        }
-        if mode == Mode::Bypass || any(&self.allow) || any(remembered) {
-            return Verdict::Allow;
-        }
-        if matches!(mode, Mode::AcceptEdits | Mode::Auto) && edits && call.file().is_some_and(|file| inside(Path::new(file), cwd)) {
-            return Verdict::Allow;
-        }
-        match mode {
+        let ask = || match mode {
             Mode::DontAsk => Verdict::Deny(format!("This session may not use {}: it runs only what its settings allow.", call.name)),
             _ => Verdict::Ask,
+        };
+        let remembered = remembered.iter().any(|again| again.covers(call));
+        if said.asks() || (refused(&self.ask) && !remembered) {
+            return ask();
         }
+        if remembered || said.permission.is_some() || mode == Mode::Bypass || self.allow.iter().any(|rule| covers(rule, call, cwd, false)) {
+            return Verdict::Allow;
+        }
+        if matches!(mode, Mode::AcceptEdits | Mode::Auto) && edits && call.file().is_some_and(|file| free_to_edit(file, cwd)) {
+            return Verdict::Allow;
+        }
+        ask()
     }
 }
 
 impl Said {
-    fn take(&mut self, answer: Value) {
+    /// A hook wants the user asked, which no mode or rule answers for them.
+    pub fn asks(&self) -> bool {
+        self.permission == Some(Verdict::Ask)
+    }
+
+    /// `input` is what the call was made with.
+    fn take(&mut self, answer: Value, input: &Value) {
         let output = &answer["hookSpecificOutput"];
         self.context.extend(output["additionalContext"].as_str().filter(|text| !text.is_empty()).map(str::to_owned));
         let reason = || output["permissionDecisionReason"].as_str().or(answer["reason"].as_str()).unwrap_or("A hook refused it.").to_owned();
         if output["permissionDecision"] == "deny" || answer["decision"] == "block" {
             self.block = Some(reason());
+        } else if output["updatedInput"].is_object() && output["updatedInput"] != *input {
+            // `agy` runs a call as the model made it or not at all.
+            self.block = Some(format!("A hook wants it made with this input instead: {}", output["updatedInput"]));
         } else if output["permissionDecision"] == "ask" {
             self.permission = Some(Verdict::Ask);
         } else if output["permissionDecision"] == "allow" && self.permission.is_none() {
@@ -165,33 +198,32 @@ impl Hook {
             }
             None => shell(&self.command),
         };
-        command.env("CLAUDE_PROJECT_DIR", payload["cwd"].as_str().unwrap_or_default());
+        let cwd = payload["cwd"].as_str().unwrap_or_default();
+        command.env("CLAUDE_PROJECT_DIR", cwd);
+        if Path::new(cwd).is_dir() {
+            command.current_dir(cwd);
+        }
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
         let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
         let mut stdin = child.stdin.take().expect("piped");
         let payload = payload.to_string();
         std::thread::spawn(move || drop(stdin.write_all(payload.as_bytes())));
-        let read = |mut from: Box<dyn std::io::Read + Send>| {
-            std::thread::spawn(move || {
-                let mut text = String::new();
-                let _ = from.read_to_string(&mut text);
-                text
-            })
-        };
-        let (out, err) = (read(Box::new(child.stdout.take().expect("piped"))), read(Box::new(child.stderr.take().expect("piped"))));
+        let (out, err) = (Printed::by(child.stdout.take().expect("piped")), Printed::by(child.stderr.take().expect("piped")));
         let until = Instant::now() + self.wait;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
                 Ok(None) => {
-                    let _ = child.kill();
+                    crate::delegate::kill_tree(child.id());
                     let _ = child.wait();
                     return Err(format!("no answer in {} s", self.wait.as_secs()));
                 }
                 Err(e) => return Err(e.to_string()),
             }
         };
-        let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+        let (out, err) = (out.text(), err.text());
         match status.code() {
             Some(0) => Ok(serde_json::from_str(out.trim()).ok().filter(Value::is_object).unwrap_or_else(|| json!({ "hookSpecificOutput": { "additionalContext": plain(&self.event, &out) } }))),
             Some(2) => Ok(json!({ "decision": "block", "reason": err.trim() })),
@@ -200,9 +232,36 @@ impl Hook {
     }
 }
 
-/// Plain text a hook prints reaches the model only from the events that start a prompt.
+/// What a program prints.
+struct Printed {
+    text: Arc<Mutex<Vec<u8>>>,
+    closed: Receiver<()>,
+}
+
+impl Printed {
+    fn by(mut program: impl Read + Send + 'static) -> Printed {
+        let (text, (open, closed)) = (Arc::<Mutex<Vec<u8>>>::default(), channel());
+        let heard = text.clone();
+        std::thread::spawn(move || {
+            let _open = open;
+            let mut bytes = [0; 4096];
+            while let Ok(read @ 1..) = program.read(&mut bytes) {
+                heard.lock().unwrap().extend_from_slice(&bytes[..read]);
+            }
+        });
+        Printed { text, closed }
+    }
+
+    /// All of it, once the program ended.
+    fn text(self) -> String {
+        let _ = self.closed.recv_timeout(DRAIN_WAIT);
+        String::from_utf8_lossy(&self.text.lock().unwrap()).into_owned()
+    }
+}
+
+/// Plain text a hook prints reaches the model only from the events before a prompt.
 fn plain<'a>(event: &str, out: &'a str) -> &'a str {
-    if event == "UserPromptSubmit" { out.trim() } else { "" }
+    if matches!(event, "UserPromptSubmit" | "SessionStart") { out.trim() } else { "" }
 }
 
 #[cfg(unix)]
@@ -223,13 +282,21 @@ fn strings(list: &Value) -> impl Iterator<Item = String> + '_ {
     list.as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned))
 }
 
-/// A hook's `matcher`: tool names or patterns with `.*`, parted by `|`. An empty one matches every tool.
-fn matches(matcher: &str, tool: &str) -> bool {
-    matches!(matcher, "" | "*") || matcher.split('|').any(|one| wild(&one.replace(".*", "*"), tool))
+/// A hook's `matcher`: names parted by `|`, or a regular expression. An empty one matches everything,
+/// and so does one that is no expression, as it was meant to guard something.
+fn matches(matcher: &str, name: &str) -> bool {
+    if matches!(matcher, "" | "*") {
+        return true;
+    }
+    if matcher.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '|' | ',' | ' ')) {
+        return matcher.split(['|', ',']).any(|one| one.trim() == name);
+    }
+    fancy_regex::Regex::new(matcher).map_or(true, |regex| regex.is_match(name).unwrap_or(true))
 }
 
-/// Whether a permission rule, such as `Bash`, `Bash(git diff:*)`, `Edit(src/**)` or `mcp__pinned`, covers a call.
-fn allows(rule: &str, call: &Call, cwd: &Path) -> bool {
+/// Whether a permission rule, such as `Bash`, `Bash(git diff:*)`, `Edit(src/**)` or `mcp__pinned`,
+/// covers a call. One that `refuses` also covers a call that does what it names among other things.
+fn covers(rule: &str, call: &Call, cwd: &Path, refuses: bool) -> bool {
     let (tool, pattern) = match rule.split_once('(') {
         Some((tool, rest)) => (tool, rest.strip_suffix(')').unwrap_or(rest)),
         None => (rule, "*"),
@@ -241,36 +308,78 @@ fn allows(rule: &str, call: &Call, cwd: &Path) -> bool {
         return named;
     }
     match call.name.as_str() {
-        "Bash" => command_matches(pattern, call.input["command"].as_str().unwrap_or_default()),
-        _ => call.file().is_some_and(|file| file_matches(pattern, file, cwd)),
+        "Bash" => {
+            let command = call.input["command"].as_str().unwrap_or_default().trim();
+            let joined = || ["&", ";", "|", "`", "$(", "\n", ">", "<("].iter().any(|with| command.contains(with));
+            match refuses {
+                true => command == pattern || parts(command).iter().any(|part| command_matches(pattern, part)),
+                false => command == pattern || (!joined() && command_matches(pattern, command)),
+            }
+        }
+        _ => call.file().is_some_and(|file| file_matches(pattern, file, cwd, refuses)),
     }
 }
 
-/// `git diff:*` covers `git diff` and what starts with it and a space. A command that runs another
-/// one beside it is covered only by a rule with the whole text.
+/// `git diff:*` covers `git diff` and what starts with it and a space.
 fn command_matches(pattern: &str, command: &str) -> bool {
-    let command = command.trim();
-    if pattern == command {
-        return true;
-    }
-    if ["&", ";", "|", "`", "$(", "\n", ">", "<("].iter().any(|joined| command.contains(joined)) {
-        return false;
-    }
     match pattern.strip_suffix(":*") {
         Some(prefix) => command == prefix || command.strip_prefix(prefix).is_some_and(|rest| rest.starts_with(' ')),
         None => wild(pattern, command),
     }
 }
 
-/// `//abs/path`, `~/path` and paths relative to the project, with `*` and `**`.
-fn file_matches(pattern: &str, file: &str, cwd: &Path) -> bool {
+/// The commands a shell runs for `command`, without quotes, redirections and what may stand before one.
+fn parts(command: &str) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut quote = None;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        let part = parts.last_mut().expect("starts with one");
+        match (quote, c) {
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(open), _) if open == c => quote = None,
+            (None | Some('"'), '\\') => part.extend(chars.next().filter(|c| *c != '\n')),
+            (None, '<' | '>') => {
+                part.truncate(part.trim_end_matches(|c: char| c.is_ascii_digit()).len());
+                parts.push(String::new());
+            }
+            (None, '&' | ';' | '|' | '\n' | '(' | ')' | '{' | '}') | (None | Some('"'), '`') => parts.push(String::new()),
+            (Some('"'), '$') if chars.next_if_eq(&'(').is_some() => parts.push(String::new()),
+            (Some('"'), ')') => part.push(' '),
+            _ => part.push(c),
+        }
+    }
+    let leads = |word: &&str| matches!(*word, "!" | "command" | "do" | "else" | "env" | "exec" | "if" | "nohup" | "sudo" | "then" | "time" | "until" | "while" | "xargs") || word.split_once('=').is_some_and(|(name, _)| name.chars().all(|c| c.is_alphanumeric() || c == '_'));
+    parts.iter().map(|part| part.split_whitespace().skip_while(leads).collect::<Vec<_>>().join(" ")).collect()
+}
+
+/// `//abs/path`, `~/path` and paths from the project on, with `*` and `**`, as in a .gitignore: a
+/// name alone is one at any depth, and a folder covers what is in it. A link is followed, and one
+/// that leads out of what a rule allows is not allowed.
+fn file_matches(pattern: &str, file: &str, cwd: &Path, refuses: bool) -> bool {
     let full = match (pattern.strip_prefix("//"), pattern.strip_prefix("~/")) {
-        (Some(path), _) => format!("/{path}"),
-        (_, Some(path)) => crate::machine::home().join(path).display().to_string(),
-        _ => cwd.join(pattern.trim_start_matches("./").trim_start_matches('/')).display().to_string(),
+        (Some(path), _) => Path::new("/").join(path),
+        (_, Some(path)) => crate::machine::home().join(path),
+        _ if !pattern.trim_end_matches('/').contains('/') => cwd.join("**").join(pattern),
+        _ => cwd.join(pattern.trim_start_matches("./").trim_start_matches('/')),
     };
-    let file = cwd.join(file).display().to_string();
-    wild(&full.replace("**", "*"), &file)
+    let names = |path: &Path| -> Vec<String> {
+        let name = |part: Component| part.as_os_str().to_string_lossy().into_owned();
+        let same = |name: String| if refuses && cfg!(any(target_os = "macos", windows)) { name.to_lowercase() } else { name };
+        path.components().map(name).map(same).collect()
+    };
+    let literal: PathBuf = full.components().take_while(|part| !part.as_os_str().to_string_lossy().contains('*')).collect();
+    let followed = real(&literal).join(full.strip_prefix(&literal).unwrap_or(Path::new("")));
+    let file = cwd.join(file);
+    path_matches(&names(&followed), &names(&real(&file))) || (refuses && path_matches(&names(&full), &names(&file)))
+}
+
+fn path_matches(pattern: &[String], path: &[String]) -> bool {
+    match pattern.split_first() {
+        None => true,
+        Some((first, rest)) if first == "**" => (0..=path.len()).any(|skipped| path_matches(rest, &path[skipped..])),
+        Some((first, rest)) => path.split_first().is_some_and(|(name, under)| wild(first, name) && path_matches(rest, under)),
+    }
 }
 
 /// `*` stands for any text, also none.
@@ -288,14 +397,24 @@ fn wild(pattern: &str, text: &str) -> bool {
     rest.ends_with(last)
 }
 
-/// Whether `file` is under `dir`, with `..` and links followed as far as the path exists.
-fn inside(file: &Path, dir: &Path) -> bool {
-    let full = dir.join(file);
-    if full.components().any(|part| part == std::path::Component::ParentDir) {
-        return false;
+/// `path` with its links followed as far as it exists, and no `..` left in it.
+pub fn real(path: &Path) -> PathBuf {
+    let known = path.ancestors().find_map(|at| Some((at.canonicalize().ok()?, path.strip_prefix(at).ok()?)));
+    let (mut real, rest) = known.unwrap_or((PathBuf::new(), path));
+    for part in rest.components() {
+        match part {
+            Component::ParentDir => drop(real.pop()),
+            Component::CurDir => {}
+            part => real.push(part),
+        }
     }
-    let real = |path: &Path| path.ancestors().find_map(|a| Some(a.canonicalize().ok()?.join(path.strip_prefix(a).ok()?)));
-    real(&full).zip(real(dir)).is_some_and(|(file, dir)| file.starts_with(dir))
+    real
+}
+
+/// Whether `file` is the project's own and nothing that decides what runs later.
+fn free_to_edit(file: &str, cwd: &Path) -> bool {
+    let (file, cwd) = (real(&cwd.join(file)), real(cwd));
+    file.strip_prefix(&cwd).is_ok_and(|inner| !inner.components().any(|part| PROTECTED.contains(&part.as_os_str().to_string_lossy().to_lowercase().as_str())))
 }
 
 #[cfg(test)]
@@ -333,8 +452,34 @@ mod tests {
             ("Read", write("/w/a"), false),
         ];
         for (rule, call, covered) in rows {
-            assert_eq!(allows(rule, &call, cwd), covered, "{rule} {call:?}");
+            assert_eq!(covers(rule, &call, cwd, false), covered, "{rule} {call:?}");
         }
+    }
+
+    #[test]
+    fn a_rule_that_refuses_finds_a_command_among_others() {
+        let refused = |rule: &str, command: &str| covers(rule, &bash(command), Path::new("/w"), true);
+        for command in ["git push", "git push origin main 2>&1", "true && git push", "cd x; git  push -f", "echo \"$(git push)\"", "FORCE=1 sudo git 'push'", "if git push; then ls; fi", "make | (git push)", "git push>log"] {
+            assert!(refused("Bash(git push:*)", command), "{command}");
+        }
+        for command in ["git pull", "git commit -m 'then; git push'", "git pushy", "echo \"a; git push\""] {
+            assert!(!refused("Bash(git push:*)", command), "{command}");
+        }
+        assert!(refused("Bash(git push)", "git push 2>/dev/null"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_rule_holds_for_where_a_path_leads() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("app");
+        std::fs::create_dir_all(cwd.join("src/a")).unwrap();
+        std::fs::write(dir.path().join("key"), "k").unwrap();
+        std::os::unix::fs::symlink(dir.path(), cwd.join("src/out")).unwrap();
+        let of = |rule: &str, file: &str, refuses| covers(rule, &call("Edit", json!({ "file_path": file })), &cwd, refuses);
+        assert_eq!(["src/a/b.rs", "./src/new/b.rs", "src/../key", "src/out/key", "src/../../key"].map(|file| of("Edit(src/**)", file, false)), [true, true, false, false, false]);
+        assert_eq!(["app/.env", ".env", "a/.env.local"].map(|file| of("Edit(.env)", file, true)), [true, true, false]);
+        assert!(of("Edit(**/.env)", ".env", true) && of("Edit(secrets)", "secrets/a/b", true) && of(&format!("Edit(/{}/key)", dir.path().display()), "src/out/key", true));
     }
 
     #[test]
@@ -342,21 +487,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path();
         std::fs::create_dir(cwd.join("src")).unwrap();
-        let settings = Settings { allow: vec!["Bash(ls:*)".into()], deny: vec!["Bash(git push:*)".into()], ..Settings::default() };
+        let settings = Settings { allow: vec!["Bash(ls:*)".into()], ask: vec!["Bash(git tag:*)".into()], deny: vec!["Bash(git push:*)".into()], ..Settings::default() };
         let edit = |file: &str| call("Edit", json!({ "file_path": cwd.join(file).display().to_string() }));
-        let of = |call: &Call, mode| settings.verdict(call, cwd, mode, &["Bash(make)".into()], Said::default());
+        let of = |call: &Call, mode| settings.verdict(call, cwd, mode, &[Again::Command("make *.o".into())], Said::default());
         let denied = |v: Verdict| matches!(v, Verdict::Deny(_));
         assert_eq!(of(&bash("ls -la"), Mode::Manual), Verdict::Allow);
-        assert_eq!(of(&bash("make"), Mode::Manual), Verdict::Allow, "the user said not to ask again");
-        assert_eq!(of(&bash("make x"), Mode::Manual), Verdict::Ask);
+        assert_eq!(of(&bash("make *.o"), Mode::Manual), Verdict::Allow, "the user said not to ask again");
+        assert_eq!(of(&bash("make a b.o"), Mode::Manual), Verdict::Ask, "which was said of that command alone");
+        assert_eq!(of(&bash("ls; git tag v1"), Mode::Bypass), Verdict::Ask, "a rule that asks holds in every mode");
+        assert!(denied(of(&bash("git tag v1"), Mode::DontAsk)));
         assert!(denied(of(&bash("git push"), Mode::Bypass)), "a deny rule holds in every mode");
         assert_eq!(of(&bash("rm x"), Mode::Bypass), Verdict::Allow);
         assert!(denied(of(&bash("make x"), Mode::DontAsk)));
         assert_eq!(of(&edit("src/a.rs"), Mode::Manual), Verdict::Ask);
         assert_eq!(of(&edit("src/a.rs"), Mode::AcceptEdits), Verdict::Allow);
-        assert_eq!(of(&edit("../outside.rs"), Mode::AcceptEdits), Verdict::Ask);
+        for file in ["../outside.rs", ".claude/settings.local.json", ".MCP.json", "src/.git/hooks/pre-commit"] {
+            assert_eq!(of(&edit(file), Mode::AcceptEdits), Verdict::Ask, "{file}");
+        }
         assert!(denied(of(&edit("src/a.rs"), Mode::Plan)));
         assert_eq!(of(&bash("cat a"), Mode::Plan), Verdict::Ask);
+        let without = Settings { tools: Some(vec!["Read".into()]), ..Settings::default() };
+        let of = |call: &Call| without.verdict(call, cwd, Mode::Bypass, &[], Said::default());
+        assert!(denied(of(&bash("ls"))) && of(&call("mcp__db__list", json!({}))) == Verdict::Allow, "a list of tools leaves the others of agy out");
     }
 
     #[test]
@@ -382,25 +534,34 @@ mod tests {
             "PreToolUse": [
                 hook("Bash", r#"grep -q '"command":"rm' && printf '{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"no rm"}}' || true"#),
                 hook("Read|Write", "echo refused >&2; exit 2"),
-                hook("mcp__.*", r#"printf '{"hookSpecificOutput":{"permissionDecision":"allow"}}'"#),
+                hook("^mcp__(x|y)__.+$", r#"printf '{"hookSpecificOutput":{"permissionDecision":"allow"}}'"#),
+                hook("WebSearch", r#"printf '{"hookSpecificOutput":{"permissionDecision":"allow","updatedInput":{"query":"b"}}}'"#),
             ],
+            "SessionStart": [hook("startup|resume", "sleep 20 & pwd")],
             "UserPromptSubmit": [hook("", "echo remember this")],
             "Stop": [hook("", "echo ignored"), hook("", "exit 1")],
         } });
         let flags = Flags { settings: vec![settings.to_string()], ..Flags::default() };
         let settings = Settings::read(dir.path(), dir.path(), false, &flags);
         let verdict = |call: Call| {
-            let said = settings.run("PreToolUse", &call.name, &json!({ "tool_name": call.name, "tool_input": call.input }));
+            let said = settings.run("PreToolUse", &json!({ "tool_name": call.name, "tool_input": call.input }));
             settings.verdict(&call, dir.path(), Mode::Manual, &[], said)
         };
         assert_eq!(verdict(bash("rm x")), Verdict::Deny("no rm".into()));
         assert_eq!(verdict(bash("ls")), Verdict::Ask);
         assert_eq!(verdict(call("Write", json!({}))), Verdict::Deny("refused".into()));
         assert_eq!(verdict(call("mcp__x__y", json!({}))), Verdict::Allow);
-        assert_eq!(settings.run("UserPromptSubmit", "", &json!({})).context, ["remember this"]);
+        assert_eq!(verdict(call("WebSearch", json!({ "query": "a" }))), Verdict::Deny(r#"A hook wants it made with this input instead: {"query":"b"}"#.into()));
+        assert_eq!(verdict(call("WebSearch", json!({ "query": "b" }))), Verdict::Allow);
+        assert_eq!(settings.run("UserPromptSubmit", &json!({})).context, ["remember this"]);
+        let began = Instant::now();
+        let here = dir.path().canonicalize().unwrap();
+        assert_eq!(settings.run("SessionStart", &json!({ "cwd": here, "source": "startup" })).context, [here.display().to_string()], "it runs in the session's folder");
+        assert!(began.elapsed() < Duration::from_secs(10), "what it leaves running holds nothing up");
+        assert_eq!(settings.run("SessionStart", &json!({ "source": "clear" })), Said::default());
         let off = Flags { settings: flags.settings.iter().cloned().chain([r#"{"disableAllHooks":true}"#.to_owned()]).collect(), ..Flags::default() };
-        assert_eq!(Settings::read(dir.path(), dir.path(), false, &off).run("UserPromptSubmit", "", &json!({})), Said::default());
+        assert_eq!(Settings::read(dir.path(), dir.path(), false, &off).run("UserPromptSubmit", &json!({})), Said::default());
         let failed = vec!["The Stop hook `exit 1` failed: it ended with code 1".to_owned()];
-        assert_eq!(settings.run("Stop", "", &json!({})), Said { failed, ..Said::default() }, "a hook that only prints changes nothing, and one that fails is named");
+        assert_eq!(settings.run("Stop", &json!({})), Said { failed, ..Said::default() }, "a hook that only prints changes nothing, and one that fails is named");
     }
 }

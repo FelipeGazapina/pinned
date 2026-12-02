@@ -17,8 +17,9 @@ use super::transcript::{Tokens, Transcript};
 use super::{tty, view};
 use crate::claude_models::CLAUDE_EFFORT;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -39,6 +40,8 @@ const IDLE_NOTICE: Duration = Duration::from_secs(60);
 /// What Claude Code calls its small model, which pinned asks for where a quick answer will do.
 const LIGHT: &str = "haiku";
 const LEAVE_WAIT: Duration = Duration::from_secs(2);
+/// How long `agy` may take to refuse words sent into a turn, before they are shown as taken.
+const REFUSAL_WAIT: Duration = Duration::from_millis(300);
 const REJECTED: &str = "The user doesn't want to proceed with this tool use. The tool use was rejected, so it did not run.";
 
 pub enum Event {
@@ -50,8 +53,15 @@ pub enum Event {
     Hooked(Option<Stage>, Said),
 }
 
-/// What waits for the hooks that run.
-pub enum Stage {
+/// What waits for the hooks that run, in the turn of that number.
+pub struct Stage {
+    turn: u64,
+    step: Step,
+}
+
+enum Step {
+    /// The model is told what they say, in this turn or the next.
+    Tell,
     Prompt(Prompt),
     Call { id: Value, call: Call },
     Stop,
@@ -66,21 +76,42 @@ pub enum Front {
 
 /// What the session waits on the user for.
 enum Ask {
-    Permission { id: Value, call: Call, menu: Permission },
+    /// A permission that a hook wants asked has no other answer than the user's.
+    Permission { id: Value, call: Call, menu: Permission, by_hook: bool },
     Questions { id: Value, menu: Questions },
     /// The call under which the transcript holds the plan.
     Plan { call: Call, menu: Plan },
 }
 
+/// What the user typed, and when.
+struct Typed {
+    at: Instant,
+    text: String,
+}
+
+/// A prompt `agy` has not answered.
+enum Sent {
+    /// The one that the turn is for.
+    Turn,
+    /// Words the user typed while it ran, until they are in the transcript.
+    Words { typed: Instant, prompt: Prompt, at: Instant, logged: bool },
+    /// What a hook said while it ran.
+    Note(String),
+}
+
 struct Turn {
+    number: u64,
     began: Instant,
-    /// The prompts `agy` has not answered, each with the words that were sent into the turn.
-    outstanding: HashMap<u64, Option<String>>,
-    /// The message and the thought that stream in.
+    outstanding: BTreeMap<u64, Sent>,
+    /// How `agy` answered the last prompt it did not refuse.
+    answer: Option<Answer>,
+    /// The message and the thought that stream in, as far as they are not in the transcript.
     text: String,
     thought: String,
     heard: Instant,
+    /// The last message, all of it, and whether the next words start another one.
     last_text: String,
+    said: bool,
     calls: Vec<Call>,
     /// What a call is answered with, where `agy` does not say it.
     answers: HashMap<String, Outcome>,
@@ -105,13 +136,17 @@ struct Turn {
 
 impl Turn {
     fn new() -> Turn {
+        static TURNS: AtomicU64 = AtomicU64::new(0);
         Turn {
+            number: TURNS.fetch_add(1, Ordering::Relaxed),
             began: Instant::now(),
-            outstanding: HashMap::new(),
+            outstanding: BTreeMap::new(),
+            answer: None,
             text: String::new(),
             thought: String::new(),
             heard: Instant::now(),
             last_text: String::new(),
+            said: false,
             calls: vec![],
             answers: HashMap::new(),
             tokens: Tokens::default(),
@@ -125,6 +160,11 @@ impl Turn {
             kept: false,
             compacts: false,
         }
+    }
+
+    /// Whether `agy` takes words for it now.
+    fn takes_words(&self) -> bool {
+        !self.hooks && !self.compacts && self.stopped.is_none() && self.refused.is_none()
     }
 }
 
@@ -178,11 +218,13 @@ pub struct Session {
     config: Value,
     mode: Mode,
     bypass: bool,
-    /// The rules the user added.
-    remembered: Vec<String>,
+    /// What the user does not want to be asked about again.
+    remembered: Vec<Again>,
     turn: Option<Turn>,
     asks: VecDeque<Ask>,
-    queued: VecDeque<String>,
+    queued: VecDeque<Typed>,
+    /// What the model is told with the next prompt.
+    context: Vec<String>,
     /// The background commands that run, by call.
     background: HashMap<String, Call>,
     /// The subagents' transcripts, and the calls that started one no tool call came from yet.
@@ -205,7 +247,7 @@ impl Session {
     pub fn open(agent: Agent, start: Start, front: Front, events: Sender<Event>) -> Result<Session, String> {
         let Start { profile, keeps, cwd, settings, kit, mode, bypass, name, resume, model, effort } = start;
         let params = |session: Option<&str>| {
-            let mut params = json!({ "cwd": cwd, "mcpServers": kit.servers, "_meta": { "antigravity": { "systemPrompt": { "append": kit.system } } } });
+            let mut params = json!({ "cwd": cwd, "mcpServers": kit.servers, "_meta": { "antigravity": { "systemPrompt": { "append": kit.system() } } } });
             if let Some(session) = session {
                 params["sessionId"] = json!(session);
             }
@@ -213,6 +255,7 @@ impl Session {
         };
         let fresh = || agent.call("session/new", params(None), CONFIG_WAIT).map_err(|e| profile::auth_error(e).to_string());
         let mut history = None;
+        let source = if resume.is_some() { "resume" } else { "startup" };
         let (id, acp, config, mut log) = match resume {
             None => {
                 let config = fresh()?;
@@ -225,7 +268,12 @@ impl Session {
                 if !log.file().is_file() {
                     return Err(format!("No conversation found with session ID: {id}"));
                 }
-                let kept = log.agent_session().and_then(|acp| Some((agent.call("session/resume", params(Some(&acp)), CONFIG_WAIT).ok()?, acp)));
+                let kept = match log.agent_session().map(|acp| (agent.call("session/resume", params(Some(&acp)), CONFIG_WAIT), acp)) {
+                    Some((Ok(config), acp)) => Some((config, acp)),
+                    // An agent that did not answer may still have the conversation.
+                    Some((Err(e), _)) if e.code == 0 => return Err(e.message),
+                    _ => None,
+                };
                 let (config, acp) = match kept {
                     Some(kept) => kept,
                     None => {
@@ -271,6 +319,7 @@ impl Session {
             turn: None,
             asks: VecDeque::new(),
             queued: VecDeque::new(),
+            context: vec![],
             background: HashMap::new(),
             children: HashMap::new(),
             agents: VecDeque::new(),
@@ -303,6 +352,7 @@ impl Session {
             }
         }
         session.greet();
+        session.hook("SessionStart", json!({ "source": source, "model": session.model() }), Some(Step::Tell));
         Ok(session)
     }
 
@@ -362,15 +412,17 @@ impl Session {
         let waits = self.idle.is_some_and(|since| now - since > IDLE_NOTICE);
         if waits && self.turn.is_none() {
             self.idle = None;
-            self.notify("Claude is waiting for your input");
+            self.notify("idle_prompt", "Claude is waiting for your input");
         }
+        self.take_for_said(|at| now - at > REFUSAL_WAIT);
         let Some(turn) = &mut self.turn else { return };
         let silent = now - turn.heard;
         if turn.stopped.is_some_and(|at| now - at > CANCEL_WAIT) {
             return self.interrupted();
         }
         let ends = |c: char| !c.is_alphanumeric() && !matches!(c, ' ' | ',' | '(' | '-');
-        if silent > QUIET && turn.text.ends_with(ends) && !turn.text.trim_start().starts_with('⚠') {
+        let in_code = turn.text.lines().filter(|l| l.trim_start().starts_with("```")).count() % 2 == 1;
+        if silent > QUIET && turn.text.ends_with(ends) && !in_code && !turn.text.trim_start().starts_with('⚠') {
             self.flush();
         }
         let quiet = |turn: &Turn| if turn.counted { WOKE_QUIET.0 } else { WOKE_QUIET.1 };
@@ -423,25 +475,21 @@ impl Session {
 
     /// A prompt or a command: it starts a turn, goes into the one that runs, or waits for its end.
     fn enter(&mut self, text: String) {
-        self.queued.push_back(text);
+        self.queued.push_back(Typed { at: Instant::now(), text });
         self.take_queued();
     }
 
     fn take_queued(&mut self) {
         while let Some(next) = self.queued.front() {
-            let is_command = prompt::command(next).is_some();
-            match &self.turn {
-                None => {
-                    if let Some(text) = self.queued.pop_front() {
-                        self.begin(text);
-                    }
-                }
-                Some(turn) if !is_command && !turn.hooks && !turn.compacts && turn.stopped.is_none() && turn.refused.is_none() && self.asks.is_empty() => {
-                    if let Some(text) = self.queued.pop_front() {
-                        self.steer(text);
-                    }
-                }
+            let into_turn = match &self.turn {
+                None => false,
+                Some(turn) if prompt::command(&next.text).is_none() && turn.takes_words() && self.asks.is_empty() => true,
                 Some(_) => return,
+            };
+            match self.queued.pop_front() {
+                Some(typed) if into_turn => self.steer(typed),
+                Some(typed) => self.begin(typed.text),
+                None => return,
             }
         }
     }
@@ -460,29 +508,56 @@ impl Session {
         let prompt = Prompt::read(text, &self.kit);
         self.turn = Some(Turn { hooks: true, ..Turn::new() });
         let typed = json!({ "prompt": prompt.typed });
-        self.hook("UserPromptSubmit", typed, Some(Stage::Prompt(prompt)));
+        self.hook("UserPromptSubmit", typed, Some(Step::Prompt(prompt)));
     }
 
     /// Sends what the user typed while the agent works.
-    fn steer(&mut self, text: String) {
+    fn steer(&mut self, Typed { at: typed, text }: Typed) {
         let prompt = Prompt::read(text, &self.kit);
-        self.flush();
-        self.done.extend(view::prompt(&prompt.typed));
-        self.log.steer(&prompt.shown);
-        self.send(prompt.blocks(&[]), Some(prompt.typed));
+        self.send(prompt.blocks(&[]), Sent::Words { typed, prompt, at: Instant::now(), logged: false });
     }
 
-    fn send(&mut self, blocks: Value, steer: Option<String>) {
+    /// Writes the words sent into the turn at a time that `settled`, as `agy` did not refuse them.
+    fn take_for_said(&mut self, settled: impl Fn(Instant) -> bool) {
+        let mut said = vec![];
+        for sent in self.turn.iter_mut().flat_map(|t| t.outstanding.values_mut()) {
+            if let Sent::Words { prompt, at, logged: logged @ false, .. } = sent {
+                if settled(*at) {
+                    *logged = true;
+                    said.push((prompt.typed.clone(), prompt.shown.clone()));
+                }
+            }
+        }
+        said.iter().for_each(|(typed, shown)| self.write_words(typed, shown));
+    }
+
+    fn write_words(&mut self, typed: &str, shown: &str) {
+        self.flush();
+        self.done.extend(view::prompt(typed));
+        self.log.steer(shown);
+    }
+
+    fn send(&mut self, blocks: Value, sent: Sent) {
         let id = self.agent.start("session/prompt", json!({ "sessionId": self.acp, "prompt": blocks }));
         let turn = self.turn.get_or_insert_with(Turn::new);
-        turn.outstanding.insert(id, steer);
+        turn.outstanding.insert(id, sent);
         (turn.woke, turn.heard) = (false, Instant::now());
+        turn.said |= turn.outstanding.len() == 1;
     }
 
     /// Goes on with the turn by itself, for what the user did not type.
     fn go_on(&mut self, text: &str) {
         self.log.note(text);
-        self.send(json!([{ "type": "text", "text": reminder(text) }]), None);
+        self.send(json!([{ "type": "text", "text": reminder(text) }]), Sent::Turn);
+    }
+
+    /// Tells the agent at work what waits for the next prompt.
+    fn tell(&mut self) {
+        if !self.context.is_empty() && self.asks.is_empty() && self.turn.as_ref().is_some_and(Turn::takes_words) {
+            let text = std::mem::take(&mut self.context).join("\n\n");
+            self.log.note(&text);
+            self.send(json!([{ "type": "text", "text": reminder(&text) }]), Sent::Note(text));
+        }
     }
 
     /// Writes what ties the transcript to the conversation, once there is something to keep.
@@ -508,7 +583,7 @@ impl Session {
             "clear" => self.clear(),
             "compact" => {
                 self.turn = Some(Turn { hooks: true, compacts: true, ..Turn::new() });
-                self.hook("PreCompact", json!({ "trigger": "manual", "custom_instructions": args }), Some(Stage::Compact(args.to_owned())));
+                self.hook("PreCompact", json!({ "trigger": "manual", "custom_instructions": args }), Some(Step::Compact(args.to_owned())));
                 return None;
             }
             "model" => self.set_option("model", args, "model").unwrap_or_else(|why| why),
@@ -525,19 +600,27 @@ impl Session {
                 self.log.title("custom-title", args);
                 format!("Session renamed to: {args}")
             }
-            "reload-skills" => format!("Reloaded skills: {}", self.kit.reload(&self.profile.home, &self.cwd)),
+            "reload-skills" => {
+                let told = self.kit.reload(&self.profile.home, &self.cwd).map(|skills| format!("The skills changed. {skills}"));
+                self.context.extend(told);
+                Arc::make_mut(&mut self.settings).read_freely(self.kit.skill_dirs());
+                format!("Reloaded skills: {}", self.kit.skill_names())
+            }
             _ if self.own.iter().any(|own| own == name) || self.kit.commands.iter().any(|f| f.command.name == name) => return Some(format!("/{name} {args}").trim_end().to_owned()),
             _ => format!("Unknown command: /{name}"),
         };
         self.opened();
         self.log.command(&format!("/{name} {args}"), &said);
         self.done.extend(view::note(&said, DIM));
+        if matches!(self.front, Front::Print(_)) {
+            self.finish(Turn { last_text: said, ..Turn::new() });
+        }
         None
     }
 
     /// A new conversation in the same session.
     fn clear(&mut self) -> String {
-        let params = json!({ "cwd": self.cwd, "mcpServers": self.kit.servers, "_meta": { "antigravity": { "systemPrompt": { "append": self.kit.system } } } });
+        let params = json!({ "cwd": self.cwd, "mcpServers": self.kit.servers, "_meta": { "antigravity": { "systemPrompt": { "append": self.kit.system() } } } });
         let config = match self.agent.call("session/new", params, CONFIG_WAIT) {
             Ok(config) => config,
             Err(e) => return format!("Could not start a new conversation: {}", e.message),
@@ -551,10 +634,12 @@ impl Session {
         self.background.clear();
         self.children.clear();
         self.agents.clear();
+        self.context.clear();
         // A new conversation starts on the account's own choice of both.
         let _ = self.set_option("model", &model, "model");
         effort.map(|effort| self.set_option("thought_level", &effort, "effort level"));
         self.set_agent_mode();
+        self.hook("SessionStart", json!({ "source": "clear", "model": self.model() }), Some(Step::Tell));
         "Started a new conversation".into()
     }
 
@@ -590,7 +675,12 @@ impl Session {
                     self.flush();
                 }
                 let turn = self.turn();
-                turn.text.push_str(if turn.text.is_empty() { text.trim_start_matches('\n') } else { text });
+                if std::mem::take(&mut turn.said) {
+                    turn.last_text.clear();
+                }
+                let text = if turn.last_text.is_empty() { text.trim_start_matches('\n') } else { text };
+                turn.last_text.push_str(text);
+                turn.text.push_str(text);
                 turn.counted = false;
             }
             "agent_thought_chunk" if !text.is_empty() => {
@@ -598,7 +688,9 @@ impl Session {
                 if !self.turn().text.is_empty() {
                     self.flush();
                 }
-                self.turn().thought.push_str(text);
+                let turn = self.turn();
+                turn.thought.push_str(text);
+                turn.said = true;
             }
             "tool_call" | "tool_call_update" => self.tool(update),
             "usage_update" => {
@@ -659,6 +751,10 @@ impl Session {
             self.turn().calls.retain(|c| c.id != call.id);
             self.done.extend(view::outcome(&said));
             self.log_of(&call).result(&call, &said);
+            if !said.error {
+                let used = json!({ "tool_name": call.name, "tool_input": call.input, "tool_use_id": call.id, "tool_response": said.text });
+                self.hook("PostToolUse", used, Some(Step::Tell));
+            }
         }
         self.turn().heard = Instant::now();
     }
@@ -676,6 +772,7 @@ impl Session {
             turn.plan = call.file().map(PathBuf::from);
         }
         turn.calls.push(call.clone());
+        turn.said = true;
     }
 
     /// The transcript a call belongs in: this session's, or the one of the subagent that made it.
@@ -691,8 +788,12 @@ impl Session {
 
     /// The agent goes on while a background command runs, so that command's call is answered.
     fn leave_running(&mut self) {
+        self.leave(|call| call.input["run_in_background"] == true);
+    }
+
+    fn leave(&mut self, runs_on: impl Fn(&Call) -> bool) {
         let Some(turn) = &mut self.turn else { return };
-        let (left, calls) = std::mem::take(&mut turn.calls).into_iter().partition(|c| c.agent.is_none() && c.input["run_in_background"] == true && !turn.judged.contains(&c.id));
+        let (left, calls) = std::mem::take(&mut turn.calls).into_iter().partition(|c| c.agent.is_none() && runs_on(c) && !turn.judged.contains(&c.id));
         turn.calls = calls;
         let left: Vec<Call> = left;
         for call in left {
@@ -713,7 +814,6 @@ impl Session {
         if !text.trim().is_empty() {
             self.log.text(text.trim_end(), &model);
             self.done.extend(view::message(&text));
-            turn.last_text = text.trim_end().to_owned();
         }
     }
 
@@ -724,14 +824,18 @@ impl Session {
                 if self.turn.as_ref().is_some_and(|t| t.stopped.is_some()) {
                     return self.agent.reply(&id, json!({ "outcome": { "outcome": "cancelled" } }));
                 }
-                self.tool(&params["toolCall"]);
-                self.turn().judged.insert(call.id.clone());
+                if self.turn.is_none() {
+                    self.goes_on();
+                }
+                let turn = self.turn();
+                turn.judged.insert(call.id.clone());
+                let turn = turn.number;
                 let input = json!({ "tool_name": call.name, "tool_input": call.input, "tool_use_id": call.id });
                 let (settings, payload, events) = (self.settings.clone(), self.payload("PreToolUse", input), self.events.clone());
                 // A hook may wait for a person, so it holds up nothing else.
                 std::thread::spawn(move || {
-                    let said = settings.run("PreToolUse", &call.name, &payload);
-                    let _ = events.send(Event::Hooked(Some(Stage::Call { id, call }), said));
+                    let said = settings.run("PreToolUse", &payload);
+                    let _ = events.send(Event::Hooked(Some(Stage { turn, step: Step::Call { id, call } }), said));
                 });
             }
             "elicitation/create" => match Questions::of(&params["requestedSchema"]).filter(|_| matches!(self.front, Front::Terminal(_))) {
@@ -745,29 +849,37 @@ impl Session {
     /// `agy` answered a prompt.
     fn answered(&mut self, id: u64, result: Answer) {
         let Some(turn) = &mut self.turn else { return };
-        let Some(steer) = turn.outstanding.remove(&id) else { return };
-        if let Ok(answer) = &result {
-            turn.tokens += Tokens::of(&answer["usage"]);
-        }
-        if !turn.outstanding.is_empty() {
-            // Words that came as a question opened were refused, and go out once it is answered.
-            if let (Err(_), Some(text)) = (result, steer) {
-                self.queued.push_front(text);
+        // Words that came as a question opened are refused, and go out once it is answered.
+        match (turn.outstanding.remove(&id), result) {
+            (None, _) => return,
+            (Some(Sent::Words { typed, prompt, .. }), Err(_)) if turn.stopped.is_none() => {
+                let at = self.queued.partition_point(|q| q.at < typed);
+                self.queued.insert(at, Typed { at: typed, text: prompt.typed });
             }
+            (Some(Sent::Note(text)), Err(_)) => self.context.push(text),
+            (Some(sent), result) => {
+                if let Ok(answer) = &result {
+                    turn.tokens += Tokens::of(&answer["usage"]);
+                }
+                turn.answer = Some(result);
+                if let Sent::Words { prompt, logged: false, .. } = sent {
+                    self.write_words(&prompt.typed, &prompt.shown);
+                }
+            }
+        }
+        let turn = self.turn();
+        if !turn.outstanding.is_empty() {
             return;
         }
-        let (stopped, compacts) = (turn.stopped.is_some(), turn.compacts);
-        if compacts {
-            self.hook("PostCompact", json!({ "trigger": "manual" }), None);
-        }
-        match &result {
+        let (stopped, compacts, answer) = (turn.stopped.is_some(), turn.compacts, turn.answer.take());
+        match answer {
             _ if stopped => self.interrupted(),
-            Ok(answer) if answer["stopReason"] == "cancelled" => self.interrupted(),
-            Ok(_) if compacts => self.compacted(),
+            Some(Ok(answer)) if answer["stopReason"] == "cancelled" => self.interrupted(),
+            Some(Ok(_)) if compacts => self.compacted(),
             // An answer with no tokens counted is a request that failed.
-            Ok(answer) if answer["stopReason"] != "refusal" && answer["usage"].is_object() => self.completed(),
-            Ok(answer) => self.fail(None, answer["stopReason"] == "refusal"),
-            Err(e) => self.fail(Some(e.message.clone()), false),
+            Some(Ok(answer)) if answer["stopReason"] == "refusal" || !answer["usage"].is_object() => self.fail(None, answer["stopReason"] == "refusal"),
+            Some(Err(e)) => self.fail(Some(e.message), false),
+            _ => self.completed(),
         }
     }
 
@@ -783,7 +895,7 @@ impl Session {
 
     /// `agy`'s turn ended, which ends the session's unless something is left to answer.
     fn completed(&mut self) {
-        self.leave_running();
+        self.leave(|call| call.name == "Bash");
         let turn = self.turn();
         if let Some(reason) = turn.refused.take() {
             self.flush();
@@ -797,13 +909,17 @@ impl Session {
         self.close_turn();
         let turn = self.turn();
         turn.hooks = true;
-        let extra = json!({ "stop_hook_active": turn.kept, "last_assistant_message": turn.last_text });
-        self.hook("Stop", extra, Some(Stage::Stop));
+        let extra = json!({ "stop_hook_active": turn.kept, "last_assistant_message": turn.last_text.trim_end() });
+        self.hook("Stop", extra, Some(Step::Stop));
     }
 
-    /// Writes the turn's last message and its tokens, and ends its subagents.
+    /// Writes the turn's last message and its tokens, and ends its calls and its subagents.
     fn close_turn(&mut self) {
+        self.take_for_said(|_| true);
         let (model, used) = (self.model(), self.used);
+        for call in self.turn.as_mut().map(|t| std::mem::take(&mut t.calls)).unwrap_or_default() {
+            self.log_of(&call).result(&call, &Outcome { text: "The turn ended before this call did.".into(), error: true });
+        }
         let Some(turn) = &mut self.turn else { return };
         let (text, thought, tokens) = (std::mem::take(&mut turn.text), std::mem::take(&mut turn.thought), std::mem::take(&mut turn.tokens));
         if !thought.trim().is_empty() {
@@ -811,7 +927,6 @@ impl Session {
         }
         if !text.trim().is_empty() {
             self.done.extend(view::message(&text));
-            turn.last_text = text.trim_end().to_owned();
         }
         self.log.end(text.trim_end(), &model, tokens, used);
         for (_, mut child) in self.children.drain() {
@@ -821,6 +936,7 @@ impl Session {
     }
 
     fn interrupted(&mut self) {
+        self.take_for_said(|_| true);
         self.flush();
         let Some(mut turn) = self.turn.take() else { return };
         for call in std::mem::take(&mut turn.calls) {
@@ -861,6 +977,8 @@ impl Session {
     }
 
     fn compacted(&mut self) {
+        self.hook("PostCompact", json!({ "trigger": "manual" }), None);
+        self.hook("SessionStart", json!({ "source": "compact", "model": self.model() }), Some(Step::Tell));
         self.log.compacted(self.used, 0);
         self.done.extend(view::note("Compacted", DIM));
         if let Some(turn) = self.turn.take() {
@@ -873,10 +991,10 @@ impl Session {
         self.idle = Some(Instant::now());
         if let (Front::Print(format), true) = (&self.front, self.queued.is_empty()) {
             if *format == Format::Text {
-                println!("{}", turn.last_text);
+                println!("{}", turn.last_text.trim_end());
             } else {
                 let ms = turn.began.elapsed().as_millis() as u64;
-                println!("{}", json!({ "type": "result", "subtype": "success", "is_error": self.failed, "result": turn.last_text, "session_id": self.id, "duration_ms": ms, "usage": self.log.spent().json() }));
+                println!("{}", json!({ "type": "result", "subtype": "success", "is_error": self.failed, "result": turn.last_text.trim_end(), "session_id": self.id, "duration_ms": ms, "usage": self.log.spent().json() }));
             }
             self.over = Some(i32::from(self.failed));
         }
@@ -891,40 +1009,55 @@ impl Session {
         payload
     }
 
-    /// Runs the hooks of `event`, after those before it, and hands what they say to `stage`.
-    fn hook(&self, event: &'static str, extra: Value, stage: Option<Stage>) {
+    /// Runs the hooks of `event`, after those before it, and hands what they say to `step`.
+    fn hook(&self, event: &'static str, extra: Value, step: Option<Step>) {
+        let stage = step.map(|step| Stage { turn: self.turn.as_ref().map_or(0, |t| t.number), step });
         let (settings, payload, events) = (self.settings.clone(), self.payload(event, extra), self.events.clone());
         let _ = self.hooks.send(Box::new(move || {
-            let said = settings.run(event, "", &payload);
+            let said = settings.run(event, &payload);
             let _ = events.send(Event::Hooked(stage, said));
         }));
     }
 
-    fn notify(&self, message: &str) {
-        self.hook("Notification", json!({ "message": message }), None);
+    fn notify(&self, kind: &str, message: &str) {
+        self.hook("Notification", json!({ "message": message, "notification_type": kind }), None);
     }
 
     fn hooked(&mut self, stage: Option<Stage>, mut said: Said) {
         for failed in said.failed.drain(..) {
             self.done.extend(view::note(&failed, DIM));
         }
-        let Some(stage) = stage else { return };
-        match stage {
-            Stage::Prompt(prompt) => self.submit(prompt, said),
-            Stage::Call { id, call } => self.judge(id, call, said),
-            Stage::Compact(about) => {
+        let Some(Stage { turn, step }) = stage else { return };
+        // The user may have stopped the turn that waited, and begun another.
+        let over = self.turn.as_ref().is_none_or(|t| t.number != turn);
+        match step {
+            Step::Tell => {
+                self.context.extend(said.block.into_iter().chain(said.context));
+                self.tell();
+            }
+            Step::Call { id, .. } if over => self.agent.reply(&id, json!({ "outcome": { "outcome": "cancelled" } })),
+            _ if over => {}
+            Step::Prompt(prompt) => self.submit(prompt, said),
+            Step::Call { id, call } => self.judge(id, call, said),
+            Step::Compact(_) if self.turn().stopped.is_some() => self.interrupted(),
+            Step::Compact(about) => {
+                if let Some(reason) = said.block {
+                    return self.turned_down(format!("A hook refused to compact: {reason}"));
+                }
                 self.opened();
                 self.turn().hooks = false;
                 self.log.user(&format!("<command-name>/compact</command-name>\n<command-args>{about}</command-args>"), &[]);
-                self.send(json!([{ "type": "text", "text": format!("/compact {about}").trim() }]), None);
+                self.send(json!([{ "type": "text", "text": format!("/compact {about}").trim() }]), Sent::Turn);
             }
-            Stage::Stop => {
-                let turn = self.turn();
-                turn.hooks = false;
-                let more = said.block.into_iter().chain(said.context).collect::<Vec<_>>().join("\n\n");
-                if !more.is_empty() && turn.stopped.is_none() {
-                    turn.kept = true;
-                    return self.go_on(&more);
+            Step::Stop => {
+                let stopped = self.turn().stopped.is_some();
+                self.turn().hooks = false;
+                if !stopped {
+                    let more = said.block.into_iter().chain(said.context).chain(std::mem::take(&mut self.context)).collect::<Vec<_>>().join("\n\n");
+                    if !more.is_empty() {
+                        self.turn().kept = true;
+                        return self.go_on(&more);
+                    }
                 }
                 if let Some(turn) = self.turn.take() {
                     self.finish(turn);
@@ -933,14 +1066,18 @@ impl Session {
         }
     }
 
+    /// Ends a turn that a hook did not let begin.
+    fn turned_down(&mut self, last_text: String) {
+        self.done.extend(view::note(&last_text, ERROR));
+        self.failed = true;
+        let turn = self.turn.take().unwrap_or_else(Turn::new);
+        self.finish(Turn { last_text, ..turn });
+    }
+
     fn submit(&mut self, prompt: Prompt, said: Said) {
         self.turn().hooks = false;
         if let Some(reason) = said.block {
-            let last_text = format!("A hook refused this prompt: {reason}");
-            self.done.extend(view::note(&last_text, ERROR));
-            self.failed = true;
-            let turn = self.turn.take().unwrap_or_else(Turn::new);
-            return self.finish(Turn { last_text, ..turn });
+            return self.turned_down(format!("A hook refused this prompt: {reason}"));
         }
         self.opened();
         self.log.set_branch(branch(&self.cwd));
@@ -952,8 +1089,8 @@ impl Session {
             return self.interrupted();
         }
         let before = self.history.take().map(|said| format!("This conversation goes on from one you do not have. This was said in it:\n\n{said}"));
-        let context: Vec<String> = said.context.into_iter().chain(before).collect();
-        self.send(prompt.blocks(&context), None);
+        let context: Vec<String> = std::mem::take(&mut self.context).into_iter().chain(said.context).chain(before).collect();
+        self.send(prompt.blocks(&context), Sent::Turn);
         self.take_queued();
     }
 
@@ -961,11 +1098,12 @@ impl Session {
         if self.turn.as_ref().is_none_or(|t| t.stopped.is_some()) {
             return self.agent.reply(&id, json!({ "outcome": { "outcome": "cancelled" } }));
         }
+        let by_hook = said.asks();
         match self.settings.verdict(&call, &self.cwd, self.mode, &self.remembered, said) {
             Verdict::Allow => self.allow(&id, &call.id),
             Verdict::Ask if matches!(self.front, Front::Terminal(_)) => {
                 let menu = Permission::new(&call, &self.cwd);
-                self.ask(Ask::Permission { id, call, menu });
+                self.ask(Ask::Permission { id, call, menu, by_hook });
             }
             Verdict::Ask => self.refuse(&id, &call, format!("Nobody is here to allow {}, so it did not run. Do without it, and say what was left undone.", call.name)),
             Verdict::Deny(reason) => self.refuse(&id, &call, reason),
@@ -998,15 +1136,15 @@ impl Session {
 
     fn announce(&self) {
         match self.asks.front() {
-            Some(Ask::Permission { call, .. }) => self.notify(&format!("Claude needs your permission to use {}", call.name)),
-            Some(_) => self.notify("Claude needs your input"),
+            Some(Ask::Permission { call, .. }) => self.notify("permission_prompt", &format!("Claude needs your permission to use {}", call.name)),
+            Some(_) => self.notify("permission_prompt", "Claude needs your input"),
             None => {}
         }
     }
 
     fn next_ask(&mut self) {
-        // A rule the user just added may answer the next ones too.
-        while let Some(Ask::Permission { call, .. }) = self.asks.front() {
+        // What the user just said may answer the next ones too.
+        while let Some(Ask::Permission { call, by_hook: false, .. }) = self.asks.front() {
             if self.settings.verdict(call, &self.cwd, self.mode, &self.remembered, Said::default()) != Verdict::Allow {
                 break;
             }
@@ -1015,22 +1153,23 @@ impl Session {
             }
         }
         self.announce();
+        self.tell();
         self.take_queued();
     }
 
     fn permitted(&mut self, said: Permitted) {
-        let Some(Ask::Permission { id, call, menu }) = self.asks.pop_front() else { return };
+        let Some(Ask::Permission { id, call, menu, .. }) = self.asks.pop_front() else { return };
         match said {
             Permitted::Yes { note } => {
                 self.allow(&id, &call.id);
                 if !note.is_empty() {
-                    self.queued.push_front(note);
+                    self.queued.push_back(Typed { at: Instant::now(), text: note });
                 }
             }
             Permitted::Always => {
                 match menu.again {
                     Again::Edits => self.set_mode(Mode::AcceptEdits),
-                    Again::Rule(rule) => self.remembered.push(rule),
+                    again => self.remembered.push(again),
                 }
                 self.allow(&id, &call.id);
             }
@@ -1193,7 +1332,11 @@ impl Session {
             region.push(Line::default());
             region.push(Line::of(format!("✻ Working… ({}s · esc to interrupt)", turn.began.elapsed().as_secs()), DIM));
         }
-        region.extend(self.queued.iter().map(|text| Line::of(format!("  ❯ {}", text.lines().next().unwrap_or_default()), DIM)));
+        let sent = self.turn.iter().flat_map(|t| t.outstanding.values()).filter_map(|sent| match sent {
+            Sent::Words { prompt, logged: false, .. } => Some(&prompt.typed),
+            _ => None,
+        });
+        region.extend(sent.chain(self.queued.iter().map(|q| &q.text)).map(|text| Line::of(format!("  ❯ {}", text.lines().next().unwrap_or_default()), DIM)));
         region.extend(self.notice.clone());
         match self.asks.front() {
             Some(Ask::Permission { menu, .. }) => region.extend(menu.draw(cols, rows)),
@@ -1344,11 +1487,15 @@ mod tests {
             }
         }
 
+        fn transcript(&self) -> String {
+            std::fs::read_to_string(Transcript::open(self.dir.path(), self.dir.path(), "s").file()).unwrap()
+        }
+
         /// The session's exit code, and what its transcript holds of each message.
         fn leaves(self) -> (i32, Vec<String>) {
             let _ = self.events.send(Event::Gone);
+            let text = self.transcript();
             let code = self.run.join().unwrap();
-            let text = std::fs::read_to_string(Transcript::open(self.dir.path(), self.dir.path(), "s").file()).unwrap();
             let said = |line: &str| {
                 let content = serde_json::from_str::<Value>(line).unwrap()["message"]["content"].take();
                 let block = |b: &Value| ["text", "name", "content"].iter().find_map(|key| b[*key].as_str().map(str::to_owned));
@@ -1356,6 +1503,11 @@ mod tests {
             };
             (code, text.lines().flat_map(said).collect())
         }
+    }
+
+    /// The flag value of a hook that runs `command` on `event`.
+    fn hook(event: &str, command: &str) -> String {
+        json!({ "hooks": { event: [{ "hooks": [{ "type": "command", "command": command }] }] } }).to_string()
     }
 
     fn options(mode: &str) -> Value {
@@ -1411,6 +1563,85 @@ mod tests {
         agy.leaves();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_that_wants_the_user_asked_is_not_answered_by_what_they_said_before() {
+        let asks = hook("PreToolUse", r#"printf '{"hookSpecificOutput":{"permissionDecision":"ask"}}'"#);
+        let mut agy = Played::new(&["--settings", &asks, "go"]);
+        let prompt = agy.hears("session/prompt");
+        agy.asks_to_run("t1", "make");
+        agy.shows("Do you want to proceed?");
+        agy.asks_to_run("t2", "make");
+        std::thread::sleep(Duration::from_millis(300));
+        agy.types("\x1b[B\r");
+        assert_eq!(agy.hears("ask-t1")["result"]["outcome"]["optionId"], "allow");
+        agy.types("\x1b");
+        assert_eq!(agy.hears("ask-t2")["result"]["outcome"]["optionId"], "deny");
+        agy.hears("session/cancel");
+        agy.ends(&prompt);
+        agy.leaves();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_s_answer_for_a_turn_that_was_stopped_starts_nothing() {
+        let slow = hook("PreToolUse", "while [ ! -e go ]; do sleep 0.02; done");
+        let mut agy = Played::new(&["--dangerously-skip-permissions", "--settings", &slow, "go"]);
+        let prompt = agy.hears("session/prompt");
+        agy.asks_to_run("t1", "make");
+        agy.shows("Bash");
+        agy.types("\x1b");
+        agy.hears("session/cancel");
+        agy.answers(&prompt["id"], json!({ "stopReason": "cancelled" }));
+        agy.shows("Interrupted");
+        agy.types("\x1b[200~something else\x1b[201~\r");
+        let next = agy.hears("session/prompt");
+        assert_eq!(text(&next), "something else");
+        std::fs::write(agy.dir.path().join("go"), "").unwrap();
+        assert_eq!(agy.hears("ask-t1")["result"]["outcome"]["outcome"], "cancelled");
+        agy.ends(&next);
+        agy.leaves();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_hooks_say_at_the_start_and_after_a_call_reaches_the_agent() {
+        let (starts, used) = (hook("SessionStart", "echo It is Monday."), hook("PostToolUse", r#"grep -q '"tool_response":"hi"' && printf '{"decision":"block","reason":"Run the linter."}'"#));
+        let mut agy = Played::new(&["--settings", &starts, "--settings", &used, "go"]);
+        let prompt = agy.hears("session/prompt");
+        assert_eq!(text(&prompt), "go\n\n<system-reminder>\nIt is Monday.\n</system-reminder>");
+        agy.updates(json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "status": "completed", "name": "run_command", "rawInput": { "CommandLine": "echo hi" }, "content": [{ "type": "content", "content": { "type": "text", "text": "hi" } }] }));
+        let told = agy.hears("session/prompt");
+        assert_eq!(text(&told), "<system-reminder>\nRun the linter.\n</system-reminder>");
+        agy.ends(&told);
+        agy.ends(&prompt);
+        agy.leaves();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_message_with_a_pause_in_it_is_one_message() {
+        let stops = hook("Stop", "cat > stopped.tmp; mv stopped.tmp stopped");
+        let mut agy = Played::new(&["--settings", &stops, "go"]);
+        let prompt = agy.hears("session/prompt");
+        agy.says("First.");
+        let until = Instant::now() + Duration::from_secs(10);
+        while !agy.transcript().contains("First.") {
+            assert!(Instant::now() < until, "a message that pauses is written as far as it came");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        agy.says(" Second.");
+        agy.ends(&prompt);
+        let stopped = agy.dir.path().join("stopped");
+        while !stopped.exists() {
+            assert!(Instant::now() < until, "the Stop hook runs");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let payload: Value = serde_json::from_slice(&std::fs::read(stopped).unwrap()).unwrap();
+        assert_eq!(payload["last_assistant_message"], "First. Second.");
+        agy.leaves();
+    }
+
     #[test]
     fn words_typed_while_it_works_go_into_the_turn_and_again_when_they_were_refused() {
         let mut agy = Played::new(&["start"]);
@@ -1419,13 +1650,41 @@ mod tests {
         agy.shows("On it.");
         agy.types("\x1b[200~also this\x1b[201~\r");
         let steer = agy.hears("session/prompt");
-        assert_eq!(text(&steer), "also this");
-        agy.send(json!({ "id": steer["id"], "error": { "code": -32603, "message": "a question is open" } }));
+        agy.types("\x1b[200~and that\x1b[201~\r");
+        let more = agy.hears("session/prompt");
+        assert_eq!([text(&steer), text(&more)], ["also this", "and that"]);
         agy.ends(&first);
+        for refused in [more, steer] {
+            agy.send(json!({ "id": refused["id"], "error": { "code": -32603, "message": "a question is open" } }));
+        }
         let again = agy.hears("session/prompt");
         assert_eq!(text(&again), "also this");
+        let more = agy.hears("session/prompt");
+        assert_eq!(text(&more), "and that");
+        agy.ends(&more);
         agy.ends(&again);
+        agy.waits("Working…", false);
+        assert_eq!(["also this", "and that"].map(|words| agy.transcript().matches(words).count()), [1, 1]);
         agy.leaves();
+    }
+
+    #[test]
+    fn a_call_that_was_open_when_the_turn_failed_is_answered() {
+        let mut agy = Played::new(&["go"]);
+        let prompt = agy.hears("session/prompt");
+        agy.updates(json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "status": "in_progress", "name": "read_file", "rawInput": { "Path": "a.rs" } }));
+        agy.shows("Read");
+        agy.send(json!({ "id": prompt["id"], "error": { "code": -32603, "message": "the model is gone" } }));
+        agy.waits("Working…", false);
+        let (_, said) = agy.leaves();
+        assert_eq!(said[..3], ["go", "Read", "The turn ended before this call did."]);
+        assert!(said.last().unwrap().contains("the model is gone"), "{said:?}");
+    }
+
+    #[test]
+    fn a_headless_run_of_a_command_ends_with_what_it_printed() {
+        let agy = Played::new(&["-p", "/rename Blue"]);
+        assert_eq!(agy.run.join().unwrap(), 0);
     }
 
     #[test]

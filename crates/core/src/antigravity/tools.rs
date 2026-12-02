@@ -54,6 +54,7 @@ fn named(name: &str, raw: &Value, servers: &[String]) -> (String, Value) {
         }
         "run_workflow" => {
             let script = if raw["Script"].is_string() { format!("python3 -c '{}'", text("Script")) } else { format!("python3 {}", text("ScriptPath")) };
+            let script = if text("Cwd").is_empty() { script } else { format!("cd {} && {script}", text("Cwd")) };
             ("Bash".into(), json!({ "command": script, "description": text("Description") }))
         }
         "read_file" => {
@@ -73,8 +74,8 @@ fn named(name: &str, raw: &Value, servers: &[String]) -> (String, Value) {
         "ask_question" => ("AskUserQuestion".into(), json!({ "questions": items(&raw["questions"]).map(question).collect::<Vec<_>>() })),
         "invoke_subagent" => ("Agent".into(), json!({ "description": text("Role"), "prompt": text("Prompt"), "subagent_type": text("TypeName") })),
         _ => {
-            let named = servers.iter().find_map(|server| Some(format!("mcp__{server}__{}", name.strip_prefix(&format!("mcp_{server}_"))?)));
-            (named.unwrap_or_else(|| name.to_owned()), without_summary(raw))
+            let of = |server: &String| Some((server.len(), format!("mcp__{server}__{}", name.strip_prefix(&format!("mcp_{server}_"))?)));
+            (servers.iter().filter_map(of).max().map_or_else(|| name.to_owned(), |(_, named)| named), without_summary(raw))
         }
     }
 }
@@ -160,7 +161,7 @@ mod tests {
     use super::*;
 
     fn call(name: &str, raw: Value) -> Call {
-        Call::of(&json!({ "toolCallId": "t1", "name": name, "rawInput": raw }), &["pinned".into(), "my_db".into()])
+        Call::of(&json!({ "toolCallId": "t1", "name": name, "rawInput": raw }), &["my".into(), "pinned".into(), "my_db".into()])
     }
 
     #[test]
@@ -169,6 +170,7 @@ mod tests {
             (call("run_command", json!({ "CommandLine": "ls", "toolSummary": "List", "WaitMsBeforeAsync": 5 })), "Bash", json!({ "command": "ls", "description": "List" })),
             (call("run_command", json!({ "CommandLine": "npm run dev", "toolSummary": "Serve", "IsDaemon": true })), "Bash", json!({ "command": "npm run dev", "description": "Serve", "run_in_background": true })),
             (call("run_workflow", json!({ "Script": "print(1)", "Description": "Count" })), "Bash", json!({ "command": "python3 -c 'print(1)'", "description": "Count" })),
+            (call("run_workflow", json!({ "ScriptPath": "a.py", "Cwd": "/w/b" })), "Bash", json!({ "command": "cd /w/b && python3 a.py", "description": "" })),
             (call("read_file", json!({ "Path": "/w/a.rs", "StartLine": 10, "EndLine": 19 })), "Read", json!({ "file_path": "/w/a.rs", "offset": 10, "limit": 10 })),
             (call("write_file", json!({ "Path": "/w/a.rs", "Content": "x" })), "Write", json!({ "file_path": "/w/a.rs", "content": "x" })),
             (call("edit_file", json!({ "Path": "/w/a.rs", "Target": "x", "Replacement": "y" })), "Edit", json!({ "file_path": "/w/a.rs", "old_string": "x", "new_string": "y" })),

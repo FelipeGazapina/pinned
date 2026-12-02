@@ -39,7 +39,7 @@ impl Line {
     }
 
     /// The rows it takes in `cols`, broken at spaces where it can, the later ones behind `indent` spaces.
-    fn wrapped(&self, cols: usize, indent: usize) -> Vec<Line> {
+    pub fn wrapped(&self, cols: usize, indent: usize) -> Vec<Line> {
         let cells: Vec<(char, &'static str)> = self.0.iter().flat_map(|(text, color)| text.chars().map(|c| (c, *color))).collect();
         let mut rows = vec![];
         let mut rest = &cells[..];

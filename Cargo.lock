@@ -3440,6 +3440,7 @@ dependencies = [
  "chrono-tz",
  "croner",
  "dunce",
+ "fancy-regex",
  "flate2",
  "futures-util",
  "keyring-core",

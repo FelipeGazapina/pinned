@@ -33,13 +33,17 @@ fn digit(text: &str, len: usize) -> Option<usize> {
     text.parse::<usize>().ok().filter(|n| text.len() == 1 && (1..=len).contains(n)).map(|n| n - 1)
 }
 
-/// `text` between dashed rules, at most `room` lines of it.
+/// `text` between dashed rules, of which `room` rows are shown: its start and its end, so that a long
+/// command hides neither what it runs nor what it runs last.
 fn boxed(text: &str, cols: usize, room: usize) -> Vec<Line> {
     let dashes = Line::of("╌".repeat(cols), DIM);
-    let lines: Vec<&str> = text.lines().collect();
-    let shown = lines.len().min(room);
-    let more = (lines.len() > shown).then(|| Line::of(format!(" … {} more lines", lines.len() - shown), DIM));
-    std::iter::once(dashes.clone()).chain(lines[..shown].iter().map(|l| Line::from(format!(" {l}").as_str()))).chain(more).chain([dashes]).collect()
+    let mut rows: Vec<Line> = text.lines().flat_map(|l| Line::from(format!(" {l}").as_str()).wrapped(cols, 5)).collect();
+    let hidden = rows.len().saturating_sub(room);
+    if hidden > 0 {
+        let from = room - room / 3;
+        rows.splice(from..from + hidden, [Line::of(format!(" … {hidden} more lines"), DIM)]);
+    }
+    std::iter::once(dashes.clone()).chain(rows).chain([dashes]).collect()
 }
 
 /// One choice to make before a session starts, under what it is about.
@@ -91,8 +95,21 @@ pub struct Permission {
 pub enum Again {
     /// Every later edit in the project.
     Edits,
-    /// The calls a permission rule covers.
-    Rule(String),
+    /// The same command.
+    Command(String),
+    /// Every call of a tool.
+    Tool(String),
+}
+
+impl Again {
+    /// Whether the user already answered for `call`. Edits have a mode of their own.
+    pub fn covers(&self, call: &Call) -> bool {
+        match self {
+            Again::Edits => false,
+            Again::Command(command) => call.name == "Bash" && call.input["command"] == command.as_str(),
+            Again::Tool(name) => call.name == *name,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -109,12 +126,12 @@ impl Permission {
         let near = |file: &str| Path::new(file).strip_prefix(cwd).map_or(file.to_owned(), |f| f.display().to_string());
         let file = near(&field("file_path"));
         let diff = |old: &str, new: &str| old.lines().map(|l| format!("- {l}")).chain(new.lines().map(|l| format!("+ {l}"))).collect::<Vec<_>>().join("\n");
-        let same = Again::Rule(call.name.clone());
+        let same = Again::Tool(call.name.clone());
         let proceed = "Do you want to proceed?".to_owned();
         let (title, about, detail, question, again) = match call.name.as_str() {
             "Bash" => {
                 let command = field("command");
-                ("Bash command".into(), field("description"), command.clone(), proceed, Again::Rule(format!("Bash({command})")))
+                ("Bash command".into(), field("description"), command.clone(), proceed, Again::Command(command))
             }
             "Edit" => ("Edit file".into(), file.clone(), diff(&field("old_string"), &field("new_string")), format!("Do you want to make this edit to {file}?"), Again::Edits),
             "Write" => ("Write file".into(), file.clone(), field("content"), format!("Do you want to make this edit to {file}?"), Again::Edits),
@@ -132,8 +149,8 @@ impl Permission {
         };
         let again = match &self.again {
             Again::Edits => "Yes, allow all edits during this session".into(),
-            Again::Rule(rule) if rule.starts_with("Bash(") => "Yes, and don't ask again for this command during this session".into(),
-            Again::Rule(rule) => format!("Yes, and don't ask again for {rule} during this session"),
+            Again::Command(_) => "Yes, and don't ask again for this command during this session".into(),
+            Again::Tool(name) => format!("Yes, and don't ask again for {name} during this session"),
         };
         [noted(0, "Yes"), again, noted(2, "No")].map(|head| (head, String::new())).into()
     }
@@ -476,7 +493,7 @@ mod tests {
             ]
         );
         assert_eq!(top, Some(8));
-        assert_eq!(ask.again, Again::Rule("Bash(rm -rf build\necho done)".into()));
+        assert_eq!(ask.again, Again::Command("rm -rf build\necho done".into()));
 
         assert_eq!([Key::Down, Key::Down, Key::Tab, type_in("use trash")].iter().find_map(|k| ask.key(k)), None);
         let (lines, _) = shown(ask.draw(60, 24));
