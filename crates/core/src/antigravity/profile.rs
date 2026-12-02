@@ -84,6 +84,11 @@ impl Profile {
         self.gemini().join(APP_DIR).join("settings.json")
     }
 
+    /// What each conversation of the account was last doing, as every `agy` on the profile writes it.
+    fn summaries(&self) -> PathBuf {
+        self.gemini().join(APP_DIR).join("jetbox_summaries_proto.pb")
+    }
+
     /// How the profile signs in. It is Google's login unless the user wrote another `auth.type`
     /// into the profile's settings, such as `gemini-api-key`.
     fn method(&self) -> String {
@@ -177,6 +182,9 @@ impl Profile {
         if older(version, OLDEST) {
             return Err(StartError::Old(version.to_owned()));
         }
+        // As it authenticates, agy goes on by itself with every conversation this says is at work: one
+        // whose session was closed, and one that another session of the account has open.
+        let _ = std::fs::remove_file(self.summaries());
         agent.call("authenticate", json!({ "methodId": self.method() }), START_WAIT).map(|_| ()).map_err(auth_error)
     }
 
@@ -305,6 +313,7 @@ pub fn option<'a>(session: &'a Value, id: &str) -> &'a Value {
 mod tests {
     use super::*;
     use crate::delegate::Cost;
+    use std::io::{BufRead, BufReader, Write};
 
     #[test]
     fn models_take_their_levels_from_the_ids_agy_lists_per_level() {
@@ -329,6 +338,29 @@ mod tests {
         assert!(!older("1.5.1", OLDEST));
         assert!(!older("1.10.0", OLDEST));
         assert!(!older("dev", OLDEST), "a build that names no release is tried");
+    }
+
+    #[test]
+    fn agy_authenticates_without_the_conversations_it_would_go_on_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile { home: dir.path().join("antigravity") };
+        profile.prepare().unwrap();
+        std::fs::write(profile.summaries(), "at work").unwrap();
+        let (agent_in, client_out) = std::io::pipe().unwrap();
+        let (client_in, mut agent_out) = std::io::pipe().unwrap();
+        let agent = Agent::over(client_in, client_out, |_| {});
+        let summaries = profile.summaries();
+        let serving = std::thread::spawn(move || {
+            let mut found = vec![];
+            for line in BufReader::new(agent_in).lines().take(2) {
+                let asked: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                found.push((asked["method"].as_str().unwrap().to_owned(), summaries.exists()));
+                writeln!(agent_out, "{}", json!({ "jsonrpc": "2.0", "id": asked["id"], "result": {} })).unwrap();
+            }
+            found
+        });
+        assert_eq!(profile.handshake(&agent), Ok(()));
+        assert_eq!(serving.join().unwrap(), [("initialize".to_owned(), true), ("authenticate".to_owned(), false)]);
     }
 
     #[test]
