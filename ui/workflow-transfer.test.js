@@ -670,6 +670,7 @@ test("openWorkflowImportDialog validates live, supports file/paste/Tauri drop, c
       );
     },
     document: { elementFromPoint: () => ({ closest: () => dropZone }) },
+    PERMISSIONS: { auto: "Auto", plan: "Plan only", bypassPermissions: "Bypass all checks" },
   };
   ctx.globalThis = ctx;
   vm.runInNewContext(guiTransferSrc, ctx);
@@ -691,12 +692,49 @@ test("openWorkflowImportDialog validates live, supports file/paste/Tauri drop, c
   assert.match(previewSlot.innerHTML, /up to 25 min/);
   assert.equal(importBtn.disabled, false);
 
+  const session = (id, permission) => ({ id, type: "session", name: id, position: [0, 0], prompt: "go", permission });
+  area.value = formatWorkflowExport({
+    name: "Shared",
+    permissionMode: "plan",
+    trigger: { kind: "manual" },
+    graph: { nodes: [{ id: "t", type: "trigger", watch: { kind: "manual" } }, session("a", ""), session("b", "bypassPermissions")], edges: [] },
+  });
+  body.emit("input", { target: area });
+  assert.match(previewSlot.innerHTML, /Permissions<\/span><span class="wf-import-v">Plan only · Bypass all checks</);
+
+  await dropCallback({ payload: { type: "drop", position: { x: 10, y: 10 }, paths: ["/tmp/team-bot.workflow.json"] } });
+  await flush();
   foot.emit("click", { target: { closest: () => importBtn } });
   assert.equal(closedCount, 1);
   assert.equal(unlistened, 1);
   assert.equal(imported.length, 1);
   assert.equal(imported[0].name, "Dropped Bot");
   assert.deepEqual(imported[0].bot, { once: true, limits: { usd: 8, minutes: 25 } });
+});
+
+test("a file dropped in a browser dialog is not also attached to the open thread", () => {
+  const main = readFileSync(new URL("./main.js", import.meta.url), "utf8");
+  const start = main.indexOf("// The app gets drops from Tauri above");
+  const listeners = {};
+  const attached = [];
+  let open = false;
+  const active = {};
+  vm.runInNewContext(main.slice(start, main.indexOf('document.addEventListener("paste"', start)), {
+    TAURI: undefined,
+    terms: { dataset: {} },
+    active,
+    addEventListener: (type, fn) => (listeners[type] = fn),
+    dialogOpen: () => open,
+    attachFiles: (tab, files) => attached.push([tab, files.length]),
+  });
+  const drop = () => listeners.drop({ preventDefault() {}, dataTransfer: { types: ["Files"], files: [{}] } });
+  open = true;
+  drop();
+  assert.equal(attached.length, 0);
+  open = false;
+  drop();
+  assert.equal(attached.length, 1);
+  assert.equal(attached[0][0], active);
 });
 
 test("personal Workflows UI supports manual triggers, export/import controls, and opens imported draft unsaved", () => {

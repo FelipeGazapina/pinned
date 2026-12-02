@@ -74,11 +74,13 @@ function wfTransferPreviewHtml(parsed) {
   const nodes = parsed.graph?.nodes ?? [];
   const stepCount = nodes.length ? `${nodes.length} ${nodes.length === 1 ? "node" : "nodes"}` : "Default steps";
   const modelText = `${parsed.model || "Default model"} · ${parsed.effort}`;
+  const permissions = new Set([parsed.permissionMode, ...nodes.map((n) => n.permission)].filter(Boolean));
   const rows = [
     ["Name", parsed.name],
     ["Trigger", wfTransferTriggerSummary(parsed.trigger)],
     ["Structure", stepCount],
     ["Model", modelText],
+    ["Permissions", [...permissions].map((mode) => PERMISSIONS[mode]).join(" · ")],
   ];
   if (parsed.bot) {
     const parts = [];
