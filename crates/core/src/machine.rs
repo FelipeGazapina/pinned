@@ -3019,15 +3019,17 @@ impl Machine {
     /// Moves the tab to `to`, keeping its conversation. `model` replaces the picked model, or when
     /// absent, a model from another auth is dropped instead of carried into the new account.
     fn move_to_account(&self, tab: &str, to: Account, model: Option<&str>, cols: u16, rows: u16) -> Result<String, String> {
-        let (from, program, session, working) = self.tab(tab, |t| {
+        let (from, program, session, working, global) = self.tab(tab, |t| {
             let working = t.status == Some(AgentStatus::Working) || (t.status == Some(AgentStatus::NeedsInput) && t.interrupted);
-            (t.account.clone(), t.program, t.claude_session.clone(), working)
+            (t.account.clone(), t.program, t.claude_session.clone(), working, global::is_global(&t.env))
         })?;
         if program != Program::Agent {
             return Err("a sign-in tab has no conversation to move".into());
         }
-        if to.provider != from.provider {
-            return Err(format!("account {} runs {}, which can't resume a {} conversation", to.id, to.provider.spec().name, from.provider.spec().name));
+        // A thread with no conversation yet has nothing another provider would have to resume.
+        let fresh = session.is_none() && !global && from.provider.spec().harness && to.provider.spec().harness;
+        if to.provider != from.provider && !fresh {
+            return Err(format!("account {} runs {}, which can't resume a conversation of {}", to.id, to.provider.spec().name, from.provider.spec().name));
         }
         if to.id == from.id {
             return self.tab(tab, |t| t.cwd.display().to_string());
@@ -3047,9 +3049,9 @@ impl Machine {
         self.tab(tab, |t| {
             match model {
                 Some(model) => t.model = Some(model.to_owned()),
-                // A model id belongs to the auth that served it. Moving between a Claude login and
-                // a Go key must not carry one gateway's model into the other.
-                None if t.account.auth != to.auth => t.model = None,
+                // A model id belongs to the provider and the auth that served it. Moving between a
+                // Claude login and a Go key must not carry one gateway's model into the other.
+                None if (t.account.provider, t.account.auth) != (to.provider, to.auth) => t.model = None,
                 None => {}
             }
             t.account = to;
@@ -3136,7 +3138,8 @@ impl Machine {
 
     /// Restarts the tab's claude on its conversation with `model`, for this conversation alone, and
     /// returns its folder. Claude's own /model saves its pick as the default for every session.
-    /// With `account`, a model from another account moves the conversation there first.
+    /// With `account`, a model from another account moves the conversation there first. A running
+    /// Antigravity session changes its model in place, for its `/model` is for that session alone.
     pub fn set_model(&self, tab: &str, model: &str, cols: u16, rows: u16, account: Option<&str>) -> Result<String, String> {
         taste::check_model_name(model)?;
         if let Some(id) = account.filter(|id| !id.is_empty()) {
@@ -3144,6 +3147,13 @@ impl Machine {
             if self.tab(tab, |t| t.account.id != to.id)? {
                 return self.move_to_account(tab, to, Some(model), cols, rows);
             }
+        }
+        if self.tab(tab, |t| t.account.provider == Provider::Antigravity && t.session.is_some())? {
+            self.type_line(tab, &format!("/model {model}"), true).map_err(NotTyped::for_person)?;
+            return self.tab(tab, |t| {
+                t.model = Some(model.to_owned());
+                t.cwd.display().to_string()
+            });
         }
         self.tab(tab, |t| {
             t.model = Some(model.to_owned());
@@ -12202,6 +12212,27 @@ pub(crate) mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn a_new_thread_moves_to_antigravity_and_its_running_session_changes_models_in_place() {
+        let (m, dir, pinned) = antigravity_machine("antigravity-models");
+        let tab = m.add_tab(dir.join("app"), Account::builtin(Provider::Claude), vec![], vec![], false, None);
+        let set = |model: &str| m.call(Call::SetModel { tab: tab.clone(), model: model.into(), cols: 80, rows: 24, account: Some("google".into()) });
+        let chosen = || m.tab(&tab, |t| (t.account.id.clone(), t.model.clone(), t.held.clone())).unwrap();
+        set("gemini-3.8-flash").unwrap();
+        assert!(started(&pinned, &tab).windows(2).any(|w| w == ["--model", "gemini-3.8-flash"]));
+        assert_eq!(chosen(), ("google".into(), Some("gemini-3.8-flash".into()), vec![]));
+
+        set("gemini-3.1-pro").unwrap();
+        assert_eq!(chosen(), ("google".into(), Some("gemini-3.1-pro".into()), vec!["/model gemini-3.1-pro".into()]), "it is typed, for this stand-in to read once it takes the terminal");
+        assert!(!dir.join(format!("pinned.{tab}")).exists(), "the session was not started again");
+
+        m.tab(&tab, |t| t.claude_session = Some("s1".into())).unwrap();
+        let back = m.call(Call::SwitchAccount { tab: tab.clone(), account: "claude".into(), cols: 80, rows: 24 });
+        assert_eq!(back, Err("account claude runs Claude Code, which can't resume a conversation of Antigravity".into()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn a_headless_claude_that_does_not_answer_in_time_is_killed() {
         let root = temp("headless-wait");
         let claude = root.join("claude");
@@ -12483,7 +12514,7 @@ pub(crate) mod tests {
         m.tab(&tab, |t| (t.claude_session, t.interrupted, t.resume_at) = (Some("s1".into()), true, Some(unix_now() + 3600))).unwrap();
         let switch = |account: &str| m.call(Call::SwitchAccount { tab: tab.clone(), account: account.into(), cols: 80, rows: 24 });
 
-        assert_eq!(switch("side"), Err("account side runs Codex, which can't resume a Claude Code conversation".into()));
+        assert_eq!(switch("side"), Err("account side runs Codex, which can't resume a conversation of Claude Code".into()));
         assert_eq!(switch("home"), Err("no account home on this machine".into()));
         assert_eq!(switch("spare"), Err("account spare is not signed in on this machine".into()));
         m.tab(&tab, |t| t.status = Some(AgentStatus::Working)).unwrap();
