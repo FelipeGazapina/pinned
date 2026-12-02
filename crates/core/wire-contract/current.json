@@ -8864,6 +8864,10 @@
                   "drafts": {
                     "type": "boolean",
                     "default": false
+                  },
+                  "forks": {
+                    "type": "boolean",
+                    "default": false
                   }
                 },
                 "required": [
@@ -8872,7 +8876,8 @@
                   "on",
                   "base",
                   "label",
-                  "drafts"
+                  "drafts",
+                  "forks"
                 ]
               }
             ]
@@ -9916,6 +9921,10 @@
                   "drafts": {
                     "type": "boolean",
                     "default": false
+                  },
+                  "forks": {
+                    "type": "boolean",
+                    "default": false
                   }
                 },
                 "required": [
@@ -9924,7 +9933,8 @@
                   "on",
                   "base",
                   "label",
-                  "drafts"
+                  "drafts",
+                  "forks"
                 ]
               }
             ]
@@ -23535,6 +23545,10 @@
                   "drafts": {
                     "type": "boolean",
                     "default": false
+                  },
+                  "forks": {
+                    "type": "boolean",
+                    "default": false
                   }
                 },
                 "required": [
@@ -24554,6 +24568,10 @@
                     "default": ""
                   },
                   "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "forks": {
                     "type": "boolean",
                     "default": false
                   }
@@ -34304,6 +34322,10 @@
                   "drafts": {
                     "type": "boolean",
                     "default": false
+                  },
+                  "forks": {
+                    "type": "boolean",
+                    "default": false
                   }
                 },
                 "required": [
@@ -34312,7 +34334,8 @@
                   "on",
                   "base",
                   "label",
-                  "drafts"
+                  "drafts",
+                  "forks"
                 ]
               }
             ]
@@ -35365,6 +35388,10 @@
                   "drafts": {
                     "type": "boolean",
                     "default": false
+                  },
+                  "forks": {
+                    "type": "boolean",
+                    "default": false
                   }
                 },
                 "required": [
@@ -35373,7 +35400,8 @@
                   "on",
                   "base",
                   "label",
-                  "drafts"
+                  "drafts",
+                  "forks"
                 ]
               }
             ]
@@ -45827,6 +45855,10 @@
                   "drafts": {
                     "type": "boolean",
                     "default": false
+                  },
+                  "forks": {
+                    "type": "boolean",
+                    "default": false
                   }
                 },
                 "required": [
@@ -46855,6 +46887,10 @@
                     "default": ""
                   },
                   "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "forks": {
                     "type": "boolean",
                     "default": false
                   }
@@ -54395,6 +54431,10 @@
                   "drafts": {
                     "type": "boolean",
                     "default": false
+                  },
+                  "forks": {
+                    "type": "boolean",
+                    "default": false
                   }
                 },
                 "required": [
@@ -54403,7 +54443,8 @@
                   "on",
                   "base",
                   "label",
-                  "drafts"
+                  "drafts",
+                  "forks"
                 ]
               }
             ]
@@ -55456,6 +55497,10 @@
                   "drafts": {
                     "type": "boolean",
                     "default": false
+                  },
+                  "forks": {
+                    "type": "boolean",
+                    "default": false
                   }
                 },
                 "required": [
@@ -55464,7 +55509,8 @@
                   "on",
                   "base",
                   "label",
-                  "drafts"
+                  "drafts",
+                  "forks"
                 ]
               }
             ]
@@ -56158,6 +56204,10 @@
                     "default": ""
                   },
                   "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "forks": {
                     "type": "boolean",
                     "default": false
                   }
@@ -57188,6 +57238,10 @@
                     "default": ""
                   },
                   "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "forks": {
                     "type": "boolean",
                     "default": false
                   }
@@ -65007,6 +65061,10 @@
                   "drafts": {
                     "type": "boolean",
                     "default": false
+                  },
+                  "forks": {
+                    "type": "boolean",
+                    "default": false
                   }
                 },
                 "required": [
@@ -65015,7 +65073,8 @@
                   "on",
                   "base",
                   "label",
-                  "drafts"
+                  "drafts",
+                  "forks"
                 ]
               }
             ]
@@ -66068,6 +66127,10 @@
                   "drafts": {
                     "type": "boolean",
                     "default": false
+                  },
+                  "forks": {
+                    "type": "boolean",
+                    "default": false
                   }
                 },
                 "required": [
@@ -66076,7 +66139,8 @@
                   "on",
                   "base",
                   "label",
-                  "drafts"
+                  "drafts",
+                  "forks"
                 ]
               }
             ]
@@ -67873,6 +67937,10 @@
                   "drafts": {
                     "type": "boolean",
                     "default": false
+                  },
+                  "forks": {
+                    "type": "boolean",
+                    "default": false
                   }
                 },
                 "required": [
@@ -68901,6 +68969,10 @@
                     "default": ""
                   },
                   "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "forks": {
                     "type": "boolean",
                     "default": false
                   }
@@ -78202,6 +78274,10 @@
                   "drafts": {
                     "type": "boolean",
                     "default": false
+                  },
+                  "forks": {
+                    "type": "boolean",
+                    "default": false
                   }
                 },
                 "required": [
@@ -78210,7 +78286,8 @@
                   "on",
                   "base",
                   "label",
-                  "drafts"
+                  "drafts",
+                  "forks"
                 ]
               }
             ]
@@ -79263,6 +79340,10 @@
                   "drafts": {
                     "type": "boolean",
                     "default": false
+                  },
+                  "forks": {
+                    "type": "boolean",
+                    "default": false
                   }
                 },
                 "required": [
@@ -79271,7 +79352,8 @@
                   "on",
                   "base",
                   "label",
-                  "drafts"
+                  "drafts",
+                  "forks"
                 ]
               }
             ]
@@ -83635,6 +83717,10 @@
                   "drafts": {
                     "type": "boolean",
                     "default": false
+                  },
+                  "forks": {
+                    "type": "boolean",
+                    "default": false
                   }
                 },
                 "required": [
@@ -84663,6 +84749,10 @@
                     "default": ""
                   },
                   "drafts": {
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "forks": {
                     "type": "boolean",
                     "default": false
                   }
