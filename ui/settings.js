@@ -2253,7 +2253,7 @@ function tidy(c) {
   return out;
 }
 
-const defaultText = (c) => TRIGGERS[c.trigger.kind].instructions(c);
+const defaultText = (c) => TRIGGERS[c.trigger?.kind]?.instructions?.(c) ?? "";
 
 /** Fields that change which steps the flow has, so the draft is reshaped and the editor redrawn. */
 const RESHAPES = {
@@ -2274,7 +2274,9 @@ const RESHAPES = {
 function reshape(change) {
   const before = view.draft;
   const after = change(clone(before));
-  if (before.name === TRIGGERS[before.trigger.kind].name) after.name = TRIGGERS[after.trigger.kind].name;
+  const beforeName = TRIGGERS[before.trigger?.kind]?.name;
+  const afterName = TRIGGERS[after.trigger?.kind]?.name;
+  if (beforeName && afterName && before.name === beforeName) after.name = afterName;
   if (before.instructions.trim() === defaultText(before).trim()) after.instructions = defaultText(after);
   if (before.trigger.kind !== after.trigger.kind) view.open = after.graph?.nodes?.find((n) => graphNodeKind(n) === "trigger")?.id ?? view.open;
   if (after.graph) syncWatchFromTrigger(after);

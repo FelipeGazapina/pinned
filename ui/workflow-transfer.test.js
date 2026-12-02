@@ -679,13 +679,11 @@ test("openWorkflowImportDialog validates live, supports file/paste/Tauri drop, c
   assert.match(shellDialog.innerHTML, /Import bot workflow/);
   assert.equal(importBtn.disabled, true);
 
-  // Invalid paste shows error and keeps Import disabled
   area.value = '{"kind":"wrong","version":1}';
   body.emit("input", { target: area });
   assert.match(errEl.innerHTML, /Unsupported workflow file kind/);
   assert.equal(importBtn.disabled, true);
 
-  // Tauri drop reads file, validates, renders preview, and enables Import
   await dropCallback({ payload: { type: "drop", position: { x: 10, y: 10 }, paths: ["/tmp/team-bot.workflow.json"] } });
   await flush();
   assert.equal(errEl.innerHTML, "");
@@ -693,7 +691,6 @@ test("openWorkflowImportDialog validates live, supports file/paste/Tauri drop, c
   assert.match(previewSlot.innerHTML, /up to 25 min/);
   assert.equal(importBtn.disabled, false);
 
-  // Clicking Import closes dialog, calls unlisten, and delivers sanitized portable object
   foot.emit("click", { target: { closest: () => importBtn } });
   assert.equal(closedCount, 1);
   assert.equal(unlistened, 1);
@@ -759,13 +756,11 @@ test("personal Workflows UI supports manual triggers, export/import controls, an
     ctx,
   );
 
-  // No connectors connected, no saved workflows: shows empty card with Import workflow button
   ctx.__setSettings({ linear: null, slack: null, slack_bots: [], connectors: [], checked: null });
   const emptyHtml = ctx.__connectorsHtml();
   assert.match(emptyHtml, /Connect Linear, Slack or PostHog first\./);
   assert.match(emptyHtml, /data-action="import-connector">Import workflow/);
 
-  // Importing a team bot with manual trigger opens editor as unsaved draft with view.original === ""
   ctx.__actions["import-connector"]();
   assert.equal(importOpts.target, "personal");
   const portable = exportWorkflow(
@@ -781,14 +776,12 @@ test("personal Workflows UI supports manual triggers, export/import controls, an
   assert.equal(st.view.draft.name, "Team Release Bot");
   assert.deepEqual(plain(st.view.draft.trigger), { kind: "manual" });
 
-  // Editor bar renders Export button and exports the current draft
   const editorHtml = ctx.__connectorsHtml();
   assert.match(editorHtml, /data-action="export-connector"/);
   ctx.__actions["export-connector"]({ closest: () => null });
   assert.equal(exports.length, 1);
   assert.equal(exports[0].name, "Team Release Bot");
 
-  // Saved manual workflow renders in list even with no integration connected, with Run now + Export
   const savedManual = ctx.__tidy(st.view.draft);
   savedManual.id = "c-manual-1";
   ctx.__setSettings({ linear: null, slack: null, slack_bots: [], connectors: [savedManual], checked: null });
@@ -876,14 +869,12 @@ test("Team workspace exports bots, imports via wizard and sidebar, preserves por
   vm.runInContext(teamNavSrc, ctx);
   vm.runInContext(teamsBotsSrc, ctx);
 
-  // Sidebar renders "Import a bot" right after "Create a bot"
   vm.runInContext("tcNavDraw()", ctx);
   await flush();
   const navHtml = navs.at(-1).innerHTML;
   assert.ok(navHtml.includes('data-tc-nav="team-bot-import"'), navHtml);
   assert.ok(navHtml.indexOf("Create a bot") < navHtml.indexOf("Import a bot"));
 
-  // Bot page renders enabled Export button and exports workflow + bot
   ctx.openTeamBot("c1");
   await flush();
   assert.match(pageHtml, /data-tb="export"/);
@@ -892,7 +883,6 @@ test("Team workspace exports bots, imports via wizard and sidebar, preserves por
   assert.equal(exports[0].wf.name, "Deploy Bot");
   assert.equal(exports[0].bot.once, true);
 
-  // Exported team bot round-trips through sidebar "Import a bot" into wizard Step 2 -> Step 4 -> save_bot
   const portable = parseWorkflowImport(formatWorkflowExport(exports[0].wf, exports[0].bot));
   for (const fn of docListeners.click ?? []) {
     fn({ target: { closest: (sel) => (sel === "#team-nav [data-tc-nav]" ? { dataset: { tcNav: "team-bot-import" } } : null) } });
@@ -905,7 +895,6 @@ test("Team workspace exports bots, imports via wizard and sidebar, preserves por
   assert.match(pageHtml, /Deploy Bot/);
   assert.match(pageHtml, /Imported basic workflow settings/);
 
-  // Advance Step 2 -> Step 3 -> Step 4 -> Save
   const clickTb = async (tb) => {
     pageListeners.click({ target: { closest: (sel) => (sel === "[data-tb]" ? { dataset: { tb }, disabled: false } : null) } });
     await flush();
@@ -929,7 +918,6 @@ test("Team workspace exports bots, imports via wizard and sidebar, preserves por
   assert.equal(saved.connector.proof, true);
   assert.equal(saved.connector.instructions, "Deploy carefully.");
 
-  // Wizard Step 1 also offers Import workflow and updates Step 2 directly when data is already loaded
   ctx.openTeamBotNew();
   await flush();
   assert.match(pageHtml, /data-tb="import"/);
@@ -984,4 +972,47 @@ test("Team bot page disables Export when bot workflow fails to load", async () =
   const m = /<button[^>]*data-tb="export"[^>]*>/.exec(pageHtml);
   assert.ok(m, "Export button is rendered");
   assert.match(m[0], /\sdisabled(\s|>|=)/, "Export is disabled when workflow failed to load");
+});
+
+test("review edge cases: graph trigger fallback, switch case port validation, and instructions dedup on team import", () => {
+  const fromGraphOnly = exportWorkflow({
+    name: "Graph Watch Only",
+    graph: {
+      nodes: [
+        { id: "t1", name: "Trigger", position: [0, 0], type: "trigger", watch: { kind: "linear-label", label: "secret-label" } },
+        { id: "s1", name: "Run", position: [230, 0], type: "session", prompt: "Do work" },
+      ],
+      edges: [{ from: "t1", port: "out", to: "s1" }],
+    },
+  });
+  assert.deepEqual(fromGraphOnly.trigger, { kind: "linear-label" });
+
+  const baseSwitch = (cases) => ({
+    kind: WORKFLOW_EXPORT_KIND,
+    version: WORKFLOW_EXPORT_VERSION,
+    name: "Bad switch",
+    trigger: { kind: "manual" },
+    graph: {
+      nodes: [
+        { id: "t1", name: "Trigger", position: [0, 0], type: "trigger", watch: { kind: "manual" } },
+        { id: "c1", name: "Classify", position: [230, 0], type: "classify", model: "m", instructions: "", questions: [{ name: "kind", ask: "?", choices: [{ id: "bug", label: "bug" }] }] },
+        { id: "sw1", name: "Switch", position: [460, 0], type: "switch", classify: "c1", question: "kind", cases },
+      ],
+      edges: [
+        { from: "t1", port: "out", to: "c1" },
+        { from: "c1", port: "out", to: "sw1" },
+      ],
+    },
+  });
+  assert.throws(() => parseWorkflowImport(baseSwitch([{ id: "out", equals: "bug" }])), /other than "out"/);
+  assert.throws(() => parseWorkflowImport(baseSwitch([{ id: "a", equals: "bug" }, { id: "a", equals: "doc" }])), /repeats case port "a"/);
+
+  const instructionsOnly = exportWorkflow({
+    name: "Instructions Only",
+    trigger: { kind: "manual" },
+    instructions: "Check tests\nVerify types",
+  });
+  const wiz = toTeamWizardDraft(instructionsOnly);
+  assert.deepEqual(wiz.steps, ["Check tests", "Verify types"]);
+  assert.equal(wiz.connectorConfig.instructions, "");
 });

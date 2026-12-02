@@ -350,14 +350,27 @@ function sanitizeGraph(raw, { strict = false } = {}) {
 
   if (strict) {
     for (const node of nodes) {
-      if (node.type !== "switch" || !node.classify) continue;
-      const target = byId.get(node.classify);
-      if (!target || target.type !== "classify") {
-        throw new Error(`Switch node "${node.name || node.id}" must reference an existing classify node.`);
+      if (node.type !== "switch") continue;
+      if (node.classify) {
+        const target = byId.get(node.classify);
+        if (!target || target.type !== "classify") {
+          throw new Error(`Switch node "${node.name || node.id}" must reference an existing classify node.`);
+        }
+        const hasQuestion = target.questions.some((q) => q.name && q.name === node.question);
+        if (!hasQuestion) {
+          throw new Error(`Switch node "${node.name || node.id}" must reference a question on classify node "${target.name || target.id}".`);
+        }
       }
-      const hasQuestion = target.questions.some((q) => q.name && q.name === node.question);
-      if (!hasQuestion) {
-        throw new Error(`Switch node "${node.name || node.id}" must reference a question on classify node "${target.name || target.id}".`);
+      const seenCases = new Set();
+      for (const item of node.cases) {
+        const id = str(item.id).trim();
+        if (!id || id === "out") {
+          throw new Error(`Switch node "${node.name || node.id}" needs a case port name other than "out".`);
+        }
+        if (seenCases.has(id)) {
+          throw new Error(`Switch node "${node.name || node.id}" repeats case port "${id}".`);
+        }
+        seenCases.add(id);
       }
     }
   }
@@ -395,9 +408,10 @@ export function exportWorkflow(connector, bot = null) {
   const proof = c.proof === undefined ? true : Boolean(c.proof);
   const fix = FIXES.has(c.fix) ? c.fix : "off";
   const instructions = str(c.instructions);
-  const trigger = sanitizeTrigger(c.trigger, { forTrigger: true, strict: false });
-  const ask = sanitizeAsk(c.ask);
   const graph = sanitizeGraph(c.graph, { strict: false });
+  const graphWatch = graph?.nodes?.find((n) => n.type === "trigger")?.watch;
+  const trigger = sanitizeTrigger(isRecord(c.trigger) ? c.trigger : graphWatch, { forTrigger: true, strict: false });
+  const ask = sanitizeAsk(c.ask);
   const botOut = sanitizeBot(b);
 
   return {
@@ -718,7 +732,7 @@ export function toTeamWizardDraft(portable, { policy = { usd: 5, minutes: 30 }, 
     permissionMode: firstSession?.permission || clean.permissionMode,
     worktree: Boolean(clean.worktree || sessionNodes.some((n) => n.worktree)),
     proof: Boolean(clean.proof),
-    instructions: firstSession?.instructions || clean.instructions,
+    instructions: promptNodes.length ? firstSession?.instructions || clean.instructions : "",
   };
 
   const hasNonLinearGraph = nodes.some((n) => !LINEAR_NODE_TYPES.has(n.type));

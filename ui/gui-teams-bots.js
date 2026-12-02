@@ -1007,7 +1007,7 @@ function tbWizHtml(team) {
       <div class="tb-field"><label for="tb-desc">${tbEsc(w.own)}</label><input id="tb-desc" type="text" data-tb-input="desc" value="${tbEsc(s.desc)}" placeholder="${tbEsc(w.ownPlaceholder)}" autocomplete="off"></div>
       <div class="tb-actions">${tbButton('data-tb="import"', w.importBtn, "secondary")}</div>`;
   } else if (s.step === 2) {
-    const own = !s.idea;
+    const own = !s.idea && !s.importNote;
     body = `${kicker(2)}<h1>${tbEsc(w.s2Title)}</h1><p class="tb-lede">${tbEsc(own ? w.s2AboutOwn : w.s2About)}</p>
       ${s.importNote ? `<p class="tb-import-note" role="status">${tbEsc(s.importNote)}</p>` : ""}
       <div class="tb-field"><label for="tb-name">${tbEsc(w.nameLabel)}</label><input id="tb-name" type="text" data-tb-input="name" value="${tbEsc(s.name)}" autocomplete="off"></div>
@@ -1187,7 +1187,7 @@ const TB_WIZ_ACTS = {
     if (!tbWizReady()) return;
     if (s.step === 1 && !s.idea) {
       // Nothing turns a description into steps in this build: the text itself is the one step.
-      if (s.steps.length !== 1 || s.steps[0] !== s.desc.trim()) Object.assign(s, { steps: [s.desc.trim()], name: tbNameFrom(s.desc) });
+      if (s.steps.length !== 1 || s.steps[0] !== s.desc.trim()) Object.assign(s, { steps: [s.desc.trim()], name: tbNameFrom(s.desc), limits: null, connectorConfig: null, importNote: "" });
     }
     if (s.step === 4) return tbWizCreate();
     s.step += 1;
