@@ -252,9 +252,10 @@ fn said(e: Failure) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    
+    use std::process::Stdio;
+
     fn git(dir: &Path, args: &[&str]) {
-        let ok = crate::process::command("git").args(["-c", "user.email=a@b", "-c", "user.name=a"]).args(args).current_dir(dir).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().unwrap().success();
+        let ok = crate::process::command("git").args(["-c", "user.email=a@b", "-c", "user.name=a"]).args(args).current_dir(dir).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().success();
         assert!(ok, "git {args:?}");
     }
 

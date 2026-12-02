@@ -28,13 +28,11 @@ pub struct Transcript {
     spent: Tokens,
 }
 
-/// A picture in a prompt.
 pub struct Picture {
     pub kind: &'static str,
     pub base64: String,
 }
 
-/// The tokens of a turn.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Tokens {
     pub input: u64,

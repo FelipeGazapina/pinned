@@ -60,7 +60,6 @@ pub struct Flags {
     pub settings: Vec<String>,
     pub plugins: Vec<PathBuf>,
     pub mode: Option<Mode>,
-    /// Started with `--dangerously-skip-permissions`.
     pub bypass: bool,
     pub resume: Option<String>,
     pub model: Option<String>,
@@ -77,15 +76,12 @@ pub struct Flags {
     pub prompt: Option<String>,
     pub print: bool,
     pub format: Format,
-    /// The JSON schema the answer of a headless run fits.
     pub schema: Option<String>,
-    /// The conversation is not kept.
-    pub passing: bool,
+    pub ephemeral: bool,
 }
 
 /// The flags that take every value up to the next flag.
 const LISTS: [&str; 4] = ["--mcp-config", "--allowedTools", "--disallowedTools", "--tools"];
-/// The flags with no value.
 const SWITCHES: [&str; 6] = ["--dangerously-skip-permissions", "-p", "--print", "--verbose", "--no-session-persistence", "--strict-mcp-config"];
 
 impl Flags {
@@ -111,7 +107,7 @@ impl Flags {
                 match name {
                     "--dangerously-skip-permissions" => flags.bypass = true,
                     "-p" | "--print" => flags.print = true,
-                    "--no-session-persistence" => flags.passing = true,
+                    "--no-session-persistence" => flags.ephemeral = true,
                     "--strict-mcp-config" => flags.strict_mcp = true,
                     _ => {}
                 }
@@ -227,7 +223,7 @@ mod tests {
         let flags = parse(&["-p", "Say hi", "--output-format", "stream-json", "--verbose"]);
         assert_eq!((flags.print, flags.format, flags.prompt.as_deref()), (true, Format::Stream, Some("Say hi")));
         let flags = parse(&["-p", "--no-session-persistence", "--model", "haiku", "--tools", "", "--output-format", "json", "--json-schema", "{}"]);
-        assert_eq!((flags.passing, flags.format, flags.schema.as_deref(), flags.prompt), (true, Format::Json, Some("{}"), None));
+        assert_eq!((flags.ephemeral, flags.format, flags.schema.as_deref(), flags.prompt), (true, Format::Json, Some("{}"), None));
         assert_eq!(flags.tools, Some(vec![]));
     }
 }

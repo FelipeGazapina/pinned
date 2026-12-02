@@ -10,7 +10,6 @@ use std::path::Path;
 const PICTURE_BYTES: u64 = 10 << 20;
 
 pub struct Prompt {
-    /// The line as it was typed.
     pub typed: String,
     /// The user's line in the transcript.
     pub shown: String,

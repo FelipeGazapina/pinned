@@ -33,6 +33,11 @@ impl RpcError {
     fn local(message: impl Into<String>) -> RpcError {
         RpcError { code: 0, message: message.into() }
     }
+
+    /// The agent said nothing, so it may still do what it was asked.
+    pub fn unanswered(&self) -> bool {
+        self.code == 0
+    }
 }
 
 type Waiting = Arc<Mutex<HashMap<u64, Sender<Answer>>>>;
@@ -56,7 +61,6 @@ impl Agent {
                     on(incoming);
                 }
             }
-            // Dropping the senders ends every call that still waits.
             waiting.lock().unwrap().clear();
             on(Incoming::Closed);
         });
@@ -72,12 +76,10 @@ impl Agent {
     /// Sends a request whose answer arrives as `Incoming::Response`.
     pub fn start(&self, method: &str, params: Value) -> u64 {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
-        // A failed write means the agent is gone, which `Incoming::Closed` reports.
         let _ = self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
         id
     }
 
-    /// Sends a request and waits for its answer.
     pub fn call(&self, method: &str, params: Value, wait: Duration) -> Answer {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let (done, answer) = channel();

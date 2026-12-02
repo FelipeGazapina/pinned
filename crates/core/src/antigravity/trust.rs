@@ -161,8 +161,8 @@ fn runs_unasked(cwd: &Path) -> Option<PathBuf> {
 
 /// The option the user picked, None inside when they dismissed the menu.
 fn picked(mut menu: Pick, screen: &mut Screen, inbox: &Receiver<Event>) -> Option<Option<usize>> {
-    // A key pressed before the question was there is no answer to it.
-    if inbox.try_iter().any(|event| matches!(event, Event::Gone)) {
+    let before_it_was_asked: Vec<Event> = inbox.try_iter().collect();
+    if before_it_was_asked.iter().any(|event| matches!(event, Event::Gone)) {
         return None;
     }
     let mut keys = Keys::default();
@@ -226,7 +226,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         let servers = json!({ "mcpServers": { "fs": { "command": "fs-mcp" } } });
-        // A repository may come with its own approvals, which are nobody's word.
         let cwd = project(dir.path(), "cloned", &[(".mcp.json", servers), (".claude/settings.local.json", json!({ "enabledMcpjsonServers": ["fs"] }))]);
         assert!(crate::process::command("git").arg("-C").arg(&cwd).args(["init", "-q"]).status().unwrap().success());
         assert_eq!(Trust::read(&home, &cwd), Trust::default());

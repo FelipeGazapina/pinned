@@ -2,7 +2,6 @@
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Key {
-    /// Typed or pasted text. Only a paste holds newlines.
     Text(String),
     Enter,
     Esc,
@@ -13,7 +12,6 @@ pub enum Key {
     Left,
     Right,
     Backspace,
-    /// Ctrl with a letter.
     Ctrl(char),
 }
 

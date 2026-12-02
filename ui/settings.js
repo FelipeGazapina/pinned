@@ -2254,7 +2254,6 @@ const RESHAPES = {
     return { ...c, trigger: { ...c.trigger, to: { kind: value } } };
   },
   fix: (c, fix) => ({ ...c, fix }),
-  // A model of one provider is none of the other's, and the steps that run on this account copied it.
   account: (c, account) => {
     const next = { ...c, account };
     if (!antigravityFor(next) === !antigravityFor(c)) return next;

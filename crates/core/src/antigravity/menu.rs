@@ -7,17 +7,12 @@ use super::tools::{self, Call};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-/// How a column of options is drawn: the first line of one, and what is under it.
-type Choice = (String, String);
-
-fn choices(list: &[Choice], at: usize) -> Vec<Line> {
-    let mut lines = vec![];
-    for (i, (head, about)) in list.iter().enumerate() {
+fn choices(labels: &[String], at: usize) -> Vec<Line> {
+    let line = |(i, label): (usize, &String)| {
         let (mark, color) = if i == at { ("❯", ACCENT) } else { (" ", "") };
-        lines.push(Line::of(format!(" {mark} {}. ", i + 1), color).and(head.as_str(), color));
-        lines.extend((!about.is_empty()).then(|| Line::of(format!("      {about}"), DIM)));
-    }
-    lines
+        Line::of(format!(" {mark} {}. ", i + 1), color).and(label.as_str(), color)
+    };
+    labels.iter().enumerate().map(line).collect()
 }
 
 fn stepped(at: usize, len: usize, key: &Key) -> usize {
@@ -49,13 +44,13 @@ fn boxed(text: &str, cols: usize, room: usize) -> Vec<Line> {
 /// One choice to make before a session starts, under what it is about.
 pub struct Pick {
     about: Vec<String>,
-    options: Vec<Choice>,
+    options: Vec<String>,
     at: usize,
 }
 
 impl Pick {
     pub fn new(about: Vec<String>, options: &[&str]) -> Pick {
-        Pick { about, options: options.iter().map(|head| (head.to_string(), String::new())).collect(), at: 0 }
+        Pick { about, options: options.iter().map(|label| label.to_string()).collect(), at: 0 }
     }
 
     pub fn draw(&self, cols: usize) -> Vec<Line> {
@@ -142,7 +137,7 @@ impl Permission {
         Permission { title, about, detail, question, again: Some(again), at: 0, note: None }
     }
 
-    fn choices(&self) -> Vec<Choice> {
+    fn choices(&self) -> Vec<String> {
         let noted = |i: usize, label: &str| match &self.note {
             Some(note) if self.at == i => format!("{label}, {note}"),
             _ => label.to_owned(),
@@ -153,7 +148,7 @@ impl Permission {
             Again::Tool(name) => format!("Yes, and don't ask again for {name} during this session"),
         });
         let no = noted(1 + usize::from(again.is_some()), "No");
-        [Some(noted(0, "Yes")), again, Some(no)].into_iter().flatten().map(|head| (head, String::new())).collect()
+        [Some(noted(0, "Yes")), again, Some(no)].into_iter().flatten().collect()
     }
 
     fn at_always(&self) -> bool {
@@ -202,7 +197,6 @@ impl Permission {
 
 /// Whether the plan a turn ended with is carried out.
 pub struct Plan {
-    /// What the first option turns on.
     accept: &'static str,
     at: usize,
     note: String,
@@ -217,14 +211,13 @@ pub enum Planned {
 }
 
 impl Plan {
-    /// `bypass` is whether the session may skip every permission.
     pub fn new(bypass: bool) -> Plan {
         Plan { accept: if bypass { "Yes, and bypass permissions" } else { "Yes, and auto-accept edits" }, at: 0, note: String::new() }
     }
 
     pub fn draw(&self, cols: usize) -> Vec<Line> {
         let change = if self.note.is_empty() { "Tell Antigravity what to change" } else { &self.note };
-        let list = [self.accept, "Yes, and manually approve edits", "No, keep planning", change].map(|head| (head.to_owned(), String::new()));
+        let list = [self.accept, "Yes, and manually approve edits", "No, keep planning", change].map(str::to_owned);
         let mut lines = vec![Line::of("─".repeat(cols), ACCENT), " The plan is ready.".into(), " Would you like to proceed?".into()];
         lines.extend(choices(&list, self.at));
         lines.push(Line::of(" Esc to cancel", DIM));
@@ -264,12 +257,16 @@ pub struct Questions {
     at: usize,
 }
 
+struct Choice {
+    value: String,
+    label: String,
+}
+
 struct Question {
     key: String,
     text: String,
     header: String,
-    /// Each option's value and label.
-    options: Vec<(String, String)>,
+    options: Vec<Choice>,
     multi: bool,
     picked: Vec<usize>,
     other: String,
@@ -283,10 +280,10 @@ impl Question {
     /// The answer in the words the user saw.
     fn said(&self) -> String {
         let other = self.other.trim();
-        self.picked.iter().map(|i| self.options[*i].1.as_str()).chain((!other.is_empty()).then_some(other)).collect::<Vec<_>>().join(", ")
+        self.picked.iter().map(|i| self.options[*i].label.as_str()).chain((!other.is_empty()).then_some(other)).collect::<Vec<_>>().join(", ")
     }
 
-    fn choices(&self) -> Vec<Choice> {
+    fn choices(&self) -> Vec<String> {
         let tick = |on: bool| match (self.multi, on) {
             (true, true) => "[✔] ",
             (true, false) => "[ ] ",
@@ -295,8 +292,8 @@ impl Question {
         let done = |on: bool| if !self.multi && on { " ✔" } else { "" };
         let other = if self.other.is_empty() { "Type something.".into() } else { self.other.clone() };
         let picked = |i: usize| self.picked.contains(&i);
-        let listed = self.options.iter().enumerate().map(|(i, (_, label))| format!("{}{label}{}", tick(picked(i)), done(picked(i))));
-        listed.chain([format!("{}{other}", tick(!self.other.is_empty()))]).map(|head| (head, String::new())).collect()
+        let listed = self.options.iter().enumerate().map(|(i, choice)| format!("{}{}{}", tick(picked(i)), choice.label, done(picked(i))));
+        listed.chain([format!("{}{other}", tick(!self.other.is_empty()))]).collect()
     }
 }
 
@@ -312,7 +309,7 @@ impl Questions {
                 let multi = asked["type"] == "array";
                 let options = if multi { &asked["items"]["anyOf"] } else { &asked["oneOf"] };
                 let text = asked["title"].as_str().or(asked["description"].as_str()).unwrap_or(key).to_owned();
-                let option = |o: &Value| Some((o["const"].as_str()?.to_owned(), o["title"].as_str().or(o["const"].as_str())?.to_owned()));
+                let option = |o: &Value| Some(Choice { value: o["const"].as_str()?.to_owned(), label: o["title"].as_str().or(o["const"].as_str())?.to_owned() });
                 Question {
                     key: key.clone(),
                     header: tools::header(&text),
@@ -359,7 +356,7 @@ impl Questions {
                     lines.push(Line::of(" Not every question has an answer.", DIM));
                 }
                 lines.push("Ready to submit your answers?".into());
-                lines.extend(choices(&[("Submit answers".into(), String::new()), ("Cancel".into(), String::new())], self.at));
+                lines.extend(choices(&["Submit answers".into(), "Cancel".into()], self.at));
                 "Enter to select · Esc to cancel"
             }
         };
@@ -432,7 +429,7 @@ impl Questions {
     fn form(&self) -> Value {
         let mut form = Map::new();
         for q in &self.asked {
-            let picked: Vec<&str> = q.picked.iter().map(|i| q.options[*i].0.as_str()).collect();
+            let picked: Vec<&str> = q.picked.iter().map(|i| q.options[*i].value.as_str()).collect();
             match (q.multi, picked.first()) {
                 (_, None) => {}
                 (true, _) => drop(form.insert(q.key.clone(), json!(picked))),

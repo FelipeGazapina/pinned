@@ -32,7 +32,6 @@ impl Line {
         self
     }
 
-    /// This line with `other` after it.
     pub fn then(mut self, other: Line) -> Line {
         self.0.extend(other.0);
         self
@@ -98,7 +97,6 @@ impl Screen {
     }
 
     fn write(&mut self, text: &str) {
-        // A terminal that went away ends the session through its input.
         let _ = self.out.write_all(text.as_bytes()).and_then(|()| self.out.flush());
     }
 

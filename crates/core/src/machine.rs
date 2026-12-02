@@ -390,7 +390,6 @@ impl Headless {
         ChildEnv::new(self.strip, self.env.clone())
     }
 
-    /// `-p` with `args`, in `cwd` and on the PATH `path`.
     pub fn command(&self, cwd: &Path, path: Option<&str>, args: &[&str]) -> std::process::Command {
         let mut command = self.cli.command();
         command.arg("-p").args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -2872,7 +2871,6 @@ impl Machine {
             }
             t.mode_live = args.iter().any(|a| a == "--permission-mode");
             t.effort = args.iter().position(|a| a == "--effort").and_then(|at| args.get(at + 1).cloned());
-            // An Antigravity conversation keeps its own model, which the user may have changed in it since.
             let keeps_model = t.account.provider == Provider::Antigravity && args.iter().any(|a| a == "--resume");
             if let Some(model) = t.model.clone().filter(|_| !keeps_model && !args.iter().any(|a| a == "--model")) {
                 args.extend(["--model".to_owned(), model]);
@@ -3058,7 +3056,6 @@ impl Machine {
         if program != Program::Agent {
             return Err("a sign-in tab has no conversation to move".into());
         }
-        // A thread with no conversation yet has nothing another provider would have to resume.
         let fresh = session.is_none() && !global && from.provider.spec().harness && to.provider.spec().harness;
         if to.provider != from.provider && !fresh {
             return Err(format!("account {} runs {}, which can't resume a conversation of {}", to.id, to.provider.spec().name, from.provider.spec().name));
@@ -5907,7 +5904,6 @@ impl Machine {
                 break (!passed.is_empty()).then(|| format!("it can't read {} of them", passed.len()));
             }
             let Err(e) = self.send_batch(&records) else { continue };
-            // A hub that lacks the call refuses each of them alike.
             if !crate::link::is_unknown_command(&e) || e.contains("record_tasks") {
                 break Some(e);
             }
@@ -8343,7 +8339,6 @@ fn plugin_shares(accounts: &Accounts, config: &Path, inside: bool) -> Vec<sync::
         .iter()
         .filter(|account| account.provider.spec().harness)
         .map(|account| (account.provider, accounts.home(account)))
-        // Antigravity's home is made once `agy` is there to ask who is signed in.
         .filter(|(provider, home)| *provider != Provider::Antigravity || home.is_dir())
         .map(|(_, home)| home)
         .collect();
@@ -12356,7 +12351,6 @@ pub(crate) mod tests {
     #[cfg(unix)]
     fn accounts_are_asked_for_their_sign_in_at_once_and_one_that_lacks_the_model_never() {
         let (m, dir, pinned) = antigravity_machine("antigravity-asked");
-        // Signed in only if the other Antigravity account is asked before this one has answered.
         std::fs::write(&pinned, "#!/bin/sh\n: > \"$0.asked.${PINNED_ANTIGRAVITY_HOME##*/}\"\nfor _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do\nset -- \"$0\".asked.*\n[ $# -ge 2 ] && { echo '{\"loggedIn\":true}'; exit; }\nsleep 0.1\ndone\nexit 1\n").unwrap();
         let asked = || std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("pinned.asked.")).count();
         let opus = taste::ModelRef { provider: None, model: "claude-opus-5-5".into() };

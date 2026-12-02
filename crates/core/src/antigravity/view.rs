@@ -4,7 +4,6 @@ use super::flags::Mode;
 use super::screen::{block, Line, BOLD, DIM, ERROR};
 use super::tools::{Call, Outcome};
 
-/// The lines of a result that are shown, and the characters of each.
 const RESULT_LINES: usize = 4;
 const RESULT_CHARS: usize = 400;
 

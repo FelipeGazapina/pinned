@@ -31,10 +31,9 @@ pub const ESC_WAIT: Duration = Duration::from_millis(50);
 const CONFIG_WAIT: Duration = Duration::from_secs(30);
 /// A message with no word for this long is written, so the app shows it while a long call is made.
 const QUIET: Duration = Duration::from_secs(1);
-/// How long a turn nobody prompted is silent before it counts as over, once its tokens were
-/// counted and before that.
-const WOKE_QUIET: (Duration, Duration) = (Duration::from_millis(1500), Duration::from_secs(20));
-/// How long a cancelled turn may take to end.
+/// How long a turn nobody prompted is silent before it counts as over.
+const WOKE_QUIET: Duration = Duration::from_secs(20);
+const WOKE_QUIET_ONCE_COUNTED: Duration = Duration::from_millis(1500);
 const CANCEL_WAIT: Duration = Duration::from_secs(15);
 /// When Claude Code says that it waits.
 const IDLE_NOTICE: Duration = Duration::from_secs(60);
@@ -84,7 +83,6 @@ enum Ask {
     Plan { call: Call, menu: Plan },
 }
 
-/// What the user typed, and when.
 struct Typed {
     at: Instant,
     text: String,
@@ -110,7 +108,6 @@ struct Turn {
     text: String,
     thought: String,
     heard: Instant,
-    /// The last message, all of it, and whether the next words start another one.
     last_text: String,
     said: bool,
     /// What `agy` told of an error. The model's own words when it goes on or no error is logged.
@@ -122,16 +119,13 @@ struct Turn {
     /// A call was refused, which ends `agy`'s turn, and why, which starts it again.
     refused: Option<String>,
     plan: Option<PathBuf>,
-    /// The calls that wait for the hooks or the user.
-    judged: HashSet<String>,
-    /// The user stopped it.
+    unjudged: HashSet<String>,
     stopped: Option<Instant>,
     /// Background work ended and woke the agent, so no prompt's answer will end the turn.
     woke: bool,
     /// The context was counted since the last message.
     counted: bool,
-    /// Hooks run that decide whether it goes on.
-    hooks: bool,
+    awaits_hooks: bool,
     /// A Stop hook kept it going.
     kept: bool,
     compacts: bool,
@@ -156,19 +150,18 @@ impl Turn {
             tokens: Tokens::default(),
             refused: None,
             plan: None,
-            judged: HashSet::new(),
+            unjudged: HashSet::new(),
             stopped: None,
             woke: false,
             counted: false,
-            hooks: false,
+            awaits_hooks: false,
             kept: false,
             compacts: false,
         }
     }
 
-    /// Whether `agy` takes words for it now.
     fn takes_words(&self) -> bool {
-        !self.hooks && !self.compacts && self.stopped.is_none() && self.refused.is_none()
+        !self.awaits_hooks && !self.compacts && self.stopped.is_none() && self.refused.is_none()
     }
 
     /// Adds to the message that streams in.
@@ -188,7 +181,6 @@ impl Turn {
     }
 }
 
-/// What a session is made of before it runs.
 pub struct Start {
     pub profile: Profile,
     /// Whose `projects` folder the transcript goes to.
@@ -201,7 +193,6 @@ pub struct Start {
     /// Started with `--dangerously-skip-permissions`, so the user may turn the mode back on.
     pub bypass: bool,
     pub name: Option<String>,
-    /// The conversation to go on with.
     pub resume: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -217,7 +208,6 @@ pub struct Session {
     trust: Trust,
     settings: Arc<Settings>,
     kit: Kit,
-    /// The MCP servers' names.
     servers: Vec<String>,
     /// The commands `agy` runs itself.
     own: Vec<String>,
@@ -292,8 +282,7 @@ impl Session {
                 }
                 let kept = match log.agent_session().map(|acp| (agent.call("session/resume", params(Some(&acp)), CONFIG_WAIT), acp)) {
                     Some((Ok(config), acp)) => Some((config, acp)),
-                    // An agent that did not answer may still have the conversation.
-                    Some((Err(e), _)) if e.code == 0 => return Err(e.message),
+                    Some((Err(e), _)) if e.unanswered() => return Err(e.message),
                     _ => None,
                 };
                 let (config, acp) = match kept {
@@ -313,7 +302,6 @@ impl Session {
             log.mirror();
         }
         let logged = log.agent_session().as_deref() == Some(acp.as_str());
-        // One thread runs the hooks of a conversation's course, so the app hears of it in order.
         let (hooks, jobs) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
         std::thread::spawn(move || jobs.into_iter().for_each(|job| job()));
         let mut session = Session {
@@ -366,7 +354,6 @@ impl Session {
         let effort = effort.or(kept_effort);
         for (id, value, what) in [("model", model, "model"), ("thought_level", effort, "effort level")] {
             let option = profile::option(&session.config, id);
-            // A project's effort also goes to the models that have no levels to set.
             let Some(value) = value.filter(|value| option["currentValue"] != value.as_str() && (id == "model" || !option.is_null())) else { continue };
             match session.set_option(id, &value, what) {
                 Err(why) if matches!(session.front, Front::Print(_)) => return Err(why),
@@ -448,17 +435,15 @@ impl Session {
         if silent > QUIET && turn.text.ends_with(ends) && !in_code {
             self.flush();
         }
-        let Some(turn) = self.turn.as_ref().filter(|t| !t.hooks && t.stopped.is_none() && t.judged.is_empty() && self.asks.is_empty()) else { return };
+        let Some(turn) = self.turn.as_ref().filter(|t| !t.awaits_hooks && t.stopped.is_none() && t.unjudged.is_empty() && self.asks.is_empty()) else { return };
         // agy never answers a prompt that joined a model call which then failed.
         if silent > QUIET && (turn.woke || !turn.outstanding.is_empty()) && self.broke() {
             return self.fail(None, false);
         }
-        if turn.woke && turn.calls.is_empty() && silent > if turn.counted { WOKE_QUIET.0 } else { WOKE_QUIET.1 } {
+        if turn.woke && turn.calls.is_empty() && silent > if turn.counted { WOKE_QUIET_ONCE_COUNTED } else { WOKE_QUIET } {
             self.completed();
         }
     }
-
-    // What the user types.
 
     fn key(&mut self, key: Key) {
         if let Some(ask) = self.asks.front_mut() {
@@ -538,7 +523,7 @@ impl Session {
             None => text,
         };
         let prompt = Prompt::read(text, &self.kit);
-        self.turn = Some(Turn { hooks: true, ..Turn::new() });
+        self.turn = Some(Turn { awaits_hooks: true, ..Turn::new() });
         let typed = json!({ "prompt": prompt.typed });
         self.hook("UserPromptSubmit", typed, Some(Step::Prompt(prompt)));
     }
@@ -622,7 +607,7 @@ impl Session {
             }
             "clear" => self.clear(),
             "compact" => {
-                self.turn = Some(Turn { hooks: true, compacts: true, ..Turn::new() });
+                self.turn = Some(Turn { awaits_hooks: true, compacts: true, ..Turn::new() });
                 self.hook("PreCompact", json!({ "trigger": "manual", "custom_instructions": args }), Some(Step::Compact(args.to_owned())));
                 return None;
             }
@@ -658,7 +643,6 @@ impl Session {
         None
     }
 
-    /// A new conversation in the same session.
     fn clear(&mut self) -> String {
         if let Err(why) = self.trust.admits(&self.cwd) {
             return why;
@@ -693,7 +677,7 @@ impl Session {
             return;
         }
         turn.stopped = Some(Instant::now());
-        let ends_now = turn.outstanding.is_empty() && !turn.hooks;
+        let ends_now = turn.outstanding.is_empty() && !turn.awaits_hooks;
         for ask in std::mem::take(&mut self.asks) {
             match ask {
                 Ask::Permission { id, .. } => self.agent.reply(&id, json!({ "outcome": { "outcome": "cancelled" } })),
@@ -707,13 +691,11 @@ impl Session {
         }
     }
 
-    // What `agy` says.
-
     fn update(&mut self, update: &Value) {
         let text = update["content"]["text"].as_str().unwrap_or_default();
         match update["sessionUpdate"].as_str().unwrap_or_default() {
             "agent_message_chunk" if !text.is_empty() => {
-                self.goes_on();
+                self.agent_works();
                 if !self.turn().thought.is_empty() {
                     self.flush();
                 }
@@ -725,7 +707,7 @@ impl Session {
                 turn.counted = false;
             }
             "agent_thought_chunk" if !text.is_empty() => {
-                self.goes_on();
+                self.agent_works();
                 if !self.turn().text.is_empty() {
                     self.flush();
                 }
@@ -753,8 +735,7 @@ impl Session {
         }
     }
 
-    /// The agent works, also when nobody prompted it.
-    fn goes_on(&mut self) {
+    fn agent_works(&mut self) {
         if self.turn.is_none() {
             self.turn = Some(Turn { woke: true, ..Turn::new() });
             self.hook("UserPromptSubmit", json!({ "prompt": "<task-notification>" }), None);
@@ -783,7 +764,7 @@ impl Session {
         if let Some(known) = known {
             call = known.clone();
         } else if update["sessionUpdate"] == "tool_call" {
-            self.goes_on();
+            self.agent_works();
             self.flush();
             self.called(&call, update);
         } else {
@@ -836,7 +817,7 @@ impl Session {
 
     fn leave(&mut self, runs_on: impl Fn(&Call) -> bool) {
         let Some(turn) = &mut self.turn else { return };
-        let (left, calls) = std::mem::take(&mut turn.calls).into_iter().partition(|c| c.agent.is_none() && runs_on(c) && !turn.judged.contains(&c.id));
+        let (left, calls) = std::mem::take(&mut turn.calls).into_iter().partition(|c| c.agent.is_none() && runs_on(c) && !turn.unjudged.contains(&c.id));
         turn.calls = calls;
         let left: Vec<Call> = left;
         for call in left {
@@ -868,14 +849,13 @@ impl Session {
                     return self.agent.reply(&id, json!({ "outcome": { "outcome": "cancelled" } }));
                 }
                 if self.turn.is_none() {
-                    self.goes_on();
+                    self.agent_works();
                 }
                 let turn = self.turn();
-                turn.judged.insert(call.id.clone());
+                turn.unjudged.insert(call.id.clone());
                 let turn = turn.number;
                 let input = json!({ "tool_name": call.name, "tool_input": call.input, "tool_use_id": call.id });
                 let (settings, payload, events) = (self.settings.clone(), self.payload("PreToolUse", input), self.events.clone());
-                // A hook may wait for a person, so it holds up nothing else.
                 std::thread::spawn(move || {
                     let said = settings.run("PreToolUse", &payload);
                     let _ = events.send(Event::Hooked(Some(Stage { turn, step: Step::Call { id, call } }), said));
@@ -890,7 +870,6 @@ impl Session {
         }
     }
 
-    /// `agy` answered a prompt.
     fn answered(&mut self, id: u64, result: Answer) {
         let Some(turn) = &mut self.turn else { return };
         // Words that came as a question opened are refused, and go out once it is answered.
@@ -942,8 +921,6 @@ impl Session {
         self.done.extend(view::note("Antigravity's process ended. Open the session again to go on.", ERROR));
     }
 
-    // How a turn goes on and ends.
-
     /// `agy`'s turn ended, which ends the session's unless something is left to answer.
     fn completed(&mut self) {
         self.leave(|call| call.name == "Bash");
@@ -960,7 +937,7 @@ impl Session {
         }
         self.close_turn();
         let turn = self.turn();
-        turn.hooks = true;
+        turn.awaits_hooks = true;
         let extra = json!({ "stop_hook_active": turn.kept, "last_assistant_message": turn.last_text.trim_end() });
         self.hook("Stop", extra, Some(Step::Stop));
     }
@@ -1059,8 +1036,6 @@ impl Session {
         self.take_queued();
     }
 
-    // What the hooks and the rules decide.
-
     fn payload(&self, event: &str, extra: Value) -> Value {
         let mut payload = json!({ "session_id": self.id, "transcript_path": self.log.file(), "cwd": self.cwd, "hook_event_name": event, "permission_mode": self.mode.name() });
         payload.as_object_mut().zip(extra.as_object()).map(|(payload, extra)| payload.extend(extra.clone()));
@@ -1086,7 +1061,6 @@ impl Session {
             self.done.extend(view::note(&failed, DIM));
         }
         let Some(Stage { turn, step }) = stage else { return };
-        // The user may have stopped the turn that waited, and begun another.
         let over = self.turn.as_ref().is_none_or(|t| t.number != turn);
         match step {
             Step::Tell => {
@@ -1103,13 +1077,13 @@ impl Session {
                     return self.turned_down(format!("A hook refused to compact: {reason}"));
                 }
                 self.opened();
-                self.turn().hooks = false;
+                self.turn().awaits_hooks = false;
                 self.log.user(&format!("<command-name>/compact</command-name>\n<command-args>{about}</command-args>"), &[]);
                 self.prompt(json!([{ "type": "text", "text": format!("/compact {about}").trim() }]));
             }
             Step::Stop => {
                 let stopped = self.turn().stopped.is_some();
-                self.turn().hooks = false;
+                self.turn().awaits_hooks = false;
                 if !stopped {
                     let more = said.block.into_iter().chain(said.context).chain(std::mem::take(&mut self.context)).collect::<Vec<_>>().join("\n\n");
                     if !more.is_empty() {
@@ -1133,7 +1107,7 @@ impl Session {
     }
 
     fn submit(&mut self, prompt: Prompt, said: Said) {
-        self.turn().hooks = false;
+        self.turn().awaits_hooks = false;
         if let Some(reason) = said.block {
             return self.turned_down(format!("A hook refused this prompt: {reason}"));
         }
@@ -1170,7 +1144,7 @@ impl Session {
     }
 
     fn allow(&mut self, id: &Value, call: &str) {
-        self.turn().judged.remove(call);
+        self.turn().unjudged.remove(call);
         self.agent.reply(id, json!({ "outcome": { "outcome": "selected", "optionId": "allow" } }));
     }
 
@@ -1178,13 +1152,11 @@ impl Session {
     fn refuse(&mut self, id: &Value, call: &Call, reason: String) {
         self.agent.reply(id, json!({ "outcome": { "outcome": "selected", "optionId": "deny" } }));
         let turn = self.turn();
-        turn.judged.remove(&call.id);
+        turn.unjudged.remove(&call.id);
         turn.answers.insert(call.id.clone(), Outcome { text: reason.clone(), error: true });
         let told = format!("The {} call did not run. {reason}", call.name);
         turn.refused = Some(turn.refused.take().map_or(told.clone(), |before| format!("{before}\n{told}")));
     }
-
-    // What waits for the user.
 
     fn ask(&mut self, ask: Ask) {
         self.asks.push_back(ask);
@@ -1202,7 +1174,6 @@ impl Session {
     }
 
     fn next_ask(&mut self) {
-        // What the user just said may answer the next ones too.
         while let Some(Ask::Permission { call, by_hook: false, .. }) = self.asks.front() {
             if self.settings.verdict(call, &self.cwd, self.mode, &self.remembered, Said::default()) != Verdict::Allow {
                 break;
@@ -1294,8 +1265,6 @@ impl Session {
         self.go_on("The user approved the plan. Plan mode is off. Carry the plan out now.");
     }
 
-    // The mode, the model and the effort.
-
     fn next_mode(&mut self) {
         let next = match self.mode {
             Mode::Manual | Mode::DontAsk => Mode::AcceptEdits,
@@ -1371,8 +1340,6 @@ impl Session {
         profile::option(&self.config, "thought_level")["currentValue"].as_str().map(str::to_owned)
     }
 
-    // The screen.
-
     fn draw(&mut self) {
         let effort = self.effort();
         let Front::Terminal(screen) = &mut self.front else {
@@ -1416,7 +1383,6 @@ impl Session {
     }
 }
 
-/// The branch checked out in `cwd`, if one is.
 fn branch(cwd: &Path) -> String {
     let out = crate::process::command("git").arg("-C").arg(cwd).args(["symbolic-ref", "--short", "-q", "HEAD"]).stderr(std::process::Stdio::null()).output();
     out.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()).unwrap_or_default()
@@ -1522,7 +1488,6 @@ mod tests {
             self.answers(&prompt["id"], json!({ "stopReason": "end_turn", "usage": { "inputTokens": 10, "outputTokens": 2 } }));
         }
 
-        /// `agy` wants to run `command`.
         fn asks_to_run(&mut self, id: &str, command: &str) {
             let call = json!({ "toolCallId": id, "status": "pending", "name": "run_command", "rawInput": { "CommandLine": command } });
             let mut started = call.clone();
@@ -1565,7 +1530,6 @@ mod tests {
             self.types(&format!("\x1b[200~{text}\x1b[201~\r"));
         }
 
-        /// A command that runs for as long as `status` says.
         fn serves(&mut self, kind: &str, status: &str, daemon: bool) {
             let said = json!([{ "type": "content", "content": { "type": "text", "text": "stopped" } }]);
             self.updates(json!({ "sessionUpdate": kind, "toolCallId": "t1", "status": status, "name": "run_command", "rawInput": { "CommandLine": "serve", "IsDaemon": daemon }, "content": said }));

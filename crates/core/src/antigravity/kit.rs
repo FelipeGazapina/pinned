@@ -17,7 +17,6 @@ pub struct Kit {
     pub servers: Vec<Value>,
     pub commands: Vec<Found>,
     plugins: Vec<PathBuf>,
-    /// What the model is told beyond its own system prompt, of which the skills may change.
     told: [String; 3],
     skills: String,
 }
@@ -140,7 +139,6 @@ fn instructions(home: &Path, cwd: &Path) -> String {
     let root = cwd.ancestors().find(|dir| dir.join(".git").exists()).unwrap_or(cwd);
     let mut dirs: Vec<&Path> = cwd.ancestors().take_while(|dir| dir.starts_with(root)).collect();
     dirs.push(home);
-    // What a repository says is sent to the model, so it brings along only files of its own.
     let inside = |dir: &Path| (dir != home).then(|| real(root));
     let files = dirs.iter().rev().flat_map(|dir| ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"].map(|name| (dir.join(name), inside(dir))));
     files.filter_map(|(file, inside)| Some((imported(&file, inside.as_deref(), IMPORTS)?, file))).map(|(text, file)| format!("Contents of {}:\n\n{text}", file.display())).collect::<Vec<_>>().join("\n\n")

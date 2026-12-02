@@ -312,7 +312,6 @@ function watchMenu(tab) {
       tab.mode = mode;
       tab.traits = traits;
       tab.startError = startError;
-      // A draft hides the prompt that says it.
       if (startError && tab === active && prompt.value.trim()) showComposerNote(startError, true);
       // Shift+Tab passes other modes on its way to the one picked; only where it stops counts.
       if (mode && mode !== "plan" && !tab.cycling) threadOf(tab).access = mode;

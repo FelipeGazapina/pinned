@@ -94,8 +94,7 @@ fn login(profile: &Profile, agy: &Path) -> Result<i32, String> {
 fn converse(profile: Profile, agy: &Path, flags: &Flags, here: PathBuf) -> Result<i32, String> {
     let cwd = flags.worktree.as_ref().map_or(Ok(here.clone()), |name| crate::branches::named_worktree(&here, name))?;
     let first = if flags.print { Some(asked(flags)?) } else { flags.prompt.clone() };
-    // The transcript of a run nobody goes back to leaves with it.
-    let passing = flags.passing.then(tempfile::tempdir).transpose().map_err(|e| e.to_string())?;
+    let ephemeral = flags.ephemeral.then(tempfile::tempdir).transpose().map_err(|e| e.to_string())?;
     let (events, inbox) = channel();
     let (mut front, _raw) = if flags.print {
         (Front::Print(flags.format), None)
@@ -118,7 +117,7 @@ fn converse(profile: Profile, agy: &Path, flags: &Flags, here: PathBuf) -> Resul
     let from_agent = events.clone();
     let Running { agent, child } = profile.start(agy, &cwd, move |message| drop(from_agent.send(Event::Agent(message)))).map_err(|e| e.to_string())?;
     let start = Start {
-        keeps: passing.as_ref().map_or_else(|| profile.home.clone(), |dir| dir.path().to_owned()),
+        keeps: ephemeral.as_ref().map_or_else(|| profile.home.clone(), |dir| dir.path().to_owned()),
         profile,
         cwd,
         trust,

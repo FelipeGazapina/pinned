@@ -82,7 +82,6 @@ const initials = (name) => name.split(/[\s._-]+/).filter(Boolean).slice(0, 2).ma
 const tilde = (path) => path.replace(/^(\/Users\/[^/]+|\/home\/[^/]+|\/root)(?=\/|$)/, "~");
 const accountOf = (machine, id) => machines.get(machine)?.accounts?.find((a) => a.id === id);
 const accountName = (machine, id) => accountOf(machine, id)?.name ?? id;
-/** What `tab` runs, as the app names it to the user, and the icon its account is drawn with. */
 const agentOf = (tab) => (accountOf(tab.machine, tab.view.account)?.provider === "antigravity" ? "Antigravity" : "Claude");
 const accountIcon = (account) => (account?.auth === "opencode-go" ? "opencode" : account?.provider === "antigravity" ? "antigravity" : "claude");
 /** A tab with no transcript to show as a thread: a sign-in, or a provider that is not the harness. */
@@ -815,7 +814,6 @@ async function switchAccount(tab, account) {
   refit(tab);
   try {
     await callOn(tab.machine, { cmd: "switch_account", tab: tab.view.id, account, cols: tab.term.cols, rows: tab.term.rows });
-    // A picked model names one of the account it was picked on.
     threadOf(tab).picked = null;
     await refreshTabs(tab.machine);
   } catch (e) {

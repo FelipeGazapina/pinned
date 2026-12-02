@@ -103,7 +103,6 @@ impl Settings {
         !self.deny.is_empty() || !self.ask.is_empty() || self.tools.is_some() || self.hooks.iter().any(|h| h.event == "PreToolUse")
     }
 
-    /// Lets the files under `dirs` be read without asking.
     pub fn read_freely<'a>(&mut self, dirs: impl Iterator<Item = &'a Path>) {
         self.allow.extend(dirs.map(|dir| format!("Read(/{}/**)", dir.display())));
     }
@@ -163,7 +162,6 @@ impl Settings {
             _ => Verdict::Ask,
         };
         let remembered: Vec<&Again> = remembered.iter().filter(|again| again.covers(call)).collect();
-        // A word on a whole tool was not given for what a rule singles out.
         if said.asks() || (refused(&self.ask) && !remembered.iter().any(|again| matches!(again, Again::Command(_)))) {
             return ask();
         }
@@ -197,7 +195,6 @@ impl Said {
         self.permission == Some(Verdict::Ask)
     }
 
-    /// `input` is what the call was made with.
     fn take(&mut self, answer: Value, input: &Value) {
         let output = &answer["hookSpecificOutput"];
         self.context.extend(output["additionalContext"].as_str().filter(|text| !text.is_empty()).map(str::to_owned));
@@ -260,7 +257,6 @@ impl Hook {
     }
 }
 
-/// What a program prints.
 struct Printed {
     text: Arc<Mutex<Vec<u8>>>,
     closed: Receiver<()>,
@@ -280,7 +276,6 @@ impl Printed {
         Printed { text, closed }
     }
 
-    /// All of it, once the program ended.
     fn text(self) -> String {
         let _ = self.closed.recv_timeout(DRAIN_WAIT);
         String::from_utf8_lossy(&self.text.lock().unwrap()).into_owned()

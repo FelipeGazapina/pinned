@@ -159,7 +159,6 @@ impl Profile {
         Ok(status.code().unwrap_or(1))
     }
 
-    /// Whether the profile has a login. The models of one that has none kept are read with it.
     pub fn signed_in(&self, agy: &Path) -> bool {
         let started = self.start(agy, &self.home, |_| {});
         started.is_ok_and(|Running { agent, child }| {

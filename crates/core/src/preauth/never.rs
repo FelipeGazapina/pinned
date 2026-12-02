@@ -351,10 +351,18 @@ struct Lexer<'h> {
     out: Vec<Segment>,
     next_id: usize,
     pending: Vec<Pending>,
-    /// Where a `((` opens a subshell in another.
-    subshells: HashSet<usize>,
+    not_arithmetic: HashSet<usize>,
     /// How many commands so far fetch from the network.
     fetches: usize,
+}
+
+/// Which word of `case <word> in` comes next.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Head {
+    #[default]
+    None,
+    Subject,
+    In,
 }
 
 /// The `case` commands open in a list. The `)` after a pattern of theirs closes nothing else.
@@ -362,27 +370,25 @@ struct Lexer<'h> {
 struct Cases {
     /// The depth each is at, and the word that ends it.
     open: Vec<(usize, &'static str)>,
-    /// Which word of `case <word> in` comes next, 0 outside of one.
-    head: u8,
+    head: Head,
     /// The keyword before the next word, where that may be one too.
     before: Option<String>,
 }
 
 impl Cases {
-    /// A command begins.
     fn begin(&mut self) {
-        (self.head, self.before) = (0, Some(String::new()));
+        (self.head, self.before) = (Head::None, Some(String::new()));
     }
 
     /// The next word of the command at `depth`, with its quotes, or nothing for a long one.
     fn word(&mut self, word: &str, depth: usize) {
         let before = self.before.take();
         match (self.head, word) {
-            (1, _) => self.head = 2,
-            (2, "in") => self.enter(depth, "esac"),
-            (2, "{") => self.enter(depth, "}"),
-            (2, _) => self.head = 0,
-            (_, "case") if before.is_some() => self.head = 1,
+            (Head::Subject, _) => self.head = Head::In,
+            (Head::In, "in") => self.enter(depth, "esac"),
+            (Head::In, "{") => self.enter(depth, "}"),
+            (Head::In, _) => self.head = Head::None,
+            (_, "case") if before.is_some() => self.head = Head::Subject,
             _ if before.is_some() && self.open.last().is_some_and(|open| *open == (depth, word)) => {
                 self.open.pop();
                 self.begin();
@@ -420,7 +426,7 @@ fn is_fetch(seg: &Segment) -> bool {
 
 impl<'h> Lexer<'h> {
     fn new(src: &str, home: &'h str, claude_home: Option<&'h str>, next_id: usize) -> Self {
-        Lexer { c: src.chars().collect(), i: 0, home, claude_home, out: vec![], next_id, pending: vec![], subshells: HashSet::new(), fetches: 0 }
+        Lexer { c: src.chars().collect(), i: 0, home, claude_home, out: vec![], next_id, pending: vec![], not_arithmetic: HashSet::new(), fetches: 0 }
     }
 
     /// The value of a variable the lexer knows: `HOME`, and `CLAUDE_CONFIG_DIR` when the session's
@@ -475,7 +481,7 @@ impl<'h> Lexer<'h> {
             }
             let Some(ch) = self.peek() else { break };
             match ch {
-                '\n' if cases.head == 2 => {}
+                '\n' if cases.head == Head::In => {}
                 ';' | '\n' | '&' | '|' | '(' | ')' => cases.begin(),
                 '<' | '>' => cases.before = None,
                 _ => {}
@@ -804,7 +810,7 @@ impl<'h> Lexer<'h> {
     /// runs the commands of its substitutions and no other.
     fn arithmetic(&mut self, w: &mut WordBuilder, d: usize, skip: usize, open: char, close: &str) -> bool {
         let (start, commands, heredocs) = (self.i, self.out.len(), self.pending.len());
-        if self.subshells.contains(&start) {
+        if self.not_arithmetic.contains(&start) {
             return false;
         }
         self.i += skip;
@@ -827,14 +833,13 @@ impl<'h> Lexer<'h> {
                     } else if close.starts_with(c) {
                         let inner = opened.pop();
                         let outer = opened.last().copied().filter(|outer| inner == Some(outer + 1) && self.at(1) != Some(c));
-                        self.subshells.extend(outer);
+                        self.not_arithmetic.extend(outer);
                     }
                     self.i += 1;
                 }
             }
         }
-        // What was read of it is known, so a line of many is not read once for each.
-        self.subshells.extend(opened.into_iter().chain([start]));
+        self.not_arithmetic.extend(opened.into_iter().chain([start]));
         self.i = start;
         self.out.truncate(commands);
         self.pending.truncate(heredocs);

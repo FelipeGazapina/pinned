@@ -41,7 +41,6 @@ impl Call {
         Call { id: id.to_owned(), agent, name, input }
     }
 
-    /// The path a file tool names.
     pub fn file(&self) -> Option<&str> {
         self.input["file_path"].as_str()
     }
@@ -138,7 +137,6 @@ fn todo(step: &Value) -> Value {
     json!({ "content": step["title"], "status": status, "activeForm": step["title"] })
 }
 
-/// A question of `ask_question`, or of the form `agy` asks it with.
 fn question(asked: &Value) -> Value {
     let text = asked["question"].as_str().unwrap_or_default();
     let options: Vec<Value> = items(&asked["options"]).filter_map(|o| Some(json!({ "label": o.as_str()?, "description": "" }))).collect();
@@ -161,7 +159,6 @@ pub fn header(question: &str) -> String {
     if header.is_empty() { "Question".into() } else { header }
 }
 
-/// What a finished call answered.
 pub fn outcome(update: &Value, call: &Call) -> Outcome {
     let failed = update["status"] == "failed";
     let text = items(&update["content"]).filter_map(|c| c["content"]["text"].as_str()).collect::<Vec<_>>().join("\n").replace("\r\n", "\n");
