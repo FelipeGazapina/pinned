@@ -134,7 +134,7 @@ impl Permission {
                 ("Bash command".into(), field("description"), command.clone(), proceed, Again::Command(command))
             }
             "Edit" => ("Edit file".into(), file.clone(), diff(&field("old_string"), &field("new_string")), format!("Do you want to make this edit to {file}?"), Again::Edits),
-            "Write" => ("Write file".into(), file.clone(), field("content"), format!("Do you want to make this edit to {file}?"), Again::Edits),
+            "Write" => (if call.input["append"] == true { "Append to file" } else { "Write file" }.into(), file.clone(), field("content"), format!("Do you want to make this edit to {file}?"), Again::Edits),
             "Read" => ("Read file".into(), String::new(), file, proceed, same),
             name => ("Tool use".into(), String::new(), format!("{name} {}", serde_json::to_string_pretty(&call.input).unwrap_or_default()), proceed, same),
         };

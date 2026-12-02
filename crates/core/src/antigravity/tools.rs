@@ -1,7 +1,9 @@
 //! The tools `agy`'s model calls, as the Claude Code tools the transcript, the permission rules
 //! and the hooks know.
 
+use crate::mcp::shell_quote;
 use serde_json::{json, Map, Value};
+use std::path::Path;
 
 /// A tool call under Claude Code's name for it, with that tool's input.
 #[derive(Clone, Debug, PartialEq)]
@@ -32,7 +34,10 @@ impl Call {
             None => (None, id),
         };
         let raw = if update["rawInput"].is_object() { &update["rawInput"] } else { &update["args"] };
-        let (name, input) = named(update["name"].as_str().unwrap_or("Tool"), raw, servers);
+        let (name, mut input) = named(update["name"].as_str().unwrap_or("Tool"), raw, servers);
+        if let Some(path) = input["file_path"].as_str().filter(|path| !Path::new(path).is_absolute()) {
+            input["file_path"] = json!(absolute(path, update["locations"][0]["path"].as_str()));
+        }
         Call { id: id.to_owned(), agent, name, input }
     }
 
@@ -40,6 +45,19 @@ impl Call {
     pub fn file(&self) -> Option<&str> {
         self.input["file_path"].as_str()
     }
+}
+
+/// The file `agy` reads a `file://` address as. It is in the `locations` of a call it asks about.
+fn absolute(path: &str, location: Option<&str>) -> String {
+    let location = location.filter(|at| Path::new(at).is_absolute()).map(str::to_owned);
+    let address = || reqwest::Url::parse(path).ok()?.to_file_path().ok()?.into_os_string().into_string().ok();
+    location.or_else(address).unwrap_or_else(|| path.to_owned())
+}
+
+/// `text` as one word of a command.
+fn word(text: &str) -> String {
+    let plain = !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+:@%,".contains(c));
+    if plain { text.to_owned() } else { shell_quote(text) }
 }
 
 fn named(name: &str, raw: &Value, servers: &[String]) -> (String, Value) {
@@ -53,8 +71,13 @@ fn named(name: &str, raw: &Value, servers: &[String]) -> (String, Value) {
             ("Bash".into(), input)
         }
         "run_workflow" => {
-            let script = if raw["Script"].is_string() { format!("python3 -c '{}'", text("Script")) } else { format!("python3 {}", text("ScriptPath")) };
-            let script = if text("Cwd").is_empty() { script } else { format!("cd {} && {script}", text("Cwd")) };
+            let mut script = if raw["Script"].is_string() { format!("python3 -c {}", shell_quote(text("Script"))) } else { format!("python3 {}", word(text("ScriptPath"))) };
+            if raw["Args"].as_object().is_some_and(|args| !args.is_empty()) {
+                script = format!("{script} {}", shell_quote(&raw["Args"].to_string()));
+            }
+            if !text("Cwd").is_empty() {
+                script = format!("cd {} && {script}", word(text("Cwd")));
+            }
             ("Bash".into(), json!({ "command": script, "description": text("Description") }))
         }
         "read_file" => {
@@ -67,14 +90,27 @@ fn named(name: &str, raw: &Value, servers: &[String]) -> (String, Value) {
             }
             ("Read".into(), input)
         }
-        "write_file" => ("Write".into(), json!({ "file_path": text("Path"), "content": text("Content") })),
-        "edit_file" => ("Edit".into(), json!({ "file_path": text("Path"), "old_string": text("Target"), "new_string": text("Replacement") })),
+        "write_file" => {
+            let mut input = json!({ "file_path": text("Path"), "content": text("Content") });
+            if raw["Append"] == true {
+                input["append"] = json!(true);
+            }
+            ("Write".into(), input)
+        }
+        "edit_file" => {
+            let all = |key: &str| if items(&raw["Edits"]).next().is_some() { items(&raw["Edits"]).filter_map(|edit| edit[key].as_str()).collect::<Vec<_>>().join("\n") } else { text(key).to_owned() };
+            ("Edit".into(), json!({ "file_path": text("Path"), "old_string": all("Target"), "new_string": all("Replacement") }))
+        }
         "search_web" => ("WebSearch".into(), json!({ "query": text("query") })),
         "update_steps" => ("TodoWrite".into(), json!({ "todos": items(&raw["steps"]).map(todo).collect::<Vec<_>>() })),
         "ask_question" => ("AskUserQuestion".into(), json!({ "questions": items(&raw["questions"]).map(question).collect::<Vec<_>>() })),
         "invoke_subagent" => ("Agent".into(), json!({ "description": text("Role"), "prompt": text("Prompt"), "subagent_type": text("TypeName") })),
         _ => {
-            let of = |server: &String| Some((server.len(), format!("mcp__{server}__{}", name.strip_prefix(&format!("mcp_{server}_"))?)));
+            // Claude Code and `agy` both write a server's name so in those of its tools.
+            let of = |server: &String| {
+                let server = server.replace(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')), "_");
+                Some((server.len(), format!("mcp__{server}__{}", name.strip_prefix(&format!("mcp_{server}_"))?)))
+            };
             (servers.iter().filter_map(of).max().map_or_else(|| name.to_owned(), |(_, named)| named), without_summary(raw))
         }
     }
@@ -161,7 +197,7 @@ mod tests {
     use super::*;
 
     fn call(name: &str, raw: Value) -> Call {
-        Call::of(&json!({ "toolCallId": "t1", "name": name, "rawInput": raw }), &["my".into(), "pinned".into(), "my_db".into()])
+        Call::of(&json!({ "toolCallId": "t1", "name": name, "rawInput": raw }), &["my".into(), "pinned".into(), "my_db".into(), "a.b".into(), "çé".into()])
     }
 
     #[test]
@@ -170,10 +206,21 @@ mod tests {
             (call("run_command", json!({ "CommandLine": "ls", "toolSummary": "List", "WaitMsBeforeAsync": 5 })), "Bash", json!({ "command": "ls", "description": "List" })),
             (call("run_command", json!({ "CommandLine": "npm run dev", "toolSummary": "Serve", "IsDaemon": true })), "Bash", json!({ "command": "npm run dev", "description": "Serve", "run_in_background": true })),
             (call("run_workflow", json!({ "Script": "print(1)", "Description": "Count" })), "Bash", json!({ "command": "python3 -c 'print(1)'", "description": "Count" })),
-            (call("run_workflow", json!({ "ScriptPath": "a.py", "Cwd": "/w/b" })), "Bash", json!({ "command": "cd /w/b && python3 a.py", "description": "" })),
+            (call("run_workflow", json!({ "ScriptPath": "/w/a.py", "Cwd": "/w/b" })), "Bash", json!({ "command": "cd /w/b && python3 /w/a.py", "description": "" })),
+            (
+                call("run_workflow", json!({ "ScriptPath": "/w/a b.py", "Cwd": "/w/it's", "Args": { "rm": "it's" } })),
+                "Bash",
+                json!({ "command": r#"cd '/w/it'\''s' && python3 '/w/a b.py' '{"rm":"it'\''s"}'"#, "description": "" }),
+            ),
             (call("read_file", json!({ "Path": "/w/a.rs", "StartLine": 10, "EndLine": 19 })), "Read", json!({ "file_path": "/w/a.rs", "offset": 10, "limit": 10 })),
             (call("write_file", json!({ "Path": "/w/a.rs", "Content": "x" })), "Write", json!({ "file_path": "/w/a.rs", "content": "x" })),
+            (call("write_file", json!({ "Path": "/w/a.rs", "Content": "x", "Append": true })), "Write", json!({ "file_path": "/w/a.rs", "content": "x", "append": true })),
             (call("edit_file", json!({ "Path": "/w/a.rs", "Target": "x", "Replacement": "y" })), "Edit", json!({ "file_path": "/w/a.rs", "old_string": "x", "new_string": "y" })),
+            (
+                call("edit_file", json!({ "Path": "/w/a.rs", "Edits": [{ "Target": "a", "Replacement": "b" }, { "Target": "c", "Replacement": "d" }] })),
+                "Edit",
+                json!({ "file_path": "/w/a.rs", "old_string": "a\nc", "new_string": "b\nd" }),
+            ),
             (
                 call("update_steps", json!({ "steps": [{ "title": "Read", "status": "done" }, { "title": "Fix", "status": "in_progress" }, { "title": "Ship", "status": "todo" }] })),
                 "TodoWrite",
@@ -182,11 +229,22 @@ mod tests {
             (call("invoke_subagent", json!({ "Role": "Reader", "Prompt": "Read it", "TypeName": "research" })), "Agent", json!({ "description": "Reader", "prompt": "Read it", "subagent_type": "research" })),
             (call("mcp_pinned_delegate_task", json!({ "task": "x", "toolSummary": "Delegate" })), "mcp__pinned__delegate_task", json!({ "task": "x" })),
             (call("mcp_my_db_run_query", json!({})), "mcp__my_db__run_query", json!({})),
+            (call("mcp_a_b_hello", json!({})), "mcp__a_b__hello", json!({})),
+            (call("mcp____hello", json!({})), "mcp______hello", json!({})),
             (call("manage_task", json!({ "Action": "list" })), "manage_task", json!({ "Action": "list" })),
         ];
         for (call, name, input) in rows {
             assert_eq!((call.name.as_str(), &call.input), (name, &input));
         }
+    }
+
+    #[test]
+    fn a_file_is_named_by_where_it_is() {
+        let of = |path: &str, location: Value| Call::of(&json!({ "name": "write_file", "rawInput": { "Path": path, "Content": "" }, "locations": [{ "path": location }] }), &[]).file().map(str::to_owned);
+        assert_eq!(of("file:///w/.claude/a%20b", json!("/w/.claude/a b")).as_deref(), Some("/w/.claude/a b"));
+        assert_eq!(of("file:///w/.claude/a%20b", json!("file:///w/.claude/a%20b")).as_deref(), Some("/w/.claude/a b"));
+        assert_eq!(of("file://localhost/x", json!("/localhost/x")).as_deref(), Some("/localhost/x"));
+        assert_eq!([of("/w/a%20b", json!("/w/a%20b")), of("a", Value::Null)].map(Option::unwrap), ["/w/a%20b", "a"]);
     }
 
     #[test]
