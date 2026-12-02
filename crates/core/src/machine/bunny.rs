@@ -342,17 +342,21 @@ impl Machine {
         }
         let tool = if write { "Write" } else { "Read" };
         self.guard(&ctx.owning_tab, tool, &json!({ "file_path": resolved.to_string_lossy() }))?;
-        if !ctx.global && !ctx.bypass {
+        if !ctx.bypass {
             let real_cwd = crate::repo_look::resolve(&ctx.cwd)
                 .ok_or_else(|| format!("cannot resolve session working directory `{}`", ctx.cwd.display()))?;
             let real_path = crate::repo_look::resolve(&resolved)
                 .ok_or_else(|| format!("`{raw_path}` is outside this session's working directory `{}`", ctx.cwd.display()))?;
-            let Ok(inside) = real_path.strip_prefix(&real_cwd) else {
-                return Err(format!("`{raw_path}` resolves outside this session's working directory `{}`", ctx.cwd.display()));
-            };
-            // Files such as `.git/config` and `.claude/settings.json` run commands later, and no prompt covers this write.
-            if write && inside.components().any(|part| part.as_os_str().to_string_lossy().starts_with('.')) {
-                return Err(format!("`{raw_path}` is a hidden file or sits in a hidden folder, which Bunny tools write or delete in full-access mode only"));
+            match real_path.strip_prefix(&real_cwd) {
+                // Files such as `.git/config` and `.claude/settings.json` run commands later, and no prompt covers this write.
+                Ok(inside) if write && inside.components().any(|part| part.as_os_str().to_string_lossy().starts_with('.')) => {
+                    return Err(format!("`{raw_path}` is a hidden file or sits in a hidden folder, which Bunny tools write or delete in full-access mode only"));
+                }
+                // `guard` already held the global orchestrator to its own folders.
+                Err(_) if !ctx.global => {
+                    return Err(format!("`{raw_path}` resolves outside this session's working directory `{}`", ctx.cwd.display()));
+                }
+                _ => {}
             }
         }
         Ok(resolved)
@@ -1350,6 +1354,8 @@ mod tests {
             .is_err(),
             "global orchestrator must not write outside its roots"
         );
+        let err = fetch(&global_tab, ".claude/settings.json").unwrap_err();
+        assert!(err.contains("hidden"), "{err}");
         let orch_ok = m
             .bunny(
                 Some(&global_tab),
