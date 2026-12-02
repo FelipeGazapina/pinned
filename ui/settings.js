@@ -880,6 +880,8 @@ const moveStep = (stage) => ({
     <p class="hint">Matched by name, ignoring case, within the issue's team.${subject(c) === "thread" ? " A thread has no issue until the session files one, so this applies from then on." : ""}</p>`,
 });
 
+const linearScopeIssues = ({ trigger }) => [trigger.scope?.team === null && "Name the Linear team.", trigger.scope?.project === null && "Name the Linear project."];
+
 const linearScopeFields = (c) => {
   const scope = c.trigger.scope ?? LINEAR_SCOPE();
   return `<div class="grid">
@@ -924,6 +926,7 @@ const STEPS = {
     title: "Issue changes status",
     trigger: true,
     summary: (c) => {
+      if (c.trigger.from === null || c.trigger.to === null) return "Name a status";
       const from = (c.trigger.from ?? "").trim();
       const to = (c.trigger.to ?? "").trim();
       if (from && to) return `From “${from}” to “${to}”`;
@@ -931,7 +934,13 @@ const STEPS = {
       if (from) return `Leaves “${from}”`;
       return "Any status change";
     },
-    issues: (c) => [!settings.linear && "Connect Linear under Connectors."].filter(Boolean),
+    issues: (c) =>
+      [
+        !settings.linear && "Connect Linear under Connectors.",
+        c.trigger.from === null && "Name the status the issue leaves.",
+        c.trigger.to === null && "Name the status the issue moves to.",
+        ...linearScopeIssues(c),
+      ].filter(Boolean),
     fields: (c) => `${kindHtml(c)}${connectForHtml("linear-status")}
       <div class="grid">
         <label>From ${input("trigger.from", c.trigger.from ?? "", 'list="linear-columns" placeholder="Any column"')}</label>
@@ -953,7 +962,7 @@ const STEPS = {
       if (to.kind === "user") return (to.name ?? "").trim() ? `Assigned to ${(to.name ?? "").trim()}` : "Assigned to a person";
       return "Assigned to me";
     },
-    issues: (c) => [!settings.linear && "Connect Linear under Connectors.", c.trigger.to?.kind === "user" && !(c.trigger.to.id ?? "").trim() && "Name the person."].filter(Boolean),
+    issues: (c) => [!settings.linear && "Connect Linear under Connectors.", c.trigger.to?.kind === "user" && !(c.trigger.to.id ?? "").trim() && "Name the person.", ...linearScopeIssues(c)].filter(Boolean),
     fields: (c) => `${kindHtml(c)}${connectForHtml("linear-assigned")}
       ${assignedToHtml(c)}
       ${linearScopeFields(c)}
@@ -2179,6 +2188,9 @@ function tidyAssignee(to) {
   return { kind: "me" };
 }
 
+/** Null is a name an imported file leaves out, which `STEPS` asks for before a save. */
+const tidyLinearName = (name) => (name === null ? null : trimmed(name));
+
 function tidyTrigger(trigger) {
   const { kind, label, channel, decide, apps } = trigger ?? {};
   const out = { kind };
@@ -2209,12 +2221,12 @@ function tidyTrigger(trigger) {
     };
   }
   if (kind === "linear-status" || kind === "linear-assigned") {
-    out.scope = { team: trimmed(trigger.scope?.team), project: trimmed(trigger.scope?.project) };
+    out.scope = { team: tidyLinearName(trigger.scope?.team), project: tidyLinearName(trigger.scope?.project) };
     out.by = trigger.by || "anyone";
   }
   if (kind === "linear-status") {
-    out.from = trimmed(trigger.from);
-    out.to = trimmed(trigger.to);
+    out.from = tidyLinearName(trigger.from);
+    out.to = tidyLinearName(trigger.to);
   }
   if (kind === "linear-assigned") out.to = tidyAssignee(trigger.to);
   return out;

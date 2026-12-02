@@ -166,20 +166,23 @@ test("exportWorkflow strips all connector, account, machine, repo, team, and run
   }
 });
 
-test("exportWorkflow sanitizes every trigger kind and omits invalid bot limits or dash-prefixed model", () => {
-  assert.deepEqual(exportWorkflow({ name: "M", model: "--danger", trigger: { kind: "manual" } }).model, "");
+test("exportWorkflow sanitizes every trigger kind and omits invalid bot limits", () => {
   assert.deepEqual(exportWorkflow({ name: "L", trigger: { kind: "linear-label", label: "secret" } }).trigger, { kind: "linear-label" });
   assert.deepEqual(
     exportWorkflow({ name: "S", trigger: { kind: "linear-status", from: "Todo", to: "Done", scope: { team: "ENG", project: "Core" }, by: "not-me" } }).trigger,
-    { kind: "linear-status", by: "not-me" },
+    { kind: "linear-status", from: null, to: null, scope: { team: null, project: null }, by: "not-me" },
+  );
+  assert.deepEqual(
+    exportWorkflow({ name: "S2", trigger: { kind: "linear-status", from: "", to: " Done ", scope: { team: "", project: " " }, by: "anyone" } }).trigger,
+    { kind: "linear-status", from: "", to: null, scope: { team: "", project: "" }, by: "anyone" },
   );
   assert.deepEqual(
     exportWorkflow({ name: "A", trigger: { kind: "linear-assigned", to: { kind: "user", id: "u1", name: "Ada" }, scope: { team: "ENG" }, by: "me" } }).trigger,
-    { kind: "linear-assigned", to: { kind: "me" }, by: "me" },
+    { kind: "linear-assigned", to: { kind: "user" }, scope: { team: null, project: "" }, by: "me" },
   );
   assert.deepEqual(
     exportWorkflow({ name: "A2", trigger: { kind: "linear-assigned", to: { kind: "nobody" }, by: "anyone" } }).trigger,
-    { kind: "linear-assigned", to: { kind: "nobody" }, by: "anyone" },
+    { kind: "linear-assigned", to: { kind: "nobody" }, scope: { team: "", project: "" }, by: "anyone" },
   );
   assert.deepEqual(exportWorkflow({ name: "SM", trigger: { kind: "slack-mention", channel: "#ops" } }).trigger, { kind: "slack-mention" });
   assert.deepEqual(exportWorkflow({ name: "C", trigger: { kind: "called" } }).trigger, { kind: "called" });
@@ -190,10 +193,6 @@ test("exportWorkflow sanitizes every trigger kind and omits invalid bot limits o
   assert.deepEqual(
     exportWorkflow({ name: "CR", trigger: { kind: "schedule", schedule: { kind: "cron", expr: "0 9 * * 1-5" }, tz: "UTC" } }).trigger,
     { kind: "schedule", schedule: { kind: "cron", expr: "0 9 * * 1-5" }, tz: "UTC" },
-  );
-  assert.deepEqual(
-    exportWorkflow({ name: "ONCE", trigger: { kind: "schedule", schedule: { kind: "once", at: "2026-12-01T09:00" }, tz: "UTC" } }).trigger,
-    { kind: "manual" },
   );
   assert.deepEqual(exportWorkflow({ name: "B", trigger: { kind: "manual" } }, { once: false, limits: { usd: 0, minutes: 10 } }).bot, { once: false });
   assert.deepEqual(exportWorkflow({ name: "B2", trigger: { kind: "manual" } }, { once: false, limits: { usd: 5, minutes: 0.5 } }).bot, { once: false });
@@ -233,7 +232,7 @@ test("exportWorkflow and parseWorkflowImport sanitize all 15 graph node types st
         worktree: true,
         instructions: "Run tests",
       },
-      { id: "n-page", name: "Page", position: [1150, 0], type: "page", group: "@oncall" },
+      { id: "n-page", name: "oncall", position: [1150, 0], type: "page", group: "oncall" },
       { id: "n-sp", name: "Picked", position: [1380, 0], type: "stage-picked" },
       { id: "n-rep", name: "Reply", position: [1610, 0], type: "reply", text: "On it!" },
       { id: "n-file", name: "File", position: [1840, 0], type: "file-issue", team: "ENG", label: "bug", assignee: "ada", title: "Crash", description: "Details" },
@@ -271,11 +270,11 @@ test("exportWorkflow and parseWorkflowImport sanitize all 15 graph node types st
     worktree: true,
     instructions: "Run tests",
   });
-  assert.deepEqual(byId["n-page"], { id: "n-page", name: "Page", position: [1150, 0], type: "page" });
+  assert.deepEqual(byId["n-page"], { id: "n-page", name: "Page a group", position: [1150, 0], type: "page" });
   assert.deepEqual(byId["n-file"], { id: "n-file", name: "File", position: [1840, 0], type: "file-issue", title: "Crash", description: "Details" });
   assert.deepEqual(byId["n-take"], { id: "n-take", name: "Take", position: [2070, 0], type: "take-issue" });
   assert.deepEqual(byId["n-move"], { id: "n-move", name: "Move", position: [2300, 0], type: "move-column" });
-  assert.deepEqual(byId["n-conv"], { id: "n-conv", name: "Convex", position: [2760, 0], type: "convex-data" });
+  assert.deepEqual(byId["n-conv"], { id: "n-conv", name: "Convex", position: [2760, 0], type: "convex-data", tables: [] });
   assert.deepEqual(byId["n-call"], { id: "n-call", name: "Call", position: [2990, 0], type: "call" });
 
   const reparsed = parseWorkflowImport(JSON.stringify(exported));
@@ -294,8 +293,27 @@ test("exportWorkflow and parseWorkflowImport sanitize all 15 graph node types st
   assert.equal(pById["n-take"].issue, "");
   assert.equal(pById["n-move"].column, "");
   assert.equal(pById["n-conv"].connection, "");
-  assert.equal(pById["n-conv"].tables, null);
+  assert.deepEqual(pById["n-conv"].tables, [], "a step limited to some tables never opens to all of them");
   assert.equal(pById["n-call"].workflow, "");
+});
+
+test("a workflow this app can't carry whole is refused, never exported or imported as something else", () => {
+  const graph = (...nodes) => ({ nodes: [{ id: "t", name: "T", position: [0, 0], type: "trigger", watch: { kind: "manual" } }, ...nodes], edges: [] });
+  const flow = (over) => ({ name: "Flow", trigger: { kind: "manual" }, ...over });
+  const refused = [
+    [{ trigger: { kind: "a-newer-trigger" } }, /Unsupported trigger kind "a-newer-trigger"/],
+    [{ trigger: { kind: "schedule", schedule: { kind: "once", at: "2026-12-01T09:00" }, tz: "UTC" } }, /repeating cron/],
+    [{ graph: graph({ id: "n", name: "N", position: [0, 0], type: "a-newer-step" }) }, /Unsupported graph node type "a-newer-step"/],
+    [{ permissionMode: "Plan" }, /Unsupported permission mode "Plan"/],
+    [{ graph: graph({ id: "s", name: "S", position: [0, 0], type: "session", prompt: "go", permission: "Plan" }) }, /Unsupported permission mode "Plan"/],
+    [{ model: "--danger" }, /cannot start with "-"/],
+  ];
+  for (const [over, why] of refused) {
+    assert.throws(() => exportWorkflow(flow(over)), why);
+    assert.throws(() => parseWorkflowImport({ ...exportWorkflow(flow({})), ...over }), why);
+  }
+  const all = graph({ id: "c", name: "C", position: [0, 0], type: "convex-data", connection: "dep", tables: null });
+  assert.equal(toPersonalDraft(exportWorkflow(flow({ graph: all }))).graph.nodes[1].tables, null);
 });
 
 test("parseWorkflowImport rejects malformed payloads and strips injected non-portable fields", () => {
@@ -517,6 +535,7 @@ function createFakeElement(tag = "div") {
     addEventListener(type, fn) {
       (this.listeners[type] ??= []).push(fn);
     },
+    scrollIntoView() {},
     emit(type, event = {}) {
       for (const fn of this.listeners[type] ?? []) fn(event);
     },
@@ -778,7 +797,7 @@ test("a file dropped in a browser dialog is not also attached to the open thread
   assert.equal(attached[0][0], active);
 });
 
-test("personal Workflows UI supports manual triggers, export/import controls, and opens imported draft unsaved", () => {
+test("personal Workflows UI supports manual triggers, export/import controls, and opens imported draft unsaved", async () => {
   const elements = new Map();
   const byId = (id) => {
     if (!elements.has(id)) {
@@ -791,6 +810,7 @@ test("personal Workflows UI supports manual triggers, export/import controls, an
     return elements.get(id);
   };
   const exports = [];
+  const saves = [];
   let importOpts = null;
 
   const ctx = {
@@ -804,7 +824,13 @@ test("personal Workflows UI supports manual triggers, export/import controls, an
     LOCAL: "local",
     account: { email: "test@example.test" },
     hubUp: () => true,
-    hub: { async hub() { return []; } },
+    hub: {
+      async hub(call) {
+        if (call.cmd !== "save_connector") return [];
+        saves.push(call);
+        return { ...call.connector, id: "c-saved" };
+      },
+    },
     machines: new Map([["local", { view: { online: true }, projects: [] }]]),
     load: () => null,
     save() {},
@@ -875,6 +901,43 @@ test("personal Workflows UI supports manual triggers, export/import controls, an
   ctx.__actions["export-connector"]({ closest: () => ({ dataset: { index: "0" } }) });
   assert.equal(exports.length, 2);
   assert.equal(exports[1].id, "c-manual-1");
+
+  ctx.__setSettings({ linear: { key: "set" }, slack: null, slack_bots: [], connectors: [], checked: null });
+  const saveImported = async (trigger, fill) => {
+    importOpts.onImport(parseWorkflowImport(formatWorkflowExport({ name: "Linear Flow", trigger })));
+    const { draft } = ctx.__state().view;
+    draft.repo = "github.com/acme/site";
+    const asked = [];
+    for (const [path, value] of [...fill, [null]]) {
+      saves.length = 0;
+      byId("editor-error").textContent = "";
+      await ctx.__actions["save-connector"]();
+      asked.push(saves.length ? plain(saves[0].connector.graph.nodes[0].watch) : byId("editor-error").textContent);
+      if (path) for (const type of ["input", "change"]) byId("settings-page").emit(type, { target: { dataset: { bind: path }, type: "text", value, closest: () => null } });
+    }
+    return asked;
+  };
+  assert.deepEqual(
+    await saveImported({ kind: "linear-status", from: "Todo", to: "In Dev", scope: { team: "ENG", project: "Core" }, by: "anyone" }, [
+      ["trigger.from", "Backlog"],
+      ["trigger.to", "Doing"],
+      ["trigger.scope.team", "OPS"],
+      ["trigger.scope.project", ""],
+    ]),
+    [
+      "Name the status the issue leaves.",
+      "Name the status the issue moves to.",
+      "Name the Linear team.",
+      "Name the Linear project.",
+      { kind: "linear-status", from: "Backlog", to: "Doing", scope: { team: "OPS", project: "" }, by: "anyone" },
+    ],
+  );
+  const anyStatus = { kind: "linear-status", from: "", to: "", scope: { team: "", project: "" }, by: "anyone" };
+  assert.deepEqual(await saveImported(anyStatus, []), [anyStatus]);
+  assert.deepEqual(
+    await saveImported({ kind: "linear-assigned", to: { kind: "user", id: "u1", name: "Ada" }, scope: { team: "", project: "" }, by: "anyone" }, [["trigger.to.kind", "me"]]),
+    ["Name the person.", { kind: "linear-assigned", to: { kind: "me" }, scope: { team: "", project: "" }, by: "anyone" }],
+  );
 });
 
 test("Team workspace exports bots, imports via wizard and sidebar, preserves portable config/limits, and updates Step 4", async () => {
@@ -892,6 +955,7 @@ test("Team workspace exports bots, imports via wizard and sidebar, preserves por
   let pageHtml = "";
   let importOpts = null;
   let hubDown = false;
+  let slowSave = null;
 
   const ctx = {
     console,
@@ -940,7 +1004,10 @@ test("Team workspace exports bots, imports via wizard and sidebar, preserves por
       if (op.op === "projects") return PROJECTS;
       if (op.op === "runs" || op.op === "calls") return [];
       if (op.op === "bot_workflow") return WF;
-      if (op.op === "save_bot") return { workflow: op.bot.workflow };
+      if (op.op === "save_bot") {
+        await slowSave;
+        return { workflow: op.bot.workflow };
+      }
       return null;
     },
   };
@@ -1023,6 +1090,30 @@ test("Team workspace exports bots, imports via wizard and sidebar, preserves por
   const described = frames.find((f) => f.op === "save_bot");
   assert.deepEqual(described.bot.limits, { usd: 5, minutes: 30 }, "a typed description drops the imported limits");
   assert.equal(described.connector.model, "opus");
+
+  ctx.openTeamBotNew();
+  await flush();
+  await clickTb("import");
+  importOpts.onImport(exportWorkflow({ name: "Back And On", model: "sonnet", trigger: { kind: "manual" }, instructions: "Check the docs" }));
+  pageListeners.input({ target: { value: "Edited step", dataset: { tbInput: "step", i: "0" } } });
+  await clickTb("prev");
+  assert.match(pageHtml, /Step 1 of 4/);
+  await clickTb("next");
+  assert.match(pageHtml, /Step 2 of 4/);
+  assert.match(pageHtml, /Edited step/, "Back and Continue keep the import and its edits");
+
+  await clickTb("next");
+  await clickTb("next");
+  let answer;
+  slowSave = new Promise((resolve) => (answer = resolve));
+  await clickTb("next");
+  importFromSidebar();
+  importOpts.onImport(exportWorkflow({ name: "While Saving", trigger: { kind: "manual" }, instructions: "Check the docs" }));
+  answer();
+  slowSave = null;
+  await flush();
+  assert.match(pageHtml, /Step 2 of 4/);
+  assert.match(pageHtml, /While Saving/, "the first bot's answer leaves the import on the page");
 
   hubDown = true;
   ctx.document.body.dataset.page = "";
@@ -1203,6 +1294,11 @@ test("a team import takes its steps in the order they run and keeps a session's 
     "step nothing leads to": [["t", "tests"]],
   };
   for (const [shape, edges] of Object.entries(notOneLine)) assert.equal(draft([deploy, tests], edges).hasNonLinearGraph, true, shape);
+
+  const talk = { id: "talk", name: "talk", position: [0, 0], type: "talk", prompt: "Look first" };
+  const bypass = { ...session("later", "Deploy", "Deploy rules"), model: "sonnet", permission: "bypassPermissions" };
+  const opensWithTalk = draft([talk, bypass], [["t", "talk"], ["talk", "later"]]).connectorConfig;
+  assert.deepEqual([opensWithTalk.model, opensWithTalk.permissionMode, opensWithTalk.instructions], ["", "auto", ""], "a later step's setup never opens the session");
 
   const noPrompt = draft([session("s", "", "Check the changelog")], [["t", "s"]]);
   assert.deepEqual(noPrompt.steps, ["Check the changelog"]);

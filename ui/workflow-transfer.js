@@ -8,7 +8,7 @@ const EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const PERMISSIONS = new Set(["manual", "acceptEdits", "auto", "dontAsk", "bypassPermissions", "plan"]);
 const FIXES = new Set(["off", "ask", "auto"]);
 const BY_VALUES = new Set(["anyone", "me", "not-me"]);
-const ASSIGNEE_KINDS = new Set(["anyone", "me", "nobody"]);
+const ASSIGNEE_KINDS = new Set(["anyone", "me", "nobody", "user"]);
 const TRIGGER_KINDS = new Set([
   "manual",
   "called",
@@ -55,14 +55,22 @@ export function workflowFileName(name) {
   return slug ? `${slug}.workflow.json` : "workflow.json";
 }
 
-function sanitizeModel(raw, { strict = false } = {}) {
+function sanitizeModel(raw) {
   const model = str(raw).trim();
-  if (model.startsWith("-")) {
-    if (strict) throw new Error('Model name cannot start with "-".');
-    return "";
-  }
+  if (model.startsWith("-")) throw new Error('Model name cannot start with "-".');
   return model;
 }
+
+/** A mode this app does not know is refused, since any mode put in its place could allow more. */
+function sanitizePermission(raw, unset) {
+  if (raw === undefined || raw === null || raw === "") return unset;
+  if (!PERMISSIONS.has(raw)) throw new Error(`Unsupported permission mode "${String(raw)}".`);
+  return raw;
+}
+
+/** A Linear name never goes in a file. Null says the workflow had one, so an import asks for it, and "" is any. */
+const linearName = (v) => (v === null || str(v).trim() ? null : "");
+const linearScope = (scope) => ({ team: linearName(scope?.team), project: linearName(scope?.project) });
 
 function sanitizeDecide(raw) {
   if (!isRecord(raw)) return null;
@@ -98,16 +106,10 @@ function sanitizeAsk(raw) {
   };
 }
 
-function sanitizeTrigger(raw, { strict = false } = {}) {
-  if (!isRecord(raw)) {
-    if (strict) throw new Error("Trigger must be an object.");
-    return { kind: "manual" };
-  }
+function sanitizeTrigger(raw) {
+  if (!isRecord(raw)) throw new Error("Trigger must be an object.");
   const kind = raw.kind;
-  if (typeof kind !== "string" || !TRIGGER_KINDS.has(kind)) {
-    if (strict) throw new Error(`Unsupported trigger kind "${String(kind ?? "")}".`);
-    return { kind: "manual" };
-  }
+  if (!TRIGGER_KINDS.has(kind)) throw new Error(`Unsupported trigger kind "${String(kind ?? "")}".`);
   switch (kind) {
     case "manual":
       return { kind: "manual" };
@@ -118,20 +120,17 @@ function sanitizeTrigger(raw, { strict = false } = {}) {
       const isCron = isRecord(sched) && sched.kind === "cron";
       const expr = isCron ? str(sched.expr).trim() : "";
       const tz = str(raw.tz).trim();
-      if (!isCron || !expr) {
-        if (strict) throw new Error("Scheduled workflows must use a repeating cron expression.");
-        return { kind: "manual" };
-      }
-      if (strict && !tz) throw new Error("Scheduled workflows must include a timezone.");
+      if (!isCron || !expr) throw new Error("Scheduled workflows must use a repeating cron expression.");
+      if (!tz) throw new Error("Scheduled workflows must include a timezone.");
       return { kind: "schedule", schedule: { kind: "cron", expr }, tz };
     }
     case "linear-label":
       return { kind: "linear-label" };
     case "linear-status":
-      return { kind: "linear-status", by: BY_VALUES.has(raw.by) ? raw.by : "anyone" };
+      return { kind: "linear-status", from: linearName(raw.from), to: linearName(raw.to), scope: linearScope(raw.scope), by: BY_VALUES.has(raw.by) ? raw.by : "anyone" };
     case "linear-assigned": {
       const toKind = ASSIGNEE_KINDS.has(raw.to?.kind) ? raw.to.kind : "me";
-      return { kind: "linear-assigned", to: { kind: toKind }, by: BY_VALUES.has(raw.by) ? raw.by : "anyone" };
+      return { kind: "linear-assigned", to: { kind: toKind }, scope: linearScope(raw.scope), by: BY_VALUES.has(raw.by) ? raw.by : "anyone" };
     }
     case "slack-mention":
       return { kind: "slack-mention" };
@@ -141,8 +140,6 @@ function sanitizeTrigger(raw, { strict = false } = {}) {
     }
     case "observability":
       return { kind: "observability", source: { kind: "posthog" } };
-    default:
-      return { kind: "manual" };
   }
 }
 
@@ -178,21 +175,12 @@ function sanitizePosition(raw) {
   return [0, 0];
 }
 
-function sanitizeNode(raw, { strict = false } = {}) {
-  if (!isRecord(raw)) {
-    if (strict) throw new Error("Each graph node must be an object.");
-    return null;
-  }
+function sanitizeNode(raw) {
+  if (!isRecord(raw)) throw new Error("Each graph node must be an object.");
   const id = str(raw.id).trim();
-  if (!id) {
-    if (strict) throw new Error("Every graph node must have a non-empty id.");
-    return null;
-  }
+  if (!id) throw new Error("Every graph node must have a non-empty id.");
   const type = raw.type ?? raw.kind;
-  if (typeof type !== "string" || !NODE_TYPES.has(type)) {
-    if (strict) throw new Error(`Unsupported graph node type "${String(type ?? "")}".`);
-    return null;
-  }
+  if (!NODE_TYPES.has(type)) throw new Error(`Unsupported graph node type "${String(type ?? "")}".`);
   const groupName = str(raw.group_name).trim();
   const base = {
     id,
@@ -256,14 +244,15 @@ function sanitizeNode(raw, { strict = false } = {}) {
         ...base,
         type: "session",
         prompt: str(raw.prompt),
-        model: sanitizeModel(raw.model, { strict }),
+        model: sanitizeModel(raw.model),
         effort: EFFORTS.has(raw.effort) ? raw.effort : "",
-        permission: PERMISSIONS.has(raw.permission) ? raw.permission : "",
+        permission: sanitizePermission(raw.permission, ""),
         worktree: Boolean(raw.worktree),
         instructions: str(raw.instructions),
       };
     case "page":
-      return { ...base, type: "page" };
+      // The hub names a Page step after its Slack group (`lay_decide` in migrate.rs).
+      return { ...base, name: "Page a group", type: "page" };
     case "stage-picked":
       return { ...base, type: "stage-picked" };
     case "reply":
@@ -277,97 +266,64 @@ function sanitizeNode(raw, { strict = false } = {}) {
     case "proof":
       return { ...base, type: "proof" };
     case "convex-data":
-      return { ...base, type: "convex-data" };
+      // An empty list keeps a step that was limited to some tables from reading them all.
+      return { ...base, type: "convex-data", tables: Array.isArray(raw.tables) ? [] : null };
     case "call":
       return { ...base, type: "call" };
     case "stop":
       return { ...base, type: "stop" };
-    default:
-      return null;
   }
 }
 
-function sanitizeGraph(raw, { strict = false } = {}) {
+function sanitizeGraph(raw) {
   if (raw === undefined || raw === null) return null;
   if (!isRecord(raw) || !Array.isArray(raw.nodes) || !Array.isArray(raw.edges)) {
-    if (strict) throw new Error("Workflow graph must contain nodes and edges arrays.");
-    return null;
+    throw new Error("Workflow graph must contain nodes and edges arrays.");
   }
-  const nodes = [];
+  const nodes = raw.nodes.map(sanitizeNode);
   const byId = new Map();
-  let triggerCount = 0;
-  let triggerId = null;
-
-  for (const rawNode of raw.nodes) {
-    const node = sanitizeNode(rawNode, { strict });
-    if (!node) continue;
-    if (byId.has(node.id)) {
-      if (strict) throw new Error(`Duplicate node id "${node.id}".`);
-      continue;
-    }
+  for (const node of nodes) {
+    if (byId.has(node.id)) throw new Error(`Duplicate node id "${node.id}".`);
     byId.set(node.id, node);
-    nodes.push(node);
-    if (node.type === "trigger") {
-      triggerCount += 1;
-      triggerId = node.id;
-    }
+  }
+  const triggers = nodes.filter((n) => n.type === "trigger");
+  if (triggers.length !== 1) {
+    throw new Error(triggers.length === 0 ? "Workflow graph must contain a trigger node." : "Workflow graph must contain only one trigger node.");
   }
 
-  if (strict) {
-    if (triggerCount !== 1) {
-      throw new Error(triggerCount === 0 ? "Workflow graph must contain a trigger node." : "Workflow graph must contain only one trigger node.");
-    }
-  }
-
-  const edges = [];
-  for (const rawEdge of raw.edges) {
+  const edges = raw.edges.map((rawEdge) => {
     if (!isRecord(rawEdge) || typeof rawEdge.from !== "string" || typeof rawEdge.port !== "string" || typeof rawEdge.to !== "string") {
-      if (strict) throw new Error("Each graph edge must have string from, port, and to fields.");
-      continue;
+      throw new Error("Each graph edge must have string from, port, and to fields.");
     }
     const edge = { from: rawEdge.from.trim(), port: rawEdge.port.trim(), to: rawEdge.to.trim() };
-    if (!edge.from || !edge.port || !edge.to) {
-      if (strict) throw new Error("Graph edges cannot have empty from, port, or to fields.");
-      continue;
-    }
-    if (!byId.has(edge.from)) {
-      if (strict) throw new Error(`Graph edge references unknown source node "${edge.from}".`);
-      continue;
-    }
-    if (!byId.has(edge.to)) {
-      if (strict) throw new Error(`Graph edge references unknown target node "${edge.to}".`);
-      continue;
-    }
-    if (triggerId && edge.to === triggerId) {
-      if (strict) throw new Error("Nothing may connect into the trigger node.");
-      continue;
-    }
-    edges.push(edge);
-  }
+    if (!edge.from || !edge.port || !edge.to) throw new Error("Graph edges cannot have empty from, port, or to fields.");
+    if (!byId.has(edge.from)) throw new Error(`Graph edge references unknown source node "${edge.from}".`);
+    if (!byId.has(edge.to)) throw new Error(`Graph edge references unknown target node "${edge.to}".`);
+    if (edge.to === triggers[0].id) throw new Error("Nothing may connect into the trigger node.");
+    return edge;
+  });
 
-  if (strict) {
-    for (const node of nodes) {
-      if (node.type !== "switch") continue;
-      if (node.classify) {
-        const target = byId.get(node.classify);
-        if (!target || target.type !== "classify") {
-          throw new Error(`Switch node "${node.name || node.id}" must reference an existing classify node.`);
-        }
-        const hasQuestion = target.questions.some((q) => q.name && q.name === node.question);
-        if (!hasQuestion) {
-          throw new Error(`Switch node "${node.name || node.id}" must reference a question on classify node "${target.name || target.id}".`);
-        }
+  for (const node of nodes) {
+    if (node.type !== "switch") continue;
+    if (node.classify) {
+      const target = byId.get(node.classify);
+      if (!target || target.type !== "classify") {
+        throw new Error(`Switch node "${node.name || node.id}" must reference an existing classify node.`);
       }
-      const seenCases = new Set();
-      for (const { id } of node.cases) {
-        if (!id || id === "out") {
-          throw new Error(`Switch node "${node.name || node.id}" needs a case port name other than "out".`);
-        }
-        if (seenCases.has(id)) {
-          throw new Error(`Switch node "${node.name || node.id}" repeats case port "${id}".`);
-        }
-        seenCases.add(id);
+      const hasQuestion = target.questions.some((q) => q.name && q.name === node.question);
+      if (!hasQuestion) {
+        throw new Error(`Switch node "${node.name || node.id}" must reference a question on classify node "${target.name || target.id}".`);
       }
+    }
+    const seenCases = new Set();
+    for (const { id } of node.cases) {
+      if (!id || id === "out") {
+        throw new Error(`Switch node "${node.name || node.id}" needs a case port name other than "out".`);
+      }
+      if (seenCases.has(id)) {
+        throw new Error(`Switch node "${node.name || node.id}" repeats case port "${id}".`);
+      }
+      seenCases.add(id);
     }
   }
 
@@ -393,39 +349,32 @@ function sanitizeBot(raw) {
   };
 }
 
-export function exportWorkflow(connector, bot = null) {
-  const c = isRecord(connector) ? connector : {};
-  const b = isRecord(bot) ? bot : null;
-  const name = (str(c.name).trim() || str(b?.name).trim());
-  const model = sanitizeModel(c.model, { strict: false });
-  const effort = EFFORTS.has(c.effort) ? c.effort : "high";
-  const permissionMode = PERMISSIONS.has(c.permissionMode) ? c.permissionMode : "auto";
-  const worktree = Boolean(c.worktree);
-  const proof = c.proof === undefined ? true : Boolean(c.proof);
-  const fix = FIXES.has(c.fix) ? c.fix : "off";
-  const instructions = str(c.instructions);
-  const graph = sanitizeGraph(c.graph, { strict: false });
-  const graphWatch = graph && c.graph.nodes.find((n) => (n?.type ?? n?.kind) === "trigger")?.watch;
-  const trigger = sanitizeTrigger(isRecord(c.trigger) ? c.trigger : graphWatch);
-  const ask = sanitizeAsk(c.ask);
-  const botOut = sanitizeBot(b);
-
+/** The portable workflow in `raw`, a stored workflow or a file. Throws on what it can't carry, so nothing is dropped in silence. */
+function portable(raw, name, trigger, bot) {
+  const ask = sanitizeAsk(raw.ask);
+  const graph = sanitizeGraph(raw.graph);
+  const botOut = sanitizeBot(bot);
   return {
     kind: WORKFLOW_EXPORT_KIND,
     version: WORKFLOW_EXPORT_VERSION,
     name,
-    model,
-    effort,
-    permissionMode,
-    worktree,
-    proof,
-    fix,
-    instructions,
-    trigger,
+    model: sanitizeModel(raw.model),
+    effort: EFFORTS.has(raw.effort) ? raw.effort : "high",
+    permissionMode: sanitizePermission(raw.permissionMode, "auto"),
+    worktree: Boolean(raw.worktree),
+    proof: raw.proof === undefined ? true : Boolean(raw.proof),
+    fix: FIXES.has(raw.fix) ? raw.fix : "off",
+    instructions: str(raw.instructions),
+    trigger: sanitizeTrigger(trigger),
     ...(ask ? { ask } : {}),
     ...(graph ? { graph } : {}),
     ...(botOut ? { bot: botOut } : {}),
   };
+}
+
+export function exportWorkflow(connector, bot = null) {
+  const watch = connector.graph?.nodes?.find((n) => (n?.type ?? n?.kind) === "trigger")?.watch;
+  return portable(connector, str(connector.name).trim() || str(bot?.name).trim(), connector.trigger ?? watch, bot);
 }
 
 /** The file's text. It is read back first, so a file that an import would refuse is never written. */
@@ -463,34 +412,7 @@ export function parseWorkflowImport(input) {
   if (!name) {
     throw new Error("Workflow must have a non-empty name.");
   }
-  const model = sanitizeModel(raw.model, { strict: true });
-  const effort = EFFORTS.has(raw.effort) ? raw.effort : "high";
-  const permissionMode = PERMISSIONS.has(raw.permissionMode) ? raw.permissionMode : "auto";
-  const worktree = Boolean(raw.worktree);
-  const proof = raw.proof === undefined ? true : Boolean(raw.proof);
-  const fix = FIXES.has(raw.fix) ? raw.fix : "off";
-  const instructions = str(raw.instructions);
-  const trigger = sanitizeTrigger(raw.trigger, { strict: true });
-  const ask = sanitizeAsk(raw.ask);
-  const graph = raw.graph !== undefined && raw.graph !== null ? sanitizeGraph(raw.graph, { strict: true }) : null;
-  const botOut = sanitizeBot(raw.bot);
-
-  return {
-    kind: WORKFLOW_EXPORT_KIND,
-    version: WORKFLOW_EXPORT_VERSION,
-    name,
-    model,
-    effort,
-    permissionMode,
-    worktree,
-    proof,
-    fix,
-    instructions,
-    trigger,
-    ...(ask ? { ask } : {}),
-    ...(graph ? { graph } : {}),
-    ...(botOut ? { bot: botOut } : {}),
-  };
+  return portable(raw, name, raw.trigger, raw.bot);
 }
 
 function expandTrigger(trigger) {
@@ -505,9 +427,14 @@ function expandTrigger(trigger) {
     case "linear-label":
       return { kind: "linear-label", label: "" };
     case "linear-status":
-      return { kind: "linear-status", from: "", to: "", scope: { team: "", project: "" }, by: clean.by };
+      return { kind: "linear-status", from: clean.from, to: clean.to, scope: { ...clean.scope }, by: clean.by };
     case "linear-assigned":
-      return { kind: "linear-assigned", to: { kind: clean.to.kind }, scope: { team: "", project: "" }, by: clean.by };
+      return {
+        kind: "linear-assigned",
+        to: clean.to.kind === "user" ? { kind: "user", id: "", name: "" } : { kind: clean.to.kind },
+        scope: { ...clean.scope },
+        by: clean.by,
+      };
     case "slack-mention":
       return { kind: "slack-mention", channel: "" };
     case "slack-message":
@@ -608,7 +535,7 @@ function expandNode(node, triggerWatch) {
     case "proof":
       return { ...base, type: "proof" };
     case "convex-data":
-      return { ...base, type: "convex-data", connection: "", tables: null };
+      return { ...base, type: "convex-data", connection: "", tables: node.tables };
     case "call":
       return { ...base, type: "call", workflow: "" };
     case "stop":
@@ -702,8 +629,9 @@ export function toTeamWizardDraft(portable, { policy = { usd: 5, minutes: 30 }, 
   const clean = parseWorkflowImport(portable);
   const line = clean.graph ? singleLine(clean.graph) : [];
   const nodes = line ?? clean.graph.nodes;
-  const sessionNodes = nodes.filter((n) => n.type === "session");
-  const firstSession = sessionNodes[0] ?? null;
+  // The run's session opens with the setup of the first step that speaks to it, and a talk step has none of its own.
+  const opener = nodes.find((n) => n.type === "session" || n.type === "talk");
+  const firstSession = opener?.type === "session" ? opener : null;
   const instructions = firstSession?.instructions || clean.instructions;
   const promptNodes = nodes.filter((n) => (n.type === "session" || n.type === "talk") && str(n.prompt).trim());
   const promptSource = promptNodes.length ? promptNodes.map((n) => n.prompt).join("\n") : instructions;
@@ -740,7 +668,7 @@ export function toTeamWizardDraft(portable, { policy = { usd: 5, minutes: 30 }, 
     model: firstSession?.model || clean.model,
     effort: firstSession?.effort || clean.effort,
     permissionMode: firstSession?.permission || clean.permissionMode,
-    worktree: Boolean(clean.worktree || sessionNodes.some((n) => n.worktree)),
+    worktree: Boolean(clean.worktree || nodes.some((n) => n.worktree)),
     proof: Boolean(clean.proof),
     instructions: promptNodes.length ? instructions : "",
   };

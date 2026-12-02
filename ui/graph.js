@@ -438,8 +438,11 @@ export function switchProblem(graph, node) {
   return null;
 }
 
+/** A Linear name a trigger matches. Null stays: an import sets it on a name its file leaves out, and the editor asks for it. */
+const linearNameOf = (name) => (name === null ? null : typeof name === "string" ? name : "");
+
 function scopeOf(scope) {
-  return { team: scope?.team ?? "", project: scope?.project ?? "" };
+  return { team: linearNameOf(scope?.team), project: linearNameOf(scope?.project) };
 }
 
 /** An assignee the hub's `Assignee` reads. A leftover id on Anyone, Me or Nobody is dropped. */
@@ -459,7 +462,7 @@ export function watchOf(trigger) {
   if (kind === "manual") return { kind };
   if (kind === "schedule") return { kind, schedule: { kind: "cron", expr: trigger.schedule?.expr ?? "" }, tz: trigger.tz ?? "" };
   if (kind === "linear-label") return { kind, label: trigger.label ?? "" };
-  if (kind === "linear-status") return { kind, from: trigger.from ?? "", to: typeof trigger.to === "string" ? trigger.to : "", scope: scopeOf(trigger.scope), by: trigger.by || "anyone" };
+  if (kind === "linear-status") return { kind, from: linearNameOf(trigger.from), to: linearNameOf(trigger.to), scope: scopeOf(trigger.scope), by: trigger.by || "anyone" };
   if (kind === "linear-assigned") return { kind, to: assigneeOf(trigger.to), scope: scopeOf(trigger.scope), by: trigger.by || "anyone" };
   if (kind === "slack-message") return { kind, channel: trigger.channel ?? "", ...(trigger.apps ? { apps: true } : {}) };
   if (kind === "slack-mention") return { kind, channel: trigger.channel ?? "" };
@@ -473,7 +476,7 @@ export function triggerFromWatch(watch) {
   if (kind === "manual") return { kind };
   if (kind === "schedule") return { kind, schedule: { kind: "cron", expr: watch.schedule?.expr ?? "" }, tz: watch.tz ?? "" };
   if (kind === "linear-label") return { kind, label: watch.label ?? "" };
-  if (kind === "linear-status") return { kind, from: watch.from ?? "", to: watch.to ?? "", scope: scopeOf(watch.scope), by: watch.by || "anyone" };
+  if (kind === "linear-status") return { kind, from: linearNameOf(watch.from), to: linearNameOf(watch.to), scope: scopeOf(watch.scope), by: watch.by || "anyone" };
   if (kind === "linear-assigned") return { kind, to: assigneeOf(watch.to), scope: scopeOf(watch.scope), by: watch.by || "anyone" };
   if (kind === "slack-message") return { kind, channel: watch.channel ?? "", ...(watch.apps ? { apps: true } : {}) };
   if (kind === "slack-mention") return { kind, channel: watch.channel ?? "" };

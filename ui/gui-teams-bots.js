@@ -967,7 +967,7 @@ function tbNameFrom(text) {
 }
 const tbWizReady = () => {
   const s = tbWiz;
-  if (s.step === 1) return !!s.idea || !!s.desc.trim();
+  if (s.step === 1) return !!s.idea || !!s.desc.trim() || !!s.connectorConfig;
   if (s.step === 2) return s.steps.some((x) => x.trim()) && !!s.name.trim() && tbTriggerOk(s);
   if (s.step === 4) return !s.data?.projects.length || !!s.project;
   return true;
@@ -1139,9 +1139,9 @@ async function tbWizCreate() {
   s.error = "";
   tbWizDraw();
   try {
-    if (!s.newId) s.newId = tbNewId();
+    const id = (s.newId ||= tbNewId());
     const save = tbSavePayload({
-      id: s.newId,
+      id,
       name,
       steps,
       repo: project?.repo ?? "",
@@ -1152,12 +1152,11 @@ async function tbWizCreate() {
       config: s.connectorConfig,
     });
     const reply = await tbCall(save);
-    s.workflow = String(reply?.workflow ?? "");
-    if (!s.workflow) throw "the hub did not name the saved bot";
-    s.saved = { ...save.bot, workflow: s.workflow };
-    s.step = 5;
-    s.on = false;
+    const workflow = String(reply?.workflow ?? "");
+    if (!workflow) throw "the hub did not name the saved bot";
     tbListsChanged();
+    // An import or a new wizard may hold another bot by now, which this answer is not about.
+    if (s.newId === id) Object.assign(s, { workflow, saved: { ...save.bot, workflow }, step: 5, on: false });
   } catch (e) {
     s.error = TB_TEXT.wiz.saveFailed(tbErrorText(e));
   }
@@ -1183,7 +1182,7 @@ const TB_WIZ_ACTS = {
   next() {
     const s = tbWiz;
     if (!tbWizReady()) return;
-    if (s.step === 1 && !s.idea) {
+    if (s.step === 1 && s.desc.trim()) {
       // Nothing turns a description into steps in this build: the text itself is the one step.
       if (s.steps.length !== 1 || s.steps[0] !== s.desc.trim()) Object.assign(s, { steps: [s.desc.trim()], name: tbNameFrom(s.desc) });
       Object.assign(s, { limits: null, connectorConfig: null, importNote: "" });
