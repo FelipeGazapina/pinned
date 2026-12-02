@@ -923,7 +923,6 @@ function showGroup() {
 // ---- Create a bot -------------------------------------------------------------------------------
 
 const tbWiz = {};
-let tbPendingImport = null;
 function tbWizReset() {
   Object.assign(tbWiz, {
     step: 1,
@@ -935,6 +934,8 @@ function tbWizReset() {
     limits: null,
     connectorConfig: null,
     importNote: "",
+    /** An import accepted before the wizard's data came, applied when it does. */
+    imported: null,
     trigger: "manual",
     label: "",
     channel: "",
@@ -1072,11 +1073,13 @@ function tbApplyImported(parsed) {
   });
   const notes = ["Imported basic workflow settings. Choose the trigger details, who to call, and project for this team."];
   if (draft.triggerAdjusted) notes.push("Trigger switched to manual because team bots support manual, Linear label, and Slack mention triggers.");
-  if (draft.hasNonLinearGraph) notes.push("Only basic steps and portable settings were carried into this team bot.");
+  if (draft.hasNonLinearGraph) notes.push("Only basic steps and portable settings were carried into this team bot. Check the steps and their order.");
   Object.assign(tbWiz, {
     step: 2,
     idea: null,
     desc: "",
+    // The wizard may still hold the bot it has just made: a kept id would save the import over it.
+    newId: "",
     name: draft.name,
     steps: draft.steps,
     trigger: draft.trigger,
@@ -1096,13 +1099,10 @@ function openTeamBotImport() {
   openWorkflowImportDialog({
     target: "team",
     onImport(parsed) {
-      if (tbShown() === "team-bot-new" && tbWiz.data) {
-        tbApplyImported(parsed);
-        return;
-      }
-      tbPendingImport = parsed;
       if (tbShown() !== "team-bot-new") openTeamBotNew();
-      else tbWizLoad();
+      if (tbWiz.data) return tbApplyImported(parsed);
+      tbWiz.imported = parsed;
+      if (tbWiz.loadError) tbWizLoad();
     },
   });
 }
@@ -1116,14 +1116,12 @@ async function tbWizLoad() {
     const list = (v) => (Array.isArray(v) ? v : []);
     tbWiz.data = { members: list(members), groups: list(groups), projects: list(projects) };
     if (!tbWiz.project && tbWiz.data.projects.length === 1) tbWiz.project = tbWiz.data.projects[0].key;
-    if (tbPendingImport) {
-      const imported = tbPendingImport;
-      tbPendingImport = null;
-      tbApplyImported(imported);
+    if (tbWiz.imported) {
+      tbApplyImported(tbWiz.imported);
+      tbWiz.imported = null;
       return;
     }
   } catch (e) {
-    tbPendingImport = null;
     tbWiz.loadError = tbErrorText(e);
   }
   tbWizDraw();
@@ -1187,7 +1185,8 @@ const TB_WIZ_ACTS = {
     if (!tbWizReady()) return;
     if (s.step === 1 && !s.idea) {
       // Nothing turns a description into steps in this build: the text itself is the one step.
-      if (s.steps.length !== 1 || s.steps[0] !== s.desc.trim()) Object.assign(s, { steps: [s.desc.trim()], name: tbNameFrom(s.desc), limits: null, connectorConfig: null, importNote: "" });
+      if (s.steps.length !== 1 || s.steps[0] !== s.desc.trim()) Object.assign(s, { steps: [s.desc.trim()], name: tbNameFrom(s.desc) });
+      Object.assign(s, { limits: null, connectorConfig: null, importNote: "" });
     }
     if (s.step === 4) return tbWizCreate();
     s.step += 1;

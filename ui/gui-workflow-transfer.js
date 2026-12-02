@@ -41,23 +41,28 @@ function wfTransferWatchDialog() {
   wfTransferObserver.observe(shellDialog, { childList: true });
 }
 
-function downloadWorkflowExport(connector, bot = null) {
+async function downloadWorkflowExport(connector, bot = null) {
   const api = wfTransferApi();
   if (!api) return;
-  const json = api.formatWorkflowExport(connector, bot);
-  const fileName = api.workflowFileName(connector?.name || bot?.name || "");
-  const blob = new Blob([json], { type: "application/json" });
-  if (typeof TAURI !== "undefined" && TAURI && typeof saveCapture === "function") {
-    return saveCapture(fileName, blob, "Workflow");
+  try {
+    const json = api.formatWorkflowExport(connector, bot);
+    const fileName = api.workflowFileName(connector?.name || bot?.name || "");
+    const blob = new Blob([json], { type: "application/json" });
+    if (typeof TAURI !== "undefined" && TAURI && typeof saveCapture === "function") {
+      await saveCapture(fileName, blob, "Workflow");
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = fileName;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (err) {
+    flash(`Couldn't export: ${err?.message ?? err}`);
   }
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = fileName;
-  document.body.append(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function wfTransferTriggerSummary(trigger) {
@@ -136,32 +141,32 @@ function wfTransferRender() {
   if (confirm) confirm.disabled = !s.parsed || s.reading;
 }
 
-async function wfTransferLoadFile(file) {
-  const s = wfTransferState;
-  const api = wfTransferApi();
-  if (!s || !file || !api) return;
-  if (file.size > api.MAX_WORKFLOW_FILE_BYTES) {
-    s.parsed = null;
-    s.error = "Workflow file is too large (limit 1 MB).";
-    wfTransferRender();
-    return;
-  }
+/** Shows the file `open` answers in the dialog `s`, unless a later file or typing overtook it. */
+async function wfTransferLoadFile(s, open) {
   const req = ++s.request;
   s.reading = true;
   s.error = "";
   wfTransferRender();
+  let text = "";
+  let file = null;
+  let error = "";
   try {
-    const text = await file.text();
-    if (s.closed || wfTransferState !== s || req !== s.request) return;
+    file = await open();
+    if (file.size > wfTransferApi()?.MAX_WORKFLOW_FILE_BYTES) error = "Workflow file is too large (limit 1 MB).";
+    else text = await file.text();
+  } catch (err) {
+    error = typeof err === "string" ? err : "Could not read that file. Paste the JSON below instead.";
+  }
+  if (req !== s.request) return;
+  s.reading = false;
+  if (error) {
+    s.parsed = null;
+    s.error = error;
+  } else {
     s.json = text;
     s.fileName = file.name || "workflow.json";
     wfTransferValidate(s);
-  } catch {
-    if (s.closed || wfTransferState !== s || req !== s.request) return;
-    s.parsed = null;
-    s.error = "Could not read that file. Paste the JSON below instead.";
   }
-  s.reading = false;
   wfTransferRender();
 }
 
@@ -187,16 +192,7 @@ function wfTransferBindTauriDrop(s, body) {
       zone.classList.toggle("over", over && payload?.type !== "drop" && payload?.type !== "leave");
       if (payload?.type !== "drop" || !over || !payload?.paths?.length) return;
       const path = payload.paths[0];
-      try {
-        const bytes = await invoke("read_dropped", { path });
-        const name = String(path).split(/[\\/]/).pop() || "workflow.json";
-        await wfTransferLoadFile(new File([bytes], name, { type: "application/json" }));
-      } catch (err) {
-        if (s.closed || wfTransferState !== s) return;
-        s.parsed = null;
-        s.error = String(err?.message ?? err ?? "Could not read dropped file.");
-        wfTransferRender();
-      }
+      await wfTransferLoadFile(s, async () => new File([await invoke("read_dropped", { path })], String(path).split(/[\\/]/).pop(), { type: "application/json" }));
     }),
   ).then((unlisten) => {
     if (typeof unlisten !== "function") return;
@@ -250,10 +246,12 @@ function openWorkflowImportDialog({ target = "personal", onImport } = {}) {
     if (!e.target?.matches?.('input[type="file"]')) return;
     const file = e.target.files?.[0];
     e.target.value = "";
-    if (file) wfTransferLoadFile(file);
+    if (file) wfTransferLoadFile(s, () => file);
   });
   body.addEventListener("input", (e) => {
     if (e.target?.id !== "wf-import-json") return;
+    s.request += 1;
+    s.reading = false;
     s.json = e.target.value;
     s.fileName = null;
     wfTransferValidate(s);
@@ -282,7 +280,7 @@ function openWorkflowImportDialog({ target = "personal", onImport } = {}) {
     e.preventDefault();
     setOver(false);
     const file = e.dataTransfer?.files?.[0];
-    if (file) wfTransferLoadFile(file);
+    if (file) wfTransferLoadFile(s, () => file);
   });
   foot.addEventListener("click", (e) => {
     const btn = e.target.closest?.("button");

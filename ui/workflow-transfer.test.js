@@ -255,7 +255,7 @@ test("exportWorkflow and parseWorkflowImport sanitize all 15 graph node types st
   const exported = exportWorkflow({ name: "All Nodes", trigger: { kind: "slack-mention", channel: "#secret" }, graph: fullGraph });
   const byId = Object.fromEntries(exported.graph.nodes.map((n) => [n.id, n]));
 
-  assert.deepEqual(byId["n-trig"], { id: "n-trig", name: "Start", position: [0, 1], type: "trigger", watch: { kind: "slack-mention" } });
+  assert.deepEqual(byId["n-trig"], { id: "n-trig", name: "Start", position: [0, 1], type: "trigger" });
   assert.equal(byId["n-cls"].group_name, "Triage");
   assert.deepEqual(byId["n-cls"].gate, { kind: "decide", unsureBelow: 0.55, pageAt: 0.9 });
   assert.deepEqual(byId["n-cls"].fallback, { kind: "existing", port: "bug" });
@@ -283,6 +283,7 @@ test("exportWorkflow and parseWorkflowImport sanitize all 15 graph node types st
 
   const personal = toPersonalDraft(reparsed);
   const pById = Object.fromEntries(personal.graph.nodes.map((n) => [n.id, n]));
+  assert.deepEqual(pById["n-trig"].watch, { kind: "slack-mention", channel: "" });
   assert.equal(pById["n-sess"].folder, "");
   assert.equal(pById["n-sess"].repo, "");
   assert.equal(pById["n-sess"].account, "");
@@ -646,6 +647,9 @@ test("openWorkflowImportDialog validates live, supports file/paste/Tauri drop, c
     shellDialog,
     showDialog(html) {
       shellDialog.innerHTML = html;
+      body.listeners = {};
+      foot.listeners = {};
+      area.value = "";
     },
     closeDialog() {
       closedCount += 1;
@@ -710,6 +714,43 @@ test("openWorkflowImportDialog validates live, supports file/paste/Tauri drop, c
   assert.equal(imported.length, 1);
   assert.equal(imported[0].name, "Dropped Bot");
   assert.deepEqual(imported[0].bot, { once: true, limits: { usd: 8, minutes: 25 } });
+
+  const named = (name) => formatWorkflowExport({ name, trigger: { kind: "manual" } });
+  const slowFile = (name) => {
+    let finish;
+    const text = new Promise((resolve) => (finish = () => resolve(named(name))));
+    return { file: { name: `${name}.json`, size: 10, text: () => text }, finish };
+  };
+  const choose = (file) => body.emit("change", { target: { matches: () => true, files: [file], value: "" } });
+
+  ctx.openWorkflowImportDialog({ target: "team", onImport: (parsed) => imported.push(parsed) });
+  const beforeBig = slowFile("Before big");
+  choose(beforeBig.file);
+  choose({ name: "big.json", size: MAX_WORKFLOW_FILE_BYTES + 1, text: async () => "" });
+  await flush();
+  beforeBig.finish();
+  await flush();
+  assert.match(errEl.innerHTML, /too large/, "a slow earlier file does not replace the refused one");
+  assert.equal(importBtn.disabled, true);
+  assert.equal(chooseBtn.disabled, false);
+
+  const beforeTyping = slowFile("Before typing");
+  choose(beforeTyping.file);
+  area.value = named("Typed");
+  body.emit("input", { target: area });
+  assert.equal(importBtn.disabled, false);
+  beforeTyping.finish();
+  await flush();
+  assert.match(previewSlot.innerHTML, /Typed/, "a slow earlier file does not replace what was typed");
+
+  let dropped;
+  ctx.invoke = () => new Promise((resolve) => (dropped = resolve));
+  const drop = dropCallback({ payload: { type: "drop", position: { x: 10, y: 10 }, paths: ["/tmp/late.json"] } });
+  ctx.openWorkflowImportDialog({ target: "team", onImport: (parsed) => imported.push(parsed) });
+  dropped(new TextEncoder().encode(named("Late drop")));
+  await drop;
+  assert.equal(area.value, "", "a drop on a closed dialog does not land in the next one");
+  assert.equal(importBtn.disabled, true);
 });
 
 test("a file dropped in a browser dialog is not also attached to the open thread", () => {
@@ -850,6 +891,7 @@ test("Team workspace exports bots, imports via wizard and sidebar, preserves por
   const docListeners = {};
   let pageHtml = "";
   let importOpts = null;
+  let hubDown = false;
 
   const ctx = {
     console,
@@ -891,6 +933,7 @@ test("Team workspace exports bots, imports via wizard and sidebar, preserves por
     teamsCurrent: () => TEAM,
     teamCall: async (op) => {
       frames.push(plain(op));
+      if (hubDown) throw new Error("the hub is down");
       if (op.op === "bots") return [BOT];
       if (op.op === "members") return [ANA];
       if (op.op === "groups") return [];
@@ -956,8 +999,45 @@ test("Team workspace exports bots, imports via wizard and sidebar, preserves por
   assert.equal(saved.connector.proof, true);
   assert.equal(saved.connector.instructions, "Deploy carefully.");
 
+  assert.match(pageHtml, /Deploy Bot/);
+  const importFromSidebar = () => {
+    for (const fn of docListeners.click ?? []) {
+      fn({ target: { closest: (sel) => (sel === "#team-nav [data-tc-nav]" ? { dataset: { tcNav: "team-bot-import" } } : null) } });
+    }
+  };
+  importFromSidebar();
+  importOpts.onImport(exportWorkflow({ name: "Second Bot", trigger: { kind: "manual" }, instructions: "Check the docs" }, { limits: { usd: 9, minutes: 45 } }));
+  for (const _ of [2, 3, 4]) await clickTb("next");
+  const saves = frames.filter((f) => f.op === "save_bot");
+  assert.deepEqual(saves.map((f) => f.bot.name), ["Deploy Bot", "Second Bot"]);
+  assert.notEqual(saves[1].bot.workflow, saves[0].bot.workflow, "the second import does not save over the first bot");
+
   ctx.openTeamBotNew();
   await flush();
+  await clickTb("import");
+  importOpts.onImport(exportWorkflow({ name: "Strict", model: "sonnet", trigger: { kind: "manual" }, instructions: "Check the docs" }, { limits: { usd: 9, minutes: 45 } }));
+  await clickTb("prev");
+  pageListeners.input({ target: { value: "Check the docs", dataset: { tbInput: "desc" } } });
+  frames.length = 0;
+  for (const _ of [1, 2, 3, 4]) await clickTb("next");
+  const described = frames.find((f) => f.op === "save_bot");
+  assert.deepEqual(described.bot.limits, { usd: 5, minutes: 30 }, "a typed description drops the imported limits");
+  assert.equal(described.connector.model, "opus");
+
+  hubDown = true;
+  ctx.document.body.dataset.page = "";
+  importFromSidebar();
+  importOpts.onImport(exportWorkflow({ name: "Kept Import", trigger: { kind: "manual" }, instructions: "Check the docs" }));
+  await flush();
+  assert.match(pageHtml, /data-tb="reload"/);
+  hubDown = false;
+  await clickTb("reload");
+  assert.match(pageHtml, /Step 2 of 4/);
+  assert.match(pageHtml, /Kept Import/, "an import outlives a failed load");
+
+  ctx.openTeamBotNew();
+  await flush();
+  assert.match(pageHtml, /Step 1 of 4/);
   assert.match(pageHtml, /data-tb="import"/);
   await clickTb("import");
   assert.equal(importOpts.target, "team");
@@ -1053,4 +1133,78 @@ test("review edge cases: graph trigger fallback, switch case port validation, an
   const wiz = toTeamWizardDraft(instructionsOnly);
   assert.deepEqual(wiz.steps, ["Check tests", "Verify types"]);
   assert.equal(wiz.connectorConfig.instructions, "");
+});
+
+test("an export that an import would refuse is not written, and the person sees why", async () => {
+  assert.throws(() => formatWorkflowExport({ name: "  ", trigger: { kind: "manual" } }), /non-empty name/);
+  const sized = (length) => formatWorkflowExport({ name: "Long", trigger: { kind: "manual" }, instructions: "x".repeat(length) });
+  const room = MAX_WORKFLOW_FILE_BYTES - sized(0).length;
+  assert.equal(parseWorkflowImport(sized(room)).instructions.length, room);
+  assert.throws(() => sized(room + 1), /too large/);
+
+  const notes = [];
+  const ctx = { PinnedWorkflowTransfer: transfer, Blob, TAURI: {}, saveCapture: async () => { throw "disk full"; }, flash: (text) => notes.push(text) };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(guiTransferSrc, ctx);
+  await ctx.downloadWorkflowExport({ name: "", trigger: { kind: "manual" } });
+  await ctx.downloadWorkflowExport({ name: "Flow", trigger: { kind: "manual" } });
+  assert.deepEqual(notes, ["Couldn't export: Workflow must have a non-empty name.", "Couldn't export: disk full"]);
+});
+
+test("an imported file has one trigger, and its choice ports match its edges", () => {
+  const file = exportWorkflow({
+    name: "Sorter",
+    trigger: { kind: "manual" },
+    graph: {
+      nodes: [
+        { id: "t", name: "T", position: [0, 0], type: "trigger", watch: { kind: "manual" } },
+        { id: "c", name: "C", position: [0, 0], type: "classify", model: "m", instructions: "", branchOn: "kind", questions: [{ name: "kind", ask: "?", choices: [{ id: " bug ", label: "Bug" }] }] },
+        { id: "s", name: "S", position: [0, 0], type: "switch", classify: "c", question: "kind", cases: [{ id: " bug ", equals: "bug" }] },
+        { id: "x", name: "X", position: [0, 0], type: "stop" },
+      ],
+      edges: [
+        { from: "t", port: "out", to: "c" },
+        { from: "c", port: " bug ", to: "s" },
+        { from: "s", port: " bug ", to: "x" },
+      ],
+    },
+  });
+  file.graph.nodes[0].watch = { kind: "schedule", schedule: { kind: "cron", expr: "0 9 * * *" }, tz: "UTC" };
+  const { trigger, graph } = toPersonalDraft(file);
+  assert.deepEqual(trigger, { kind: "manual" });
+  assert.deepEqual(graph.nodes[0].watch, { kind: "manual" });
+  assert.equal(graph.nodes[1].questions[0].choices[0].id, "bug");
+  assert.equal(graph.nodes[2].cases[0].id, "bug");
+  assert.deepEqual(graph.edges.map((e) => e.port), ["out", "bug", "bug"]);
+});
+
+test("a team import takes its steps in the order they run and keeps a session's instructions", () => {
+  const session = (id, prompt, instructions = "") => ({ id, name: id, position: [0, 0], type: "session", prompt, instructions });
+  const draft = (sessions, edges) =>
+    toTeamWizardDraft(
+      exportWorkflow({
+        name: "Ship",
+        trigger: { kind: "manual" },
+        graph: { nodes: [{ id: "t", name: "T", position: [0, 0], type: "trigger", watch: { kind: "manual" } }, ...sessions], edges: edges.map(([from, to, port = "out"]) => ({ from, port, to })) },
+      }),
+    );
+  const deploy = session("deploy", "Deploy", "Deploy rules");
+  const tests = session("tests", "1. Run tests\n3.11 is the minimum supported version", "Test rules");
+
+  const line = draft([deploy, tests], [["tests", "deploy"], ["t", "tests"]]);
+  assert.deepEqual(line.steps, ["Run tests", "3.11 is the minimum supported version", "Deploy"]);
+  assert.equal(line.connectorConfig.instructions, "Test rules");
+  assert.equal(line.hasNonLinearGraph, false);
+
+  const notOneLine = {
+    branch: [["t", "deploy"], ["t", "tests"]],
+    "error path": [["t", "tests"], ["tests", "deploy", "error"]],
+    loop: [["t", "tests"], ["tests", "deploy"], ["deploy", "tests"]],
+    "step nothing leads to": [["t", "tests"]],
+  };
+  for (const [shape, edges] of Object.entries(notOneLine)) assert.equal(draft([deploy, tests], edges).hasNonLinearGraph, true, shape);
+
+  const noPrompt = draft([session("s", "", "Check the changelog")], [["t", "s"]]);
+  assert.deepEqual(noPrompt.steps, ["Check the changelog"]);
+  assert.equal(noPrompt.connectorConfig.instructions, "");
 });

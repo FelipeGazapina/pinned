@@ -98,7 +98,7 @@ function sanitizeAsk(raw) {
   };
 }
 
-function sanitizeTrigger(raw, { forTrigger = true, strict = false } = {}) {
+function sanitizeTrigger(raw, { strict = false } = {}) {
   if (!isRecord(raw)) {
     if (strict) throw new Error("Trigger must be an object.");
     return { kind: "manual" };
@@ -136,12 +136,8 @@ function sanitizeTrigger(raw, { forTrigger = true, strict = false } = {}) {
     case "slack-mention":
       return { kind: "slack-mention" };
     case "slack-message": {
-      const decide = forTrigger ? sanitizeDecide(raw.decide) : null;
-      return {
-        kind: "slack-message",
-        ...(raw.apps ? { apps: true } : {}),
-        ...(forTrigger && decide ? { decide } : {}),
-      };
+      const decide = sanitizeDecide(raw.decide);
+      return { kind: "slack-message", ...(raw.apps ? { apps: true } : {}), ...(decide ? { decide } : {}) };
     }
     case "observability":
       return { kind: "observability", source: { kind: "posthog" } };
@@ -206,7 +202,8 @@ function sanitizeNode(raw, { strict = false } = {}) {
   };
   switch (type) {
     case "trigger":
-      return { ...base, type: "trigger", watch: sanitizeTrigger(raw.watch, { forTrigger: false, strict }) };
+      // What it watches is the file's own `trigger`, so a file can never name two.
+      return { ...base, type: "trigger" };
     case "classify": {
       const questions = Array.isArray(raw.questions)
         ? raw.questions.filter(isRecord).map((q) => ({
@@ -214,7 +211,7 @@ function sanitizeNode(raw, { strict = false } = {}) {
             ask: str(q.ask),
             choices: Array.isArray(q.choices)
               ? q.choices.filter(isRecord).map((ch) => {
-                  const choiceId = str(ch.id?.id ?? ch.id ?? ch.label);
+                  const choiceId = str(ch.id?.id ?? ch.id ?? ch.label).trim();
                   return {
                     id: choiceId,
                     label: str(ch.label ?? choiceId),
@@ -240,7 +237,7 @@ function sanitizeNode(raw, { strict = false } = {}) {
     case "switch": {
       const cases = Array.isArray(raw.cases)
         ? raw.cases.filter(isRecord).map((item) => ({
-            id: str(item.id),
+            id: str(item.id).trim(),
             equals: str(item.equals),
           }))
         : [];
@@ -362,8 +359,7 @@ function sanitizeGraph(raw, { strict = false } = {}) {
         }
       }
       const seenCases = new Set();
-      for (const item of node.cases) {
-        const id = str(item.id).trim();
+      for (const { id } of node.cases) {
         if (!id || id === "out") {
           throw new Error(`Switch node "${node.name || node.id}" needs a case port name other than "out".`);
         }
@@ -409,8 +405,8 @@ export function exportWorkflow(connector, bot = null) {
   const fix = FIXES.has(c.fix) ? c.fix : "off";
   const instructions = str(c.instructions);
   const graph = sanitizeGraph(c.graph, { strict: false });
-  const graphWatch = graph?.nodes?.find((n) => n.type === "trigger")?.watch;
-  const trigger = sanitizeTrigger(isRecord(c.trigger) ? c.trigger : graphWatch, { forTrigger: true, strict: false });
+  const graphWatch = graph && c.graph.nodes.find((n) => (n?.type ?? n?.kind) === "trigger")?.watch;
+  const trigger = sanitizeTrigger(isRecord(c.trigger) ? c.trigger : graphWatch);
   const ask = sanitizeAsk(c.ask);
   const botOut = sanitizeBot(b);
 
@@ -432,8 +428,11 @@ export function exportWorkflow(connector, bot = null) {
   };
 }
 
+/** The file's text. It is read back first, so a file that an import would refuse is never written. */
 export function formatWorkflowExport(connector, bot = null) {
-  return `${JSON.stringify(exportWorkflow(connector, bot), null, 2)}\n`;
+  const json = `${JSON.stringify(exportWorkflow(connector, bot), null, 2)}\n`;
+  parseWorkflowImport(json);
+  return json;
 }
 
 export function parseWorkflowImport(input) {
@@ -471,7 +470,7 @@ export function parseWorkflowImport(input) {
   const proof = raw.proof === undefined ? true : Boolean(raw.proof);
   const fix = FIXES.has(raw.fix) ? raw.fix : "off";
   const instructions = str(raw.instructions);
-  const trigger = sanitizeTrigger(raw.trigger, { forTrigger: true, strict: true });
+  const trigger = sanitizeTrigger(raw.trigger, { strict: true });
   const ask = sanitizeAsk(raw.ask);
   const graph = raw.graph !== undefined && raw.graph !== null ? sanitizeGraph(raw.graph, { strict: true }) : null;
   const botOut = sanitizeBot(raw.bot);
@@ -495,7 +494,7 @@ export function parseWorkflowImport(input) {
 }
 
 function expandTrigger(trigger) {
-  const clean = sanitizeTrigger(trigger, { forTrigger: true, strict: false });
+  const clean = sanitizeTrigger(trigger);
   switch (clean.kind) {
     case "manual":
       return { kind: "manual" };
@@ -686,15 +685,28 @@ const LINEAR_NODE_TYPES = new Set(["trigger", "session", "talk"]);
 function extractSteps(promptText) {
   return str(promptText)
     .split(/\r?\n/)
-    .map((line) => line.replace(/^\s*(?:\d+[.)]|[-*])\s*/, "").trim())
+    .map((line) => line.replace(/^\s*(?:\d+[.)]|[-*])(?:\s+|$)/, "").trim())
     .filter(Boolean);
+}
+
+/** The nodes in the order they run when one line joins them all, or null when the graph branches, loops or leaves one out. */
+function singleLine({ nodes, edges }) {
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const next = new Map(edges.filter((e) => e.port === "out").map((e) => [e.from, byId.get(e.to)]));
+  const line = new Set();
+  for (let node = nodes.find((n) => n.type === "trigger"); node && !line.has(node); node = next.get(node.id)) line.add(node);
+  return line.size === nodes.length && edges.length === nodes.length - 1 ? [...line] : null;
 }
 
 export function toTeamWizardDraft(portable, { policy = { usd: 5, minutes: 30 }, ceilingTimes = 4, isOwner = false } = {}) {
   const clean = parseWorkflowImport(portable);
-  const nodes = clean.graph?.nodes ?? [];
+  const line = clean.graph ? singleLine(clean.graph) : [];
+  const nodes = line ?? clean.graph.nodes;
+  const sessionNodes = nodes.filter((n) => n.type === "session");
+  const firstSession = sessionNodes[0] ?? null;
+  const instructions = firstSession?.instructions || clean.instructions;
   const promptNodes = nodes.filter((n) => (n.type === "session" || n.type === "talk") && str(n.prompt).trim());
-  const promptSource = promptNodes.length ? promptNodes.map((n) => n.prompt).join("\n") : clean.instructions;
+  const promptSource = promptNodes.length ? promptNodes.map((n) => n.prompt).join("\n") : instructions;
   const extracted = extractSteps(promptSource);
   const steps = extracted.length ? extracted : [""];
 
@@ -724,18 +736,16 @@ export function toTeamWizardDraft(portable, { policy = { usd: 5, minutes: 30 }, 
     };
   }
 
-  const sessionNodes = nodes.filter((n) => n.type === "session");
-  const firstSession = sessionNodes[0] ?? null;
   const connectorConfig = {
     model: firstSession?.model || clean.model,
     effort: firstSession?.effort || clean.effort,
     permissionMode: firstSession?.permission || clean.permissionMode,
     worktree: Boolean(clean.worktree || sessionNodes.some((n) => n.worktree)),
     proof: Boolean(clean.proof),
-    instructions: promptNodes.length ? firstSession?.instructions || clean.instructions : "",
+    instructions: promptNodes.length ? instructions : "",
   };
 
-  const hasNonLinearGraph = nodes.some((n) => !LINEAR_NODE_TYPES.has(n.type));
+  const hasNonLinearGraph = !line || nodes.some((n) => !LINEAR_NODE_TYPES.has(n.type));
 
   return {
     name: clean.name,
