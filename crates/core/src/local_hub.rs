@@ -155,6 +155,7 @@ pub fn signed_out(connectors: &Connectors, message: Message) -> SignedOut {
         Message::Agent(_)
         | Message::Compacting { .. }
         | Message::Team { .. }
+        | Message::Bunny { .. }
         | Message::Remind { .. }
         | Message::ListReminders
         | Message::CancelReminder { .. }
@@ -358,6 +359,25 @@ impl LocalHub<'_> {
                     machine.tabs().into_iter().find(|view| view.id == id)
                 };
                 done(self.connectors.convex(&http, &listed, &tab, repo.as_deref(), &find, ask).await)
+            }
+            HubCall::ConnectBunny { zone, region, key, pull_url } => {
+                done(self.connectors.connect_bunny(&zone, region, &key, pull_url.as_deref()).await)
+            }
+            HubCall::UpdateBunny { zone, pull_url, make_default } => {
+                done(self.connectors.update_bunny(&zone, pull_url.as_deref(), make_default))
+            }
+            HubCall::DisconnectBunny { zone } => done(self.connectors.disconnect_bunny(&zone)),
+            HubCall::Bunny { tab, task: _, ask } => {
+                let listed = self.machine.listed_id();
+                let machine = self.machine;
+                let (here, named) = (listed.clone(), self.place_as.to_owned());
+                let find = move |on: &str, id: &str| {
+                    if !on.is_empty() && on != "local" && on != named && on != here {
+                        return None;
+                    }
+                    machine.tabs().into_iter().find(|view| view.id == id)
+                };
+                done(self.connectors.bunny_ask(&listed, &tab, &find, ask).await)
             }
             HubCall::ConnectUpstash { .. }
             | HubCall::DisconnectUpstash

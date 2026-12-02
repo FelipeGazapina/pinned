@@ -228,6 +228,8 @@ fn project(store: &super::Store, storage: &dyn Storage, fires: Vec<Fire>) -> (BT
         posthog_projects: _,
         // Nor does the ElevenLabs key.
         elevenlabs: _,
+        // Nor do Bunny Storage zones and keys.
+        bunny: _,
         upstash,
         box_claude_tokens,
         boxes,
@@ -372,6 +374,7 @@ fn assemble(existing: Option<&super::Store>, items: &BTreeMap<Item, Version>, pr
             // PostHog stays out of a copy, so what was handed back cannot hold it.
             posthog: existing.posthog.clone(),
             posthog_projects: existing.posthog_projects.clone(),
+            bunny: existing.bunny.clone(),
             ..super::Store::default()
         },
         None => super::Store::default(),
@@ -841,13 +844,16 @@ mod tests {
         let (connectors, dir) = seeded("back");
         let web = crate::posthog::Account { host: "https://us.posthog.com".into(), project: "12345".into(), project_name: "Web".into(), key_hint: "…k3y9".into() };
         let mobile = crate::posthog::Account { project: "678".into(), project_name: "Mobile".into(), ..web.clone() };
+        let media = crate::bunny::Zone { id: "media-zone".into(), region: crate::bunny::Region::Ny, pull_url: Some("https://cdn.example.com".into()), key_hint: "…b1b2".into() };
         {
             let mut store = connectors.store.lock().unwrap();
             store.posthog = Some(web.clone());
             store.posthog_projects = vec![web, mobile];
+            store.bunny = vec![media];
         }
         let (items, mut progress, _) = connectors.copy_parts();
         assert!(!items.keys().any(|item| item.as_str().contains("posthog")), "PostHog does not travel");
+        assert!(!items.keys().any(|item| item.as_str().contains("bunny")), "Bunny Storage does not travel");
         let item = Item::workflow("c1");
         let current = items.get(&item).unwrap().clone();
         let mut renamed = current.clone();
@@ -872,6 +878,7 @@ mod tests {
         assert_eq!(store["slack_bots"][0]["id"], "U2");
         assert_eq!(store["posthog"]["project"], "12345", "the hub keeps its PostHog projects");
         assert_eq!(store["posthog_projects"][1]["project"], "678");
+        assert_eq!(store["bunny"][0]["id"], "media-zone", "the hub keeps its Bunny Storage zones across handback");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

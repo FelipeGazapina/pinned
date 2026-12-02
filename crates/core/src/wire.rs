@@ -1733,6 +1733,31 @@ pub enum HubCall {
         repo: Option<String>,
         ask: crate::convex::Ask,
     },
+    /// `bunny::Zone`, once Bunny Edge Storage verified the access key: connects or updates a Storage Zone.
+    ConnectBunny {
+        zone: String,
+        region: crate::bunny::Region,
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pull_url: Option<String>,
+    },
+    /// `Vec<bunny::Zone>`: updates a connected Bunny Storage Zone's Pull Zone URL and/or makes it default.
+    UpdateBunny {
+        zone: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pull_url: Option<String>,
+        #[serde(default)]
+        make_default: bool,
+    },
+    /// Forgets the Bunny Storage Zone `zone` and its access key. Succeeds when already gone.
+    DisconnectBunny { zone: String },
+    /// From a machine only: what a Bunny Storage tool of the session in `tab` (or delegated `task`) asks.
+    Bunny {
+        tab: TabId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
+        ask: crate::bunny::Ask,
+    },
     /// A member's call about a team, which the hub runs on the team's account after it checks
     /// the membership. `team` is the team's id; `List`, `Create` and `Join` leave it out. From a
     /// machine, only a box of the team sends it, with `AskPeople` and no `team`.
@@ -2560,6 +2585,46 @@ mod tests {
     }
 
     #[test]
+    fn bunny_calls_round_trip_and_older_values_read_without_the_new_fields() {
+        use crate::bunny::{AccessMode, Ask, Region, Zone};
+        round_trip(
+            HubCall::ConnectBunny { zone: "media-zone".into(), region: Region::Ny, key: "secret-key".into(), pull_url: Some("https://cdn.example.com".into()) },
+            json!({ "cmd": "connect_bunny", "zone": "media-zone", "region": "ny", "key": "secret-key", "pull_url": "https://cdn.example.com" }),
+        );
+        round_trip(
+            HubCall::UpdateBunny { zone: "media-zone".into(), pull_url: Some("https://cdn.example.com".into()), make_default: true },
+            json!({ "cmd": "update_bunny", "zone": "media-zone", "pull_url": "https://cdn.example.com", "make_default": true }),
+        );
+        round_trip(
+            HubCall::DisconnectBunny { zone: "media-zone".into() },
+            json!({ "cmd": "disconnect_bunny", "zone": "media-zone" }),
+        );
+        round_trip(
+            HubCall::Bunny { tab: "tab-1".into(), task: Some("task-2".into()), ask: Ask::List { zone: Some("media-zone".into()), prefix: Some("reels/".into()), limit: Some(50) } },
+            json!({ "cmd": "bunny", "tab": "tab-1", "task": "task-2", "ask": { "op": "list", "zone": "media-zone", "prefix": "reels/", "limit": 50 } }),
+        );
+        round_trip(
+            HubCall::Bunny { tab: "tab-1".into(), task: None, ask: Ask::Offer },
+            json!({ "cmd": "bunny", "tab": "tab-1", "ask": { "op": "offer" } }),
+        );
+        let zone = Zone { id: "media-zone".into(), region: Region::De, pull_url: None, key_hint: "…9999".into() };
+        let settings: Settings = serde_json::from_value(json!({ "linear": null, "slack": null, "connectors": [], "checked": null })).unwrap();
+        assert!(settings.bunny.is_empty());
+        let shown = serde_json::to_value(Settings { bunny: vec![zone], ..settings }).unwrap();
+        assert_eq!(shown["bunny"][0]["id"], "media-zone");
+        assert_eq!(shown["bunny"][0]["region"], "de");
+
+        let node = crate::graph::Node {
+            id: crate::graph::NodeId("b".into()),
+            name: "Bunny Storage".into(),
+            position: [0, 0],
+            group_name: None,
+            kind: crate::graph::NodeKind::BunnyStorage { zone: "media-zone".into(), prefix: "reels/".into(), mode: AccessMode::Full },
+        };
+        round_trip(node, json!({ "id": "b", "name": "Bunny Storage", "position": [0, 0], "group_name": null, "type": "bunny-storage", "zone": "media-zone", "prefix": "reels/", "mode": "full" }));
+    }
+
+    #[test]
     fn hub_calls_match_the_tauri_commands() {
         round_trip(HubCall::GetSettings, json!({ "cmd": "get_settings" }));
         round_trip(HubCall::ConnectSlack { token: "xoxb-1".into() }, json!({ "cmd": "connect_slack", "token": "xoxb-1" }));
@@ -2749,7 +2814,7 @@ mod tests {
             }),
         );
         round_trip(
-            ToClient::Settings { settings: Settings { linear: None, slack: None, slack_bots: vec![], github: None, vercel: None, posthog: None, posthog_projects: vec![], elevenlabs: None, upstash: None, box_claude_tokens: BTreeMap::new(), connectors: vec![], checked: None, boxes: BoxAccess::default(), box_asks: vec![], convex: vec![], ideas: vec![], repo_insight: Default::default(), schedules: vec![], offline_runner: None, workflows_held_for: None } },
+            ToClient::Settings { settings: Settings { linear: None, slack: None, slack_bots: vec![], github: None, vercel: None, posthog: None, posthog_projects: vec![], elevenlabs: None, upstash: None, box_claude_tokens: BTreeMap::new(), connectors: vec![], checked: None, boxes: BoxAccess::default(), box_asks: vec![], convex: vec![], bunny: vec![], ideas: vec![], repo_insight: Default::default(), schedules: vec![], offline_runner: None, workflows_held_for: None } },
             json!({ "type": "settings", "settings": { "linear": null, "slack": null, "github": null, "vercel": null, "upstash": null, "connectors": [], "checked": null } }),
         );
         let old: ToClient = serde_json::from_value(json!({ "type": "machines", "machines": [] })).unwrap();

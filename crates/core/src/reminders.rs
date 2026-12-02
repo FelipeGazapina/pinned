@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration as StdDuration, Instant};
 
 use crate::agent::{Message, ProjectTool, Role, When, ROLE_ENV, SOCK_ENV, TAB_ENV, TASK_ENV};
+use crate::bunny;
 use crate::convex;
 use crate::delegate::{self, Mode};
 use crate::ipc::UnixStream;
@@ -153,6 +154,7 @@ pub fn permissions() -> Vec<String> {
         .into_iter()
         .chain(project)
         .chain(convex::TOOLS.map(String::from))
+        .chain(bunny::TOOLS.map(String::from))
         .chain(["board_note", "board_read", "room_open", "room_post", "room_read", "room_done", "room_close"].map(String::from))
         .map(|tool| format!("mcp__{SERVER}__{tool}"))
         .collect()
@@ -160,7 +162,7 @@ pub fn permissions() -> Vec<String> {
 
 /// pinned's own tools that only read. A read-only session calls these without asking and is
 /// refused every other tool of `permissions`, which act.
-const READ_TOOLS: [&str; 23] = [
+const READ_TOOLS: [&str; 24] = [
     LIST_TOOL,
     CAPABILITIES_TOOL,
     STATUS_TOOL,
@@ -182,6 +184,7 @@ const READ_TOOLS: [&str; 23] = [
     "convex_data",
     "convex_run",
     "convex_logs",
+    "bunny_list",
     "board_read",
     "room_read",
 ];
@@ -226,6 +229,9 @@ pub fn serve_io(reminders: bool, input: impl BufRead, output: impl Write + Send 
                 let mut tools = tool_definitions(reminders, child, seat);
                 if let (Some(listed), Some(offer)) = (tools.as_array_mut(), convex_offer(child)) {
                     listed.extend(convex::tool_definitions(&offer));
+                }
+                if let (Some(listed), Some(offer)) = (tools.as_array_mut(), bunny_offer()) {
+                    listed.extend(bunny::tool_definitions(&offer));
                 }
                 Ok(json!({ "tools": tools }))
             }
@@ -320,6 +326,18 @@ fn tool_definitions(reminders: bool, child: bool, seat: Seat) -> Value {
 fn convex_offer(child: bool) -> Option<convex::Offer> {
     let tab = session_var(TAB_ENV).filter(|_| !child)?;
     let text = send(&Message::Project { tab, tool: ProjectTool::Convex { ask: convex::Ask::Offer } }).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// What the hub (or local store) lets this session reach on Bunny Storage. Both tab sessions
+/// (including the global orchestrator and Captains) and delegated children receive their offer.
+fn bunny_offer() -> Option<bunny::Offer> {
+    let tab = session_var(TAB_ENV);
+    let task = session_var(TASK_ENV);
+    if tab.is_none() && task.is_none() {
+        return None;
+    }
+    let text = send(&Message::Bunny { tab, task, call: bunny::ToolCall::Offer }).ok()?;
     serde_json::from_str(&text).ok()
 }
 
@@ -894,6 +912,11 @@ fn call(params: &Value, reminders: bool, output: &Mutex<impl Write>) -> Value {
             Some(_) => Err("A delegated child reads no Convex data: ask the session that started you.".into()),
             None => convex::ask(name, args).and_then(|ask| in_tab(ProjectTool::Convex { ask }, std::env::var(TAB_ENV).ok())),
         },
+        name if name.starts_with("bunny_") => bunny::parse_tool(name, args).map(|call| Message::Bunny {
+            tab: session_var(TAB_ENV),
+            task: session_var(TASK_ENV),
+            call,
+        }),
         name => project_request(name, args, std::env::var(TAB_ENV).ok()),
     };
     tool_result(request.and_then(|request| send(&request)))
@@ -1017,7 +1040,10 @@ fn send(message: &Message) -> Result<String, String> {
     let timeout = match message {
         Message::Delegate { .. } => StdDuration::from_secs(120),
         // tools/list waits on it, at a session's start.
-        Message::Project { tool: ProjectTool::Convex { ask: convex::Ask::Offer }, .. } => StdDuration::from_secs(5),
+        Message::Project { tool: ProjectTool::Convex { ask: convex::Ask::Offer }, .. }
+        | Message::Bunny { call: bunny::ToolCall::Offer, .. } => StdDuration::from_secs(5),
+        Message::Bunny { call: bunny::ToolCall::Upload { .. } | bunny::ToolCall::Download { .. }, .. } => StdDuration::from_secs(1800),
+        Message::Bunny { .. } => StdDuration::from_secs(70),
         // These may wait on the hub and another machine, which allow a minute.
         Message::Project {
             tool:
@@ -1478,6 +1504,10 @@ fn restore_var(name: &str, value: Option<String>) {
                 "mcp__pinned__convex_data",
                 "mcp__pinned__convex_run",
                 "mcp__pinned__convex_logs",
+                "mcp__pinned__bunny_upload",
+                "mcp__pinned__bunny_download",
+                "mcp__pinned__bunny_list",
+                "mcp__pinned__bunny_delete",
                 "mcp__pinned__board_note",
                 "mcp__pinned__board_read",
                 "mcp__pinned__room_open",
@@ -1606,16 +1636,34 @@ fn restore_var(name: &str, value: Option<String>) {
     fn an_offer_adds_the_convex_tools_and_a_convex_call_reaches_the_machine_as_one_line() {
         let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
         let names = |reply: &Value| reply["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
-        let (replies, heard) = over_socket(None, std::slice::from_ref(&list), vec![Ok(r#"{"deployment":"quick-lemur-789","kind":"dev","tables":["invoices"]}"#.into())]);
-        assert_eq!(heard, [r#"{"kind":"project","tab":"tab-1","tool":{"name":"convex","ask":{"op":"offer"}}}"#]);
+        let (replies, heard) = over_socket(
+            None,
+            std::slice::from_ref(&list),
+            vec![
+                Ok(r#"{"deployment":"quick-lemur-789","kind":"dev","tables":["invoices"]}"#.into()),
+                Err("Bunny Storage is not connected.".into()),
+            ],
+        );
+        assert_eq!(
+            heard,
+            [
+                r#"{"kind":"project","tab":"tab-1","tool":{"name":"convex","ask":{"op":"offer"}}}"#,
+                r#"{"kind":"bunny","tab":"tab-1","call":{"op":"offer"}}"#,
+            ]
+        );
         let offered = names(&replies[0]);
         assert_eq!(offered[offered.len() - 3..], ["act", "convex_tables", "convex_data"], "a table limit offers two tools after the rest");
         assert!(replies[0]["result"]["tools"].as_array().unwrap().last().unwrap()["description"].as_str().unwrap().contains("quick-lemur-789 (dev)"));
 
-        let (replies, _) = over_socket(None, std::slice::from_ref(&list), vec![Err("Convex is not connected for `github.com/acme/site`.".into())]);
+        let (replies, _) = over_socket(
+            None,
+            std::slice::from_ref(&list),
+            vec![Err("Convex is not connected for `github.com/acme/site`.".into()), Err("Bunny Storage is not connected.".into())],
+        );
         assert!(!names(&replies[0]).iter().any(|n| n.starts_with("convex_")), "a refusal offers nothing");
-        let (replies, heard) = over_socket(Some("task-1"), std::slice::from_ref(&list), vec![]);
-        assert!(heard.is_empty() && !names(&replies[0]).iter().any(|n| n.starts_with("convex_")), "a delegated child runs under its parent's tab and asks nothing");
+        let (replies, heard) = over_socket(Some("task-1"), std::slice::from_ref(&list), vec![Err("Bunny Storage is not connected.".into())]);
+        assert_eq!(heard, [r#"{"kind":"bunny","tab":"tab-1","task":"task-1","call":{"op":"offer"}}"#]);
+        assert!(!names(&replies[0]).iter().any(|n| n.starts_with("convex_")), "a delegated child runs under its parent's tab and asks nothing for Convex");
 
         let call = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "convex_data", "arguments": { "table": "invoices", "limit": 5 } } });
         let (replies, heard) = over_socket(None, std::slice::from_ref(&call), vec![Ok(r#"{"table":"invoices","documents":[]}"#.into())]);
@@ -1624,6 +1672,36 @@ fn restore_var(name: &str, value: Option<String>) {
         let (replies, heard) = over_socket(Some("task-1"), std::slice::from_ref(&call), vec![]);
         assert!(heard.is_empty());
         assert_eq!(replies[0]["result"]["content"][0]["text"], "A delegated child reads no Convex data: ask the session that started you.");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn bunny_tools_follow_offer_and_permissions() {
+        let (read, acting) = read_and_acting_permissions();
+        assert!(read.contains(&"mcp__pinned__bunny_list".to_owned()));
+        for tool in ["mcp__pinned__bunny_upload", "mcp__pinned__bunny_download", "mcp__pinned__bunny_delete"] {
+            assert!(acting.contains(&tool.to_owned()), "{tool} should be acting");
+        }
+
+        let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+        let offer = r#"{"zones":[{"id":"media-zone","region":"ny","pull_url":"https://cdn.example.com"}],"default_zone":"media-zone","prefix":"workflows/c1/","mode":"read_write"}"#;
+        let names = |reply: &Value| reply["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+
+        let (replies, _) = over_socket(None, std::slice::from_ref(&list), vec![Err("no convex".into()), Ok(offer.into())]);
+        let offered = names(&replies[0]);
+        assert!(offered.contains(&"bunny_upload".to_owned()));
+        assert!(offered.contains(&"bunny_download".to_owned()));
+        assert!(offered.contains(&"bunny_list".to_owned()));
+        assert!(!offered.contains(&"bunny_delete".to_owned()));
+
+        let (replies, heard) = over_socket(Some("task-9"), std::slice::from_ref(&list), vec![Ok(offer.into())]);
+        assert_eq!(heard, [r#"{"kind":"bunny","tab":"tab-1","task":"task-9","call":{"op":"offer"}}"#]);
+        assert!(names(&replies[0]).contains(&"bunny_upload".to_owned()), "delegated child receives Bunny tools");
+
+        let call = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "bunny_list", "arguments": { "prefix": "reels/" } } });
+        let (replies, heard) = over_socket(Some("task-9"), std::slice::from_ref(&call), vec![Ok(r#"{"zone":"media-zone","prefix":"reels/","entries":[],"truncated":false}"#.into())]);
+        assert_eq!(heard, [r#"{"kind":"bunny","tab":"tab-1","task":"task-9","call":{"op":"list","prefix":"reels/"}}"#]);
+        assert_eq!(replies[0]["result"]["isError"], json!(false));
     }
 
     #[test]
