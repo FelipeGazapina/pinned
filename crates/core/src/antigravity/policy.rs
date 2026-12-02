@@ -483,7 +483,7 @@ mod tests {
                 assert!(refused(rule, command), "{rule} {command}");
             }
         }
-        for command in ["git pull", "git commit -m 'then; git push'", "git pushy", "echo \"a; git push\"", "cat <<'EOF'\ngit push\nEOF"] {
+        for command in ["command -v git push", "echo $((git push))", "git pull", "git commit -m 'then; git push'", "git pushy", "echo \"a; git push\"", "cat <<'EOF'\ngit push\nEOF"] {
             assert!(!refused("Bash(git push:*)", command), "{command}");
         }
         assert!(refused("Bash(git push)", "git push 2>/dev/null"));
@@ -499,6 +499,21 @@ mod tests {
         std::fs::create_dir_all(cwd.join("src/a")).unwrap();
         std::fs::write(dir.path().join("key"), "k").unwrap();
         std::os::unix::fs::symlink(dir.path(), cwd.join("src/out")).unwrap();
+            "PATH+=:/x git push",
+            "echo ${x:-$(git push)}",
+            "echo \"${x:-it's}$(git push)\"",
+            "echo \"${x#'}'}$(git push)\"",
+            "echo $((1 + $(git push)))",
+            "echo $((git push); echo)",
+            "echo $((1 << 2))\ngit push",
+            "echo $[1 << 2]\ngit push",
+            "((1 << 2))\ngit push",
+            "((git push); echo)",
+            "echo $(case $a in a) git push;; esac)",
+            "echo \"$(case $a\nin (a|b) ;; c) case b in b) ;; esac; git push;; esac)\"",
+            "echo \"$(echo case $a in)\"; git push; echo \"\"",
+            "function publish { git push; }",
+            "coproc up { git push; }",
         std::os::unix::fs::symlink(dir.path().join("new"), cwd.join("src/dangling")).unwrap();
         let of = |rule: &str, file: &str, refuses| covers(rule, &call("Edit", json!({ "file_path": file })), &cwd, refuses);
         assert_eq!(["src/a/b.rs", "./src/new/b.rs", "src/../key", "src/out/key", "src/../../key", "src/dangling"].map(|file| of("Edit(src/**)", file, false)), [true, true, false, false, false, false]);

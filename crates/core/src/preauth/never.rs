@@ -9,7 +9,7 @@
 //! declaration order, which is the order of the table in the design (DESIGN-preauth-approvals.md,
 //! section 2).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
@@ -351,6 +351,57 @@ struct Lexer<'h> {
     out: Vec<Segment>,
     next_id: usize,
     pending: Vec<Pending>,
+    /// Where a `((` opens a subshell in another.
+    subshells: HashSet<usize>,
+    /// How many commands so far fetch from the network.
+    fetches: usize,
+}
+
+/// The `case` commands open in a list. The `)` after a pattern of theirs closes nothing else.
+#[derive(Default)]
+struct Cases {
+    /// The depth each is at, and the word that ends it.
+    open: Vec<(usize, &'static str)>,
+    /// Which word of `case <word> in` comes next, 0 outside of one.
+    head: u8,
+    /// The keyword before the next word, where that may be one too.
+    before: Option<String>,
+}
+
+impl Cases {
+    /// A command begins.
+    fn begin(&mut self) {
+        (self.head, self.before) = (0, Some(String::new()));
+    }
+
+    /// The next word of the command at `depth`, with its quotes, or nothing for a long one.
+    fn word(&mut self, word: &str, depth: usize) {
+        let before = self.before.take();
+        match (self.head, word) {
+            (1, _) => self.head = 2,
+            (2, "in") => self.enter(depth, "esac"),
+            (2, "{") => self.enter(depth, "}"),
+            (2, _) => self.head = 0,
+            (_, "case") if before.is_some() => self.head = 1,
+            _ if before.is_some() && self.open.last().is_some_and(|open| *open == (depth, word)) => {
+                self.open.pop();
+                self.begin();
+            }
+            _ => {
+                let on = |before: &str| BEFORE_COMMANDS.contains(&word) || matches!((before, word), ("time", "-p") | ("function" | "coproc", _));
+                self.before = before.filter(|before| on(before)).map(|_| word.to_owned());
+            }
+        }
+    }
+
+    fn enter(&mut self, depth: usize, end: &'static str) {
+        self.open.push((depth, end));
+        self.begin();
+    }
+
+    fn pattern_at(&self, depth: usize) -> bool {
+        self.open.last().is_some_and(|open| open.0 == depth)
+    }
 }
 
 fn blank(c: char) -> bool {
@@ -369,7 +420,7 @@ fn is_fetch(seg: &Segment) -> bool {
 
 impl<'h> Lexer<'h> {
     fn new(src: &str, home: &'h str, claude_home: Option<&'h str>, next_id: usize) -> Self {
-        Lexer { c: src.chars().collect(), i: 0, home, claude_home, out: vec![], next_id, pending: vec![] }
+        Lexer { c: src.chars().collect(), i: 0, home, claude_home, out: vec![], next_id, pending: vec![], subshells: HashSet::new(), fetches: 0 }
     }
 
     /// The value of a variable the lexer knows: `HOME`, and `CLAUDE_CONFIG_DIR` when the session's
@@ -390,6 +441,11 @@ impl<'h> Lexer<'h> {
         self.c.get(self.i + k).copied()
     }
 
+    /// The source from `start` up to here.
+    fn text(&self, start: usize) -> String {
+        self.c[start..self.i.min(self.c.len())].iter().collect()
+    }
+
     fn fresh(&mut self, depth: usize, piped: bool) -> Segment {
         self.next_id += 1;
         Segment { id: self.next_id, depth, piped, ..Segment::default() }
@@ -403,6 +459,7 @@ impl<'h> Lexer<'h> {
         }
         let next = self.fresh(depth, piped_next);
         let done = std::mem::replace(cur, next);
+        self.fetches += usize::from(is_fetch(&done));
         self.out.push(done);
     }
 
@@ -410,11 +467,19 @@ impl<'h> Lexer<'h> {
     fn list(&mut self, base: usize, in_sub: bool) {
         let mut d = base;
         let mut cur = self.fresh(d, false);
+        let mut cases = Cases::default();
+        cases.begin();
         loop {
             while self.peek().is_some_and(blank) {
                 self.i += 1;
             }
             let Some(ch) = self.peek() else { break };
+            match ch {
+                '\n' if cases.head == 2 => {}
+                ';' | '\n' | '&' | '|' | '(' | ')' => cases.begin(),
+                '<' | '>' => cases.before = None,
+                _ => {}
+            }
             match ch {
                 '#' => {
                     while self.peek().is_some_and(|c| c != '\n') {
@@ -452,6 +517,7 @@ impl<'h> Lexer<'h> {
                     }
                     self.end(&mut cur, d, !or);
                 }
+                '(' if self.at(1) == Some('(') && self.arithmetic(&mut WordBuilder::default(), d, 2, '(', "))") => {}
                 '(' => {
                     self.i += 1;
                     self.end(&mut cur, d, false);
@@ -461,6 +527,9 @@ impl<'h> Lexer<'h> {
                 ')' => {
                     self.i += 1;
                     self.end(&mut cur, d, false);
+                    if cases.pattern_at(d) {
+                        continue;
+                    }
                     if d > base {
                         d -= 1;
                         cur.depth = d;
@@ -471,8 +540,16 @@ impl<'h> Lexer<'h> {
                 '<' | '>' => self.redir(&mut cur, d, false),
                 '\\' if self.at(1) == Some('\n') => self.i += 2,
                 _ => {
+                    let start = self.i;
                     let w = self.word(d);
                     cur.words.push(w);
+                    let keyword = if self.i - start <= "function".len() { self.text(start) } else { String::new() };
+                    cases.word(&keyword, d);
+                    // In zsh a command may follow the condition.
+                    if keyword == "]]" {
+                        self.end(&mut cur, d, false);
+                        cases.begin();
+                    }
                 }
             }
         }
@@ -503,6 +580,7 @@ impl<'h> Lexer<'h> {
                 let mut w = WordBuilder::default();
                 sub.dq(&mut w, d + 1, false);
                 self.next_id = sub.next_id;
+                self.fetches += sub.fetches;
                 self.out.append(&mut sub.out);
             }
             if let Some(seg) = self.out.iter_mut().rev().find(|s| s.id == p.id) {
@@ -577,8 +655,7 @@ impl<'h> Lexer<'h> {
                 }
                 let start = self.i;
                 let w = self.word(d);
-                let raw: String = self.c[start..self.i].iter().collect();
-                let quoted = raw.contains(['\'', '"', '\\']);
+                let quoted = self.text(start).contains(['\'', '"', '\\']);
                 self.pending.push(Pending { delim: w.text, strip_tabs, id: cur.id, quoted });
             }
             Some('&') => {
@@ -604,9 +681,9 @@ impl<'h> Lexer<'h> {
     /// A substitution's commands, up to its `)`. They join the output, one level deeper.
     /// Whether they fetch from the network.
     fn sub(&mut self, d: usize) -> bool {
-        let n0 = self.out.len();
+        let before = self.fetches;
         self.list(d, true);
-        self.out[n0..].iter().any(is_fetch)
+        self.fetches > before
     }
 
     fn word(&mut self, d: usize) -> Word {
@@ -723,32 +800,101 @@ impl<'h> Lexer<'h> {
         }
     }
 
+    /// Reads the arithmetic expression that `skip` characters open here, when `close` ends it. It
+    /// runs the commands of its substitutions and no other.
+    fn arithmetic(&mut self, w: &mut WordBuilder, d: usize, skip: usize, open: char, close: &str) -> bool {
+        let (start, commands, heredocs) = (self.i, self.out.len(), self.pending.len());
+        if self.subshells.contains(&start) {
+            return false;
+        }
+        self.i += skip;
+        let mut opened = vec![];
+        while let Some(c) = self.peek() {
+            match c {
+                '$' => self.dollar(w, d, true),
+                '`' => self.backtick(w, d),
+                '\\' => self.i += 2,
+                _ if close.starts_with(c) && opened.is_empty() => {
+                    if !close.chars().enumerate().all(|(k, c)| self.at(k) == Some(c)) {
+                        break;
+                    }
+                    self.i += close.len();
+                    return true;
+                }
+                _ => {
+                    if c == open {
+                        opened.push(self.i);
+                    } else if close.starts_with(c) {
+                        let inner = opened.pop();
+                        let outer = opened.last().copied().filter(|outer| inner == Some(outer + 1) && self.at(1) != Some(c));
+                        self.subshells.extend(outer);
+                    }
+                    self.i += 1;
+                }
+            }
+        }
+        // What was read of it is known, so a line of many is not read once for each.
+        self.subshells.extend(opened.into_iter().chain([start]));
+        self.i = start;
+        self.out.truncate(commands);
+        self.pending.truncate(heredocs);
+        false
+    }
+
+    /// The rest of a `${...}`, which runs the commands of its substitutions.
+    fn parameter(&mut self, w: &mut WordBuilder, d: usize, in_dq: bool) {
+        let start = self.i;
+        let mut inner = WordBuilder::default();
+        let mut operator = None;
+        while let Some(c) = self.peek().filter(|c| *c != '}') {
+            if self.i > start && operator.is_none() && ":-+=?#%/^,@".contains(c) {
+                operator = Some(c);
+            }
+            match c {
+                '$' => self.dollar(&mut inner, d, in_dq),
+                '`' => self.backtick(&mut inner, d),
+                '\\' => self.i += 2,
+                '"' => {
+                    self.i += 1;
+                    self.dq(&mut inner, d, true);
+                }
+                // Inside double quotes a single one quotes in a pattern alone.
+                '\'' if !in_dq || operator.is_some_and(|c| "#%/^,".contains(c)) => {
+                    self.i += 1;
+                    while self.peek().is_some_and(|c| c != '\'') {
+                        self.i += 1;
+                    }
+                    self.i += 1;
+                }
+                _ => self.i += 1,
+            }
+        }
+        let name = self.text(start);
+        self.i += 1;
+        w.word.fetch |= inner.word.fetch;
+        match self.known(&name) {
+            Some(value) => w.push_str(value),
+            None => {
+                w.var();
+                w.push_str(&format!("${{{name}}}"));
+            }
+        }
+    }
+
     /// A `$` at `self.i`.
     fn dollar(&mut self, w: &mut WordBuilder, d: usize, in_dq: bool) {
+        let mut inner = WordBuilder::default();
+        let counts = match (self.at(1), self.at(2)) {
+            (Some('('), Some('(')) => self.arithmetic(&mut inner, d, 3, '(', "))"),
+            (Some('['), _) => self.arithmetic(&mut inner, d, 2, '[', "]"),
+            _ => false,
+        };
+        if counts {
+            w.word.fetch |= inner.word.fetch;
+            w.var();
+            return w.push_str("$(())");
+        }
         match self.at(1) {
-            Some('(') if self.at(2) == Some('(') => {
-                // $(( arithmetic )): it runs no command of its own.
-                self.i += 3;
-                let mut depth = 1;
-                while let Some(c) = self.peek() {
-                    self.i += 1;
-                    match c {
-                        '(' => depth += 1,
-                        ')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if self.peek() == Some(')') {
-                    self.i += 1;
-                }
-                w.var();
-                w.push_str("$(())");
-            }
             Some('(') => {
                 self.i += 2;
                 let fetch = self.sub(d + 1);
@@ -758,28 +904,7 @@ impl<'h> Lexer<'h> {
             }
             Some('{') => {
                 self.i += 2;
-                let mut name = String::new();
-                let mut depth = 1;
-                while let Some(c) = self.peek() {
-                    self.i += 1;
-                    match c {
-                        '{' => depth += 1,
-                        '}' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    name.push(c);
-                }
-                if let Some(value) = self.known(&name) {
-                    w.push_str(value);
-                } else {
-                    w.var();
-                    w.push_str(&format!("${{{name}}}"));
-                }
+                self.parameter(w, d, in_dq);
             }
             Some(c) if c.is_ascii_alphabetic() || c == '_' => {
                 self.i += 1;
@@ -888,7 +1013,8 @@ impl<'h> Lexer<'h> {
         let mut sub = Lexer::new(&inner, self.home, self.claude_home, self.next_id);
         sub.list(d + 1, false);
         self.next_id = sub.next_id;
-        w.word.fetch |= sub.out.iter().any(is_fetch);
+        w.word.fetch |= sub.fetches > 0;
+        self.fetches += sub.fetches;
         self.out.append(&mut sub.out);
         w.var();
         w.push_str("$()");
@@ -900,9 +1026,12 @@ impl<'h> Lexer<'h> {
 
 const KEYWORDS: &[&str] = &["if", "then", "else", "elif", "fi", "while", "until", "do", "done", "for", "case", "esac", "select", "function", "time", "!", "{", "}", "[[", "coproc"];
 
+/// Keywords a command follows, which may start with another keyword.
+const BEFORE_COMMANDS: &[&str] = &["if", "then", "else", "elif", "while", "until", "do", "!", "{", "}", "time", "function", "coproc"];
+
 /// Programs that run the rest of their line as a command. Every later word is a candidate command.
 const WRAPPERS: &[&str] = &[
-    "sudo", "doas", "env", "command", "exec", "noglob", "nohup", "nice", "ionice", "timeout", "xargs", "stdbuf", "setsid", "caffeinate", "builtin", "watch", "unbuffer", "parallel", "arch", "chronic",
+    "sudo", "doas", "env", "command", "exec", "noglob", "nocorrect", "repeat", "-", "nohup", "nice", "ionice", "timeout", "xargs", "stdbuf", "setsid", "caffeinate", "builtin", "watch", "unbuffer", "parallel", "arch", "chronic",
 ];
 
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash", "fish"];
@@ -1024,13 +1153,15 @@ impl Cmd {
     }
 }
 
-/// Where the commands a segment runs start in its words: at its program, and when that is a wrapper,
-/// at every later word too, since a wrapper's options (`timeout 30`, `nice -n 5`, `xargs -I {}`)
-/// can't be told from its command.
+/// Where the commands a segment runs start in its words: at its program, and when that is a wrapper
+/// or may be the name of a function, at every later word too, since a wrapper's options (`timeout 30`,
+/// `nice -n 5`, `xargs -I {}`) can't be told from its command.
 fn starts(words: &[Word]) -> Vec<usize> {
     let options_of_time = |i: usize| i > 0 && words[i - 1].text == "time" && words[i].text.starts_with('-');
     let Some(first) = (0..words.len()).find(|&i| !(is_assign(&words[i].text) || KEYWORDS.contains(&words[i].text.as_str()) || options_of_time(i))) else { return vec![] };
-    let wrapper = WRAPPERS.contains(&program(&words[first]));
+    let looks_up = program(&words[first]) == "command" && words[first + 1..].iter().take_while(|w| w.text.starts_with('-')).any(|w| w.text.contains(['v', 'V']));
+    let named = words[..first].iter().any(|w| matches!(w.text.as_str(), "function" | "coproc"));
+    let wrapper = named || (WRAPPERS.contains(&program(&words[first])) && !looks_up);
     let later = (first + 1..words.len()).filter(|&i| wrapper && !words[i].text.starts_with('-') && !is_assign(&words[i].text));
     std::iter::once(first).chain(later).collect()
 }
@@ -1943,6 +2074,10 @@ mod tests {
             ("git --no-pager push --force", Some(ForcePush)),
             ("git push --force origin main", Some(ForcePush)),
             ("echo hi; git push -f", Some(ForcePush)),
+            ("echo \"${out:-$(git push -f)}\"", Some(ForcePush)),
+            ("out=$(case $1 in up) git push -f;; esac)", Some(ForcePush)),
+            ("n=$((1 << 2))\ngit push -f", Some(ForcePush)),
+            ("function up { git push -f; }", Some(ForcePush)),
         ]);
     }
 
@@ -2362,6 +2497,8 @@ mod tests {
             ("git push --set-upstream origin fix-0.17.24/foo", None),
             ("git push origin fix-0.17.24/foo", None),
             ("git push", None),
+            ("n=$(( (1 + ${#a[@]}) << 2 )); for ((i = 0; i < n; i++)); do case $i in 1) echo \"${a[i]%'.rs'}\";; esac; done", None),
+            ("command -v railway npm sudo", None),
             ("git stash list", None),
             ("git worktree list", None),
             ("git clean -n", None),
