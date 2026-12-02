@@ -42,6 +42,7 @@ const COOLDOWN: Duration = Duration::from_secs(15 * 60);
 /// At most this many change-trigger starts per issue per `CAP_WINDOW`, across the account's workflows.
 const ISSUE_CAP: usize = 4;
 const CAP_WINDOW: Duration = Duration::from_secs(60 * 60);
+const GITHUB_STARTS_PER_CHECK: usize = 3;
 const _: () = assert!(ECHO_WINDOW.as_secs() < OWN_WRITES_KEPT.as_secs() && COOLDOWN.as_secs() < CAP_WINDOW.as_secs());
 const LINEAR_KEY: &str = "linear-key";
 /// Where a node without hub keeps its claimed fires (`FileStorage::claim_fire`).
@@ -202,10 +203,10 @@ pub enum Trigger {
         label: String,
         #[serde(default)]
         drafts: bool,
+        #[serde(default)]
+        forks: bool,
     },
 }
-
-pub use crate::github::PrEvent as GithubPrEvent;
 
 /// Where an observability trigger reads its errors.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, schemars::JsonSchema)]
@@ -1463,13 +1464,15 @@ impl Store {
         Some(Page { channel, thread, reply, react })
     }
 
-    fn settle(&mut self, checked: &[String], found: Vec<(String, Found)>, now: DateTime<Utc>, exe: &str, runs: &[runner::Run], team: bool) -> Settled {
+    fn settle(&mut self, checked: &[String], found: Vec<(String, Found)>, now: DateTime<Utc>, exe: &str, runs: &[runner::Run], team: bool, guards: &Guards) -> Settled {
         let mut settled = Settled::default();
         let watermark = now - SLACK_OVERLAP;
         for connector in self.connectors.iter_mut().filter(|c| checked.contains(&c.id)) {
             let opening = found.iter().any(|(id, f)| *id == connector.id && f.opens_session());
             settled.needs_save |= connector.advance(watermark, opening);
         }
+        let mut github_starts: HashMap<String, usize> = HashMap::new();
+        let mut pending_pr_guards: Vec<(String, String)> = Vec::new();
         for (id, found) in found {
             // Framed as data from outside pinned on a hub's team, and wherever app posts reach.
             let framed = team || self.reads_apps(&id);
@@ -1499,15 +1502,35 @@ impl Store {
             let key = found.key();
             let subject = found.subject();
             // GitHub PR workflows claim per workflow so multiple workflows on the same repo do not collide.
-            if matches!(found, Found::GithubPr(_)) {
+            if let Found::GithubPr(m) = &found {
                 if connector.handled.iter().any(|h| h == &key)
                     || run_open(runs, &id, &subject)
                     || settled.starts.iter().any(|start| start.connector == id && subject_key(&start.subject) == key)
                 {
                     continue;
                 }
+                if github_starts.get(&id).copied().unwrap_or(0) >= GITHUB_STARTS_PER_CHECK {
+                    continue;
+                }
+                let guarded = matches!(m.event, github::PrEvent::ChecksFailed | github::PrEvent::ChangesRequested);
+                let pr_key = guarded.then(|| pr_guard_key(&m.pr.repo, m.pr.number));
+                if let Some(pr_key) = pr_key.as_deref() {
+                    let pr_prefix = format!("{pr_key}:");
+                    let live_on_pr = runs.iter().any(|run| {
+                        run.connector == id
+                            && !matches!(run.status, Status::Done | Status::Failed { .. })
+                            && subject_key(&run.subject).starts_with(&pr_prefix)
+                    });
+                    if live_on_pr || guards.pr_refusal(&id, pr_key, now, &pending_pr_guards).is_some() {
+                        continue;
+                    }
+                }
                 if let Some(input) = found.trigger(now) {
                     connector.claim(key);
+                    *github_starts.entry(id.clone()).or_default() += 1;
+                    if let Some(pr_key) = pr_key {
+                        pending_pr_guards.push((id.clone(), pr_key));
+                    }
                     settled.needs_save = true;
                     settled.starts.push(GraphStart { connector: id, subject, input, fire: None });
                 }
@@ -1521,6 +1544,9 @@ impl Store {
                 if subject_taken(runs, &key) || self.handled(&key) || settled.starts.iter().any(|start| subject_key(&start.subject) == key) {
                     continue;
                 }
+                if github_issue && github_starts.get(&id).copied().unwrap_or(0) >= GITHUB_STARTS_PER_CHECK {
+                    continue;
+                }
                 if let Some(input) = found.trigger(now) {
                     if matches!(subject, Subject::SlackThread { .. }) {
                         self.record_thread_bot(&key, &bot);
@@ -1529,6 +1555,9 @@ impl Store {
                     if observed || github_issue {
                         self.claim_thread(&id, &key);
                         settled.needs_save = true;
+                    }
+                    if github_issue {
+                        *github_starts.entry(id.clone()).or_default() += 1;
                     }
                     settled.starts.push(GraphStart { connector: id, subject, input, fire: None });
                 }
@@ -2463,6 +2492,34 @@ impl Guards {
         }
         !logged
     }
+
+    /// Whether a guard refuses a `ChecksFailed` or `ChangesRequested` start of `workflow` on `pr_key`.
+    /// Both cooldown (`COOLDOWN`) and cap (`ISSUE_CAP` within `CAP_WINDOW`) apply per `(workflow, pr_key)`.
+    fn pr_refusal(&self, workflow: &str, pr_key: &str, now: DateTime<Utc>, pending: &[(String, String)]) -> Option<Refusal> {
+        let pair = (workflow.to_owned(), pr_key.to_owned());
+        let pending_count = pending.iter().filter(|(w, k)| w == workflow && k == pr_key).count();
+        if pending_count > 0 || self.last_start.get(&pair).is_some_and(|t| within(*t, now, COOLDOWN)) {
+            return Some(Refusal::Cooled);
+        }
+        let cap_key = format!("{workflow}\n{pr_key}");
+        let started = self.starts.get(&cap_key).into_iter().flatten().filter(|s| within(**s, now, CAP_WINDOW)).count() + pending_count;
+        (started >= ISSUE_CAP).then_some(Refusal::Capped)
+    }
+
+    /// Records a `ChecksFailed` or `ChangesRequested` start of `workflow` on `pr_key`.
+    fn pr_started(&mut self, workflow: &str, pr_key: &str, now: DateTime<Utc>) {
+        let reach = CATCH_UP + CAP_WINDOW;
+        self.last_start.retain(|_, last| within(*last, now, reach));
+        self.starts.values_mut().for_each(|starts| starts.retain(|s| within(*s, now, reach)));
+        self.starts.retain(|_, starts| !starts.is_empty());
+        self.cap_logged.retain(|_, logged| within(*logged, now, CAP_WINDOW));
+        self.last_start.insert((workflow.to_owned(), pr_key.to_owned()), now);
+        self.starts.entry(format!("{workflow}\n{pr_key}")).or_default().push(now);
+    }
+}
+
+fn pr_guard_key(repo: &str, number: u64) -> String {
+    format!("{}{}#{number}", github::PR_KEY_PREFIX, repo.to_ascii_lowercase())
 }
 
 /// The cap's log lines, for a test to read.
@@ -2950,6 +3007,10 @@ pub struct Connectors {
     in_check: AtomicUsize,
     /// Conditional-GET ETag cache shared across GitHub PR CI polls.
     github_etag_cache: github::EtagCache,
+    /// Two-consecutive-green-poll confirmation state for `PrEvent::ChecksPassed`, keyed by `(workflow_id, match_key) -> fingerprint`.
+    green_confirmed: Mutex<HashMap<(String, String), String>>,
+    /// Per-workflow rotation cursor for `ChecksPassed` / `ChecksFailed` open-PR lists.
+    check_cursors: Mutex<HashMap<String, usize>>,
 }
 
 /// The app posts one scan of `workflow` took and left out of `channel` (by id).
@@ -3109,6 +3170,8 @@ impl Connectors {
             finding: AtomicBool::new(true),
             in_check: AtomicUsize::new(0),
             github_etag_cache: github::EtagCache::new(),
+            green_confirmed: Mutex::new(HashMap::new()),
+            check_cursors: Mutex::new(HashMap::new()),
         }
     }
 
@@ -3495,9 +3558,11 @@ impl Connectors {
             }
             match self.scan(&connector, now).await {
                 Ok(None) => {}
-                Ok(Some(items)) => {
+                Ok(Some((items, hold_since))) => {
                     found.extend(items.into_iter().map(|f| (connector.id.clone(), f)));
-                    checked.push(connector.id);
+                    if !hold_since {
+                        checked.push(connector.id);
+                    }
                 }
                 Err(e) => {
                     if e == slack::RATE_LIMITED || github::is_rate_limited(&e) {
@@ -3515,7 +3580,9 @@ impl Connectors {
             let mut store = self.store.lock().unwrap();
             let undo = store.apply_changes(&pass);
             let (starts, work, unstarted) = store.fire_changes(pass.fires, now, &self.exe, &runs);
-            let mut settled = store.settle(&checked, found, now, &self.exe, &runs, team);
+            let guards = self.guards.lock().unwrap();
+            let mut settled = store.settle(&checked, found, now, &self.exe, &runs, team, &guards);
+            drop(guards);
             settled.needs_save |= undo.is_some() || !starts.is_empty() || !work.is_empty();
             let mut fired = (starts, work);
             if settled.needs_save {
@@ -3547,12 +3614,25 @@ impl Connectors {
             let fire = start.fire.map(|fire| (start.connector.clone(), fire));
             let connector_id = start.connector.clone();
             let subject = start.subject.clone();
+            let pr_guard = match &start.input {
+                TriggerInput::GithubPr {
+                    repo,
+                    number,
+                    event: github::PrEvent::ChecksFailed | github::PrEvent::ChangesRequested,
+                    ..
+                } => Some(pr_guard_key(repo, *number)),
+                _ => None,
+            };
             let event = Event::Graph { connector: start.connector, subject: start.subject, input: start.input, at: now.to_rfc3339() };
             match (self.start_graph(event).await, fire) {
                 // A team's Held or Waiting answer would count as a start here too; change triggers
                 // are inert on a team, so none gets here today.
                 (Ok(()), Some((workflow, fire))) => self.fire_started(&workflow, &fire),
-                (Ok(()), None) => {}
+                (Ok(()), None) => {
+                    if let Some(pr_key) = pr_guard {
+                        self.guards.lock().unwrap().pr_started(&connector_id, &pr_key, now);
+                    }
+                }
                 (Err(e), fire) => {
                     errors.push(e);
                     if let Some((workflow, fire)) = fire {
@@ -3887,11 +3967,11 @@ impl Connectors {
     }
 
     /// What one connector finds that it hasn't handled yet, or None while its integration isn't connected.
-    async fn scan(&self, c: &Connector, now: DateTime<Utc>) -> Result<Option<Vec<Found>>, String> {
+    async fn scan(&self, c: &Connector, now: DateTime<Utc>) -> Result<Option<(Vec<Found>, bool)>, String> {
         match &c.trigger {
             Trigger::LinearLabel { label } => {
                 let Some(key) = self.key(LINEAR_KEY) else { return Ok(None) };
-                Ok(Some(linear::labeled_issues(&key, label, &c.since).await?.into_iter().map(Found::Issue).collect()))
+                Ok(Some((linear::labeled_issues(&key, label, &c.since).await?.into_iter().map(Found::Issue).collect(), false)))
             }
             Trigger::SlackMention { channel: name } => {
                 let Some(bot) = self.scan_bot(c)? else { return Ok(None) };
@@ -3913,9 +3993,9 @@ impl Connectors {
                 }
                 found.extend(activity.replies.into_iter().map(|replies| Found::Replies { channel: channel.clone(), replies }));
                 found.extend(self.follow_ups(&bot, c, Some(&channel), now).await?);
-                Ok(Some(found))
+                Ok(Some((found, false)))
             }
-            Trigger::SlackMessage { channel: name, .. } if c.graph.is_some() => self.scan_graph_channel(c, name, now).await,
+            Trigger::SlackMessage { channel: name, .. } if c.graph.is_some() => Ok(self.scan_graph_channel(c, name, now).await?.map(|found| (found, false))),
             Trigger::SlackMessage { channel: name, decide, apps } => {
                 let Some(bot) = self.scan_bot(c)? else { return Ok(None) };
                 let token = bot.token.clone();
@@ -3930,7 +4010,7 @@ impl Connectors {
                 self.read_apps(&c.id, &channel, read);
                 messages.retain(|m| !busy(&m.ts));
                 if messages.is_empty() {
-                    return Ok(Some(vec![]));
+                    return Ok(Some((vec![], false)));
                 }
                 let key = self.key(VERCEL_KEY).ok_or("the Vercel AI Gateway is not connected: connect it in pinned's Connectors settings")?;
                 let choices = decide.choices(&c.name)?;
@@ -3966,15 +4046,15 @@ impl Connectors {
                         },
                     });
                 }
-                Ok(Some(found))
+                Ok(Some((found, false)))
             }
             Trigger::Called => {
                 let Some(bot) = self.scan_bot(c)? else { return Ok(None) };
-                Ok(Some(self.follow_ups(&bot, c, None, now).await?))
+                Ok(Some((self.follow_ups(&bot, c, None, now).await?, false)))
             }
             // No poller watches it: it runs only when someone runs it now.
             // These find no events at the check.
-            Trigger::Manual | Trigger::LinearStatus { .. } | Trigger::LinearAssigned { .. } | Trigger::Schedule { .. } => Ok(Some(vec![])),
+            Trigger::Manual | Trigger::LinearStatus { .. } | Trigger::LinearAssigned { .. } | Trigger::Schedule { .. } => Ok(Some((vec![], false))),
             Trigger::Observability { source: ObservabilitySource::Posthog { project } } => {
                 let (account, any) = {
                     let store = self.store.lock().unwrap();
@@ -3991,16 +4071,23 @@ impl Connectors {
                 let Some(key) = self.posthog_token(&account.project) else { return Ok(None) };
                 let since = DateTime::parse_from_rfc3339(&c.since).map_or(now, Into::into);
                 let issues = posthog::new_issues(&key, &account, since).await?;
-                Ok(Some(issues.into_iter().map(|issue| Found::Observed { url: posthog::issue_url(&account.host, &account.project, &issue.id), project: account.project.clone(), issue }).collect()))
+                Ok(Some((
+                    issues
+                        .into_iter()
+                        .map(|issue| Found::Observed { url: posthog::issue_url(&account.host, &account.project, &issue.id), project: account.project.clone(), issue })
+                        .collect(),
+                    false,
+                )))
             }
             Trigger::GithubIssue { repo, label } => {
                 let Some(token) = self.key(GITHUB_KEY) else { return Ok(None) };
                 if repo.trim().is_empty() {
-                    return Ok(Some(vec![]));
+                    return Ok(Some((vec![], false)));
                 }
                 let slug = github::parse_repo(repo)?;
                 let skip = |number: u64| self.busy(&github_issue_key(&slug, number));
-                let mut issues = github::labeled_issues(&token, &slug, label, &c.since, &skip).await?;
+                let scan = github::labeled_issues(&token, &slug, label, &c.since, &skip).await?;
+                let mut issues = scan.issues;
                 let prefix = format!("{GITHUB_ISSUE_PREFIX}{}#", slug.to_ascii_lowercase());
                 let mut seen: std::collections::HashSet<u64> = issues.iter().map(|i| i.number).collect();
                 for key in self.released_github_keys(&c.id) {
@@ -4013,20 +4100,52 @@ impl Connectors {
                         issues.push(issue);
                     }
                 }
-                Ok(Some(issues.into_iter().map(Found::GithubIssue).collect()))
+                Ok(Some((issues.into_iter().map(Found::GithubIssue).collect(), scan.truncated)))
             }
-            Trigger::GithubPr { repo, on, base, label, drafts } => {
+            Trigger::GithubPr { repo, on, base, label, drafts, forks } => {
                 let Some(token) = self.key(GITHUB_KEY) else { return Ok(None) };
                 if repo.trim().is_empty() {
-                    return Ok(Some(vec![]));
+                    return Ok(Some((vec![], false)));
                 }
                 let slug = github::parse_repo(repo)?;
                 let skip = |key: &str| self.busy_for(&c.id, key);
                 let retry_keys = self.released_github_keys(&c.id);
-                let query = github::PrQuery { repo: &slug, event: *on, base, label, drafts: *drafts, since: &c.since };
-                let cache = matches!(on, github::PrEvent::ChecksPassed | github::PrEvent::ChecksFailed).then_some(&self.github_etag_cache);
-                let matches = github::poll_prs(&token, &query, &skip, &retry_keys, cache).await?;
-                Ok(Some(matches.into_iter().map(Found::GithubPr).collect()))
+                let query = github::PrQuery { repo: &slug, event: *on, base, label, drafts: *drafts, forks: *forks, since: &c.since };
+                let is_checks = matches!(on, github::PrEvent::ChecksPassed | github::PrEvent::ChecksFailed);
+                let cache = is_checks.then_some(&self.github_etag_cache);
+                let mut cursor = if is_checks { self.check_cursors.lock().unwrap().get(&c.id).copied().unwrap_or(0) } else { 0 };
+                let scan = github::poll_prs(&token, &query, &skip, &retry_keys, cache, is_checks.then_some(&mut cursor)).await?;
+                if is_checks {
+                    self.check_cursors.lock().unwrap().insert(c.id.clone(), cursor);
+                }
+                let matches = if *on == github::PrEvent::ChecksPassed {
+                    let mut confirmed = self.green_confirmed.lock().unwrap();
+                    let mut current_keys = std::collections::HashSet::new();
+                    let mut ready = Vec::new();
+                    for m in scan.matches {
+                        let key = github::pr_match_key(&m.pr.repo, m.pr.number, m.event, &m.pr.head_sha, None);
+                        current_keys.insert(key.clone());
+                        let fingerprint = m
+                            .checks
+                            .as_ref()
+                            .map(|checks| format!("{}:{}:{}", checks.total, checks.passed, checks.latest_at))
+                            .unwrap_or_default();
+                        let entry_key = (c.id.clone(), key);
+                        if confirmed.get(&entry_key).is_some_and(|prev| prev == &fingerprint) {
+                            confirmed.remove(&entry_key);
+                            ready.push(m);
+                        } else {
+                            confirmed.insert(entry_key, fingerprint);
+                        }
+                    }
+                    if !scan.truncated {
+                        confirmed.retain(|(wf, key), _| wf != &c.id || current_keys.contains(key));
+                    }
+                    ready
+                } else {
+                    scan.matches
+                };
+                Ok(Some((matches.into_iter().map(Found::GithubPr).collect(), scan.truncated)))
             }
         }
     }
@@ -4687,10 +4806,17 @@ fn observed_opening(c: &Connector, project: &str, id: &str, input: &str, exe: &s
 
 const GITHUB_ISSUE_NOTE: &str = "No Linear issue or Slack thread started this session, so `pinned stage`, `pinned slack reply` and `pinned linear` have nothing to act on here.";
 
+fn github_worktree_tag(workflow_id: &str, repo: &str) -> String {
+    let seed = format!("{workflow_id}\n{}", repo.to_ascii_lowercase());
+    let digest: [u8; 32] = Sha256::digest(seed.as_bytes()).into();
+    format!("{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2])
+}
+
 /// A session on a GitHub issue, whose text `input` (`trigger_text`) always goes into the prompt
 /// framed as data from outside pinned. Its name holds only `owner/name#<number>`, never the title.
 fn github_issue_opening(c: &Connector, repo: &str, number: u64, input: &str, exe: &str) -> Run {
-    let mut args = claude_args(c, &format!("gh-{number}"), format!("{repo}#{number}"));
+    let tag = github_worktree_tag(&c.id, repo);
+    let mut args = claude_args(c, &format!("gh-{number}-{tag}"), format!("{repo}#{number}"));
     let mut prompt = c.instructions.trim().to_owned();
     if c.proof {
         prompt += &proof_of_work(exe);
@@ -4723,12 +4849,13 @@ fn github_pr_opening(
     exe: &str,
 ) -> Run {
     let short = safe_short_sha(head_sha);
+    let tag = github_worktree_tag(&c.id, repo);
     let worktree = match event {
-        github::PrEvent::Opened => format!("gh-pr-{number}"),
-        github::PrEvent::ChecksPassed => format!("gh-pr-{number}-pass-{short}"),
-        github::PrEvent::ChecksFailed => format!("gh-pr-{number}-fail-{short}"),
-        github::PrEvent::ChangesRequested | github::PrEvent::Approved => format!("gh-pr-{number}-rev-{}", review_id.unwrap_or(0)),
-        github::PrEvent::Merged => format!("gh-pr-{number}-merged"),
+        github::PrEvent::Opened => format!("gh-pr-{number}-{tag}"),
+        github::PrEvent::ChecksPassed => format!("gh-pr-{number}-pass-{short}-{tag}"),
+        github::PrEvent::ChecksFailed => format!("gh-pr-{number}-fail-{short}-{tag}"),
+        github::PrEvent::ChangesRequested | github::PrEvent::Approved => format!("gh-pr-{number}-rev-{}-{tag}", review_id.unwrap_or(0)),
+        github::PrEvent::Merged => format!("gh-pr-{number}-merged-{tag}"),
     };
     let name = match event {
         github::PrEvent::Opened => format!("{repo}#{number}"),
@@ -6421,6 +6548,7 @@ impl Connectors {
             run.callable = self.callable();
             match runner::drive(&mut run, &library) {
                 Drive::Act(effect) => {
+                    let pre_open = !matches!(effect, Effect::Open { .. });
                     let supplied = match self.perform(&mut run, effect, &library, open).await {
                         Ok(supplied) => supplied,
                         // Kept with its step still pending: the next pass performs that same step.
@@ -6443,6 +6571,24 @@ impl Connectors {
                     Self::stamp_wait(&mut run);
                     if let Status::Failed { why } = &run.status {
                         failed.push(why.clone());
+                        if pre_open && matches!(run.session, Session::None) && is_github(&run.subject) {
+                            let prior = self
+                                .runs
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .filter(|r| {
+                                    r.id != run.id
+                                        && r.connector == run.connector
+                                        && r.subject == run.subject
+                                        && matches!(r.status, Status::Failed { .. })
+                                        && matches!(r.session, Session::None)
+                                })
+                                .count();
+                            if prior < 2 {
+                                let _ = self.unclaim_subject(&run.connector, &run.subject);
+                            }
+                        }
                     }
                     self.settle_hold(&run).await;
                     self.replace_run(run)?;
@@ -7404,8 +7550,14 @@ impl Connectors {
         let token = token.trim();
         let account = github::account(token).await?;
         self.storage.write_key(GITHUB_KEY, token)?;
+        let now = Utc::now().to_rfc3339();
         let mut store = self.store.lock().unwrap();
         store.github = Some(account.clone());
+        for connector in &mut store.connectors {
+            if matches!(connector.trigger, Trigger::GithubIssue { .. } | Trigger::GithubPr { .. }) {
+                connector.since = now.clone();
+            }
+        }
         self.save(&store)?;
         Ok(account)
     }
@@ -8177,9 +8329,9 @@ fn same_github_watch(a: &Trigger, b: &Trigger) -> bool {
             norm(ra) == norm(rb) && la.trim().eq_ignore_ascii_case(lb.trim())
         }
         (
-            Trigger::GithubPr { repo: ra, on: oa, base: ba, label: la, drafts: da },
-            Trigger::GithubPr { repo: rb, on: ob, base: bb, label: lb, drafts: db },
-        ) => norm(ra) == norm(rb) && oa == ob && ba.trim() == bb.trim() && la.trim().eq_ignore_ascii_case(lb.trim()) && da == db,
+            Trigger::GithubPr { repo: ra, on: oa, base: ba, label: la, drafts: da, forks: fa },
+            Trigger::GithubPr { repo: rb, on: ob, base: bb, label: lb, drafts: db, forks: fb },
+        ) => norm(ra) == norm(rb) && oa == ob && ba.trim() == bb.trim() && la.trim().eq_ignore_ascii_case(lb.trim()) && da == db && fa == fb,
         _ => false,
     }
 }
@@ -9182,7 +9334,7 @@ mod tests {
     /// How many sessions the next check starts for issue `uuid`, still labelled.
     fn next_check_starts(connectors: &Connectors) -> usize {
         let runs = connectors.runs.lock().unwrap().clone();
-        let settled = connectors.store.lock().unwrap().settle(&["c1".into()], vec![("c1".into(), Found::Issue(issue()))], checked_at(), "/bin/pinned", &runs, false);
+        let settled = connectors.store.lock().unwrap().settle(&["c1".into()], vec![("c1".into(), Found::Issue(issue()))], checked_at(), "/bin/pinned", &runs, false, &Guards::default());
         settled.work.len() + settled.starts.len()
     }
 
@@ -9242,7 +9394,7 @@ mod tests {
     /// A check that finds no labelled issue, so nothing claims `uuid` and only the prune looks at marks.
     fn check_finding_nothing(connectors: &Connectors) {
         let runs = connectors.runs.lock().unwrap().clone();
-        connectors.store.lock().unwrap().settle(&["c1".into()], vec![], checked_at(), "/bin/pinned", &runs, false);
+        connectors.store.lock().unwrap().settle(&["c1".into()], vec![], checked_at(), "/bin/pinned", &runs, false, &Guards::default());
     }
 
     fn handled_of(connectors: &Connectors) -> Vec<String> {
@@ -10693,7 +10845,7 @@ mod tests {
 
     fn settle_at(store: &mut Store, found: Vec<(&str, Found)>, now: DateTime<Utc>) -> Settled {
         let checked: Vec<String> = found.iter().map(|(id, _)| id.to_string()).collect();
-        store.settle(&checked, found.into_iter().map(|(id, f)| (id.to_owned(), f)).collect(), now, "/bin/pinned", &[], false)
+        store.settle(&checked, found.into_iter().map(|(id, f)| (id.to_owned(), f)).collect(), now, "/bin/pinned", &[], false, &Guards::default())
     }
 
     fn runs(settled: &Settled) -> (Vec<(String, Subject, Vec<String>)>, String) {
@@ -11911,7 +12063,7 @@ mod tests {
 
         let library = BTreeMap::from([("c1".into(), talks(&[""]))]);
         let open = runner::start(&library, "c1", Subject::LinearIssue { issue: "uuid".into() }, serde_json::json!({}), "t");
-        let again = store.settle(&["c1".into()], vec![("c1".into(), Found::Issue(issue()))], checked_at(), "/bin/pinned", &[open], false);
+        let again = store.settle(&["c1".into()], vec![("c1".into(), Found::Issue(issue()))], checked_at(), "/bin/pinned", &[open], false, &Guards::default());
         assert!(again.starts.is_empty());
 
         let mut plain = Store { connectors: vec![linear_connector()], ..Store::default() };
@@ -12023,7 +12175,7 @@ mod tests {
         #[test]
         fn a_posthog_error_starts_one_graph_run_once_even_after_a_restart() {
             let (connectors, dir) = stored_with("observability-settle", vec![observing()], true);
-            let first = connectors.store.lock().unwrap().settle(&["c1".into()], vec![("c1".into(), found()), ("c1".into(), found())], checked_at(), "/bin/pinned", &[], false);
+            let first = connectors.store.lock().unwrap().settle(&["c1".into()], vec![("c1".into(), found()), ("c1".into(), found())], checked_at(), "/bin/pinned", &[], false, &Guards::default());
             assert_eq!(first.starts.len(), 1, "the same error twice in one check starts one run");
             assert!(first.work.is_empty(), "no fixed-pipeline session, though the workflow's graph was never edited");
             assert!(connectors.store.lock().unwrap().connectors[0].graph.is_none());
@@ -12031,13 +12183,13 @@ mod tests {
             assert_eq!(first.starts[0].input, observed());
             assert!(first.needs_save);
             assert_eq!(connectors.store.lock().unwrap().connectors[0].handled, [SUBJECT]);
-            let again = connectors.store.lock().unwrap().settle(&["c1".into()], vec![("c1".into(), found())], checked_at(), "/bin/pinned", &[], false);
+            let again = connectors.store.lock().unwrap().settle(&["c1".into()], vec![("c1".into(), found())], checked_at(), "/bin/pinned", &[], false, &Guards::default());
             assert!(again.starts.is_empty(), "a second check starts nothing");
             connectors.save(&connectors.store.lock().unwrap()).unwrap();
             drop(connectors);
             let reloaded = Connectors::new(FileStorage::new(dir.clone()), "/bin/pinned".into());
             assert_eq!(reloaded.store.lock().unwrap().connectors[0].handled, [SUBJECT]);
-            let restarted = reloaded.store.lock().unwrap().settle(&["c1".into()], vec![("c1".into(), found())], checked_at(), "/bin/pinned", &[], false);
+            let restarted = reloaded.store.lock().unwrap().settle(&["c1".into()], vec![("c1".into(), found())], checked_at(), "/bin/pinned", &[], false, &Guards::default());
             assert!(restarted.starts.is_empty(), "a restart starts nothing for it either");
             assert!(is_observed(&Subject::LinearIssue { issue: SUBJECT.into() }));
             assert!(!is_observed(&Subject::LinearIssue { issue: "uuid".into() }));
@@ -12049,7 +12201,7 @@ mod tests {
             let (connectors, dir) = stored_with("observability-moved", vec![observing()], true);
             let mobile = posthog::Account { project: "678".into(), project_name: "Mobile".into(), ..account() };
             connectors.store.lock().unwrap().posthog_projects = vec![account(), mobile];
-            let settle = |c: &Connectors| c.store.lock().unwrap().settle(&["c1".into()], vec![("c1".into(), found())], checked_at(), "/bin/pinned", &[], false);
+            let settle = |c: &Connectors| c.store.lock().unwrap().settle(&["c1".into()], vec![("c1".into(), found())], checked_at(), "/bin/pinned", &[], false, &Guards::default());
             let mut moved = connectors.store.lock().unwrap().connectors[0].clone();
             moved.trigger = Trigger::Observability { source: ObservabilitySource::Posthog { project: "678".into() } };
             connectors.store.lock().unwrap().connectors[0] = moved;
@@ -12065,7 +12217,7 @@ mod tests {
         #[test]
         fn errors_first_seen_before_a_workflow_was_turned_on_again_start_nothing() {
             let (connectors, dir) = stored_with("observability-again", vec![observing()], true);
-            let settle = |c: &Connectors| c.store.lock().unwrap().settle(&["c1".into()], vec![("c1".into(), found())], checked_at(), "/bin/pinned", &[], false);
+            let settle = |c: &Connectors| c.store.lock().unwrap().settle(&["c1".into()], vec![("c1".into(), found())], checked_at(), "/bin/pinned", &[], false, &Guards::default());
             // Turned off and on while its check ran: `since` moved past the error the check found.
             connectors.store.lock().unwrap().connectors[0].since = "2026-10-19T10:00:31Z".into();
             assert!(settle(&connectors).starts.is_empty(), "first seen 10:00:30, before the workflow came back on");
@@ -12496,7 +12648,8 @@ mod tests {
             assert!(is_github_issue(&opened.subject));
             let name = opened.args.windows(2).find(|pair| pair[0] == "--name").map(|pair| pair[1].clone()).unwrap();
             assert_eq!(name, "acme/app#42");
-            assert!(opened.args.contains(&"--worktree=gh-42".to_owned()));
+            let tag = github_worktree_tag("c1", "acme/app");
+            assert!(opened.args.contains(&format!("--worktree=gh-42-{tag}")));
             let prompt = opened.args.last().unwrap();
             assert!(framed(prompt), "{prompt}");
             let untouched = prompt.replace(&crate::untrusted::frame(crate::untrusted::GITHUB_ISSUE, &opened.input), "");
@@ -12524,7 +12677,7 @@ mod tests {
                 .store
                 .lock()
                 .unwrap()
-                .settle(&["c1".into()], vec![("c1".into(), Found::GithubIssue(issue()))], checked_at(), "/bin/pinned", &[], false);
+                .settle(&["c1".into()], vec![("c1".into(), Found::GithubIssue(issue()))], checked_at(), "/bin/pinned", &[], false, &Guards::default());
             assert!(settled.starts.is_empty());
             assert!(connectors.store.lock().unwrap().connectors[0].handled.is_empty());
             let _ = std::fs::remove_dir_all(dir);
@@ -12861,7 +13014,7 @@ mod tests {
             Connector {
                 id: id.into(),
                 name: format!("PR {id}"),
-                trigger: Trigger::GithubPr { repo: repo.into(), on, base: String::new(), label: String::new(), drafts: false },
+                trigger: Trigger::GithubPr { repo: repo.into(), on, base: String::new(), label: String::new(), drafts: false, forks: false },
                 since: "2026-10-19T10:00:00Z".into(),
                 ..linear_connector()
             }
@@ -12918,6 +13071,7 @@ mod tests {
                 draft: false,
                 head_ref: "feat/evil-branch".into(),
                 head_sha: "abcdef1234567890".into(),
+                head_repo: Some("acme/app".into()),
                 base_ref: "main".into(),
                 labels: vec!["ci".into(), "backend".into()],
                 created_at: "2026-10-19T10:05:00Z".into(),
@@ -12963,8 +13117,8 @@ mod tests {
                 (github::PrEvent::Approved, "approved"),
                 (github::PrEvent::Merged, "merged"),
             ] {
-                let json = json!({ "kind": "github-pr", "repo": "acme/app", "on": wire, "base": "main", "label": "ci", "drafts": true });
-                let want = Trigger::GithubPr { repo: "acme/app".into(), on: event, base: "main".into(), label: "ci".into(), drafts: true };
+                let json = json!({ "kind": "github-pr", "repo": "acme/app", "on": wire, "base": "main", "label": "ci", "drafts": true, "forks": true });
+                let want = Trigger::GithubPr { repo: "acme/app".into(), on: event, base: "main".into(), label: "ci".into(), drafts: true, forks: true };
                 let connector = connector_with(json.clone());
                 round_trips(&connector, &want);
                 assert_eq!(serde_json::to_value(&want).unwrap(), json);
@@ -12978,7 +13132,7 @@ mod tests {
         }
 
         #[test]
-        fn save_validates_repo_and_resets_since_on_event_base_label_or_drafts_change() {
+        fn save_validates_repo_and_resets_since_on_event_base_label_drafts_or_forks_change() {
             let (connectors, dir) = stored_with("gh-pr-save", vec![], false);
             assert_eq!(connectors.save_connector(watching_pr("c1", "acme/app", github::PrEvent::Opened)).err().as_deref(), Some(GITHUB_NOT_CONNECTED));
             assert!(connectors.save_connector(Connector { enabled: false, ..watching_pr("c1", "", github::PrEvent::Opened) }).is_ok());
@@ -12998,18 +13152,19 @@ mod tests {
             set_since(old);
             connectors
                 .save_connector(Connector {
-                    trigger: Trigger::GithubPr { repo: "https://github.com/Acme/App.git".into(), on: github::PrEvent::Opened, base: " ".into(), label: " ".into(), drafts: false },
+                    trigger: Trigger::GithubPr { repo: "https://github.com/Acme/App.git".into(), on: github::PrEvent::Opened, base: " ".into(), label: " ".into(), drafts: false, forks: false },
                     ..saved.clone()
                 })
                 .unwrap();
             assert_eq!(get_since(), old);
 
-            // Changing each of `on`, `base`, `label`, `drafts` resets `since`.
+            // Changing each of `on`, `base`, `label`, `drafts`, `forks` resets `since`.
             for next in [
-                Trigger::GithubPr { repo: "acme/app".into(), on: github::PrEvent::ChecksFailed, base: String::new(), label: String::new(), drafts: false },
-                Trigger::GithubPr { repo: "acme/app".into(), on: github::PrEvent::ChecksFailed, base: "main".into(), label: String::new(), drafts: false },
-                Trigger::GithubPr { repo: "acme/app".into(), on: github::PrEvent::ChecksFailed, base: "main".into(), label: "ci".into(), drafts: false },
-                Trigger::GithubPr { repo: "acme/app".into(), on: github::PrEvent::ChecksFailed, base: "main".into(), label: "ci".into(), drafts: true },
+                Trigger::GithubPr { repo: "acme/app".into(), on: github::PrEvent::ChecksFailed, base: String::new(), label: String::new(), drafts: false, forks: false },
+                Trigger::GithubPr { repo: "acme/app".into(), on: github::PrEvent::ChecksFailed, base: "main".into(), label: String::new(), drafts: false, forks: false },
+                Trigger::GithubPr { repo: "acme/app".into(), on: github::PrEvent::ChecksFailed, base: "main".into(), label: "ci".into(), drafts: false, forks: false },
+                Trigger::GithubPr { repo: "acme/app".into(), on: github::PrEvent::ChecksFailed, base: "main".into(), label: "ci".into(), drafts: true, forks: false },
+                Trigger::GithubPr { repo: "acme/app".into(), on: github::PrEvent::ChecksFailed, base: "main".into(), label: "ci".into(), drafts: true, forks: true },
             ] {
                 set_since(old);
                 let before = Utc::now();
@@ -13052,7 +13207,8 @@ mod tests {
             assert!(is_github_pr(&opened.subject) && is_github(&opened.subject));
             let name = opened.args.windows(2).find(|p| p[0] == "--name").map(|p| p[1].clone()).unwrap();
             assert_eq!(name, "acme/app#77 CI failed (abcdef1)");
-            assert!(opened.args.contains(&"--worktree=gh-pr-77-fail-abcdef1".to_owned()));
+            let tag = github_worktree_tag("c1", "acme/app");
+            assert!(opened.args.contains(&format!("--worktree=gh-pr-77-fail-abcdef1-{tag}")));
             assert!(!name.contains("Fix auth") && !name.contains("mallory") && !name.contains("evil-branch"));
             let prompt = opened.args.last().unwrap();
             assert!(framed(prompt));
@@ -13097,7 +13253,7 @@ mod tests {
                             "html_url": "https://github.com/acme/app/pull/77",
                             "user": { "login": "alice" },
                             "draft": false,
-                            "head": { "ref": "feat/slow", "sha": "deadbeef1234" },
+                            "head": { "ref": "feat/slow", "sha": "deadbeef1234", "repo": { "full_name": "acme/app" } },
                             "base": { "ref": "main" },
                             "labels": [],
                             "created_at": "2026-10-19T09:00:00Z",
@@ -13105,6 +13261,8 @@ mod tests {
                             "merged_at": null
                         }]),
                     )
+                } else if target.starts_with("/repos/acme/app/commits/deadbeef1234/check-suites?") {
+                    (200, None, json!({ "check_suites": [] }))
                 } else if target.starts_with("/repos/acme/app/commits/deadbeef1234/check-runs?") {
                     if !done_bg.load(std::sync::atomic::Ordering::SeqCst) {
                         (200, None, json!({ "check_runs": [{ "id": 1, "name": "ci", "app": { "id": 1 }, "status": "in_progress", "conclusion": null, "started_at": "2026-10-19T10:00:05Z" }] }))
@@ -13112,7 +13270,7 @@ mod tests {
                         // Finishes only 10s after initial since (even though wall-clock now is much later!).
                         (200, None, json!({ "check_runs": [{ "id": 1, "name": "ci", "app": { "id": 1 }, "status": "completed", "conclusion": "success", "completed_at": "2026-10-19T10:00:10Z" }] }))
                     }
-                } else if target == "/repos/acme/app/commits/deadbeef1234/status" {
+                } else if target.starts_with("/repos/acme/app/commits/deadbeef1234/status") {
                     (200, None, json!({ "state": "pending", "statuses": [] }))
                 } else {
                     (500, None, json!({ "message": format!("unexpected {target}") }))
@@ -13139,8 +13297,12 @@ mod tests {
             assert!(handed.lock().unwrap().is_empty());
             assert_eq!(connectors.store.lock().unwrap().connectors[0].since, initial_since, "CI poll must not advance since on quiet tick");
 
-            // Now CI completes at 10:00:10Z (> initial_since, << wall clock) -> fires cleanly!
+            // First green poll at 10:00:10Z (> initial_since, << wall clock): awaits second consecutive green poll.
             done.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(block_on(connectors.check_once(&open)).error, None);
+            assert!(handed.lock().unwrap().is_empty(), "first green poll must wait for confirmation");
+
+            // Second identical green poll fires cleanly!
             assert_eq!(block_on(connectors.check_once(&open)).error, None);
             assert_eq!(handed.lock().unwrap().len(), 1);
             assert_eq!(
@@ -13167,7 +13329,7 @@ mod tests {
                             "html_url": "https://github.com/acme/app/pull/77",
                             "user": { "login": "alice" },
                             "draft": false,
-                            "head": { "ref": "feat/new", "sha": "abc12345" },
+                            "head": { "ref": "feat/new", "sha": "abc12345", "repo": { "full_name": "acme/app" } },
                             "base": { "ref": "main" },
                             "labels": [],
                             "created_at": "2026-10-19T10:05:00Z",
@@ -13175,9 +13337,11 @@ mod tests {
                             "merged_at": null
                         }]),
                     )
+                } else if target.starts_with("/repos/acme/app/commits/abc12345/check-suites?") {
+                    (200, None, json!({ "check_suites": [] }))
                 } else if target.starts_with("/repos/acme/app/commits/abc12345/check-runs?") {
                     (200, None, json!({ "check_runs": [{ "id": 1, "name": "ci", "app": { "id": 1 }, "status": "completed", "conclusion": "success", "completed_at": "2026-10-19T10:06:00Z" }] }))
-                } else if target == "/repos/acme/app/commits/abc12345/status" {
+                } else if target.starts_with("/repos/acme/app/commits/abc12345/status") {
                     (200, None, json!({ "state": "pending", "statuses": [] }))
                 } else {
                     (500, None, json!({ "message": format!("unexpected {target}") }))
@@ -13202,10 +13366,15 @@ mod tests {
             };
 
             assert_eq!(block_on(connectors.check_once(&open)).error, None);
-            let started: Vec<String> = handed.lock().unwrap().iter().map(|r| r.connector.clone()).collect();
-            assert_eq!(started, vec!["c1", "c2", "c3"], "all three workflows must start independently without stealing each other's PR");
+            let started_1: Vec<String> = handed.lock().unwrap().iter().map(|r| r.connector.clone()).collect();
+            assert_eq!(started_1, vec!["c1", "c2"], "Opened workflows start independently; ChecksPassed awaits second green poll");
 
-            // Second poll starts nothing new.
+            // Second poll confirms ChecksPassed and starts c3 without colliding with c1/c2.
+            assert_eq!(block_on(connectors.check_once(&open)).error, None);
+            let started_2: Vec<String> = handed.lock().unwrap().iter().map(|r| r.connector.clone()).collect();
+            assert_eq!(started_2, vec!["c1", "c2", "c3"], "all three workflows must start independently without stealing each other's PR");
+
+            // Third poll starts nothing new.
             assert_eq!(block_on(connectors.check_once(&open)).error, None);
             assert_eq!(handed.lock().unwrap().len(), 3);
 
@@ -13243,7 +13412,7 @@ mod tests {
                             "html_url": "https://github.com/acme/app/pull/77",
                             "user": { "login": "alice" },
                             "draft": false,
-                            "head": { "ref": "feat/retry", "sha": "abc12345" },
+                            "head": { "ref": "feat/retry", "sha": "abc12345", "repo": { "full_name": "acme/app" } },
                             "base": { "ref": "main" },
                             "labels": [],
                             "created_at": "2026-10-19T10:05:00Z",
@@ -13281,6 +13450,505 @@ mod tests {
             assert_eq!(handed.lock().unwrap().len(), 1);
 
             let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn checks_passed_requires_two_consecutive_identical_green_polls_and_resets_on_needs_job() {
+            let phase = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+            let phase_bg = phase.clone();
+            let (addr, _) = spawn_mock_github(move |target| {
+                if target.starts_with("/repos/acme/app/pulls?state=open") {
+                    (
+                        200,
+                        None,
+                        json!([{
+                            "id": 77001,
+                            "number": 77,
+                            "state": "open",
+                            "title": "Needs job PR",
+                            "body": "Body",
+                            "html_url": "https://github.com/acme/app/pull/77",
+                            "user": { "login": "alice" },
+                            "draft": false,
+                            "head": { "ref": "feat/needs", "sha": "aaa1111", "repo": { "full_name": "acme/app" } },
+                            "base": { "ref": "main" },
+                            "labels": [],
+                            "created_at": "2026-10-19T09:00:00Z",
+                            "updated_at": "2026-10-19T09:00:00Z",
+                            "merged_at": null
+                        }]),
+                    )
+                } else if target.starts_with("/repos/acme/app/commits/aaa1111/check-suites?") {
+                    (200, None, json!({ "check_suites": [] }))
+                } else if target.starts_with("/repos/acme/app/commits/aaa1111/check-runs?") {
+                    match phase_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                        1 => (200, None, json!({ "check_runs": [{ "id": 1, "name": "build", "app": { "id": 1 }, "status": "completed", "conclusion": "success", "completed_at": "2026-10-19T10:01:00Z" }] })),
+                        2 => (
+                            200,
+                            None,
+                            json!({
+                                "check_runs": [
+                                    { "id": 1, "name": "build", "app": { "id": 1 }, "status": "completed", "conclusion": "success", "completed_at": "2026-10-19T10:01:00Z" },
+                                    { "id": 2, "name": "deploy-check", "app": { "id": 1 }, "status": "in_progress", "conclusion": null, "started_at": "2026-10-19T10:01:05Z" }
+                                ]
+                            }),
+                        ),
+                        _ => (
+                            200,
+                            None,
+                            json!({
+                                "check_runs": [
+                                    { "id": 1, "name": "build", "app": { "id": 1 }, "status": "completed", "conclusion": "success", "completed_at": "2026-10-19T10:01:00Z" },
+                                    { "id": 2, "name": "deploy-check", "app": { "id": 1 }, "status": "completed", "conclusion": "success", "completed_at": "2026-10-19T10:02:00Z" }
+                                ]
+                            }),
+                        ),
+                    }
+                } else if target.starts_with("/repos/acme/app/commits/aaa1111/status") {
+                    (200, None, json!({ "state": "pending", "statuses": [] }))
+                } else {
+                    (500, None, json!({ "message": format!("unexpected {target}") }))
+                }
+            });
+            let _guard = github::TestApiGuard::set(addr);
+
+            let (connectors, dir) = stored_with("gh-pr-2green", vec![watching_pr("c1", "acme/app", github::PrEvent::ChecksPassed)], true);
+            let handed = Arc::new(Mutex::new(Vec::<Run>::new()));
+            let handed_cb = handed.clone();
+            let open = move |work: Work| {
+                let handed_cb = handed_cb.clone();
+                async move {
+                    if let Work::Run(run) = work {
+                        handed_cb.lock().unwrap().push(run);
+                    }
+                    Ok::<(), String>(())
+                }
+            };
+
+            // Poll 1: job 1 green -> 0 starts (buffered).
+            assert_eq!(block_on(connectors.check_once(&open)).error, None);
+            assert!(handed.lock().unwrap().is_empty());
+
+            // Poll 2: needs job spawns (in_progress) -> resets confirmation, 0 starts.
+            phase.store(2, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(block_on(connectors.check_once(&open)).error, None);
+            assert!(handed.lock().unwrap().is_empty());
+
+            // Poll 3: both jobs green -> first green poll with new fingerprint, 0 starts.
+            phase.store(3, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(block_on(connectors.check_once(&open)).error, None);
+            assert!(handed.lock().unwrap().is_empty(), "must wait for second consecutive poll after needs job finishes");
+
+            // Poll 4: identical green fingerprint -> confirmed, starts!
+            assert_eq!(block_on(connectors.check_once(&open)).error, None);
+            assert_eq!(handed.lock().unwrap().len(), 1);
+
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn checks_failed_and_changes_requested_enforce_live_run_cooldown_and_cap_without_burning_keys() {
+            let t0 = checked_at();
+            let pr_key = pr_guard_key("acme/app", 77);
+            let c_fail = watching_pr("c_fail", "acme/app", github::PrEvent::ChecksFailed);
+            let c_rev = watching_pr("c_rev", "acme/app", github::PrEvent::ChangesRequested);
+            let mut store = Store { connectors: vec![c_fail.clone(), c_rev.clone()], ..Store::default() };
+            let mut guards = Guards::default();
+
+            let make_fail = |sha: &str| {
+                let mut m = sample_pr_match(github::PrEvent::ChecksFailed);
+                m.pr.head_sha = sha.into();
+                Found::GithubPr(m)
+            };
+            let make_rev = |rev_id: u64| {
+                let mut m = sample_pr_match(github::PrEvent::ChangesRequested);
+                m.review.as_mut().unwrap().id = rev_id;
+                Found::GithubPr(m)
+            };
+
+            // 1. While a workflow has a live run on PR #77, a new ChecksFailed (new SHA) or ChangesRequested (new review)
+            //    is skipped WITHOUT claiming its key, and `since` is held.
+            let lib_fail = BTreeMap::from([("c_fail".to_owned(), migrate(&c_fail))]);
+            let live_fail = runner::start(&lib_fail, "c_fail", make_fail("sha1").subject(), Value::Null, "t");
+            let lib_rev = BTreeMap::from([("c_rev".to_owned(), migrate(&c_rev))]);
+            let live_rev = runner::start(&lib_rev, "c_rev", make_rev(100).subject(), Value::Null, "t");
+
+            let initial_rev_since = store.connectors[1].since.clone();
+            let s1 = store.settle(
+                &["c_fail".into(), "c_rev".into()],
+                vec![("c_fail".into(), make_fail("sha2")), ("c_rev".into(), make_rev(101))],
+                t0,
+                "/bin/pinned",
+                &[live_fail.clone(), live_rev.clone()],
+                false,
+                &guards,
+            );
+            assert!(s1.starts.is_empty(), "live run on PR #77 must block new ChecksFailed/ChangesRequested");
+            assert!(store.connectors[0].handled.is_empty(), "ChecksFailed key must NOT be burned while deferred");
+            assert!(store.connectors[1].handled.is_empty(), "ChangesRequested key must NOT be burned while deferred");
+            assert_eq!(store.connectors[1].since, initial_rev_since, "since must stay held while ChangesRequested is deferred");
+
+            // Once live runs finish, both sha2 and rev 101 start!
+            let mut done_fail = live_fail;
+            done_fail.status = Status::Done;
+            let mut done_rev = live_rev;
+            done_rev.status = Status::Done;
+            let s2 = store.settle(
+                &["c_fail".into(), "c_rev".into()],
+                vec![("c_fail".into(), make_fail("sha2")), ("c_rev".into(), make_rev(101))],
+                t0,
+                "/bin/pinned",
+                &[done_fail.clone(), done_rev.clone()],
+                false,
+                &guards,
+            );
+            assert_eq!(s2.starts.len(), 2, "once live runs finish, deferred events start");
+            guards.pr_started("c_fail", &pr_key, t0);
+            guards.pr_started("c_rev", &pr_key, t0);
+
+            // 2. Cooldown (15 min): at t0 + 5m, sha3 and rev 102 are deferred without burning their keys.
+            let t_cooled = t0 + chrono::Duration::minutes(5);
+            let s3 = store.settle(
+                &["c_fail".into(), "c_rev".into()],
+                vec![("c_fail".into(), make_fail("sha3")), ("c_rev".into(), make_rev(102))],
+                t_cooled,
+                "/bin/pinned",
+                &[],
+                false,
+                &guards,
+            );
+            assert!(s3.starts.is_empty(), "cooldown must skip second start within 15 min");
+            assert!(!store.connectors[0].handled.iter().any(|k| k.ends_with("sha3")), "sha3 key must NOT be burned during cooldown");
+            assert!(!store.connectors[1].handled.iter().any(|k| k.ends_with("102")), "rev 102 key must NOT be burned during cooldown");
+            assert_eq!(store.connectors[1].since, initial_rev_since, "since stays held during cooldown deferral");
+
+            // After cooldown expires (t0 + 16m), sha3 and rev 102 start!
+            let t_after_cd = t0 + chrono::Duration::minutes(16);
+            let s4 = store.settle(
+                &["c_fail".into(), "c_rev".into()],
+                vec![("c_fail".into(), make_fail("sha3")), ("c_rev".into(), make_rev(102))],
+                t_after_cd,
+                "/bin/pinned",
+                &[],
+                false,
+                &guards,
+            );
+            assert_eq!(s4.starts.len(), 2, "after cooldown expires, deferred events fire");
+            guards.pr_started("c_fail", &pr_key, t_after_cd);
+
+            // 3. Cap (ISSUE_CAP = 4 in CAP_WINDOW = 60 min): 4 starts within 60m with newest > 15m ago -> 5th is blocked by cap without burning key!
+            let mut cap_guards = Guards::default();
+            let t_check = t0 + chrono::Duration::minutes(59);
+            for mins in [1, 12, 24, 40] {
+                cap_guards.pr_started("c_fail", &pr_key, t0 + chrono::Duration::minutes(mins));
+            }
+            assert_eq!(cap_guards.pr_refusal("c_fail", &pr_key, t_check, &[]), Some(Refusal::Capped));
+            let s_cap = store.settle(
+                &["c_fail".into()],
+                vec![("c_fail".into(), make_fail("sha5"))],
+                t_check,
+                "/bin/pinned",
+                &[],
+                false,
+                &cap_guards,
+            );
+            assert!(s_cap.starts.is_empty(), "5th start within 60 min must be capped");
+            assert!(!store.connectors[0].handled.iter().any(|k| k.ends_with("sha5")), "capped event key must NOT be burned");
+        }
+
+        #[test]
+        fn truncated_github_scan_holds_since() {
+            let (addr, _) = spawn_mock_github(|target| {
+                if target.starts_with("/repos/acme/app/issues?") {
+                    let items: Vec<Value> = (1..=27)
+                        .map(|n| {
+                            json!({
+                                "id": 90000 + n,
+                                "number": n,
+                                "title": format!("Old #{n}"),
+                                "body": "Body",
+                                "html_url": format!("https://github.com/acme/app/issues/{n}"),
+                                "user": { "login": "bob" },
+                                "labels": [{ "name": "bug" }],
+                                "created_at": "2026-10-01T10:00:00Z"
+                            })
+                        })
+                        .collect();
+                    (200, None, Value::Array(items))
+                } else if target.contains("/events?per_page=100") {
+                    (200, None, json!([]))
+                } else {
+                    (500, None, json!({ "message": format!("unexpected {target}") }))
+                }
+            });
+            let _guard = github::TestApiGuard::set(addr);
+
+            let initial_since = "2026-10-19T10:00:00Z";
+            let c = Connector {
+                id: "c1".into(),
+                name: "Issues".into(),
+                trigger: Trigger::GithubIssue { repo: "acme/app".into(), label: "bug".into() },
+                since: initial_since.into(),
+                ..linear_connector()
+            };
+            let (connectors, dir) = stored_with("gh-truncated-since", vec![c], true);
+            let open = |_work: Work| async { Ok::<(), String>(()) };
+
+            assert_eq!(block_on(connectors.check_once(&open)).error, None);
+            assert_eq!(
+                connectors.store.lock().unwrap().connectors[0].since,
+                initial_since,
+                "truncated scan must hold since instead of advancing past uninspected issues"
+            );
+
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn github_starts_capped_per_check_and_connect_github_resets_since() {
+            let (addr, _) = spawn_mock_github(|target| {
+                if target == "/user" {
+                    (200, None, json!({ "login": "octocat", "name": "Octocat" }))
+                } else if target.starts_with("/repos/acme/app/issues?") {
+                    let items: Vec<Value> = (1..=5)
+                        .map(|n| {
+                            json!({
+                                "id": 80000 + n,
+                                "number": n,
+                                "title": format!("Issue #{n}"),
+                                "body": "Body",
+                                "html_url": format!("https://github.com/acme/app/issues/{n}"),
+                                "user": { "login": "bob" },
+                                "labels": [{ "name": "bug" }],
+                                "created_at": format!("2026-10-19T10:0{n}:00Z")
+                            })
+                        })
+                        .collect();
+                    (200, None, Value::Array(items))
+                } else if target.starts_with("/repos/acme/app/pulls?state=open") {
+                    let prs: Vec<Value> = (1..=5)
+                        .map(|n| {
+                            json!({
+                                "id": 70000 + n,
+                                "number": n,
+                                "state": "open",
+                                "title": format!("PR #{n}"),
+                                "body": "Body",
+                                "html_url": format!("https://github.com/acme/app/pull/{n}"),
+                                "user": { "login": "alice" },
+                                "draft": false,
+                                "head": { "ref": format!("feat/{n}"), "sha": format!("sha{n}"), "repo": { "full_name": "acme/app" } },
+                                "base": { "ref": "main" },
+                                "labels": [],
+                                "created_at": format!("2026-10-19T10:0{n}:00Z"),
+                                "updated_at": format!("2026-10-19T10:0{n}:00Z"),
+                                "merged_at": null
+                            })
+                        })
+                        .collect();
+                    (200, None, Value::Array(prs))
+                } else {
+                    (500, None, json!({ "message": format!("unexpected {target}") }))
+                }
+            });
+            let _guard = github::TestApiGuard::set(addr);
+
+            let old = "2026-10-19T10:00:00Z";
+            let c_issue = Connector {
+                id: "c_issue".into(),
+                name: "Issues".into(),
+                trigger: Trigger::GithubIssue { repo: "acme/app".into(), label: "bug".into() },
+                since: old.into(),
+                ..linear_connector()
+            };
+            let c_pr = Connector { since: old.into(), ..watching_pr("c_pr", "acme/app", github::PrEvent::Opened) };
+            let c_linear = Connector { id: "c_lin".into(), since: old.into(), ..linear_connector() };
+            let (connectors, dir) = stored_with("gh-cap-reconnect", vec![c_issue, c_pr, c_linear], true);
+            let handed = Arc::new(Mutex::new(Vec::<Run>::new()));
+            let handed_cb = handed.clone();
+            let open = move |work: Work| {
+                let handed_cb = handed_cb.clone();
+                async move {
+                    if let Work::Run(run) = work {
+                        handed_cb.lock().unwrap().push(run);
+                    }
+                    Ok::<(), String>(())
+                }
+            };
+
+            // Poll 1: 5 matching issues + 5 matching PRs -> at most 3 started per workflow, 2 left unclaimed!
+            assert_eq!(block_on(connectors.check_once(&open)).error, None);
+            {
+                let runs = handed.lock().unwrap();
+                assert_eq!(runs.iter().filter(|r| r.connector == "c_issue").count(), GITHUB_STARTS_PER_CHECK);
+                assert_eq!(runs.iter().filter(|r| r.connector == "c_pr").count(), GITHUB_STARTS_PER_CHECK);
+            }
+            {
+                let store = connectors.store.lock().unwrap();
+                assert_eq!(store.connectors[0].handled.len(), GITHUB_STARTS_PER_CHECK);
+                assert_eq!(store.connectors[1].handled.len(), GITHUB_STARTS_PER_CHECK);
+                assert_eq!(store.connectors[0].since, old);
+                assert_eq!(store.connectors[1].since, old);
+            }
+
+            // Poll 2: remaining 2 issues + 2 PRs start!
+            assert_eq!(block_on(connectors.check_once(&open)).error, None);
+            {
+                let runs = handed.lock().unwrap();
+                assert_eq!(runs.iter().filter(|r| r.connector == "c_issue").count(), 5);
+                assert_eq!(runs.iter().filter(|r| r.connector == "c_pr").count(), 5);
+            }
+
+            // Reconnecting GitHub resets `since` on both GitHub workflows, leaving Linear untouched.
+            {
+                let mut store = connectors.store.lock().unwrap();
+                store.connectors[0].since = old.into();
+                store.connectors[1].since = old.into();
+                store.connectors[2].since = old.into();
+            }
+            let before = Utc::now();
+            block_on(connectors.connect_github(TOKEN)).unwrap();
+            {
+                let store = connectors.store.lock().unwrap();
+                let s_issue = DateTime::parse_from_rfc3339(&store.connectors[0].since).unwrap().with_timezone(&Utc);
+                let s_pr = DateTime::parse_from_rfc3339(&store.connectors[1].since).unwrap().with_timezone(&Utc);
+                assert!(s_issue >= before, "connect_github must reset since on GithubIssue workflow");
+                assert!(s_pr >= before, "connect_github must reset since on GithubPr workflow");
+                assert_eq!(store.connectors[2].since, old, "connect_github must leave non-GitHub workflow since untouched");
+            }
+
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn classify_failure_before_session_unclaims_github_key_for_retry_and_caps_retries() {
+            let (addr, _) = spawn_mock_github(|target| {
+                if target.starts_with("/repos/acme/app/issues?") {
+                    (
+                        200,
+                        None,
+                        json!([{
+                            "id": 90042,
+                            "number": 42,
+                            "state": "open",
+                            "title": "Classify me",
+                            "body": "Body",
+                            "html_url": "https://github.com/acme/app/issues/42",
+                            "user": { "login": "bob" },
+                            "labels": [{ "name": "bug" }],
+                            "created_at": "2026-10-19T10:05:00Z"
+                        }]),
+                    )
+                } else if target == "/repos/acme/app/issues/42" {
+                    (
+                        200,
+                        None,
+                        json!({
+                            "id": 90042,
+                            "number": 42,
+                            "state": "open",
+                            "title": "Classify me",
+                            "body": "Body",
+                            "html_url": "https://github.com/acme/app/issues/42",
+                            "user": { "login": "bob" },
+                            "labels": [{ "name": "bug" }],
+                            "created_at": "2026-10-19T10:05:00Z"
+                        }),
+                    )
+                } else {
+                    (500, None, json!({ "message": format!("unexpected {target}") }))
+                }
+            });
+            let _guard = github::TestApiGuard::set(addr);
+
+            let mut c = Connector {
+                id: "c1".into(),
+                name: "Classify GH".into(),
+                trigger: Trigger::GithubIssue { repo: "acme/app".into(), label: "bug".into() },
+                since: "2026-10-19T10:00:00Z".into(),
+                ask: Some(classifying()),
+                ..linear_connector()
+            };
+            c.graph = Some(migrate(&c));
+            let (connectors, dir) = stored_with("gh-classify-retry", vec![c], true);
+            let handed = Arc::new(Mutex::new(Vec::<Run>::new()));
+            let handed_cb = handed.clone();
+            let open = move |work: Work| {
+                let handed_cb = handed_cb.clone();
+                async move {
+                    if let Work::Run(run) = work {
+                        handed_cb.lock().unwrap().push(run);
+                    }
+                    Ok::<(), String>(())
+                }
+            };
+
+            // Poll 1: VERCEL_KEY missing -> Classify fails before session opens -> key is unclaimed!
+            let first = block_on(connectors.check_once(&open));
+            assert!(first.error.is_some(), "missing gateway key must fail Classify");
+            assert!(handed.lock().unwrap().is_empty());
+            assert!(
+                connectors.store.lock().unwrap().connectors[0].handled.is_empty(),
+                "pre-session Classify failure must unclaim GitHub key for retry"
+            );
+
+            // Poll 2: gateway recovers -> retries automatically and opens session!
+            connectors.storage.write_key(VERCEL_KEY, "vck_test").unwrap();
+            let _reply = TestReply::set(r#"{"kind":"bug","agent":"yes"}"#.into());
+            let second = block_on(connectors.check_once(&open));
+            assert_eq!(second.error, None);
+            assert_eq!(handed.lock().unwrap().len(), 1, "next poll must retry and open the session");
+            drop(_reply);
+
+            // Verify retry cap (at most 2 automatic retries): 3 consecutive pre-session failures stop retrying.
+            let (connectors2, dir2) = stored_with(
+                "gh-classify-cap",
+                vec![{
+                    let mut c = Connector {
+                        id: "c1".into(),
+                        name: "Classify GH".into(),
+                        trigger: Trigger::GithubIssue { repo: "acme/app".into(), label: "bug".into() },
+                        since: "2026-10-19T10:00:00Z".into(),
+                        ask: Some(classifying()),
+                        ..linear_connector()
+                    };
+                    c.graph = Some(migrate(&c));
+                    c
+                }],
+                true,
+            );
+            // Attempt 1 (prior=0 < 2 -> unclaimed), Attempt 2 (prior=1 < 2 -> unclaimed), Attempt 3 (prior=2 -> stays claimed!)
+            assert!(block_on(connectors2.check_once(&open)).error.is_some());
+            assert!(connectors2.store.lock().unwrap().connectors[0].handled.is_empty());
+            assert!(block_on(connectors2.check_once(&open)).error.is_some());
+            assert!(connectors2.store.lock().unwrap().connectors[0].handled.is_empty());
+            assert!(block_on(connectors2.check_once(&open)).error.is_some());
+            assert!(!connectors2.store.lock().unwrap().connectors[0].handled.is_empty(), "3rd failure must keep key claimed");
+
+            let _ = std::fs::remove_dir_all(dir);
+            let _ = std::fs::remove_dir_all(dir2);
+        }
+
+        #[test]
+        fn github_worktree_names_are_disambiguated_across_workflows_and_repos() {
+            let wt = |run: &Run| run.args.iter().find(|a| a.starts_with("--worktree=")).unwrap().clone();
+
+            // Two workflows on the same PR produce distinct --worktree names.
+            let m = sample_pr_match(github::PrEvent::Opened);
+            let trigger = Found::GithubPr(m).trigger(checked_at()).unwrap();
+            let r1 = graph_opening(&watching_pr("wf-a", "acme/app", github::PrEvent::Opened), &trigger, &[], "", None, "/bin/pinned", false).unwrap();
+            let r2 = graph_opening(&watching_pr("wf-b", "acme/app", github::PrEvent::Opened), &trigger, &[], "", None, "/bin/pinned", false).unwrap();
+            assert_ne!(wt(&r1), wt(&r2), "two workflows on the same PR must get distinct worktree names");
+
+            // Two repos with the same issue number produce distinct --worktree names.
+            let c1 = Connector {
+                id: "wf-1".into(),
+                trigger: Trigger::GithubIssue { repo: "acme/one".into(), label: String::new() },
+                ..linear_connector()
+            };
+            let i1 = github_issue_opening(&c1, "acme/one", 42, "issue 42", "/bin/pinned");
+            let i2 = github_issue_opening(&c1, "acme/two", 42, "issue 42", "/bin/pinned");
+            assert_ne!(wt(&i1), wt(&i2), "two repos with the same issue number must get distinct worktree names");
         }
     }
 
@@ -16863,7 +17531,7 @@ mod tests {
             // The called workflow names bot A, which it ignores: it answers with the thread's bot.
             let called = Connector { slack_bot: "UA".into(), ..called() };
             let (connectors, dir) = two_bots("routing-called", vec![Connector { slack_bot: "UB".into(), ..router() }, called]);
-            let settled = connectors.store.lock().unwrap().settle(&[], vec![("c5".into(), routed("doubt", "c6", None))], Utc::now(), "/bin/pinned", &[], false);
+            let settled = connectors.store.lock().unwrap().settle(&[], vec![("c5".into(), routed("doubt", "c6", None))], Utc::now(), "/bin/pinned", &[], false, &Guards::default());
             assert_eq!(settled.work.len(), 1);
             assert_eq!(connectors.store.lock().unwrap().slack_threads.get(&format!("C0123ABCD:{THREAD}")).map(String::as_str), Some("UB"));
             assert_eq!(block_on(connectors.slack_reply("c6", "C0123ABCD", THREAD, "here is how")), Ok("posted the reply in the Slack thread".into()));
@@ -16885,8 +17553,8 @@ mod tests {
                 posts: posts().into(),
             };
             let now = Utc::now();
-            let first = connectors.store.lock().unwrap().settle(&[], vec![("ca".into(), mention(now))], now, "/bin/pinned", &[], false);
-            let later = connectors.store.lock().unwrap().settle(&[], vec![("cb".into(), mention(now))], now, "/bin/pinned", &[], false);
+            let first = connectors.store.lock().unwrap().settle(&[], vec![("ca".into(), mention(now))], now, "/bin/pinned", &[], false, &Guards::default());
+            let later = connectors.store.lock().unwrap().settle(&[], vec![("cb".into(), mention(now))], now, "/bin/pinned", &[], false, &Guards::default());
             assert_eq!((first.work.len(), later.work.len()), (1, 0));
             let key = format!("C0123ABCD:{THREAD}");
             assert_eq!(connectors.store.lock().unwrap().slack_threads.get(&key).map(String::as_str), Some("UA"));

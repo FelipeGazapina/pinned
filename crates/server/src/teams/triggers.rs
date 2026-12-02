@@ -220,6 +220,7 @@ mod tests {
                 base: String::new(),
                 label: String::new(),
                 drafts: false,
+                forks: false,
             };
             assert_eq!(kind(&trigger), expected);
         }

@@ -233,6 +233,8 @@ pub enum Watch {
         label: String,
         #[serde(default)]
         drafts: bool,
+        #[serde(default)]
+        forks: bool,
     },
 }
 
@@ -711,7 +713,7 @@ mod tests {
             "trigger",
             "Start",
             NodeKind::Trigger {
-                watch: Watch::GithubPr { repo: "acme/app".into(), on: crate::github::PrEvent::ChecksFailed, base: "main".into(), label: String::new(), drafts: false },
+                watch: Watch::GithubPr { repo: "acme/app".into(), on: crate::github::PrEvent::ChecksFailed, base: "main".into(), label: String::new(), drafts: false, forks: false },
             },
         );
         let ask = node("ask", "Ask", classify(None, &[("yes", "Yes"), ("no", "No")], Gate::Direct, Fallback::None));

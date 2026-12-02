@@ -98,8 +98,8 @@ fn watch_of(trigger: &Trigger) -> Watch {
         Trigger::Schedule { schedule, tz } => Watch::Schedule { schedule: schedule.clone(), tz: tz.clone() },
         Trigger::Observability { source } => Watch::Observability { source: source.clone() },
         Trigger::GithubIssue { repo, label } => Watch::GithubIssue { repo: repo.clone(), label: label.clone() },
-        Trigger::GithubPr { repo, on, base, label, drafts } => {
-            Watch::GithubPr { repo: repo.clone(), on: *on, base: base.clone(), label: label.clone(), drafts: *drafts }
+        Trigger::GithubPr { repo, on, base, label, drafts, forks } => {
+            Watch::GithubPr { repo: repo.clone(), on: *on, base: base.clone(), label: label.clone(), drafts: *drafts, forks: *forks }
         }
     }
 }
@@ -650,6 +650,7 @@ mod tests {
                 base: "main".into(),
                 label: "ci".into(),
                 drafts: true,
+                forks: true,
             },
             None,
             "Analyzing",
@@ -670,6 +671,7 @@ mod tests {
                                 base: "main".into(),
                                 label: "ci".into(),
                                 drafts: true,
+                                forks: true,
                             },
                         },
                     ),
@@ -682,7 +684,7 @@ mod tests {
         let minimal: Watch = serde_json::from_str(r#"{ "kind": "github-pr", "repo": "acme/app", "on": "opened" }"#).unwrap();
         assert_eq!(
             minimal,
-            Watch::GithubPr { repo: "acme/app".into(), on: crate::github::PrEvent::Opened, base: String::new(), label: String::new(), drafts: false }
+            Watch::GithubPr { repo: "acme/app".into(), on: crate::github::PrEvent::Opened, base: String::new(), label: String::new(), drafts: false, forks: false }
         );
     }
 }
