@@ -303,7 +303,7 @@ body[data-page="settings"] #workspace, body:not([data-page="settings"]) #setting
 .run-now-outcome.started { color: var(--done); }
 .run-now-outcome.refused { color: var(--s-error, #ff6b6b); }
 .run-now-outcome .link { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; }
-.workflow-list-actions { display: flex; flex-wrap: wrap; gap: 10px; margin: 10px 0; }
+.workflow-list-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-block: 10px; }
 .workflow-list-actions .new-card { flex: 1 1 180px; margin: 0; }
 .new-card { width: 100%; margin: 10px 0; padding: 10px; border: 1px dashed var(--border); border-radius: 10px; color: var(--muted); }
 .new-card:hover { color: var(--fg); border-color: var(--working); }
