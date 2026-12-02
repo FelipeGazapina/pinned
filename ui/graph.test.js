@@ -452,6 +452,18 @@ test("manual and schedule triggers round-trip through the graph watch", () => {
   assert.deepEqual(triggerFromWatch(watchOf(scheduled)), scheduled);
 });
 
+test("a github-issue trigger round-trips through the graph watch and startingGraph, with and without a label", () => {
+  const labeled = { kind: "github-issue", repo: "acme/app", label: "claude" };
+  assert.deepEqual(watchOf(labeled), labeled);
+  assert.deepEqual(triggerFromWatch(watchOf(labeled)), labeled);
+  const anyIssue = { kind: "github-issue", repo: "acme/app", label: "" };
+  assert.deepEqual(watchOf({ kind: "github-issue", repo: "acme/app" }), anyIssue);
+  assert.deepEqual(triggerFromWatch(watchOf(anyIssue)), anyIssue);
+  const graph = startingGraph({ trigger: labeled, repo: "acme/app" });
+  assert.deepEqual(graph.nodes[0].watch, labeled);
+  assert.equal(graph.nodes[1].repo, "acme/app");
+});
+
 test("starting graph keeps a linear status watch", () => {
   const graph = startingGraph({ trigger: { kind: "linear-status", from: "", to: "Ready", scope: { team: "ENG", project: "" }, by: "anyone" } });
   assert.deepEqual(graph.nodes[0].watch, { kind: "linear-status", from: "", to: "Ready", scope: { team: "ENG", project: "" }, by: "anyone" });

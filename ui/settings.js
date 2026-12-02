@@ -14,6 +14,11 @@ const DEFAULT_INSTRUCTIONS = `Resolve the Linear issue below in this repository,
 2. Implement the change and run the project's existing tests and checks.
 3. Commit, push and open a pull request with gh pr create. Put the issue identifier in the title and summarize the change.
 4. If a Linear tool is available, comment the pull request link on the issue.`;
+const GITHUB_ISSUE_INSTRUCTIONS = `Resolve the GitHub issue below in this repository, end to end, without waiting for me.
+
+1. Read the issue and the code it touches. Create a branch named after the issue number.
+2. Implement the change and run the project's existing tests and checks.
+3. Commit, push and open a pull request with gh pr create. Reference the issue in the body and summarize the change.`;
 const SLACK_INSTRUCTIONS = `Someone mentioned you in the Slack thread below. Triage it in this repository, without waiting for me.
 
 - If it reports a bug, reproduce it or trace it through the code, and reply with your analysis: the cause, where it lives, and how to fix it.
@@ -55,6 +60,7 @@ const DEFAULT_CATEGORIES = [
 ];
 const sessionSteps = (c, event) => [["ask", event], ["agent", ""], ["reply", ""], ["bug", ""], ...(c.fix === "off" ? [] : [["coding", "starts the fix"], ["review", "pull request opened"], ["proof", ""]])];
 const ISSUE_STEPS = () => [["ask", "new issue"], ["picked", ""], ["agent", ""], ["coding", "starts changing code"], ["review", "pull request opened"], ["proof", ""]];
+const GITHUB_ISSUE_STEPS = () => [["ask", "new issue"], ["agent", ""], ["proof", ""]];
 const LINEAR_SCOPE = () => ({ team: "", project: "" });
 const CHANGED_BY = { anyone: "Anyone", me: "Me", "not-me": "Someone else" };
 const statusMove = (trigger) => {
@@ -184,6 +190,25 @@ const TRIGGERS = {
     trigger: () => ({ kind: "manual" }),
     instructions: () => "",
     sentence: (c, where) => `Runs only when you click Run now; ${who(c)} runs it${where}.`,
+  },
+  "github-issue": {
+    text: "A GitHub issue gets a label",
+    pitch: "Claude resolves the GitHub issue and opens a pull request.",
+    needs: "github",
+    step: "github-trigger",
+    steps: GITHUB_ISSUE_STEPS,
+    subject: "issue",
+    name: "Resolve labeled GitHub issues",
+    defaults: { worktree: true, columns: { picked: "", coding: "", review: "" } },
+    trigger: (was) => ({ kind: "github-issue", repo: was?.repo ?? suggestions.repos[0] ?? "", label: was?.label ?? "claude" }),
+    instructions: () => GITHUB_ISSUE_INSTRUCTIONS,
+    sentence: (c, where) => {
+      const repo = (c.trigger.repo ?? "").trim() || "a GitHub repo";
+      const label = (c.trigger.label ?? "").trim();
+      return label
+        ? `When an issue in ${repo} gets the label “${label}”, ${who(c)} picks it up${where}.`
+        : `When an issue is opened in ${repo}, ${who(c)} picks it up${where}.`;
+    },
   },
 };
 const orList = (names) => new Intl.ListFormat("en", { type: "disjunction" }).format(names);
@@ -563,8 +588,8 @@ function githubCardHtml() {
            <button class="primary" data-action="connect-github">Connect</button></div></li>
        </ol>
        <p class="error" id="github-error"></p>`;
-  return `<div class="card">
-      <div class="card-head"><span class="logo" data-logo="github">${LOGOS.github}</span><div><b>GitHub</b><div class="hint">Clones your repositories on any machine that lacks them, private ones too</div></div>
+  return `<div class="card" id="github-card">
+      <div class="card-head"><span class="logo" data-logo="github">${LOGOS.github}</span><div><b>GitHub</b><div class="hint">Clones your repositories and starts workflows from GitHub issues</div></div>
         <span class="badge" data-on="${!!account}">${account ? "Connected" : "Not connected"}</span></div>
       ${body}
     </div>`;
@@ -704,6 +729,7 @@ const hasSlack = () => !!(settings.slack_bots?.length || settings.slack);
 const NEEDS = {
   linear: { name: "Linear", connected: () => !!settings.linear },
   slack: { name: "Slack", connected: () => hasSlack() },
+  github: { name: "GitHub", connected: () => !!settings.github },
   posthog: { name: "PostHog", connected: () => posthogProjects().length > 0 },
 };
 const triggerReady = (kind) => NEEDS[TRIGGERS[kind]?.needs]?.connected() ?? true;
@@ -1051,6 +1077,24 @@ ${slackBotSelect(c)}
       <p class="hint">pinned checks PostHog every minute, only for errors first seen after the workflow is saved, turned on or moved to another project, and starts each error once. Resolved and suppressed errors start nothing.</p>`;
     },
   },
+  "github-trigger": {
+    tone: "github",
+    icon: "◉",
+    app: "GitHub",
+    title: "Issue gets a label",
+    trigger: true,
+    summary: (c) => {
+      const repo = (c.trigger.repo ?? "").trim();
+      const label = (c.trigger.label ?? "").trim();
+      if (!repo) return "Pick a repository";
+      return label ? `${repo} · “${label}”` : `${repo} · any new issue`;
+    },
+    issues: (c) => [!settings.github && "Connect GitHub under Connectors.", !(c.trigger.repo ?? "").trim() && "Pick a GitHub repository (owner/repo)."].filter(Boolean),
+    fields: (c) => `${kindHtml(c)}${connectForHtml("github-issue")}
+      <label>Repository ${input("trigger.repo", c.trigger.repo ?? "", 'list="github-repos" placeholder="owner/repo" autocomplete="off" spellcheck="false"')}</label>
+      <label>Label ${input("trigger.label", c.trigger.label ?? "", 'placeholder="claude (leave empty for any new issue)" autocomplete="off"')}</label>
+      <p class="hint">pinned checks GitHub every minute, only for open issues created or labeled after the workflow is saved, and starts each issue once.</p>`,
+  },
   ticket: {
     tone: "linear",
     icon: "⚑",
@@ -1361,8 +1405,8 @@ function connectorsHtml() {
   const intro = `<h2>Workflows</h2>
     <p class="hint">A workflow watches a connector and opens a Claude Code tab on its own when something happens, so the agent starts before you ask.</p>
     ${workflowNotice()}`;
-  if (!settings.linear && !hasSlack() && !settings.posthog && !settings.connectors.length) {
-    return `${intro}<div class="card"><p>Connect Linear, Slack or PostHog first.</p>
+  if (!settings.linear && !hasSlack() && !settings.github && !settings.posthog && !settings.connectors.length) {
+    return `${intro}<div class="card"><p>Connect Linear, Slack, GitHub or PostHog first.</p>
       <div class="actions"><button class="primary" data-action="go-integrations">Go to Connectors</button>
       <button class="secondary" data-action="import-connector">Import workflow</button></div></div>`;
   }
@@ -1497,6 +1541,7 @@ const WATCH_STEP = {
   called: "called-trigger",
   observability: "observability-trigger",
   manual: "manual-trigger",
+  "github-issue": "github-trigger",
 };
 const LINEAR_TRIGGER = new Set(["linear-label", "linear-status", "linear-assigned"]);
 
@@ -1590,11 +1635,16 @@ function graphNodeSummary(node, c) {
  * A called workflow may be called with either subject. */
 function slackRun(c) {
   const kind = runKind(c);
-  return !LINEAR_TRIGGER.has(kind) && kind !== "observability";
+  return !LINEAR_TRIGGER.has(kind) && kind !== "observability" && kind !== "github-issue";
 }
 const runKind = (c) => c.graph?.nodes?.find((n) => graphNodeKind(n) === "trigger")?.watch?.kind ?? c.trigger?.kind ?? "called";
-/** What a step that acts on the run's thread or issue says under an observability trigger, which gives it neither. */
-const noSubject = (c) => runKind(c) === "observability" && "This step needs a Slack thread or a Linear issue, which an observability trigger does not give it.";
+/** What a step that acts on the run's thread or issue says under an observability or GitHub issue trigger, which gives it neither. */
+const noSubject = (c) => {
+  const kind = runKind(c);
+  if (kind === "observability") return "This step needs a Slack thread or a Linear issue, which an observability trigger does not give it.";
+  if (kind === "github-issue") return "This step needs a Slack thread or a Linear issue, which a GitHub issue trigger does not give it.";
+  return false;
+};
 /** A session step's one-line summary: its prompt, or where and how it opens. Empty fields read
  * as the connector's own session settings, so the summary falls back to those. */
 function sessionNodeSummary(node, c) {
@@ -1912,6 +1962,10 @@ function choiceEnders(node) {
 function sessionFields(c) {
   if (c.trigger?.kind === "observability") return `${STEPS.agent.fields(c)}
     <h2 class="looks-title">File a Linear ticket</h2>${STEPS.ticket.fields(c)}`;
+  if (c.trigger?.kind === "github-issue") return `${STEPS.agent.fields(c)}
+    <h2 class="looks-title">Proof video</h2>
+    ${check("proof", c.proof !== false, "Require a proof video on the pull request")}
+    <p class="meta">${esc(STEPS.proof.summary())}. The session does it through its tools; a proof step in the map requires it the same way.</p>`;
   return `${STEPS.agent.fields(c)}
     <h2 class="looks-title">If it reports a bug</h2>${STEPS.bug.fields(c)}
     <h2 class="looks-title">Issue columns</h2>
@@ -2196,10 +2250,11 @@ function tidyAssignee(to) {
 const tidyLinearName = (name) => (name === null ? null : trimmed(name));
 
 function tidyTrigger(trigger) {
-  const { kind, label, channel, decide, apps } = trigger ?? {};
+  const { kind, label, channel, repo, decide, apps } = trigger ?? {};
   const out = { kind };
   if (label !== undefined) out.label = trimmed(label);
   if (channel !== undefined) out.channel = trimmed(channel);
+  if (repo !== undefined) out.repo = trimmed(repo);
   if (kind === "slack-message" && apps) out.apps = true;
   if (kind === "schedule" && trigger?.schedule?.kind === "cron") {
     out.schedule = { kind: "cron", expr: trimmed(trigger.schedule.expr) };
@@ -2274,7 +2329,11 @@ const defaultText = (c) => TRIGGERS[c.trigger?.kind]?.instructions?.(c) ?? "";
 
 /** Fields that change which steps the flow has, so the draft is reshaped and the editor redrawn. */
 const RESHAPES = {
-  "trigger.kind": (c, kind) => ({ ...c, trigger: TRIGGERS[kind].trigger(c.trigger) }),
+  "trigger.kind": (c, kind) => ({
+    ...c,
+    trigger: TRIGGERS[kind].trigger(c.trigger),
+    ...(kind === "github-issue" ? { columns: { picked: "", coding: "", review: "" } } : {}),
+  }),
   "trigger.to.kind": (c, value) => {
     if (String(value).startsWith("user:")) {
       const id = String(value).slice("user:".length);
@@ -2459,6 +2518,7 @@ const actions = {
     try {
       settings.github = await connectorCall("connect_github", { token });
       suggestions.repos = [];
+      if (pendingWorkflow && triggerReady(pendingWorkflow.kind)) return await resumeWorkflow();
       showPage("integrations");
     } catch (e) {
       document.getElementById("github-error").textContent = e;
@@ -2597,8 +2657,10 @@ const actions = {
   "connect-for-trigger"(button) {
     pendingWorkflow = { kind: button.dataset.kind };
     showPage("integrations");
-    // The PostHog card sits below the fold, under the note that sent the user here.
-    if (TRIGGERS[pendingWorkflow.kind].needs === "posthog") document.getElementById("posthog-card")?.scrollIntoView({ block: "center" });
+    const needs = TRIGGERS[pendingWorkflow.kind].needs;
+    // Cards lower on Connectors sit below the fold, under the note that sent the user here.
+    if (needs === "posthog") document.getElementById("posthog-card")?.scrollIntoView({ block: "center" });
+    if (needs === "github") document.getElementById("github-card")?.scrollIntoView({ block: "center" });
   },
   "resume-workflow": () => resumeWorkflow(),
   "forget-pending-workflow"() {
@@ -2918,6 +2980,7 @@ settingsPage.addEventListener(
 settingsPage.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && e.target.id === "linear-key") runAction("connect-linear");
   if (e.key === "Enter" && e.target.id === "slack-token") runAction("connect-slack");
+  if (e.key === "Enter" && e.target.id === "github-token") runAction("connect-github");
   if (e.key === "Enter" && e.target.id === "vercel-key") runAction("connect-vercel");
   if (e.key === "Enter" && e.target.id === "posthog-key") runAction("connect-posthog");
   if (e.key === "Enter" && e.target.id === "elevenlabs-key") runAction("connect-elevenlabs");
@@ -3018,6 +3081,10 @@ settingsPage.addEventListener("change", async (e) => {
   const path = e.target.dataset.bind;
   if (path in RESHAPES) return reshape((c) => RESHAPES[path](c, e.target.value));
   if (path === "folder") return fillRepo();
+  if (path === "trigger.repo" && !view.draft.folder.trim() && !view.draft.repo.trim()) {
+    view.draft.repo = e.target.value.trim();
+    return refresh();
+  }
   if (path === "slackBot") return void loadSlackChannels(e.target.value);
   if (e.target.dataset.toggle !== "enabled") return;
   // The list's switch saves right away, as the connector's other fields are already saved.
@@ -3053,7 +3120,7 @@ settingsSection({ page: "integrations", label: "Connectors", icon: "plug", show:
   { title: "External agents (MCP)", terms: ["mcp oauth grok external agent remote connector orchestrator captain capitao capitão token revoke"], id: "external-agents" },
   { title: "Linear", terms: ["api key issues labels connector"] },
   { title: "Slack", terms: ["bot token channels mentions connector"] },
-  { title: "GitHub", terms: ["token repositories clone connector"] },
+  { title: "GitHub", terms: ["token repositories clone issue issues connector"] },
   { title: "Vercel AI Gateway", terms: ["api key models classify connector"] },
   { title: "PostHog", terms: ["errors error tracking observability project api key connector"] },
   { title: "ElevenLabs", terms: ["voice listen read aloud speech audio tts api key connector"] },
@@ -3066,7 +3133,7 @@ settingsSection({ page: "connectors", label: "Workflows", icon: "workflow", show
   refreshCopy().then(() => {
     if (page === "connectors") redraw();
   });
-}, search: [{ title: "Workflows", terms: ["linear label status assigned column slack mention automation trigger posthog error errors observability"] }] });
+}, search: [{ title: "Workflows", terms: ["linear label status assigned column slack mention github issue issues automation trigger posthog error errors observability"] }] });
 settingsSection({ page: "account", label: "Account", icon: "circle-user", show: () => showAccount(), search: [{ title: "Password", terms: ["account change sign in out email"] }] });
 settingsSection({ page: "machines", label: "Machines", icon: "server", show: () => showMachinesAndRecheckSync(), search: [{ title: "Machines", terms: ["pair rename remove server node computer run in the background window"] }] });
 settingsSection({ page: "archive", label: "Archive", icon: "archive", show: () => showArchive(), search: [{ title: "Archive", terms: ["archived threads unarchive delete restore"] }] });

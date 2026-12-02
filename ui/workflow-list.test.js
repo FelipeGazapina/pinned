@@ -78,6 +78,31 @@ test("a linear status workflow names the move on its card", () => {
   assert.match(html, /moves to “Ready to Dev”/);
 });
 
+test("a github-issue workflow renders its card with and without a label", () => {
+  const base = {
+    id: "c4",
+    name: "Resolve GitHub bugs",
+    enabled: true,
+    folder: "/repo",
+    machine: "",
+    model: "",
+    effort: "high",
+    permissionMode: "auto",
+    worktree: true,
+    instructions: "Fix it.",
+    fix: "off",
+    proof: true,
+    columns: { picked: "", coding: "", review: "" },
+  };
+  const labeled = listWorld([{ ...base, trigger: { kind: "github-issue", repo: "acme/app", label: "claude" } }]).connectorsHtml();
+  assert.match(labeled, /Resolve GitHub bugs/);
+  assert.match(labeled, /data-logo="github"/);
+  assert.match(labeled, /When an issue in acme\/app gets the label “claude”, Claude picks it up in repo\./);
+
+  const unlabeled = listWorld([{ ...base, trigger: { kind: "github-issue", repo: "acme/app", label: "" } }]).connectorsHtml();
+  assert.match(unlabeled, /When an issue is opened in acme\/app, Claude picks it up in repo\./);
+});
+
 test("a connector without a trigger still renders a card", () => {
   const context = listWorld([{ id: "c0", name: "Old thing", enabled: false, folder: "/repo", machine: "", columns: {} }]);
   const html = context.connectorsHtml();

@@ -1,7 +1,7 @@
 /** The Workflow runs page, after Workflows: the account's workflow runs, newest first, as
  * `workflow_runs` answers them (crates/core/src/graph/runner.rs `view`). Each row opens to what
  * started the run, what its classify steps answered, its session and every step. Triggers and steps
- * hold text from Slack, Linear and PostHog, so every value of the answer goes through `esc`. */
+ * hold text from Slack, Linear, GitHub and PostHog, so every value of the answer goes through `esc`. */
 
 /** `runs` is the last answer, null until it arrives; `error` stands in for the list when the call failed. */
 let workflowRunsUi = { runs: null, error: null };
@@ -20,6 +20,7 @@ const workflowRunStep = (step) => step.name || step.node;
 function workflowRunSubject(run) {
   const trigger = run.trigger ?? {};
   if (trigger.kind === "issue") return [trigger.identifier, trigger.title].filter(Boolean).join(" ");
+  if (trigger.kind === "github-issue") return [trigger.repo && trigger.number ? `${trigger.repo}#${trigger.number}` : "", trigger.title].filter(Boolean).join(" ");
   if (trigger.kind === "observed") return trigger.title ?? "";
   if (trigger.kind === "slack") return `#${trigger.channelName ?? ""}`;
   return run.subject?.issue ?? [run.subject?.channel, run.subject?.thread].filter(Boolean).join(" · ");

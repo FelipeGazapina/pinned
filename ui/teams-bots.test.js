@@ -187,7 +187,7 @@ test("the wizard reads the team's people, groups and projects when it opens", as
   assert.deepEqual(a.control("next"), { disabled: true }, "nothing chosen yet");
 });
 
-test("an idea fills its fixed steps, the plan says nothing was understood, and the trigger chooser offers Manual, Linear and Slack only", async () => {
+test("an idea fills its fixed steps, the plan says nothing was understood, and the trigger chooser offers Manual, Linear, Slack and GitHub issues", async () => {
   const a = app({ answers: wizardAnswers() });
   await a.open("team-bot-new");
   await a.click("idea", { idea: "publish" });
@@ -198,10 +198,10 @@ test("an idea fills its fixed steps, the plan says nothing was understood, and t
   assert.ok(t.includes("Nothing was worked out from your words"));
   const steps = [...a.page().matchAll(/data-tb-input="step" data-i="(\d)" value="([^"]*)"/g)].map((m) => m[2]);
   assert.deepEqual(steps, ["Take what entered the project since the last publish.", "Run all the tests.", "Stop and call a person before publishing.", "Publish to the test environment and tell whoever made the changes the result."]);
-  assert.match(t, /What starts it Only when someone runs it A Linear issue gets a label Someone mentions it in a Slack channel Nothing starts it but Run now, on its page\./);
+  assert.match(t, /What starts it Only when someone runs it A Linear issue gets a label Someone mentions it in a Slack channel A GitHub issue gets a label Nothing starts it but Run now, on its page\./);
   const pills = [...a.page().matchAll(/class="tb-pill" role="radio" data-tb="trigger" data-kind="([a-z-]+)" aria-checked="(true|false)"/g)].map((m) => [m[1], m[2]]);
-  assert.deepEqual(pills, [["manual", "true"], ["linear-label", "false"], ["slack-mention", "false"]]);
-  assert.ok(!/schedule|every weekday|GitHub|routing|decide|Not available yet/i.test(t), "no scheduled, GitHub-event or routing trigger is offered");
+  assert.deepEqual(pills, [["manual", "true"], ["linear-label", "false"], ["slack-mention", "false"], ["github-issue", "false"]]);
+  assert.ok(!/schedule|every weekday|routing|decide|Not available yet/i.test(t), "no scheduled or routing trigger is offered");
   assert.ok(t.includes("Run once, then discard"));
 });
 
@@ -277,6 +277,61 @@ test("a team whose Linear is connected is not warned about a Linear trigger", as
   assert.ok(!text(a.page()).includes("Linear is not connected"));
 });
 
+test("a GitHub issue trigger derives owner/repo from the chosen GitHub project, allows empty or named labels, warns without GitHub, and rejects non-GitHub projects", async () => {
+  const projects = [...PROJECTS, { key: "gitlab.com/acme/internal", name: "internal", repo: "https://gitlab.com/acme/internal.git", member: "a1" }];
+  const a = app({
+    team: { ...OWNER_TEAM, credential: { ...OWNER_TEAM.credential, github: false } },
+    answers: wizardAnswers(saving("c-gh", { projects })),
+  });
+  await a.open("team-bot-new");
+  await a.click("idea", { idea: "review" });
+  await a.click("next");
+  await a.click("trigger", { kind: "github-issue" });
+  assert.ok(a.page().includes('data-tb-input="label"') && !a.page().includes('data-tb-input="channel"'));
+  assert.deepEqual(a.control("next"), { disabled: false }, "empty label is allowed for any new issue");
+  assert.ok(text(a.page()).includes("A run starts for each new GitHub issue opened in the project."));
+  assert.ok(text(a.page()).includes("The team's GitHub is not connected yet, so this starts nothing until the owner connects it."));
+  await a.input("label", "  claude  ");
+  await a.click("trigger", { kind: "github-issue" });
+  assert.ok(text(a.page()).includes("A run starts for each open GitHub issue in the project that gets the label “claude”."), text(a.page()));
+  await a.click("next");
+  await a.click("next");
+  assert.deepEqual(a.control("next"), { disabled: true }, "needs a project chosen");
+  await a.click("project", { key: "gitlab.com/acme/internal" });
+  assert.deepEqual(a.control("next"), { disabled: true }, "non-GitHub project is refused");
+  assert.ok(text(a.page()).includes("A GitHub issue trigger needs a GitHub repository. Pick a GitHub project."));
+  await a.click("project", { key: "github.com/acme/site" });
+  assert.deepEqual(a.control("next"), { disabled: false });
+  a.frames.length = 0;
+  await a.click("next");
+  const saved = a.frames.find((f) => f.op === "save_bot");
+  assert.deepEqual(saved.connector.trigger, { kind: "github-issue", repo: "acme/site", label: "claude" });
+  assert.deepEqual(saved.connector.graph.nodes[0], {
+    id: "trigger-1",
+    name: "Trigger",
+    position: [0, 0],
+    type: "trigger",
+    watch: { kind: "github-issue", repo: "acme/site", label: "claude" },
+  });
+});
+
+test("a team whose GitHub is connected is not warned, and a GitHub issue bot page shows its heading with or without a label", async () => {
+  const wiz = app({ team: OWNER_TEAM, answers: wizardAnswers() });
+  await wiz.open("team-bot-new");
+  await wiz.click("idea", { idea: "review" });
+  await wiz.click("next");
+  await wiz.click("trigger", { kind: "github-issue" });
+  assert.ok(!text(wiz.page()).includes("GitHub is not connected"));
+
+  const labeled = app({ answers: { ...botAnswers({ runs: [], calls: [] }), bot_workflow: workflow({ trigger: { kind: "github-issue", repo: "acme/site", label: "claude" } }) } });
+  await openBot(labeled);
+  assert.ok(text(labeled.page()).includes("What it does, when a GitHub issue in acme/site gets “claude”"), text(labeled.page()));
+
+  const unlabeled = app({ answers: { ...botAnswers({ runs: [], calls: [] }), bot_workflow: workflow({ trigger: { kind: "github-issue", repo: "acme/site", label: "" } }) } });
+  await openBot(unlabeled);
+  assert.ok(text(unlabeled.page()).includes("What it does, when a GitHub issue is opened in acme/site"), text(unlabeled.page()));
+});
+
 test("a Slack-mention bot is saved with exactly this save_bot, and a Linear label is never sent", async () => {
   const a = app({ answers: wizardAnswers(saving()) });
   await a.open("team-bot-new");
@@ -341,7 +396,7 @@ test("a routing trigger is never offered; if the hub refuses one anyway, its wor
   await a.click("next");
   assert.ok(text(a.page()).includes(`Could not create the bot: ${refusal}`), text(a.page()));
   assert.deepEqual(a.control("next"), { disabled: false }, "the person can try again");
-  assert.equal(a.read("TB_TEXT.wiz.triggers.map((x) => x.kind).join()"), "manual,linear-label,slack-mention");
+  assert.equal(a.read("TB_TEXT.wiz.triggers.map((x) => x.kind).join()"), "manual,linear-label,slack-mention,github-issue");
 });
 
 test("a description of the person's own becomes one editable step, not a plan", async () => {

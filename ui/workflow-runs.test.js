@@ -33,6 +33,22 @@ const waiting = {
   waiting_on: { workflow: "c2", node: "k", name: "Ask Claude" },
 };
 const observedTrigger = { kind: "observed", project: "12345", id: "0193", title: "TypeError in checkout" };
+const githubIssueTrigger = {
+  kind: "github-issue",
+  repo: "acme/app",
+  number: 42,
+  id: 123,
+  title: "Fix login crash",
+  body: "Crashes on empty password",
+  url: "https://github.com/acme/app/issues/42",
+  author: "octocat",
+  labels: ["claude"],
+};
+const githubDone = {
+  id: "c6:gh:42", workflow: "c6", workflow_name: "Resolve GitHub issues", subject: { issue: "github:acme/app#42" }, status: "done",
+  started_at: AT, last_step_at: LATER, trigger: githubIssueTrigger, classified: [], session: { state: "detached", claude: "ses_10" },
+  steps: [step("t", "Trigger", githubIssueTrigger, "c6")],
+};
 const done = {
   id: "c4:posthog:1", workflow: "c4", workflow_name: "Triage PostHog errors", subject: { issue: "posthog:12345:0193" }, status: "done",
   started_at: AT, last_step_at: LATER, trigger: observedTrigger, classified: [], session: { state: "detached", claude: "ses_9" },
@@ -164,15 +180,16 @@ test("opening the page shows Loading, asks for the default runs, and draws the a
 });
 
 test("each run is one row with its workflow, subject, status and times", async () => {
-  const { html, open, agos } = app({ answer: async () => [running, waiting, done, failed] });
+  const { html, open, agos } = app({ answer: async () => [running, waiting, done, failed, githubDone] });
   await open();
   const drawn = rows(html());
-  assert.equal(drawn.length, 4);
+  assert.equal(drawn.length, 5);
   const summary = (row) => row.slice(0, row.indexOf("</summary>"));
   assert.match(summary(drawn[0]), /<b>Resolve<\/b> <span>ENG-7 Export fails<\/span>[\s\S]*>Running<\/span>[\s\S]*Started 5m ago · last step 5m ago/);
   assert.match(summary(drawn[1]), /<b>Triage Slack<\/b> <span>#alerts<\/span>[\s\S]*>Waiting<\/span>/);
   assert.match(summary(drawn[2]), /<b>Triage PostHog errors<\/b> <span>TypeError in checkout<\/span>[\s\S]*>Done<\/span>/);
   assert.match(summary(drawn[3]), /<b>c5<\/b> <span>uuid-8<\/span>[\s\S]*>Failed<\/span>[\s\S]*Started — · last step —/, "no trigger kind falls back to the subject, and no log to dashes");
+  assert.match(summary(drawn[4]), /<b>Resolve GitHub issues<\/b> <span>acme\/app#42 Fix login crash<\/span>[\s\S]*>Done<\/span>/);
   assert.ok(agos.includes(Date.parse(AT) / 1000), "times go through ago in unix seconds");
   assert.match(drawn[3], /<p class="error">Failed: gateway down<\/p>/);
   assert.match(drawn[1], /Waiting on <b>Ask Claude<\/b> in Triage Slack · last step 5m ago/);

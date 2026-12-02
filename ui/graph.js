@@ -467,6 +467,7 @@ export function watchOf(trigger) {
   if (kind === "slack-message") return { kind, channel: trigger.channel ?? "", ...(trigger.apps ? { apps: true } : {}) };
   if (kind === "slack-mention") return { kind, channel: trigger.channel ?? "" };
   if (kind === "observability") return { kind, source: sourceOf(trigger.source) };
+  if (kind === "github-issue") return { kind, repo: trigger.repo ?? "", label: trigger.label ?? "" };
   return { kind: "called" };
 }
 
@@ -481,6 +482,7 @@ export function triggerFromWatch(watch) {
   if (kind === "slack-message") return { kind, channel: watch.channel ?? "", ...(watch.apps ? { apps: true } : {}) };
   if (kind === "slack-mention") return { kind, channel: watch.channel ?? "" };
   if (kind === "observability") return { kind, source: sourceOf(watch.source) };
+  if (kind === "github-issue") return { kind, repo: watch.repo ?? "", label: watch.label ?? "" };
   return { kind: "called" };
 }
 
