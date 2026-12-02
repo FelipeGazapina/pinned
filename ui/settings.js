@@ -2270,7 +2270,9 @@ function tidy(c) {
     // The hub stores the graph watch and projects this trigger from it.
     c.trigger = out.trigger;
     syncWatchFromTrigger(c);
-    out.graph = c.graph;
+    // A disabled Bunny step saves without the zone and folder an imported file left unset.
+    const tidyNode = (n) => (n.type === "bunny-storage" && n.mode === "off" ? { ...n, zone: n.zone ?? "", prefix: n.prefix ?? "" } : n);
+    out.graph = { ...c.graph, nodes: c.graph.nodes.map(tidyNode) };
     out.trigger = c.trigger;
   }
   return out;

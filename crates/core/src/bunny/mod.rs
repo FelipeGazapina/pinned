@@ -523,7 +523,7 @@ pub fn tool_definitions(offer: &Offer) -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "local_path": { "type": "string", "description": "Local file path to stream (absolute or relative to the session working directory)." },
+                    "local_path": { "type": "string", "description": "Local file path to stream, absolute or relative to the session working directory. Outside full-access mode it must be inside that directory." },
                     "content": { "type": "string", "description": "Inline UTF-8 text to upload (up to 4 MiB). Mutually exclusive with local_path." },
                     "remote_path": { "type": "string", "description": "Destination object path inside the zone, e.g. reels/ep01.mp4. Overwrites any existing object at this path." },
                     "zone": { "type": "string", "description": "Storage Zone name. Omit to use the default zone." },
@@ -542,7 +542,7 @@ pub fn tool_definitions(offer: &Offer) -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "remote_path": { "type": "string", "description": "Object path inside the zone." },
-                    "local_path": { "type": "string", "description": "Local destination path (absolute or relative to the session working directory). Overwrites any existing file at this path." },
+                    "local_path": { "type": "string", "description": "Local destination path, absolute or relative to the session working directory. Outside full-access mode it must be inside that directory and not hidden. Overwrites any existing file at this path." },
                     "inline": { "type": "boolean", "description": "Return UTF-8 text directly in the tool answer (up to 256 KiB). Mutually exclusive with local_path." },
                     "zone": { "type": "string", "description": "Storage Zone name. Omit to use the default zone." },
                 },

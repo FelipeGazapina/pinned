@@ -468,6 +468,13 @@ test("workflow add-step menu offers Bunny Storage, summaries and issues reflect 
     "Enter the folder prefix for this step.",
   ]);
   assert.deepEqual(issues({ ...node, zone: null, prefix: null, mode: "off" }), []);
+  const savedStep = (step) => {
+    const { draft } = editing(context, step);
+    draft.trigger = { kind: "called" };
+    return plain(context.tidy(draft).graph.nodes[1]);
+  };
+  assert.deepEqual(savedStep({ ...node, zone: null, prefix: null, mode: "off" }), { ...node, zone: "", prefix: "", mode: "off" });
+  assert.deepEqual(savedStep(node), node);
   assert.match(
     context.graphNodePanel(editing(context, { ...node, zone: null, prefix: null }).draft),
     /<option value="__bunny_unset__" selected>Choose a storage zone…<\/option>/,

@@ -267,11 +267,6 @@ impl FileStamp {
     }
 }
 
-fn tab_has_codex_read_only(args: &[String]) -> bool {
-    args.iter().any(|a| a == "--sandbox=read-only")
-        || args.windows(2).any(|w| matches!(w[0].as_str(), "-s" | "--sandbox") && w[1] == "read-only")
-}
-
 impl Machine {
     pub(super) fn bunny(&self, tab: Option<&str>, task: Option<&str>, call: ToolCall) -> Result<String, String> {
         let ctx = self.resolve_bunny_caller(tab, task)?;
@@ -308,10 +303,7 @@ impl Machine {
                 .owning_tab_of_task(&info)
                 .ok_or_else(|| format!("delegated task `{task_id}` has no owning tab"))?;
             let (global, tab_read_only) = self.tab(&owning_tab, |t| {
-                (
-                    super::global::is_global(&t.env),
-                    t.read_only || t.reads_only() || t.permission_unknown || tab_has_codex_read_only(&t.launch),
-                )
+                (super::global::is_global(&t.env), t.read_only || t.reads_only() || t.permission_unknown)
             })?;
             let read_only = tab_read_only || info.access == Access::ReadOnly;
             let bypass = !read_only && !global && info.access == Access::Full;
@@ -320,8 +312,13 @@ impl Machine {
         let tab_id = tab_opt.ok_or_else(|| format!("{TAB_ENV} is not set: run this inside a pinned tab"))?;
         let (cwd, global, tab_bypass, read_only) = self.tab(tab_id, |t| {
             let global = super::global::is_global(&t.env);
-            let ro = t.read_only || t.reads_only() || t.permission_unknown || tab_has_codex_read_only(&t.launch);
-            (t.cwd.clone(), global, t.bypass, ro)
+            let ro = t.read_only || t.reads_only() || t.permission_unknown;
+            // A workflow's run starts in its own mode without `bypass`, and Shift+Tab leaves the mode a tab started in.
+            let bypass = match t.permission_mode.as_deref().filter(|_| t.mode_live) {
+                Some(mode) => mode == "bypassPermissions",
+                None => t.bypass,
+            };
+            (t.cwd.clone(), global, bypass, ro)
         })?;
         let bypass = tab_bypass && !read_only && !global;
         Ok(CallerContext { owning_tab: tab_id.to_owned(), task: None, cwd, global, bypass, read_only })
@@ -350,8 +347,12 @@ impl Machine {
                 .ok_or_else(|| format!("cannot resolve session working directory `{}`", ctx.cwd.display()))?;
             let real_path = crate::repo_look::resolve(&resolved)
                 .ok_or_else(|| format!("`{raw_path}` is outside this session's working directory `{}`", ctx.cwd.display()))?;
-            if !real_path.starts_with(&real_cwd) {
+            let Ok(inside) = real_path.strip_prefix(&real_cwd) else {
                 return Err(format!("`{raw_path}` resolves outside this session's working directory `{}`", ctx.cwd.display()));
+            };
+            // Files such as `.git/config` and `.claude/settings.json` run commands later, and no prompt covers this write.
+            if write && inside.components().any(|part| part.as_os_str().to_string_lossy().starts_with('.')) {
+                return Err(format!("`{raw_path}` is a hidden file or sits in a hidden folder, which Bunny tools write or delete in full-access mode only"));
             }
         }
         Ok(resolved)
@@ -1286,6 +1287,27 @@ mod tests {
         assert_eq!(saved.size, 10);
         assert_eq!(fs::read_to_string(workspace.join("sub/fetched.txt")).unwrap(), "downloaded");
 
+        let fetch = |tab: &str, to: &str| {
+            m.bunny(Some(tab), None, ToolCall::Download { remote_path: "ok.txt".into(), local_path: Some(to.into()), inline: false, zone: None })
+        };
+        for hidden in [".claude/settings.json", ".mcp.json", "sub/.git/config"] {
+            let err = fetch(&tab, hidden).unwrap_err();
+            assert!(err.contains("hidden"), "{hidden}: {err}");
+            assert!(!workspace.join(hidden).exists(), "{hidden}");
+        }
+
+        let outside_drop = outside.join("drop.txt").display().to_string();
+        let mode = |tab: &str, mode: &str| {
+            m.tab(tab, |t| (t.permission_mode, t.mode_live) = (Some(mode.into()), true)).unwrap();
+        };
+        mode(&tab, "bypassPermissions");
+        fetch(&tab, ".claude/settings.json").unwrap();
+        fetch(&tab, &outside_drop).expect("a run in full access reaches any path");
+        let full_tab = m.open_tab(Some(workspace.display().to_string()), true).unwrap();
+        fetch(&full_tab, &outside_drop).expect("a tab started in full access reaches any path");
+        mode(&full_tab, "default");
+        fetch(&full_tab, &outside_drop).expect_err("the tab left full access");
+
         let global_dir = root.path().join("global-orch");
         fs::create_dir_all(&global_dir).unwrap();
         fs::write(global_dir.join("note.txt"), b"from-orch").unwrap();
@@ -1346,23 +1368,13 @@ mod tests {
     }
 
     #[test]
-    fn read_only_sessions_and_codex_read_only_refuse_upload_download_and_delete() {
+    fn read_only_sessions_refuse_upload_download_and_delete() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("a.txt"), b"hello").unwrap();
         let m = Machine::new(launch(), None, None, |_| {});
 
         let ro_tab = m.open_tab(Some(dir.path().display().to_string()), false).unwrap();
         m.tabs.lock().unwrap().get_mut(&ro_tab).unwrap().make_read_only();
-
-        let codex_account = m.account_for(None, dir.path()).unwrap();
-        let codex_ro_tab = m.add_tab(
-            dir.path().to_path_buf(),
-            codex_account,
-            vec!["-s".into(), "read-only".into()],
-            vec![],
-            false,
-            None,
-        );
 
         let parent_tab = m.open_tab(Some(dir.path().display().to_string()), true).unwrap();
         let ro_task_id = m
@@ -1386,7 +1398,6 @@ mod tests {
 
         for (tab_arg, task_arg, label) in [
             (Some(ro_tab.as_str()), None, "read-only tab"),
-            (Some(codex_ro_tab.as_str()), None, "codex -s read-only tab"),
             (None, Some(ro_task_id.as_str()), "delegated Access::ReadOnly task"),
         ] {
             for call in [

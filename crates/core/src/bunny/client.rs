@@ -208,10 +208,12 @@ pub(crate) async fn delete_at(base_url: &str, zone: &Zone, key: &AccessKey, path
         None => (String::new(), clean.as_str()),
     };
     let siblings = list_raw_at(base_url, zone, key, &parent_prefix).await?;
-    if let Some(entry) = siblings.iter().find(|obj| obj.object_name == leaf) {
-        if entry.is_directory {
+    match siblings.iter().find(|obj| obj.object_name.trim_end_matches('/') == leaf) {
+        Some(entry) if entry.is_directory => {
             return Err(format!("cannot delete directory `{clean}`: bunny_delete only deletes a single file"));
         }
+        Some(_) => {}
+        None => return Err(map_error(reqwest::StatusCode::NOT_FOUND, b"", key, zone.region, Some(&clean))),
     }
     let url = format!("{}/{}/{}", base_url.trim_end_matches('/'), zone.id, encode_path_segments(&clean));
     let response = control_client()?
@@ -410,6 +412,7 @@ mod tests {
                     br#"[{"ObjectName":"ep 1.mp4","IsDirectory":false,"Length":11,"LastChanged":"2026-01-02T00:00:00Z","ContentType":"video/mp4"}]"#.to_vec(),
                 ),
                 "DELETE /media-zone/reels HTTP/1.1" => panic!("directory delete must never send DELETE"),
+                "DELETE /media-zone/reels/EP%201.mp4 HTTP/1.1" => panic!("a name the folder does not list must never send DELETE"),
                 "PUT /media-zone/reels/ep%201.mp4 HTTP/1.1" => {
                     let ct = headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()).unwrap_or("");
                     let chk = headers.iter().find(|(k, _)| k == "checksum").map(|(_, v)| v.as_str()).unwrap_or("");
@@ -477,6 +480,8 @@ mod tests {
         assert!(delete_at(&base, &zone, &key, "reels/").await.is_err());
         let dir_err = delete_at(&base, &zone, &key, "reels").await.unwrap_err();
         assert!(dir_err.contains("cannot delete directory"), "{dir_err}");
+        let gone = delete_at(&base, &zone, &key, "reels/EP 1.mp4").await.unwrap_err();
+        assert!(gone.contains("was not found"), "{gone}");
 
         let redir_err = download_stream_at(&base, &zone, &key, "redir.txt").await.unwrap_err();
         assert!(redir_err.contains("redirect") && !redir_err.contains("super-secret-key-9999"), "{redir_err}");

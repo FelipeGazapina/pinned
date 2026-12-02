@@ -241,6 +241,7 @@ function bunnyStepIssues(node) {
 }
 
 const BUNNY_UNSET_ZONE = "__bunny_unset__";
+const BUNNY_PREFIX_HINT = "workflows/reels/ (empty = zone root)";
 const bunnyOpenNode = () => view.draft?.graph?.nodes?.find((n) => n.id === view.open && graphNodeKind(n) === "bunny-storage") ?? null;
 
 function bunnyStepPanel(node) {
@@ -261,7 +262,7 @@ function bunnyStepPanel(node) {
     ? `<p class="hint">No Bunny Storage zone is connected yet. Connect one under Connectors, or disable Bunny Storage for this workflow.</p>
        <div class="actions start"><button type="button" class="secondary" data-action="bunny-open-card">Connect Bunny Storage</button></div>`
     : "";
-  const prefixPlaceholder = node.prefix === null ? "Enter a folder prefix (required)" : "workflows/reels/ (empty = zone root)";
+  const prefixPlaceholder = node.prefix === null ? "Enter a folder prefix (required)" : BUNNY_PREFIX_HINT;
   return `${connectBanner}<label>Storage Zone <select id="bunny-step-zone">${options(ids, zoneLabel, zone)}</select></label>
     <label>Folder prefix <input id="bunny-step-prefix" type="text" value="${esc(node.prefix ?? "")}" placeholder="${esc(prefixPlaceholder)}" autocomplete="off" spellcheck="false"></label>
     <p class="hint">Limits uploads, downloads, listings and deletes to this folder inside the zone.</p>
@@ -283,6 +284,7 @@ settingsPage.addEventListener("input", (e) => {
   if (!node) return;
   if (node.prefix === null && !e.target.value.trim()) return;
   node.prefix = e.target.value;
+  e.target.placeholder = BUNNY_PREFIX_HINT;
   refresh();
 });
 
