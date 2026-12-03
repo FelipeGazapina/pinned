@@ -366,11 +366,19 @@ pub fn with_replies(event: Event, replies: &[String], earlier: u64) -> Event {
             }
             Event::Run(run)
         }
-        Event::Graph { connector, subject, mut input, at } => {
-            if let TriggerInput::Slack { note, .. } = &mut input {
+        Event::Graph { connector, subject, mut input, at, entry, issue_seed } => {
+            let slack = match &mut input {
+                TriggerInput::Slack { note, .. } => Some(note),
+                TriggerInput::Joined { primary, .. } => match primary.as_mut() {
+                    TriggerInput::Slack { note, .. } => Some(note),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(note) = slack {
                 *note = Some(note.take().map_or(text.clone(), |n| format!("{n}\n\n{text}")));
             }
-            Event::Graph { connector, subject, input, at }
+            Event::Graph { connector, subject, input, at, entry, issue_seed }
         }
     }
 }

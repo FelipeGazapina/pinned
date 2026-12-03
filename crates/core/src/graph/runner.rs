@@ -307,7 +307,10 @@ pub fn start_at(library: &Library, connector: &str, entry: NodeId, subject: Subj
     if !matches!(node.kind, NodeKind::Trigger { .. } | NodeKind::Join(_)) {
         return failed(run, format!("node {} in workflow {connector:?} is not a trigger or join", entry.0));
     }
-    let targets = targets_of(graph, &entry, &out_port());
+    let mut targets = targets_of(graph, &entry, &out_port());
+    if matches!(node.kind, NodeKind::Trigger { .. }) {
+        targets.retain(|id| !matches!(graph.node(id).map(|n| &n.kind), Some(NodeKind::Join(_))));
+    }
     run.log.push(Entry {
         at: at.to_owned(),
         connector: connector.to_owned(),
@@ -3453,9 +3456,7 @@ mod tests {
         assert_eq!(from_t2.log[0].node, NodeId("t2".into()));
         assert_eq!(act(&mut from_t2, &lib), Effect::Reply { connector: "c1".into(), text: "two".into() });
         supply(&mut from_t2, Supplied::Done, AT);
-        // Passes through j1 to rj if walked directly.
-        assert_eq!(act(&mut from_t2, &lib), Effect::Reply { connector: "c1".into(), text: "joined".into() });
-        supply(&mut from_t2, Supplied::Done, AT);
+        // Direct trigger starts skip Join targets; only starting at j1 walks downstream of j1.
         assert_eq!(act(&mut from_t2, &lib), Effect::Claim { connector: "c1".into(), key: "uuid".into() });
         supply(&mut from_t2, Supplied::Done, AT);
         assert_eq!(drive(&mut from_t2, &lib), Drive::Done);
@@ -3472,5 +3473,49 @@ mod tests {
         assert!(matches!(bad.status, Status::Failed { ref why } if why.contains("not a trigger or join")));
         let missing = start_at(&lib, "c1", NodeId("nope".into()), linear(), json!("x"), AT);
         assert!(matches!(missing.status, Status::Failed { ref why } if why.contains("is not in workflow")));
+    }
+
+    #[test]
+    fn start_at_skips_join_edges_from_a_trigger_with_both_direct_talk_and_join() {
+        let g = Graph {
+            nodes: vec![
+                node("t1", "Status", trigger()),
+                node("t2", "Slack", trigger()),
+                node("j1", "Wait", NodeKind::Join(super::super::Join::default())),
+                node("direct", "Direct talk", NodeKind::Talk { prompt: "direct-only".into() }),
+                node("after_join", "Joined talk", NodeKind::Talk { prompt: "joined-only".into() }),
+            ],
+            edges: vec![
+                edge("t1", "out", "direct"),
+                edge("t1", "out", "j1"),
+                edge("t2", "out", "j1"),
+                edge("j1", "out", "after_join"),
+            ],
+        };
+        let lib = library(vec![("c1", g)]);
+
+        let mut from_t1 = start_at(&lib, "c1", NodeId("t1".into()), linear(), json!("direct"), AT);
+        assert_eq!(act(&mut from_t1, &lib), Effect::Claim { connector: "c1".into(), key: "uuid".into() });
+        supply(&mut from_t1, Supplied::Done, AT);
+        assert_eq!(
+            act(&mut from_t1, &lib),
+            Effect::Open { owner: "c1".into(), prompt: "direct-only".into(), seeded: false, session: SessionSetup::default() }
+        );
+        supply(&mut from_t1, Supplied::Opened { machine: "m1".into(), tab: "tab-1".into() }, AT);
+        assert_eq!(drive(&mut from_t1, &lib), Drive::Park);
+        push(&mut from_t1, Wake::TurnEnded { claude: None, failed: false, error_to: vec![] }, AT);
+        assert_eq!(drive(&mut from_t1, &lib), Drive::Done, "must not walk through j1 into after_join");
+
+        let mut from_join = start_at(&lib, "c1", NodeId("j1".into()), linear(), json!("joined"), AT);
+        assert_eq!(act(&mut from_join, &lib), Effect::Claim { connector: "c1".into(), key: "uuid".into() });
+        supply(&mut from_join, Supplied::Done, AT);
+        assert_eq!(
+            act(&mut from_join, &lib),
+            Effect::Open { owner: "c1".into(), prompt: "joined-only".into(), seeded: false, session: SessionSetup::default() }
+        );
+        supply(&mut from_join, Supplied::Opened { machine: "m1".into(), tab: "tab-2".into() }, AT);
+        assert_eq!(drive(&mut from_join, &lib), Drive::Park);
+        push(&mut from_join, Wake::TurnEnded { claude: None, failed: false, error_to: vec![] }, AT);
+        assert_eq!(drive(&mut from_join, &lib), Drive::Done);
     }
 }

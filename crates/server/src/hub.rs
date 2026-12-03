@@ -664,6 +664,7 @@ impl Hub {
             *last = Some(Instant::now());
         }
         self.expire_trigger_fires().await;
+        self.expire_join_arrivals().await;
         match self.db.expire_all_held_ends(crate::db::HELD_EXPIRY_BATCH).await {
             Ok(0) => 0,
             Ok(n) => {
@@ -688,6 +689,14 @@ impl Hub {
             Ok(0) => {}
             Ok(n) => eprintln!("pinned-server: {n} trigger fires older than 7 days expired"),
             Err(e) => eprintln!("pinned-server: could not expire the trigger fires older than 7 days: {e}"),
+        }
+    }
+
+    async fn expire_join_arrivals(&self) {
+        match self.db.expire_join_arrivals().await {
+            Ok(0) => {}
+            Ok(n) => eprintln!("pinned-server: {n} expired join arrivals deleted"),
+            Err(e) => eprintln!("pinned-server: could not expire join arrivals: {e}"),
         }
     }
 
@@ -2507,6 +2516,42 @@ impl Storage for PgStorage {
             tokio::time::timeout(CLAIM_WAIT, keep).await.map_err(|_| "could not keep the fires: the database did not answer".to_owned())?
         };
         wait_on_fires(fires, write)
+    }
+
+    fn record_join_arrival(
+        &self,
+        workflow: &str,
+        join_node: &str,
+        correlation_key: &str,
+        expected_triggers: &[String],
+        arrival: &pinned_core::trigger_join::JoinArrival,
+        window_secs: u64,
+    ) -> Result<Option<Vec<pinned_core::trigger_join::JoinArrival>>, String> {
+        let Some(fires) = &self.0.fires else { return Err("no database to record join arrival in".into()) };
+        let payload = serde_json::to_value(arrival).map_err(|e| e.to_string())?;
+        let record = async {
+            tokio::time::timeout(
+                CLAIM_WAIT,
+                fires.db.record_join_arrival(
+                    fires.account,
+                    workflow,
+                    join_node,
+                    correlation_key,
+                    expected_triggers,
+                    &arrival.trigger_node,
+                    &payload,
+                    window_secs,
+                ),
+            )
+            .await
+            .map_err(|_| "could not record join arrival: the database did not answer".to_owned())?
+        };
+        let Some(values) = wait_on_fires(fires, record)? else { return Ok(None) };
+        let mut arrivals = Vec::with_capacity(values.len());
+        for value in values {
+            arrivals.push(serde_json::from_value(value).map_err(|e| format!("could not read join arrival: {e}"))?);
+        }
+        Ok(Some(arrivals))
     }
 }
 

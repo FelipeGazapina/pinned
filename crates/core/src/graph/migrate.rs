@@ -86,7 +86,7 @@ pub fn migrate(connector: &Connector) -> Graph {
     built.finish()
 }
 
-fn watch_of(trigger: &Trigger) -> Watch {
+pub(crate) fn watch_of(trigger: &Trigger) -> Watch {
     match trigger {
         Trigger::LinearLabel { label } => Watch::LinearLabel { label: label.clone() },
         Trigger::SlackMention { channel } => Watch::SlackMention { channel: channel.clone() },

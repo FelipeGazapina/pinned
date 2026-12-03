@@ -206,6 +206,18 @@ impl Storage for Claims {
         self.note_lock("replace_fires");
         Ok(())
     }
+    fn record_join_arrival(
+        &self,
+        workflow: &str,
+        join_node: &str,
+        correlation_key: &str,
+        expected_triggers: &[String],
+        arrival: &crate::trigger_join::JoinArrival,
+        window_secs: u64,
+    ) -> Result<Option<Vec<crate::trigger_join::JoinArrival>>, String> {
+        self.note_lock("record_join_arrival");
+        self.inner.record_join_arrival(workflow, join_node, correlation_key, expected_triggers, arrival, window_secs)
+    }
 }
 
 /// The account's connectors with `workflows` and the Linear key `key` (each test its own, as the

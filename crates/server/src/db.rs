@@ -269,6 +269,12 @@ create table if not exists offline_edits (account uuid not null references accou
 -- settings, and the machines that have not taken it, which get it when they connect.
 create table if not exists global_settings_saves (account uuid primary key references accounts on delete cascade,
   id uuid not null, settings jsonb not null, pending uuid[] not null, saved_at timestamptz not null default now());
+-- Pending trigger arrivals for multi-trigger Join nodes (`Db::record_join_arrival`), expired by `Db::expire_join_arrivals`.
+create table if not exists join_arrivals (account uuid not null references accounts on delete cascade,
+  workflow text not null, join_node text not null, correlation_key text not null, trigger_node text not null,
+  payload jsonb not null, at timestamptz not null default now(), expires_at timestamptz not null,
+  primary key (account, workflow, join_node, correlation_key, trigger_node));
+create index if not exists join_arrivals_expires_idx on join_arrivals (expires_at);
 ";
 /// How long the hub keeps a trigger's claimed fire, in days: `connectors::FIRES_KEPT`.
 const FIRES_FOR_DAYS: u64 = 7;
@@ -1778,6 +1784,78 @@ impl Db {
             .execute(&format!("delete from trigger_fires where at <= now() - interval '{FIRES_FOR_DAYS} days'"), &[])
             .await
             .map_err(err)
+    }
+
+    /// Records one trigger arrival for `(account, workflow, join_node, correlation_key, trigger_node)`
+    /// inside a transaction serialized by an advisory lock on that join key. Prunes expired rows for
+    /// that key, upserts this arrival with `expires_at = now() + window_secs`, and when every id in
+    /// `expected_triggers` is present, atomically deletes those rows and returns their payloads in
+    /// `expected_triggers` order.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_join_arrival(
+        &self,
+        account: Uuid,
+        workflow: &str,
+        join_node: &str,
+        correlation_key: &str,
+        expected_triggers: &[String],
+        trigger_node: &str,
+        payload: &Value,
+        window_secs: u64,
+    ) -> Result<Option<Vec<Value>>, String> {
+        if expected_triggers.is_empty() {
+            return Ok(None);
+        }
+        let lock_key = format!("{account}:{workflow}:{join_node}:{correlation_key}");
+        let window_secs = window_secs as f64;
+        let mut held = self.transaction_client().await?;
+        let tx = held.as_mut().expect("opened above").transaction().await.map_err(err)?;
+        tx.execute("select pg_advisory_xact_lock(hashtext($1)::bigint)", &[&lock_key]).await.map_err(err)?;
+        tx.execute(
+            "delete from join_arrivals where account = $1 and workflow = $2 and join_node = $3 and correlation_key = $4 and expires_at <= now()",
+            &[&account, &workflow, &join_node, &correlation_key],
+        )
+        .await
+        .map_err(err)?;
+        tx.execute(
+            "insert into join_arrivals (account, workflow, join_node, correlation_key, trigger_node, payload, at, expires_at)
+             values ($1, $2, $3, $4, $5, $6, now(), now() + make_interval(secs => $7::float8))
+             on conflict (account, workflow, join_node, correlation_key, trigger_node)
+             do update set payload = excluded.payload, at = now(), expires_at = excluded.expires_at",
+            &[&account, &workflow, &join_node, &correlation_key, &trigger_node, payload, &window_secs],
+        )
+        .await
+        .map_err(err)?;
+        let rows = tx
+            .query(
+                "select trigger_node, payload from join_arrivals
+                 where account = $1 and workflow = $2 and join_node = $3 and correlation_key = $4 and expires_at > now()",
+                &[&account, &workflow, &join_node, &correlation_key],
+            )
+            .await
+            .map_err(err)?;
+        let mut by_trigger: BTreeMap<String, Value> = BTreeMap::new();
+        for row in rows {
+            by_trigger.insert(row.get(0), row.get(1));
+        }
+        let result = if expected_triggers.iter().all(|id| by_trigger.contains_key(id)) {
+            tx.execute(
+                "delete from join_arrivals where account = $1 and workflow = $2 and join_node = $3 and correlation_key = $4",
+                &[&account, &workflow, &join_node, &correlation_key],
+            )
+            .await
+            .map_err(err)?;
+            Some(expected_triggers.iter().filter_map(|id| by_trigger.remove(id)).collect())
+        } else {
+            None
+        };
+        tx.commit().await.map_err(err)?;
+        Ok(result)
+    }
+
+    /// Deletes expired join arrivals across every account, and returns how many.
+    pub async fn expire_join_arrivals(&self) -> Result<u64, String> {
+        self.client().await?.execute("delete from join_arrivals where expires_at <= now()", &[]).await.map_err(err)
     }
 
     /// Deletes up to `HELD_EXPIRY_BATCH` of the account's held ends older than `HELD_FOR`, and
@@ -3348,6 +3426,14 @@ mod tests {
             assert!(code.bytes().all(|c| CODE_ALPHABET.contains(&c)), "{code}");
             assert!(!code.contains(['0', 'O', '1', 'I', 'L']), "{code}");
         }
+    }
+
+    #[test]
+    fn join_arrivals_schema_and_index_are_checked_at_boot() {
+        let stmts = statements(SCHEMA);
+        assert!(stmts.iter().any(|s| s.starts_with("create table if not exists join_arrivals ")));
+        let idx = stmts.iter().find(|s| s.contains("join_arrivals_expires_idx")).expect("join_arrivals_expires_idx");
+        assert_eq!(needs(idx), Needs::Index("join_arrivals_expires_idx"));
     }
 
     #[test]
