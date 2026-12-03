@@ -263,10 +263,15 @@ test("the catalog offers current Claude models, then OpenCode Go's that Claude d
     { slug: "glm-5.3", name: "GLM-5.3", provider: "opencode-go", legacy: true },
     { slug: "claude-haiku-5-5", name: "Claude Haiku 5.5", provider: "opencode-go", legacy: true },
   ];
-  assert.deepEqual(here(tasteCatalog(claude, opencode)), [
+  assert.deepEqual(here(tasteCatalog(claude, [], opencode)), [
     { label: "Claude", models: [{ slug: "claude-opus-5-5", name: "Claude Opus 5.5" }, { slug: "claude-haiku-5-5", name: "Claude Haiku 5.5" }] },
     { label: "OpenCode Go", models: [{ slug: "glm-5.3", name: "GLM-5.3" }] },
   ]);
+  const google = [{ slug: "gemini-3.1-pro", name: "Gemini 3.1 Pro" }];
+  assert.deepEqual(here(tasteCatalog(claude, google, [...opencode, ...google])).slice(1), [
+    { label: "Antigravity", models: google },
+    { label: "OpenCode Go", models: [{ slug: "glm-5.3", name: "GLM-5.3" }] },
+  ], "a signed-in Antigravity account's models are a group of their own");
 });
 
 test("project tabs: one per repo, named by the machine, plus repos only the tastes know", () => {

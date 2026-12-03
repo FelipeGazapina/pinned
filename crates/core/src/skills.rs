@@ -24,7 +24,8 @@ impl std::ops::Deref for CanonicalPath {
 
 pub struct Places {
     pub home: PathBuf,
-    pub claude_homes: Vec<(AccountId, PathBuf)>,
+    /// The homes laid out as Claude Code's, which Antigravity accounts have too.
+    pub claude_homes: Vec<(Reader, PathBuf)>,
     pub codex_homes: Vec<(AccountId, PathBuf)>,
     pub cursor: Option<AccountId>,
     pub projects: Vec<CanonicalPath>,
@@ -177,9 +178,8 @@ pub(crate) fn claude_roots(home: &Path, project: Option<&Path>, plugin_dirs: &[P
         }
     }
     for dir in plugin_dirs {
-        let Some(id) = dir.file_name().and_then(|s| s.to_str()) else { continue };
-        let Some(name) = id.split('@').next().filter(|name| !name.is_empty()) else { continue };
-        out.push(root(dir.clone(), format!("{name}:"), Place::OwnedElsewhere(OwnedElsewhere::SyncedPlugin { plugin: id.to_owned() })));
+        let Some((plugin, name)) = synced_plugin(dir) else { continue };
+        out.push(root(dir.clone(), format!("{name}:"), Place::OwnedElsewhere(OwnedElsewhere::SyncedPlugin { plugin })));
     }
     if let Some(account) = crate::commands::account(home) {
         let synced = Place::OwnedElsewhere(OwnedElsewhere::ClaudeAccountSynced { home: home.to_path_buf() });
@@ -189,6 +189,15 @@ pub(crate) fn claude_roots(home: &Path, project: Option<&Path>, plugin_dirs: &[P
         }
     }
     out
+}
+
+/// The id of a plugin synced from another machine, which names its folder, and the name its manifest
+/// or else the id gives it.
+fn synced_plugin(dir: &Path) -> Option<(String, String)> {
+    let id = dir.file_name()?.to_str()?;
+    let manifest = read_json(&dir.join(".claude-plugin/plugin.json"));
+    let name = [manifest["name"].as_str(), id.split('@').next()].into_iter().flatten().find(|name| !name.is_empty())?;
+    Some((id.to_owned(), name.to_owned()))
 }
 
 fn directory_source(home: &Path, id: &str) -> Option<(String, PathBuf)> {
@@ -219,9 +228,8 @@ fn roots(places: &Places) -> Vec<Root> {
     }
     if let Some(synced) = &places.synced_plugins {
         for dir in children(&synced.join("plugins")) {
-            let Some(id) = dir.file_name().and_then(|s| s.to_str()).map(str::to_owned) else { continue };
-            let name = id.split('@').next().unwrap_or(&id).to_owned();
-            rows.push((dir.join("skills"), Place::OwnedElsewhere(OwnedElsewhere::SyncedPlugin { plugin: id }), format!("{name}:")));
+            let Some((plugin, name)) = synced_plugin(&dir) else { continue };
+            rows.push((dir.join("skills"), Place::OwnedElsewhere(OwnedElsewhere::SyncedPlugin { plugin }), format!("{name}:")));
         }
     }
     rows.push((places.pinned_plugin.join("skills"), Place::OwnedElsewhere(OwnedElsewhere::Pinned), "pinned:".into()));
@@ -430,7 +438,7 @@ pub struct CopyView {
     pub edited: bool,
 }
 
-#[derive(Serialize, Debug, PartialEq)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Reader {
     pub provider: Provider,
     pub account: AccountId,
@@ -506,7 +514,7 @@ pub fn list(places: &Places) -> Listing {
         .into_iter()
         .map(|c| {
             let all = c.places();
-            let readers = sessions.iter().filter(|(_, s)| all.iter().any(|p| nudge_if_loaded(p, &s.session(p, &places.projects)).is_some())).map(|(r, _)| Reader { provider: r.provider, account: r.account.clone() }).collect();
+            let readers = sessions.iter().filter(|(_, s)| all.iter().any(|p| nudge_if_loaded(p, &s.session(p, &places.projects)).is_some())).map(|(r, _)| r.clone()).collect();
             let edit = c.edit();
             let edited = edit == Edit::LostOnUpdate
                 && files(&c.dir).iter().any(|(_, path)| original(&places.installed_plugin_files, path).is_some_and(|kept| std::fs::read_to_string(path).ok() != Some(kept)));
@@ -535,9 +543,9 @@ impl AccountSession {
 
 fn account_sessions(places: &Places) -> Vec<(Reader, AccountSession)> {
     let mut out = vec![];
-    for (account, home) in &places.claude_homes {
+    for (reader, home) in &places.claude_homes {
         let plugin_dirs = places.synced_plugins.as_ref().map(|dir| crate::sync::plugin_dirs(home, dir)).unwrap_or_default();
-        out.push((Reader { provider: Provider::Claude, account: account.clone() }, AccountSession { provider: Provider::Claude, home: home.clone(), plugin_dirs }));
+        out.push((reader.clone(), AccountSession { provider: reader.provider, home: home.clone(), plugin_dirs }));
     }
     for (account, home) in &places.codex_homes {
         out.push((Reader { provider: Provider::Codex, account: account.clone() }, AccountSession { provider: Provider::Codex, home: home.clone(), plugin_dirs: vec![] }));
@@ -664,7 +672,7 @@ fn write_copy(copy: &SkillCopy<Writable>, file: &SkillFile, text: &str, precondi
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Nudge {
-    /// Claude Code reloads personal, project and plugin skills with `/reload-skills`.
+    /// Claude Code and Antigravity reload personal, project and plugin skills with `/reload-skills`.
     ReloadSkills,
     NextStart,
 }
@@ -680,7 +688,7 @@ pub fn nudge_if_loaded(place: &Place, session: &Session) -> Option<Nudge> {
     use Place::{OwnedElsewhere as O, Writable as W};
     let same_home = |home: &Path| home == session.home;
     let reached = match session.provider {
-        Provider::Claude => match place {
+        Provider::Claude | Provider::Antigravity => match place {
             W(Writable::ClaudePersonal { home }) | O(OwnedElsewhere::ClaudeAccountSynced { home }) => same_home(home),
             W(Writable::ClaudeProject { checkout }) => session.cwd.is_some_and(|cwd| cwd.starts_with(checkout)),
             W(Writable::PluginCache { home, loaded, .. }) => *loaded && same_home(home),
@@ -696,7 +704,7 @@ pub fn nudge_if_loaded(place: &Place, session: &Session) -> Option<Nudge> {
         },
         Provider::Cursor => matches!(place, W(Writable::CursorPersonal | Writable::CursorPlugin { .. } | Writable::Agents) | O(OwnedElsewhere::CursorBuiltin)),
     };
-    reached.then_some(if session.provider == Provider::Claude { Nudge::ReloadSkills } else { Nudge::NextStart })
+    reached.then_some(if session.provider.spec().harness { Nudge::ReloadSkills } else { Nudge::NextStart })
 }
 
 pub fn pulled_by_plugin_sync(share: &crate::sync::PluginShare, pulled: &[String]) -> Vec<Place> {
@@ -748,6 +756,10 @@ mod tests {
         }
     }
 
+    fn reader(account: &str) -> Reader {
+        Reader { provider: Provider::Claude, account: account.into() }
+    }
+
     fn fixture() -> Fixture {
         let temp = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(temp.path()).unwrap();
@@ -789,7 +801,7 @@ mod tests {
         skill(&home.join(".agents/skills/use-railway"), "use-railway");
         let places = Places {
             home: home.clone(),
-            claude_homes: vec![("claude".into(), claude), ("bloom".into(), bloom)],
+            claude_homes: vec![(reader("claude"), claude), (reader("bloom"), bloom)],
             codex_homes: vec![("codex".into(), home.join(".codex"))],
             cursor: Some("cursor".into()),
             projects: vec![CanonicalPath::new(root.join("app")).unwrap()],
@@ -879,6 +891,20 @@ mod tests {
     }
 
     #[test]
+    fn a_synced_plugin_is_called_what_its_manifest_says_or_else_by_its_id() {
+        let f = fixture();
+        let plugin = f.root.join("config/synced-plugins/plugins/far@mkt");
+        for (manifest, key) in [(r#"{"name":"distant"}"#, "distant:far-skill"), (r#"{"name":""}"#, "far:far-skill"), ("", "far:far-skill")] {
+            put(&plugin.join(".claude-plugin/plugin.json"), manifest);
+            let loaded = claude_roots(&f.places.home.join(".claude"), None, std::slice::from_ref(&plugin));
+            let prefix = &loaded.iter().find(|root| root.base == plugin).unwrap().prefix;
+            let listing = list(&f.places);
+            let listed = listing.copies.iter().find(|copy| copy.dir.ends_with("far-skill")).unwrap();
+            assert_eq!((format!("{prefix}far-skill"), listed.key.as_str()), (key.to_owned(), key), "{manifest}");
+        }
+    }
+
+    #[test]
     fn a_local_mods_source_is_listed_beside_its_cache_copy_with_the_same_tree() {
         let f = fixture();
         let listing = list(&f.places);
@@ -897,7 +923,7 @@ mod tests {
         std::fs::create_dir_all(&work).unwrap();
         std::os::unix::fs::symlink(f.root.join("home/.claude/skills"), work.join("skills")).unwrap();
         std::os::unix::fs::symlink(f.root.join("home/.claude/skills/unslop"), f.root.join("home/.agents/skills/unslop")).unwrap();
-        f.places.claude_homes.push(("work".into(), work.clone()));
+        f.places.claude_homes.push((reader("work"), work.clone()));
         let listing = list(&f.places);
         let dirs: Vec<&str> = listing.copies.iter().map(|c| c.dir.as_str()).collect();
         let unique: std::collections::BTreeSet<&str> = dirs.iter().copied().collect();

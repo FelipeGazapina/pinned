@@ -4,15 +4,16 @@ import test from "node:test";
 import vm from "node:vm";
 
 const src = readFileSync(new URL("./gui-composer.js", import.meta.url), "utf8");
-const line = (start) => {
-  const from = src.indexOf(start);
+const main = readFileSync(new URL("./main.js", import.meta.url), "utf8");
+const line = (start, of = src) => {
+  const from = of.indexOf(start);
   assert.ok(from >= 0, `missing ${start}`);
-  return src.slice(from, src.indexOf("\n", from));
+  return of.slice(from, of.indexOf("\n", from));
 };
 const decl = (start) => {
   const from = src.indexOf(start);
   assert.ok(from >= 0, `missing ${start}`);
-  const close = src.slice(from).search(/\n\}\n/);
+  const close = src.slice(from).search(/\n\};?\n/);
   assert.ok(close > 0, `missing the end of ${start}`);
   return src.slice(from, from + close + 2);
 };
@@ -26,6 +27,7 @@ function pickerHtml(models) {
     modelPicker: { provider: "go", search: "", legacy: false, highlight: 0 },
     modelFavorites: [],
     modelOf: () => null,
+    switchTargets: () => [],
     esc: (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;"),
     icon: () => "",
     markModelJumps: () => {},
@@ -33,7 +35,7 @@ function pickerHtml(models) {
   };
   vm.createContext(context);
   vm.runInContext(
-    `${line("const modelsForAccount")}\n${decl("function modelAccounts")}\n${line("const providerLabel")}\n${decl("function renderModels")}\nglobalThis.renderModels = renderModels;`,
+    `${line("const accountIcon", main)}\n${line("const modelsForAccount")}\n${decl("function modelAccounts")}\n${decl("const providerLabel")}\n${decl("function renderModels")}\nglobalThis.renderModels = renderModels;`,
     context,
   );
   context.renderModels({ machine: "book", view: { account: "go" } });

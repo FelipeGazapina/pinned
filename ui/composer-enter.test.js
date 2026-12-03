@@ -211,6 +211,7 @@ function loadPlaceholder(coarse, fine, team) {
     composer: { dataset: {} },
     machines: { get: () => ({ view: { online: true } }) },
     teamsNow: team,
+    agentOf: () => "Claude",
   };
   vm.createContext(context);
   vm.runInContext(`${touch}\n${body}\nglobalThis.placeholderFor = placeholderFor;`, context);
@@ -219,8 +220,8 @@ function loadPlaceholder(coarse, fine, team) {
 
 test("a stopped claude names the control that starts it", () => {
   const tab = { menu: null, machine: "local", view: { running: false } };
-  assert.equal(loadPlaceholder(true, false)(tab), "claude isn't running. Use the send button to start it.");
-  assert.equal(loadPlaceholder(false, true)(tab), "claude isn't running. Press Enter to start it.");
+  assert.equal(loadPlaceholder(true, false)(tab), "Claude isn't running. Use the send button to start it.");
+  assert.equal(loadPlaceholder(false, true)(tab), "Claude isn't running. Press Enter to start it.");
 });
 
 test("a personal thread's prompt says Personal while a team is current, and reads as before with none", () => {
@@ -230,7 +231,7 @@ test("a personal thread's prompt says Personal while a team is current, and read
   assert.equal(loadPlaceholder(true, false, null)(tab), "Ask anything, @tag files/folders, $use skills, or / for commands");
   assert.equal(loadPlaceholder(true, false)(tab), "Ask anything, @tag files/folders, $use skills, or / for commands");
   const stopped = { menu: null, machine: "local", view: { running: false } };
-  assert.equal(loadPlaceholder(true, false, team)(stopped), "Personal · claude isn't running. Use the send button to start it.");
+  assert.equal(loadPlaceholder(true, false, team)(stopped), "Personal · Claude isn't running. Use the send button to start it.");
 });
 
 test("teams:changed repaints the prompt label: to no team it reads as before", () => {

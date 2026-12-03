@@ -459,7 +459,7 @@ pub fn carried_approvals(cwd: &Path) -> Vec<String> {
 /// The main checkout of the repository `cwd` is in, as Claude Code finds it: the folder holding
 /// the git common dir, which a worktree shares with it. None when the common dir is not a `.git`
 /// folder, as with a separate git dir or a bare repository, where its parent is not the project.
-fn main_checkout(cwd: &Path) -> Option<PathBuf> {
+pub fn main_checkout(cwd: &Path) -> Option<PathBuf> {
     let out = crate::process::command("git")
         .arg("-C")
         .arg(cwd)
@@ -512,7 +512,7 @@ fn sweep_stale() {
     }
 }
 
-fn shell_quote(text: &str) -> String {
+pub(crate) fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 

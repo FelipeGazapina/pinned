@@ -12,7 +12,7 @@ use crate::pinned_lines;
 use crate::review_run::{self, Change};
 use crate::reviewer::{ReviewRound, ReviewState, ReviewerPatch, Rule};
 use crate::taste::{self, ModelRef, Tastes};
-use crate::{accounts::Provider, history, workspace};
+use crate::{history, workspace};
 use std::path::Path;
 
 /// A review that holds its task's end.
@@ -92,10 +92,10 @@ impl Machine {
         })
     }
 
-    /// The first Claude account here that runs `rung` and no limit blocks.
+    /// The first account here that runs `rung` in a thread and no limit blocks.
     fn reviewer_account(&self, rung: &ModelRef) -> Option<crate::accounts::Account> {
         let open = |account: &crate::accounts::Account| !matches!(self.admit_account(account), crate::delegate::Admit::Blocked(_));
-        self.accounts.list().into_iter().find(|account| account.provider == Provider::Claude && self.rung_runs_on(rung, account) && open(account))
+        self.accounts.list().into_iter().find(|account| account.provider.spec().harness && self.rung_runs_on(rung, account) && open(account))
     }
 
     /// Notes on task `task` that its review did not run, and why. Returns false: the task ends now.
@@ -179,7 +179,7 @@ mod tests {
     mod run {
         use super::super::super::tests::{delegate_task, git, launch, limited_captain, temp, wait_for, work};
         use super::*;
-        use crate::accounts::Account;
+        use crate::accounts::{Account, Provider};
         use crate::delegate::{Caller, Claim, Mode, NewTask, Parent, Thread};
         use crate::reviewer::Switch;
         use crate::taste::TastePatch;

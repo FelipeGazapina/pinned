@@ -21,6 +21,7 @@ const decl = (start) => {
 function entries(efforts) {
   const context = {
     modelOf: () => ({ efforts, fast: false }),
+    agentOf: () => "Claude",
     effortChoice: () => null,
     ultrathinkInText: () => false,
     ultrathinking: () => false,

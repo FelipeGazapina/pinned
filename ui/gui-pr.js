@@ -758,7 +758,7 @@ function prGuide(tab, d, s) {
   const stale = g?.guide && d.headRefOid && g.guide.headSha && g.guide.headSha !== d.headRefOid;
   if (!g?.guide) {
     return `<div class="pr-body guide-empty">${icon("sparkles", "big")}<p class="title">${running ? "Writing a review guide…" : "No review guide yet"}</p>
-      <p class="muted">${running ? "claude reads the diff and lays out the stops a reviewer walks through." : "A guide walks the diff in a few numbered stops: what changed, the code that carries it, and the calls only you can make."}</p>
+      <p class="muted">${running ? `${agentOf(tab)} reads the diff and lays out the stops a reviewer walks through.` : "A guide walks the diff in a few numbered stops: what changed, the code that carries it, and the calls only you can make."}</p>
       ${failed ? `<p class="pr-error">${icon("circle-alert")}${esc(failed)}</p>` : ""}
       ${running ? `<span class="spinner"></span>` : `<button type="button" class="outline" data-guide-write>${icon("sparkles")}Write guide</button>`}</div>`;
   }
@@ -912,7 +912,7 @@ panelBody.addEventListener("click", (e) => {
     prompt.value = `Address the review comment on ${t.path}${t.line ? `:${t.line}` : ""} of pull request #${d.number} (${d.url})${c ? ` from ${login(c.author)}: "${c.body}"` : ""}. Push the fix to ${d.headRefName}.`;
     prompt.dispatchEvent(new Event("input"));
     send();
-    return flash("Asked claude to take it on");
+    return flash(`Asked ${agentOf(active)} to take it on`);
   } else return;
   renderPanel();
   panelBody.querySelector(`[data-thread="${CSS.escape(t.id)}"] [data-thread-text]`)?.focus();

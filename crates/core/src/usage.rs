@@ -495,7 +495,8 @@ fn lookup(table: &RateTable, model: &str) -> Option<ModelRate> {
     if bare.is_empty() || UNPRICEABLE.contains(&bare) {
         return None;
     }
-    table.get(key).copied()
+    // Antigravity names a model without the "preview" that the price list has it under.
+    table.get(key).or_else(|| table.get(&format!("{key}-preview"))).copied()
 }
 
 fn number(entry: &Value, key: &str) -> Option<f64> {
@@ -758,6 +759,7 @@ mod tests {
                 "provider_specific_entry": { "fast": 2.0 } },
             "anthropic/claude-haiku-5": { "input_cost_per_token": 1e-6, "output_cost_per_token": 5e-6 },
             "half-priced": { "input_cost_per_token": 1e-6 },
+            "gemini-3.1-pro-preview": { "input_cost_per_token": 2e-6, "output_cost_per_token": 12e-6 },
         }))
     }
 
@@ -781,6 +783,7 @@ mod tests {
         }
         assert!(priced("my-own-model", &book, &table) && priced("claude-opus-5-5", &PriceBook::default(), &table), "a model priced only in the book, and one priced only in the table, are both admitted");
         assert!(!priced("glm-5.3", &book, &table), "an unpriced model is not");
+        assert!(priced("gemini-3.1-pro", &book, &table), "a model the list has only as a preview is");
     }
 
     #[test]

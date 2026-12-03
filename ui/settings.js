@@ -1302,7 +1302,7 @@ ${slackBotSelect(c)}
       <label>Repository ${input("repo", c.repo, `list="github-repos" placeholder="${settings.github ? "owner/name, from your GitHub" : "git URL"}" spellcheck="false"`)}</label>
       <p class="hint" id="repo">${repoHint(c)}</p>
       <div class="grid">
-        <label>Model ${input("model", c.model, `list="models" placeholder="claude's default"`)}</label>
+        <label>Model ${input("model", c.model, `list="models" placeholder="${defaultModelHint(c)}"`)}</label>
         <label>Effort ${select("effort", EFFORTS, undefined, c.effort)}</label>
         <label>Permissions ${select("permissionMode", Object.keys(PERMISSIONS), (p) => PERMISSIONS[p], c.permissionMode)}</label>
         ${isBox(c) ? "" : `<label>Account ${accountSelectHtml(c)}</label>`}
@@ -1468,10 +1468,46 @@ function runOnHtml(c) {
 
 const connectorAccountName = (c) => !isBox(c) && c.account && accountName(folderMachine(c), c.account);
 
-/** The Claude Code accounts of the connector's machine; Codex can't run a connector, whose prompts rely on Claude Code's hooks. */
+/** The Antigravity account that a session of the workflow runs on, `step`'s own session when one is
+ * given; nothing when claude runs it. Its account is the step's, the workflow's or the folder's project's. */
+function antigravityFor(c, step) {
+  if (isBox(c)) return undefined;
+  const machine = folderMachine(c);
+  const folder = step?.folder?.trim() || c.folder?.trim();
+  const id = step?.account?.trim() || c.account || machines.get(machine)?.projects?.find((p) => p.path === folder)?.account;
+  const runs = id && accountOf(machine, id);
+  return runs?.provider === "antigravity" ? runs : undefined;
+}
+function sessionModels(c, step) {
+  const own = antigravityFor(c, step);
+  return own ? (own.models ?? []).map((m) => m.slug) : MODELS;
+}
+/** Whether the account a session of the workflow runs on has `model`. Claude takes more than pinned
+ * lists, and an Antigravity account that never signed in lists none. */
+function hasModel(c, step, model) {
+  const claudes = MODELS.includes(model) || model.startsWith("claude");
+  if (antigravityFor(c, step)) return sessionModels(c, step).length ? sessionModels(c, step).includes(model) : !claudes;
+  const others = (machines.get(folderMachine(c))?.accounts ?? []).filter((a) => a.provider === "antigravity");
+  return claudes || !others.some((a) => a.models?.some((m) => m.slug === model));
+}
+/** Takes back the model that a session of the workflow can't run on its account. An empty one is the
+ * workflow's for a step, which then names the first of its own where the workflow's won't run either. */
+function fitModel(c, step) {
+  const fits = (model) => !model || hasModel(c, step, model);
+  if (!step) c.model = fits(c.model) ? c.model : "";
+  else if (!fits(step.model || c.model)) step.model = fits(c.model) ? "" : sessionModels(c, step)[0] ?? "";
+}
+function fitModels(c) {
+  fitModel(c);
+  for (const step of c.graph?.nodes ?? []) if (graphNodeKind(step) === "session") fitModel(c, step);
+  return c;
+}
+const defaultModelHint = (c, step) => (antigravityFor(c, step) ? "Antigravity's default" : "claude's default");
+
+/** The accounts of the connector's machine that can run one. Its prompts rely on the hooks of Claude Code, which Codex has not. */
 function accountSelectHtml(c) {
   const machine = folderMachine(c);
-  const ids = ["", ...(machines.get(machine)?.accounts ?? []).filter((a) => a.provider === "claude").map((a) => a.id)];
+  const ids = ["", ...(machines.get(machine)?.accounts ?? []).filter((a) => HARNESS.has(a.provider)).map((a) => a.id)];
   if (c.account && !ids.includes(c.account)) ids.push(c.account);
   const label = (id) => (!id ? "Project's account" : accountOf(machine, id)?.name ?? `${id} (not on ${machineName(machine)})`);
   return select("account", ids, label, c.account);
@@ -1486,6 +1522,7 @@ const repoHint = (c) =>
 
 
 async function loadFolders(c) {
+  const editing = view;
   const machine = folderMachine(c);
   suggestions.folders = [];
   suggestions.projects = [];
@@ -1496,7 +1533,9 @@ async function loadFolders(c) {
   fillList("folders", suggestions.folders);
   if (machine && !machines.get(machine)?.accounts) {
     await accountsOf(machine).catch(console.warn);
-    if (page === "connectors" && view.name === "edit" && view.draft === c) redraw();
+    if (view !== editing) return;
+    if (!view.draft.id) fitModels(view.draft);
+    if (page === "connectors") redraw();
   }
 }
 
@@ -1509,6 +1548,7 @@ async function fillRepo() {
   } catch {}
   if (view.draft !== draft || draft.folder.trim() !== folder) return;
   if (repo) draft.repo = repo;
+  fitModels(draft);
   redraw();
 }
 
@@ -1657,7 +1697,10 @@ function runNowHtml(c) {
   return { button, outcome: "" };
 }
 
-const who = (c) => (c.ask ? `${c.ask.model.trim() || "a model"} classifies it, then Claude` : "Claude");
+function who(c) {
+  const agent = antigravityFor(c) ? "Antigravity" : "Claude";
+  return c.ask ? `${c.ask.model.trim() || "a model"} classifies it, then ${agent}` : agent;
+}
 
 function shortWatchPhrase(watch) {
   const kind = watch?.kind;
@@ -1742,7 +1785,7 @@ function workflowEditorHtml() {
     <datalist id="linear-columns">${options(suggestions.columns)}</datalist>
     <datalist id="linear-teams">${options(suggestions.teams)}</datalist>
     <datalist id="slack-channels">${options(suggestions.channels)}</datalist>
-    <datalist id="models">${options(MODELS)}</datalist>
+    <datalist id="models">${options(sessionModels(c))}</datalist>
     <datalist id="folders">${options(suggestions.folders)}</datalist>
     <datalist id="github-repos">${options(suggestions.repos)}</datalist>
     <datalist id="vercel-models">${vercelModelOptions(suggestions.models)}</datalist>
@@ -1807,14 +1850,15 @@ function syncTriggerFromWatch(c, watch) {
 const OLDER_HUB = "This workflow comes from an older hub; update the hub.";
 
 /** What each node does, in its own words on the canvas picker and at the top of its panel. */
-function graphNodeUi(node) {
+function graphNodeUi(node, c) {
   const type = graphNodeKind(node);
+  const agent = antigravityFor(c, node) ? { tone: "", icon: icon("antigravity"), app: "Antigravity" } : { tone: "claude", icon: "✳", app: "Claude Code" };
   if (type === "trigger") return { ...(STEPS[WATCH_STEP[node.watch?.kind ?? "called"]] ?? STEPS["called-trigger"]), about: "Starts the run when something happens." };
   if (type === "join") return { tone: "join", icon: "⋀", app: "Workflow", title: "Join", about: "Waits for every connected trigger to match before continuing." };
   if (type === "classify") return { tone: "vercel", icon: "▲", app: "Vercel AI Gateway", title: "Classify", about: "Asks a model about the trigger, then continues down the matching answer." };
   if (type === "switch") return { tone: "switch", icon: "⇉", app: "Workflow", title: "Switch", about: "Continues down the first case matching an earlier answer. Asks nothing itself." };
-  if (type === "talk") return { tone: "claude", icon: "✳", app: "Claude Code", title: "Talk to the session", about: "Types text into the run's session, opening it first." };
-  if (type === "session") return { tone: "claude", icon: "✳", app: "Claude Code", title: "Run a session", about: "Opens the run's session with this setup. Later session steps type into it." };
+  if (type === "talk") return { ...agent, title: "Talk to the session", about: "Types text into the run's session, opening it first." };
+  if (type === "session") return { ...agent, title: "Run a session", about: "Opens the run's session with this setup. Later session steps type into it." };
   if (type === "page") return { tone: "slack", icon: "@", app: "Slack", title: "Page a group", about: "Pings a Slack user group in the run's thread." };
   if (type === "reply") return { tone: "slack", icon: "↩", app: "Slack", title: "Reply in thread", about: "Posts text in the run's Slack thread, hub-side." };
   if (type === "file-issue") return { tone: "linear", icon: "⚑", app: "Linear", title: "File an issue", about: "Files a Linear issue for the run's Slack thread, linking back to it." };
@@ -2045,7 +2089,7 @@ function graphPickerHtml(c, anchor, flowWidth) {
   const types = api?.PICKER_TYPES ?? ["talk", "stop"];
   const items = types
     .map((type) => {
-      const ui = graphNodeUi({ type, watch: { kind: "called" } });
+      const ui = graphNodeUi({ type, watch: { kind: "called" } }, c);
       return `<button data-action="graph-pick-type" data-type="${type}">${iconHtml(ui)}<span class="pick-text"><b>${esc(ui.title)}</b>${ui.about ? `<small>${esc(ui.about)}</small>` : ""}</span></button>`;
     })
     .join("");
@@ -2106,7 +2150,7 @@ function graphEdgeAddButton(edge) {
 const nodeAt = (n) => `left:${n.cx - TEXT_W / 2}px;top:${n.cy - n.h / 2}px`;
 
 function graphNodeHtml(c, n) {
-  const ui = graphNodeUi(n.node);
+  const ui = graphNodeUi(n.node, c);
   const issues = graphNodeIssues(n.node, c);
   const open = view.open === n.id;
   const kind = graphNodeKind(n.node);
@@ -2282,7 +2326,7 @@ function joinFields(node, c) {
     ? `<ul class="join-trigger-list">${inputs
         .map(
           (t) =>
-            `<li><button type="button" class="link" data-action="graph-open-node" data-node="${esc(t.id)}">${esc(t.name || graphNodeUi(t).title)}</button> <span class="hint">${esc(graphNodeSummary(t, c))}</span></li>`,
+            `<li><button type="button" class="link" data-action="graph-open-node" data-node="${esc(t.id)}">${esc(t.name || graphNodeUi(t, c).title)}</button> <span class="hint">${esc(graphNodeSummary(t, c))}</span></li>`,
         )
         .join("")}</ul>`
     : `<p class="hint">Connect at least two triggers into this join.</p>`;
@@ -2328,15 +2372,16 @@ const templateHint = (c) =>
     : TEMPLATE_HINT;
 function graphNodePanel(c) {
   if (view.open === "session") {
+    const ui = graphNodeUi({ type: "session" }, c);
     return `<aside class="node-panel" aria-label="Session">
-      <div class="node-panel-head">${iconHtml(STEPS.agent)}<span class="text"><span class="app">Claude Code</span><b>Session defaults</b></span>
+      <div class="node-panel-head">${iconHtml(ui)}<span class="text"><span class="app">${ui.app}</span><b>Session defaults</b></span>
         <button class="secondary close" data-action="close-step" title="Close (Esc)">✕</button></div>
       <div class="details"><p class="hint">New session steps copy these settings. Older apps run the workflow from here. Box and run-on stay here for every step.</p>${sessionFields(c)}</div>
     </aside>`;
   }
   const node = view.draft.graph?.nodes?.find((n) => n.id === view.open);
   if (!node) return "";
-  const ui = graphNodeUi(node);
+  const ui = graphNodeUi(node, c);
   const type = graphNodeKind(node);
   const hint = templateHint(c);
   let body = "";
@@ -2361,7 +2406,7 @@ function graphNodePanel(c) {
       <label>Folder <span class="row">${input(b("folder"), node.folder ?? "", `placeholder="${esc(c.folder)}" spellcheck="false"`)}</span></label>
       <label>Repository ${input(b("repo"), node.repo ?? "", `placeholder="${esc(c.repo)}" spellcheck="false"`)}</label>
       <div class="grid">
-        <label>Model ${input(b("model"), node.model ?? "", `placeholder="${esc(c.model.trim() || "claude's default")}"`)}</label>
+        <label>Model ${input(b("model"), node.model ?? "", `list="step-models" placeholder="${esc(c.model.trim() || defaultModelHint(c, node))}"`)}<datalist id="step-models">${options(sessionModels(c, node))}</datalist></label>
         <label>Effort ${select(b("effort"), ["", ...EFFORTS], (v) => v || c.effort, node.effort ?? "")}</label>
         <label>Permissions ${select(b("permission"), ["", ...Object.keys(PERMISSIONS)], (v) => (v ? PERMISSIONS[v] : PERMISSIONS[c.permissionMode]), node.permission ?? "")}</label>
         <label>Account ${input(b("account"), node.account ?? "", `placeholder="Project's account" spellcheck="false"`)}</label>
@@ -2554,11 +2599,12 @@ function blank(kind) {
     columns: { picked: "", coding: "", review: "" },
     ...clone(defaults ?? {}),
   };
-  return { ...c, instructions: defaultText(c) };
+  return fitModels({ ...c, instructions: defaultText(c) });
 }
 
 function commandPreview(c) {
-  const parts = [connectorAccountName(c) && c.account !== DEFAULT_ACCOUNT ? `CLAUDE_CONFIG_DIR=<${connectorAccountName(c)}'s home> claude` : "claude"];
+  const own = connectorAccountName(c) && c.account !== DEFAULT_ACCOUNT;
+  const parts = [antigravityFor(c) ? "antigravity" : own ? `CLAUDE_CONFIG_DIR=<${connectorAccountName(c)}'s home> claude` : "claude"];
   if (c.model) parts.push(`--model ${c.model}`);
   parts.push(`--effort ${c.effort}`, `--permission-mode ${c.permissionMode}`);
   if (c.worktree) parts.push(`--worktree=<${subject(c)}>`);
@@ -2770,7 +2816,8 @@ const RESHAPES = {
     return next;
   },
   fix: (c, fix) => ({ ...c, fix }),
-  machine: (c, machine) => ({ ...c, machine: machine === BOX ? { kind: BOX, size: "medium" } : machine }),
+  account: (c, account) => fitModels({ ...c, account }),
+  machine: (c, machine) => fitModels({ ...c, machine: machine === BOX ? { kind: BOX, size: "medium" } : machine }),
 };
 
 const NODE_WATCH_KIND_RE = /^graph\.nodes\.(\d+)\.watch\.kind$/;
@@ -2821,6 +2868,9 @@ function reshapeFor(path) {
   }
   return null;
 }
+
+/** The fields of a step that decide which account runs its session. */
+const PLACES_STEP = /^graph\.nodes\.\d+\.(account|folder)$/;
 
 /** Applies `change` to the draft, swapping in the new defaults where the old ones were untouched. */
 function reshape(change) {
@@ -3583,6 +3633,7 @@ settingsPage.addEventListener("input", (e) => {
   }
   if (path.startsWith("trigger.") && view.draft.graph) syncWatchFromTrigger(view.draft);
   if (path.startsWith("graph.nodes") && path.includes(".watch.")) syncLegacyFromGraph(view.draft);
+  if (PLACES_STEP.test(path)) fillList("step-models", sessionModels(view.draft, boundGraphNode(path)));
   refresh();
 });
 
@@ -3616,6 +3667,13 @@ settingsPage.addEventListener("change", async (e) => {
   const fn = reshapeFor(path);
   if (fn) return reshape((c) => fn(c, e.target.value));
   if (path === "folder") return fillRepo();
+  if (PLACES_STEP.test(path)) {
+    const step = boundGraphNode(path);
+    const { model } = step;
+    fitModel(view.draft, step);
+    if (step.model !== model) redraw();
+    return;
+  }
   if ((path === "trigger.repo" || /^graph\.nodes\.\d+\.watch\.repo$/.test(path)) && !view.draft.folder.trim() && !view.draft.repo.trim()) {
     view.draft.repo = e.target.value.trim();
     return refresh();

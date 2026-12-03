@@ -209,7 +209,7 @@ function threadSubHtml(tab) {
   return [
     `<span class="part">${projectIcon(projectName(tab), tab)}<span class="cut">${esc(projectName(tab))}</span>${metaDot}<span>${esc(machineLabel(tab.machine))}</span></span>`,
     ws?.branch && `<span class="part">${icon(ws.worktree ? "folder-git-2" : "folder")}<span class="cut">${esc(ws.branch)}</span></span>`,
-    `<span class="part agent" title="Claude">${icon("claude")}</span>`,
+    `<span class="part agent" title="${agentOf(tab)}">${icon(accountIcon(accountOf(tab.machine, tab.view.account)))}</span>`,
     tab === active && `<span>Current thread</span>`,
   ].filter(Boolean).join(metaDot);
 }

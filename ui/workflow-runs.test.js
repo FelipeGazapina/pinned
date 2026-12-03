@@ -126,6 +126,7 @@ function app({ answer = async () => [], tabs = [{ key: "local:tab-4" }], reveal 
     turnLive: () => live,
     forkTab: (tab, id) => (did.push(["fork", tab.key, id]), fork(tab, id)),
     editFromHere: async (id) => did.push(["edit", id]),
+    agentOf: () => "Claude",
     document: { body: { dataset: { page: "settings" } }, getElementById: byId, querySelector: () => element(), createElement: () => element() },
   };
   context.globalThis = context;
@@ -298,7 +299,7 @@ test("a thread with no prompt refuses both actions as having no conversation yet
 
 test("Fork with no answered turn says there is nothing to fork", async () => {
   const { did, sessionLine } = await press("workflow-run-fork", [failedHere], { thread: { loaded: true, error: null, turns: [{ user: { id: "u1" }, answer: null }] } });
-  assert.equal(sessionLine.textContent, "Nothing to fork yet: claude hasn't finished a response.");
+  assert.equal(sessionLine.textContent, "Nothing to fork yet: Claude hasn't finished a response.");
   assert.deepEqual(did, []);
 });
 

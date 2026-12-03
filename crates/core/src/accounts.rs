@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 pub const ACCOUNT_ENV: &str = "PINNED_ACCOUNT";
 /// The account a session runs under when nothing names one.
 pub const DEFAULT: &str = "claude";
-/// A status check that takes longer than this counts as signed out.
-const STATUS_WAIT: Duration = Duration::from_secs(10);
+/// How long a CLI gets to say whether it is signed in.
+pub(crate) const STATUS_WAIT: Duration = Duration::from_secs(10);
 /// How long the 20 s machine report trusts a status the CLI gave, before it asks again.
 pub const STATUS_FRESH: Duration = Duration::from_secs(300);
 const FILE: &str = "accounts.json";
@@ -33,6 +33,7 @@ pub enum Provider {
     Claude,
     Codex,
     Cursor,
+    Antigravity,
 }
 
 pub struct Spec {
@@ -46,6 +47,8 @@ pub struct Spec {
     pub default_home: &'static str,
     pub login: &'static [&'static str],
     pub status: &'static [&'static str],
+    /// A status check that takes longer than this counts as signed out.
+    pub status_wait: Duration,
     /// Reads what the `status` command printed and how it exited.
     pub parse_status: fn(&Output) -> Status,
     /// Whether pinned's hooks, statusline, MCP config, plugin and `--resume` apply.
@@ -61,6 +64,7 @@ const CLAUDE: Spec = Spec {
     default_home: ".claude",
     login: &["auth", "login"],
     status: &["auth", "status"],
+    status_wait: STATUS_WAIT,
     parse_status: claude_status,
     harness: true,
     bypass_flag: "--dangerously-skip-permissions",
@@ -74,6 +78,7 @@ const CODEX: Spec = Spec {
     default_home: ".codex",
     login: &["login"],
     status: &["login", "status"],
+    status_wait: STATUS_WAIT,
     parse_status: codex_status,
     harness: false,
     bypass_flag: "--dangerously-bypass-approvals-and-sandbox",
@@ -88,20 +93,65 @@ const CURSOR: Spec = Spec {
     default_home: "",
     login: &["login"],
     status: &["status"],
+    status_wait: STATUS_WAIT,
     parse_status: cursor_status,
     harness: false,
     bypass_flag: "--force",
 };
 
+/// Google's Antigravity CLI. Pinned runs it as the Agent Client Protocol server it is, behind a
+/// session of its own that takes Claude Code's command line.
+const ANTIGRAVITY: Spec = Spec {
+    name: "Antigravity",
+    bin: "agy",
+    builtin: "antigravity",
+    home_env: crate::antigravity::HOME_ENV,
+    default_home: crate::antigravity::DEFAULT_HOME,
+    login: &[crate::antigravity::LOGIN],
+    status: &[crate::antigravity::STATUS],
+    // It starts the whole agent, which asks Google.
+    status_wait: Duration::from_secs(30),
+    parse_status: claude_status,
+    harness: true,
+    bypass_flag: "--dangerously-skip-permissions",
+};
+
 impl Provider {
-    pub const ALL: [Provider; 3] = [Provider::Claude, Provider::Codex, Provider::Cursor];
+    pub const ALL: [Provider; 4] = [Provider::Claude, Provider::Codex, Provider::Cursor, Provider::Antigravity];
 
     pub fn spec(self) -> &'static Spec {
         match self {
             Provider::Claude => &CLAUDE,
             Provider::Codex => &CODEX,
             Provider::Cursor => &CURSOR,
+            Provider::Antigravity => &ANTIGRAVITY,
         }
+    }
+}
+
+/// How pinned runs a provider's CLI: a program, and the arguments before the CLI's own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cli {
+    pub program: PathBuf,
+    pub lead: Vec<String>,
+}
+
+impl From<PathBuf> for Cli {
+    fn from(program: PathBuf) -> Cli {
+        Cli { program, lead: vec![] }
+    }
+}
+
+impl Cli {
+    /// What errors call it, as `claude` or `antigravity`.
+    pub fn name(&self) -> String {
+        self.lead.first().cloned().unwrap_or_else(|| self.program.file_stem().unwrap_or_default().to_string_lossy().into_owned())
+    }
+
+    pub fn command(&self) -> Command {
+        let mut cmd = crate::process::command(&self.program);
+        cmd.args(&self.lead);
+        cmd
     }
 }
 
@@ -307,9 +357,12 @@ impl Accounts {
         self
     }
 
-    /// The built-in accounts, then the added ones in the order they were added.
+    /// The built-in accounts, then the added ones in the order they were added. One added before its
+    /// id became a provider's keeps it, and that provider has no built-in account while it does.
     pub fn list(&self) -> Vec<Account> {
-        Provider::ALL.into_iter().map(Account::builtin).chain(self.added.lock().unwrap().iter().cloned()).collect()
+        let added = self.added.lock().unwrap();
+        let builtin = Provider::ALL.into_iter().map(Account::builtin).filter(|builtin| added.iter().all(|a| a.id != builtin.id));
+        builtin.chain(added.iter().cloned()).collect()
     }
 
     pub fn get(&self, id: &str) -> Option<Account> {
@@ -448,9 +501,9 @@ impl Accounts {
         crate::machine::ChildEnv::new(&[], self.env(account))
     }
 
-    /// Asks the account's CLI, at `bin`, who is signed in. A Go account is signed in while its key
+    /// Asks the account's CLI who is signed in. A Go account is signed in while its key
     /// file holds a key. Its empty home would otherwise look signed out.
-    pub fn status(&self, account: &Account, bin: &Path, path_env: Option<&str>) -> Status {
+    pub fn status(&self, account: &Account, cli: &Cli, path_env: Option<&str>) -> Status {
         // The CLI keeps its login in the home: this crate's tests stop here in a real home.
         #[cfg(test)]
         crate::machine::refuse_real_home();
@@ -458,22 +511,22 @@ impl Accounts {
             return Status { signed_in: self.key(account).is_some(), plan: Some("OpenCode Go".into()), ..Status::default() };
         }
         let spec = account.provider.spec();
-        let mut cmd = crate::process::command(bin);
+        let mut cmd = cli.command();
         self.child_env(account).apply(&mut cmd);
         cmd.args(spec.status).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(path) = path_env {
             cmd.env("PATH", path);
         }
-        run(cmd).map(|out| (spec.parse_status)(&out)).unwrap_or_default()
+        run(cmd, spec.status_wait).map(|out| (spec.parse_status)(&out)).unwrap_or_default()
     }
 }
 
-/// Runs `cmd` to its end, or kills it after `STATUS_WAIT`. Its output must fit a pipe's buffer.
-pub(crate) fn run(mut cmd: Command) -> Option<Output> {
+/// Runs `cmd` to its end, or kills it after `wait`. Its output must fit a pipe's buffer.
+pub(crate) fn run(mut cmd: Command, wait: Duration) -> Option<Output> {
     let mut child = cmd.spawn().ok()?;
     let start = Instant::now();
     while child.try_wait().ok()?.is_none() {
-        if start.elapsed() > STATUS_WAIT {
+        if start.elapsed() > wait {
             let _ = child.kill();
             let _ = child.wait();
             return None;
@@ -555,15 +608,27 @@ mod tests {
         assert_eq!(accounts.add(Provider::Claude, "claude teams", Auth::Login), Err("an account claude-teams already exists".into()));
         assert_eq!(accounts.add(Provider::Codex, "Claude", Auth::Login), Err("an account claude already exists".into()), "a built-in id is taken");
         assert_eq!(accounts.add(Provider::Codex, " ?! ", Auth::Login), Err("an account needs a name with a letter or digit".into()));
-        assert_eq!(ids(&Accounts::load(Some(&dir), "/Users/ana".into())), ["claude", "codex", "cursor", "claude-teams"]);
+        assert_eq!(ids(&Accounts::load(Some(&dir), "/Users/ana".into())), ["claude", "codex", "cursor", "antigravity", "claude-teams"]);
         assert_eq!(accounts.add(Provider::Cursor, "Other", Auth::Login), Err("Cursor signs in only through its built-in account".into()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_added_account_keeps_an_id_that_became_a_provider_s() {
+        let dir = temp("taken-id");
+        let old = Account { id: "antigravity".into(), provider: Provider::Claude, name: "Antigravity".into(), auth: Auth::Login };
+        std::fs::write(dir.join(FILE), serde_json::to_vec(&[&old]).unwrap()).unwrap();
+        let accounts = Accounts::load(Some(&dir), "/Users/ana".into());
+        assert_eq!((ids(&accounts), accounts.get("antigravity")), (vec!["claude".into(), "codex".into(), "cursor".into(), "antigravity".into()], Some(old)));
+        accounts.remove("antigravity").unwrap();
+        assert_eq!(accounts.get("antigravity"), Some(Account::builtin(Provider::Antigravity)));
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_machine_without_a_folder_has_only_the_built_in_accounts() {
         let accounts = Accounts::load(None, "/Users/ana".into());
-        assert_eq!(ids(&accounts), ["claude", "codex", "cursor"]);
+        assert_eq!(ids(&accounts), ["claude", "codex", "cursor", "antigravity"]);
         assert_eq!(accounts.add(Provider::Claude, "work", Auth::Login), Err("this machine keeps no accounts".into()));
     }
 
@@ -576,7 +641,7 @@ mod tests {
         assert_eq!(accounts.remove("claude"), Err("claude is built in and can't be removed".into()));
         assert_eq!(accounts.remove("home"), Err("no account home on this machine".into()));
         assert_eq!(accounts.remove("work"), Ok(()));
-        assert_eq!(ids(&Accounts::load(Some(&dir), "/Users/ana".into())), ["claude", "codex", "cursor"]);
+        assert_eq!(ids(&Accounts::load(Some(&dir), "/Users/ana".into())), ["claude", "codex", "cursor", "antigravity"]);
         assert_eq!(accounts.add(Provider::Claude, "Work", Auth::Login).map(|a| accounts.home(&a)), Ok(accounts.home(&work)));
         assert!(dir.join("accounts/work/.credentials.json").is_file());
         let _ = std::fs::remove_dir_all(dir);
@@ -648,7 +713,7 @@ mod tests {
     #[test]
     fn an_exported_home_beside_any_other_session_variable_is_dropped() {
         let mut checked = 0;
-        for name in crate::machine::INHERITED_SESSION_ENV.into_iter().filter(|name| !["CLAUDE_CONFIG_DIR", "CODEX_HOME"].contains(name)) {
+        for name in crate::machine::INHERITED_SESSION_ENV.into_iter().filter(|name| !["CLAUDE_CONFIG_DIR", "CODEX_HOME", "PINNED_ANTIGRAVITY_HOME"].contains(name)) {
             let mut env = exported_in_own_shell(&in_ana("claude-own"), &in_ana("codex-own"));
             env.push((name.to_owned(), "1".to_owned()));
             let accounts = Accounts::load(None, ana()).with_exported_homes(exported_homes(&env, None));
@@ -731,7 +796,7 @@ echo "✓ Logged in as ana@acme.dev""#);
         let accounts = Accounts::load(Some(&dir), "/Users/ana".into());
         accounts.add(Provider::Claude, "work", Auth::Login).unwrap();
         accounts.add(Provider::Codex, "side", Auth::Login).unwrap();
-        let status = |id: &str, bin: &Path| accounts.status(&accounts.get(id).unwrap(), bin, None);
+        let status = |id: &str, bin: &Path| accounts.status(&accounts.get(id).unwrap(), &Cli::from(bin.to_owned()), None);
         assert_eq!(
             status("claude", &claude),
             Status { signed_in: true, email: Some("ana@acme.dev".into()), org: Some("Acme".into()), plan: Some("max".into()) }
@@ -777,13 +842,13 @@ echo "✓ Logged in as ana@acme.dev""#);
         assert_eq!(accounts.set_key(&go, "  ").unwrap_err(), "OpenCode Go needs an API key");
         let login = accounts.add(Provider::Claude, "Work", Auth::Login).unwrap();
         assert_eq!(accounts.set_key(&login, "oc_sk_test").unwrap_err(), "only an OpenCode Go account takes an API key");
-        assert!(!accounts.status(&go, Path::new("missing"), None).signed_in);
+        assert!(!accounts.status(&go, &PathBuf::from("missing").into(), None).signed_in);
         accounts.set_key(&go, "  oc_sk_test \n").unwrap();
         assert_eq!(accounts.key(&go).as_deref(), Some("oc_sk_test"));
-        assert!(accounts.status(&go, Path::new("missing"), None).signed_in);
+        assert!(accounts.status(&go, &PathBuf::from("missing").into(), None).signed_in);
         let saved = std::fs::read_to_string(dir.join(FILE)).unwrap();
         assert!(!saved.contains("oc_sk_test"), "the key was written into accounts.json");
-        let view = View::new(go.clone(), accounts.status(&go, Path::new("missing"), None));
+        let view = View::new(go.clone(), accounts.status(&go, &PathBuf::from("missing").into(), None));
         assert_eq!(view.provider_name, "OpenCode Go");
         assert!(!serde_json::to_string(&view).unwrap().contains("oc_sk_test"));
         #[cfg(unix)]

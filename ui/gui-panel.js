@@ -2267,7 +2267,7 @@ function askAgent(s, d, kind, check = null) {
   prompt.focus();
   if (kind === "ask") return;
   send();
-  flash(kind === "explain" ? "Asked claude to explain it" : "Asked claude to take it on");
+  flash(`Asked ${agentOf(active)} to ${kind === "explain" ? "explain it" : "take it on"}`);
 }
 
 const login = (a) => a?.login || a?.name || a?.slug || "";

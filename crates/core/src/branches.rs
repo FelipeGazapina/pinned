@@ -2,7 +2,6 @@ use crate::history;
 use crate::workspace::{run, Failure};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 /// A folder's branches and where its own stands, for the composer's branch picker and Git action.
 #[derive(Serialize, Debug, PartialEq, schemars::JsonSchema)]
@@ -123,18 +122,41 @@ pub fn checkout(cwd: &Path, branch: &str, create: bool, from: Option<&str>, path
 /// has checked out, in the `.claude/worktrees` folder claude's own --worktree uses, which git is
 /// told to leave out of the repository's status.
 pub fn new_worktree(cwd: &Path, path: Option<&str>) -> Result<PathBuf, String> {
-    let git = |args: &[&str]| run(cwd, path, "git", args).map(|out| out.trim().to_owned()).map_err(said);
-    let root = history::project_of(Path::new(&git(&["rev-parse", "--show-toplevel"])?));
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
     let token = format!("{:08x}", (nanos as u64 ^ (u64::from(std::process::id()) << 20)) as u32);
-    let dir = root.join(".claude/worktrees").join(format!("pinned-{token}"));
+    add_worktree(cwd, path, &format!("pinned-{token}"), &format!("pinned/{token}"))
+}
+
+/// The worktree `name` in that folder, made as claude's own `--worktree` makes it when there is none,
+/// on the branch of an earlier one whose folder is gone.
+pub fn named_worktree(cwd: &Path, name: &str) -> Result<PathBuf, String> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) || name.starts_with(['-', '.']) {
+        return Err(format!("{name:?} is not a worktree name"));
+    }
+    add_worktree(cwd, None, name, &format!("worktree-{name}"))
+}
+
+fn add_worktree(cwd: &Path, path: Option<&str>, name: &str, branch: &str) -> Result<PathBuf, String> {
+    let git = |args: &[&str]| run(cwd, path, "git", args).map(|out| out.trim().to_owned()).map_err(said);
+    let root = history::project_of(Path::new(&git(&["rev-parse", "--show-toplevel"])?));
+    let dir = root.join(".claude/worktrees").join(name);
+    if dir.join(".git").is_file() {
+        return Ok(dir);
+    }
     let exclude = cwd.join(git(&["rev-parse", "--git-common-dir"])?).join("info/exclude");
     let listed = std::fs::read_to_string(&exclude).unwrap_or_default();
     if !listed.lines().any(|l| l.trim() == "/.claude/worktrees/") {
         let _ = std::fs::create_dir_all(exclude.parent().unwrap_or(cwd));
         let _ = std::fs::write(&exclude, format!("{listed}{}/.claude/worktrees/\n", if listed.is_empty() || listed.ends_with('\n') { "" } else { "\n" }));
     }
-    git(&["worktree", "add", "-q", "-b", &format!("pinned/{token}"), &dir.display().to_string(), "HEAD"])?;
+    let at = dir.display().to_string();
+    if git(&["show-ref", "--verify", "-q", &format!("refs/heads/{branch}")]).is_err() {
+        git(&["worktree", "add", "-q", "-b", branch, &at, "HEAD"])?;
+    } else {
+        // The folder was removed by hand: git holds the branch for it until it is pruned.
+        git(&["worktree", "prune"])?;
+        git(&["worktree", "add", "-q", &at, branch])?;
+    }
     Ok(dir)
 }
 
@@ -176,8 +198,8 @@ pub enum GitStep {
 }
 
 /// Runs `step` in `cwd`: what it answers is the commit message, the pull request's URL, or `null`.
-/// `claude` is the binary that writes a commit message.
-pub fn run_step(cwd: &Path, step: &GitStep, claude: &Path, headless: &crate::machine::Headless<'_>, path: Option<&str>) -> Result<Option<String>, String> {
+/// `headless` writes a commit message.
+pub fn run_step(cwd: &Path, step: &GitStep, headless: &crate::machine::Headless, path: Option<&str>) -> Result<Option<String>, String> {
     let git = |args: &[&str]| run(cwd, path, "git", args).map_err(said);
     let stage = |files: &[String]| -> Result<(), String> {
         if files.iter().any(|f| f.starts_with('-')) {
@@ -194,13 +216,7 @@ pub fn run_step(cwd: &Path, step: &GitStep, claude: &Path, headless: &crate::mac
             let mut diff = git(&["diff", "--cached"])?;
             diff.truncate((0..=diff.len().min(20_000)).rev().find(|i| diff.is_char_boundary(*i)).unwrap_or(0));
             let ask = format!("Write the git commit message for the change below. Answer with the message alone: an imperative subject of at most 72 characters, then a blank line and a short body only if it helps.\n\n{stat}\n{diff}");
-            let mut command = crate::process::command(claude);
-            command.args(["-p", "--model", "haiku", &ask]).current_dir(cwd).stdin(Stdio::null());
-            headless.child_env().apply(&mut command);
-            if let Some(path) = path {
-                command.env("PATH", path);
-            }
-            let written = command.output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()).filter(|m| !m.is_empty());
+            let written = headless.command(cwd, path, &["--model", "haiku", &ask]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()).filter(|m| !m.is_empty());
             let count = stat.lines().count().saturating_sub(1).max(1);
             Ok(Some(written.unwrap_or_else(|| format!("Update {count} file{}", if count == 1 { "" } else { "s" }))))
         }
@@ -323,6 +339,25 @@ mod tests {
     }
 
     #[test]
+    fn a_named_worktree_whose_folder_was_removed_comes_back_on_its_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+
+        let tree = named_worktree(&repo, "eng-7").unwrap();
+        std::fs::write(tree.join("work.txt"), "kept").unwrap();
+        git(&tree, &["add", "."]);
+        git(&tree, &["commit", "-q", "-m", "work"]);
+        std::fs::remove_dir_all(&tree).unwrap();
+
+        assert_eq!(named_worktree(&repo, "eng-7"), Ok(tree.clone()));
+        assert_eq!(std::fs::read_to_string(tree.join("work.txt")).unwrap(), "kept");
+        assert_eq!(of(&tree, None).unwrap().refs[0].name, "worktree-eng-7");
+    }
+
+    #[test]
     #[cfg(unix)]
     fn git_steps_commit_chosen_files_with_a_written_message_and_push() {
         let dir = tempfile::tempdir().unwrap();
@@ -330,7 +365,9 @@ mod tests {
         git(dir.path(), &["init", "-q", "--bare", "-b", "main", remote.to_str().unwrap()]);
         let repo = dir.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
-        run_step(&repo, &GitStep::Init, Path::new("/bin/false"), &crate::machine::Headless { env: &[], strip: &[] }, None).unwrap();
+        let writes = |cli: &Path| crate::machine::Headless { cli: cli.to_owned().into(), env: vec![], strip: &[] };
+        let nothing = writes(Path::new("/bin/false"));
+        run_step(&repo, &GitStep::Init, &nothing, None).unwrap();
         git(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
         git(&repo, &["remote", "add", "origin", remote.to_str().unwrap()]);
         git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
@@ -341,17 +378,18 @@ mod tests {
         let claude = dir.path().join("claude");
         std::fs::write(&claude, "#!/bin/sh\necho 'Add the a file'\n").unwrap();
         std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let claude = writes(&claude);
         let files = vec!["a.txt".to_owned()];
-        let message = run_step(&repo, &GitStep::Message { files: files.clone() }, &claude, &crate::machine::Headless { env: &[], strip: &[] }, None).unwrap().unwrap();
+        let message = run_step(&repo, &GitStep::Message { files: files.clone() }, &claude, None).unwrap().unwrap();
         assert_eq!(message, "Add the a file");
-        assert_eq!(run_step(&repo, &GitStep::Message { files: vec![] }, Path::new("/bin/false"), &crate::machine::Headless { env: &[], strip: &[] }, None).unwrap().unwrap(), "Update 2 files", "with no claude");
+        assert_eq!(run_step(&repo, &GitStep::Message { files: vec![] }, &nothing, None).unwrap().unwrap(), "Update 2 files", "with no claude");
         git(&repo, &["reset", "-q"]);
-        run_step(&repo, &GitStep::Commit { message, files }, &claude, &crate::machine::Headless { env: &[], strip: &[] }, None).unwrap();
+        run_step(&repo, &GitStep::Commit { message, files }, &claude, None).unwrap();
         let b = of(&repo, None).unwrap();
         assert_eq!((b.changed, b.remote, b.detached), (vec!["b.txt".to_owned()], true, false), "b stayed out of the commit");
-        run_step(&repo, &GitStep::Push, &claude, &crate::machine::Headless { env: &[], strip: &[] }, None).unwrap();
+        run_step(&repo, &GitStep::Push, &claude, None).unwrap();
         let b = of(&repo, None).unwrap();
         assert_eq!((b.upstream.as_deref(), b.ahead), (Some("origin/main"), 0));
-        assert!(run_step(&repo, &GitStep::Commit { message: "x".into(), files: vec!["--all".into()] }, &claude, &crate::machine::Headless { env: &[], strip: &[] }, None).is_err());
+        assert!(run_step(&repo, &GitStep::Commit { message: "x".into(), files: vec!["--all".into()] }, &claude, None).is_err());
     }
 }

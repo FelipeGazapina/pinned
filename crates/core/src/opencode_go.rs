@@ -362,7 +362,7 @@ pub fn clear_login(home: &std::path::Path, claude: &std::path::Path, path_env: O
     if let Some(path) = path_env {
         cmd.env("PATH", path);
     }
-    let _ = crate::accounts::run(cmd);
+    let _ = crate::accounts::run(cmd, crate::accounts::STATUS_WAIT);
 }
 
 #[cfg(test)]
