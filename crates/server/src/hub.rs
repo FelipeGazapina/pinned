@@ -2527,7 +2527,7 @@ impl Storage for PgStorage {
         arrival: &pinned_core::trigger_join::JoinArrival,
         window_secs: u64,
         claimer: &str,
-    ) -> Result<Option<(String, Vec<pinned_core::trigger_join::JoinArrival>)>, String> {
+    ) -> Result<Option<pinned_core::trigger_join::CompletedJoin>, String> {
         let Some(fires) = &self.0.fires else { return Err("no database to record join arrival in".into()) };
         let payload = serde_json::to_value(arrival).map_err(|e| e.to_string())?;
         let record = async {
@@ -2549,6 +2549,26 @@ impl Storage for PgStorage {
             .map_err(|_| "could not record join arrival: the database did not answer".to_owned())?
         };
         wait_on_fires(fires, record)
+    }
+
+    fn list_completed_joins(&self, workflow: &str) -> Result<Vec<pinned_core::trigger_join::CompletedJoin>, String> {
+        let Some(fires) = &self.0.fires else { return Ok(Vec::new()) };
+        let list = async {
+            tokio::time::timeout(CLAIM_WAIT, fires.db.list_completed_joins(fires.account, workflow))
+                .await
+                .map_err(|_| "could not list completed joins: the database did not answer".to_owned())?
+        };
+        wait_on_fires(fires, list)
+    }
+
+    fn ack_completed_join(&self, workflow: &str, fire_key: &str) -> Result<(), String> {
+        let Some(fires) = &self.0.fires else { return Ok(()) };
+        let ack = async {
+            tokio::time::timeout(CLAIM_WAIT, fires.db.ack_completed_join(fires.account, workflow, fire_key))
+                .await
+                .map_err(|_| "could not acknowledge completed join: the database did not answer".to_owned())?
+        };
+        wait_on_fires(fires, ack)
     }
 
     fn clear_join_arrivals(&self, workflow: &str) -> Result<(), String> {

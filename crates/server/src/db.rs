@@ -275,6 +275,11 @@ create table if not exists join_arrivals (account uuid not null references accou
   payload jsonb not null, at timestamptz not null default now(), expires_at timestamptz not null,
   primary key (account, workflow, join_node, correlation_key, trigger_node));
 create index if not exists join_arrivals_expires_idx on join_arrivals (expires_at);
+-- Completed cross-source Joins kept durably until enqueued into `Connector.pending_starts` and acknowledged.
+create table if not exists completed_joins (account uuid not null references accounts on delete cascade,
+  workflow text not null, fire_key text not null, payload jsonb not null,
+  at timestamptz not null default now(),
+  primary key (account, workflow, fire_key));
 ";
 /// How long the hub keeps a trigger's claimed fire, in days: `connectors::FIRES_KEPT`.
 const FIRES_FOR_DAYS: u64 = 7;
@@ -1789,9 +1794,9 @@ impl Db {
     /// Records one trigger arrival for `(account, workflow, join_node, correlation_key, trigger_node)`
     /// inside a transaction serialized by an advisory lock on that join key. Prunes expired rows for
     /// that key, upserts this arrival with `expires_at = now() + window_secs`, and when every id in
-    /// `expected_triggers` is present, atomically claims the join fire key in `trigger_fires`, deletes
-    /// the consumed `join_arrivals` rows, and returns `(fire_key, arrivals)` in `expected_triggers`
-    /// order if this call won the claim.
+    /// `expected_triggers` is present, atomically claims the join fire key in `trigger_fires`, writes
+    /// a durable `completed_joins` row, deletes the consumed `join_arrivals` rows, and returns the
+    /// `CompletedJoin` if this call won the claim.
     #[allow(clippy::too_many_arguments)]
     pub async fn record_join_arrival(
         &self,
@@ -1804,7 +1809,7 @@ impl Db {
         payload: &Value,
         window_secs: u64,
         claimer: &str,
-    ) -> Result<Option<(String, Vec<pinned_core::trigger_join::JoinArrival>)>, String> {
+    ) -> Result<Option<pinned_core::trigger_join::CompletedJoin>, String> {
         if expected_triggers.is_empty() {
             return Ok(None);
         }
@@ -1859,13 +1864,33 @@ impl Db {
                 )
                 .await
                 .map_err(err)?;
+            let completed = if inserted == 1 {
+                let item = pinned_core::trigger_join::CompletedJoin {
+                    fire_key: fire_key.clone(),
+                    join_node: pinned_core::trigger_join::base_join_node(join_node).to_owned(),
+                    correlation_key: correlation_key.to_owned(),
+                    arrivals,
+                };
+                let completed_payload = serde_json::to_value(&item).map_err(|e| format!("could not encode completed join: {e}"))?;
+                tx.execute(
+                    "insert into completed_joins (account, workflow, fire_key, payload, at)
+                     values ($1, $2, $3, $4, now())
+                     on conflict (account, workflow, fire_key) do nothing",
+                    &[&account, &workflow, &fire_key, &completed_payload],
+                )
+                .await
+                .map_err(err)?;
+                Some(item)
+            } else {
+                None
+            };
             tx.execute(
                 "delete from join_arrivals where account = $1 and workflow = $2 and join_node = $3 and correlation_key = $4",
                 &[&account, &workflow, &join_node, &correlation_key],
             )
             .await
             .map_err(err)?;
-            (inserted == 1).then_some((fire_key, arrivals))
+            completed
         } else {
             None
         };
@@ -1873,18 +1898,62 @@ impl Db {
         Ok(result)
     }
 
-    /// Deletes all pending join arrivals for `(account, workflow)`, and returns how many.
-    pub async fn clear_join_arrivals(&self, account: Uuid, workflow: &str) -> Result<u64, String> {
-        self.client()
+    /// Reads unacknowledged completed cross-source joins for `(account, workflow)`, oldest first.
+    pub async fn list_completed_joins(&self, account: Uuid, workflow: &str) -> Result<Vec<pinned_core::trigger_join::CompletedJoin>, String> {
+        let rows = self
+            .client()
             .await?
-            .execute("delete from join_arrivals where account = $1 and workflow = $2", &[&account, &workflow])
+            .query(
+                "select payload from completed_joins where account = $1 and workflow = $2 order by at asc, fire_key asc",
+                &[&account, &workflow],
+            )
             .await
-            .map_err(err)
+            .map_err(err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let value: Value = row.get(0);
+            out.push(serde_json::from_value(value).map_err(|e| format!("could not read completed join: {e}"))?);
+        }
+        Ok(out)
     }
 
-    /// Deletes expired join arrivals across every account, and returns how many.
+    /// Acknowledges and deletes one completed cross-source join once it is saved in `pending_starts`.
+    pub async fn ack_completed_join(&self, account: Uuid, workflow: &str, fire_key: &str) -> Result<(), String> {
+        self.client()
+            .await?
+            .execute(
+                "delete from completed_joins where account = $1 and workflow = $2 and fire_key = $3",
+                &[&account, &workflow, &fire_key],
+            )
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// Deletes all pending join arrivals and unacknowledged completed joins for `(account, workflow)`,
+    /// returning the number of pending arrivals removed.
+    pub async fn clear_join_arrivals(&self, account: Uuid, workflow: &str) -> Result<u64, String> {
+        let client = self.client().await?;
+        let removed = client
+            .execute("delete from join_arrivals where account = $1 and workflow = $2", &[&account, &workflow])
+            .await
+            .map_err(err)?;
+        client
+            .execute("delete from completed_joins where account = $1 and workflow = $2", &[&account, &workflow])
+            .await
+            .map_err(err)?;
+        Ok(removed)
+    }
+
+    /// Deletes expired join arrivals and completed joins older than 7 days across every account,
+    /// returning the number of expired join arrivals removed.
     pub async fn expire_join_arrivals(&self) -> Result<u64, String> {
-        self.client().await?.execute("delete from join_arrivals where expires_at <= now()", &[]).await.map_err(err)
+        let client = self.client().await?;
+        let removed = client.execute("delete from join_arrivals where expires_at <= now()", &[]).await.map_err(err)?;
+        let _ = client
+            .execute(&format!("delete from completed_joins where at <= now() - interval '{FIRES_FOR_DAYS} days'"), &[])
+            .await;
+        Ok(removed)
     }
 
     /// Deletes up to `HELD_EXPIRY_BATCH` of the account's held ends older than `HELD_FOR`, and
@@ -3461,6 +3530,7 @@ mod tests {
     fn join_arrivals_schema_and_index_are_checked_at_boot() {
         let stmts = statements(SCHEMA);
         assert!(stmts.iter().any(|s| s.starts_with("create table if not exists join_arrivals ")));
+        assert!(stmts.iter().any(|s| s.starts_with("create table if not exists completed_joins ")));
         let idx = stmts.iter().find(|s| s.contains("join_arrivals_expires_idx")).expect("join_arrivals_expires_idx");
         assert_eq!(needs(idx), Needs::Index("join_arrivals_expires_idx"));
     }

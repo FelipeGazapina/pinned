@@ -215,21 +215,43 @@ impl Storage for Claims {
         arrival: &crate::trigger_join::JoinArrival,
         window_secs: u64,
         claimer: &str,
-    ) -> Result<Option<(String, Vec<crate::trigger_join::JoinArrival>)>, String> {
+    ) -> Result<Option<crate::trigger_join::CompletedJoin>, String> {
         self.note_lock("record_join_arrival");
-        let mut entries = self.inner.joins.lock().unwrap();
-        let mut next = entries.clone();
-        let completed = record_join_in_vec(&mut next, workflow, join_node, correlation_key, expected_triggers, arrival, window_secs, Utc::now().timestamp());
+        let mut state = self.inner.joins.lock().unwrap();
+        let mut next = state.clone();
+        let now = Utc::now().timestamp();
+        let completed = record_join_in_vec(&mut next.arrivals, workflow, join_node, correlation_key, expected_triggers, arrival, window_secs, now);
         let claimed = match completed {
             Some(arrivals) => {
                 let fire_key = crate::trigger_join::cross_join_fire_key(&crate::graph::NodeId(join_node.into()), correlation_key, &arrivals);
                 let won = self.claim_fire(workflow, &fire_key, claimer, false)?;
-                if won { Some((fire_key, arrivals)) } else { None }
+                if won {
+                    let item = crate::trigger_join::CompletedJoin {
+                        fire_key: fire_key.clone(),
+                        join_node: crate::trigger_join::base_join_node(join_node).to_owned(),
+                        correlation_key: correlation_key.to_owned(),
+                        arrivals,
+                    };
+                    if !next.completed.iter().any(|c| c.workflow == workflow && c.join.fire_key == fire_key) {
+                        next.completed.push(FileCompletedJoin { workflow: workflow.to_owned(), join: item.clone(), at: now });
+                    }
+                    Some(item)
+                } else {
+                    None
+                }
             }
             None => None,
         };
-        *entries = next;
+        *state = next;
         Ok(claimed)
+    }
+    fn list_completed_joins(&self, workflow: &str) -> Result<Vec<crate::trigger_join::CompletedJoin>, String> {
+        self.note_lock("list_completed_joins");
+        self.inner.list_completed_joins(workflow)
+    }
+    fn ack_completed_join(&self, workflow: &str, fire_key: &str) -> Result<(), String> {
+        self.note_lock("ack_completed_join");
+        self.inner.ack_completed_join(workflow, fire_key)
     }
     fn clear_join_arrivals(&self, workflow: &str) -> Result<(), String> {
         self.note_lock("clear_join_arrivals");
@@ -1293,7 +1315,7 @@ fn no_fires_call_runs_while_the_store_is_locked() {
     let (runs, _) = check_answering(&connectors, Err("the machine refused the run".into()));
     assert_eq!(runs.len(), 1, "the start was tried");
     assert_eq!(*claims.released.lock().unwrap(), ["linear:i-1#h-1:state"], "the claim was given back");
-    let (items, progress, fixed) = connectors.copy_parts();
+    let (items, progress, fixed) = connectors.copy_parts().unwrap();
     connectors.take_copy(&crate::account_copy::Copy { items, progress, fixed, runner: None }).unwrap();
     let changes = crate::account_copy::Changes::default();
     let from = crate::account_copy::Author { id: "m-1".into(), name: "desk".into() };

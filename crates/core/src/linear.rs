@@ -330,6 +330,8 @@ pub async fn labeled_issues(key: &str, label: &str, since: &str) -> Result<Vec<I
     labeled(&data, label, since)
 }
 
+const SNAPSHOT_HISTORY_PAGES: usize = 5;
+
 fn issue_snapshot_query() -> &'static str {
     "query($id: String!) {
        issue(id: $id) {
@@ -338,7 +340,7 @@ fn issue_snapshot_query() -> &'static str {
          team { key name }
          project { name }
          labels(first: 100) { nodes { name } pageInfo { hasNextPage endCursor } }
-         history(first: 20) { nodes { id createdAt actor { id name } fromState { name } toState { name } fromAssignee { id name } toAssignee { id name } } }
+         history(first: 50) { nodes { id createdAt actor { id name } fromState { name } toState { name } fromAssignee { id name } toAssignee { id name } } pageInfo { hasNextPage endCursor } }
        }
      }"
 }
@@ -351,19 +353,28 @@ fn issue_labels_page_query() -> &'static str {
      }"
 }
 
+fn issue_history_page_query() -> &'static str {
+    "query($id: String!, $after: String!) {
+       issue(id: $id) {
+         history(first: 50, after: $after) { nodes { id createdAt actor { id name } fromState { name } toState { name } fromAssignee { id name } toAssignee { id name } } pageInfo { hasNextPage endCursor } }
+       }
+     }"
+}
+
 /// Reads the live state, assignee, team, project, full label list (paginating past 100 labels),
-/// and most recent status/assignee transitions for a single Linear issue.
+/// and most recent status/assignee transitions (paginating up to 5 pages of 50 history entries)
+/// for a single Linear issue.
 pub async fn issue_snapshot(key: &str, issue_id: &str) -> Result<IssueSnapshot, String> {
     let data = query(key, issue_snapshot_query(), json!({ "id": issue_id })).await?;
     let issue = &data["issue"];
     if issue.is_null() {
         return Err(format!("Linear has no issue {issue_id}"));
     }
-    let mut snapshot = snapshot_of(issue);
-    let mut page_info = issue["labels"]["pageInfo"].clone();
+    let (mut snapshot, mut status_at, mut assignee_at) = snapshot_with_times(issue);
+    let mut label_page = issue["labels"]["pageInfo"].clone();
     loop {
-        let Some(cursor) = (page_info["hasNextPage"].as_bool() == Some(true))
-            .then(|| page_info["endCursor"].as_str())
+        let Some(cursor) = (label_page["hasNextPage"].as_bool() == Some(true))
+            .then(|| label_page["endCursor"].as_str())
             .flatten()
             .filter(|c| !c.is_empty())
         else {
@@ -372,7 +383,24 @@ pub async fn issue_snapshot(key: &str, issue_id: &str) -> Result<IssueSnapshot, 
         let next = query(key, issue_labels_page_query(), json!({ "id": issue_id, "after": cursor })).await?;
         let labels = &next["issue"]["labels"];
         snapshot.labels.extend(nodes(labels).filter_map(|l| l["name"].as_str().map(str::to_owned)));
-        page_info = labels["pageInfo"].clone();
+        label_page = labels["pageInfo"].clone();
+    }
+    let mut history_page = issue["history"]["pageInfo"].clone();
+    for _ in 1..SNAPSHOT_HISTORY_PAGES {
+        if snapshot.last_status.is_some() && snapshot.last_assignee.is_some() {
+            break;
+        }
+        let Some(cursor) = (history_page["hasNextPage"].as_bool() == Some(true))
+            .then(|| history_page["endCursor"].as_str())
+            .flatten()
+            .filter(|c| !c.is_empty())
+        else {
+            break;
+        };
+        let next = query(key, issue_history_page_query(), json!({ "id": issue_id, "after": cursor })).await?;
+        let history = &next["issue"]["history"];
+        merge_history_transitions(history, &mut snapshot.last_status, &mut status_at, &mut snapshot.last_assignee, &mut assignee_at);
+        history_page = history["pageInfo"].clone();
     }
     Ok(snapshot)
 }
@@ -571,7 +599,54 @@ fn text(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().to_owned()
 }
 
-fn snapshot_of(issue: &Value) -> IssueSnapshot {
+fn merge_history_transitions(
+    history: &Value,
+    last_status: &mut Option<StatusTransition>,
+    status_at: &mut Option<DateTime<FixedOffset>>,
+    last_assignee: &mut Option<AssigneeTransition>,
+    assignee_at: &mut Option<DateTime<FixedOffset>>,
+) {
+    let person = |v: &Value| (!v.is_null()).then(|| Person { id: text(v, "id"), name: text(v, "name") });
+    let name = |v: &Value| v["name"].as_str().map(str::to_owned);
+    let parse_time = |v: &Value| v.as_str().and_then(|t| DateTime::parse_from_rfc3339(t).ok());
+    for entry in nodes(history) {
+        let at = parse_time(&entry["createdAt"]);
+        if !entry["fromState"].is_null() || !entry["toState"].is_null() {
+            let take = match (&*last_status, *status_at, at) {
+                (None, _, _) => true,
+                (Some(_), Some(prev), Some(curr)) => curr > prev,
+                (Some(_), None, Some(_)) => true,
+                _ => false,
+            };
+            if take {
+                *status_at = at;
+                *last_status = Some(StatusTransition {
+                    from: name(&entry["fromState"]),
+                    to: name(&entry["toState"]),
+                    actor: person(&entry["actor"]).unwrap_or(Person { id: String::new(), name: String::new() }),
+                });
+            }
+        }
+        if !entry["fromAssignee"].is_null() || !entry["toAssignee"].is_null() {
+            let take = match (&*last_assignee, *assignee_at, at) {
+                (None, _, _) => true,
+                (Some(_), Some(prev), Some(curr)) => curr > prev,
+                (Some(_), None, Some(_)) => true,
+                _ => false,
+            };
+            if take {
+                *assignee_at = at;
+                *last_assignee = Some(AssigneeTransition {
+                    from: person(&entry["fromAssignee"]),
+                    to: person(&entry["toAssignee"]),
+                    actor: person(&entry["actor"]).unwrap_or(Person { id: String::new(), name: String::new() }),
+                });
+            }
+        }
+    }
+}
+
+fn snapshot_with_times(issue: &Value) -> (IssueSnapshot, Option<DateTime<FixedOffset>>, Option<DateTime<FixedOffset>>) {
     let person = |v: &Value| (!v.is_null()).then(|| Person { id: text(v, "id"), name: text(v, "name") });
     let name = |v: &Value| v["name"].as_str().map(str::to_owned);
     let state = name(&issue["state"]);
@@ -579,35 +654,25 @@ fn snapshot_of(issue: &Value) -> IssueSnapshot {
     let labels = nodes(&issue["labels"])
         .filter_map(|l| l["name"].as_str().map(str::to_owned))
         .collect();
-    let parse_time = |v: &Value| v.as_str().and_then(|t| DateTime::parse_from_rfc3339(t).ok());
-    let last_status = nodes(&issue["history"])
-        .enumerate()
-        .filter(|(_, e)| !e["fromState"].is_null() || !e["toState"].is_null())
-        .max_by_key(|(idx, e)| (parse_time(&e["createdAt"]), *idx))
-        .map(|(_, e)| StatusTransition {
-            from: name(&e["fromState"]),
-            to: name(&e["toState"]),
-            actor: person(&e["actor"]).unwrap_or(Person { id: String::new(), name: String::new() }),
-        });
-    let last_assignee = nodes(&issue["history"])
-        .enumerate()
-        .filter(|(_, e)| !e["fromAssignee"].is_null() || !e["toAssignee"].is_null())
-        .max_by_key(|(idx, e)| (parse_time(&e["createdAt"]), *idx))
-        .map(|(_, e)| AssigneeTransition {
-            from: person(&e["fromAssignee"]),
-            to: person(&e["toAssignee"]),
-            actor: person(&e["actor"]).unwrap_or(Person { id: String::new(), name: String::new() }),
-        });
-    IssueSnapshot {
-        state,
-        assignee,
-        labels,
-        team_key: text(&issue["team"], "key"),
-        team_name: text(&issue["team"], "name"),
-        project: name(&issue["project"]),
-        last_status,
-        last_assignee,
-    }
+    let mut last_status = None;
+    let mut status_at = None;
+    let mut last_assignee = None;
+    let mut assignee_at = None;
+    merge_history_transitions(&issue["history"], &mut last_status, &mut status_at, &mut last_assignee, &mut assignee_at);
+    (
+        IssueSnapshot {
+            state,
+            assignee,
+            labels,
+            team_key: text(&issue["team"], "key"),
+            team_name: text(&issue["team"], "name"),
+            project: name(&issue["project"]),
+            last_status,
+            last_assignee,
+        },
+        status_at,
+        assignee_at,
+    )
 }
 
 /// The changes in the issues of `data` made after `since`: each history entry that moves the status or
@@ -1547,11 +1612,13 @@ mod tests {
         let labeled_cost = graphql_complexity(labeled_issues_query());
         let snapshot_cost = graphql_complexity(issue_snapshot_query());
         let labels_page_cost = graphql_complexity(issue_labels_page_query());
+        let history_page_cost = graphql_complexity(issue_history_page_query());
 
         assert!(changes_cost < 8_000.0, "changes_query({CHANGES_PAGE}) complexity {changes_cost} must stay below 8000");
         assert!(labeled_cost < 8_000.0, "labeled_issues_query complexity {labeled_cost} must stay below 8000");
         assert!(snapshot_cost < 8_000.0, "issue_snapshot_query complexity {snapshot_cost} must stay below 8000");
         assert!(labels_page_cost < 8_000.0, "issue_labels_page_query complexity {labels_page_cost} must stay below 8000");
+        assert!(history_page_cost < 8_000.0, "issue_history_page_query complexity {history_page_cost} must stay below 8000");
 
         let bloated = "query($filter: IssueFilter, $before: String) {
           issues(last: 50, before: $before, orderBy: updatedAt, filter: $filter) {
@@ -1663,5 +1730,99 @@ mod tests {
         assert_eq!(requests.len(), 3, "initial snapshot plus two label pages");
         assert_eq!(requests[1]["variables"]["after"], "lbl-p1");
         assert_eq!(requests[2]["variables"]["after"], "lbl-p2");
+    }
+
+    #[test]
+    fn issue_snapshot_paginates_history_past_label_only_pages_and_stops_early() {
+        let _api = crate::slack::lock_api();
+        let _restore = RestoreLinear;
+        let (root, seen) = stand_in(|body| {
+            let after = body["variables"]["after"].as_str();
+            if after.is_none() {
+                let page1: Vec<Value> = (0..50)
+                    .map(|i| json!({
+                        "id": format!("hl-{i}"),
+                        "createdAt": format!("2026-11-10T12:{:02}:00.000Z", i % 60),
+                        "actor": { "id": "u-ana", "name": "Ana" },
+                        "fromState": null, "toState": null, "fromAssignee": null, "toAssignee": null,
+                    }))
+                    .collect();
+                (
+                    200,
+                    json!({ "data": { "issue": {
+                        "state": { "name": "In Progress" },
+                        "assignee": { "id": "u-ana", "name": "Ana" },
+                        "team": { "key": "ENG", "name": "Engineering" },
+                        "project": null,
+                        "labels": { "nodes": [{ "name": "Bug" }], "pageInfo": { "hasNextPage": false, "endCursor": null } },
+                        "history": { "nodes": page1, "pageInfo": { "hasNextPage": true, "endCursor": "hist-p1" } }
+                    } } }).to_string(),
+                )
+            } else if after == Some("hist-p1") {
+                (
+                    200,
+                    json!({ "data": { "issue": {
+                        "history": {
+                            "nodes": [
+                                {
+                                    "id": "h-st",
+                                    "createdAt": "2026-11-10T09:00:00.000Z",
+                                    "actor": { "id": "u-bruno", "name": "Bruno" },
+                                    "fromState": { "name": "Todo" },
+                                    "toState": { "name": "In Progress" },
+                                    "fromAssignee": null,
+                                    "toAssignee": null
+                                }
+                            ],
+                            "pageInfo": { "hasNextPage": true, "endCursor": "hist-p2" }
+                        }
+                    } } }).to_string(),
+                )
+            } else if after == Some("hist-p2") {
+                (
+                    200,
+                    json!({ "data": { "issue": {
+                        "history": {
+                            "nodes": [
+                                {
+                                    "id": "h-asg",
+                                    "createdAt": "2026-11-10T08:00:00.000Z",
+                                    "actor": { "id": "u-me", "name": "Me" },
+                                    "fromState": null,
+                                    "toState": null,
+                                    "fromAssignee": null,
+                                    "toAssignee": { "id": "u-ana", "name": "Ana" }
+                                }
+                            ],
+                            "pageInfo": { "hasNextPage": true, "endCursor": "hist-p3" }
+                        }
+                    } } }).to_string(),
+                )
+            } else {
+                panic!("must stop paginating once both last_status and last_assignee are found; got after={after:?}");
+            }
+        });
+        set_api(Some(root));
+        let snap = block_on(issue_snapshot("lin-hist-page", "i-99")).unwrap();
+        assert_eq!(
+            snap.last_status,
+            Some(StatusTransition {
+                from: Some("Todo".into()),
+                to: Some("In Progress".into()),
+                actor: person("u-bruno", "Bruno"),
+            })
+        );
+        assert_eq!(
+            snap.last_assignee,
+            Some(AssigneeTransition {
+                from: None,
+                to: Some(person("u-ana", "Ana")),
+                actor: person("u-me", "Me"),
+            })
+        );
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3, "initial snapshot + 2 history pages, stopping before hist-p3");
+        assert_eq!(requests[1]["variables"]["after"], "hist-p1");
+        assert_eq!(requests[2]["variables"]["after"], "hist-p2");
     }
 }

@@ -8618,6 +8618,19 @@
                   "type": "string"
                 }
               },
+              "pendingStarts": {
+                "description": "Durable outbox of matched multi-trigger events waiting to become runs in `runs.json`.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
+                }
+              },
+              "joinGen": {
+                "description": "Incremented whenever a Join or joined trigger changes so stale arrivals never match.",
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -9195,6 +9208,125 @@
               "picked",
               "coding",
               "review"
+            ]
+          },
+          "PendingStart": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "input": true,
+              "entry": {
+                "type": "string"
+              },
+              "issueSeed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FiledIssueSeed"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fire": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PendingFire"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "queuedAt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "subject",
+              "input",
+              "entry",
+              "queuedAt"
+            ]
+          },
+          "Subject": {
+            "description": "What a connector's session works on, which its callbacks into pinned report against.\nUntagged, so a stage message from a Linear session reads `\"issue\": \"<id>\"` as it always has.",
+            "anyOf": [
+              {
+                "title": "LinearIssue",
+                "description": "Linear's id for the issue, which `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "issue": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "issue"
+                ]
+              },
+              {
+                "title": "SlackThread",
+                "description": "The Slack thread `pinned slack reply` answers in, and whose filed issue `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "channel": {
+                    "type": "string"
+                  },
+                  "thread": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "channel",
+                  "thread"
+                ]
+              }
+            ]
+          },
+          "FiledIssueSeed": {
+            "description": "Linear issue identity extracted from a joined run whose primary subject is a Slack thread, so\ndownstream Linear steps can operate on the issue without re-filing it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "identifier": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "identifier",
+              "url"
+            ]
+          },
+          "PendingFire": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "issue",
+              "at"
             ]
           },
           "Fix": {
@@ -14375,41 +14507,6 @@
               "on_failure"
             ]
           },
-          "Subject": {
-            "description": "What a connector's session works on, which its callbacks into pinned report against.\nUntagged, so a stage message from a Linear session reads `\"issue\": \"<id>\"` as it always has.",
-            "anyOf": [
-              {
-                "title": "LinearIssue",
-                "description": "Linear's id for the issue, which `pinned stage` moves.",
-                "type": "object",
-                "properties": {
-                  "issue": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "issue"
-                ]
-              },
-              {
-                "title": "SlackThread",
-                "description": "The Slack thread `pinned slack reply` answers in, and whose filed issue `pinned stage` moves.",
-                "type": "object",
-                "properties": {
-                  "channel": {
-                    "type": "string"
-                  },
-                  "thread": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "channel",
-                  "thread"
-                ]
-              }
-            ]
-          },
           "CardAct": {
             "description": "What a person does to a card.\n\n`{\"act\":\"queue\"}`, `{\"act\":\"send_back\",\"request\":\"Handle an empty list\"}`",
             "oneOf": [
@@ -14851,6 +14948,18 @@
                 "type": "object",
                 "additionalProperties": {
                   "type": "string"
+                }
+              },
+              "trigger_watches": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "pending_starts": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
                 }
               },
               "handled": {
@@ -23466,6 +23575,19 @@
                   "type": "string"
                 }
               },
+              "pendingStarts": {
+                "description": "Durable outbox of matched multi-trigger events waiting to become runs in `runs.json`.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
+                }
+              },
+              "joinGen": {
+                "description": "Incremented whenever a Join or joined trigger changes so stale arrivals never match.",
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -24014,6 +24136,125 @@
               "picked",
               "coding",
               "review"
+            ]
+          },
+          "PendingStart": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "input": true,
+              "entry": {
+                "type": "string"
+              },
+              "issueSeed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FiledIssueSeed"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fire": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PendingFire"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "queuedAt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "subject",
+              "input",
+              "entry",
+              "queuedAt"
+            ]
+          },
+          "Subject": {
+            "description": "What a connector's session works on, which its callbacks into pinned report against.\nUntagged, so a stage message from a Linear session reads `\"issue\": \"<id>\"` as it always has.",
+            "anyOf": [
+              {
+                "title": "LinearIssue",
+                "description": "Linear's id for the issue, which `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "issue": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "issue"
+                ]
+              },
+              {
+                "title": "SlackThread",
+                "description": "The Slack thread `pinned slack reply` answers in, and whose filed issue `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "channel": {
+                    "type": "string"
+                  },
+                  "thread": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "channel",
+                  "thread"
+                ]
+              }
+            ]
+          },
+          "FiledIssueSeed": {
+            "description": "Linear issue identity extracted from a joined run whose primary subject is a Slack thread, so\ndownstream Linear steps can operate on the issue without re-filing it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "identifier": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "identifier",
+              "url"
+            ]
+          },
+          "PendingFire": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "issue",
+              "at"
             ]
           },
           "Fix": {
@@ -28984,41 +29225,6 @@
               "on_failure"
             ]
           },
-          "Subject": {
-            "description": "What a connector's session works on, which its callbacks into pinned report against.\nUntagged, so a stage message from a Linear session reads `\"issue\": \"<id>\"` as it always has.",
-            "anyOf": [
-              {
-                "title": "LinearIssue",
-                "description": "Linear's id for the issue, which `pinned stage` moves.",
-                "type": "object",
-                "properties": {
-                  "issue": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "issue"
-                ]
-              },
-              {
-                "title": "SlackThread",
-                "description": "The Slack thread `pinned slack reply` answers in, and whose filed issue `pinned stage` moves.",
-                "type": "object",
-                "properties": {
-                  "channel": {
-                    "type": "string"
-                  },
-                  "thread": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "channel",
-                  "thread"
-                ]
-              }
-            ]
-          },
           "CardAct": {
             "description": "What a person does to a card.\n\n`{\"act\":\"queue\"}`, `{\"act\":\"send_back\",\"request\":\"Handle an empty list\"}`",
             "oneOf": [
@@ -29436,6 +29642,18 @@
                 "type": "object",
                 "additionalProperties": {
                   "type": "string"
+                }
+              },
+              "trigger_watches": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "pending_starts": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
                 }
               },
               "handled": {
@@ -34368,6 +34586,19 @@
                   "type": "string"
                 }
               },
+              "pendingStarts": {
+                "description": "Durable outbox of matched multi-trigger events waiting to become runs in `runs.json`.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
+                }
+              },
+              "joinGen": {
+                "description": "Incremented whenever a Join or joined trigger changes so stale arrivals never match.",
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -34945,6 +35176,90 @@
               "picked",
               "coding",
               "review"
+            ]
+          },
+          "PendingStart": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "input": true,
+              "entry": {
+                "type": "string"
+              },
+              "issueSeed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FiledIssueSeed"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fire": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PendingFire"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "queuedAt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "subject",
+              "input",
+              "entry",
+              "queuedAt"
+            ]
+          },
+          "FiledIssueSeed": {
+            "description": "Linear issue identity extracted from a joined run whose primary subject is a Slack thread, so\ndownstream Linear steps can operate on the issue without re-filing it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "identifier": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "identifier",
+              "url"
+            ]
+          },
+          "PendingFire": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "issue",
+              "at"
             ]
           },
           "Fix": {
@@ -41292,6 +41607,18 @@
                   "type": "string"
                 }
               },
+              "trigger_watches": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "pending_starts": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
+                }
+              },
               "handled": {
                 "type": "array",
                 "uniqueItems": true,
@@ -46068,6 +46395,19 @@
                   "type": "string"
                 }
               },
+              "pendingStarts": {
+                "description": "Durable outbox of matched multi-trigger events waiting to become runs in `runs.json`.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
+                }
+              },
+              "joinGen": {
+                "description": "Incremented whenever a Join or joined trigger changes so stale arrivals never match.",
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -46616,6 +46956,90 @@
               "picked",
               "coding",
               "review"
+            ]
+          },
+          "PendingStart": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "input": true,
+              "entry": {
+                "type": "string"
+              },
+              "issueSeed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FiledIssueSeed"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fire": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PendingFire"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "queuedAt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "subject",
+              "input",
+              "entry",
+              "queuedAt"
+            ]
+          },
+          "FiledIssueSeed": {
+            "description": "Linear issue identity extracted from a joined run whose primary subject is a Slack thread, so\ndownstream Linear steps can operate on the issue without re-filing it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "identifier": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "identifier",
+              "url"
+            ]
+          },
+          "PendingFire": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "issue",
+              "at"
             ]
           },
           "Fix": {
@@ -52717,6 +53141,18 @@
                   "type": "string"
                 }
               },
+              "trigger_watches": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "pending_starts": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
+                }
+              },
               "handled": {
                 "type": "array",
                 "uniqueItems": true,
@@ -54758,6 +55194,19 @@
               "type": "string"
             }
           },
+          "pendingStarts": {
+            "description": "Durable outbox of matched multi-trigger events waiting to become runs in `runs.json`.",
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/PendingStart"
+            }
+          },
+          "joinGen": {
+            "description": "Incremented whenever a Join or joined trigger changes so stale arrivals never match.",
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
           "handled": {
             "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
             "type": "array",
@@ -55335,6 +55784,125 @@
               "picked",
               "coding",
               "review"
+            ]
+          },
+          "PendingStart": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "input": true,
+              "entry": {
+                "type": "string"
+              },
+              "issueSeed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FiledIssueSeed"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fire": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PendingFire"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "queuedAt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "subject",
+              "input",
+              "entry",
+              "queuedAt"
+            ]
+          },
+          "Subject": {
+            "description": "What a connector's session works on, which its callbacks into pinned report against.\nUntagged, so a stage message from a Linear session reads `\"issue\": \"<id>\"` as it always has.",
+            "anyOf": [
+              {
+                "title": "LinearIssue",
+                "description": "Linear's id for the issue, which `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "issue": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "issue"
+                ]
+              },
+              {
+                "title": "SlackThread",
+                "description": "The Slack thread `pinned slack reply` answers in, and whose filed issue `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "channel": {
+                    "type": "string"
+                  },
+                  "thread": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "channel",
+                  "thread"
+                ]
+              }
+            ]
+          },
+          "FiledIssueSeed": {
+            "description": "Linear issue identity extracted from a joined run whose primary subject is a Slack thread, so\ndownstream Linear steps can operate on the issue without re-filing it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "identifier": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "identifier",
+              "url"
+            ]
+          },
+          "PendingFire": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "issue",
+              "at"
             ]
           },
           "Fix": {
@@ -56506,6 +57074,19 @@
               "type": "string"
             }
           },
+          "pendingStarts": {
+            "description": "Durable outbox of matched multi-trigger events waiting to become runs in `runs.json`.",
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/PendingStart"
+            }
+          },
+          "joinGen": {
+            "description": "Incremented whenever a Join or joined trigger changes so stale arrivals never match.",
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
           "handled": {
             "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
             "type": "array",
@@ -57054,6 +57635,125 @@
               "picked",
               "coding",
               "review"
+            ]
+          },
+          "PendingStart": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "input": true,
+              "entry": {
+                "type": "string"
+              },
+              "issueSeed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FiledIssueSeed"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fire": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PendingFire"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "queuedAt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "subject",
+              "input",
+              "entry",
+              "queuedAt"
+            ]
+          },
+          "Subject": {
+            "description": "What a connector's session works on, which its callbacks into pinned report against.\nUntagged, so a stage message from a Linear session reads `\"issue\": \"<id>\"` as it always has.",
+            "anyOf": [
+              {
+                "title": "LinearIssue",
+                "description": "Linear's id for the issue, which `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "issue": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "issue"
+                ]
+              },
+              {
+                "title": "SlackThread",
+                "description": "The Slack thread `pinned slack reply` answers in, and whose filed issue `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "channel": {
+                    "type": "string"
+                  },
+                  "thread": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "channel",
+                  "thread"
+                ]
+              }
+            ]
+          },
+          "FiledIssueSeed": {
+            "description": "Linear issue identity extracted from a joined run whose primary subject is a Slack thread, so\ndownstream Linear steps can operate on the issue without re-filing it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "identifier": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "identifier",
+              "url"
+            ]
+          },
+          "PendingFire": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "issue",
+              "at"
             ]
           },
           "Fix": {
@@ -65298,6 +65998,19 @@
                   "type": "string"
                 }
               },
+              "pendingStarts": {
+                "description": "Durable outbox of matched multi-trigger events waiting to become runs in `runs.json`.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
+                }
+              },
+              "joinGen": {
+                "description": "Incremented whenever a Join or joined trigger changes so stale arrivals never match.",
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -65875,6 +66588,125 @@
               "picked",
               "coding",
               "review"
+            ]
+          },
+          "PendingStart": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "input": true,
+              "entry": {
+                "type": "string"
+              },
+              "issueSeed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FiledIssueSeed"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fire": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PendingFire"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "queuedAt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "subject",
+              "input",
+              "entry",
+              "queuedAt"
+            ]
+          },
+          "Subject": {
+            "description": "What a connector's session works on, which its callbacks into pinned report against.\nUntagged, so a stage message from a Linear session reads `\"issue\": \"<id>\"` as it always has.",
+            "anyOf": [
+              {
+                "title": "LinearIssue",
+                "description": "Linear's id for the issue, which `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "issue": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "issue"
+                ]
+              },
+              {
+                "title": "SlackThread",
+                "description": "The Slack thread `pinned slack reply` answers in, and whose filed issue `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "channel": {
+                    "type": "string"
+                  },
+                  "thread": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "channel",
+                  "thread"
+                ]
+              }
+            ]
+          },
+          "FiledIssueSeed": {
+            "description": "Linear issue identity extracted from a joined run whose primary subject is a Slack thread, so\ndownstream Linear steps can operate on the issue without re-filing it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "identifier": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "identifier",
+              "url"
+            ]
+          },
+          "PendingFire": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "issue",
+              "at"
             ]
           },
           "Fix": {
@@ -67120,41 +67952,6 @@
               "subject"
             ]
           },
-          "Subject": {
-            "description": "What a connector's session works on, which its callbacks into pinned report against.\nUntagged, so a stage message from a Linear session reads `\"issue\": \"<id>\"` as it always has.",
-            "anyOf": [
-              {
-                "title": "LinearIssue",
-                "description": "Linear's id for the issue, which `pinned stage` moves.",
-                "type": "object",
-                "properties": {
-                  "issue": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "issue"
-                ]
-              },
-              {
-                "title": "SlackThread",
-                "description": "The Slack thread `pinned slack reply` answers in, and whose filed issue `pinned stage` moves.",
-                "type": "object",
-                "properties": {
-                  "channel": {
-                    "type": "string"
-                  },
-                  "thread": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "channel",
-                  "thread"
-                ]
-              }
-            ]
-          },
           "ConvexConnection": {
             "description": "One connected deployment, as Settings shows it. Never holds the key.",
             "type": "object",
@@ -68195,6 +68992,19 @@
                   "type": "string"
                 }
               },
+              "pendingStarts": {
+                "description": "Durable outbox of matched multi-trigger events waiting to become runs in `runs.json`.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
+                }
+              },
+              "joinGen": {
+                "description": "Incremented whenever a Join or joined trigger changes so stale arrivals never match.",
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -68743,6 +69553,125 @@
               "picked",
               "coding",
               "review"
+            ]
+          },
+          "PendingStart": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "input": true,
+              "entry": {
+                "type": "string"
+              },
+              "issueSeed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FiledIssueSeed"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fire": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PendingFire"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "queuedAt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "subject",
+              "input",
+              "entry",
+              "queuedAt"
+            ]
+          },
+          "Subject": {
+            "description": "What a connector's session works on, which its callbacks into pinned report against.\nUntagged, so a stage message from a Linear session reads `\"issue\": \"<id>\"` as it always has.",
+            "anyOf": [
+              {
+                "title": "LinearIssue",
+                "description": "Linear's id for the issue, which `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "issue": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "issue"
+                ]
+              },
+              {
+                "title": "SlackThread",
+                "description": "The Slack thread `pinned slack reply` answers in, and whose filed issue `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "channel": {
+                    "type": "string"
+                  },
+                  "thread": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "channel",
+                  "thread"
+                ]
+              }
+            ]
+          },
+          "FiledIssueSeed": {
+            "description": "Linear issue identity extracted from a joined run whose primary subject is a Slack thread, so\ndownstream Linear steps can operate on the issue without re-filing it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "identifier": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "identifier",
+              "url"
+            ]
+          },
+          "PendingFire": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "issue",
+              "at"
             ]
           },
           "Fix": {
@@ -69936,41 +70865,6 @@
               "id",
               "connector",
               "subject"
-            ]
-          },
-          "Subject": {
-            "description": "What a connector's session works on, which its callbacks into pinned report against.\nUntagged, so a stage message from a Linear session reads `\"issue\": \"<id>\"` as it always has.",
-            "anyOf": [
-              {
-                "title": "LinearIssue",
-                "description": "Linear's id for the issue, which `pinned stage` moves.",
-                "type": "object",
-                "properties": {
-                  "issue": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "issue"
-                ]
-              },
-              {
-                "title": "SlackThread",
-                "description": "The Slack thread `pinned slack reply` answers in, and whose filed issue `pinned stage` moves.",
-                "type": "object",
-                "properties": {
-                  "channel": {
-                    "type": "string"
-                  },
-                  "thread": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "channel",
-                  "thread"
-                ]
-              }
             ]
           },
           "ConvexConnection": {
@@ -78559,6 +79453,19 @@
                   "type": "string"
                 }
               },
+              "pendingStarts": {
+                "description": "Durable outbox of matched multi-trigger events waiting to become runs in `runs.json`.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
+                }
+              },
+              "joinGen": {
+                "description": "Incremented whenever a Join or joined trigger changes so stale arrivals never match.",
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -79136,6 +80043,90 @@
               "picked",
               "coding",
               "review"
+            ]
+          },
+          "PendingStart": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "input": true,
+              "entry": {
+                "type": "string"
+              },
+              "issueSeed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FiledIssueSeed"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fire": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PendingFire"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "queuedAt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "subject",
+              "input",
+              "entry",
+              "queuedAt"
+            ]
+          },
+          "FiledIssueSeed": {
+            "description": "Linear issue identity extracted from a joined run whose primary subject is a Slack thread, so\ndownstream Linear steps can operate on the issue without re-filing it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "identifier": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "identifier",
+              "url"
+            ]
+          },
+          "PendingFire": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "issue",
+              "at"
             ]
           },
           "Fix": {
@@ -84023,6 +85014,19 @@
                   "type": "string"
                 }
               },
+              "pendingStarts": {
+                "description": "Durable outbox of matched multi-trigger events waiting to become runs in `runs.json`.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
+                }
+              },
+              "joinGen": {
+                "description": "Incremented whenever a Join or joined trigger changes so stale arrivals never match.",
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -84571,6 +85575,90 @@
               "picked",
               "coding",
               "review"
+            ]
+          },
+          "PendingStart": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "input": true,
+              "entry": {
+                "type": "string"
+              },
+              "issueSeed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FiledIssueSeed"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fire": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PendingFire"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "queuedAt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "subject",
+              "input",
+              "entry",
+              "queuedAt"
+            ]
+          },
+          "FiledIssueSeed": {
+            "description": "Linear issue identity extracted from a joined run whose primary subject is a Slack thread, so\ndownstream Linear steps can operate on the issue without re-filing it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "identifier": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "identifier",
+              "url"
+            ]
+          },
+          "PendingFire": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "issue",
+              "at"
             ]
           },
           "Fix": {

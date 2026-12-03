@@ -21,9 +21,40 @@ pub struct JoinArrival {
     pub at: String,
 }
 
+/// A cross-source `Join` that collected all expected arrivals and won its atomic fire claim,
+/// kept durably until enqueued into `Connector.pending_starts` and acknowledged.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct CompletedJoin {
+    pub fire_key: String,
+    pub join_node: String,
+    pub correlation_key: String,
+    pub arrivals: Vec<JoinArrival>,
+}
+
+/// Namespaces `join_id` with `join_gen` so arrivals from an older Join topology never match a newer one.
+pub fn namespaced_join_node(join_id: &str, join_gen: u64) -> String {
+    format!("{join_id}@{join_gen}")
+}
+
+/// Strips a trailing `@<digits>` generation suffix from a namespaced join node id.
+pub fn base_join_node(join_node: &str) -> &str {
+    match join_node.rsplit_once('@') {
+        Some((base, suffix)) if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => join_node,
+    }
+}
+
+/// Extracts the generation from a cross-join fire key (`join:<id>@<gen>:...`), if present.
+pub fn fire_key_join_gen(fire_key: &str) -> Option<u64> {
+    let rest = fire_key.strip_prefix("join:")?;
+    let node_part = rest.split(':').next()?;
+    let (_, suffix) = node_part.rsplit_once('@')?;
+    suffix.parse::<u64>().ok()
+}
+
 /// Linear issue identity extracted from a joined run whose primary subject is a Slack thread, so
 /// downstream Linear steps can operate on the issue without re-filing it.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, schemars::JsonSchema)]
 pub struct FiledIssueSeed {
     pub id: String,
     pub identifier: String,

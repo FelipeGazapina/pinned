@@ -307,6 +307,8 @@ fn talks_connector(folder: &Path) -> Connector {
         columns: Default::default(),
         since: String::new(),
         trigger_since: Default::default(),
+        pending_starts: vec![],
+        join_gen: 0,
         handled: vec![],
         team: String::new(),
         label: String::new(),

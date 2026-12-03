@@ -188,9 +188,23 @@ fn join_arrivals_isolate_accounts_serialize_concurrent_hubs_and_expire() {
     let r3 = hub.runtime.block_on(hub.hub().db.record_join_arrival(
         ana, "wf-1", "j1", "ENG-42", &expected, "t2", &ana_t2_val, 3600, "hub-a",
     )).unwrap();
-    let (fire_key, arrivals) = r3.expect("Ana completes with her own t1 and t2");
-    assert!(fire_key.starts_with("join:j1:ENG-42:"));
-    assert_eq!(arrivals, vec![ana_t1, ana_t2]);
+    let completed = r3.expect("Ana completes with her own t1 and t2");
+    assert!(completed.fire_key.starts_with("join:j1:ENG-42:"));
+    assert_eq!(completed.join_node, "j1");
+    assert_eq!(completed.correlation_key, "ENG-42");
+    assert_eq!(completed.arrivals, vec![ana_t1, ana_t2]);
+
+    let listed = hub.runtime.block_on(hub.hub().db.list_completed_joins(ana, "wf-1")).unwrap();
+    assert_eq!(listed, vec![completed.clone()], "completed join is durably persisted for readback");
+    assert!(
+        hub.runtime.block_on(hub.hub().db.list_completed_joins(bob, "wf-1")).unwrap().is_empty(),
+        "completed joins are isolated by account"
+    );
+    hub.runtime.block_on(hub.hub().db.ack_completed_join(ana, "wf-1", &completed.fire_key)).unwrap();
+    assert!(
+        hub.runtime.block_on(hub.hub().db.list_completed_joins(ana, "wf-1")).unwrap().is_empty(),
+        "acknowledged completed join is removed"
+    );
 
     let (_, race_t1_val) = mk_arrival("t1", "ev-race-1", "ENG-99");
     let (_, race_t2_val) = mk_arrival("t2", "ev-race-2", "ENG-99");

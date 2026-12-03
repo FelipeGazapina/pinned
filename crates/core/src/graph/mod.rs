@@ -420,12 +420,14 @@ impl NodeKind {
 }
 
 impl NodeKind {
+    /// Whether the step acts directly on a Slack thread, which non-Slack triggers cannot provide.
+    fn needs_thread(&self) -> bool {
+        matches!(self, NodeKind::Reply { .. } | NodeKind::Page { .. } | NodeKind::FileIssue { .. } | NodeKind::TakeIssue { .. })
+    }
+
     /// Whether the step acts on the run's Slack thread or Linear issue, which an observability run has neither of.
     fn needs_thread_or_issue(&self) -> bool {
-        matches!(
-            self,
-            NodeKind::Reply { .. } | NodeKind::Page { .. } | NodeKind::FileIssue { .. } | NodeKind::TakeIssue { .. } | NodeKind::MoveColumn { .. } | NodeKind::StagePicked
-        )
+        self.needs_thread() || matches!(self, NodeKind::MoveColumn { .. } | NodeKind::StagePicked)
     }
 }
 
@@ -573,6 +575,12 @@ impl Graph {
                 // A Join is evaluated as its own root with the union of its inputs.
                 if matches!(node.kind, NodeKind::Join(_) | NodeKind::Trigger { .. }) {
                     continue;
+                }
+                if !thread && node.kind.needs_thread() {
+                    if !issue {
+                        return Err(format!("\"{}\" needs a Slack thread or a Linear issue, which an observability trigger does not give it", node.name));
+                    }
+                    return Err(format!("\"{}\" needs a Slack thread on every path into it", node.name));
                 }
                 if !thread && !issue && node.kind.needs_thread_or_issue() {
                     return Err(format!("\"{}\" needs a Slack thread or a Linear issue, which an observability trigger does not give it", node.name));
@@ -1032,10 +1040,31 @@ mod tests {
             },
         );
         assert!(
-            Graph { nodes: vec![t_label, t_sched, join], edges: vec![edge("t1", "out", "j1"), edge("ts", "out", "j1")] }
+            Graph { nodes: vec![t_label.clone(), t_sched, join.clone()], edges: vec![edge("t1", "out", "j1"), edge("ts", "out", "j1")] }
                 .validate(&|_| false)
                 .unwrap_err()
                 .contains("cannot join trigger")
         );
+
+        // Slack OR Linear reaching thread-only steps (Reply, Page, FileIssue, TakeIssue) is rejected,
+        // while Join(Slack, Linear) -> Reply is accepted.
+        let reply = node("rep", "Reply", NodeKind::Reply { text: "ok".into() });
+        let file = node("fi", "File", NodeKind::FileIssue { team: "ENG".into(), label: String::new(), assignee: String::new(), title: String::new(), description: String::new() });
+        let take = node("tk", "Take", NodeKind::TakeIssue { issue: String::new() });
+        let page = node("pg", "Page", NodeKind::Page { group: "@oncall".into() });
+        for (step, label) in [(reply.clone(), "\"Reply\""), (file, "\"File\""), (take, "\"Take\""), (page, "\"Page\"")] {
+            let sid = step.id.0.clone();
+            let or_graph = Graph {
+                nodes: vec![t_slack.clone(), t_label.clone(), step],
+                edges: vec![edge("t3", "out", &sid), edge("t1", "out", &sid)],
+            };
+            let err = or_graph.validate(&|_| false).unwrap_err();
+            assert!(err.contains(label) && err.contains("Slack thread"), "expected Slack thread refusal for {label}, got {err}");
+        }
+        let join_slack_linear = Graph {
+            nodes: vec![t_slack, t_label, join, reply],
+            edges: vec![edge("t3", "out", "j1"), edge("t1", "out", "j1"), edge("j1", "out", "rep")],
+        };
+        assert_eq!(join_slack_linear.validate(&|_| false), Ok(()));
     }
 }
