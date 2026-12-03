@@ -265,7 +265,7 @@ test("a busy thread says it is queued; an idle one says it is sending", async ()
   const r = rig();
   const busy = open(r, tabOf("t1", { status: "working" }));
   await typeAndSend(r, "later");
-  assert.match(html(r, busy), /data-state="queued"[\s\S]*Queued · claude is busy; it goes in when it&#39;s free/);
+  assert.match(html(r, busy), /data-state="queued"[\s\S]*Queued · the agent is busy; it goes in when it&#39;s free/);
   const idle = open(r, tabOf("t2"));
   await typeAndSend(r, "now");
   assert.match(html(r, idle), /data-state="sending"[\s\S]*Sending…/);
@@ -276,7 +276,7 @@ test("claude's own queued-messages hint on its screen makes an idle thread queue
   const r = rig();
   const tab = open(r, { ...tabOf(), term: { lines: ["", "  ⏵⏵ accept edits on", "  ↑ to edit queued messages"] } });
   await typeAndSend(r, "after the compaction");
-  assert.match(html(r, tab), /Queued · claude is busy/);
+  assert.match(html(r, tab), /Queued · the agent is busy/);
   tab.term.lines = ["", "  ? for shortcuts"];
   assert.match(html(r, tab), /Sending…/);
 });
@@ -405,7 +405,7 @@ test("a delivered row on a busy tab stays queued, with no button, however long i
   await typeAndSend(r, "later");
   later(r, 10 * 60_000);
   const drawn = html(r, tab);
-  assert.match(drawn, /data-state="queued"[\s\S]*Queued · claude is busy/);
+  assert.match(drawn, /data-state="queued"[\s\S]*Queued · the agent is busy/);
   assert.doesNotMatch(drawn, /data-send-again|not in the session yet/);
 });
 

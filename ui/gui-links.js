@@ -69,8 +69,8 @@ function promptLinkFor(prompt, context = {}) {
 }
 const githubOf = (repo) => /^github\.com\/([^/]+\/[^/]+)$/i.exec(repo ?? "")?.[1] ?? null;
 
-/** The composer's model a link names, by its family as the menu shows it or by its slug. */
-const linkedModel = (name) => claudeModels().find((m) => (!m.legacy && m.menu.toLowerCase() === name.toLowerCase()) || m.slug === name) ?? null;
+/** The model of `models` a link names, by its family as the menu shows it or by its slug. */
+const linkedModel = (name, models) => models.find((m) => (!m.legacy && m.menu?.toLowerCase() === name.toLowerCase()) || m.slug === name) ?? null;
 
 function promptLinkItems(tab) {
   const draft = tab && drafts[threadKey(tab)];
@@ -78,7 +78,9 @@ function promptLinkItems(tab) {
   if (!plain) return [];
   const repository = githubOf(paletteProjects().find((p) => p.machine === tab.machine && p.path === projectOfTab(tab))?.repo);
   const family = modelName(tab).split(" ")[0].toLowerCase();
-  const withContext = repository && promptLinkFor(draft, { repository, provider: "claude", model: linkedModel(family) ? family : null });
+  const antigravity = agentOf(tab) === "Antigravity";
+  const model = antigravity ? modelOf(tab)?.slug : linkedModel(family, modelsFor(tab)) && family;
+  const withContext = repository && promptLinkFor(draft, { repository, provider: antigravity ? "antigravity" : "claude", model });
   return [
     { icon: "link", title: "Copy prompt link", terms: ["copy prompt link", "share"], run: () => copyAndTell(plain, "Prompt link") },
     withContext && { icon: "link", title: "Copy prompt link with repo and model", terms: ["copy prompt link with repo and model", "share repository"], run: () => copyAndTell(withContext, "Prompt link") },
@@ -128,16 +130,22 @@ async function untilClaudeStarts(tab) {
   for (let i = 0; i < 100 && !tabByKey(tab.key)?.view.session; i++) await new Promise((r) => setTimeout(r, 200));
   return !!tabByKey(tab.key)?.view.session;
 }
-/** The link's model, picked the way the composer's model menu picks one once claude is up to read
- * it; returns at once with what to tell about the link's provider and model. */
-function pickLinkedModel(tab, link) {
+/** The link's model on the first account of its provider, or that account alone, picked the way the
+ * composer's model menu picks one; returns what to tell about them. The machine sets them before the
+ * first prompt, which a thread can't change providers after. Only a model on claude's own /model menu
+ * waits for the session that shows the menu. */
+async function pickLinkedModel(tab, link) {
   if (!link.provider) return [];
-  if (link.provider !== "claude" && link.provider !== "claudeagent") return [`The link asks for ${link.provider}; this thread runs Claude Code.`];
-  if (!link.model) return [];
-  const pick = linkedModel(link.model);
-  if (!pick) return [`The model ${link.model} isn't one Claude Code offers here, so your default stands in.`];
-  untilClaudeStarts(tab).then((up) => up && pickModel(tab, pick));
-  return [];
+  await accountsOf(tab.machine).catch(() => {});
+  const provider = link.provider === "claudeagent" ? "claude" : link.provider;
+  const account = modelAccounts(tab).find((a) => a.provider === provider && a.auth !== "opencode-go");
+  if (!account) return [`The link asks for ${link.provider}; this thread runs ${agentOf(tab)}.`];
+  const pick = link.model ? linkedModel(link.model, modelsForAccount(account)) : null;
+  const here = account.id === tab.view.account;
+  if (here && pick?.menu) untilClaudeStarts(tab).then((up) => up && pickModel(tab, pick, account));
+  else if (pick) await pickModel(tab, pick, account);
+  else if (!here) await switchAccount(tab, account.id);
+  return link.model && !pick ? [`The model ${link.model} isn't one ${account.provider_name} offers here, so your default stands in.`] : [];
 }
 
 async function projectsWithRepo(repo) {
@@ -150,7 +158,7 @@ async function openThreadWith(machine, path, link) {
   const tab = await (machine === LOCAL || path === null ? openTab(machine, path) : openRemote(machine, path, false));
   if (active !== tab) activate(tab);
   linkLanding.state = OPENED;
-  if (link.prompt) placeLinkedPrompt(tab, link.prompt, link.kind === "new" ? pickLinkedModel(tab, link) : []);
+  if (link.prompt) placeLinkedPrompt(tab, link.prompt, link.kind === "new" ? await pickLinkedModel(tab, link) : []);
   return tab;
 }
 

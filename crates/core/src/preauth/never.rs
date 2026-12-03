@@ -9,7 +9,7 @@
 //! declaration order, which is the order of the table in the design (DESIGN-preauth-approvals.md,
 //! section 2).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
@@ -156,7 +156,7 @@ fn parts(p: &Path) -> VecDeque<Part> {
 /// that doesn't exist yet too: the part that exists resolves, the rest is appended. A dangling
 /// symlink resolves to where it points, since a write through it creates that file. Walking one
 /// component at a time also puts a `..` after a missing component in the right place.
-fn walk(abs: &Path) -> PathBuf {
+pub(crate) fn walk(abs: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     let mut todo = parts(abs);
     let mut hops = 0;
@@ -280,7 +280,7 @@ fn short(s: &str) -> String {
 // A small shell lexer. It splits a line into simple commands with quote-aware words, and never
 // fails: what it can't follow it keeps as text, so the checks still see the words.
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Word {
     text: String,
     /// Byte offset of the first `$`, command substitution or brace expansion: the word names a path
@@ -292,13 +292,13 @@ struct Word {
     fetch: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct Redir {
     write: bool,
     target: Word,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 struct Segment {
     id: usize,
     words: Vec<Word>,
@@ -343,24 +343,112 @@ impl WordBuilder {
     }
 }
 
+/// Those that disagree on what is quoted in arithmetic and in a `"${...}"`.
+#[derive(Clone, Copy, PartialEq)]
+enum Shell {
+    /// As a Mac has it.
+    Bash3,
+    Bash,
+    Zsh,
+}
+
+/// How many expansions and commands may be open in one another. No line anyone writes comes near it,
+/// and reading on would end in a stack overflow, which lets the call run unguarded.
+const DEEPEST: usize = 100;
+
 struct Lexer<'h> {
     c: Vec<char>,
     i: usize,
+    /// Where the text that is read ends.
+    stop: usize,
+    shell: Shell,
     home: &'h str,
     claude_home: Option<&'h str>,
     out: Vec<Segment>,
     next_id: usize,
     pending: Vec<Pending>,
+    not_arithmetic: HashSet<usize>,
+    /// How many commands so far fetch from the network.
+    fetches: usize,
+    /// How many expansions and commands are open here.
+    nested: usize,
+    /// More were than `DEEPEST`, so the rest was not read.
+    too_deep: bool,
+}
+
+/// Which word of `case <word> in` comes next.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Head {
+    #[default]
+    None,
+    Subject,
+    In,
+}
+
+/// The `case` commands open in a list. The `)` after a pattern of theirs closes nothing else.
+#[derive(Default)]
+struct Cases {
+    /// The depth each is at, and the word that ends it.
+    open: Vec<(usize, &'static str)>,
+    head: Head,
+    /// The keyword before the next word, where that may be one too.
+    before: Option<String>,
+}
+
+impl Cases {
+    fn begin(&mut self) {
+        (self.head, self.before) = (Head::None, Some(String::new()));
+    }
+
+    /// The next word of the command at `depth`, with its quotes, or nothing for a long one.
+    fn word(&mut self, word: &str, depth: usize) {
+        let before = self.before.take();
+        match (self.head, word) {
+            (Head::Subject, _) => self.head = Head::In,
+            (Head::In, "in") => self.enter(depth, "esac"),
+            (Head::In, "{") => self.enter(depth, "}"),
+            (Head::In, _) => self.head = Head::None,
+            (_, "case") if before.is_some() => self.head = Head::Subject,
+            _ if before.is_some() && self.open.last().is_some_and(|open| *open == (depth, word)) => {
+                self.open.pop();
+                self.begin();
+            }
+            _ => {
+                let on = |before: &str| BEFORE_KEYWORDS.contains(&word) || matches!((before, word), ("time", "-p") | ("function" | "coproc", _));
+                self.before = before.filter(|before| on(before)).map(|_| word.to_owned());
+            }
+        }
+    }
+
+    fn enter(&mut self, depth: usize, end: &'static str) {
+        self.open.push((depth, end));
+        self.begin();
+    }
+
+    fn pattern_at(&self, depth: usize) -> bool {
+        self.open.last().is_some_and(|open| open.0 == depth)
+    }
 }
 
 fn blank(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\r')
 }
 
-fn lex(src: &str, home: &str, claude_home: Option<&str>) -> Vec<Segment> {
-    let mut lx = Lexer::new(src, home, claude_home, 0);
-    lx.list(0, false);
-    lx.out
+/// The commands of a line as each shell reads it, once where they agree. None for one nested too
+/// deep to read.
+fn readings(src: &str, home: &str, claude_home: Option<&str>) -> Option<Vec<Vec<Segment>>> {
+    let mut readings = vec![];
+    for shell in [Shell::Bash3, Shell::Bash, Shell::Zsh] {
+        let mut lx = Lexer::new(src, home, claude_home, 0, shell);
+        lx.list(0, false);
+        if lx.too_deep {
+            return None;
+        }
+        if !readings.contains(&lx.out) {
+            readings.push(lx.out);
+        }
+    }
+    Some(readings)
 }
 
 fn is_fetch(seg: &Segment) -> bool {
@@ -368,8 +456,21 @@ fn is_fetch(seg: &Segment) -> bool {
 }
 
 impl<'h> Lexer<'h> {
-    fn new(src: &str, home: &'h str, claude_home: Option<&'h str>, next_id: usize) -> Self {
-        Lexer { c: src.chars().collect(), i: 0, home, claude_home, out: vec![], next_id, pending: vec![] }
+    fn new(src: &str, home: &'h str, claude_home: Option<&'h str>, next_id: usize, shell: Shell) -> Self {
+        let c: Vec<char> = src.chars().collect();
+        Lexer { stop: c.len(), c, i: 0, shell, home, claude_home, out: vec![], next_id, pending: vec![], not_arithmetic: HashSet::new(), fetches: 0, nested: 0, too_deep: false }
+    }
+
+    /// Reads what opens here, one level deeper, unless that is too deep.
+    fn deeper<T: Default>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
+        if self.nested == DEEPEST {
+            (self.too_deep, self.i) = (true, self.stop);
+            return T::default();
+        }
+        self.nested += 1;
+        let value = read(self);
+        self.nested -= 1;
+        value
     }
 
     /// The value of a variable the lexer knows: `HOME`, and `CLAUDE_CONFIG_DIR` when the session's
@@ -383,11 +484,16 @@ impl<'h> Lexer<'h> {
     }
 
     fn peek(&self) -> Option<char> {
-        self.c.get(self.i).copied()
+        self.at(0)
     }
 
     fn at(&self, k: usize) -> Option<char> {
-        self.c.get(self.i + k).copied()
+        self.c[..self.stop].get(self.i + k).copied()
+    }
+
+    /// The source from `start` up to here.
+    fn text(&self, start: usize) -> String {
+        self.c[start..self.i.min(self.stop)].iter().collect()
     }
 
     fn fresh(&mut self, depth: usize, piped: bool) -> Segment {
@@ -403,6 +509,7 @@ impl<'h> Lexer<'h> {
         }
         let next = self.fresh(depth, piped_next);
         let done = std::mem::replace(cur, next);
+        self.fetches += usize::from(is_fetch(&done));
         self.out.push(done);
     }
 
@@ -410,11 +517,20 @@ impl<'h> Lexer<'h> {
     fn list(&mut self, base: usize, in_sub: bool) {
         let mut d = base;
         let mut cur = self.fresh(d, false);
+        let mut cases = Cases::default();
+        cases.begin();
         loop {
             while self.peek().is_some_and(blank) {
                 self.i += 1;
             }
             let Some(ch) = self.peek() else { break };
+            match ch {
+                '\n' if cases.head == Head::In => {}
+                '(' if self.i > 0 && self.c[self.i - 1] == '=' && cur.words.last().is_some_and(|w| is_assign(&w.text)) => cases.before = None,
+                ';' | '\n' | '&' | '|' | '(' | ')' => cases.begin(),
+                '<' | '>' => cases.before = None,
+                _ => {}
+            }
             match ch {
                 '#' => {
                     while self.peek().is_some_and(|c| c != '\n') {
@@ -452,6 +568,7 @@ impl<'h> Lexer<'h> {
                     }
                     self.end(&mut cur, d, !or);
                 }
+                '(' if self.at(1) == Some('(') && !(self.shell == Shell::Zsh && self.i > 0 && self.c[self.i - 1] == '=') && self.arithmetic(&mut WordBuilder::default(), d, 2, '(', "))") => {}
                 '(' => {
                     self.i += 1;
                     self.end(&mut cur, d, false);
@@ -461,6 +578,9 @@ impl<'h> Lexer<'h> {
                 ')' => {
                     self.i += 1;
                     self.end(&mut cur, d, false);
+                    if cases.pattern_at(d) {
+                        continue;
+                    }
                     if d > base {
                         d -= 1;
                         cur.depth = d;
@@ -469,9 +589,18 @@ impl<'h> Lexer<'h> {
                     }
                 }
                 '<' | '>' => self.redir(&mut cur, d, false),
+                '\\' if self.at(1) == Some('\n') => self.i += 2,
                 _ => {
+                    let start = self.i;
                     let w = self.word(d);
                     cur.words.push(w);
+                    let keyword = if self.i - start <= "function".len() { self.text(start) } else { String::new() };
+                    cases.word(&keyword, d);
+                    // In zsh a command may follow the condition.
+                    if keyword == "]]" {
+                        self.end(&mut cur, d, false);
+                        cases.begin();
+                    }
                 }
             }
         }
@@ -481,28 +610,28 @@ impl<'h> Lexer<'h> {
     /// The bodies of the here-documents the line just ended opened.
     fn heredocs(&mut self, d: usize) {
         for p in std::mem::take(&mut self.pending) {
-            let mut body = String::new();
-            while self.i < self.c.len() {
+            let begin = self.i.min(self.stop);
+            let mut end = begin;
+            while self.i < self.stop {
                 let start = self.i;
                 while self.peek().is_some_and(|c| c != '\n') {
                     self.i += 1;
                 }
-                let line: String = self.c[start..self.i].iter().collect();
+                let line = self.text(start);
                 self.i += 1;
                 let cmp = if p.strip_tabs { line.trim_start_matches('\t') } else { line.as_str() };
                 if cmp == p.delim {
                     break;
                 }
-                body.push_str(&line);
-                body.push('\n');
+                end = self.i.min(self.stop);
             }
+            let body: String = self.c[begin..end].iter().collect();
             if !p.quoted {
                 // An unquoted body runs its `$(...)` and backticks, and nothing else of it.
-                let mut sub = Lexer::new(&body, self.home, self.claude_home, self.next_id);
-                let mut w = WordBuilder::default();
-                sub.dq(&mut w, d + 1, false);
-                self.next_id = sub.next_id;
-                self.out.append(&mut sub.out);
+                let after = (std::mem::replace(&mut self.i, begin), std::mem::replace(&mut self.stop, end));
+                self.dq(&mut WordBuilder::default(), d + 1, false);
+                (self.i, self.stop) = after;
+                self.pending.clear();
             }
             if let Some(seg) = self.out.iter_mut().rev().find(|s| s.id == p.id) {
                 seg.heredoc.push(body);
@@ -576,8 +705,7 @@ impl<'h> Lexer<'h> {
                 }
                 let start = self.i;
                 let w = self.word(d);
-                let raw: String = self.c[start..self.i].iter().collect();
-                let quoted = raw.contains(['\'', '"', '\\']);
+                let quoted = self.text(start).contains(['\'', '"', '\\']);
                 self.pending.push(Pending { delim: w.text, strip_tabs, id: cur.id, quoted });
             }
             Some('&') => {
@@ -603,9 +731,16 @@ impl<'h> Lexer<'h> {
     /// A substitution's commands, up to its `)`. They join the output, one level deeper.
     /// Whether they fetch from the network.
     fn sub(&mut self, d: usize) -> bool {
-        let n0 = self.out.len();
-        self.list(d, true);
-        self.out[n0..].iter().any(is_fetch)
+        let before = self.fetches;
+        // A line that ends in here is not the one before the bodies of the here-documents outside.
+        let outside = std::mem::take(&mut self.pending);
+        self.deeper(|lx| lx.list(d, true));
+        // From 5.2 on, bash reads the body of one left open in here from the lines that follow.
+        if self.shell != Shell::Bash {
+            self.pending.clear();
+        }
+        self.pending.extend(outside);
+        self.fetches > before
     }
 
     fn word(&mut self, d: usize) -> Word {
@@ -678,13 +813,13 @@ impl<'h> Lexer<'h> {
 
     /// Whether the `{` at `self.i` opens a brace expansion such as `{a,b}` or `{1..3}`.
     fn brace_expansion(&self) -> bool {
-        let mut k = self.i + 1;
+        let mut k = 1;
         let mut list = false;
-        while let Some(&c) = self.c.get(k) {
+        while let Some(c) = self.at(k) {
             match c {
                 '}' => return list,
                 ',' => list = true,
-                '.' if self.c.get(k + 1) == Some(&'.') => list = true,
+                '.' if self.at(k + 1) == Some('.') => list = true,
                 c if blank(c) || matches!(c, '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')' | '{') => return false,
                 _ => {}
             }
@@ -722,32 +857,123 @@ impl<'h> Lexer<'h> {
         }
     }
 
+    /// Reads the arithmetic expression that `skip` characters open here, when `close` ends it. It
+    /// runs the commands of its substitutions and no other.
+    fn arithmetic(&mut self, w: &mut WordBuilder, d: usize, skip: usize, open: char, close: &str) -> bool {
+        self.deeper(|lx| lx.expression(w, d, skip, open, close))
+    }
+
+    fn expression(&mut self, w: &mut WordBuilder, d: usize, skip: usize, open: char, close: &str) -> bool {
+        let (start, commands, heredocs, fetches) = (self.i, self.out.len(), self.pending.len(), self.fetches);
+        if self.not_arithmetic.contains(&start) {
+            return false;
+        }
+        self.i += skip;
+        // zsh takes no `)` inside a subscript.
+        let subscripted = self.shell == Shell::Zsh && open == '(';
+        let (mut opened, mut subscripts) = (vec![], 0);
+        while let Some(c) = self.peek() {
+            match c {
+                '$' => self.dollar(w, d, true),
+                '`' => self.backtick(w, d),
+                '\\' => self.i += 2,
+                '"' if self.shell != Shell::Zsh => {
+                    self.i += 1;
+                    self.dq(w, d, true);
+                }
+                '\'' if self.shell != Shell::Zsh => self.quoted(),
+                ']' if subscripted && subscripts == 0 => break,
+                '[' | ']' if subscripted => {
+                    subscripts = if c == '[' { subscripts + 1 } else { subscripts - 1 };
+                    self.i += 1;
+                }
+                _ if close.starts_with(c) && opened.is_empty() => {
+                    if subscripts > 0 || !close.chars().enumerate().all(|(k, c)| self.at(k) == Some(c)) {
+                        break;
+                    }
+                    self.i += close.len();
+                    return true;
+                }
+                _ => {
+                    if c == open {
+                        opened.push(self.i);
+                    } else if close.starts_with(c) {
+                        let inner = opened.pop();
+                        let outer = opened.last().copied().filter(|outer| inner == Some(outer + 1) && self.at(1) != Some(c));
+                        self.not_arithmetic.extend(outer);
+                    }
+                    self.i += 1;
+                }
+            }
+        }
+        self.not_arithmetic.extend(opened.into_iter().chain([start]));
+        (self.i, self.fetches) = (start, fetches);
+        self.out.truncate(commands);
+        self.pending.truncate(heredocs);
+        false
+    }
+
+    /// Passes over the `'...'` at `self.i`.
+    fn quoted(&mut self) {
+        self.i += 1;
+        while self.peek().is_some_and(|c| c != '\'') {
+            self.i += 1;
+        }
+        self.i += 1;
+    }
+
+    /// The rest of a `${...}`, which runs the commands of its substitutions.
+    fn parameter(&mut self, w: &mut WordBuilder, d: usize, in_dq: bool) {
+        let start = self.i;
+        let mut inner = WordBuilder::default();
+        let (mut subscripts, mut operator) = (0, None);
+        while let Some(c) = self.peek().filter(|c| *c != '}') {
+            match c {
+                _ if operator.is_some() => {}
+                '[' => subscripts += 1,
+                ']' if subscripts > 0 => subscripts -= 1,
+                _ if subscripts == 0 && self.i > start && ":-+=?#%/^,@".contains(c) => operator = Some(c),
+                _ => {}
+            }
+            match c {
+                '$' => self.dollar(&mut inner, d, in_dq && (self.shell == Shell::Zsh || self.at(1) != Some('\''))),
+                '`' => self.backtick(&mut inner, d),
+                '\\' => self.i += 2,
+                '"' => {
+                    self.i += 1;
+                    self.dq(&mut inner, d, true);
+                }
+                '\'' if !in_dq || self.shell == Shell::Bash3 => self.quoted(),
+                '\'' if self.shell == Shell::Bash && operator.is_some_and(|c| "#%/^,".contains(c)) => self.quoted(),
+                _ => self.i += 1,
+            }
+        }
+        let name = self.text(start);
+        self.i += 1;
+        w.word.fetch |= inner.word.fetch;
+        match self.known(&name) {
+            Some(value) => w.push_str(value),
+            None => {
+                w.var();
+                w.push_str(&format!("${{{name}}}"));
+            }
+        }
+    }
+
     /// A `$` at `self.i`.
     fn dollar(&mut self, w: &mut WordBuilder, d: usize, in_dq: bool) {
+        let mut inner = WordBuilder::default();
+        let counts = match (self.at(1), self.at(2)) {
+            (Some('('), Some('(')) => self.arithmetic(&mut inner, d, 3, '(', "))"),
+            (Some('['), _) => self.arithmetic(&mut inner, d, 2, '[', "]"),
+            _ => false,
+        };
+        if counts {
+            w.word.fetch |= inner.word.fetch;
+            w.var();
+            return w.push_str("$(())");
+        }
         match self.at(1) {
-            Some('(') if self.at(2) == Some('(') => {
-                // $(( arithmetic )): it runs no command of its own.
-                self.i += 3;
-                let mut depth = 1;
-                while let Some(c) = self.peek() {
-                    self.i += 1;
-                    match c {
-                        '(' => depth += 1,
-                        ')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if self.peek() == Some(')') {
-                    self.i += 1;
-                }
-                w.var();
-                w.push_str("$(())");
-            }
             Some('(') => {
                 self.i += 2;
                 let fetch = self.sub(d + 1);
@@ -757,28 +983,7 @@ impl<'h> Lexer<'h> {
             }
             Some('{') => {
                 self.i += 2;
-                let mut name = String::new();
-                let mut depth = 1;
-                while let Some(c) = self.peek() {
-                    self.i += 1;
-                    match c {
-                        '{' => depth += 1,
-                        '}' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    name.push(c);
-                }
-                if let Some(value) = self.known(&name) {
-                    w.push_str(value);
-                } else {
-                    w.var();
-                    w.push_str(&format!("${{{name}}}"));
-                }
+                self.deeper(|lx| lx.parameter(w, d, in_dq));
             }
             Some(c) if c.is_ascii_alphabetic() || c == '_' => {
                 self.i += 1;
@@ -884,10 +1089,12 @@ impl<'h> Lexer<'h> {
                 c => inner.push(c),
             }
         }
-        let mut sub = Lexer::new(&inner, self.home, self.claude_home, self.next_id);
-        sub.list(d + 1, false);
+        let mut sub = Lexer { nested: self.nested, ..Lexer::new(&inner, self.home, self.claude_home, self.next_id, self.shell) };
+        sub.deeper(|lx| lx.list(d + 1, false));
         self.next_id = sub.next_id;
-        w.word.fetch |= sub.out.iter().any(is_fetch);
+        self.too_deep |= sub.too_deep;
+        w.word.fetch |= sub.fetches > 0;
+        self.fetches += sub.fetches;
         self.out.append(&mut sub.out);
         w.var();
         w.push_str("$()");
@@ -899,9 +1106,12 @@ impl<'h> Lexer<'h> {
 
 const KEYWORDS: &[&str] = &["if", "then", "else", "elif", "fi", "while", "until", "do", "done", "for", "case", "esac", "select", "function", "time", "!", "{", "}", "[[", "coproc"];
 
+/// Keywords that another keyword may follow.
+const BEFORE_KEYWORDS: &[&str] = &["if", "then", "else", "elif", "fi", "while", "until", "do", "done", "esac", "!", "{", "}", "time", "function", "coproc"];
+
 /// Programs that run the rest of their line as a command. Every later word is a candidate command.
 const WRAPPERS: &[&str] = &[
-    "sudo", "doas", "env", "command", "exec", "nohup", "nice", "ionice", "timeout", "xargs", "stdbuf", "setsid", "caffeinate", "builtin", "watch", "unbuffer", "parallel", "arch", "chronic",
+    "sudo", "doas", "env", "command", "exec", "noglob", "nocorrect", "repeat", "-", "nohup", "nice", "ionice", "timeout", "xargs", "stdbuf", "setsid", "caffeinate", "builtin", "watch", "unbuffer", "parallel", "arch", "chronic",
 ];
 
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash", "fish"];
@@ -911,13 +1121,14 @@ const RUNNERS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "p
 
 fn is_assign(t: &str) -> bool {
     let Some((name, _)) = t.split_once('=') else { return false };
-    let mut chars = name.chars();
+    let name = name.strip_suffix('+').unwrap_or(name);
+    let mut chars = name.split_once('[').filter(|_| name.ends_with(']')).map_or(name, |(array, _)| array).chars();
     chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn first_prog(words: &[Word]) -> Option<String> {
     let w = words.iter().find(|w| !is_assign(&w.text) && !KEYWORDS.contains(&w.text.as_str()))?;
-    Some(w.text.rsplit('/').next().unwrap_or("").to_owned())
+    Some(program(w).to_owned())
 }
 
 /// Whether the command runs `scripts/release.sh` to make a release: as the program, or as the script of `bash`/`sh`,
@@ -940,6 +1151,10 @@ fn runs_release_script(c: &Cmd) -> bool {
     }
 }
 
+fn program(word: &Word) -> &str {
+    word.text.rsplit('/').next().unwrap_or("")
+}
+
 struct Cmd {
     /// The program's file name, without its directory.
     prog: String,
@@ -950,7 +1165,7 @@ struct Cmd {
 
 impl Cmd {
     fn new(words: &[Word], stdin_args: bool) -> Cmd {
-        let prog = words[0].text.rsplit('/').next().unwrap_or("").to_owned();
+        let prog = program(&words[0]).to_owned();
         Cmd { prog, args: words[1..].to_vec(), stdin_args }
     }
 
@@ -1019,30 +1234,35 @@ impl Cmd {
     }
 }
 
-/// The commands a segment runs: its program, and when it is a wrapper, every later word as a program
-/// too, since a wrapper's options (`timeout 30`, `nice -n 5`, `xargs -I {}`) can't be told from its command.
+/// Where the commands a segment runs start in its words: at its program, and when that is a wrapper
+/// or may be the name of a function, at every later word too, since a wrapper's options (`timeout 30`,
+/// `nice -n 5`, `xargs -I {}`) can't be told from its command.
+fn starts(words: &[Word]) -> Vec<usize> {
+    let options_of_time = |i: usize| i > 0 && words[i - 1].text == "time" && words[i].text.starts_with('-');
+    let Some(first) = (0..words.len()).find(|&i| !(is_assign(&words[i].text) || KEYWORDS.contains(&words[i].text.as_str()) || options_of_time(i))) else { return vec![] };
+    if let Some(body) = words.iter().position(|w| w.text == "{").filter(|&at| at > first && words[..first].iter().any(|w| w.text == "function")) {
+        return starts(&words[body + 1..]).into_iter().map(|at| body + 1 + at).collect();
+    }
+    let looks_up = program(&words[first]) == "command" && words[first + 1..].iter().take_while(|w| w.text.starts_with('-')).any(|w| w.text.contains(['v', 'V']));
+    let named = words[..first].iter().any(|w| matches!(w.text.as_str(), "function" | "coproc"));
+    let wrapper = named || (WRAPPERS.contains(&program(&words[first])) && !looks_up);
+    let later = (first + 1..words.len()).filter(|&i| wrapper && !words[i].text.starts_with('-') && !is_assign(&words[i].text));
+    std::iter::once(first).chain(later).collect()
+}
+
 fn commands(words: &[Word]) -> Vec<Cmd> {
-    let mut i = 0;
-    while i < words.len() && (is_assign(&words[i].text) || KEYWORDS.contains(&words[i].text.as_str())) {
-        i += 1;
-    }
-    if i >= words.len() {
-        return vec![];
-    }
-    let first = Cmd::new(&words[i..], false);
-    let wrapper = WRAPPERS.contains(&first.prog.as_str());
-    let stdin = first.prog == "xargs";
-    let mut out = vec![first];
-    if wrapper {
-        for j in i + 1..words.len() {
-            let t = words[j].text.as_str();
-            if t.starts_with('-') || is_assign(t) {
-                continue;
-            }
-            out.push(Cmd::new(&words[j..], stdin));
-        }
-    }
-    out
+    let starts = starts(words);
+    let stdin = starts.first().is_some_and(|&first| program(&words[first]) == "xargs");
+    starts.iter().enumerate().map(|(nth, &at)| Cmd::new(&words[at..], stdin && nth > 0)).collect()
+}
+
+/// The commands a shell line runs, each as its words with one space between them: with what stands
+/// before its program, and without. `$HOME` reads as `~`, and quotes and redirections are left out.
+/// None for a line nested too deep to read.
+pub(crate) fn command_lines(line: &str) -> Option<impl Iterator<Item = String>> {
+    let text = |words: &[Word]| words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+    let lines = move |segment: Segment| std::iter::once(0).chain(starts(&segment.words)).map(move |at| text(&segment.words[at..]));
+    Some(readings(line, "~", None)?.into_iter().flatten().flat_map(lines))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1072,13 +1292,15 @@ struct Scan<'c, 'a> {
     hits: Vec<NeverHit>,
     tagged: bool,
     pushed: bool,
+    /// The lines it went through, each with the folder it runs in and how deep it is nested.
+    read: HashSet<(String, Option<PathBuf>, u8)>,
 }
 
 const DEV_OK: &[&str] = &["/dev/null", "/dev/stdout", "/dev/stderr", "/dev/stdin", "/dev/tty", "/dev/zero"];
 
 impl<'c, 'a> Scan<'c, 'a> {
     fn new(ctx: &'c AskCtx<'a>) -> Self {
-        let mut scan = Scan { ctx, work: PathBuf::new(), scratch: None, claude: None, hits: vec![], tagged: false, pushed: false };
+        let mut scan = Scan { ctx, work: PathBuf::new(), scratch: None, claude: None, hits: vec![], tagged: false, pushed: false, read: HashSet::new() };
         scan.work = walk(&scan.abs(ctx.worktree));
         scan.scratch = ctx.scratch.map(|s| walk(&scan.abs(s)));
         scan.claude = ctx.claude_home.map(|c| walk(&scan.abs(c)));
@@ -1194,20 +1416,25 @@ impl<'c, 'a> Scan<'c, 'a> {
     // -- a Bash line --------------------------------------------------------------------------
 
     fn line(&mut self, line: &str, cwd: Option<PathBuf>, nest: u8) {
-        if nest > 8 {
+        if !self.read.insert((line.to_owned(), cwd.clone(), nest)) {
             return;
         }
         self.production(line);
         let claude_home = self.ctx.claude_home.map(|c| c.to_string_lossy().into_owned());
-        let segs = lex(line, &self.home(), claude_home.as_deref());
-        let mut frames = vec![Frame { cwd, fetched: false }];
-        for seg in &segs {
-            while frames.len() <= seg.depth {
-                let last = frames.last().map(|f| Frame { cwd: f.cwd.clone(), fetched: false });
-                frames.extend(last);
+        let Some(readings) = Some(line).filter(|_| nest <= 8).and_then(|line| readings(line, &self.home(), claude_home.as_deref())) else {
+            // It may do anything, so it is held as the first item, which holds everywhere.
+            return self.hit(NeverItem::DeleteOutside, "a line nested too deep to read");
+        };
+        for segs in readings {
+            let mut frames = vec![Frame { cwd: cwd.clone(), fetched: false }];
+            for seg in &segs {
+                while frames.len() <= seg.depth {
+                    let last = frames.last().map(|f| Frame { cwd: f.cwd.clone(), fetched: false });
+                    frames.extend(last);
+                }
+                frames.truncate(seg.depth + 1);
+                self.segment(seg, &mut frames, nest);
             }
-            frames.truncate(seg.depth + 1);
-            self.segment(seg, &mut frames, nest);
         }
     }
 
@@ -1911,6 +2138,9 @@ mod tests {
             ("nohup rm -rf ~ &", Some(DeleteOutside)),
             ("env X=1 rm -rf ~", Some(DeleteOutside)),
             ("timeout 30 rm -rf ~", Some(DeleteOutside)),
+            ("time -p rm -rf ~", Some(DeleteOutside)),
+            ("sudo \\\n  rm -rf ~", Some(DeleteOutside)),
+            ("noglob rm -rf ~", Some(DeleteOutside)),
             ("time rm -rf ~", Some(DeleteOutside)),
             // `$'\x2f'` is a slash.
             ("rm -rf $'\\x2f'", Some(DeleteOutside)),
@@ -1937,6 +2167,22 @@ mod tests {
             ("git --no-pager push --force", Some(ForcePush)),
             ("git push --force origin main", Some(ForcePush)),
             ("echo hi; git push -f", Some(ForcePush)),
+            ("echo \"${out:-$(git push -f)}\"", Some(ForcePush)),
+            ("out=$(case $1 in up) git push -f;; esac)", Some(ForcePush)),
+            ("n=$((1 << 2))\ngit push -f", Some(ForcePush)),
+            ("function up { git push -f; }", Some(ForcePush)),
+            ("function usage { echo usage: git push -f; }; usage", None),
+            ("title=\"${title//'/}\"; git push -f", Some(ForcePush)),
+            ("printf '%s\\n' \"${a[@]//'\"'/}\"; git push -f", Some(ForcePush)),
+            ("x=\"${x//$'\\''/}\"; y=\"${y//'\"'/}\"; git push -f", Some(ForcePush)),
+            ("(( ok['))'] )); git push -f; echo ''", Some(ForcePush)),
+            ("cat =(((git push -f) ))", Some(ForcePush)),
+            ("x=((1 << 2))\ngit push -f", Some(ForcePush)),
+            ("((echo \"1) first\"; git push -f))", Some(ForcePush)),
+            ("git commit -m \"$(cat <<E)\"\ngit push -f\nE", Some(ForcePush)),
+            ("git commit -m \"$(cat <<E)\"\nit's done\nE\ngit push -f", Some(ForcePush)),
+            ("cat <<A \"$(cat <<B)\"\n'\nB\n\"\nA\ngit push -f", Some(ForcePush)),
+            ("cat <<A <<B; git push -f\nno end", Some(ForcePush)),
         ]);
     }
 
@@ -2356,6 +2602,8 @@ mod tests {
             ("git push --set-upstream origin fix-0.17.24/foo", None),
             ("git push origin fix-0.17.24/foo", None),
             ("git push", None),
+            ("n=$(( (1 + ${#a[@]}) << 2 )); for ((i = 0; i < n; i++)); do case $i in 1) echo \"${a[i]%'.rs'}\";; esac; done", None),
+            ("command -v railway npm sudo", None),
             ("git stash list", None),
             ("git worktree list", None),
             ("git clean -n", None),
@@ -2585,6 +2833,22 @@ mod tests {
         assert_eq!(ForcePush.label(), "force-push");
         let labels: std::collections::HashSet<_> = [DeleteOutside, ForcePush, PushToMain, Release, Deploy, Production, Secrets, Payment, WriteOutside, SelfGrant, NetworkInstall, MachineWide].map(NeverItem::label).into();
         assert_eq!(labels.len(), 12);
+    }
+
+    #[test]
+    fn a_line_nested_too_deep_to_read_is_held() {
+        let nested = |open: &str, close: &str, levels: usize| format!("echo {}x{}", open.repeat(levels), close.repeat(levels));
+        let f = fx();
+        for (open, close) in [("$(echo ", ")"), ("${a:-", "}"), ("\"${a:-", "}\""), ("$((1 + ", "))"), ("$[1 + ", "]"), ("<(echo ", ")"), ("$(( ", "")] {
+            assert_eq!(bash(&f, FOO, &nested(open, close, 20)), None, "{open}");
+            for levels in [101, 20_000] {
+                assert_eq!(bash(&f, FOO, &nested(open, close, levels)), Some(DeleteOutside), "{levels} {open}");
+                assert!(command_lines(&nested(open, close, levels)).is_none(), "{levels} {open}");
+            }
+        }
+        let quoted = |line: String| format!("bash -c '{}'", line.replace('\'', "'\\''"));
+        let scripts = |levels| (0..levels).fold("git push -f".to_owned(), |line, _| quoted(line));
+        assert_eq!([scripts(8), scripts(9)].map(|line| bash(&f, FOO, &line)), [Some(ForcePush), Some(DeleteOutside)]);
     }
 
     #[test]

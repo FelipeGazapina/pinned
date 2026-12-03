@@ -243,7 +243,7 @@ function tasteDefaultModelHtml(t, catalog, names) {
   const listed = model && !model.provider && names.has(model.model);
   const stored = model && !listed ? `<option value="${esc(key)}" selected>${esc(tasteRefLabel(model, names))}</option>` : "";
   return `<div class="taste-field taste-inline"><label class="taste-label">${TASTE_FIELD_LABELS.default_model} <select data-default-model><option value=""${model ? "" : " selected"}>The CLI's own</option>${stored}${tasteOptionsHtml(catalog, { selected: key })}</select></label>${tasteTagHtml("default_model")}
-    <span class="taste-quiet">New sessions start on this model and on the default effort when they name none. A model picked in the session wins. The model applies only on Claude Code and OpenCode Go accounts that list it.</span></div>`;
+    <span class="taste-quiet">New sessions start on this model and on the default effort when they name none. A model picked in the session wins. The model applies only on Claude Code, Antigravity and OpenCode Go accounts that list it.</span></div>`;
 }
 
 function tasteLimitsHtml(t, catalog, names) {
@@ -267,7 +267,7 @@ function tasteLimitsHtml(t, catalog, names) {
     ${tasteLadderHtml(t, "budget_cents", tasteMoney, "budget per worker")}
     ${tasteLadderHtml(t, "box_budget_cents", tasteMoney, "budget per box")}
     ${tasteBoxSizeHtml()}
-    <p class="taste-quiet">The budget counts what a Claude Code worker's tokens cost at list prices, its subagents' included. Cursor and Codex workers are held to time and tier only.</p>
+    <p class="taste-quiet">The budget counts what a Claude Code or Antigravity worker's tokens cost at list prices, its subagents' included. Cursor and Codex workers are held to time and tier only.</p>
   </section>`;
 }
 
@@ -415,7 +415,7 @@ function tasteRender() {
   }
   const scope = tasteUi.scope;
   const t = tasteShown();
-  const catalog = tasteCatalog(claudeModels(), goModels());
+  const catalog = tasteCatalog(claudeModels(), antigravityModels(), goModels());
   const names = new Map(catalog.flatMap((group) => group.models.map((m) => [m.slug, m.name])));
   const repos = [...Object.keys(tasteUi.draft.projects ?? {}), ...(scope.kind === "project" ? [scope.repo] : [])];
   const tabs = [

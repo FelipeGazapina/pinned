@@ -164,6 +164,7 @@ function startClaudeContext() {
     context.activated = tab.key;
   };
   context.showComposerNote = (text, error) => context.notes.push({ text, error });
+  context.agentOf = () => "Claude";
   context.startTab = (tab) => context.started.push(tab.view.id);
   context.callOn = async () => {
     throw "no tab tab-old";
@@ -214,7 +215,7 @@ test("Enter reports a start error on a tab the machine still has", async () => {
   context.guiOn = () => false;
   await context.startClaude(tab);
   assert.equal(context.writes.length, 1);
-  assert.match(context.writes[0], /could not start claude: no tab tab-old/);
+  assert.match(context.writes[0], /could not start Claude: no tab tab-old/);
 });
 
 test("a no-tab error reloads that machine's tabs and is still reported", async () => {

@@ -159,11 +159,11 @@ function showComposerNote(text, error = false) {
  * refines; or a question, which typed text answers when it has a free-text option. */
 function menuKind(menu) {
   const lines = menu.question.split("\n");
-  if (menu.options.some((o) => /^Tell Claude what to change/.test(o.head))) return "plan";
+  if (menu.options.some((o) => /^Tell (Claude|Antigravity) what to change/.test(o.head))) return "plan";
   return lines.length > 1 && /proceed|allow|make this edit|permission/i.test(lines.at(-1)) ? "approval" : "question";
 }
 const declineOption = (menu) => menuKind(menu) === "approval" && menu.options.findLast((o) => /^No\b/.test(o.head));
-const freeOption = (menu) => menuKind(menu) !== "approval" && menu.options.find((o) => /^(Type something|Tell Claude what to change)/.test(o.head));
+const freeOption = (menu) => menuKind(menu) !== "approval" && menu.options.find((o) => /^(Type something|Tell (Claude|Antigravity) what to change)/.test(o.head));
 
 /** The prompt says it is personal while a team is current: a thread here is the person's own, not the team's. */
 function placeholderFor(tab, t) {
@@ -183,7 +183,7 @@ function promptText(tab, t) {
   if (menu && menuKind(menu) === "plan") return "Add feedback to refine the plan, or leave this blank to implement it";
   if (menu) return freeOption(menu) ? "Type your own answer, or leave this blank to use the selected option" : "Choose an option above";
   if (machines.get(tab.machine)?.view.online === false) return "Ask for changes, send follow-ups, or attach images";
-  if (!tab.view.running) return touchComposer() ? "claude isn't running. Use the send button to start it." : "claude isn't running. Press Enter to start it.";
+  if (!tab.view.running) return `${tab.startError || `${agentOf(tab)} isn't running.`} ${touchComposer() ? "Use the send button" : "Press Enter"} to start it.`;
   const captain = tab.view.role === "orchestrator" && !tab.view.orchestrator_global;
   if (!desk) return captain ? "Message the Captain" : "Ask anything, @tag files/folders, $use skills, or / for commands";
   if (captain) return "Message the Captain. It keeps working while you type.";
@@ -298,6 +298,7 @@ function watchMenu(tab) {
       const covered = menu || dialog || tab.answering;
       const mode = modeOn(lines) ?? (covered ? tab.mode ?? null : null);
       const traits = traitsOn(lines) ?? (covered ? tab.traits ?? null : null);
+      const startError = tab.view.running ? "" : startErrorOn(lines);
       if (dialog !== (tab.dialog ?? null)) {
         const opened = !tab.dialog;
         tab.dialog = dialog;
@@ -306,10 +307,12 @@ function watchMenu(tab) {
           renderComposer(tab);
         }
       }
-      if (JSON.stringify([menu, mode, traits]) === JSON.stringify([tab.menu ?? null, tab.mode ?? null, tab.traits ?? null])) return;
+      if (JSON.stringify([menu, mode, traits, startError]) === JSON.stringify([tab.menu ?? null, tab.mode ?? null, tab.traits ?? null, tab.startError ?? ""])) return;
       tab.menu = menu;
       tab.mode = mode;
       tab.traits = traits;
+      tab.startError = startError;
+      if (startError && tab === active && prompt.value.trim()) showComposerNote(startError, true);
       // Shift+Tab passes other modes on its way to the one picked; only where it stops counts.
       if (mode && mode !== "plan" && !tab.cycling) threadOf(tab).access = mode;
       if (tab === active) renderComposer(tab);
@@ -449,7 +452,7 @@ async function answerWith(tab, text) {
       await writeTo(tab, "\r");
       // Keys typed into a menu that stayed up could pick one of its options.
       if (!(await until(() => !terminalMenu(tab), 4000))) {
-        if (tab === active) showComposerNote("Claude's menu didn't close. Your message is still here.", true);
+        if (tab === active) showComposerNote(`${agentOf(tab)}'s menu didn't close. Your message is still here.`, true);
         return false;
       }
       await callOn(tab.machine, { cmd: "prompt", tab: tab.view.id, text });
@@ -497,21 +500,21 @@ const noteExcerpt = (text) => (text.length > 60 ? `${text.slice(0, 60)}…` : te
 function noteLeft(tab, text, menu) {
   const t = threadOf(tab);
   if (menu && menuKind(menu) === "plan") {
-    Object.assign(t, { approveNote: text, approveNoteMenu: menu, approveError: "Claude's menu changed. Check your note before you approve." });
+    Object.assign(t, { approveNote: text, approveNoteMenu: menu, approveError: `${agentOf(tab)}'s menu changed. Check your note before you approve.` });
     return;
   }
   if (menu) {
-    showComposerNote(`Claude's menu changed. Your note was not sent: ${noteExcerpt(text)}`, true);
+    showComposerNote(`${agentOf(tab)}'s menu changed. Your note was not sent: ${noteExcerpt(text)}`, true);
     return;
   }
   if (tab === active && !prompt.value.trim()) {
     prompt.value = text;
     saveDraft(tab, text);
     autosize();
-    showComposerNote("Claude's menu closed. Your note is back in the message box.", true);
+    showComposerNote(`${agentOf(tab)}'s menu closed. Your note is back in the message box.`, true);
     return;
   }
-  showComposerNote(`Claude's menu closed. Your note was not sent: ${noteExcerpt(text)}`, true);
+  showComposerNote(`${agentOf(tab)}'s menu closed. Your note was not sent: ${noteExcerpt(text)}`, true);
 }
 
 /** Drops the field's state: its note, the menu it was typed under, its error and the label it drew. */
@@ -523,7 +526,7 @@ function clearApproveNote(t) {
  * Approve is on, and the error, are set on the live elements by syncApproveNote. */
 function approveNoteField(tab) {
   if (typeof approveNoteOf(tab) !== "string") return "";
-  return `<div class="approve-note"><input type="text" placeholder="Note for Claude, sent after approval" aria-label="Note sent after approval" autocomplete="off" enterkeyhint="send" data-approve-note-input><button type="button" class="primary" data-approve-note-send></button><button type="button" class="ghost" data-approve-note-cancel>Cancel</button><p class="approve-note-error" role="alert" data-approve-note-error hidden></p></div>`;
+  return `<div class="approve-note"><input type="text" placeholder="Note for ${agentOf(tab)}, sent after approval" aria-label="Note sent after approval" autocomplete="off" enterkeyhint="send" data-approve-note-input><button type="button" class="primary" data-approve-note-send></button><button type="button" class="ghost" data-approve-note-cancel>Cancel</button><p class="approve-note-error" role="alert" data-approve-note-error hidden></p></div>`;
 }
 
 /** Sets the live parts of every open note field: the typed text, Approve's label, whether Approve is on, and
@@ -604,12 +607,12 @@ async function approveWithNote(tab, note) {
   if (!text || tab.answering) return false;
   const menu = terminalMenu(tab);
   const yes = menu && planApprove(menu);
-  if (!yes) return keepNote(tab, text, "Claude's menu is gone");
+  if (!yes) return keepNote(tab, text, `${agentOf(tab)}'s menu is gone`);
   const why = sendBlocked(tab);
   if (why) return keepNote(tab, text, why);
   // The choice Approve shows is the one it types: a choice that moved since the field drew types nothing.
   const moved = () => {
-    Object.assign(t, { approveLabel: yes.head, approveError: "Claude's menu changed. Check the choice, then Approve." });
+    Object.assign(t, { approveLabel: yes.head, approveError: `${agentOf(tab)}'s menu changed. Check the choice, then Approve.` });
     syncApproveNote(tab);
     return false;
   };
@@ -626,7 +629,7 @@ async function approveWithNote(tab, note) {
   }
   // A slow Enter (a remote machine) closes the menu late. The hold stays on until it has: releasing it
   // would let a second Approve type arrows and Enter while the first is in transit.
-  if (!(await untilStays(() => !terminalMenu(tab), ANSWERED_MS))) return keepNote(tab, text, "Claude's menu didn't close");
+  if (!(await untilStays(() => !terminalMenu(tab), ANSWERED_MS))) return keepNote(tab, text, `${agentOf(tab)}'s menu didn't close`);
   await sendNote(tab, text);
   return true;
 }
@@ -944,13 +947,13 @@ async function questionStep(tab, step) {
  * project gets the plan to implement. */
 async function implementInNewThread(tab) {
   const plan = [...threadOf(tab).items].reverse().find((i) => i.kind === "tool" && i.name === "ExitPlanMode")?.detail || tab.menu?.box;
-  if (!plan) return showComposerNote("Claude's plan isn't in the thread yet.", true);
+  if (!plan) return showComposerNote(`${agentOf(tab)}'s plan isn't in the thread yet.`, true);
   await writeTo(tab, "\x1b");
   await newThreadIn(tab);
   const next = active;
   if (next === tab) return;
   const ready = () => next.view.running && (terminalMode(next) || screenLines(next).some((l) => /^[>❯]$/.test(l.trim())));
-  if (!(await until(ready, 15000))) return showComposerNote("claude didn't start in the new thread.", true);
+  if (!(await until(ready, 15000))) return showComposerNote(`${agentOf(next)} didn't start in the new thread.`, true);
   const title = plan.match(/^#+\s+(.+)$/m)?.[1]?.trim();
   sideMarks.titles[threadKey(next)] = title ? `Implement ${title}` : "Implement plan";
   saveMarks();
@@ -1532,7 +1535,7 @@ function whenIdle(tab, run) {
   const t = threadOf(tab);
   if (phaseOf(tab) !== "working" && !tab.menu && !tab.answering && !t.onIdle?.length) return run();
   (t.onIdle ??= []).push(run);
-  showComposerNote("This applies once claude finishes the turn.");
+  showComposerNote(`This applies once ${agentOf(tab)} finishes the turn.`);
 }
 function drainIdle(tab) {
   const t = threadOf(tab);
@@ -1573,12 +1576,11 @@ function modelName(tab) {
   const t = threadOf(tab);
   return t.picked ?? t.items.findLast((i) => i.kind === "model")?.name ?? "Default";
 }
-const authOf = (tab) => accountOf(tab.machine, tab.view.account)?.auth ?? "login";
 /** Claude's models as the machine's catalog lists them, newest first. `menu` names the row of
  * claude's own /model menu that picks one for the session alone; a model it doesn't list restarts
  * claude with --model. A machine with the live OpenCode Go list sends it in `account.models`,
  * so new gateway models show up without a T3 Code release; the static list is only the fallback. */
-const modelsForAccount = (account) => (account?.models?.length ? account.models : account?.auth === "opencode-go" ? OPENCODE_GO_MODELS : CLAUDE_FALLBACK_MODELS);
+const modelsForAccount = (account) => (account?.models?.length ? account.models : account?.auth === "opencode-go" ? OPENCODE_GO_MODELS : account?.provider === "antigravity" ? [] : CLAUDE_FALLBACK_MODELS);
 /** Claude's models where no account is at hand: the active machine's, else any machine's. */
 function claudeModels() {
   const listed = (m) => m?.accounts?.find((a) => a.provider === "claude" && a.auth !== "opencode-go" && a.models?.length)?.models;
@@ -1588,6 +1590,11 @@ function claudeModels() {
 function goModels() {
   const listed = (m) => m?.accounts?.find((a) => a.provider === "claude" && a.auth === "opencode-go" && a.models?.length)?.models;
   return listed(machines.get(active?.machine)) ?? [...machines.values()].map(listed).find(Boolean) ?? OPENCODE_GO_MODELS;
+}
+/** The models Google serves the Antigravity accounts, none where no machine has one signed in. */
+function antigravityModels() {
+  const listed = (m) => m?.accounts?.find((a) => a.provider === "antigravity" && a.models?.length)?.models;
+  return listed(machines.get(active?.machine)) ?? [...machines.values()].map(listed).find(Boolean) ?? [];
 }
 /** Hands claude's /model menu on `tab`'s screen to its machine, which keeps the models it names,
  * so one Claude Code adds shows up without a pinned release. Each menu goes once per machine. */
@@ -1606,13 +1613,19 @@ const modelOf = (tab) => {
   const name = modelName(tab);
   return modelsFor(tab).find((m) => m.name === name || m.slug === name || m.name === `Claude ${name}`) ?? null;
 };
-/** The signed-in Claude Code and OpenCode Go accounts the model picker can run under. */
+/** The signed-in accounts the model picker can run under: every one before the thread's first
+ * prompt, and then those that can resume its conversation. */
 function modelAccounts(tab) {
-  const accounts = (machines.get(tab.machine)?.accounts ?? []).filter((a) => a.provider === "claude" && (a.id === tab.view.account || a.signed_in));
+  const targets = switchTargets(tab);
+  const accounts = (machines.get(tab.machine)?.accounts ?? []).filter((a) => a.id === tab.view.account || targets.includes(a));
   if (!accounts.length) return [{ id: DEFAULT_ACCOUNT, name: "Claude Code", auth: "login", provider: "claude", provider_name: "Claude Code", signed_in: true }];
   return accounts.sort((a, b) => Number(b.id === tab.view.account) - Number(a.id === tab.view.account));
 }
-const providerLabel = (account) => (account.auth === "opencode-go" ? "OpenCode Go" : account.id === DEFAULT_ACCOUNT ? "Claude" : `Claude · ${account.name}`);
+const providerLabel = (account) => {
+  if (account.auth === "opencode-go") return "OpenCode Go";
+  const provider = account.provider === "antigravity" ? "Antigravity" : "Claude";
+  return account.builtin || account.id === DEFAULT_ACCOUNT ? provider : `${provider} · ${account.name}`;
+};
 /** Claude's /model menu: the numbered rows under "Select model", ❯ on the chosen one. Its effort
  * and fast mode lines under the rows keep `menuOn` from reading it. */
 function modelMenuOn(lines) {
@@ -1623,8 +1636,8 @@ function modelMenuOn(lines) {
 }
 
 /** A model T3 Code lists is picked from claude's /model menu with "s", for this session alone,
- * since Enter there saves it as every session's default. A model from another account, or any
- * model Go serves, restarts the same conversation there with --model. */
+ * since Enter there saves it as every session's default. The machine sets a model no such menu
+ * names, or one from another account. */
 function pickModel(tab, model, account) {
   if (!model || !account) return;
   composerMenu.hidden = true;
@@ -1635,7 +1648,7 @@ function pickModel(tab, model, account) {
     threadOf(tab).picked = account.auth === "opencode-go" ? model.name : model.name.replace(/^Claude /, "");
     if (tab === active) renderComposer(tab);
   };
-  if (!same || account.auth === "opencode-go" || model.legacy) {
+  if (!same || !model.menu) {
     refit(tab);
     return whenIdle(tab, () =>
       callOn(tab.machine, { cmd: "set_model", tab: tab.view.id, model: model.slug, cols: tab.term.cols, rows: tab.term.rows, account: account.id })
@@ -1689,8 +1702,7 @@ function openModels(anchor) {
   Object.assign(modelPicker, { provider: current?.id ?? "favorites", search: "", highlight: 0, legacy: !!modelOf(tab)?.legacy });
   composerMenu.dataset.kind = "models";
   const providers = accounts.map((a) => {
-    const go = a.auth === "opencode-go";
-    return `<button type="button" data-provider="${esc(a.id)}" title="${esc(`${a.name} · ${a.provider_name}`)}" aria-label="${esc(`${a.name}, ${a.provider_name}`)}">${icon(go ? "opencode" : "claude")}</button>`;
+    return `<button type="button" data-provider="${esc(a.id)}" title="${esc(`${a.name} · ${a.provider_name}`)}" aria-label="${esc(`${a.name}, ${a.provider_name}`)}">${icon(accountIcon(a))}</button>`;
   }).join("");
   composerMenu.innerHTML = `<nav class="providers" aria-label="Providers"><button type="button" data-provider="favorites" title="Favorites" aria-label="Favorites">${icon("star")}</button><span class="rule"></span>${providers}</nav>
     <div class="pane"><input class="search" placeholder="Search models..." autocomplete="off" spellcheck="false"><div class="list" role="listbox"></div></div>`;
@@ -1752,18 +1764,17 @@ function renderModels(tab) {
   const selected = accounts.find((a) => a.id === provider) ?? accounts.find((a) => a.id === tab.view.account) ?? accounts[0];
   const models = modelsForAccount(selected);
   const row = (m, account) => {
-    const go = account.auth === "opencode-go";
     const checked = account.id === tab.view.account && !!current && (m.slug === current.slug || m.name === current.name);
     const favorited = modelFavorites.includes(m.slug);
     return `<div class="model${m.free ? " is-free" : ""}" data-row="${esc(m.slug)}" data-account="${esc(account.id)}" role="option"><div class="text"><div class="name"><span>${esc(m.name)}</span>${m.free ? `<span class="free" aria-label="Free model">Free</span>` : ""}${m.new ? `<span class="new" aria-label="New model">New</span>` : ""}</div>
-      <div class="sub">${icon(go ? "opencode" : "claude")}<span>${esc(providerLabel(account))}</span></div></div>${checked ? icon("check", "check") : ""}
+      <div class="sub">${icon(accountIcon(account))}<span>${esc(providerLabel(account))}</span></div></div>${checked ? icon("check", "check") : ""}
       <button type="button" class="fav${favorited ? " on" : ""}" data-fav="${esc(m.slug)}" aria-label="${favorited ? "Remove from favorites" : "Add to favorites"}" title="${favorited ? "Remove from favorites" : "Add to favorites"}">${icon("star")}</button></div>`;
   };
-  // A model id can exist under both auths. Prefer the tab's own account for repetition.
+  // A model id can exist under two providers or auths. Prefer the tab's own account for repetition.
   const grouped = () => {
     const found = new Map();
     for (const account of accounts) for (const model of modelsForAccount(account)) {
-      const key = `${account.auth}:${model.slug}`;
+      const key = `${account.provider}:${account.auth}:${model.slug}`;
       if (!found.has(key) || account.id === tab.view.account) found.set(key, { model, account });
     }
     return [...found.values()];
@@ -1779,7 +1790,7 @@ function renderModels(tab) {
     const shown = [...models.filter(favored), ...models.filter((m) => !favored(m) && !m.legacy)];
     const old = models.filter((m) => m.legacy && !favored(m));
     rows = shown.map((m) => row(m, selected));
-    rows.push(`<div class="model legacy" data-row="legacy" role="option" aria-expanded="${legacy}"><div class="text"><div class="name">Legacy models</div><div class="sub"><span>${old.length} models</span></div></div>${icon("chevron-right", "chev")}</div>`);
+    if (old.length) rows.push(`<div class="model legacy" data-row="legacy" role="option" aria-expanded="${legacy}"><div class="text"><div class="name">Legacy models</div><div class="sub"><span>${old.length} models</span></div></div>${icon("chevron-right", "chev")}</div>`);
     if (legacy) rows.push(...old.map((m) => row(m, selected)));
   }
   const list = composerMenu.querySelector(".list");
@@ -1826,7 +1837,8 @@ function traitsLabel(tab) {
 const effortChoice = (tab) => (ultrathinking() || ultrathinkInText() ? "ultrathink" : tab.traits?.ultracode ? "ultracode" : tab.traits?.effort);
 
 /** Ultrathink goes into the prompt as T3 Code puts it; the rest go through claude's /effort menu
- * with "s", which sets them for this session alone, as T3 Code keeps them per thread. */
+ * with "s", which sets them for this session alone, as T3 Code keeps them per thread. Antigravity's
+ * /effort takes the level and is for its session alone as it is. */
 function pickEffort(tab, effort) {
   const t = threadOf(tab);
   if (effort === "ultrathink") {
@@ -1842,6 +1854,7 @@ function pickEffort(tab, effort) {
   const level = effort === "ultracode" ? "xhigh" : effort;
   const ultracode = effort === "ultracode";
   if (tab.traits?.effort === level && tab.traits.ultracode === ultracode) return;
+  if (agentOf(tab) === "Antigravity") return whenIdle(tab, () => sendSlash(tab, `/effort ${level}`));
   whenIdle(tab, () =>
     throughMenu(tab, "/effort", effortMenuOn, async (menu) => {
       const to = menu.levels.indexOf(level);
@@ -1869,7 +1882,8 @@ function pickFast(tab, on) {
 /** The Reasoning and Fast Mode groups, as T3 Code's traits menu and its "…" menu list them. */
 function traitEntries(tab) {
   const model = modelOf(tab);
-  const efforts = model?.efforts ?? ALL_REASONING;
+  const claude = agentOf(tab) === "Claude";
+  const efforts = model?.efforts ?? (claude ? ALL_REASONING : []);
   const chosen = effortChoice(tab);
   const locked = ultrathinkInText() && !ultrathinking();
   const entries = [];
@@ -1878,14 +1892,14 @@ function traitEntries(tab) {
     if (locked) entries.push({ note: 'Your prompt contains "ultrathink" in the text. Remove it to change this option.' });
     entries.push(...efforts.map((e) => ({
       label: REASONING[e],
-      badge: e === "medium" ? "Default" : "",
+      badge: claude && e === "medium" ? "Default" : "",
       hint: e === "ultracode" ? "xhigh effort plus multi-agent workflow orchestration" : "",
       checked: chosen === e,
       disabled: locked,
       run: () => pickEffort(tab, e),
     })));
   }
-  if (model?.fast ?? !model) {
+  if (model?.fast ?? (!model && claude)) {
     if (entries.length) entries.push({ rule: true });
     entries.push({ heading: "Fast Mode" }, ...[true, false].map((on) => ({ label: on ? "On" : "Off", checked: !!tab.traits?.fast === on, run: () => pickFast(tab, on) })));
   }
@@ -1918,7 +1932,7 @@ function renderControls(tab) {
   // An unchanged label is left alone: rewriting it swaps the node a press landed on, and WebKit then drops the click.
   const nameEl = modelButton.querySelector(".name");
   if (nameEl.textContent !== name) nameEl.textContent = name;
-  const mark = tab && authOf(tab) === "opencode-go" ? "opencode" : "claude";
+  const mark = accountIcon(tab && accountOf(tab.machine, tab.view.account));
   const markEl = modelButton.querySelector(".i");
   if (!markEl.classList.contains(mark)) markEl.outerHTML = icon(mark);
   modelButton.title = `${name} · ${bindingLabel("modelPicker.toggle") ?? ""}`;
@@ -2051,7 +2065,7 @@ function renderContextCard(tab) {
   contextCard.innerHTML = `<div class="head"><span class="title">Context Window</span><span class="value">${formatPercent(context.percent)}<span class="dot">·</span>${formatTokens(context.tokens)}/${formatTokens(context.max)}</span></div>
     <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(context.percent)}" aria-label="Context window usage"><span style="width:${context.percent}%"></span></div>
     <p class="note">Context for ${esc(modelName(tab))} compacts automatically when needed.</p>
-    <button type="button" class="outline" data-compact${busy ? " disabled" : ""}>${icon("minimize-2")}Compact context</button>${busy ? `<p class="note">Wait for claude to finish the turn.</p>` : ""}`;
+    <button type="button" class="outline" data-compact${busy ? " disabled" : ""}>${icon("minimize-2")}Compact context</button>${busy ? `<p class="note">Wait for ${agentOf(tab)} to finish the turn.</p>` : ""}`;
   contextCard.hidden = false;
 }
 let contextTimer;
@@ -2970,7 +2984,7 @@ async function openBranches(anchor) {
       ${r.current ? `<span class="badge">current</span>` : r.worktree ? `<span class="badge">worktree</span>` : r.remote ? `<span class="badge">remote</span>` : r.name === git.default ? `<span class="badge">default</span>` : ""}</button>`);
     if (pr) rows.unshift(`<button type="button" data-pr-checkout="${esc(pr)}"${busy ? " disabled" : ""}>${icon("git-pull-request", "lead")}<span class="label">Checkout PR ${/^\d+$/.test(pr) ? `#${pr}` : esc(pr)}</span></button>`);
     if (fresh) rows.push(`<button type="button" data-create="${esc(needle)}"${busy ? " disabled" : ""}>${icon("plus", "lead")}<span class="label">Create new ref "${esc(needle)}"</span></button>`);
-    composerMenu.querySelector(".refs").innerHTML = (busy ? `<p class="none">${delegating ? "claude's agents are working. Switch branches when they finish." : "claude is working. Switch branches when the turn ends."}</p>` : "") + (rows.join("") || `<p class="none">No refs found.</p>`)
+    composerMenu.querySelector(".refs").innerHTML = (busy ? `<p class="none">${delegating ? `${agentOf(tab)}'s agents are working. Switch branches when they finish.` : `${agentOf(tab)} is working. Switch branches when the turn ends.`}</p>` : "") + (rows.join("") || `<p class="none">No refs found.</p>`)
       + (base ? `<label class="from-remote"><span>Start from remote</span><input type="checkbox" role="switch"${fromRemote ? " checked" : ""}></label>` : "");
     const toggle = composerMenu.querySelector(".from-remote input");
     if (toggle) toggle.onchange = () => (fromRemote = toggle.checked);
@@ -3623,7 +3637,7 @@ function renderDrawer() {
   }
   setPressed(document.getElementById("toggle-terminal"), !!open);
   drawerTabs.hidden = !own.length && phone;
-  const html = drawerTabs.hidden ? "" : `<button type="button" data-shell=""${shown ? "" : " aria-pressed=\"true\""}>${icon("claude")}<span>claude</span></button>${own.map((s, i) => `<span class="shell-tab"><button type="button" data-shell="${i}"${s === shown ? " aria-pressed=\"true\"" : ""}>${icon("terminal")}<span class="dot"></span><span>${esc(s.name)}</span></button><button type="button" class="close" data-close-shell="${i}" aria-label="Close ${esc(s.name)}" title="Close ${esc(s.name)}">${icon("x")}</button></span>`).join("")}
+  const html = drawerTabs.hidden ? "" : `<button type="button" data-shell=""${shown ? "" : " aria-pressed=\"true\""}>${icon(accountIcon(tab && accountOf(tab.machine, tab.view.account)))}<span>${tab ? agentOf(tab) : "Claude"}</span></button>${own.map((s, i) => `<span class="shell-tab"><button type="button" data-shell="${i}"${s === shown ? " aria-pressed=\"true\"" : ""}>${icon("terminal")}<span class="dot"></span><span>${esc(s.name)}</span></button><button type="button" class="close" data-close-shell="${i}" aria-label="Close ${esc(s.name)}" title="Close ${esc(s.name)}">${icon("x")}</button></span>`).join("")}
     <button type="button" class="act new" data-drawer-act="new" aria-label="New terminal" title="New terminal">${icon("plus")}</button><span class="spacer"></span>
     <button type="button" class="act" data-drawer-act="split" title="Split the terminal">Split</button><button type="button" class="act hide" data-drawer-act="hide" aria-label="Hide terminal" title="Hide terminal (⌘J)">${icon("x")}</button>`;
   setHtml(drawerTabs, html);
@@ -3752,7 +3766,7 @@ function detailsRunsOnHtml(tab) {
   return `<section aria-label="Runs on">
       ${line("machine", icon("monitor"), machineName(tab.machine))}
       ${boxText ? line("box", icon("server"), boxText) : ""}
-      ${line("account", icon(named?.auth === "opencode-go" ? "opencode" : "claude"), accountName(tab.machine, account), provider)}
+      ${line("account", icon(accountIcon(named)), accountName(tab.machine, account), provider)}
     </section>`;
 }
 

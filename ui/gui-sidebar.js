@@ -1054,13 +1054,12 @@ function rowCardHtml(tab) {
   const box = tab.machine !== LOCAL && isBoxMachine(tab.machine) ? boxInfo.get(tab.machine) ?? null : null;
   const machine = box ? boxChipHtml(box) : tab.machine !== LOCAL && boxDown.has(tab.machine) ? boxUnavailableHtml() : remoteMark(machineName(tab.machine), true);
   const account = tab.view.account !== DEFAULT_ACCOUNT ? `<span class="account" title="Runs under the ${esc(accountName(tab.machine, tab.view.account))} account">${esc(accountName(tab.machine, tab.view.account))}</span>` : "";
-  const provider = accountOf(tab.machine, tab.view.account)?.auth === "opencode-go" ? "opencode" : "claude";
   const workers = isOrchestrator(tab) ? workersSummary(workersOf(tab)) : null;
   return `<div class="card-title">${esc(threadTitle(tab))}</div><div class="card-lines">
     ${line(projectIcon(projectName(tab), tab), esc(projectName(tab)))}
     <div class="machine">${machine}</div>
     ${ws?.branch ? line(icon(ws.worktree ? "folder-git" : "git-branch"), middle(ws.branch, 30), "branch") : ""}
-    <div class="model"><span class="provider">${icon(provider)}</span><span>${esc(modelName(tab))}</span>${account}</div>
+    <div class="model"><span class="provider">${icon(accountIcon(accountOf(tab.machine, tab.view.account)))}</span><span>${esc(modelName(tab))}</span>${account}</div>
     ${statsLabel(tab) ? line(icon("clock"), statsHtml(tab), "stats") : ""}
     ${workers?.total ? line(icon("bot"), `${workers.done} of ${workers.total} ${workers.total === 1 ? "worker" : "workers"} done`, "workers") : ""}
     ${failed ? line(icon("circle-alert"), tab.view.resume_at ? "Usage limit reached" : "Error occurred", tab.view.resume_at ? "warning" : "error") : ""}
@@ -2220,7 +2219,7 @@ async function archiveThread(tab) {
 async function deleteThreads(list) {
   const one = list.length === 1;
   const sure = !sideSettings.confirmDelete || await askDialog(`<h3>${one ? `Delete thread "${esc(threadTitle(list[0]))}"?` : `Delete ${list.length} threads?`}</h3>
-    <p class="about">This closes ${one ? "its session" : "their sessions"} and removes ${one ? "it" : "them"} from pinned for good. Claude Code keeps ${one ? "its transcript" : "their transcripts"}.</p>
+    <p class="about">This closes ${one ? "its session" : "their sessions"} and removes ${one ? "it" : "them"} from pinned for good. ${one ? "Its transcript stays on its machine" : "Their transcripts stay on their machines"}.</p>
     <div class="actions"><button type="button" class="outline" data-cancel>Cancel</button><button class="destructive">Delete</button></div>`, () => true);
   if (sure) list.forEach(forget);
 }

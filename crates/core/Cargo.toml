@@ -32,8 +32,12 @@ unicode-normalization = "0.1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 # fancy-regex instead of the default onig, and no esaxx C++, so the musl and Windows builds stay pure Rust.
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+# The matchers of Claude Code's hooks, which are JavaScript's regular expressions (antigravity/policy.rs).
+fancy-regex = "0.14"
 # Reads a session's screen only while it waits on a menu, to tell when the user answered (menu_watch.rs).
 vt100 = "0.15"
+# The columns text takes on the screen of an Antigravity session (antigravity/screen.rs).
+unicode-width = "0.1"
 # Time zones and five-field cron for schedule.rs. croner evaluates in any chrono zone and handles DST (a skipped
 # local time runs at the first valid minute after it, a repeated one once), which the hub scheduler relies on.
 chrono-tz = "0.10"

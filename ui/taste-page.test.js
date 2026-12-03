@@ -58,6 +58,7 @@ function page({ answer = () => tastesWith(), projects = {}, machineViews = null,
       { slug: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" },
       { slug: "claude-opus-5", name: "Claude Opus 5", legacy: true },
     ],
+    antigravityModels: () => [],
     goModels: () => [
       { slug: "glm-5.3", name: "GLM-5.3", legacy: true },
       { slug: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash", legacy: true },
@@ -1048,7 +1049,7 @@ test("the Captains' default model starts on the CLI's own, and picking or cleari
   await p.show();
   let html = p.html();
   assert.match(html, /<div class="taste-limit-pair">\s*<div class="taste-field taste-inline"><label class="taste-label">Default model <select data-default-model><option value="" selected>The CLI's own<\/option><optgroup label="Claude">/);
-  assert.match(html, /<span class="taste-quiet">New sessions start on this model and on the default effort when they name none\. A model picked in the session wins\. The model applies only on Claude Code and OpenCode Go accounts that list it\.<\/span>/);
+  assert.match(html, /<span class="taste-quiet">New sessions start on this model and on the default effort when they name none\. A model picked in the session wins\. The model applies only on Claude Code, Antigravity and OpenCode Go accounts that list it\.<\/span>/);
   assert.ok(html.indexOf("data-default-model") < html.indexOf('data-effort="default_effort"'), "beside Default effort, before it");
 
   p.pick("data-default-model", "claude-sonnet-5-5");

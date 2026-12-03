@@ -3650,7 +3650,8 @@
             "enum": [
               "claude",
               "codex",
-              "cursor"
+              "cursor",
+              "antigravity"
             ]
           },
           "Auth": {
@@ -18858,7 +18859,8 @@
             "enum": [
               "claude",
               "codex",
-              "cursor"
+              "cursor",
+              "antigravity"
             ]
           },
           "Auth": {
@@ -39356,7 +39358,8 @@
             "enum": [
               "claude",
               "codex",
-              "cursor"
+              "cursor",
+              "antigravity"
             ]
           },
           "RunTarget": {
@@ -51147,7 +51150,8 @@
             "enum": [
               "claude",
               "codex",
-              "cursor"
+              "cursor",
+              "antigravity"
             ]
           },
           "RunTarget": {
@@ -93952,7 +93956,8 @@
             "enum": [
               "claude",
               "codex",
-              "cursor"
+              "cursor",
+              "antigravity"
             ]
           },
           "Auth": {
@@ -99689,7 +99694,8 @@
             "enum": [
               "claude",
               "codex",
-              "cursor"
+              "cursor",
+              "antigravity"
             ]
           },
           "Auth": {

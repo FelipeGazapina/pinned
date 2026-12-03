@@ -49,11 +49,11 @@ pub fn thread_text(items: &[crate::thread::Item]) -> String {
 
 const THREAD_CHARS: usize = 8000;
 
-/// Runs `claude` without tools, hooks or a saved session, since only its answer matters.
-pub fn regenerate(claude: &Path, headless: &crate::machine::Headless<'_>, cwd: &Path, path: Option<&str>, previous: &str, thread: &str) -> Result<String, String> {
+/// Runs `headless` without tools, hooks or a saved session, since only its answer matters.
+pub fn regenerate(headless: &crate::machine::Headless, cwd: &Path, path: Option<&str>, previous: &str, thread: &str) -> Result<String, String> {
     let args = ["--no-session-persistence", "--model", "haiku", "--tools", "", "--settings", r#"{"disableAllHooks":true}"#];
-    let answer = headless.run(claude, cwd, path, &args, &prompt(previous, thread), crate::machine::HEADLESS_WAIT)?;
-    title_of(&answer).ok_or_else(|| "claude gave no title".to_owned())
+    let answer = headless.run(cwd, path, &args, &prompt(previous, thread), crate::machine::HEADLESS_WAIT)?;
+    title_of(&answer).ok_or_else(|| format!("{} gave no title", headless.cli.name()))
 }
 
 /// The title from claude's answer: the JSON it was asked for, or else its first line.

@@ -67,6 +67,8 @@ const ICON_PATHS = {
 const icon = (name, cls = "") =>
   name === "claude"
     ? `<svg class="i claude ${cls}" viewBox="0 0 24 24" fill="none" stroke="#d97757" stroke-width="2.4" stroke-linecap="round"><path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6 5.6 18.4"/></svg>`
+    : name === "antigravity"
+    ? `<svg class="i antigravity ${cls}" viewBox="0 0 24 24" fill="none" stroke="#4285f4" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M3.5 20C9 20 8.5 4 12 4s3 16 8.5 16"/></svg>`
     : name === "opencode"
       ? `<svg class="i opencode ${cls}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M18 19.5H6V4.5H18V19.5ZM15 7.5H9V16.5H15V7.5Z"/><path opacity=".45" d="M15 10.5V16.5H9V10.5Z"/></svg>`
       : name === "github"

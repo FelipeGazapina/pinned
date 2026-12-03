@@ -39,7 +39,8 @@ function usagePage({ rows, selected = null, metric = "cost", breakdown = "sessio
       envs: new Map(Object.entries(rows).map(([m, list]) => [m, { rows: list.map((r) => ({ ...r, machine: m })), loaded: true, loading: false, error: "", threads: [] }])) },
     tabs,
     threadTitle: (tab) => tab.title,
-    icon: () => "",
+    icon: (name) => `<i ${name}></i>`,
+    antigravityModels: () => [{ slug: "gpt-oss-120b" }, { slug: "claude-opus-5-5" }],
     popAttr: () => "",
     sharesHtml: () => "",
     costByType: () => [],
@@ -63,6 +64,8 @@ function usagePage({ rows, selected = null, metric = "cost", breakdown = "sessio
     line(usageSrc, "const usageEnvs = "),
     line(usageSrc, "const usageSelected = "),
     fn(usageSrc, "summarize"),
+    line(usageSrc, "const usageModelIcon = "),
+    fn(usageSrc, "usageAgents"),
     line(usageSrc, "const costUnknown = "),
     between(usageSrc, "const segmented = ", "const pickButton = "),
     fn(usageSrc, "spendHtml"),
@@ -172,6 +175,17 @@ test("the table shows the top 50 sessions and says how many it left out", () => 
   assert.equal(sessionRows(usagePage({ rows: many(51) }).table).at(-1).text, "1 more session not shown");
   assert.ok(sessionRows(usagePage({ rows: many(50) }).table).every((r) => !r.more), "fifty sessions leave nothing out");
   assert.equal(sessionRows(usagePage({ rows: many(1200) }).table).at(-1).text, "1,150 more sessions not shown");
+});
+
+test("what ran the models is named by their names, and by Antigravity's list for one of neither", () => {
+  const ran = (...models) => usagePage({ rows: { macbook: models.map((model) => row(ID_A, 1, 100, { model })) }, breakdown: "model" }).html;
+  const provider = (html) => html.match(/<div class="provider-row">.*?(<i \w+><\/i>)<span class="name"><span>([^<]*)<\/span>/).slice(1);
+  assert.deepEqual(provider(ran("claude-opus-5-5")), ["<i claude></i>", "Claude Code"]);
+  assert.deepEqual(provider(ran("gemini-3.1-pro")), ["<i antigravity></i>", "Antigravity"], "a model the accounts no longer list");
+  assert.deepEqual(provider(ran("gpt-oss-120b")), ["<i antigravity></i>", "Antigravity"]);
+  const both = ran("claude-opus-5-5", "gemini-3.1-pro");
+  assert.deepEqual(provider(both), ["<i claude></i>", "Claude Code and Antigravity"]);
+  assert.match(both, /<i antigravity><\/i><span>gemini-3\.1-pro<\/span>/);
 });
 
 test("an empty window says so", () => {

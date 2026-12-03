@@ -49,10 +49,20 @@ pub fn seed(file: &Path, trust: Option<&Path>) -> Result<(), String> {
     crate::fsx::replace(file, &bytes, None, None)
 }
 
+/// Whether the user trusted `folder`, or one it is in, in the account config at `file`.
+pub fn trusted(file: &Path, folder: &Path) -> bool {
+    let config: Value = std::fs::read(file).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    real(folder).ancestors().filter_map(Path::to_str).any(|dir| config["projects"][dir]["hasTrustDialogAccepted"] == true)
+}
+
 /// The folder as claude names it in its `projects` map: the path its own working directory
 /// resolves to.
 fn key(folder: &Path) -> String {
-    dunce::canonicalize(folder).unwrap_or_else(|_| folder.to_owned()).display().to_string()
+    real(folder).display().to_string()
+}
+
+fn real(folder: &Path) -> PathBuf {
+    dunce::canonicalize(folder).unwrap_or_else(|_| folder.to_owned())
 }
 
 /// The folders pinned cloned or made, the only ones it marks trusted for a session. A folder the
@@ -120,9 +130,9 @@ const SCREENS: [(Screen, &[&str]); 7] = [
     (Screen::DocsServer, &["usethedocsserver"]),
 ];
 
-/// The banner of the session's own screen, "Claude Code v2.1.322", which follows every first-run
-/// screen once it is answered.
-const STARTED: &str = "claudecodev";
+/// What follows every first-run screen once it is answered: the banner of the session's own screen,
+/// "Claude Code v2.1.322", and what an Antigravity session shows until its own.
+const STARTED: [&str; 2] = ["claudecodev", "startingantigravity"];
 
 /// The first-run screen the session shows now: of those its output drew, the one drawn last, unless
 /// the session's own screen came after it.
@@ -135,22 +145,22 @@ pub fn showing(screen: &str) -> Option<Screen> {
             Some((at.into_iter().max()?, *kind))
         })
         .max_by_key(|(at, _)| *at)?;
-    (flat.rfind(STARTED) < Some(at)).then_some(kind)
+    (STARTED.iter().filter_map(|words| flat.rfind(words)).max() < Some(at)).then_some(kind)
 }
 
-/// The keys that answer `screen`, typed one at a time, or why the start can't go on without the
-/// user. Trust is answered only for a folder pinned made, and the bypass warning only for a
+/// The keys that answer `screen` of an `agent`, typed one at a time, or why the start can't go on
+/// without the user. Trust is answered only for a folder pinned made, and the bypass warning only for a
 /// session pinned started with bypass.
-pub fn answer(screen: Screen, folder: &Path, made: bool, bypass: bool) -> Result<&'static [&'static str], String> {
+pub fn answer(screen: Screen, agent: &str, folder: &Path, made: bool, bypass: bool) -> Result<&'static [&'static str], String> {
     const DOWN_ENTER: &[&str] = &["\u{1b}[B", "\r"];
     match screen {
         Screen::Theme => Ok(&["\r"]),
         Screen::Trust if made => Ok(DOWN_ENTER),
         Screen::Bypass if bypass => Ok(DOWN_ENTER),
-        Screen::Trust => Err(format!("Claude Code is waiting on its folder-trust prompt in {}; open the session to answer it", folder.display())),
+        Screen::Trust => Err(format!("{agent} is waiting on its folder-trust prompt in {}; open the session to answer it", folder.display())),
         Screen::Bypass => Err("Claude Code is waiting on its bypass-permissions warning; open the session to answer it".into()),
         Screen::Login => Err("Claude Code is not signed in for this account; sign in under Settings > Accounts, then start the session again".into()),
-        Screen::McpApproval => Err(format!("Claude Code is waiting for approval of this project's MCP servers in {}; open the session to answer it", folder.display())),
+        Screen::McpApproval => Err(format!("{agent} is waiting for approval of this project's MCP servers in {}; open the session to answer it", folder.display())),
         Screen::DocsServer => Err("Claude Code is waiting for approval of this folder's docs server in [folder]; open the session to answer it".into()),
     }
 }
@@ -204,6 +214,17 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_whose_name_is_no_text_is_not_trusted_for_one_that_reads_alike() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = temp("no-text");
+        let file = dir.join("config.json");
+        std::fs::write(&file, "{\"projects\":{\"/w/\u{fffd}\":{\"hasTrustDialogAccepted\":true}}}").unwrap();
+        assert_eq!([&b"/w/\xff"[..], "/w/\u{fffd}/in".as_bytes()].map(|path| trusted(&file, Path::new(std::ffi::OsStr::from_bytes(path)))), [false, true]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn seeding_keeps_every_other_key_and_trusts_only_the_folder_named() {
         let dir = temp("seed");
@@ -220,6 +241,13 @@ mod tests {
         assert_eq!(value["projects"]["/elsewhere"], serde_json::json!({"hasTrustDialogAccepted": false, "allowedTools": ["Bash"]}));
         assert!(value["projects"].get(key(&other)).is_none());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_antigravity_session_past_its_questions_shows_no_first_run_screen() {
+        let trust = " /w/antigravity\r\n Is this a project you created or one you trust?\r\n ❯ 1. No, leave them off\r\n   2. Yes, I trust this folder";
+        assert_eq!(showing(trust), Some(Screen::Trust));
+        assert_eq!(showing(&format!("{trust}\r\nStarting Antigravity…")), None);
     }
 
     #[test]
@@ -266,12 +294,12 @@ mod tests {
     #[test]
     fn only_safe_screens_are_answered() {
         let folder = Path::new("/w/app");
-        assert_eq!(answer(Screen::Theme, folder, false, false), Ok(&["\r"][..]));
-        assert_eq!(answer(Screen::Trust, folder, true, false), Ok(&["\u{1b}[B", "\r"][..]));
-        assert_eq!(answer(Screen::Trust, folder, false, true), Err("Claude Code is waiting on its folder-trust prompt in /w/app; open the session to answer it".into()));
-        assert!(answer(Screen::Bypass, folder, true, false).is_err(), "a session started without bypass never accepts the warning");
-        assert_eq!(answer(Screen::Bypass, folder, false, true), Ok(&["\u{1b}[B", "\r"][..]));
-        assert!(answer(Screen::Login, folder, true, true).is_err());
+        assert_eq!(answer(Screen::Theme, "Claude Code", folder, false, false), Ok(&["\r"][..]));
+        assert_eq!(answer(Screen::Trust, "Claude Code", folder, true, false), Ok(&["\u{1b}[B", "\r"][..]));
+        assert_eq!(answer(Screen::Trust, "Claude Code", folder, false, true), Err("Claude Code is waiting on its folder-trust prompt in /w/app; open the session to answer it".into()));
+        assert!(answer(Screen::Bypass, "Claude Code", folder, true, false).is_err(), "a session started without bypass never accepts the warning");
+        assert_eq!(answer(Screen::Bypass, "Claude Code", folder, false, true), Ok(&["\u{1b}[B", "\r"][..]));
+        assert!(answer(Screen::Login, "Claude Code", folder, true, true).is_err());
     }
 
     /// The project MCP approval dialog, as Claude Code 2.1 draws it: one new server, then several.
@@ -294,8 +322,8 @@ mod tests {
     fn the_project_mcp_approval_is_never_answered() {
         let folder = Path::new("/w/app");
         let reason: Result<&[&str], String> = Err("Claude Code is waiting for approval of this project's MCP servers in /w/app; open the session to answer it".into());
-        assert_eq!(answer(Screen::McpApproval, folder, true, true), reason, "approving a server is the person's decision, even with trust and bypass");
-        assert_eq!(answer(Screen::McpApproval, folder, false, false), reason);
+        assert_eq!(answer(Screen::McpApproval, "Claude Code", folder, true, true), reason, "approving a server is the person's decision, even with trust and bypass");
+        assert_eq!(answer(Screen::McpApproval, "Claude Code", folder, false, false), reason);
     }
 
     #[test]
@@ -306,7 +334,7 @@ mod tests {
         assert_eq!(showing(with_path), Some(Screen::DocsServer));
         let folder = Path::new("/w/app");
         let reason: Result<&[&str], String> = Err("Claude Code is waiting for approval of this folder's docs server in [folder]; open the session to answer it".into());
-        assert_eq!(answer(Screen::DocsServer, folder, true, true), reason, "the docs choice is the person's, even with trust and bypass");
-        assert_eq!(answer(Screen::DocsServer, folder, false, false), reason);
+        assert_eq!(answer(Screen::DocsServer, "Claude Code", folder, true, true), reason, "the docs choice is the person's, even with trust and bypass");
+        assert_eq!(answer(Screen::DocsServer, "Claude Code", folder, false, false), reason);
     }
 }

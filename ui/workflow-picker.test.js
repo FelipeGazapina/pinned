@@ -496,6 +496,103 @@ test("Settings search finds Workflows by posthog, error and observability", () =
   for (const word of ["posthog", "error", "observability"]) assert.ok(workflows.terms.join(" ").split(" ").includes(word), word);
 });
 
+/** The Workflows page beside a project that runs on an Antigravity account. `late` gives the machine's
+ * accounts only once the page asks for them. */
+function antigravityProject({ late = false } = {}) {
+  const env = load({ linear: LINEAR });
+  const local = env.context.machines.get("local");
+  const accounts = [{ id: "claude", name: "Claude Code", provider: "claude" }, { id: "google", name: "Google", provider: "antigravity", models: [{ slug: "gemini-3.1-pro" }, { slug: "gemini-3.8-flash" }] }];
+  Object.assign(local, { accounts: late ? undefined : accounts, projects: [{ path: "/code/app", account: "google" }] });
+  const account = (id) => local.accounts?.find((a) => a.id === id);
+  Object.assign(env.context, {
+    active: { view: { cwd: "/code/app" } },
+    HARNESS: new Set(["claude", "antigravity"]),
+    DEFAULT_ACCOUNT: "claude",
+    machineName: () => "this Mac",
+    onlineMachines: () => ["local"],
+    accountsOf: async () => (local.accounts = accounts),
+    accountOf: (_machine, id) => account(id),
+    accountName: (_machine, id) => account(id)?.name ?? id,
+  });
+  return env;
+}
+
+test("a workflow of an Antigravity project offers its account's models in every model field and names Antigravity", async () => {
+  const env = antigravityProject();
+  const values = (html) => [...html.matchAll(/value="([^"]+)"/g)].map((m) => m[1]);
+  const offered = (list) => values(env.html().match(new RegExp(`<datalist id="${list}">(.*?)</datalist>`))[1]);
+  const modelField = (bind) => env.html().match(new RegExp(`<input data-bind="${bind}"[^>]*>`))[0];
+  const sends = (type, bind, value) => env.context.document.getElementById("settings-page").listeners[type].forEach((run) => run({ target: { id: "", dataset: { bind }, value } }));
+  const GEMINI = ["gemini-3.1-pro", "gemini-3.8-flash"];
+  const CLAUDE = ["opus", "sonnet", "haiku", "fable"];
+  await openPicker(env);
+  await env.click("linear-label");
+  const draft = () => env.state().view.draft;
+  assert.equal(draft().model, "", "a new workflow starts on the account's default, not on a Claude alias");
+  assert.equal(draft().graph.nodes[1].model, "");
+  assert.equal(env.context.who(draft()), "Antigravity");
+
+  env.context.__actions["graph-open-node"]({ dataset: { node: draft().graph.nodes[1].id } });
+  assert.deepEqual([offered("models"), offered("step-models")], [GEMINI, GEMINI]);
+  assert.match(modelField("graph.nodes.1.model"), /list="step-models" placeholder="Antigravity&#39;s default"/);
+  assert.match(env.html(), /<svg data-icon="antigravity"><\/svg><\/span><span class="text"><span class="app">Antigravity<\/span>/);
+
+  env.context.__actions["graph-open-session"]();
+  assert.match(modelField("model"), /placeholder="Antigravity's default"/);
+  draft().model = draft().graph.nodes[1].model = "gemini-3.1-pro";
+  sends("change", "account", "claude");
+  assert.deepEqual([draft().account, draft().model, draft().graph.nodes[1].model], ["claude", "", ""], "Claude has no such model");
+  assert.deepEqual(offered("models"), CLAUDE);
+  assert.match(modelField("model"), /placeholder="claude's default"/);
+  assert.equal(env.context.who(draft()), "Claude");
+
+  env.context.__actions["graph-open-node"]({ dataset: { node: draft().graph.nodes[1].id } });
+  assert.deepEqual(offered("step-models"), CLAUDE);
+  sends("input", "graph.nodes.1.account", "google");
+  assert.deepEqual(values(env.context.document.getElementById("step-models").innerHTML), GEMINI, "a step typed onto an account of its own");
+
+  const step = draft().graph.nodes[1];
+  const placed = (account, models) => {
+    [draft().model, step.model] = models;
+    sends("input", "graph.nodes.1.account", account);
+    sends("change", "graph.nodes.1.account", account);
+    return step.model;
+  };
+  assert.equal(placed("google", ["", "opus"]), "", "Antigravity has no such model");
+  assert.equal(placed("google", ["opus", "opus"]), "gemini-3.1-pro", "an empty model would be the workflow's, which Antigravity has not");
+  assert.match(modelField("graph.nodes.1.model"), /value="gemini-3.1-pro"/);
+  assert.equal(placed("google", ["opus", "gemini-3.8-flash"]), "gemini-3.8-flash");
+  assert.equal(placed("claude", ["opus", "gemini-3.8-flash"]), "");
+  assert.equal(placed("claude", ["", "claude-opus-5-5"]), "claude-opus-5-5", "Claude takes a model pinned does not list");
+  env.context.accountOf("local", "google").models = [];
+  assert.equal(placed("google", ["", "gemini-3.1-pro"]), "gemini-3.1-pro", "an account that never signed in does not say what it has");
+  assert.equal(placed("google", ["", "opus"]), "");
+});
+
+test("a new workflow gives up its Claude model once the machine's accounts show that Antigravity runs it", async () => {
+  const env = antigravityProject({ late: true });
+  await openPicker(env);
+  await env.click("linear-label");
+  env.context.document.getElementById("settings-page").listeners.change.forEach((run) => run({ target: { id: "", dataset: { bind: "fix" }, value: "auto" } }));
+  await new Promise((r) => setImmediate(r));
+  const { draft } = env.state().view;
+  assert.equal(draft.fix, "auto", "what was changed meanwhile stays");
+  assert.deepEqual([draft.model, draft.graph.nodes[1].model], ["", ""]);
+  assert.equal(env.context.who(draft), "Antigravity");
+});
+
+test("the Join panel names a trigger that has no name of its own by what it watches", async () => {
+  const env = load({ linear: LINEAR });
+  await openPicker(env);
+  await env.click("linear-label");
+  const { draft } = env.state().view;
+  draft.graph.nodes[0].name = "";
+  draft.graph.nodes.push({ id: "j1", name: "Join", position: [230, 75], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 });
+  draft.graph.edges.push({ from: draft.graph.nodes[0].id, port: "out", to: "j1" });
+  env.context.__actions["graph-open-node"]({ dataset: { node: "j1" } });
+  assert.match(env.html(), /<ul class="join-trigger-list"><li><button [^>]*>Issue gets a label<\/button>/);
+});
+
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 const plain = (value) => JSON.parse(JSON.stringify(value));
 

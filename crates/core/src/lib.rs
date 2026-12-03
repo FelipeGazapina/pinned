@@ -2,6 +2,7 @@ pub mod account;
 pub mod account_copy;
 pub mod accounts;
 pub mod agent;
+pub mod antigravity;
 pub mod auto_archive;
 pub mod board;
 pub mod boot;

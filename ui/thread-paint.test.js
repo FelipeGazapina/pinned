@@ -549,7 +549,7 @@ test("a compacting tab shows Compacting… on its live turn with no /compact pro
   tab.thread.pending = [{ id: "pending:1", text: "keep going", at: Date.now(), state: "sending", sent: true }];
   sandbox.renderThread();
   const row = blocks(threadView.innerHTML, '<section class="pending-turn"')[0] ?? "";
-  assert.match(textOf(row), /keep going\s*Queued · claude is busy/, "a message sent meanwhile waits in the queue");
+  assert.match(textOf(row), /keep going\s*Queued · the agent is busy/, "a message sent meanwhile waits in the queue");
 
   tab.view.compacting = false;
   sandbox.renderThread();
@@ -1125,7 +1125,7 @@ test("a sent message the transcript has not written yet is drawn after the turns
   tab.thread.pending = [{ id: "pending:1", text: "rename the helper", at: Date.now(), state: "sending", sent: true }];
   sandbox.renderThread();
   const row = () => blocks(threadView.innerHTML, '<section class="pending-turn"')[0] ?? "";
-  assert.match(textOf(row()), /rename the helper\s*Queued · claude is busy/, "the tab is working");
+  assert.match(textOf(row()), /rename the helper\s*Queued · the agent is busy/, "the tab is working");
   assert.ok(threadView.innerHTML.indexOf('<section class="turn"') < threadView.innerHTML.indexOf('<section class="pending-turn"'), "after the turns");
   s.append({ item: { kind: "user", at: "t1", text: "rename the helper" } });
   await poll(tab, net);

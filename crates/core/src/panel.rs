@@ -1031,25 +1031,25 @@ pub const GUIDE_SCHEMA: &str = r#"{"type":"object","required":["stops"],"propert
 /// The stops of what `claude -p --output-format json --json-schema` printed: its structured output,
 /// or its result text when that is the JSON.
 pub fn guide_stops(out: &str) -> Result<Value, String> {
-    let printed: Value = serde_json::from_str(out.trim()).map_err(|e| format!("claude sent a bad answer: {e}"))?;
+    let printed: Value = serde_json::from_str(out.trim()).map_err(|e| format!("the answer did not read: {e}"))?;
     if printed["is_error"].as_bool() == Some(true) {
-        return Err(printed["result"].as_str().unwrap_or("claude couldn't write the guide").to_owned());
+        return Err(printed["result"].as_str().unwrap_or("the guide could not be written").to_owned());
     }
     let found = if printed["structured_output"].is_object() {
         printed["structured_output"].clone()
     } else {
         let text = printed["result"].as_str().unwrap_or("");
         let text = text.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```");
-        serde_json::from_str(text.trim()).map_err(|e| format!("claude's guide isn't JSON: {e}"))?
+        serde_json::from_str(text.trim()).map_err(|e| format!("the guide isn't JSON: {e}"))?
     };
-    found["stops"].as_array().ok_or("claude's guide has no stops")?;
+    found["stops"].as_array().ok_or("the guide has no stops")?;
     Ok(found["stops"].clone())
 }
 
 /// The review guide kept for `pr` and the run writing one, as `{guide, run}`. With `write`, a
-/// headless claude starts writing a new one in the tab's folder from the pull request's diff, and
+/// headless run starts writing a new one in the tab's folder from the pull request's diff, and
 /// the answer comes back with `run` set until it is done.
-pub fn guide(cwd: &Path, pr: &str, write: bool, store: &Path, claude: &Path, headless: &crate::machine::Headless<'_>, path: Option<&str>) -> Result<Value, String> {
+pub fn guide(cwd: &Path, pr: &str, write: bool, store: &Path, headless: &crate::machine::Headless, path: Option<&str>) -> Result<Value, String> {
     check_url(pr)?;
     let file = store.join(format!("{}.json", &hash(pr.as_bytes())[..16]));
     let mut kept: Value = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({ "guide": null, "run": null }));
@@ -1068,19 +1068,10 @@ pub fn guide(cwd: &Path, pr: &str, write: bool, store: &Path, claude: &Path, hea
     std::fs::create_dir_all(store).map_err(|e| e.to_string())?;
     std::fs::write(&file, kept.to_string()).map_err(|e| e.to_string())?;
     let prompt = guide_prompt(&view, &diff);
-    let mut command = crate::process::command(claude);
-    command
-        .args(["-p", "--output-format", "json", "--json-schema", GUIDE_SCHEMA, "--allowedTools", "Read,Grep,Glob"])
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    headless.child_env().apply(&mut command);
-    if let Some(path) = path {
-        command.env("PATH", path);
-    }
-    let mut child = command.spawn().map_err(|e| format!("could not start claude: {e}"))?;
-    let mut stdin = child.stdin.take().ok_or("claude took no input")?;
+    let name = headless.cli.name();
+    let args = ["--output-format", "json", "--json-schema", GUIDE_SCHEMA, "--allowedTools", "Read,Grep,Glob"];
+    let mut child = headless.command(cwd, path, &args).stdin(Stdio::piped()).spawn().map_err(|e| format!("could not start {name}: {e}"))?;
+    let mut stdin = child.stdin.take().expect("piped");
     let (running, before) = (kept.clone(), kept["guide"].clone());
     std::thread::spawn(move || {
         let _ = stdin.write_all(prompt.as_bytes());
@@ -1092,7 +1083,7 @@ pub fn guide(cwd: &Path, pr: &str, write: bool, store: &Path, claude: &Path, hea
         };
         let next = match done {
             Ok(stops) => json!({ "guide": { "headSha": head, "generatedAt": chrono::Utc::now().to_rfc3339(), "stops": stops }, "run": null }),
-            Err(detail) => json!({ "guide": before, "run": { "state": "failed", "headSha": head, "detail": if detail.is_empty() { "claude couldn't write the guide".into() } else { detail } } }),
+            Err(detail) => json!({ "guide": before, "run": { "state": "failed", "headSha": head, "detail": if detail.is_empty() { format!("{name} couldn't write the guide") } else { detail } } }),
         };
         let _ = std::fs::write(&file, next.to_string());
     });

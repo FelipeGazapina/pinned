@@ -16,7 +16,7 @@ pub fn resume_args(provider: Provider, session: &str) -> Vec<String> {
 
 pub(crate) fn driver(provider: Provider) -> &'static Driver {
     match provider {
-        Provider::Claude => &CLAUDE,
+        Provider::Claude | Provider::Antigravity => &CLAUDE,
         Provider::Codex => &CODEX,
         Provider::Cursor => &CURSOR,
     }
