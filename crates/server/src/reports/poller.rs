@@ -9,6 +9,7 @@ use super::github::{Comment, Error, Github, Release, Tracked};
 use super::hub::Config;
 use crate::db::Db;
 use crate::hub::Hub;
+use pinned_core::github::TRUSTED_ASSOCIATIONS as ANSWERERS;
 use pinned_core::reports::ReportState;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -26,8 +27,6 @@ const MARGIN_SECS: i64 = 120;
 const PER_PAGE: usize = 100;
 /// Most pages of search results one poll reads.
 const MAX_PAGES: u32 = 10;
-/// Who, when they comment, answers a report: the people who run the repository.
-const ANSWERERS: [&str; 3] = ["OWNER", "MEMBER", "COLLABORATOR"];
 const FIXED_IN: &str = "fixed-in:";
 /// Longest version kept, in characters.
 const VERSION_CHARS: usize = 32;

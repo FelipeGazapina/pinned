@@ -388,6 +388,23 @@ pub async fn release(hub: &Arc<Hub>, team: &Arc<Account>, workflow: &str, subjec
     }
 }
 
+/// Drops a granted event whose PR closed or moved to a newer commit while it waited: frees its
+/// reserved place and counts it as skipped (`SkipReason::StartFailed`), as `queue` counts other
+/// waiting events that start no run.
+pub async fn drop_granted(hub: &Arc<Hub>, team: &Arc<Account>, workflow: &str, subject: &Subject) -> Result<(), String> {
+    release(hub, team, workflow, subject).await?;
+    db::count_skipped(&hub.db, team.id, workflow, SkipReason::StartFailed, 1).await
+}
+
+/// Reads granted event `id` without claiming it.
+pub async fn peek(hub: &Arc<Hub>, team: &Arc<Account>, id: i64) -> Result<Option<Event>, String> {
+    let Some(start) = db::peek_granted(&hub.db, team.id, id).await? else { return Ok(None) };
+    Ok(match serde_json::from_value(start) {
+        Ok(Stored::Event { event, replies, earlier, .. }) => Some(with_replies(event, &replies, earlier)),
+        _ => None,
+    })
+}
+
 /// The team's poller claims granted event `id` (`db::grant`) right before it runs it from the
 /// start with its place already held: only the claim that deleted the row gets the event, so of
 /// two hubs exactly one runs it. A hub that stops before the claim leaves the row granted, and the
