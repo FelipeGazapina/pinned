@@ -10,12 +10,12 @@ const line = (start, of = src) => {
   assert.ok(from >= 0, `missing ${start}`);
   return of.slice(from, of.indexOf("\n", from));
 };
-const decl = (start) => {
-  const from = src.indexOf(start);
+const decl = (start, text = src) => {
+  const from = text.indexOf(start);
   assert.ok(from >= 0, `missing ${start}`);
-  const close = src.slice(from).search(/\n\};?\n/);
+  const close = text.slice(from).search(/\n\};?\n/);
   assert.ok(close > 0, `missing the end of ${start}`);
-  return src.slice(from, from + close + 2);
+  return text.slice(from, from + close + 2);
 };
 
 /** The picker's HTML for `models`, carried by the account as `list_accounts` sends it. */
@@ -35,7 +35,7 @@ function pickerHtml(models) {
   };
   vm.createContext(context);
   vm.runInContext(
-    `${line("const accountIcon", main)}\n${line("const modelsForAccount")}\n${decl("function modelAccounts")}\n${decl("const providerLabel")}\n${decl("function renderModels")}\nglobalThis.renderModels = renderModels;`,
+    `${line("const accountIcon", main)}\n${line("const accountOf", main)}\n${line("const HARNESS", main)}\n${decl("const terminalOnly", main)}\n${line("const modelsForAccount")}\n${decl("function modelAccounts")}\n${decl("function pickBlocked")}\n${decl("const providerLabel")}\n${decl("function renderModels")}\nglobalThis.renderModels = renderModels;`,
     context,
   );
   context.renderModels({ machine: "book", view: { account: "go" } });

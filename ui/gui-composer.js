@@ -1613,14 +1613,28 @@ const modelOf = (tab) => {
   const name = modelName(tab);
   return modelsFor(tab).find((m) => m.name === name || m.slug === name || m.name === `Claude ${name}`) ?? null;
 };
-/** The signed-in accounts the model picker can run under: every one before the thread's first
- * prompt, and then those that can resume its conversation. */
+/** The accounts the model picker lists: the tab's own first, then every other signed-in account of
+ * the tab's machine whose provider is a harness. A pick of another provider in a thread with a
+ * conversation starts a new one (`startsOver`), so the list does not hide that provider. A sign-in
+ * or terminal-only tab lists its own alone. A machine with no accounts falls back to Claude Code. */
 function modelAccounts(tab) {
-  const targets = switchTargets(tab);
-  const accounts = (machines.get(tab.machine)?.accounts ?? []).filter((a) => a.id === tab.view.account || targets.includes(a));
+  const all = machines.get(tab.machine)?.accounts ?? [];
+  const own = all.filter((a) => a.id === tab.view.account);
+  const others = tab.view.program === "sign-in" || terminalOnly(tab) ? [] : all.filter((a) => a.id !== tab.view.account && a.signed_in && HARNESS.has(a.provider));
+  const accounts = [...own, ...others];
   if (!accounts.length) return [{ id: DEFAULT_ACCOUNT, name: "Claude Code", auth: "login", provider: "claude", provider_name: "Claude Code", signed_in: true }];
-  return accounts.sort((a, b) => Number(b.id === tab.view.account) - Number(a.id === tab.view.account));
+  return accounts;
 }
+/** Why the picker cannot run `account` on this tab, or null when it can. The Orchestrator's folder
+ * limits are proven on Claude Code alone, so its tab keeps to the provider it runs on. */
+function pickBlocked(tab, account) {
+  const provider = accountOf(tab.machine, tab.view.account)?.provider ?? "claude";
+  if (tab.view.orchestrator_global && account.provider !== provider) return "The Orchestrator runs only on Claude Code. Antigravity can read files without asking, so the Orchestrator's folder limits would not hold there.";
+  return null;
+}
+/** Whether a pick of `account` leaves the thread's conversation for a new one: another provider cannot
+ * resume it. */
+const startsOver = (tab, account) => !!tab.view.session && account.provider !== (accountOf(tab.machine, tab.view.account)?.provider ?? "claude");
 const providerLabel = (account) => {
   if (account.auth === "opencode-go") return "OpenCode Go";
   const provider = account.provider === "antigravity" ? "Antigravity" : "Claude";
@@ -1702,7 +1716,10 @@ function openModels(anchor) {
   Object.assign(modelPicker, { provider: current?.id ?? "favorites", search: "", highlight: 0, legacy: !!modelOf(tab)?.legacy });
   composerMenu.dataset.kind = "models";
   const providers = accounts.map((a) => {
-    return `<button type="button" data-provider="${esc(a.id)}" title="${esc(`${a.name} · ${a.provider_name}`)}" aria-label="${esc(`${a.name}, ${a.provider_name}`)}">${icon(accountIcon(a))}</button>`;
+    // A blocked account stays in the rail, dimmed: aria-disabled keeps it focusable and tappable.
+    const blocked = pickBlocked(tab, a);
+    const name = `${a.name}, ${a.provider_name}`;
+    return `<button type="button" data-provider="${esc(a.id)}"${blocked ? ` aria-disabled="true"` : ""} title="${esc(blocked ?? `${a.name} · ${a.provider_name}`)}" aria-label="${esc(blocked ? `${name}. ${blocked}` : name)}">${icon(accountIcon(a))}</button>`;
   }).join("");
   composerMenu.innerHTML = `<nav class="providers" aria-label="Providers"><button type="button" data-provider="favorites" title="Favorites" aria-label="Favorites">${icon("star")}</button><span class="rule"></span>${providers}</nav>
     <div class="pane"><input class="search" placeholder="Search models..." autocomplete="off" spellcheck="false"><div class="list" role="listbox"></div></div>`;
@@ -1762,6 +1779,13 @@ function renderModels(tab) {
   for (const b of composerMenu.querySelectorAll("[data-provider]")) b.setAttribute("aria-pressed", b.dataset.provider === provider);
   const current = modelOf(tab);
   const selected = accounts.find((a) => a.id === provider) ?? accounts.find((a) => a.id === tab.view.account) ?? accounts[0];
+  const open = accounts.filter((a) => !pickBlocked(tab, a));
+  const list = composerMenu.querySelector(".list");
+  const reason = !search && accounts.find((a) => a.id === provider) && pickBlocked(tab, selected);
+  if (reason) {
+    list.innerHTML = `<p class="none">${esc(reason)}</p>`;
+    return;
+  }
   const models = modelsForAccount(selected);
   const row = (m, account) => {
     const checked = account.id === tab.view.account && !!current && (m.slug === current.slug || m.name === current.name);
@@ -1773,7 +1797,7 @@ function renderModels(tab) {
   // A model id can exist under two providers or auths. Prefer the tab's own account for repetition.
   const grouped = () => {
     const found = new Map();
-    for (const account of accounts) for (const model of modelsForAccount(account)) {
+    for (const account of open) for (const model of modelsForAccount(account)) {
       const key = `${account.provider}:${account.auth}:${model.slug}`;
       if (!found.has(key) || account.id === tab.view.account) found.set(key, { model, account });
     }
@@ -1793,7 +1817,6 @@ function renderModels(tab) {
     if (old.length) rows.push(`<div class="model legacy" data-row="legacy" role="option" aria-expanded="${legacy}"><div class="text"><div class="name">Legacy models</div><div class="sub"><span>${old.length} models</span></div></div>${icon("chevron-right", "chev")}</div>`);
     if (legacy) rows.push(...old.map((m) => row(m, selected)));
   }
-  const list = composerMenu.querySelector(".list");
   list.innerHTML = rows.join("") || `<p class="none">${provider === "favorites" && !search ? "Star a model to keep it here." : "No models found"}</p>`;
   const lit = list.querySelectorAll("[data-row]")[Math.min(highlight, list.querySelectorAll("[data-row]").length - 1)];
   lit?.classList.add("highlight");

@@ -140,10 +140,14 @@ async function pickLinkedModel(tab, link) {
   const provider = link.provider === "claudeagent" ? "claude" : link.provider;
   const account = modelAccounts(tab).find((a) => a.provider === provider && a.auth !== "opencode-go");
   if (!account) return [`The link asks for ${link.provider}; this thread runs ${agentOf(tab)}.`];
+  const blocked = pickBlocked(tab, account);
+  if (blocked) return [blocked];
   const pick = link.model ? linkedModel(link.model, modelsForAccount(account)) : null;
   const here = account.id === tab.view.account;
   if (here && pick?.menu) untilClaudeStarts(tab).then((up) => up && pickModel(tab, pick, account));
   else if (pick) await pickModel(tab, pick, account);
+  // Without a model, a link can't start a conversation on another provider: switch_account would refuse it.
+  else if (startsOver(tab, account)) return [`The link asks for ${link.provider}; this thread runs ${agentOf(tab)}.`];
   else if (!here) await switchAccount(tab, account.id);
   return link.model && !pick ? [`The model ${link.model} isn't one ${account.provider_name} offers here, so your default stands in.`] : [];
 }
