@@ -62,6 +62,13 @@ impl Default for RefusedSpan {
     }
 }
 
+/// HTTP base URL and machine bearer token for streaming binary transfers to the hub.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubHttp {
+    pub base_url: String,
+    pub machine_token: String,
+}
+
 pub struct Link {
     shared: Arc<Shared>,
     stop: StopOnDrop,
@@ -268,6 +275,10 @@ pub fn spawn_with(creds: Credentials, machine: Arc<Machine>, version: &str, loca
     }));
     let calling = shared.clone();
     machine.set_hub(Arc::new(move |call| calling.call(call)));
+    machine.set_hub_http(Some(HubHttp {
+        base_url: creds.hub.trim().trim_end_matches('/').to_owned(),
+        machine_token: creds.machine_token.clone(),
+    }));
     let events = shared.clone();
     let listener = machine.subscribe(Box::new(move |event| {
         events.send(&MachineFrame::Event { event: event.clone() });
@@ -872,6 +883,7 @@ async fn run(shared: Arc<Shared>, creds: Credentials, machine: Arc<Machine>, ver
             _ = stopped.changed() => break,
         }
     }
+    machine.set_hub_http(None);
     machine.unsubscribe(listener);
 }
 

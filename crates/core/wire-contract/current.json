@@ -10,6 +10,8 @@
     "POST /api/pair",
     "POST /api/dictation/feedback",
     "GET /api/version",
+    "PUT /api/bunny/object",
+    "GET /api/bunny/object",
     "GET /ws/client",
     "GET /ws/machine",
     "GET /install.sh",
@@ -8040,6 +8042,109 @@
                 ]
               },
               {
+                "description": "`bunny::Zone`, once Bunny Edge Storage verified the access key: connects or updates a Storage Zone.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "connect_bunny"
+                  },
+                  "zone": {
+                    "type": "string"
+                  },
+                  "region": {
+                    "$ref": "#/$defs/BunnyRegion"
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "pull_url": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "zone",
+                  "region",
+                  "key"
+                ]
+              },
+              {
+                "description": "`Vec<bunny::Zone>`: updates a connected Bunny Storage Zone's Pull Zone URL and/or makes it default.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "update_bunny"
+                  },
+                  "zone": {
+                    "type": "string"
+                  },
+                  "pull_url": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "make_default": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "zone",
+                  "make_default"
+                ]
+              },
+              {
+                "description": "Forgets the Bunny Storage Zone `zone` and its access key. Succeeds when already gone.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "disconnect_bunny"
+                  },
+                  "zone": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "zone"
+                ]
+              },
+              {
+                "description": "From a machine only: what a Bunny Storage tool of the session in `tab` (or delegated `task`) asks.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "bunny"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "task": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ask": {
+                    "$ref": "#/$defs/BunnyAsk"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab",
+                  "ask"
+                ]
+              },
+              {
                 "description": "A member's call about a team, which the hub runs on the team's account after it checks\nthe membership. `team` is the team's id; `List`, `Create` and `Join` leave it out. From a\nmachine, only a box of the team sends it, with `AskPeople` and no `team`.\n\n`{\"cmd\":\"team\",\"team\":\"6f1c…\",\"op\":{\"op\":\"members\"}}`, `{\"cmd\":\"team\",\"op\":{\"op\":\"create\",\"name\":\"Acme\"}}`",
                 "type": "object",
                 "properties": {
@@ -9559,6 +9664,34 @@
                 ]
               },
               {
+                "description": "Configures Bunny Edge Storage access for the run's session: a Storage Zone (empty uses\nthe default connected zone), an optional directory prefix jail, and an access mode.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "bunny-storage"
+                  },
+                  "zone": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "prefix": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "mode": {
+                    "$ref": "#/$defs/BunnyAccessMode",
+                    "default": "read_write"
+                  }
+                },
+                "required": [
+                  "type",
+                  "zone",
+                  "prefix",
+                  "mode"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -10061,6 +10194,16 @@
               "account",
               "worktree",
               "instructions"
+            ]
+          },
+          "BunnyAccessMode": {
+            "description": "What a workflow or session may do against a Bunny Storage Zone.",
+            "type": "string",
+            "enum": [
+              "read_write",
+              "full",
+              "read_only",
+              "off"
             ]
           },
           "Edge": {
@@ -13002,6 +13145,92 @@
                   "function",
                   "errors",
                   "limit"
+                ]
+              }
+            ]
+          },
+          "BunnyRegion": {
+            "description": "A Bunny Edge Storage primary region, matching Bunny's regional storage hostnames.",
+            "type": "string",
+            "enum": [
+              "de",
+              "uk",
+              "ny",
+              "la",
+              "sg",
+              "se",
+              "br",
+              "jh",
+              "syd"
+            ]
+          },
+          "BunnyAsk": {
+            "description": "Control-plane requests sent over the hub WebSocket (`HubCall::Bunny`).",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "offer"
+                  }
+                },
+                "required": [
+                  "op"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "list"
+                  },
+                  "zone": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "prefix": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "limit": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "uint32",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "op"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "delete"
+                  },
+                  "zone": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "remote_path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op",
+                  "remote_path"
                 ]
               }
             ]
@@ -22602,6 +22831,108 @@
                 ]
               },
               {
+                "description": "`bunny::Zone`, once Bunny Edge Storage verified the access key: connects or updates a Storage Zone.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "connect_bunny"
+                  },
+                  "zone": {
+                    "type": "string"
+                  },
+                  "region": {
+                    "$ref": "#/$defs/BunnyRegion"
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "pull_url": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "zone",
+                  "region",
+                  "key"
+                ]
+              },
+              {
+                "description": "`Vec<bunny::Zone>`: updates a connected Bunny Storage Zone's Pull Zone URL and/or makes it default.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "update_bunny"
+                  },
+                  "zone": {
+                    "type": "string"
+                  },
+                  "pull_url": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "make_default": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "zone"
+                ]
+              },
+              {
+                "description": "Forgets the Bunny Storage Zone `zone` and its access key. Succeeds when already gone.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "disconnect_bunny"
+                  },
+                  "zone": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "zone"
+                ]
+              },
+              {
+                "description": "From a machine only: what a Bunny Storage tool of the session in `tab` (or delegated `task`) asks.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "bunny"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "task": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ask": {
+                    "$ref": "#/$defs/BunnyAsk"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab",
+                  "ask"
+                ]
+              },
+              {
                 "description": "A member's call about a team, which the hub runs on the team's account after it checks\nthe membership. `team` is the team's id; `List`, `Create` and `Join` leave it out. From a\nmachine, only a box of the team sends it, with `AskPeople` and no `team`.\n\n`{\"cmd\":\"team\",\"team\":\"6f1c…\",\"op\":{\"op\":\"members\"}}`, `{\"cmd\":\"team\",\"op\":{\"op\":\"create\",\"name\":\"Acme\"}}`",
                 "type": "object",
                 "properties": {
@@ -24061,6 +24392,31 @@
                 ]
               },
               {
+                "description": "Configures Bunny Edge Storage access for the run's session: a Storage Zone (empty uses\nthe default connected zone), an optional directory prefix jail, and an access mode.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "bunny-storage"
+                  },
+                  "zone": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "prefix": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "mode": {
+                    "$ref": "#/$defs/BunnyAccessMode",
+                    "default": "read_write"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -24541,6 +24897,16 @@
                 "default": ""
               }
             }
+          },
+          "BunnyAccessMode": {
+            "description": "What a workflow or session may do against a Bunny Storage Zone.",
+            "type": "string",
+            "enum": [
+              "read_write",
+              "full",
+              "read_only",
+              "off"
+            ]
           },
           "Edge": {
             "type": "object",
@@ -27338,6 +27704,92 @@
                 },
                 "required": [
                   "op"
+                ]
+              }
+            ]
+          },
+          "BunnyRegion": {
+            "description": "A Bunny Edge Storage primary region, matching Bunny's regional storage hostnames.",
+            "type": "string",
+            "enum": [
+              "de",
+              "uk",
+              "ny",
+              "la",
+              "sg",
+              "se",
+              "br",
+              "jh",
+              "syd"
+            ]
+          },
+          "BunnyAsk": {
+            "description": "Control-plane requests sent over the hub WebSocket (`HubCall::Bunny`).",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "offer"
+                  }
+                },
+                "required": [
+                  "op"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "list"
+                  },
+                  "zone": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "prefix": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "limit": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "uint32",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "op"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "delete"
+                  },
+                  "zone": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "remote_path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op",
+                  "remote_path"
                 ]
               }
             ]
@@ -33188,6 +33640,109 @@
                 ]
               },
               {
+                "description": "`bunny::Zone`, once Bunny Edge Storage verified the access key: connects or updates a Storage Zone.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "connect_bunny"
+                  },
+                  "zone": {
+                    "type": "string"
+                  },
+                  "region": {
+                    "$ref": "#/$defs/BunnyRegion"
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "pull_url": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "zone",
+                  "region",
+                  "key"
+                ]
+              },
+              {
+                "description": "`Vec<bunny::Zone>`: updates a connected Bunny Storage Zone's Pull Zone URL and/or makes it default.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "update_bunny"
+                  },
+                  "zone": {
+                    "type": "string"
+                  },
+                  "pull_url": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "make_default": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "zone",
+                  "make_default"
+                ]
+              },
+              {
+                "description": "Forgets the Bunny Storage Zone `zone` and its access key. Succeeds when already gone.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "disconnect_bunny"
+                  },
+                  "zone": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "zone"
+                ]
+              },
+              {
+                "description": "From a machine only: what a Bunny Storage tool of the session in `tab` (or delegated `task`) asks.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "bunny"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "task": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ask": {
+                    "$ref": "#/$defs/BunnyAsk"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab",
+                  "ask"
+                ]
+              },
+              {
                 "description": "A member's call about a team, which the hub runs on the team's account after it checks\nthe membership. `team` is the team's id; `List`, `Create` and `Join` leave it out. From a\nmachine, only a box of the team sends it, with `AskPeople` and no `team`.\n\n`{\"cmd\":\"team\",\"team\":\"6f1c…\",\"op\":{\"op\":\"members\"}}`, `{\"cmd\":\"team\",\"op\":{\"op\":\"create\",\"name\":\"Acme\"}}`",
                 "type": "object",
                 "properties": {
@@ -34716,6 +35271,34 @@
                 ]
               },
               {
+                "description": "Configures Bunny Edge Storage access for the run's session: a Storage Zone (empty uses\nthe default connected zone), an optional directory prefix jail, and an access mode.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "bunny-storage"
+                  },
+                  "zone": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "prefix": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "mode": {
+                    "$ref": "#/$defs/BunnyAccessMode",
+                    "default": "read_write"
+                  }
+                },
+                "required": [
+                  "type",
+                  "zone",
+                  "prefix",
+                  "mode"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -35218,6 +35801,16 @@
               "account",
               "worktree",
               "instructions"
+            ]
+          },
+          "BunnyAccessMode": {
+            "description": "What a workflow or session may do against a Bunny Storage Zone.",
+            "type": "string",
+            "enum": [
+              "read_write",
+              "full",
+              "read_only",
+              "off"
             ]
           },
           "Edge": {
@@ -38874,6 +39467,92 @@
                   "function",
                   "errors",
                   "limit"
+                ]
+              }
+            ]
+          },
+          "BunnyRegion": {
+            "description": "A Bunny Edge Storage primary region, matching Bunny's regional storage hostnames.",
+            "type": "string",
+            "enum": [
+              "de",
+              "uk",
+              "ny",
+              "la",
+              "sg",
+              "se",
+              "br",
+              "jh",
+              "syd"
+            ]
+          },
+          "BunnyAsk": {
+            "description": "Control-plane requests sent over the hub WebSocket (`HubCall::Bunny`).",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "offer"
+                  }
+                },
+                "required": [
+                  "op"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "list"
+                  },
+                  "zone": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "prefix": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "limit": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "uint32",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "op"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "delete"
+                  },
+                  "zone": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "remote_path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op",
+                  "remote_path"
                 ]
               }
             ]
@@ -44602,6 +45281,108 @@
                 ]
               },
               {
+                "description": "`bunny::Zone`, once Bunny Edge Storage verified the access key: connects or updates a Storage Zone.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "connect_bunny"
+                  },
+                  "zone": {
+                    "type": "string"
+                  },
+                  "region": {
+                    "$ref": "#/$defs/BunnyRegion"
+                  },
+                  "key": {
+                    "type": "string"
+                  },
+                  "pull_url": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "zone",
+                  "region",
+                  "key"
+                ]
+              },
+              {
+                "description": "`Vec<bunny::Zone>`: updates a connected Bunny Storage Zone's Pull Zone URL and/or makes it default.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "update_bunny"
+                  },
+                  "zone": {
+                    "type": "string"
+                  },
+                  "pull_url": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "make_default": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "zone"
+                ]
+              },
+              {
+                "description": "Forgets the Bunny Storage Zone `zone` and its access key. Succeeds when already gone.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "disconnect_bunny"
+                  },
+                  "zone": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "zone"
+                ]
+              },
+              {
+                "description": "From a machine only: what a Bunny Storage tool of the session in `tab` (or delegated `task`) asks.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "bunny"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "task": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ask": {
+                    "$ref": "#/$defs/BunnyAsk"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab",
+                  "ask"
+                ]
+              },
+              {
                 "description": "A member's call about a team, which the hub runs on the team's account after it checks\nthe membership. `team` is the team's id; `List`, `Create` and `Join` leave it out. From a\nmachine, only a box of the team sends it, with `AskPeople` and no `team`.\n\n`{\"cmd\":\"team\",\"team\":\"6f1c…\",\"op\":{\"op\":\"members\"}}`, `{\"cmd\":\"team\",\"op\":{\"op\":\"create\",\"name\":\"Acme\"}}`",
                 "type": "object",
                 "properties": {
@@ -46070,6 +46851,31 @@
                 ]
               },
               {
+                "description": "Configures Bunny Edge Storage access for the run's session: a Storage Zone (empty uses\nthe default connected zone), an optional directory prefix jail, and an access mode.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "bunny-storage"
+                  },
+                  "zone": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "prefix": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "mode": {
+                    "$ref": "#/$defs/BunnyAccessMode",
+                    "default": "read_write"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -46550,6 +47356,16 @@
                 "default": ""
               }
             }
+          },
+          "BunnyAccessMode": {
+            "description": "What a workflow or session may do against a Bunny Storage Zone.",
+            "type": "string",
+            "enum": [
+              "read_write",
+              "full",
+              "read_only",
+              "off"
+            ]
           },
           "Edge": {
             "type": "object",
@@ -50054,6 +50870,92 @@
               }
             ]
           },
+          "BunnyRegion": {
+            "description": "A Bunny Edge Storage primary region, matching Bunny's regional storage hostnames.",
+            "type": "string",
+            "enum": [
+              "de",
+              "uk",
+              "ny",
+              "la",
+              "sg",
+              "se",
+              "br",
+              "jh",
+              "syd"
+            ]
+          },
+          "BunnyAsk": {
+            "description": "Control-plane requests sent over the hub WebSocket (`HubCall::Bunny`).",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "offer"
+                  }
+                },
+                "required": [
+                  "op"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "list"
+                  },
+                  "zone": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "prefix": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "limit": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "uint32",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "op"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "delete"
+                  },
+                  "zone": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "remote_path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op",
+                  "remote_path"
+                ]
+              }
+            ]
+          },
           "TeamOp": {
             "description": "What a member asks about a team, inside `HubCall::Team`. Every op but `List`, `Create` and\n`Join` names the team in `HubCall::Team::team`.\n\n`{\"op\":\"create\",\"name\":\"Acme\"}`, `{\"op\":\"answer_call\",\"id\":\"…\",\"answer\":{\"kind\":{\"kind\":\"choice\"},\"choice\":\"red\"}}`,\n`{\"op\":\"hub\",\"call\":{\"cmd\":\"get_settings\"}}`, `{\"op\":\"ask_people\",\"situation\":\"in_doubt\",\"question\":\"Which color?\",\"choices\":[\"red\",\"blue\"]}`",
             "oneOf": [
@@ -52993,6 +53895,98 @@
         }
       }
     },
+    "BunnyZone": {
+      "send": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "BunnyZone",
+        "description": "One connected Bunny Storage Zone, as Settings shows it. Never holds the access key.",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "region": {
+            "$ref": "#/$defs/BunnyRegion"
+          },
+          "pull_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key_hint": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "region",
+          "key_hint"
+        ],
+        "$defs": {
+          "BunnyRegion": {
+            "description": "A Bunny Edge Storage primary region, matching Bunny's regional storage hostnames.",
+            "type": "string",
+            "enum": [
+              "de",
+              "uk",
+              "ny",
+              "la",
+              "sg",
+              "se",
+              "br",
+              "jh",
+              "syd"
+            ]
+          }
+        }
+      },
+      "accept": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "BunnyZone",
+        "description": "One connected Bunny Storage Zone, as Settings shows it. Never holds the access key.",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "region": {
+            "$ref": "#/$defs/BunnyRegion"
+          },
+          "pull_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key_hint": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "region",
+          "key_hint"
+        ],
+        "$defs": {
+          "BunnyRegion": {
+            "description": "A Bunny Edge Storage primary region, matching Bunny's regional storage hostnames.",
+            "type": "string",
+            "enum": [
+              "de",
+              "uk",
+              "ny",
+              "la",
+              "sg",
+              "se",
+              "br",
+              "jh",
+              "syd"
+            ]
+          }
+        }
+      }
+    },
     "ClassifyAnswer": {
       "send": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -54515,6 +55509,34 @@
                 ]
               },
               {
+                "description": "Configures Bunny Edge Storage access for the run's session: a Storage Zone (empty uses\nthe default connected zone), an optional directory prefix jail, and an access mode.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "bunny-storage"
+                  },
+                  "zone": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "prefix": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "mode": {
+                    "$ref": "#/$defs/BunnyAccessMode",
+                    "default": "read_write"
+                  }
+                },
+                "required": [
+                  "type",
+                  "zone",
+                  "prefix",
+                  "mode"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -55017,6 +56039,16 @@
               "account",
               "worktree",
               "instructions"
+            ]
+          },
+          "BunnyAccessMode": {
+            "description": "What a workflow or session may do against a Bunny Storage Zone.",
+            "type": "string",
+            "enum": [
+              "read_write",
+              "full",
+              "read_only",
+              "off"
             ]
           },
           "Edge": {
@@ -56111,6 +57143,31 @@
                 ]
               },
               {
+                "description": "Configures Bunny Edge Storage access for the run's session: a Storage Zone (empty uses\nthe default connected zone), an optional directory prefix jail, and an access mode.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "bunny-storage"
+                  },
+                  "zone": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "prefix": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "mode": {
+                    "$ref": "#/$defs/BunnyAccessMode",
+                    "default": "read_write"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -56591,6 +57648,16 @@
                 "default": ""
               }
             }
+          },
+          "BunnyAccessMode": {
+            "description": "What a workflow or session may do against a Bunny Storage Zone.",
+            "type": "string",
+            "enum": [
+              "read_write",
+              "full",
+              "read_only",
+              "off"
+            ]
           },
           "Edge": {
             "type": "object",
@@ -63506,6 +64573,13 @@
               "$ref": "#/$defs/ConvexConnection"
             }
           },
+          "bunny": {
+            "description": "Connected Bunny Edge Storage zones, the default first, each with its key's last characters only.",
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/BunnyZone"
+            }
+          },
           "ideas": {
             "description": "The account's ideas. Only the hub fills it, from its own table, when it pushes or answers settings.",
             "type": "array",
@@ -64835,6 +65909,34 @@
                 ]
               },
               {
+                "description": "Configures Bunny Edge Storage access for the run's session: a Storage Zone (empty uses\nthe default connected zone), an optional directory prefix jail, and an access mode.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "bunny-storage"
+                  },
+                  "zone": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "prefix": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "mode": {
+                    "$ref": "#/$defs/BunnyAccessMode",
+                    "default": "read_write"
+                  }
+                },
+                "required": [
+                  "type",
+                  "zone",
+                  "prefix",
+                  "mode"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -65339,6 +66441,16 @@
               "instructions"
             ]
           },
+          "BunnyAccessMode": {
+            "description": "What a workflow or session may do against a Bunny Storage Zone.",
+            "type": "string",
+            "enum": [
+              "read_write",
+              "full",
+              "read_only",
+              "off"
+            ]
+          },
           "Edge": {
             "type": "object",
             "properties": {
@@ -65582,6 +66694,47 @@
               "dev",
               "prod",
               "preview"
+            ]
+          },
+          "BunnyZone": {
+            "description": "One connected Bunny Storage Zone, as Settings shows it. Never holds the access key.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "region": {
+                "$ref": "#/$defs/BunnyRegion"
+              },
+              "pull_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "key_hint": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "region",
+              "key_hint"
+            ]
+          },
+          "BunnyRegion": {
+            "description": "A Bunny Edge Storage primary region, matching Bunny's regional storage hostnames.",
+            "type": "string",
+            "enum": [
+              "de",
+              "uk",
+              "ny",
+              "la",
+              "sg",
+              "se",
+              "br",
+              "jh",
+              "syd"
             ]
           },
           "Idea": {
@@ -66252,6 +67405,13 @@
             "type": "array",
             "items": {
               "$ref": "#/$defs/ConvexConnection"
+            }
+          },
+          "bunny": {
+            "description": "Connected Bunny Edge Storage zones, the default first, each with its key's last characters only.",
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/BunnyZone"
             }
           },
           "ideas": {
@@ -67532,6 +68692,31 @@
                 ]
               },
               {
+                "description": "Configures Bunny Edge Storage access for the run's session: a Storage Zone (empty uses\nthe default connected zone), an optional directory prefix jail, and an access mode.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "bunny-storage"
+                  },
+                  "zone": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "prefix": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "mode": {
+                    "$ref": "#/$defs/BunnyAccessMode",
+                    "default": "read_write"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -68013,6 +69198,16 @@
               }
             }
           },
+          "BunnyAccessMode": {
+            "description": "What a workflow or session may do against a Bunny Storage Zone.",
+            "type": "string",
+            "enum": [
+              "read_write",
+              "full",
+              "read_only",
+              "off"
+            ]
+          },
           "Edge": {
             "type": "object",
             "properties": {
@@ -68246,6 +69441,47 @@
               "dev",
               "prod",
               "preview"
+            ]
+          },
+          "BunnyZone": {
+            "description": "One connected Bunny Storage Zone, as Settings shows it. Never holds the access key.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "region": {
+                "$ref": "#/$defs/BunnyRegion"
+              },
+              "pull_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "key_hint": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "region",
+              "key_hint"
+            ]
+          },
+          "BunnyRegion": {
+            "description": "A Bunny Edge Storage primary region, matching Bunny's regional storage hostnames.",
+            "type": "string",
+            "enum": [
+              "de",
+              "uk",
+              "ny",
+              "la",
+              "sg",
+              "se",
+              "br",
+              "jh",
+              "syd"
             ]
           },
           "Idea": {
@@ -76409,6 +77645,13 @@
                   "$ref": "#/$defs/ConvexConnection"
                 }
               },
+              "bunny": {
+                "description": "Connected Bunny Edge Storage zones, the default first, each with its key's last characters only.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/BunnyZone"
+                }
+              },
               "ideas": {
                 "description": "The account's ideas. Only the hub fills it, from its own table, when it pushes or answers settings.",
                 "type": "array",
@@ -77738,6 +78981,34 @@
                 ]
               },
               {
+                "description": "Configures Bunny Edge Storage access for the run's session: a Storage Zone (empty uses\nthe default connected zone), an optional directory prefix jail, and an access mode.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "bunny-storage"
+                  },
+                  "zone": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "prefix": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "mode": {
+                    "$ref": "#/$defs/BunnyAccessMode",
+                    "default": "read_write"
+                  }
+                },
+                "required": [
+                  "type",
+                  "zone",
+                  "prefix",
+                  "mode"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -78242,6 +79513,16 @@
               "instructions"
             ]
           },
+          "BunnyAccessMode": {
+            "description": "What a workflow or session may do against a Bunny Storage Zone.",
+            "type": "string",
+            "enum": [
+              "read_write",
+              "full",
+              "read_only",
+              "off"
+            ]
+          },
           "Edge": {
             "type": "object",
             "properties": {
@@ -78450,6 +79731,47 @@
               "dev",
               "prod",
               "preview"
+            ]
+          },
+          "BunnyZone": {
+            "description": "One connected Bunny Storage Zone, as Settings shows it. Never holds the access key.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "region": {
+                "$ref": "#/$defs/BunnyRegion"
+              },
+              "pull_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "key_hint": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "region",
+              "key_hint"
+            ]
+          },
+          "BunnyRegion": {
+            "description": "A Bunny Edge Storage primary region, matching Bunny's regional storage hostnames.",
+            "type": "string",
+            "enum": [
+              "de",
+              "uk",
+              "ny",
+              "la",
+              "sg",
+              "se",
+              "br",
+              "jh",
+              "syd"
             ]
           },
           "Idea": {
@@ -81724,6 +83046,13 @@
                   "$ref": "#/$defs/ConvexConnection"
                 }
               },
+              "bunny": {
+                "description": "Connected Bunny Edge Storage zones, the default first, each with its key's last characters only.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/BunnyZone"
+                }
+              },
               "ideas": {
                 "description": "The account's ideas. Only the hub fills it, from its own table, when it pushes or answers settings.",
                 "type": "array",
@@ -83002,6 +84331,31 @@
                 ]
               },
               {
+                "description": "Configures Bunny Edge Storage access for the run's session: a Storage Zone (empty uses\nthe default connected zone), an optional directory prefix jail, and an access mode.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "bunny-storage"
+                  },
+                  "zone": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "prefix": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "mode": {
+                    "$ref": "#/$defs/BunnyAccessMode",
+                    "default": "read_write"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -83483,6 +84837,16 @@
               }
             }
           },
+          "BunnyAccessMode": {
+            "description": "What a workflow or session may do against a Bunny Storage Zone.",
+            "type": "string",
+            "enum": [
+              "read_write",
+              "full",
+              "read_only",
+              "off"
+            ]
+          },
           "Edge": {
             "type": "object",
             "properties": {
@@ -83681,6 +85045,47 @@
               "dev",
               "prod",
               "preview"
+            ]
+          },
+          "BunnyZone": {
+            "description": "One connected Bunny Storage Zone, as Settings shows it. Never holds the access key.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "region": {
+                "$ref": "#/$defs/BunnyRegion"
+              },
+              "pull_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "key_hint": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "region",
+              "key_hint"
+            ]
+          },
+          "BunnyRegion": {
+            "description": "A Bunny Edge Storage primary region, matching Bunny's regional storage hostnames.",
+            "type": "string",
+            "enum": [
+              "de",
+              "uk",
+              "ny",
+              "la",
+              "sg",
+              "se",
+              "br",
+              "jh",
+              "syd"
             ]
           },
           "Idea": {

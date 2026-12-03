@@ -520,6 +520,7 @@ pub fn branch_without_session(library: &Library, connector: &str, from: &NodeId,
             | NodeKind::MoveColumn { .. }
             | NodeKind::Proof
             | NodeKind::ConvexData { .. }
+            | NodeKind::BunnyStorage { .. }
             | NodeKind::Classify(_)
             | NodeKind::Switch(_) => {}
         }
@@ -635,6 +636,14 @@ fn step(run: &mut Run, library: &Library) -> Next {
         NodeKind::ConvexData { connection, .. } => {
             let at = stamped(run);
             record(run, &connector, &node_id, json!({ "convex": connection }), &at);
+            if let Some(frame) = run.stack.last_mut() {
+                frame.phase = Phase::Follow(out_port());
+            }
+            Next::Cont
+        }
+        NodeKind::BunnyStorage { zone, prefix, mode } => {
+            let at = stamped(run);
+            record(run, &connector, &node_id, json!({ "bunny": { "zone": zone, "prefix": prefix, "mode": mode } }), &at);
             if let Some(frame) = run.stack.last_mut() {
                 frame.phase = Phase::Follow(out_port());
             }
@@ -1185,6 +1194,7 @@ fn path_pages(
             | NodeKind::MoveColumn { .. }
             | NodeKind::Proof
             | NodeKind::ConvexData { .. }
+            | NodeKind::BunnyStorage { .. }
             | NodeKind::Classify(_)
             | NodeKind::Switch(_) => node
                 .kind

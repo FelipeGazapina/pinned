@@ -38,6 +38,7 @@ const AGENT_FORMS = {
   connect_upstash: { page: "integrations", focus: "upstash-key", entered: ["key", "claude_token"], noun: "key and token" },
   set_box_claude_token: { page: "integrations", focus: "box-token", entered: ["token"], noun: "token" },
   connect_convex: { page: "integrations", focus: "convex-key", entered: ["key"], noun: "deploy key" },
+  connect_bunny: { page: "integrations", focus: "bunny-key", entered: ["key"], noun: "access key", same: ["zone", "region", "pull_url"] },
   add_account: { page: "accounts", entered: ["key"], noun: "key" },
   set_account_key: { page: "accounts", entered: ["key"], noun: "key", same: ["account"] },
   save_mcp_server: { page: "mcp-servers", entered: ["secrets"], noun: "secrets", how: (c) => agentMcpHow(c.args.server) },
@@ -85,7 +86,7 @@ const agentTasteTitle = (a) => {
  * (agentTasteHtml) instead of the arguments. */
 const AGENT_TASTE_COPY = { set_taste: agentTasteTitle, reset_taste_field: agentTasteTitle };
 const agentMcpName = (id) => (typeof mcpUi !== "undefined" && mcpUi.list.find((entry) => entry.id === id)?.server.name) || id;
-const AGENT_NAMES = { linear: "Linear", slack: "Slack", github: "GitHub", vercel: "Vercel", posthog: "PostHog", upstash: "Upstash", convex: "Convex" };
+const AGENT_NAMES = { linear: "Linear", slack: "Slack", github: "GitHub", vercel: "Vercel", posthog: "PostHog", upstash: "Upstash", convex: "Convex", bunny: "Bunny Storage" };
 /** `remove_machine` as "Remove machine", `connect_github` as "Connect GitHub". */
 function agentWords(name) {
   if (AGENT_LABELS[name]) return AGENT_LABELS[name];

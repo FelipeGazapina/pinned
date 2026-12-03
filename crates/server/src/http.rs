@@ -1,11 +1,12 @@
 use crate::db;
-use crate::{mcp, oauth};
+use crate::{bunny, mcp, oauth};
 use crate::hub::{Account, Hub, Outbox};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Path, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
+use axum::handler::Handler;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use pinned_core::agent::Subject;
@@ -142,6 +143,8 @@ pub const ROUTES: &[&str] = &[
     "POST /api/pair",
     "POST /api/dictation/feedback",
     "GET /api/version",
+    "PUT /api/bunny/object",
+    "GET /api/bunny/object",
     "GET /ws/client",
     "GET /ws/machine",
     "GET /install.sh",
@@ -182,6 +185,8 @@ pub fn router(hub: Arc<Hub>, ui: PathBuf, downloads: PathBuf, learning: Option<d
         .route(route("POST /api/pair"), post(pair))
         .route(route("POST /api/dictation/feedback"), post(dictation_feedback))
         .route(route("GET /api/version"), get(|| async { env!("CARGO_PKG_VERSION") }))
+        .route(route("PUT /api/bunny/object"), put(bunny::put_object.layer(DefaultBodyLimit::disable())))
+        .route(route("GET /api/bunny/object"), get(bunny::get_object))
         .route(route("GET /ws/client"), get(client_socket))
         .route(route("GET /ws/machine"), get(machine_socket))
         .route(route("GET /install.sh"), get(install))
@@ -1357,6 +1362,10 @@ async fn forward(hub: Arc<Hub>, account: Arc<Account>, machine: String, socket: 
     // account's data.
     if let HubCall::Convex { tab, repo, ask } = call {
         let result = hub.convex(&account, &machine, &tab, repo.as_deref(), ask).await;
+        return account.to_machine(&machine, socket, &ToMachine::Reply(Reply::new(id, result)));
+    }
+    if let HubCall::Bunny { tab, task: _, ask } = call {
+        let result = hub.bunny_ask(&account, &machine, &tab, ask).await;
         return account.to_machine(&machine, socket, &ToMachine::Reply(Reply::new(id, result)));
     }
     // A machine archives only its own tabs, found finished by its own check.

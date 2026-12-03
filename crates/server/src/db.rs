@@ -633,6 +633,14 @@ pub struct MachineRow {
     pub dedicated: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineAuth {
+    pub machine_id: Uuid,
+    pub account_id: Uuid,
+    pub team: bool,
+    pub dedicated: bool,
+}
+
 pub struct Connectors {
     pub store: Value,
     pub secrets: BTreeMap<String, String>,
@@ -1442,6 +1450,22 @@ impl Db {
         Ok(row.map(|r| MachineRow { id: r.get(0), account: r.get(1), name: r.get(2), dedicated: r.get(3) }))
     }
 
+    /// Authenticates a machine token without mutating `machines` (used by streaming HTTP transfers).
+    pub async fn machine_by_token(&self, token: &str) -> Result<Option<MachineAuth>, String> {
+        let row = self
+            .client().await?
+            .query_opt(
+                "select m.id, m.account, a.kind = 'team', exists (select 1 from boxes b where b.machine = m.id and b.account = m.account)
+                 from machines m
+                 join accounts a on a.id = m.account
+                 where m.token_hash = $1",
+                &[&hash(token)],
+            )
+            .await
+            .map_err(err)?;
+        Ok(row.map(|r| MachineAuth { machine_id: r.get(0), account_id: r.get(1), team: r.get(2), dedicated: r.get(3) }))
+    }
+
     pub async fn machine_seen(&self, account: Uuid, machine: Uuid) -> Result<(), String> {
         self.client().await?.execute("update machines set last_seen = now() where id = $1 and account = $2", &[&machine, &account]).await.map_err(err).map(drop)
     }
@@ -1970,6 +1994,24 @@ impl Db {
             let role = serde_json::from_value(Value::String(r.get(2))).unwrap_or(ActorRole::Session);
             (Opener { machine: r.get(0), tab: r.get(1), role }, u64::try_from(r.get::<_, i64>(3)).unwrap_or(0))
         }))
+    }
+
+    /// The `(machine, tab)` of the agent session that opened the box backed by `machine_id`, if any.
+    pub async fn agent_box_opener_by_machine(&self, account: Uuid, machine_id: Uuid) -> Result<Option<(Uuid, String)>, String> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(
+                "select a.machine, a.tab
+                 from boxes b
+                 join agent_boxes a on a.box = b.id and a.account = b.account
+                 where b.account = $1 and b.machine = $2
+                 limit 1",
+                &[&account, &machine_id],
+            )
+            .await
+            .map_err(err)?;
+        Ok(row.map(|r| (r.get(0), r.get(1))))
     }
 
     /// The account's ideas, newest change first; with `project`, only that project's.
