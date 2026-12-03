@@ -204,7 +204,8 @@ async fn wait_in_line(turn: &Turn, team: &Arc<Account>, workflow: &str, stored: 
 /// Decides, once and before anything outside pinned happens for it, what trigger `kind`'s event
 /// does: it runs now (its place held by a reserved run the cap counts), or it waits at the end of
 /// its bot's line, or it is skipped (counted on the bot) for a bot that would not run it. A
-/// subject the bot already runs goes to that run, as before.
+/// subject the bot already runs goes to that run, as before. A cron time whose schedule already
+/// has one waiting in that line is dropped.
 pub async fn admit(hub: &Arc<Hub>, team: &Arc<Account>, kind: &str, event: Event) -> Result<Admitted, String> {
     let workflow = event.connector().to_owned();
     if let Some(reason) = skip_reason(hub, team, &workflow, true).await? {
@@ -243,6 +244,12 @@ async fn decide(hub: &Arc<Hub>, turn: &Turn, team: &Arc<Account>, kind: &str, ev
     if db::waiting_event_for(&hub.db, team.id, &workflow, event.subject()).await?.is_some() {
         eprintln!("pinned-server: team {} bot {workflow}: this event already waits in its line", team.id);
         return Ok(Admitted::Waiting);
+    }
+    if let Some(series) = pinned_core::connectors::scheduled_series(event.subject()) {
+        if db::scheduled_waits(&hub.db, team.id, &workflow, series).await? {
+            eprintln!("pinned-server: team {} bot {workflow}: an earlier time of this schedule still waits in its line", team.id);
+            return Ok(Admitted::Held);
+        }
     }
     let waiting = db::waiting_count(&hub.db, team.id, &workflow).await?;
     let busy = !db::live_runs_of(&hub.db, team.id, &workflow).await?.is_empty();
