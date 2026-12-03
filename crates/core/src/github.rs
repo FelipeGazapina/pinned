@@ -5,7 +5,6 @@ use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
 
 /// The real GitHub, the default base of a `Client`.
 pub const API: &str = "https://api.github.com";
@@ -15,67 +14,16 @@ pub const API_ENV: &str = "PINNED_GITHUB_API";
 pub const TOKEN_PAGE: &str = "https://github.com/settings/tokens/new?scopes=repo&description=pinned";
 /// Claim key and subject prefix for GitHub PR runs.
 pub const PR_KEY_PREFIX: &str = "github-pr:";
+/// Author associations treated as maintainers or collaborators on a repository.
+pub const TRUSTED_ASSOCIATIONS: [&str; 3] = ["OWNER", "MEMBER", "COLLABORATOR"];
 /// Most repositories `repos` lists, newest push first.
 const REPOS_LIMIT: usize = 500;
 const ISSUES_PAGES: usize = 3;
-const EVENTS_LOOKUPS_MAX: usize = 25;
-const PR_PAGES: usize = 2;
-const PR_DETAIL_LOOKUPS_MAX: usize = 25;
-const CHECK_SUITES_PAGES: usize = 2;
-const CHECK_RUNS_PAGES: usize = 3;
-const STATUS_PAGES: usize = 3;
+const PR_PAGES: usize = 3;
+const CONTEXT_PAGES_MAX: usize = 15;
 const CHECK_SUMMARY_MAX_CHARS: usize = 500;
 const REVIEW_COMMENTS_MAX: usize = 20;
 const REVIEW_COMMENT_MAX_CHARS: usize = 1000;
-const ETAG_CACHE_MAX: usize = 500;
-const ETAG_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
-
-/// Bounded conditional-GET cache storing `(etag, body, last_used)` per URL so `304 Not Modified`
-/// responses reuse the last payload without consuming GitHub rate-limit quota.
-#[derive(Default)]
-pub struct EtagCache {
-    entries: Mutex<HashMap<String, (String, Value, std::time::Instant)>>,
-}
-
-impl EtagCache {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn get(&self, key: &str) -> Option<(String, Value)> {
-        self.get_at(key, std::time::Instant::now())
-    }
-
-    fn get_at(&self, key: &str, now: std::time::Instant) -> Option<(String, Value)> {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let expired = entries.get(key).is_some_and(|(_, _, used)| now.saturating_duration_since(*used) >= ETAG_CACHE_TTL);
-        if expired {
-            entries.remove(key);
-            return None;
-        }
-        let (etag, value, used) = entries.get_mut(key)?;
-        *used = now;
-        Some((etag.clone(), value.clone()))
-    }
-
-    fn put(&self, key: String, etag: String, value: Value) {
-        self.put_at(key, etag, value, std::time::Instant::now());
-    }
-
-    fn put_at(&self, key: String, etag: String, value: Value, now: std::time::Instant) {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries.retain(|_, (_, _, used)| now.saturating_duration_since(*used) < ETAG_CACHE_TTL);
-        if !entries.contains_key(&key) && entries.len() >= ETAG_CACHE_MAX {
-            let evict_count = (entries.len() / 2).max(1);
-            let mut by_age: Vec<(String, std::time::Instant)> = entries.iter().map(|(k, (_, _, used))| (k.clone(), *used)).collect();
-            by_age.sort_by_key(|(_, used)| *used);
-            for (old_key, _) in by_age.into_iter().take(evict_count) {
-                entries.remove(&old_key);
-            }
-        }
-        entries.insert(key, (etag, value, now));
-    }
-}
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -192,12 +140,14 @@ pub struct PrQuery<'a> {
 pub struct IssueScan {
     pub issues: Vec<Issue>,
     pub truncated: bool,
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrScan {
     pub matches: Vec<PrMatch>,
     pub truncated: bool,
+    pub next_cursor: Option<String>,
 }
 
 pub fn pr_match_key(slug: &str, number: u64, event: PrEvent, head_sha: &str, review_id: Option<u64>) -> String {
@@ -338,11 +288,6 @@ impl std::fmt::Debug for Client {
     }
 }
 
-enum RawResponse {
-    Modified { body: Value, link: Option<String>, etag: Option<String> },
-    NotModified,
-}
-
 impl Client {
     /// The real GitHub (or `API_ENV` in a debug/test build).
     pub fn new(token: &str) -> Client {
@@ -353,34 +298,41 @@ impl Client {
         self.call("pinned", reqwest::Method::GET, path, None).await
     }
 
-    async fn get_with_link(&self, path: &str) -> Result<(Value, Option<String>), Error> {
-        self.call_with_link("pinned", reqwest::Method::GET, path, None).await
-    }
-
-    pub async fn get_cached(&self, path: &str, cache: Option<&EtagCache>) -> Result<(Value, Option<String>, bool), Error> {
-        let cache_key = format!("{}{path}", self.api);
-        let cached = cache.and_then(|c| c.get(&cache_key));
-        let if_none_match = cached.as_ref().map(|(etag, _)| etag.as_str());
-        match self.call_raw("pinned", reqwest::Method::GET, path, None, if_none_match).await? {
-            RawResponse::NotModified => match cached {
-                Some((_, body)) => Ok((body, None, true)),
-                None => Err(Error::Failed("GitHub answered 304 without a cached response".into())),
-            },
-            RawResponse::Modified { body, link, etag } => {
-                if let (Some(c), Some(etag)) = (cache, etag) {
-                    c.put(cache_key, etag, body.clone());
-                }
-                Ok((body, link, false))
-            }
-        }
-    }
-
     pub async fn post(&self, path: &str, body: &Value) -> Result<Value, Error> {
         self.call("pinned", reqwest::Method::POST, path, Some(body)).await
     }
 
     pub async fn put(&self, path: &str, body: &Value) -> Result<Value, Error> {
         self.call("pinned", reqwest::Method::PUT, path, Some(body)).await
+    }
+
+    /// Executes a GitHub GraphQL query and fails closed on any top-level `errors` entry or empty `data`.
+    pub async fn graphql(&self, query: &str, variables: Value) -> Result<Value, Error> {
+        let body = self.post("/graphql", &serde_json::json!({ "query": query, "variables": variables })).await?;
+        if let Some(errors) = body.get("errors").and_then(Value::as_array).filter(|e| !e.is_empty()) {
+            let messages: Vec<&str> = errors.iter().filter_map(|e| e["message"].as_str().filter(|s| !s.is_empty())).collect();
+            let msg = if messages.is_empty() { "unknown GraphQL error".to_owned() } else { messages.join("; ") };
+            let is_rate_limit = errors.iter().any(|e| {
+                e["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("RATE_LIMITED"))
+                    || e["message"].as_str().is_some_and(|m| m.to_ascii_lowercase().contains("rate limit"))
+            });
+            if is_rate_limit {
+                return Err(Error::Answered {
+                    status: 403,
+                    busy: true,
+                    text: format!("GitHub rate limit reached, try again later: {msg}"),
+                });
+            }
+            if errors.iter().any(|e| e["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("NOT_FOUND"))) {
+                return Err(Error::Answered { status: 404, busy: false, text: msg });
+            }
+            return Err(Error::Failed(format!("GitHub GraphQL error: {msg}")));
+        }
+        let data = body.get("data").cloned().unwrap_or(Value::Null);
+        if data.is_null() {
+            return Err(Error::Failed("GitHub GraphQL returned empty data".into()));
+        }
+        Ok(data)
     }
 
     /// `get` that names itself `agent` in the `User-Agent` header.
@@ -394,24 +346,6 @@ impl Client {
     }
 
     async fn call(&self, agent: &str, method: reqwest::Method, path: &str, body: Option<&Value>) -> Result<Value, Error> {
-        self.call_with_link(agent, method, path, body).await.map(|(value, _)| value)
-    }
-
-    async fn call_with_link(&self, agent: &str, method: reqwest::Method, path: &str, body: Option<&Value>) -> Result<(Value, Option<String>), Error> {
-        match self.call_raw(agent, method, path, body, None).await? {
-            RawResponse::Modified { body, link, .. } => Ok((body, link)),
-            RawResponse::NotModified => Err(Error::Failed("GitHub answered 304 unexpectedly".into())),
-        }
-    }
-
-    async fn call_raw(
-        &self,
-        agent: &str,
-        method: reqwest::Method,
-        path: &str,
-        body: Option<&Value>,
-        if_none_match: Option<&str>,
-    ) -> Result<RawResponse, Error> {
         // No redirect is followed: a 307 would resend the token and the body to wherever it points.
         let mut http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
         // A proxy variable applies to the real GitHub only: a call to any other API goes straight to it.
@@ -426,9 +360,6 @@ impl Client {
             .header("User-Agent", agent)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
-        if let Some(etag) = if_none_match {
-            request = request.header("If-None-Match", etag);
-        }
         if let Some(body) = body {
             request = request.json(body);
         }
@@ -439,12 +370,7 @@ impl Client {
             _ => Error::Failed(format!("GitHub unreachable: {e}")),
         })?;
         let status = response.status();
-        if status == reqwest::StatusCode::NOT_MODIFIED {
-            return Ok(RawResponse::NotModified);
-        }
         let remaining = response.headers().get("x-ratelimit-remaining").and_then(|v| v.to_str().ok()).map(str::to_owned);
-        let link = response.headers().get("link").and_then(|v| v.to_str().ok()).map(str::to_owned);
-        let etag = response.headers().get("etag").and_then(|v| v.to_str().ok()).map(str::to_owned);
         let read = response.json::<Value>().await;
         if status.as_u16() == 401 {
             return Err(Error::Unauthorized("GitHub refused the token".into()));
@@ -459,11 +385,10 @@ impl Client {
                 code => Error::Answered { status: code, busy: code >= 500, text: format!("GitHub answered {status}: {message}") },
             });
         }
-        let body = read.map_err(|e| match () {
+        read.map_err(|e| match () {
             _ if e.is_timeout() => Error::TimedOut(format!("GitHub did not answer in time: {e}")),
             _ => Error::Failed(format!("GitHub sent a bad response: {e}")),
-        })?;
-        Ok(RawResponse::Modified { body, link, etag })
+        })
     }
 }
 
@@ -588,50 +513,122 @@ pub async fn issue_if_matching(token: &str, repo: &str, number: u64, label: &str
     Ok(Some(issue))
 }
 
-/// Open issues (PRs excluded) in `repo` (`owner/name`) matching `label` (case-insensitive; empty matches
-/// any newly created issue) that were created after `since` (RFC 3339) or — when `label` is non-empty —
-/// received `label` after `since`. `skip` lets callers omit already-handled issue numbers before any `/events` lookup.
+fn split_slug(slug: &str) -> (&str, &str) {
+    slug.split_once('/').expect("parse_repo returns owner/name")
+}
+
+fn require_repository<'a>(data: &'a Value, slug: &str) -> Result<&'a Value, Error> {
+    let repo = &data["repository"];
+    if repo.is_null() || !repo.is_object() {
+        return Err(Error::Answered { status: 404, busy: false, text: format!("GitHub repository {slug} was not found") });
+    }
+    Ok(repo)
+}
+
+fn is_trusted_association(association: &str) -> bool {
+    TRUSTED_ASSOCIATIONS.iter().any(|allowed| allowed.eq_ignore_ascii_case(association))
+}
+
+const ISSUES_QUERY: &str = r#"
+query($owner: String!, $name: String!, $labels: [String!], $after: String) {
+  repository(owner: $owner, name: $name) {
+    issues(first: 50, after: $after, states: [OPEN], labels: $labels, orderBy: { field: UPDATED_AT, direction: DESC }) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        databaseId
+        number
+        title
+        body
+        url
+        createdAt
+        updatedAt
+        author { login }
+        labels(first: 50) { nodes { name } }
+        timelineItems(last: 50, itemTypes: [LABELED_EVENT]) {
+          nodes {
+            ... on LabeledEvent {
+              createdAt
+              label { name }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"#;
+
+fn parse_gql_issue(slug: &str, node: &Value) -> Option<(Issue, String)> {
+    let id = node["databaseId"].as_u64()?;
+    let number = node["number"].as_u64()?;
+    let title = node["title"].as_str()?.to_owned();
+    let url = node["url"].as_str()?.to_owned();
+    let created_at = node["createdAt"].as_str()?.to_owned();
+    let updated_at = node["updatedAt"].as_str()?.to_owned();
+    let labels = node["labels"]["nodes"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|l| l["name"].as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    let body = node["body"].as_str().filter(|b| !b.is_empty()).map(str::to_owned);
+    let author = node["author"]["login"].as_str().unwrap_or_default().to_owned();
+    Some((Issue { id, number, repo: slug.to_owned(), title, body, url, author, labels, created_at }, updated_at))
+}
+
+fn gql_labeled_after(node: &Value, wanted_label: &str, since: DateTime<FixedOffset>) -> bool {
+    node["timelineItems"]["nodes"].as_array().is_some_and(|list| {
+        list.iter().any(|ev| {
+            ev["label"]["name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(wanted_label))
+                && ev["createdAt"].as_str().and_then(|ts| DateTime::parse_from_rfc3339(ts).ok()).is_some_and(|at| at > since)
+        })
+    })
+}
+
+/// Open issues in `repo` (`owner/name`) matching `label` (case-insensitive; empty matches any newly
+/// created issue) that were created after `since` (RFC 3339) or — when `label` is non-empty —
+/// received `label` after `since`. `after` resumes a previously truncated scan from its GraphQL cursor.
 pub async fn labeled_issues(
     token: &str,
     repo: &str,
     label: &str,
     since: &str,
+    after: Option<&str>,
     skip: &(dyn Fn(u64) -> bool + Sync),
 ) -> Result<IssueScan, String> {
     let slug = parse_repo(repo)?;
     let since_dt = DateTime::parse_from_rfc3339(since).map_err(|e| format!("invalid GitHub watermark {since:?}: {e}"))?;
     let wanted_label = label.trim();
+    let (owner, name) = split_slug(&slug);
     let client = Client::new(token);
     let map_err = |e: Error| map_repo_error(&slug, e);
     let mut matched = Vec::new();
     let mut seen = HashSet::new();
-    let mut events_lookups = 0;
+    let mut cursor = after.map(str::to_owned);
     let mut truncated = false;
+    let mut next_cursor = None;
 
     for page in 1..=ISSUES_PAGES {
-        let mut params = vec![
-            ("state", "open".to_owned()),
-            ("sort", "updated".to_owned()),
-            ("direction", "desc".to_owned()),
-            ("per_page", "100".to_owned()),
-            ("since", since.to_owned()),
-            ("page", page.to_string()),
-        ];
-        if !wanted_label.is_empty() {
-            params.push(("labels", wanted_label.to_owned()));
-        }
-        let url = reqwest::Url::parse_with_params(&format!("https://api.github.com/repos/{slug}/issues"), &params)
-            .map_err(|e| format!("invalid GitHub issues URL: {e}"))?;
-        let path = match url.query() {
-            Some(q) => format!("{}?{q}", url.path()),
-            None => url.path().to_owned(),
+        let labels_var = if wanted_label.is_empty() { Value::Null } else { serde_json::json!([wanted_label]) };
+        let data = client
+            .graphql(ISSUES_QUERY, serde_json::json!({ "owner": owner, "name": name, "labels": labels_var, "after": cursor }))
+            .await
+            .map_err(&map_err)?;
+        let repo_obj = require_repository(&data, &slug).map_err(&map_err)?;
+        let conn = &repo_obj["issues"];
+        let Some(nodes) = conn["nodes"].as_array() else {
+            return Err("GitHub sent a bad issues response".to_owned());
         };
-        let raw = client.get(&path).await.map_err(&map_err)?;
-        let raw_items = raw.as_array().ok_or_else(|| "GitHub sent a bad issues response".to_owned())?;
-        let last = raw_items.len() < 100;
 
-        for item in raw_items {
-            let Some(issue) = parse_issue(&slug, item) else { continue };
+        let mut reached_since = false;
+        for node in nodes {
+            if node.is_null() {
+                continue;
+            }
+            let Some((issue, updated_at)) = parse_gql_issue(&slug, node) else { continue };
+            let Ok(updated_dt) = DateTime::parse_from_rfc3339(&updated_at) else { continue };
+            if updated_dt <= since_dt {
+                reached_since = true;
+                break;
+            }
             if !seen.insert(issue.number) {
                 continue;
             }
@@ -646,23 +643,27 @@ pub async fn labeled_issues(
                 true
             } else if wanted_label.is_empty() {
                 false
-            } else if events_lookups < EVENTS_LOOKUPS_MAX {
-                events_lookups += 1;
-                labeled_after(&client, &slug, issue.number, wanted_label, since_dt).await.map_err(&map_err)?
             } else {
-                truncated = true;
-                false
+                gql_labeled_after(node, wanted_label, since_dt)
             };
             if include {
                 matched.push(issue);
             }
         }
-        if last {
+        if reached_since {
+            break;
+        }
+        let has_next = conn["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
+        let end_cursor = conn["pageInfo"]["endCursor"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        if !has_next || end_cursor.is_none() {
             break;
         }
         if page == ISSUES_PAGES {
             truncated = true;
+            next_cursor = end_cursor;
+            break;
         }
+        cursor = end_cursor;
     }
 
     matched.sort_by(|a, b| {
@@ -670,75 +671,7 @@ pub async fn labeled_issues(
         let tb = DateTime::parse_from_rfc3339(&b.created_at).ok();
         ta.cmp(&tb).then_with(|| a.number.cmp(&b.number))
     });
-    Ok(IssueScan { issues: matched, truncated })
-}
-
-async fn labeled_after(client: &Client, slug: &str, number: u64, label: &str, since: DateTime<FixedOffset>) -> Result<bool, Error> {
-    let path = format!("/repos/{slug}/issues/{number}/events?per_page=100");
-    let (first, link) = client.get_with_link(&path).await?;
-    if has_recent_label(&first, label, since) {
-        return Ok(true);
-    }
-    if let Some(last_path) = link.as_deref().and_then(|header| last_events_path(&client.api, slug, number, header)) {
-        let last = client.get(&last_path).await?;
-        return Ok(has_recent_label(&last, label, since));
-    }
-    Ok(false)
-}
-
-fn has_recent_label(events: &Value, wanted_label: &str, since: DateTime<FixedOffset>) -> bool {
-    events.as_array().is_some_and(|list| {
-        list.iter().any(|ev| {
-            ev["event"].as_str() == Some("labeled")
-                && ev["label"]["name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(wanted_label))
-                && ev["created_at"].as_str().and_then(|ts| DateTime::parse_from_rfc3339(ts).ok()).is_some_and(|at| at > since)
-        })
-    })
-}
-
-fn last_events_path(api_base: &str, slug: &str, number: u64, link_header: &str) -> Option<String> {
-    last_page_path(api_base, slug, &format!("/issues/{number}/events"), link_header)
-}
-
-fn last_page_path(api_base: &str, slug: &str, suffix: &str, link_header: &str) -> Option<String> {
-    let base = reqwest::Url::parse(api_base).ok()?;
-    let base_path = base.path().trim_end_matches('/');
-    let expected_repos = format!("{base_path}/repos/{slug}{suffix}");
-    for part in link_header.split(',') {
-        let mut pieces = part.split(';');
-        let target = pieces.next()?.trim();
-        let is_last = pieces.any(|param| {
-            let param = param.trim();
-            param.eq_ignore_ascii_case("rel=\"last\"") || param.eq_ignore_ascii_case("rel=last")
-        });
-        if !is_last {
-            continue;
-        }
-        let raw_url = target.strip_prefix('<')?.strip_suffix('>')?;
-        let url = reqwest::Url::parse(raw_url).ok()?;
-        if url.scheme() != base.scheme() || url.host() != base.host() || url.port_or_known_default() != base.port_or_known_default() {
-            return None;
-        }
-        let path = url.path();
-        let same_repo_path = path.eq_ignore_ascii_case(&expected_repos);
-        let canonical_repo_path = path
-            .strip_prefix(&format!("{base_path}/repositories/"))
-            .and_then(|rest| rest.strip_suffix(suffix))
-            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
-        if !same_repo_path && !canonical_repo_path {
-            return None;
-        }
-        let page = url.query_pairs().find(|(k, _)| k == "page").and_then(|(_, v)| v.parse::<usize>().ok()).unwrap_or(1);
-        if page <= 1 {
-            return None;
-        }
-        let rel_path = path.strip_prefix(base_path).unwrap_or(path);
-        return Some(match url.query() {
-            Some(q) => format!("{rel_path}?{q}"),
-            None => rel_path.to_owned(),
-        });
-    }
-    None
+    Ok(IssueScan { issues: matched, truncated, next_cursor })
 }
 
 fn truncate_chars(text: &str, max: usize) -> String {
@@ -748,22 +681,22 @@ fn truncate_chars(text: &str, max: usize) -> String {
     }
 }
 
-fn parse_pr(slug: &str, item: &Value) -> Option<PullRequest> {
-    let id = item["id"].as_u64()?;
-    let number = item["number"].as_u64()?;
-    let title = item["title"].as_str()?.to_owned();
-    let url = item["html_url"].as_str()?.to_owned();
-    let head_ref = item["head"]["ref"].as_str()?.to_owned();
-    let head_sha = item["head"]["sha"].as_str().unwrap_or_default().to_owned();
-    let head_repo = item["head"]["repo"]["full_name"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-    let base_ref = item["base"]["ref"].as_str()?.to_owned();
-    let created_at = item["created_at"].as_str()?.to_owned();
-    let updated_at = item["updated_at"].as_str()?.to_owned();
-    let merged_at = item["merged_at"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-    let body = item["body"].as_str().filter(|b| !b.is_empty()).map(str::to_owned);
-    let author = item["user"]["login"].as_str().unwrap_or_default().to_owned();
-    let draft = item["draft"].as_bool().unwrap_or(false);
-    let labels = item["labels"]
+fn parse_gql_pr(slug: &str, node: &Value) -> Option<PullRequest> {
+    let id = node["databaseId"].as_u64()?;
+    let number = node["number"].as_u64()?;
+    let title = node["title"].as_str()?.to_owned();
+    let url = node["url"].as_str()?.to_owned();
+    let head_ref = node["headRefName"].as_str()?.to_owned();
+    let head_sha = node["headRefOid"].as_str().unwrap_or_default().to_owned();
+    let head_repo = node["headRepository"]["nameWithOwner"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let base_ref = node["baseRefName"].as_str()?.to_owned();
+    let created_at = node["createdAt"].as_str()?.to_owned();
+    let updated_at = node["updatedAt"].as_str()?.to_owned();
+    let merged_at = node["mergedAt"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let body = node["body"].as_str().filter(|b| !b.is_empty()).map(str::to_owned);
+    let author = node["author"]["login"].as_str().unwrap_or_default().to_owned();
+    let draft = node["isDraft"].as_bool().unwrap_or(false);
+    let labels = node["labels"]["nodes"]
         .as_array()
         .map(|arr| arr.iter().filter_map(|l| l["name"].as_str().map(str::to_owned)).collect())
         .unwrap_or_default();
@@ -787,7 +720,8 @@ fn parse_pr(slug: &str, item: &Value) -> Option<PullRequest> {
     })
 }
 
-fn matches_pr(pr: &PullRequest, base: &str, label: &str, drafts: bool, forks: bool, check_drafts: bool) -> bool {
+/// Whether `pr` satisfies a GitHub PR workflow's `base`, `label`, `drafts`, and `forks` filters.
+pub fn pr_matches_filters(pr: &PullRequest, base: &str, label: &str, drafts: bool, forks: bool, check_drafts: bool) -> bool {
     if !forks && !pr.head_repo.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(&pr.repo)) {
         return false;
     }
@@ -805,19 +739,24 @@ fn matches_pr(pr: &PullRequest, base: &str, label: &str, drafts: bool, forks: bo
     true
 }
 
-fn recent_pr_open_event(events: &Value, drafts: bool, wanted_label: &str, since: DateTime<FixedOffset>) -> Option<String> {
-    let list = events.as_array()?;
+fn gql_pr_open_event_after(node: &Value, drafts: bool, wanted_label: &str, since: DateTime<FixedOffset>) -> Option<String> {
+    let list = node["timelineItems"]["nodes"].as_array()?;
     let mut best: Option<(DateTime<FixedOffset>, String)> = None;
     for ev in list {
-        let kind = ev["event"].as_str().unwrap_or_default();
-        let matches = (!drafts && kind == "ready_for_review")
+        if ev.is_null() {
+            continue;
+        }
+        let typename = ev["__typename"].as_str().unwrap_or_default();
+        let is_labeled = typename == "LabeledEvent" || (typename.is_empty() && ev.get("label").is_some_and(Value::is_object));
+        let is_ready = typename == "ReadyForReviewEvent" || (typename.is_empty() && !is_labeled);
+        let matches = (!drafts && is_ready)
             || (!wanted_label.is_empty()
-                && kind == "labeled"
+                && is_labeled
                 && ev["label"]["name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(wanted_label)));
         if !matches {
             continue;
         }
-        let Some(ts) = ev["created_at"].as_str() else { continue };
+        let Some(ts) = ev["createdAt"].as_str() else { continue };
         let Ok(dt) = DateTime::parse_from_rfc3339(ts) else { continue };
         if dt > since && best.as_ref().is_none_or(|(prev, _)| dt > *prev) {
             best = Some((dt, ts.to_owned()));
@@ -826,89 +765,109 @@ fn recent_pr_open_event(events: &Value, drafts: bool, wanted_label: &str, since:
     best.map(|(_, ts)| ts)
 }
 
-async fn pr_open_event_after(
-    client: &Client,
-    slug: &str,
-    number: u64,
-    drafts: bool,
-    wanted_label: &str,
-    since: DateTime<FixedOffset>,
-) -> Result<Option<String>, Error> {
-    let path = format!("/repos/{slug}/issues/{number}/events?per_page=100");
-    let (first, link) = client.get_with_link(&path).await?;
-    if let Some(ts) = recent_pr_open_event(&first, drafts, wanted_label, since) {
-        return Ok(Some(ts));
-    }
-    if let Some(last_path) = link.as_deref().and_then(|header| last_events_path(&client.api, slug, number, header)) {
-        let last = client.get(&last_path).await?;
-        return Ok(recent_pr_open_event(&last, drafts, wanted_label, since));
-    }
-    Ok(None)
+#[derive(Hash, PartialEq, Eq)]
+enum CheckKey {
+    Workflow(String, String, String),
+    App(String, String),
 }
 
-async fn evaluate_checks(client: &Client, slug: &str, sha: &str, cache: Option<&EtagCache>) -> Result<(CheckSummary, bool), Error> {
-    let mut all_cached = true;
-    let mut suites: Vec<Value> = Vec::new();
-    for page in 1..=CHECK_SUITES_PAGES {
-        let path = format!("/repos/{slug}/commits/{sha}/check-suites?per_page=100&page={page}");
-        let (raw, _, not_modified) = client.get_cached(&path, cache).await?;
-        all_cached &= not_modified;
-        let Some(list) = raw["check_suites"].as_array() else {
-            return Err(Error::Failed("GitHub sent a bad check-suites response".into()));
-        };
-        let last = list.len() < 100;
-        suites.extend(list.iter().cloned());
-        if last {
-            break;
+fn is_newer_check_run(
+    cand_id: u64,
+    cand_ts: Option<DateTime<FixedOffset>>,
+    prev_id: u64,
+    prev_ts: Option<DateTime<FixedOffset>>,
+) -> bool {
+    if cand_id != prev_id {
+        cand_id > prev_id
+    } else {
+        match (cand_ts, prev_ts) {
+            (Some(c), Some(p)) => c >= p,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => true,
         }
     }
+}
 
-    let known_suites: HashSet<u64> = suites.iter().filter_map(|s| s["id"].as_u64().filter(|&id| id != 0)).collect();
-    let superseded_cancelled_suites: HashSet<u64> = suites
-        .iter()
-        .filter_map(|s| {
-            let id = s["id"].as_u64().filter(|&id| id != 0)?;
-            if s["conclusion"].as_str() != Some("cancelled") {
-                return None;
-            }
-            let app_id = s["app"]["id"].as_u64().unwrap_or(0);
-            let superseded = suites.iter().any(|other| {
-                other["app"]["id"].as_u64().unwrap_or(0) == app_id
-                    && other["id"].as_u64().unwrap_or(0) > id
-                    && other["conclusion"].as_str() != Some("cancelled")
-            });
-            superseded.then_some(id)
-        })
-        .collect();
+fn is_newer_status(
+    cand_ts: Option<DateTime<FixedOffset>>,
+    cand_id: &str,
+    prev_ts: Option<DateTime<FixedOffset>>,
+    prev_id: &str,
+) -> bool {
+    match (cand_ts, prev_ts) {
+        (Some(c), Some(p)) if c != p => c > p,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        _ => cand_id >= prev_id,
+    }
+}
 
-    let mut latest_runs: HashMap<(u64, u64, String), (u64, Value)> = HashMap::new();
-    for page in 1..=CHECK_RUNS_PAGES {
-        let path = format!("/repos/{slug}/commits/{sha}/check-runs?filter=latest&per_page=100&page={page}");
-        let (raw, _, not_modified) = client.get_cached(&path, cache).await?;
-        all_cached &= not_modified;
-        let Some(runs) = raw["check_runs"].as_array() else {
-            return Err(Error::Failed("GitHub sent a bad check-runs response".into()));
-        };
-        let last = runs.len() < 100;
-        for run in runs {
-            let id = run["id"].as_u64().unwrap_or(0);
-            let suite_id = run["check_suite"]["id"].as_u64().unwrap_or(0);
-            let app_id = run["app"]["id"].as_u64().unwrap_or(0);
-            let name = run["name"].as_str().unwrap_or_default().to_owned();
-            let entry = latest_runs.entry((suite_id, app_id, name));
-            match entry {
+/// Evaluates GraphQL `statusCheckRollup.contexts` and `checkSuites` for a commit into a `CheckSummary`.
+///
+/// Deduplicates `CheckRun`s using `gh pr checks` identity — `(workflow.name, workflowRun.event, name)` for
+/// workflow runs and `(app, name)` for external apps — keeping only the newest run per key, deduplicates
+/// `StatusContext`s by `context` keeping the newest `createdAt`, and ignores empty queued `checkSuites`
+/// (`workflowRun == null && checkRuns.totalCount == 0`) that never spawn runs.
+pub fn evaluate_commit_checks(contexts: &[Value], suites: &[Value]) -> CheckSummary {
+    let mut latest_runs: HashMap<CheckKey, (u64, Option<DateTime<FixedOffset>>, &Value)> = HashMap::new();
+    let mut latest_statuses: HashMap<String, (Option<DateTime<FixedOffset>>, &str, &Value)> = HashMap::new();
+
+    for node in contexts {
+        if node.is_null() || !node.is_object() {
+            continue;
+        }
+        let typename = node["__typename"].as_str().unwrap_or_default();
+        let is_status = typename == "StatusContext" || (typename.is_empty() && node.get("context").is_some());
+        let is_check_run = typename == "CheckRun" || (typename.is_empty() && !is_status && node.get("name").is_some());
+
+        if is_check_run {
+            let name = node["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("check").to_owned();
+            let database_id = node["databaseId"].as_u64().unwrap_or(0);
+            let ts = node["completedAt"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| node["startedAt"].as_str().filter(|s| !s.is_empty()))
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok());
+            let key = if let Some(wf_run) = node.get("checkSuite").and_then(|s| s.get("workflowRun")).filter(|v| v.is_object()) {
+                let wf_name = wf_run["workflow"]["name"].as_str().unwrap_or_default().to_owned();
+                let wf_event = wf_run["event"].as_str().unwrap_or_default().to_owned();
+                CheckKey::Workflow(wf_name, wf_event, name)
+            } else {
+                let app = node.get("checkSuite").and_then(|s| s.get("app"));
+                let app_key = app
+                    .and_then(|a| a["databaseId"].as_u64())
+                    .map(|id| id.to_string())
+                    .or_else(|| app.and_then(|a| a["slug"].as_str()).filter(|s| !s.is_empty()).map(str::to_owned))
+                    .unwrap_or_default();
+                CheckKey::App(app_key, name)
+            };
+            match latest_runs.entry(key) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert((id, run.clone()));
+                    slot.insert((database_id, ts, node));
                 }
                 std::collections::hash_map::Entry::Occupied(mut slot) => {
-                    if id >= slot.get().0 {
-                        slot.insert((id, run.clone()));
+                    let (prev_id, prev_ts, _) = *slot.get();
+                    if is_newer_check_run(database_id, ts, prev_id, prev_ts) {
+                        slot.insert((database_id, ts, node));
                     }
                 }
             }
-        }
-        if last {
-            break;
+        } else if is_status {
+            let context = node["context"].as_str().filter(|s| !s.is_empty()).unwrap_or("status").to_owned();
+            let id = node["id"].as_str().unwrap_or_default();
+            let ts = node["createdAt"].as_str().filter(|s| !s.is_empty()).and_then(|s| DateTime::parse_from_rfc3339(s).ok());
+            match latest_statuses.entry(context) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert((ts, id, node));
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    let (prev_ts, prev_id, _) = *slot.get();
+                    if is_newer_status(ts, id, prev_ts, prev_id) {
+                        slot.insert((ts, id, node));
+                    }
+                }
+            }
         }
     }
 
@@ -927,106 +886,290 @@ async fn evaluate_checks(client: &Client, slug: &str, sha: &str, cache: Option<&
         }
     };
 
-    for suite in &suites {
-        let suite_id = suite["id"].as_u64().unwrap_or(0);
-        if suite_id != 0 && superseded_cancelled_suites.contains(&suite_id) {
+    for suite in suites {
+        if suite.is_null() || !suite.is_object() {
             continue;
         }
-        let status = suite["status"].as_str().unwrap_or_default();
-        let conclusion = suite["conclusion"].as_str().filter(|s| !s.is_empty());
-        if (!status.is_empty() && status != "completed") || conclusion == Some("action_required") {
+        let has_workflow_run = suite.get("workflowRun").is_some_and(|v| !v.is_null());
+        let runs_count = suite["checkRuns"]["totalCount"].as_u64().unwrap_or(0);
+        let status = suite["status"].as_str().unwrap_or_default().to_ascii_lowercase();
+        let conclusion = suite["conclusion"].as_str().unwrap_or_default().to_ascii_lowercase();
+        if (has_workflow_run || runs_count > 0) && ((!status.is_empty() && status != "completed") || conclusion == "action_required") {
             pending += 1;
-        } else if status == "completed" && (suite["latest_check_runs_count"].as_u64().unwrap_or(0) > 0 || conclusion.is_some()) {
-            observe_ts(suite["updated_at"].as_str());
         }
     }
 
-    for ((suite_id, app_id, run_name), (_, run)) in &latest_runs {
-        if *suite_id != 0 && superseded_cancelled_suites.contains(suite_id) {
-            continue;
-        }
-        let status = run["status"].as_str().unwrap_or_default();
-        let conclusion = run["conclusion"].as_str().unwrap_or_default();
-        if status == "completed"
-            && conclusion == "cancelled"
-            && (*suite_id == 0 || !known_suites.contains(suite_id))
-            && latest_runs.iter().any(|((other_suite, other_app, other_name), (_, other_run))| {
-                *other_app == *app_id
-                    && other_name == run_name
-                    && *other_suite > *suite_id
-                    && other_run["conclusion"].as_str() != Some("cancelled")
-            })
-        {
-            continue;
-        }
-        let name = run["name"].as_str().unwrap_or("check").to_owned();
-        observe_ts(run["completed_at"].as_str().filter(|s| !s.is_empty()).or_else(|| run["started_at"].as_str()));
+    for (_, _, run) in latest_runs.values() {
+        let name = run["name"].as_str().filter(|s| !s.is_empty()).unwrap_or("check").to_owned();
+        let status = run["status"].as_str().unwrap_or_default().to_ascii_lowercase();
+        let conclusion = run["conclusion"].as_str().unwrap_or_default().to_ascii_lowercase();
+        observe_ts(run["completedAt"].as_str().filter(|s| !s.is_empty()).or_else(|| run["startedAt"].as_str()));
         if status != "completed" || conclusion.is_empty() {
             pending += 1;
             continue;
         }
-        match conclusion {
+        match conclusion.as_str() {
             "success" | "neutral" | "skipped" => passed += 1,
             "stale" => stale += 1,
             "failure" | "timed_out" | "cancelled" | "action_required" | "startup_failure" => {
-                let url = run["html_url"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-                let summary = run["output"]["summary"]
+                let url = run["detailsUrl"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+                let summary = run["summary"]
                     .as_str()
                     .filter(|s| !s.is_empty())
-                    .or_else(|| run["output"]["title"].as_str().filter(|s| !s.is_empty()))
+                    .or_else(|| run["title"].as_str().filter(|s| !s.is_empty()))
                     .map(|s| truncate_chars(s, CHECK_SUMMARY_MAX_CHARS));
-                failed.push(FailedCheck { name, conclusion: conclusion.to_owned(), url, summary });
+                failed.push(FailedCheck { name, conclusion, url, summary });
             }
             _ => pending += 1,
         }
     }
 
-    let mut seen_contexts: HashSet<String> = HashSet::new();
-    for page in 1..=STATUS_PAGES {
-        let status_path = format!("/repos/{slug}/commits/{sha}/status?per_page=100&page={page}");
-        let (status_raw, _, not_modified) = client.get_cached(&status_path, cache).await?;
-        all_cached &= not_modified;
-        let Some(statuses) = status_raw["statuses"].as_array() else {
-            break;
-        };
-        let last = statuses.len() < 100;
-        for item in statuses {
-            let context = item["context"].as_str().filter(|s| !s.is_empty()).unwrap_or("status");
-            if !seen_contexts.insert(context.to_owned()) {
-                continue;
+    for (context, (_, _, item)) in latest_statuses {
+        let state = item["state"].as_str().unwrap_or_default().to_ascii_lowercase();
+        observe_ts(item["createdAt"].as_str());
+        match state.as_str() {
+            "success" => passed += 1,
+            "pending" | "expected" => pending += 1,
+            "failure" | "error" => {
+                let url = item["targetUrl"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+                let summary = item["description"].as_str().filter(|s| !s.is_empty()).map(|s| truncate_chars(s, CHECK_SUMMARY_MAX_CHARS));
+                failed.push(FailedCheck { name: context, conclusion: state, url, summary });
             }
-            let state = item["state"].as_str().unwrap_or_default();
-            observe_ts(item["updated_at"].as_str().filter(|s| !s.is_empty()).or_else(|| item["created_at"].as_str()));
-            match state {
-                "pending" => pending += 1,
-                "success" => passed += 1,
-                "failure" | "error" => {
-                    let url = item["target_url"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-                    let summary = item["description"].as_str().filter(|s| !s.is_empty()).map(|s| truncate_chars(s, CHECK_SUMMARY_MAX_CHARS));
-                    failed.push(FailedCheck { name: context.to_owned(), conclusion: state.to_owned(), url, summary });
-                }
-                _ => pending += 1,
-            }
-        }
-        if last {
-            break;
+            _ => pending += 1,
         }
     }
 
     failed.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.conclusion.cmp(&b.conclusion)));
     let total = passed + failed.len() + pending + stale;
     let latest_at = latest_dt.map(|(_, ts)| ts).unwrap_or_default();
-    Ok((CheckSummary { total, passed, failed, pending, stale, latest_at }, all_cached))
+    CheckSummary { total, passed, failed, pending, stale, latest_at }
 }
 
-fn parse_review(item: &Value) -> Option<Review> {
-    let id = item["id"].as_u64()?;
-    let state = item["state"].as_str()?.to_owned();
-    let submitted_at = item["submitted_at"].as_str()?.to_owned();
-    let author = item["user"]["login"].as_str().unwrap_or_default().to_owned();
+const PR_OPENED_QUERY: &str = r#"
+query($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: 50, after: $after, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        databaseId number title body url isDraft headRefName headRefOid
+        headRepository { nameWithOwner }
+        baseRefName createdAt updatedAt mergedAt
+        author { login }
+        labels(first: 50) { nodes { name } }
+        timelineItems(last: 25, itemTypes: [READY_FOR_REVIEW_EVENT, LABELED_EVENT]) {
+          nodes {
+            __typename
+            ... on ReadyForReviewEvent { createdAt }
+            ... on LabeledEvent { createdAt label { name } }
+          }
+        }
+      }
+    }
+  }
+}
+"#;
+
+const PR_CHECKS_QUERY: &str = r#"
+query($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: 50, after: $after, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        databaseId number title body url isDraft headRefName headRefOid
+        headRepository { nameWithOwner }
+        baseRefName createdAt updatedAt mergedAt
+        author { login }
+        labels(first: 50) { nodes { name } }
+        commits(last: 1) {
+          nodes {
+            commit {
+              oid
+              statusCheckRollup {
+                contexts(first: 100) {
+                  pageInfo { hasNextPage endCursor }
+                  nodes {
+                    __typename
+                    ... on CheckRun {
+                      databaseId name status conclusion startedAt completedAt detailsUrl title summary
+                      checkSuite {
+                        app { databaseId slug }
+                        workflowRun { event workflow { name } }
+                      }
+                    }
+                    ... on StatusContext {
+                      id context state description targetUrl createdAt
+                    }
+                  }
+                }
+              }
+              checkSuites(first: 50) {
+                nodes {
+                  status conclusion
+                  workflowRun { databaseId }
+                  checkRuns(first: 0) { totalCount }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"#;
+
+const COMMIT_CONTEXTS_QUERY: &str = r#"
+query($owner: String!, $name: String!, $oid: GitObjectID!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    object(oid: $oid) {
+      ... on Commit {
+        statusCheckRollup {
+          contexts(first: 100, after: $after) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              __typename
+              ... on CheckRun {
+                databaseId name status conclusion startedAt completedAt detailsUrl title summary
+                checkSuite {
+                  app { databaseId slug }
+                  workflowRun { event workflow { name } }
+                }
+              }
+              ... on StatusContext {
+                id context state description targetUrl createdAt
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"#;
+
+const PR_REVIEWS_QUERY: &str = r#"
+query($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: 50, after: $after, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        databaseId number title body url isDraft headRefName headRefOid
+        headRepository { nameWithOwner }
+        baseRefName createdAt updatedAt mergedAt
+        author { login }
+        labels(first: 50) { nodes { name } }
+        reviews(last: 50) {
+          nodes {
+            databaseId state body url submittedAt authorAssociation
+            author { login }
+          }
+        }
+      }
+    }
+  }
+}
+"#;
+
+const PR_MERGED_QUERY: &str = r#"
+query($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: 50, after: $after, states: [MERGED], orderBy: { field: UPDATED_AT, direction: DESC }) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        databaseId number title body url isDraft headRefName headRefOid
+        headRepository { nameWithOwner }
+        baseRefName createdAt updatedAt mergedAt
+        author { login }
+        labels(first: 50) { nodes { name } }
+      }
+    }
+  }
+}
+"#;
+
+const PR_SINGLE_QUERY: &str = r#"
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      state databaseId number title body url isDraft headRefName headRefOid
+      headRepository { nameWithOwner }
+      baseRefName createdAt updatedAt mergedAt
+      author { login }
+      labels(first: 50) { nodes { name } }
+    }
+  }
+}
+"#;
+
+const PR_SINGLE_REVIEWS_QUERY: &str = r#"
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      state databaseId number title body url isDraft headRefName headRefOid
+      headRepository { nameWithOwner }
+      baseRefName createdAt updatedAt mergedAt
+      author { login }
+      labels(first: 50) { nodes { name } }
+      reviews(last: 50) {
+        nodes {
+          databaseId state body url submittedAt authorAssociation
+          author { login }
+        }
+      }
+    }
+  }
+}
+"#;
+
+fn parse_gql_review(item: &Value) -> Option<(Review, String)> {
+    let id = item["databaseId"].as_u64()?;
+    let state = item["state"].as_str()?.to_ascii_uppercase();
+    let submitted_at = item["submittedAt"].as_str()?.to_owned();
+    let author = item["author"]["login"].as_str().unwrap_or_default().to_owned();
     let body = item["body"].as_str().filter(|b| !b.is_empty()).map(str::to_owned);
-    let url = item["html_url"].as_str().unwrap_or_default().to_owned();
-    Some(Review { id, author, state, body, url, submitted_at, comments: vec![] })
+    let url = item["url"].as_str().unwrap_or_default().to_owned();
+    let assoc = item["authorAssociation"].as_str().unwrap_or_default().to_ascii_uppercase();
+    Some((Review { id, author, state, body, url, submitted_at, comments: vec![] }, assoc))
+}
+
+fn parse_gql_reviews(node: &Value) -> Vec<(Review, String)> {
+    node["reviews"]["nodes"]
+        .as_array()
+        .map(|list| list.iter().filter(|v| !v.is_null()).filter_map(parse_gql_review).collect())
+        .unwrap_or_default()
+}
+
+/// Computes each trusted reviewer's latest decisive review state (`CHANGES_REQUESTED` or `APPROVED`)
+/// ordered by `(submittedAt, databaseId)`.
+fn latest_reviewer_states(reviews: &[(Review, String)]) -> HashMap<String, (&'static str, DateTime<FixedOffset>, u64)> {
+    let mut latest: HashMap<String, (&'static str, DateTime<FixedOffset>, u64)> = HashMap::new();
+    for (review, assoc) in reviews {
+        if !is_trusted_association(assoc) {
+            continue;
+        }
+        let state = match review.state.as_str() {
+            "CHANGES_REQUESTED" => "CHANGES_REQUESTED",
+            "APPROVED" => "APPROVED",
+            _ => continue,
+        };
+        let Ok(dt) = DateTime::parse_from_rfc3339(&review.submitted_at) else { continue };
+        let reviewer = review.author.to_ascii_lowercase();
+        if reviewer.is_empty() {
+            continue;
+        }
+        match latest.entry(reviewer) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert((state, dt, review.id));
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let (_, prev_dt, prev_id) = *slot.get();
+                if (dt, review.id) > (prev_dt, prev_id) {
+                    slot.insert((state, dt, review.id));
+                }
+            }
+        }
+    }
+    latest
 }
 
 async fn fetch_review_comments(client: &Client, slug: &str, number: u64, review_id: u64) -> Result<Vec<ReviewComment>, Error> {
@@ -1045,54 +1188,82 @@ async fn fetch_review_comments(client: &Client, slug: &str, number: u64, review_
         .collect())
 }
 
-async fn fetch_pr_by_number(client: &Client, slug: &str, number: u64) -> Result<Option<(PullRequest, String)>, Error> {
-    let item = match client.get(&format!("/repos/{slug}/pulls/{number}")).await {
-        Ok(item) => item,
-        Err(Error::Answered { status: 404 | 410, .. }) => return Ok(None),
+async fn fetch_pr_graphql(
+    client: &Client,
+    slug: &str,
+    number: u64,
+    include_reviews: bool,
+) -> Result<Option<(PullRequest, String, Vec<(Review, String)>)>, Error> {
+    let (owner, name) = split_slug(slug);
+    let query = if include_reviews { PR_SINGLE_REVIEWS_QUERY } else { PR_SINGLE_QUERY };
+    let data = match client.graphql(query, serde_json::json!({ "owner": owner, "name": name, "number": number })).await {
+        Ok(data) => data,
+        Err(Error::Answered { status: 404, .. }) => return Ok(None),
         Err(err) => return Err(err),
     };
-    let state = item["state"].as_str().unwrap_or_default().to_owned();
-    Ok(parse_pr(slug, &item).map(|pr| (pr, state)))
+    let repo_obj = match require_repository(&data, slug) {
+        Ok(repo) => repo,
+        Err(Error::Answered { status: 404, .. }) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let pr_node = &repo_obj["pullRequest"];
+    if pr_node.is_null() || !pr_node.is_object() {
+        return Ok(None);
+    }
+    let state = pr_node["state"].as_str().unwrap_or_default().to_ascii_uppercase();
+    let reviews = if include_reviews { parse_gql_reviews(pr_node) } else { vec![] };
+    Ok(parse_gql_pr(slug, pr_node).map(|pr| (pr, state, reviews)))
 }
 
-/// Polls pull requests in `query.repo` for `query.event`, applying `base`, `label`, `drafts`, `forks`,
-/// and `since` filters, honoring `skip` before detail lookups, retrying released keys in `retry_keys`,
-/// using `cache` for conditional GETs on CI-poll endpoints, and rotating across open PRs with `cursor`.
+/// Polls pull requests in `query.repo` for `query.event` over GitHub GraphQL, applying `base`, `label`,
+/// `drafts`, `forks`, and `since` filters, resuming truncated scans from `after`, honoring `skip`, and
+/// retrying released keys in `retry_keys`.
 pub async fn poll_prs(
     token: &str,
     query: &PrQuery<'_>,
+    after: Option<&str>,
     skip: &(dyn Fn(&str) -> bool + Sync),
     retry_keys: &[String],
-    cache: Option<&EtagCache>,
-    cursor: Option<&mut usize>,
 ) -> Result<PrScan, String> {
     let slug = parse_repo(query.repo)?;
     let since_dt = DateTime::parse_from_rfc3339(query.since).map_err(|e| format!("invalid GitHub watermark {:?}: {e}", query.since))?;
     let wanted_label = query.label.trim();
+    let (owner, name) = split_slug(&slug);
     let client = Client::new(token);
     let map_err = |e: Error| map_repo_error(&slug, e);
     let key_prefix = format!("{PR_KEY_PREFIX}{}#", slug.to_ascii_lowercase());
     let retry_set: HashSet<&str> = retry_keys.iter().map(String::as_str).collect();
     let mut matched = Vec::new();
+    let mut cursor = after.map(str::to_owned);
     let mut truncated = false;
+    let mut next_cursor = None;
 
     match query.event {
         PrEvent::Opened => {
             let mut seen_numbers = HashSet::new();
             let mut matched_numbers = HashSet::new();
-            let mut events_lookups = 0usize;
-            'pages: for page in 1..=PR_PAGES {
-                let path = format!("/repos/{slug}/pulls?state=open&sort=updated&direction=desc&per_page=100&page={page}");
-                let raw = client.get(&path).await.map_err(&map_err)?;
-                let items = raw.as_array().ok_or_else(|| "GitHub sent a bad pull requests response".to_owned())?;
-                let last = items.len() < 100;
-                for item in items {
-                    let Some(pr) = parse_pr(&slug, item) else { continue };
+            for page in 1..=PR_PAGES {
+                let data = client
+                    .graphql(PR_OPENED_QUERY, serde_json::json!({ "owner": owner, "name": name, "after": cursor }))
+                    .await
+                    .map_err(&map_err)?;
+                let repo_obj = require_repository(&data, &slug).map_err(&map_err)?;
+                let conn = &repo_obj["pullRequests"];
+                let Some(nodes) = conn["nodes"].as_array() else {
+                    return Err("GitHub sent a bad pull requests response".to_owned());
+                };
+                let mut reached_since = false;
+                for node in nodes {
+                    if node.is_null() {
+                        continue;
+                    }
+                    let Some(pr) = parse_gql_pr(&slug, node) else { continue };
                     let Ok(updated_dt) = DateTime::parse_from_rfc3339(&pr.updated_at) else { continue };
                     if updated_dt <= since_dt {
-                        break 'pages;
+                        reached_since = true;
+                        break;
                     }
-                    if !seen_numbers.insert(pr.number) || !matches_pr(&pr, query.base, query.label, query.drafts, query.forks, true) {
+                    if !seen_numbers.insert(pr.number) || !pr_matches_filters(&pr, query.base, query.label, query.drafts, query.forks, true) {
                         continue;
                     }
                     let key = pr_match_key(&slug, pr.number, PrEvent::Opened, &pr.head_sha, None);
@@ -1103,13 +1274,7 @@ pub async fn poll_prs(
                     let matched_at = if created_dt > since_dt {
                         Some(pr.created_at.clone())
                     } else if !query.drafts || !wanted_label.is_empty() {
-                        if events_lookups < EVENTS_LOOKUPS_MAX {
-                            events_lookups += 1;
-                            pr_open_event_after(&client, &slug, pr.number, query.drafts, wanted_label, since_dt).await.map_err(&map_err)?
-                        } else {
-                            truncated = true;
-                            None
-                        }
+                        gql_pr_open_event_after(node, query.drafts, wanted_label, since_dt)
                     } else {
                         None
                     };
@@ -1118,12 +1283,20 @@ pub async fn poll_prs(
                         matched.push(PrMatch { event: PrEvent::Opened, pr, checks: None, review: None, matched_at });
                     }
                 }
-                if last {
+                if reached_since {
+                    break;
+                }
+                let has_next = conn["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
+                let end_cursor = conn["pageInfo"]["endCursor"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+                if !has_next || end_cursor.is_none() {
                     break;
                 }
                 if page == PR_PAGES {
                     truncated = true;
+                    next_cursor = end_cursor;
+                    break;
                 }
+                cursor = end_cursor;
             }
             for rk in retry_keys {
                 let Some(rest) = rk.strip_prefix(&key_prefix) else { continue };
@@ -1132,8 +1305,8 @@ pub async fn poll_prs(
                 if matched_numbers.contains(&number) || skip(rk) {
                     continue;
                 }
-                if let Some((pr, state)) = fetch_pr_by_number(&client, &slug, number).await.map_err(&map_err)? {
-                    if state == "open" && matches_pr(&pr, query.base, query.label, query.drafts, query.forks, true) {
+                if let Some((pr, state, _)) = fetch_pr_graphql(&client, &slug, number, false).await.map_err(&map_err)? {
+                    if state == "OPEN" && pr_matches_filters(&pr, query.base, query.label, query.drafts, query.forks, true) {
                         matched_numbers.insert(pr.number);
                         let matched_at = pr.created_at.clone();
                         matched.push(PrMatch { event: PrEvent::Opened, pr, checks: None, review: None, matched_at });
@@ -1143,16 +1316,33 @@ pub async fn poll_prs(
         }
         PrEvent::ChecksPassed | PrEvent::ChecksFailed => {
             let mut seen_numbers = HashSet::new();
-            let mut candidates = Vec::new();
             for page in 1..=PR_PAGES {
-                let path = format!("/repos/{slug}/pulls?state=open&sort=updated&direction=desc&per_page=100&page={page}");
-                let (raw, _, _) = client.get_cached(&path, cache).await.map_err(&map_err)?;
-                let items = raw.as_array().ok_or_else(|| "GitHub sent a bad pull requests response".to_owned())?;
-                let last = items.len() < 100;
-                for item in items {
-                    let Some(pr) = parse_pr(&slug, item) else { continue };
+                let data = client
+                    .graphql(PR_CHECKS_QUERY, serde_json::json!({ "owner": owner, "name": name, "after": cursor }))
+                    .await
+                    .map_err(&map_err)?;
+                let repo_obj = require_repository(&data, &slug).map_err(&map_err)?;
+                let conn = &repo_obj["pullRequests"];
+                let Some(nodes) = conn["nodes"].as_array() else {
+                    return Err("GitHub sent a bad pull requests response".to_owned());
+                };
+                for node in nodes {
+                    if node.is_null() {
+                        continue;
+                    }
+                    let Some(mut pr) = parse_gql_pr(&slug, node) else { continue };
+                    let commit = node["commits"]["nodes"]
+                        .as_array()
+                        .and_then(|arr| arr.last())
+                        .and_then(|c| c.get("commit"))
+                        .filter(|v| v.is_object());
+                    if pr.head_sha.is_empty() {
+                        if let Some(oid) = commit.and_then(|c| c["oid"].as_str()).filter(|s| !s.is_empty()) {
+                            pr.head_sha = oid.to_owned();
+                        }
+                    }
                     if !seen_numbers.insert(pr.number)
-                        || !matches_pr(&pr, query.base, query.label, query.drafts, query.forks, true)
+                        || !pr_matches_filters(&pr, query.base, query.label, query.drafts, query.forks, true)
                         || pr.head_sha.is_empty()
                     {
                         continue;
@@ -1161,32 +1351,35 @@ pub async fn poll_prs(
                     if skip(&key) {
                         continue;
                     }
-                    candidates.push((pr, key));
-                }
-                if last {
-                    break;
-                }
-                if page == PR_PAGES {
-                    truncated = true;
-                }
-            }
-            let total_candidates = candidates.len();
-            if total_candidates > 0 {
-                let start = cursor.as_deref().copied().unwrap_or(0) % total_candidates;
-                let mut detail_lookups = 0usize;
-                let mut visited = 0usize;
-                for offset in 0..total_candidates {
-                    if detail_lookups >= PR_DETAIL_LOOKUPS_MAX {
-                        truncated = true;
-                        break;
+                    let Some(commit) = commit else { continue };
+                    let ctx_conn = &commit["statusCheckRollup"]["contexts"];
+                    let mut contexts: Vec<Value> = ctx_conn["nodes"].as_array().cloned().unwrap_or_default();
+                    let suites: Vec<Value> = commit["checkSuites"]["nodes"].as_array().cloned().unwrap_or_default();
+
+                    let mut ctx_has_next = ctx_conn["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
+                    let mut ctx_cursor = ctx_conn["pageInfo"]["endCursor"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+                    let mut ctx_pages = 1usize;
+                    let commit_oid = commit["oid"].as_str().filter(|s| !s.is_empty()).unwrap_or(&pr.head_sha);
+                    while ctx_has_next && ctx_pages < CONTEXT_PAGES_MAX {
+                        let Some(next_after) = ctx_cursor.take() else { break };
+                        let more_data = client
+                            .graphql(
+                                COMMIT_CONTEXTS_QUERY,
+                                serde_json::json!({ "owner": owner, "name": name, "oid": commit_oid, "after": next_after }),
+                            )
+                            .await
+                            .map_err(&map_err)?;
+                        let more_repo = require_repository(&more_data, &slug).map_err(&map_err)?;
+                        let more_conn = &more_repo["object"]["statusCheckRollup"]["contexts"];
+                        if let Some(more_nodes) = more_conn["nodes"].as_array() {
+                            contexts.extend(more_nodes.iter().cloned());
+                        }
+                        ctx_has_next = more_conn["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
+                        ctx_cursor = more_conn["pageInfo"]["endCursor"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+                        ctx_pages += 1;
                     }
-                    let idx = (start + offset) % total_candidates;
-                    visited += 1;
-                    let (pr, key) = &candidates[idx];
-                    let (summary, all_cached) = evaluate_checks(&client, &slug, &pr.head_sha, cache).await.map_err(&map_err)?;
-                    if !all_cached {
-                        detail_lookups += 1;
-                    }
+
+                    let summary = evaluate_commit_checks(&contexts, &suites);
                     if summary.total == 0 || summary.pending > 0 {
                         continue;
                     }
@@ -1199,53 +1392,59 @@ pub async fn poll_prs(
                     };
                     if ok {
                         let matched_at = if summary.latest_at.is_empty() { pr.updated_at.clone() } else { summary.latest_at.clone() };
-                        matched.push(PrMatch { event: query.event, pr: pr.clone(), checks: Some(summary), review: None, matched_at });
+                        matched.push(PrMatch { event: query.event, pr, checks: Some(summary), review: None, matched_at });
                     }
                 }
-                if let Some(cur) = cursor {
-                    *cur = (start + visited) % total_candidates;
+                let has_next = conn["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
+                let end_cursor = conn["pageInfo"]["endCursor"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+                if !has_next || end_cursor.is_none() {
+                    break;
                 }
-            } else if let Some(cur) = cursor {
-                *cur = 0;
+                if page == PR_PAGES {
+                    truncated = true;
+                    next_cursor = end_cursor;
+                    break;
+                }
+                cursor = end_cursor;
             }
         }
         PrEvent::ChangesRequested | PrEvent::Approved => {
             let target_state = if query.event == PrEvent::ChangesRequested { "CHANGES_REQUESTED" } else { "APPROVED" };
             let mut seen_numbers = HashSet::new();
             let mut seen_keys = HashSet::new();
-            let mut detail_lookups = 0usize;
-            'pages: for page in 1..=PR_PAGES {
-                let path = format!("/repos/{slug}/pulls?state=open&sort=updated&direction=desc&per_page=100&page={page}");
-                let raw = client.get(&path).await.map_err(&map_err)?;
-                let items = raw.as_array().ok_or_else(|| "GitHub sent a bad pull requests response".to_owned())?;
-                let last = items.len() < 100;
-                for item in items {
-                    let Some(pr) = parse_pr(&slug, item) else { continue };
-                    let Ok(updated_dt) = DateTime::parse_from_rfc3339(&pr.updated_at) else { continue };
-                    if updated_dt <= since_dt {
-                        break 'pages;
-                    }
-                    if !seen_numbers.insert(pr.number) || !matches_pr(&pr, query.base, query.label, query.drafts, query.forks, true) {
+            for page in 1..=PR_PAGES {
+                let data = client
+                    .graphql(PR_REVIEWS_QUERY, serde_json::json!({ "owner": owner, "name": name, "after": cursor }))
+                    .await
+                    .map_err(&map_err)?;
+                let repo_obj = require_repository(&data, &slug).map_err(&map_err)?;
+                let conn = &repo_obj["pullRequests"];
+                let Some(nodes) = conn["nodes"].as_array() else {
+                    return Err("GitHub sent a bad pull requests response".to_owned());
+                };
+                let mut reached_since = false;
+                for node in nodes {
+                    if node.is_null() {
                         continue;
                     }
-                    if detail_lookups >= PR_DETAIL_LOOKUPS_MAX {
-                        truncated = true;
-                        break 'pages;
+                    let Some(pr) = parse_gql_pr(&slug, node) else { continue };
+                    let Ok(updated_dt) = DateTime::parse_from_rfc3339(&pr.updated_at) else { continue };
+                    if updated_dt <= since_dt {
+                        reached_since = true;
+                        break;
                     }
-                    detail_lookups += 1;
-                    let reviews_path = format!("/repos/{slug}/pulls/{}/reviews?per_page=100", pr.number);
-                    let (first, link) = client.get_with_link(&reviews_path).await.map_err(&map_err)?;
-                    let mut review_items = first.as_array().cloned().unwrap_or_default();
-                    if let Some(last_path) = link.as_deref().and_then(|header| last_page_path(&client.api, &slug, &format!("/pulls/{}/reviews", pr.number), header)) {
-                        let tail = client.get(&last_path).await.map_err(&map_err)?;
-                        if let Some(more) = tail.as_array() {
-                            review_items.extend(more.iter().cloned());
-                        }
+                    if !seen_numbers.insert(pr.number) || !pr_matches_filters(&pr, query.base, query.label, query.drafts, query.forks, true) {
+                        continue;
                     }
+                    let reviews = parse_gql_reviews(node);
+                    let latest_by_reviewer = latest_reviewer_states(&reviews);
                     let mut seen_reviews = HashSet::new();
-                    for raw_review in review_items {
-                        let Some(mut review) = parse_review(&raw_review) else { continue };
-                        if !seen_reviews.insert(review.id) || review.state != target_state {
+                    for (mut review, assoc) in reviews {
+                        if !seen_reviews.insert(review.id) || review.state != target_state || !is_trusted_association(&assoc) {
+                            continue;
+                        }
+                        let reviewer = review.author.to_ascii_lowercase();
+                        if !latest_by_reviewer.get(&reviewer).is_some_and(|(st, _, _)| *st == target_state) {
                             continue;
                         }
                         let Ok(sub_dt) = DateTime::parse_from_rfc3339(&review.submitted_at) else { continue };
@@ -1261,12 +1460,20 @@ pub async fn poll_prs(
                         matched.push(PrMatch { event: query.event, pr: pr.clone(), checks: None, review: Some(review), matched_at });
                     }
                 }
-                if last {
+                if reached_since {
+                    break;
+                }
+                let has_next = conn["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
+                let end_cursor = conn["pageInfo"]["endCursor"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+                if !has_next || end_cursor.is_none() {
                     break;
                 }
                 if page == PR_PAGES {
                     truncated = true;
+                    next_cursor = end_cursor;
+                    break;
                 }
+                cursor = end_cursor;
             }
             for rk in retry_keys {
                 let Some(rest) = rk.strip_prefix(&key_prefix) else { continue };
@@ -1275,17 +1482,17 @@ pub async fn poll_prs(
                 if seen_keys.contains(rk.as_str()) || skip(rk) {
                     continue;
                 }
-                let Some((pr, state)) = fetch_pr_by_number(&client, &slug, number).await.map_err(&map_err)? else { continue };
-                if state != "open" || !matches_pr(&pr, query.base, query.label, query.drafts, query.forks, true) {
+                let Some((pr, state, reviews)) = fetch_pr_graphql(&client, &slug, number, true).await.map_err(&map_err)? else { continue };
+                if state != "OPEN" || !pr_matches_filters(&pr, query.base, query.label, query.drafts, query.forks, true) {
                     continue;
                 }
-                let raw_review = match client.get(&format!("/repos/{slug}/pulls/{number}/reviews/{review_id}")).await {
-                    Ok(v) => v,
-                    Err(Error::Answered { status: 404 | 410, .. }) => continue,
-                    Err(err) => return Err(map_err(err)),
-                };
-                let Some(mut review) = parse_review(&raw_review) else { continue };
-                if review.state != target_state {
+                let latest_by_reviewer = latest_reviewer_states(&reviews);
+                let Some((mut review, assoc)) = reviews.into_iter().find(|(r, _)| r.id == review_id) else { continue };
+                if review.state != target_state || !is_trusted_association(&assoc) {
+                    continue;
+                }
+                let reviewer = review.author.to_ascii_lowercase();
+                if !latest_by_reviewer.get(&reviewer).is_some_and(|(st, _, _)| *st == target_state) {
                     continue;
                 }
                 review.comments = fetch_review_comments(&client, &slug, number, review.id).await.map_err(&map_err)?;
@@ -1297,23 +1504,33 @@ pub async fn poll_prs(
         PrEvent::Merged => {
             let mut seen_numbers = HashSet::new();
             let mut matched_numbers = HashSet::new();
-            'pages: for page in 1..=PR_PAGES {
-                let path = format!("/repos/{slug}/pulls?state=closed&sort=updated&direction=desc&per_page=100&page={page}");
-                let raw = client.get(&path).await.map_err(&map_err)?;
-                let items = raw.as_array().ok_or_else(|| "GitHub sent a bad pull requests response".to_owned())?;
-                let last = items.len() < 100;
-                for item in items {
-                    let Some(pr) = parse_pr(&slug, item) else { continue };
+            for page in 1..=PR_PAGES {
+                let data = client
+                    .graphql(PR_MERGED_QUERY, serde_json::json!({ "owner": owner, "name": name, "after": cursor }))
+                    .await
+                    .map_err(&map_err)?;
+                let repo_obj = require_repository(&data, &slug).map_err(&map_err)?;
+                let conn = &repo_obj["pullRequests"];
+                let Some(nodes) = conn["nodes"].as_array() else {
+                    return Err("GitHub sent a bad pull requests response".to_owned());
+                };
+                let mut reached_since = false;
+                for node in nodes {
+                    if node.is_null() {
+                        continue;
+                    }
+                    let Some(pr) = parse_gql_pr(&slug, node) else { continue };
                     let Ok(updated_dt) = DateTime::parse_from_rfc3339(&pr.updated_at) else { continue };
                     if updated_dt <= since_dt {
-                        break 'pages;
+                        reached_since = true;
+                        break;
                     }
                     if !seen_numbers.insert(pr.number) {
                         continue;
                     }
                     let Some(merged_at) = pr.merged_at.clone() else { continue };
                     let Ok(merged_dt) = DateTime::parse_from_rfc3339(&merged_at) else { continue };
-                    if merged_dt <= since_dt || !matches_pr(&pr, query.base, query.label, query.drafts, query.forks, false) {
+                    if merged_dt <= since_dt || !pr_matches_filters(&pr, query.base, query.label, query.drafts, query.forks, false) {
                         continue;
                     }
                     let key = pr_match_key(&slug, pr.number, PrEvent::Merged, "", None);
@@ -1323,12 +1540,20 @@ pub async fn poll_prs(
                     matched_numbers.insert(pr.number);
                     matched.push(PrMatch { event: PrEvent::Merged, pr, checks: None, review: None, matched_at: merged_at });
                 }
-                if last {
+                if reached_since {
+                    break;
+                }
+                let has_next = conn["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
+                let end_cursor = conn["pageInfo"]["endCursor"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+                if !has_next || end_cursor.is_none() {
                     break;
                 }
                 if page == PR_PAGES {
                     truncated = true;
+                    next_cursor = end_cursor;
+                    break;
                 }
+                cursor = end_cursor;
             }
             for rk in retry_keys {
                 let Some(rest) = rk.strip_prefix(&key_prefix) else { continue };
@@ -1337,9 +1562,9 @@ pub async fn poll_prs(
                 if matched_numbers.contains(&number) || skip(rk) {
                     continue;
                 }
-                if let Some((pr, _)) = fetch_pr_by_number(&client, &slug, number).await.map_err(&map_err)? {
+                if let Some((pr, _, _)) = fetch_pr_graphql(&client, &slug, number, false).await.map_err(&map_err)? {
                     if let Some(merged_at) = pr.merged_at.clone() {
-                        if matches_pr(&pr, query.base, query.label, query.drafts, query.forks, false) {
+                        if pr_matches_filters(&pr, query.base, query.label, query.drafts, query.forks, false) {
                             matched_numbers.insert(pr.number);
                             matched.push(PrMatch { event: PrEvent::Merged, pr, checks: None, review: None, matched_at: merged_at });
                         }
@@ -1356,7 +1581,7 @@ pub async fn poll_prs(
             .then_with(|| a.pr.number.cmp(&b.pr.number))
             .then_with(|| a.review.as_ref().map(|r| r.id).cmp(&b.review.as_ref().map(|r| r.id)))
     });
-    Ok(PrScan { matches: matched, truncated })
+    Ok(PrScan { matches: matched, truncated, next_cursor })
 }
 
 async fn get(token: &str, path: &str) -> Result<Value, String> {
@@ -1512,26 +1737,55 @@ mod tests {
         }
     }
 
-    fn spawn_mock_github<F>(handler: F) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>)
+    fn read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, Value)> {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = std::io::Read::read(stream, &mut chunk).ok()?;
+            if n == 0 {
+                return None;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let header_str = String::from_utf8_lossy(&raw[..header_end]);
+        let target = header_str.lines().next().unwrap_or_default().split_whitespace().nth(1).unwrap_or_default().to_owned();
+        let content_len = header_str
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0);
+        while raw.len() < header_end + content_len {
+            let n = std::io::Read::read(stream, &mut chunk).ok()?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        }
+        let body_bytes = &raw[header_end..raw.len().min(header_end + content_len)];
+        let body = if body_bytes.is_empty() { Value::Null } else { serde_json::from_slice(body_bytes).unwrap_or(Value::Null) };
+        Some((target, body))
+    }
+
+    fn spawn_mock_github<F>(handler: F) -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>)
     where
-        F: Fn(&str, &str) -> MockResponse + Send + Sync + 'static,
+        F: Fn(&str, &Value) -> MockResponse + Send + Sync + 'static,
     {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = format!("http://{}", listener.local_addr().unwrap());
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
         let seen_bg = seen.clone();
-        let addr_bg = addr.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
-                let mut buf = [0u8; 8192];
-                let Ok(n) = std::io::Read::read(&mut stream, &mut buf) else { continue };
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let first_line = req.lines().next().unwrap_or_default();
-                let target = first_line.split_whitespace().nth(1).unwrap_or_default().to_owned();
-                seen_bg.lock().unwrap().push(target.clone());
-                let resp = handler(&target, &addr_bg);
+                let Some((target, req_body)) = read_http_request(&mut stream) else { continue };
+                seen_bg.lock().unwrap().push((target.clone(), req_body.clone()));
+                let resp = handler(&target, &req_body);
                 let body = resp.body.to_string();
                 let mut extra = String::new();
                 for (k, v) in resp.headers {
@@ -1549,7 +1803,7 @@ mod tests {
         (addr, seen)
     }
 
-    fn gh_issue_json(number: u64, title: &str, created_at: &str, labels: &[&str], is_pr: bool) -> Value {
+    fn gh_issue_rest_json(number: u64, title: &str, created_at: &str, labels: &[&str], is_pr: bool) -> Value {
         let mut v = serde_json::json!({
             "id": 1000 + number,
             "number": number,
@@ -1566,190 +1820,27 @@ mod tests {
         v
     }
 
-    fn run_async<T>(fut: impl std::future::Future<Output = T>) -> T {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(fut)
-    }
-
-    #[test]
-    fn labeled_issues_handles_new_issues_prs_pagination_events_link_last_skip_and_encoding() {
-        let since = "2026-10-19T10:00:00Z";
-        let (addr, seen) = spawn_mock_github(move |target, base| {
-            if target.starts_with("/repos/acme/app/issues?") && target.contains("&page=1") {
-                let mut page1 = Vec::new();
-                // 95 PRs + 5 real issues = 100 raw items so pagination MUST continue to page 2.
-                for i in 1..=95 {
-                    page1.push(gh_issue_json(500 + i, "PR", "2026-10-19T10:05:00Z", &["needs triage"], true));
-                }
-                // #10: new issue created after since -> fast path, 0 /events calls.
-                page1.push(gh_issue_json(10, "Fresh issue", "2026-10-19T10:05:00Z", &["Needs Triage"], false));
-                // #11: old issue labeled after since, found on /events page 3 via Link rel="last".
-                page1.push(gh_issue_json(11, "Old newly labeled", "2026-10-01T09:00:00Z", &["needs triage"], false));
-                // #12: old issue labeled BEFORE since (only commented later) -> excluded.
-                page1.push(gh_issue_json(12, "Old already labeled", "2026-10-01T08:00:00Z", &["needs triage"], false));
-                // #13: old issue already handled (`skip(13) == true`) -> 0 /events calls.
-                page1.push(gh_issue_json(13, "Already handled", "2026-10-01T07:00:00Z", &["needs triage"], false));
-                // #14: missing label defensively filtered out.
-                page1.push(gh_issue_json(14, "Wrong label", "2026-10-19T10:06:00Z", &["other"], false));
-                MockResponse::ok(Value::Array(page1))
-            } else if target.starts_with("/repos/acme/app/issues?") && target.contains("&page=2") {
-                // #9: created earlier than #10, must appear before #10 in oldest-first output.
-                MockResponse::ok(Value::Array(vec![gh_issue_json(9, "Earlier fresh", "2026-10-19T10:01:00Z", &["needs triage"], false)]))
-            } else if target == "/repos/acme/app/issues/11/events?per_page=100" {
-                let link = format!("<{base}/repos/acme/app/issues/11/events?per_page=100&page=2>; rel=\"next\", <{base}/repos/acme/app/issues/11/events?per_page=100&page=3>; rel=\"last\"");
-                MockResponse::ok(serde_json::json!([
-                    { "event": "labeled", "label": { "name": "unrelated" }, "created_at": "2026-10-01T09:05:00Z" }
-                ]))
-                .with_header("Link", &link)
-            } else if target == "/repos/acme/app/issues/11/events?per_page=100&page=3" {
-                MockResponse::ok(serde_json::json!([
-                    { "event": "labeled", "label": { "name": "NEEDS TRIAGE" }, "created_at": "2026-10-19T10:02:00Z" }
-                ]))
-            } else if target == "/repos/acme/app/issues/12/events?per_page=100" {
-                // Foreign-host Link header must be ignored.
-                MockResponse::ok(serde_json::json!([
-                    { "event": "labeled", "label": { "name": "needs triage" }, "created_at": "2026-10-01T08:05:00Z" }
-                ]))
-                .with_header("Link", "<https://evil.example/repos/acme/app/issues/12/events?per_page=100&page=2>; rel=\"last\"")
-            } else {
-                MockResponse::err(500, &format!("unexpected target {target}"))
+    fn gql_issue_node(number: u64, title: &str, created_at: &str, updated_at: &str, labels: &[&str], labeled_events: &[(&str, &str)]) -> Value {
+        serde_json::json!({
+            "databaseId": 1000 + number,
+            "number": number,
+            "title": title,
+            "body": format!("Body of #{number}"),
+            "url": format!("https://github.com/acme/app/issues/{number}"),
+            "author": { "login": "alice" },
+            "labels": { "nodes": labels.iter().map(|l| serde_json::json!({ "name": l })).collect::<Vec<_>>() },
+            "createdAt": created_at,
+            "updatedAt": updated_at,
+            "timelineItems": {
+                "nodes": labeled_events.iter().map(|(label, at)| serde_json::json!({
+                    "createdAt": at,
+                    "label": { "name": label }
+                })).collect::<Vec<_>>()
             }
-        });
-        let _guard = TestApiGuard::set(addr);
-
-        let scan = run_async(labeled_issues("ghp_test", "https://github.com/acme/app.git", "needs triage", since, &|n| n == 13)).unwrap();
-        assert!(!scan.truncated);
-        let found = scan.issues;
-        let numbers: Vec<u64> = found.iter().map(|i| i.number).collect();
-        assert_eq!(numbers, vec![11, 9, 10], "oldest created_at first; PRs, wrong-label, old-commented, and skipped excluded");
-        assert_eq!(found[0].repo, "acme/app");
-        assert_eq!(found[0].author, "alice");
-
-        let requests = seen.lock().unwrap().clone();
-        assert!(
-            requests[0].contains("labels=needs+triage") || requests[0].contains("labels=needs%20triage"),
-            "label with space must be URL-encoded: {}",
-            requests[0]
-        );
-        assert!(requests.iter().any(|r| r.contains("page=2")), "must paginate past 100 raw items even when 95 are PRs");
-        assert!(!requests.iter().any(|r| r.contains("/issues/10/events")), "fresh issue skips /events");
-        assert!(!requests.iter().any(|r| r.contains("/issues/13/events")), "skipped issue never calls /events");
-        assert!(requests.iter().any(|r| r.ends_with("/issues/11/events?per_page=100&page=3")), "follows rel=last");
+        })
     }
 
-    #[test]
-    fn labeled_issues_with_empty_label_matches_new_issues_only_and_makes_no_events_calls() {
-        let since = "2026-10-19T10:00:00Z";
-        let (addr, seen) = spawn_mock_github(|target, _| {
-            if target.starts_with("/repos/acme/app/issues?") {
-                assert!(!target.contains("labels="), "empty label omits labels param: {target}");
-                MockResponse::ok(Value::Array(vec![
-                    gh_issue_json(20, "New without labels", "2026-10-19T10:03:00Z", &[], false),
-                    gh_issue_json(21, "Old commented issue", "2026-10-10T10:00:00Z", &["bug"], false),
-                ]))
-            } else {
-                MockResponse::err(500, &format!("unexpected {target}"))
-            }
-        });
-        let _guard = TestApiGuard::set(addr);
-
-        let scan = run_async(labeled_issues("ghp_test", "acme/app", "", since, &|_| false)).unwrap();
-        assert!(!scan.truncated);
-        assert_eq!(scan.issues.iter().map(|i| i.number).collect::<Vec<_>>(), vec![20]);
-        assert!(seen.lock().unwrap().iter().all(|r| !r.contains("/events")));
-    }
-
-    #[test]
-    fn labeled_issues_maps_http_errors_and_detects_rate_limits() {
-        let since = "2026-10-19T10:00:00Z";
-        let (addr, _) = spawn_mock_github(|target, _| {
-            if target.contains("/repos/acme/missing/") {
-                MockResponse::err(404, "Not Found")
-            } else if target.contains("/repos/acme/moved/") {
-                MockResponse::err(301, "Moved Permanently")
-            } else if target.contains("/repos/acme/rl403/") {
-                MockResponse::err(403, "API rate limit exceeded").with_header("x-ratelimit-remaining", "0")
-            } else if target.contains("/repos/acme/rl429/") {
-                MockResponse::err(429, "Too Many Requests")
-            } else if target.contains("/repos/acme/unauth/") {
-                MockResponse::err(401, "Bad credentials")
-            } else {
-                MockResponse::err(403, "Resource not accessible by personal access token")
-            }
-        });
-        let _guard = TestApiGuard::set(addr);
-
-        let e404 = run_async(labeled_issues("t", "acme/missing", "", since, &|_| false)).unwrap_err();
-        assert_eq!(e404, "GitHub repository acme/missing was not found or this token cannot read it");
-        assert!(!is_rate_limited(&e404));
-
-        let e301 = run_async(labeled_issues("t", "acme/moved", "", since, &|_| false)).unwrap_err();
-        assert_eq!(e301, "GitHub repository acme/moved moved: update the workflow's repository");
-        assert!(!is_rate_limited(&e301));
-
-        let e403_rl = run_async(labeled_issues("t", "acme/rl403", "", since, &|_| false)).unwrap_err();
-        assert!(is_rate_limited(&e403_rl), "{e403_rl}");
-
-        let e429 = run_async(labeled_issues("t", "acme/rl429", "", since, &|_| false)).unwrap_err();
-        assert_eq!(e429, "GitHub rate limit reached, try again later: Too Many Requests");
-        assert!(is_rate_limited(&e429), "{e429}");
-        assert!(!is_rate_limited("GitHub answered 429 Too Many Requests: Too Many Requests"));
-
-        let e401 = run_async(labeled_issues("t", "acme/unauth", "", since, &|_| false)).unwrap_err();
-        assert!(!is_rate_limited(&e401), "{e401}");
-
-        let e403_perm = run_async(labeled_issues("t", "acme/forbidden", "", since, &|_| false)).unwrap_err();
-        assert!(!is_rate_limited(&e403_perm), "{e403_perm}");
-    }
-
-    fn spawn_mock_github_req<F>(handler: F) -> (String, std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>)
-    where
-        F: Fn(&str, Option<&str>, &str) -> MockResponse + Send + Sync + 'static,
-    {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = format!("http://{}", listener.local_addr().unwrap());
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Option<String>)>::new()));
-        let seen_bg = seen.clone();
-        let addr_bg = addr.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { break };
-                let mut buf = [0u8; 8192];
-                let Ok(n) = std::io::Read::read(&mut stream, &mut buf) else { continue };
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let mut lines = req.lines();
-                let first_line = lines.next().unwrap_or_default();
-                let target = first_line.split_whitespace().nth(1).unwrap_or_default().to_owned();
-                let if_none_match = lines
-                    .find_map(|line| {
-                        let (k, v) = line.split_once(':')?;
-                        k.eq_ignore_ascii_case("if-none-match").then(|| v.trim().to_owned())
-                    });
-                seen_bg.lock().unwrap().push((target.clone(), if_none_match.clone()));
-                let resp = handler(&target, if_none_match.as_deref(), &addr_bg);
-                let mut extra = String::new();
-                for (k, v) in resp.headers {
-                    extra.push_str(&format!("{k}: {v}\r\n"));
-                }
-                if resp.status == 304 {
-                    let head = format!("HTTP/1.1 304 Not Modified\r\n{extra}Connection: close\r\n\r\n");
-                    let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
-                } else {
-                    let body = resp.body.to_string();
-                    let head = format!(
-                        "HTTP/1.1 {} OK\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
-                        resp.status,
-                        body.len()
-                    );
-                    let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
-                    let _ = std::io::Write::write_all(&mut stream, body.as_bytes());
-                }
-            }
-        });
-        (addr, seen)
-    }
-
-    fn gh_pr_json(
+    fn gql_pr_node(
         number: u64,
         title: &str,
         state: &str,
@@ -1763,38 +1854,259 @@ mod tests {
         merged_at: Option<&str>,
     ) -> Value {
         serde_json::json!({
-            "id": 5000 + number,
+            "databaseId": 5000 + number,
             "number": number,
             "state": state,
             "title": title,
             "body": format!("PR body #{number}"),
-            "html_url": format!("https://github.com/acme/app/pull/{number}"),
-            "user": { "login": "alice" },
-            "draft": draft,
-            "head": { "ref": head_ref, "sha": head_sha, "repo": { "full_name": "acme/app" } },
-            "base": { "ref": base_ref },
-            "labels": labels.iter().map(|l| serde_json::json!({ "name": l })).collect::<Vec<_>>(),
-            "created_at": created_at,
-            "updated_at": updated_at,
-            "merged_at": merged_at,
+            "url": format!("https://github.com/acme/app/pull/{number}"),
+            "author": { "login": "alice" },
+            "isDraft": draft,
+            "headRefName": head_ref,
+            "headRefOid": head_sha,
+            "headRepository": { "nameWithOwner": "acme/app" },
+            "baseRefName": base_ref,
+            "labels": { "nodes": labels.iter().map(|l| serde_json::json!({ "name": l })).collect::<Vec<_>>() },
+            "createdAt": created_at,
+            "updatedAt": updated_at,
+            "mergedAt": merged_at,
         })
+    }
+
+    fn gql_workflow_check_run(
+        id: u64,
+        name: &str,
+        wf_name: &str,
+        wf_event: &str,
+        status: &str,
+        conclusion: Option<&str>,
+        completed_at: Option<&str>,
+        started_at: Option<&str>,
+        summary: Option<&str>,
+    ) -> Value {
+        serde_json::json!({
+            "__typename": "CheckRun",
+            "databaseId": id,
+            "name": name,
+            "status": status,
+            "conclusion": conclusion,
+            "startedAt": started_at,
+            "completedAt": completed_at,
+            "detailsUrl": format!("https://github.com/acme/app/runs/{id}"),
+            "title": summary,
+            "summary": summary,
+            "checkSuite": {
+                "app": { "databaseId": 15368, "slug": "github-actions" },
+                "workflowRun": { "event": wf_event, "workflow": { "name": wf_name } }
+            }
+        })
+    }
+
+    fn gql_app_check_run(
+        id: u64,
+        name: &str,
+        app_id: u64,
+        app_slug: &str,
+        status: &str,
+        conclusion: Option<&str>,
+        completed_at: Option<&str>,
+    ) -> Value {
+        serde_json::json!({
+            "__typename": "CheckRun",
+            "databaseId": id,
+            "name": name,
+            "status": status,
+            "conclusion": conclusion,
+            "startedAt": completed_at,
+            "completedAt": completed_at,
+            "detailsUrl": format!("https://github.com/acme/app/runs/{id}"),
+            "title": null,
+            "summary": null,
+            "checkSuite": {
+                "app": { "databaseId": app_id, "slug": app_slug },
+                "workflowRun": null
+            }
+        })
+    }
+
+    fn gql_status_context(id: &str, context: &str, state: &str, created_at: &str, description: Option<&str>) -> Value {
+        serde_json::json!({
+            "__typename": "StatusContext",
+            "id": id,
+            "context": context,
+            "state": state,
+            "description": description,
+            "targetUrl": format!("https://ci.example/{context}"),
+            "createdAt": created_at,
+        })
+    }
+
+    fn run_async<T>(fut: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(fut)
+    }
+
+    #[test]
+    fn labeled_issues_handles_new_issues_pagination_timeline_labels_skip_and_cursor() {
+        let since = "2026-10-19T10:00:00Z";
+        let (addr, seen) = spawn_mock_github(move |target, body| {
+            assert_eq!(target, "/graphql");
+            let vars = &body["variables"];
+            assert_eq!(vars["owner"], "acme");
+            assert_eq!(vars["name"], "app");
+            assert_eq!(vars["labels"], serde_json::json!(["needs triage"]));
+            match vars["after"].as_str() {
+                None => MockResponse::ok(serde_json::json!({
+                    "data": {
+                        "repository": {
+                            "issues": {
+                                "pageInfo": { "hasNextPage": true, "endCursor": "c1" },
+                                "nodes": [
+                                    // #10: new issue created after since
+                                    gql_issue_node(10, "Fresh issue", "2026-10-19T10:05:00Z", "2026-10-19T10:05:00Z", &["Needs Triage"], &[]),
+                                    // #11: old issue labeled after since via inline timelineItems
+                                    gql_issue_node(11, "Old newly labeled", "2026-10-01T09:00:00Z", "2026-10-19T10:04:00Z", &["needs triage"], &[("unrelated", "2026-10-01T09:05:00Z"), ("NEEDS TRIAGE", "2026-10-19T10:02:00Z")]),
+                                    // #12: old issue labeled BEFORE since -> excluded
+                                    gql_issue_node(12, "Old already labeled", "2026-10-01T08:00:00Z", "2026-10-19T10:03:00Z", &["needs triage"], &[("needs triage", "2026-10-01T08:05:00Z")]),
+                                    // #13: skipped via callback
+                                    gql_issue_node(13, "Already handled", "2026-10-19T10:02:00Z", "2026-10-19T10:02:00Z", &["needs triage"], &[]),
+                                    // #14: missing label defensively filtered out
+                                    gql_issue_node(14, "Wrong label", "2026-10-19T10:06:00Z", "2026-10-19T10:06:00Z", &["other"], &[]),
+                                ]
+                            }
+                        }
+                    }
+                })),
+                Some("c1") => MockResponse::ok(serde_json::json!({
+                    "data": {
+                        "repository": {
+                            "issues": {
+                                "pageInfo": { "hasNextPage": true, "endCursor": "c2" },
+                                "nodes": [
+                                    // #9: created earlier than #10 -> must appear before #10 in oldest-first output
+                                    gql_issue_node(9, "Earlier fresh", "2026-10-19T10:01:00Z", "2026-10-19T10:01:00Z", &["needs triage"], &[]),
+                                    // #8: updatedAt <= since -> stops pagination immediately (never fetches c2)
+                                    gql_issue_node(8, "Old", "2026-10-01T08:00:00Z", "2026-10-19T09:59:00Z", &["needs triage"], &[]),
+                                ]
+                            }
+                        }
+                    }
+                })),
+                other => MockResponse::err(500, &format!("unexpected cursor {other:?}")),
+            }
+        });
+        let _guard = TestApiGuard::set(addr);
+
+        let scan = run_async(labeled_issues("ghp_test", "https://github.com/acme/app.git", "needs triage", since, None, &|n| n == 13)).unwrap();
+        assert!(!scan.truncated);
+        assert_eq!(scan.next_cursor, None);
+        let numbers: Vec<u64> = scan.issues.iter().map(|i| i.number).collect();
+        assert_eq!(numbers, vec![11, 9, 10], "oldest created_at first; wrong-label, old-commented, and skipped excluded");
+        assert_eq!(scan.issues[0].repo, "acme/app");
+        assert_eq!(scan.issues[0].author, "alice");
+        assert_eq!(seen.lock().unwrap().len(), 2, "must stop on updatedAt <= since in 2 GraphQL calls");
+    }
+
+    #[test]
+    fn labeled_issues_with_empty_label_matches_new_issues_only() {
+        let since = "2026-10-19T10:00:00Z";
+        let (addr, _) = spawn_mock_github(|target, body| {
+            assert_eq!(target, "/graphql");
+            assert!(body["variables"]["labels"].is_null(), "empty label sends null labels variable");
+            MockResponse::ok(serde_json::json!({
+                "data": {
+                    "repository": {
+                        "issues": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                gql_issue_node(20, "New without labels", "2026-10-19T10:03:00Z", "2026-10-19T10:03:00Z", &[], &[]),
+                                gql_issue_node(21, "Old commented issue", "2026-10-10T10:00:00Z", "2026-10-19T10:02:00Z", &["bug"], &[]),
+                            ]
+                        }
+                    }
+                }
+            }))
+        });
+        let _guard = TestApiGuard::set(addr);
+
+        let scan = run_async(labeled_issues("ghp_test", "acme/app", "", since, None, &|_| false)).unwrap();
+        assert!(!scan.truncated);
+        assert_eq!(scan.issues.iter().map(|i| i.number).collect::<Vec<_>>(), vec![20]);
+    }
+
+    #[test]
+    fn labeled_issues_maps_http_and_graphql_errors_and_detects_rate_limits() {
+        let since = "2026-10-19T10:00:00Z";
+        let (addr, _) = spawn_mock_github(|_, body| {
+            let repo_name = body["variables"]["name"].as_str().unwrap_or_default();
+            match repo_name {
+                "missing" => MockResponse::ok(serde_json::json!({ "data": { "repository": null } })),
+                "gql-notfound" => MockResponse::ok(serde_json::json!({
+                    "data": { "repository": null },
+                    "errors": [{ "type": "NOT_FOUND", "message": "Could not resolve to a Repository with the name 'acme/gql-notfound'." }]
+                })),
+                "gql-ratelimit" => MockResponse::ok(serde_json::json!({
+                    "data": null,
+                    "errors": [{ "type": "RATE_LIMITED", "message": "API rate limit already exceeded for user ID 1." }]
+                })),
+                "gql-partial" => MockResponse::ok(serde_json::json!({
+                    "data": { "repository": { "issues": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] } } },
+                    "errors": [{ "type": "INTERNAL", "message": "Something went wrong while executing your query." }]
+                })),
+                "moved" => MockResponse::err(301, "Moved Permanently"),
+                "rl403" => MockResponse::err(403, "API rate limit exceeded").with_header("x-ratelimit-remaining", "0"),
+                "rl429" => MockResponse::err(429, "Too Many Requests"),
+                "unauth" => MockResponse::err(401, "Bad credentials"),
+                _ => MockResponse::err(403, "Resource not accessible by personal access token"),
+            }
+        });
+        let _guard = TestApiGuard::set(addr);
+
+        let e404 = run_async(labeled_issues("t", "acme/missing", "", since, None, &|_| false)).unwrap_err();
+        assert_eq!(e404, "GitHub repository acme/missing was not found or this token cannot read it");
+        assert!(!is_rate_limited(&e404));
+
+        let egql_404 = run_async(labeled_issues("t", "acme/gql-notfound", "", since, None, &|_| false)).unwrap_err();
+        assert_eq!(egql_404, "GitHub repository acme/gql-notfound was not found or this token cannot read it");
+
+        let egql_rl = run_async(labeled_issues("t", "acme/gql-ratelimit", "", since, None, &|_| false)).unwrap_err();
+        assert!(is_rate_limited(&egql_rl), "GraphQL RATE_LIMITED must trigger is_rate_limited: {egql_rl}");
+
+        let egql_partial = run_async(labeled_issues("t", "acme/gql-partial", "", since, None, &|_| false)).unwrap_err();
+        assert!(egql_partial.contains("GitHub GraphQL error"), "HTTP 200 with errors + partial data must error, never return empty: {egql_partial}");
+
+        let e301 = run_async(labeled_issues("t", "acme/moved", "", since, None, &|_| false)).unwrap_err();
+        assert_eq!(e301, "GitHub repository acme/moved moved: update the workflow's repository");
+
+        let e403_rl = run_async(labeled_issues("t", "acme/rl403", "", since, None, &|_| false)).unwrap_err();
+        assert!(is_rate_limited(&e403_rl), "{e403_rl}");
+
+        let e429 = run_async(labeled_issues("t", "acme/rl429", "", since, None, &|_| false)).unwrap_err();
+        assert_eq!(e429, "GitHub rate limit reached, try again later: Too Many Requests");
+        assert!(is_rate_limited(&e429), "{e429}");
+        assert!(!is_rate_limited("GitHub answered 429 Too Many Requests: Too Many Requests"));
+
+        let e401 = run_async(labeled_issues("t", "acme/unauth", "", since, None, &|_| false)).unwrap_err();
+        assert!(!is_rate_limited(&e401), "{e401}");
+
+        let e403_perm = run_async(labeled_issues("t", "acme/forbidden", "", since, None, &|_| false)).unwrap_err();
+        assert!(!is_rate_limited(&e403_perm), "{e403_perm}");
     }
 
     #[test]
     fn issue_if_matching_filters_closed_prs_301_404_410_and_missing_labels() {
         let (addr, _) = spawn_mock_github(|target, _| match target {
             "/repos/acme/app/issues/1" => {
-                let mut v = gh_issue_json(1, "Open bug", "2026-10-01T10:00:00Z", &["Bug"], false);
+                let mut v = gh_issue_rest_json(1, "Open bug", "2026-10-01T10:00:00Z", &["Bug"], false);
                 v["state"] = serde_json::json!("open");
                 MockResponse::ok(v)
             }
             "/repos/acme/app/issues/2" => {
-                let mut v = gh_issue_json(2, "Closed bug", "2026-10-01T10:00:00Z", &["bug"], false);
+                let mut v = gh_issue_rest_json(2, "Closed bug", "2026-10-01T10:00:00Z", &["bug"], false);
                 v["state"] = serde_json::json!("closed");
                 MockResponse::ok(v)
             }
             "/repos/acme/app/issues/3" => {
-                let mut v = gh_issue_json(3, "Actually PR", "2026-10-01T10:00:00Z", &["bug"], true);
+                let mut v = gh_issue_rest_json(3, "Actually PR", "2026-10-01T10:00:00Z", &["bug"], true);
                 v["state"] = serde_json::json!("open");
                 MockResponse::ok(v)
             }
@@ -1817,40 +2129,45 @@ mod tests {
     #[test]
     fn poll_prs_opened_handles_drafts_ready_for_review_labels_base_and_retry() {
         let since = "2026-10-19T10:00:00Z";
-        let (addr, seen) = spawn_mock_github(|target, base| {
-            if target == "/repos/acme/app/pulls?state=open&sort=updated&direction=desc&per_page=100&page=1" {
-                MockResponse::ok(Value::Array(vec![
-                    // #10: new non-draft targeting main with label -> fast path, 0 events calls
-                    gh_pr_json(10, "New PR", "open", false, "feat/a", "sha10", "main", &["Ready"], "2026-10-19T10:05:00Z", "2026-10-19T10:05:00Z", None),
-                    // #11: draft PR -> excluded when drafts=false
-                    gh_pr_json(11, "Draft PR", "open", true, "feat/b", "sha11", "main", &["ready"], "2026-10-19T10:04:00Z", "2026-10-19T10:04:00Z", None),
-                    // #12: wrong base branch -> excluded
-                    gh_pr_json(12, "Wrong base", "open", false, "feat/c", "sha12", "develop", &["ready"], "2026-10-19T10:04:00Z", "2026-10-19T10:04:00Z", None),
-                    // #13: old PR converted from draft via ready_for_review after since -> included
-                    gh_pr_json(13, "Ready now", "open", false, "feat/d", "sha13", "main", &["ready"], "2026-10-10T09:00:00Z", "2026-10-19T10:03:00Z", None),
-                    // #14: old PR labeled after since on events page 2 -> included
-                    gh_pr_json(14, "Labeled now", "open", false, "feat/e", "sha14", "main", &["ready"], "2026-10-10T08:00:00Z", "2026-10-19T10:02:00Z", None),
-                    // #15: updated_at <= since -> stops listing immediately
-                    gh_pr_json(15, "Old PR", "open", false, "feat/f", "sha15", "main", &["ready"], "2026-10-01T08:00:00Z", "2026-10-19T09:59:00Z", None),
-                ]))
-            } else if target == "/repos/acme/app/issues/13/events?per_page=100" {
-                MockResponse::ok(serde_json::json!([
-                    { "event": "ready_for_review", "created_at": "2026-10-19T10:03:00Z" }
-                ]))
-            } else if target == "/repos/acme/app/issues/14/events?per_page=100" {
-                let link = format!("<{base}/repos/acme/app/issues/14/events?per_page=100&page=2>; rel=\"last\"");
-                MockResponse::ok(serde_json::json!([])).with_header("Link", &link)
-            } else if target == "/repos/acme/app/issues/14/events?per_page=100&page=2" {
-                MockResponse::ok(serde_json::json!([
-                    { "event": "labeled", "label": { "name": "READY" }, "created_at": "2026-10-19T10:02:00Z" }
-                ]))
-            } else if target == "/repos/acme/app/pulls/15" {
-                // Retry of released #15 whose updated_at is before since -> fetched by number and included
-                MockResponse::ok(gh_pr_json(15, "Old PR", "open", false, "feat/f", "sha15", "main", &["ready"], "2026-10-01T08:00:00Z", "2026-10-19T09:59:00Z", None))
-            } else if target == "/repos/acme/app/pulls/16" {
-                MockResponse::err(410, "Gone")
+        let (addr, seen) = spawn_mock_github(|target, body| {
+            assert_eq!(target, "/graphql");
+            let q = body["query"].as_str().unwrap_or_default();
+            if q.contains("pullRequests(") {
+                let mut pr13 = gql_pr_node(13, "Ready now", "OPEN", false, "feat/d", "sha13", "main", &["ready"], "2026-10-10T09:00:00Z", "2026-10-19T10:03:00Z", None);
+                pr13["timelineItems"] = serde_json::json!({ "nodes": [{ "__typename": "ReadyForReviewEvent", "createdAt": "2026-10-19T10:03:00Z" }] });
+                let mut pr14 = gql_pr_node(14, "Labeled now", "OPEN", false, "feat/e", "sha14", "main", &["ready"], "2026-10-10T08:00:00Z", "2026-10-19T10:02:00Z", None);
+                pr14["timelineItems"] = serde_json::json!({ "nodes": [{ "__typename": "LabeledEvent", "createdAt": "2026-10-19T10:02:00Z", "label": { "name": "READY" } }] });
+                MockResponse::ok(serde_json::json!({
+                    "data": {
+                        "repository": {
+                            "pullRequests": {
+                                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                "nodes": [
+                                    gql_pr_node(10, "New PR", "OPEN", false, "feat/a", "sha10", "main", &["Ready"], "2026-10-19T10:05:00Z", "2026-10-19T10:05:00Z", None),
+                                    gql_pr_node(11, "Draft PR", "OPEN", true, "feat/b", "sha11", "main", &["ready"], "2026-10-19T10:04:00Z", "2026-10-19T10:04:00Z", None),
+                                    gql_pr_node(12, "Wrong base", "OPEN", false, "feat/c", "sha12", "develop", &["ready"], "2026-10-19T10:04:00Z", "2026-10-19T10:04:00Z", None),
+                                    pr13,
+                                    pr14,
+                                    // updatedAt <= since stops scan before #15
+                                    gql_pr_node(15, "Old PR", "OPEN", false, "feat/f", "sha15", "main", &["ready"], "2026-10-01T08:00:00Z", "2026-10-19T09:59:00Z", None),
+                                ]
+                            }
+                        }
+                    }
+                }))
+            } else if q.contains("pullRequest(number:") {
+                match body["variables"]["number"].as_u64() {
+                    Some(15) => MockResponse::ok(serde_json::json!({
+                        "data": { "repository": { "pullRequest": gql_pr_node(15, "Old PR", "OPEN", false, "feat/f", "sha15", "main", &["ready"], "2026-10-01T08:00:00Z", "2026-10-19T09:59:00Z", None) } }
+                    })),
+                    Some(16) => MockResponse::ok(serde_json::json!({
+                        "data": { "repository": { "pullRequest": null } },
+                        "errors": [{ "type": "NOT_FOUND", "message": "Could not resolve to a PullRequest with the number of 16." }]
+                    })),
+                    other => MockResponse::err(500, &format!("unexpected PR number {other:?}")),
+                }
             } else {
-                MockResponse::err(500, &format!("unexpected {target}"))
+                MockResponse::err(500, &format!("unexpected query {q}"))
             }
         });
         let _guard = TestApiGuard::set(addr);
@@ -1860,416 +2177,355 @@ mod tests {
             pr_match_key("acme/app", 16, PrEvent::Opened, "", None),
         ];
         let query = PrQuery { repo: "acme/app", event: PrEvent::Opened, base: "main", label: "ready", drafts: false, forks: false, since };
-        let scan = run_async(poll_prs("t", &query, &|_| false, &retry, None, None)).unwrap();
+        let scan = run_async(poll_prs("t", &query, None, &|_| false, &retry)).unwrap();
         assert!(!scan.truncated);
         let numbers: Vec<u64> = scan.matches.iter().map(|m| m.pr.number).collect();
         assert_eq!(numbers, vec![15, 14, 13, 10], "oldest matched_at first; retry #15, labeled #14, ready #13, fresh #10");
-        assert!(!seen.lock().unwrap().iter().any(|r| r.contains("/issues/10/events")), "fresh PR skips /events");
-        assert!(!seen.lock().unwrap().iter().any(|r| r.contains("/issues/11/events")), "draft PR skipped");
+        assert!(seen.lock().unwrap().iter().all(|(t, _)| t == "/graphql"), "Opened makes 0 REST /events calls");
     }
 
     #[test]
-    fn poll_prs_checks_passed_dedups_reruns_handles_empty_statuses_stale_pending_and_new_sha() {
+    fn evaluate_commit_checks_ignores_empty_queued_suites_and_blocks_active_suites() {
+        // S1: Vercel/Cursor/Netlify/Blacksmith empty queued suites (workflowRun: null, checkRuns.totalCount: 0)
+        // next to green CI must NOT block checks-passed.
+        let green_ci = vec![
+            gql_workflow_check_run(101, "test", "CI", "pull_request", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:05:00Z"), Some("2026-10-19T10:01:00Z"), None),
+            gql_workflow_check_run(102, "lint", "CI", "pull_request", "COMPLETED", Some("NEUTRAL"), Some("2026-10-19T10:04:00Z"), Some("2026-10-19T10:01:00Z"), None),
+            gql_workflow_check_run(103, "docs", "CI", "pull_request", "COMPLETED", Some("SKIPPED"), Some("2026-10-19T10:03:00Z"), Some("2026-10-19T10:01:00Z"), None),
+        ];
+        let empty_queued_suites = vec![
+            serde_json::json!({ "status": "COMPLETED", "conclusion": "SUCCESS", "workflowRun": { "databaseId": 1 }, "checkRuns": { "totalCount": 3 } }),
+            serde_json::json!({ "status": "QUEUED", "conclusion": null, "workflowRun": null, "checkRuns": { "totalCount": 0 } }),
+            serde_json::json!({ "status": "QUEUED", "conclusion": null, "workflowRun": null, "checkRuns": { "totalCount": 0 } }),
+        ];
+        let summary = evaluate_commit_checks(&green_ci, &empty_queued_suites);
+        assert_eq!((summary.total, summary.passed, summary.failed.len(), summary.pending, summary.stale), (3, 3, 0, 0, 0));
+        assert_eq!(summary.latest_at, "2026-10-19T10:05:00Z");
+
+        // A queued suite WITH a workflowRun (real GitHub Actions run waiting to spawn jobs) MUST block.
+        let active_wf_suite = vec![
+            serde_json::json!({ "status": "QUEUED", "conclusion": null, "workflowRun": { "databaseId": 99 }, "checkRuns": { "totalCount": 0 } }),
+        ];
+        let pending_wf = evaluate_commit_checks(&green_ci, &active_wf_suite);
+        assert_eq!(pending_wf.pending, 1, "queued suite with workflowRun must count as pending");
+
+        // A suite with action_required AND workflowRun (e.g. fork PR awaiting maintainer approval) MUST block.
+        let approval_suite = vec![
+            serde_json::json!({ "status": "COMPLETED", "conclusion": "ACTION_REQUIRED", "workflowRun": { "databaseId": 100 }, "checkRuns": { "totalCount": 0 } }),
+        ];
+        let pending_approval = evaluate_commit_checks(&green_ci, &approval_suite);
+        assert_eq!(pending_approval.pending, 1, "action_required workflow suite must count as pending");
+
+        // A non-workflow external suite with checkRuns.totalCount > 0 and status IN_PROGRESS MUST block.
+        let external_running = vec![
+            serde_json::json!({ "status": "IN_PROGRESS", "conclusion": null, "workflowRun": null, "checkRuns": { "totalCount": 1 } }),
+        ];
+        let pending_ext = evaluate_commit_checks(&green_ci, &external_running);
+        assert_eq!(pending_ext.pending, 1, "in-progress suite with check runs must count as pending");
+    }
+
+    #[test]
+    fn evaluate_commit_checks_keeps_cancelled_ci_workflow_failed_next_to_other_green_workflows() {
+        // S2 (withastro/astro#18550): CI fails one job and cancels siblings while Lint and Semgrep OSS scan pass.
+        // Because CI has a different workflow name, its failed and cancelled runs are NEVER dropped!
+        let contexts = vec![
+            gql_workflow_check_run(10, "unit-tests", "CI", "pull_request", "COMPLETED", Some("FAILURE"), Some("2026-10-19T10:02:00Z"), Some("2026-10-19T10:00:00Z"), Some("2 tests failed")),
+            gql_workflow_check_run(11, "e2e-tests", "CI", "pull_request", "COMPLETED", Some("CANCELLED"), Some("2026-10-19T10:02:05Z"), Some("2026-10-19T10:00:00Z"), None),
+            gql_workflow_check_run(20, "lint", "Lint", "pull_request", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:03:00Z"), Some("2026-10-19T10:00:00Z"), None),
+            gql_workflow_check_run(30, "semgrep", "Semgrep OSS scan", "pull_request", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:04:00Z"), Some("2026-10-19T10:00:00Z"), None),
+        ];
+        let summary = evaluate_commit_checks(&contexts, &[]);
+        assert_eq!((summary.total, summary.passed, summary.failed.len(), summary.pending, summary.stale), (4, 2, 2, 0, 0));
+        assert_eq!(summary.failed[0].name, "e2e-tests");
+        assert_eq!(summary.failed[0].conclusion, "cancelled");
+        assert_eq!(summary.failed[1].name, "unit-tests");
+        assert_eq!(summary.failed[1].conclusion, "failure");
+        assert_eq!(summary.failed[1].summary.as_deref(), Some("2 tests failed"));
+
+        // Two different workflows with the SAME job name ("test") also never overwrite each other.
+        let same_job_diff_wf = vec![
+            gql_workflow_check_run(10, "test", "Linux", "pull_request", "COMPLETED", Some("FAILURE"), Some("2026-10-19T10:02:00Z"), None, None),
+            gql_workflow_check_run(20, "test", "UI", "pull_request", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:05:00Z"), None, None),
+        ];
+        let s2 = evaluate_commit_checks(&same_job_diff_wf, &[]);
+        assert_eq!((s2.total, s2.passed, s2.failed.len()), (2, 1, 1));
+    }
+
+    #[test]
+    fn evaluate_commit_checks_dedups_reruns_by_workflow_and_handles_pending_status_context() {
+        // S3 (vitejs/vite#24272, #24273, n8n-io/n8n#46132):
+        // A later passing run for the same (workflow, event, check name) replaces the earlier failed run.
+        let rerun_green = vec![
+            gql_workflow_check_run(100, "test", "CI", "pull_request", "COMPLETED", Some("FAILURE"), Some("2026-10-19T10:01:00Z"), None, Some("flaky")),
+            gql_workflow_check_run(200, "test", "CI", "pull_request", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:05:00Z"), None, None),
+            gql_workflow_check_run(101, "check-title", "CI: Check PR Title", "pull_request_target", "COMPLETED", Some("FAILURE"), Some("2026-10-19T10:01:30Z"), None, Some("bad title")),
+            gql_workflow_check_run(201, "check-title", "CI: Check PR Title", "pull_request_target", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:06:00Z"), None, None),
+            gql_app_check_run(300, "CodeRabbit", 4242, "coderabbitai", "COMPLETED", Some("FAILURE"), Some("2026-10-19T10:01:00Z")),
+            gql_app_check_run(301, "CodeRabbit", 4242, "coderabbitai", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:04:00Z")),
+        ];
+        let green = evaluate_commit_checks(&rerun_green, &[]);
+        assert_eq!((green.total, green.passed, green.failed.len(), green.pending, green.stale), (3, 3, 0, 0, 0));
+        assert_eq!(green.latest_at, "2026-10-19T10:06:00Z");
+
+        // With a pending StatusContext ("Required Reviews", like n8n#46132), summary is PENDING (neither green nor red).
+        let mut with_pending_status = rerun_green.clone();
+        with_pending_status.push(gql_status_context("sc1", "Required Reviews", "PENDING", "2026-10-19T10:06:30Z", Some("Waiting for approval")));
+        let pending = evaluate_commit_checks(&with_pending_status, &[]);
+        assert_eq!((pending.total, pending.passed, pending.failed.len(), pending.pending), (4, 3, 0, 1));
+
+        // When a newer StatusContext for the same context succeeds, it replaces the older pending one.
+        with_pending_status.push(gql_status_context("sc2", "Required Reviews", "SUCCESS", "2026-10-19T10:07:00Z", Some("Approved")));
+        let resolved = evaluate_commit_checks(&with_pending_status, &[]);
+        assert_eq!((resolved.total, resolved.passed, resolved.failed.len(), resolved.pending), (4, 4, 0, 0));
+        assert_eq!(resolved.latest_at, "2026-10-19T10:07:00Z");
+
+        // Stale check run counts as stale (blocks ChecksPassed).
+        let stale = evaluate_commit_checks(
+            &[gql_workflow_check_run(400, "build", "CI", "pull_request", "COMPLETED", Some("STALE"), Some("2026-10-19T10:05:00Z"), None, None)],
+            &[],
+        );
+        assert_eq!((stale.total, stale.passed, stale.failed.len(), stale.pending, stale.stale), (1, 0, 0, 0, 1));
+    }
+
+    #[test]
+    fn poll_prs_paginates_commit_contexts_past_300_check_runs() {
         let since = "2026-10-19T10:00:00Z";
-        let (addr, _) = spawn_mock_github(|target, _| {
-            if target == "/repos/acme/app/pulls?state=open&sort=updated&direction=desc&per_page=100&page=1" {
-                MockResponse::ok(Value::Array(vec![
-                    // #20: passes (rerun dedup keeps newer success over older failure; empty statuses[] with state="pending" does NOT block!)
-                    gh_pr_json(20, "Passing PR", "open", false, "feat/20", "sha20", "main", &[], "2026-10-18T10:00:00Z", "2026-10-18T10:00:00Z", None),
-                    // #21: total == 0 -> must NOT fire
-                    gh_pr_json(21, "No checks", "open", false, "feat/21", "sha21", "main", &[], "2026-10-18T10:00:00Z", "2026-10-18T10:00:00Z", None),
-                    // #22: pending check -> waits
-                    gh_pr_json(22, "Pending", "open", false, "feat/22", "sha22", "main", &[], "2026-10-18T10:00:00Z", "2026-10-18T10:00:00Z", None),
-                    // #23: stale check -> blocks ChecksPassed
-                    gh_pr_json(23, "Stale", "open", false, "feat/23", "sha23", "main", &[], "2026-10-18T10:00:00Z", "2026-10-18T10:00:00Z", None),
-                    // #24: passed BEFORE since -> excluded
-                    gh_pr_json(24, "Old pass", "open", false, "feat/24", "sha24", "main", &[], "2026-10-18T10:00:00Z", "2026-10-18T10:00:00Z", None),
-                ]))
-            } else if target.contains("/check-suites?per_page=100&page=1") {
-                MockResponse::ok(serde_json::json!({ "check_suites": [] }))
-            } else if target == "/repos/acme/app/commits/sha20/check-runs?filter=latest&per_page=100&page=1" {
+        let (addr, seen) = spawn_mock_github(|target, body| {
+            assert_eq!(target, "/graphql");
+            let q = body["query"].as_str().unwrap_or_default();
+            if q.contains("pullRequests(") {
+                let page1: Vec<Value> = (1..=100)
+                    .map(|i| gql_workflow_check_run(i, &format!("job-{i}"), "CI", "pull_request", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:02:00Z"), None, None))
+                    .collect();
+                let mut pr = gql_pr_node(90, "Huge monorepo PR", "OPEN", false, "feat/90", "sha90", "main", &[], "2026-10-18T10:00:00Z", "2026-10-18T10:00:00Z", None);
+                pr["commits"] = serde_json::json!({
+                    "nodes": [{
+                        "commit": {
+                            "oid": "sha90",
+                            "statusCheckRollup": {
+                                "contexts": { "pageInfo": { "hasNextPage": true, "endCursor": "ctx-p1" }, "nodes": page1 }
+                            },
+                            "checkSuites": { "nodes": [] }
+                        }
+                    }]
+                });
                 MockResponse::ok(serde_json::json!({
-                    "check_runs": [
-                        { "id": 100, "name": "test", "app": { "id": 1 }, "status": "completed", "conclusion": "failure", "completed_at": "2026-10-19T10:01:00Z" },
-                        { "id": 200, "name": "test", "app": { "id": 1 }, "status": "completed", "conclusion": "success", "completed_at": "2026-10-19T10:05:00Z" },
-                        { "id": 201, "name": "lint", "app": { "id": 1 }, "status": "completed", "conclusion": "neutral", "completed_at": "2026-10-19T10:04:00Z" },
-                        { "id": 202, "name": "docs", "app": { "id": 1 }, "status": "completed", "conclusion": "skipped", "completed_at": "2026-10-19T10:03:00Z" }
-                    ]
+                    "data": { "repository": { "pullRequests": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [pr] } } }
                 }))
-            } else if target == "/repos/acme/app/commits/sha20/status?per_page=100&page=1" {
-                MockResponse::ok(serde_json::json!({ "state": "pending", "statuses": [] }))
-            } else if target == "/repos/acme/app/commits/sha21/check-runs?filter=latest&per_page=100&page=1" {
-                MockResponse::ok(serde_json::json!({ "check_runs": [] }))
-            } else if target == "/repos/acme/app/commits/sha21/status?per_page=100&page=1" {
-                MockResponse::ok(serde_json::json!({ "state": "pending", "statuses": [] }))
-            } else if target == "/repos/acme/app/commits/sha22/check-runs?filter=latest&per_page=100&page=1" {
+            } else if q.contains("object(oid:") {
+                let after = body["variables"]["after"].as_str().unwrap_or_default();
+                let (range, next_cursor, fail_last) = match after {
+                    "ctx-p1" => (101u64..=200, Some("ctx-p2"), false),
+                    "ctx-p2" => (201u64..=300, Some("ctx-p3"), false),
+                    "ctx-p3" => (301u64..=350, None, true),
+                    other => return MockResponse::err(500, &format!("unexpected ctx cursor {other}")),
+                };
+                let mut nodes: Vec<Value> = range
+                    .map(|i| gql_workflow_check_run(i, &format!("job-{i}"), "CI", "pull_request", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:03:00Z"), None, None))
+                    .collect();
+                if fail_last {
+                    nodes.push(gql_workflow_check_run(351, "job-351-late-fail", "CI", "pull_request", "COMPLETED", Some("FAILURE"), Some("2026-10-19T10:05:00Z"), None, Some("boom on page 4")));
+                }
                 MockResponse::ok(serde_json::json!({
-                    "check_runs": [
-                        { "id": 300, "name": "build", "app": { "id": 1 }, "status": "in_progress", "conclusion": null, "started_at": "2026-10-19T10:02:00Z" }
-                    ]
+                    "data": {
+                        "repository": {
+                            "object": {
+                                "statusCheckRollup": {
+                                    "contexts": {
+                                        "pageInfo": { "hasNextPage": next_cursor.is_some(), "endCursor": next_cursor },
+                                        "nodes": nodes
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }))
-            } else if target == "/repos/acme/app/commits/sha22/status?per_page=100&page=1" {
-                MockResponse::ok(serde_json::json!({ "state": "success", "statuses": [{ "context": "ci", "state": "success", "updated_at": "2026-10-19T10:03:00Z" }] }))
-            } else if target == "/repos/acme/app/commits/sha23/check-runs?filter=latest&per_page=100&page=1" {
-                MockResponse::ok(serde_json::json!({
-                    "check_runs": [
-                        { "id": 400, "name": "build", "app": { "id": 1 }, "status": "completed", "conclusion": "stale", "completed_at": "2026-10-19T10:05:00Z" }
-                    ]
-                }))
-            } else if target == "/repos/acme/app/commits/sha23/status?per_page=100&page=1" {
-                MockResponse::ok(serde_json::json!({ "state": "pending", "statuses": [] }))
-            } else if target == "/repos/acme/app/commits/sha24/check-runs?filter=latest&per_page=100&page=1" {
-                MockResponse::ok(serde_json::json!({
-                    "check_runs": [
-                        { "id": 500, "name": "test", "app": { "id": 1 }, "status": "completed", "conclusion": "success", "completed_at": "2026-10-19T09:50:00Z" }
-                    ]
-                }))
-            } else if target == "/repos/acme/app/commits/sha24/status?per_page=100&page=1" {
-                MockResponse::ok(serde_json::json!({ "state": "pending", "statuses": [] }))
             } else {
-                MockResponse::err(500, &format!("unexpected {target}"))
+                MockResponse::err(500, &format!("unexpected query {q}"))
             }
         });
         let _guard = TestApiGuard::set(addr);
 
-        let query = PrQuery { repo: "acme/app", event: PrEvent::ChecksPassed, base: "", label: "", drafts: false, forks: false, since };
-        let scan = run_async(poll_prs("t", &query, &|_| false, &[], None, None)).unwrap();
-        assert!(!scan.truncated);
-        let found = scan.matches;
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].pr.number, 20);
-        let checks = found[0].checks.as_ref().unwrap();
-        assert_eq!((checks.total, checks.passed, checks.failed.len(), checks.pending, checks.stale), (3, 3, 0, 0, 0));
-        assert_eq!(checks.latest_at, "2026-10-19T10:05:00Z");
+        let q_pass = PrQuery { repo: "acme/app", event: PrEvent::ChecksPassed, base: "", label: "", drafts: false, forks: false, since };
+        let passed = run_async(poll_prs("t", &q_pass, None, &|_| false, &[])).unwrap();
+        assert!(passed.matches.is_empty(), "failure on page 4 (>300 check runs) must prevent ChecksPassed");
 
-        // Skipping sha20 skips #20; a different SHA (e.g. sha20_v2) produces a distinct key and would not be skipped.
-        let key_v1 = pr_match_key("acme/app", 20, PrEvent::ChecksPassed, "sha20", None);
-        let key_v2 = pr_match_key("acme/app", 20, PrEvent::ChecksPassed, "sha20_v2", None);
-        assert_ne!(key_v1, key_v2);
-        let skipped = run_async(poll_prs("t", &query, &|k| k == key_v1, &[], None, None)).unwrap();
-        assert!(skipped.matches.is_empty());
+        let q_fail = PrQuery { repo: "acme/app", event: PrEvent::ChecksFailed, base: "", label: "", drafts: false, forks: false, since };
+        let failed = run_async(poll_prs("t", &q_fail, None, &|_| false, &[])).unwrap();
+        assert_eq!(failed.matches.len(), 1);
+        let checks = failed.matches[0].checks.as_ref().unwrap();
+        assert_eq!((checks.total, checks.passed, checks.failed.len()), (351, 350, 1));
+        assert_eq!(checks.failed[0].name, "job-351-late-fail");
+        assert_eq!(checks.failed[0].summary.as_deref(), Some("boom on page 4"));
+        assert_eq!(seen.lock().unwrap().len(), 8, "4 GraphQL calls per poll (1 PR list + 3 context pages)");
     }
 
     #[test]
-    fn poll_prs_checks_failed_waits_for_settlement_and_uses_etag_304_cache() {
+    fn poll_prs_reviews_enforces_trusted_associations_newest_state_comments_and_retry() {
         let since = "2026-10-19T10:00:00Z";
-        let settled_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let settled_bg = settled_flag.clone();
-        let (addr, seen) = spawn_mock_github_req(move |target, if_none_match, _| {
-            if target == "/repos/acme/app/pulls?state=open&sort=updated&direction=desc&per_page=100&page=1" {
-                if if_none_match == Some("\"etag-pulls-1\"") {
-                    return MockResponse { status: 304, headers: vec![], body: Value::Null };
-                }
-                MockResponse::ok(Value::Array(vec![
-                    gh_pr_json(30, "Broken CI", "open", false, "feat/30", "sha30", "main", &[], "2026-10-18T10:00:00Z", "2026-10-18T10:00:00Z", None),
-                ]))
-                .with_header("ETag", "\"etag-pulls-1\"")
-            } else if target == "/repos/acme/app/commits/sha30/check-suites?per_page=100&page=1" {
-                if if_none_match == Some("\"etag-suites-1\"") {
-                    return MockResponse { status: 304, headers: vec![], body: Value::Null };
-                }
-                MockResponse::ok(serde_json::json!({ "check_suites": [] })).with_header("ETag", "\"etag-suites-1\"")
-            } else if target == "/repos/acme/app/commits/sha30/check-runs?filter=latest&per_page=100&page=1" {
-                if !settled_bg.load(std::sync::atomic::Ordering::SeqCst) {
-                    return MockResponse::ok(serde_json::json!({
-                        "check_runs": [
-                            { "id": 1, "name": "unit", "app": { "id": 1 }, "status": "completed", "conclusion": "failure", "html_url": "https://github.com/acme/app/runs/1", "output": { "summary": "2 failed" }, "completed_at": "2026-10-19T10:02:00Z" },
-                            { "id": 2, "name": "e2e", "app": { "id": 1 }, "status": "in_progress", "conclusion": null, "started_at": "2026-10-19T10:01:00Z" }
+        let (addr, seen) = spawn_mock_github(|target, body| {
+            if target == "/graphql" {
+                let q = body["query"].as_str().unwrap_or_default();
+                if q.contains("pullRequests(") {
+                    let mut pr40 = gql_pr_node(40, "Review me", "OPEN", false, "feat/40", "sha40", "main", &[], "2026-10-18T10:00:00Z", "2026-10-19T10:09:00Z", None);
+                    pr40["reviews"] = serde_json::json!({
+                        "nodes": [
+                            // Untrusted associations MUST be rejected (S4)
+                            { "databaseId": 10, "state": "CHANGES_REQUESTED", "authorAssociation": "NONE", "author": { "login": "stranger1" }, "body": "evil", "url": "https://github.com/acme/app/pull/40#r10", "submittedAt": "2026-10-19T10:05:00Z" },
+                            { "databaseId": 11, "state": "CHANGES_REQUESTED", "authorAssociation": "FIRST_TIME_CONTRIBUTOR", "author": { "login": "stranger2" }, "body": "evil", "url": "https://github.com/acme/app/pull/40#r11", "submittedAt": "2026-10-19T10:05:00Z" },
+                            { "databaseId": 12, "state": "APPROVED", "authorAssociation": "CONTRIBUTOR", "author": { "login": "stranger3" }, "body": "lgtm", "url": "https://github.com/acme/app/pull/40#r12", "submittedAt": "2026-10-19T10:05:00Z" },
+                            { "databaseId": 13, "state": "CHANGES_REQUESTED", "author": { "login": "missing-assoc" }, "body": "evil", "url": "https://github.com/acme/app/pull/40#r13", "submittedAt": "2026-10-19T10:05:00Z" },
+                            // COMMENTED & old review skipped
+                            { "databaseId": 1, "state": "COMMENTED", "authorAssociation": "OWNER", "author": { "login": "bob" }, "body": "nit", "url": "https://github.com/acme/app/pull/40#r1", "submittedAt": "2026-10-19T10:01:00Z" },
+                            { "databaseId": 2, "state": "CHANGES_REQUESTED", "authorAssociation": "OWNER", "author": { "login": "bob" }, "body": "Old review", "url": "https://github.com/acme/app/pull/40#r2", "submittedAt": "2026-10-19T09:00:00Z" },
+                            // Trusted MEMBER requesting changes -> matched
+                            { "databaseId": 3, "state": "CHANGES_REQUESTED", "authorAssociation": "MEMBER", "author": { "login": "carol" }, "body": "Please fix error handling", "url": "https://github.com/acme/app/pull/40#r3", "submittedAt": "2026-10-19T10:05:00Z" },
+                            // Trusted OWNER approving -> matched for Approved
+                            { "databaseId": 4, "state": "APPROVED", "authorAssociation": "OWNER", "author": { "login": "dave" }, "body": "LGTM", "url": "https://github.com/acme/app/pull/40#r4", "submittedAt": "2026-10-19T10:06:00Z" },
+                            // Trusted COLLABORATOR requested changes then later approved -> #5 superseded (Small #4), #6 matches Approved!
+                            { "databaseId": 5, "state": "CHANGES_REQUESTED", "authorAssociation": "COLLABORATOR", "author": { "login": "frank" }, "body": "Fix typo", "url": "https://github.com/acme/app/pull/40#r5", "submittedAt": "2026-10-19T10:07:00Z" },
+                            { "databaseId": 6, "state": "APPROVED", "authorAssociation": "COLLABORATOR", "author": { "login": "frank" }, "body": "Looks good now", "url": "https://github.com/acme/app/pull/40#r6", "submittedAt": "2026-10-19T10:08:00Z" }
                         ]
-                    }));
+                    });
+                    MockResponse::ok(serde_json::json!({
+                        "data": { "repository": { "pullRequests": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [pr40] } } }
+                    }))
+                } else if q.contains("pullRequest(number:") {
+                    let mut pr41 = gql_pr_node(41, "Released PR", "OPEN", false, "feat/41", "sha41", "main", &[], "2026-10-10T10:00:00Z", "2026-10-18T10:00:00Z", None);
+                    pr41["reviews"] = serde_json::json!({
+                        "nodes": [
+                            { "databaseId": 98, "state": "CHANGES_REQUESTED", "authorAssociation": "NONE", "author": { "login": "outsider" }, "body": "Untrusted retry", "url": "https://github.com/acme/app/pull/41#r98", "submittedAt": "2026-10-18T10:00:00Z" },
+                            { "databaseId": 99, "state": "CHANGES_REQUESTED", "authorAssociation": "COLLABORATOR", "author": { "login": "erin" }, "body": "Retry me", "url": "https://github.com/acme/app/pull/41#r99", "submittedAt": "2026-10-18T10:00:00Z" }
+                        ]
+                    });
+                    MockResponse::ok(serde_json::json!({ "data": { "repository": { "pullRequest": pr41 } } }))
+                } else {
+                    MockResponse::err(500, &format!("unexpected query {q}"))
                 }
-                if if_none_match == Some("\"etag-runs-2\"") {
-                    return MockResponse { status: 304, headers: vec![], body: Value::Null };
-                }
-                MockResponse::ok(serde_json::json!({
-                    "check_runs": [
-                        { "id": 1, "name": "unit", "app": { "id": 1 }, "status": "completed", "conclusion": "failure", "html_url": "https://github.com/acme/app/runs/1", "output": { "summary": "2 failed" }, "completed_at": "2026-10-19T10:02:00Z" },
-                        { "id": 2, "name": "e2e", "app": { "id": 1 }, "status": "completed", "conclusion": "success", "completed_at": "2026-10-19T10:05:00Z" }
-                    ]
-                }))
-                .with_header("ETag", "\"etag-runs-2\"")
-            } else if target == "/repos/acme/app/commits/sha30/status?per_page=100&page=1" {
-                if if_none_match == Some("\"etag-status-1\"") {
-                    return MockResponse { status: 304, headers: vec![], body: Value::Null };
-                }
-                MockResponse::ok(serde_json::json!({
-                    "state": "failure",
-                    "statuses": [
-                        { "context": "vercel", "state": "error", "target_url": "https://vercel.com/build/1", "description": "Build errored", "updated_at": "2026-10-19T10:04:00Z" }
-                    ]
-                }))
-                .with_header("ETag", "\"etag-status-1\"")
-            } else {
-                MockResponse::err(500, &format!("unexpected {target}"))
-            }
-        });
-        let _guard = TestApiGuard::set(addr);
-        let cache = EtagCache::new();
-        let query = PrQuery { repo: "acme/app", event: PrEvent::ChecksFailed, base: "", label: "", drafts: false, forks: false, since };
-
-        // First poll: e2e still pending -> waits.
-        let first = run_async(poll_prs("t", &query, &|_| false, &[], Some(&cache), None)).unwrap();
-        assert!(first.matches.is_empty(), "must wait while pending > 0");
-
-        // Second poll: e2e settled -> pulls list, suites & status answer 304 from cache, check-runs returns 200 with ETag.
-        settled_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        let second = run_async(poll_prs("t", &query, &|_| false, &[], Some(&cache), None)).unwrap();
-        assert_eq!(second.matches.len(), 1);
-        let checks = second.matches[0].checks.as_ref().unwrap();
-        assert_eq!((checks.total, checks.passed, checks.failed.len(), checks.pending), (3, 1, 2, 0));
-        assert_eq!(checks.failed[0].name, "unit");
-        assert_eq!(checks.failed[0].conclusion, "failure");
-        assert_eq!(checks.failed[0].summary.as_deref(), Some("2 failed"));
-        assert_eq!(checks.failed[1].name, "vercel");
-        assert_eq!(checks.failed[1].conclusion, "error");
-
-        // Third poll (unskipped): all four endpoints hit 304 Not Modified and still return the same match!
-        let third = run_async(poll_prs("t", &query, &|_| false, &[], Some(&cache), None)).unwrap();
-        assert_eq!(third.matches.len(), 1);
-        let reqs = seen.lock().unwrap().clone();
-        assert!(reqs.iter().any(|(t, hdr)| t.starts_with("/repos/acme/app/pulls?") && hdr.as_deref() == Some("\"etag-pulls-1\"")));
-        assert!(reqs.iter().any(|(t, hdr)| t.contains("/check-suites?") && hdr.as_deref() == Some("\"etag-suites-1\"")));
-        assert!(reqs.iter().any(|(t, hdr)| t.contains("/check-runs?") && hdr.as_deref() == Some("\"etag-runs-2\"")));
-        assert!(reqs.iter().any(|(t, hdr)| t.contains("/status?") && hdr.as_deref() == Some("\"etag-status-1\"")));
-    }
-
-    #[test]
-    fn poll_prs_reviews_fetches_inline_comments_filters_states_and_retries_released_review() {
-        let since = "2026-10-19T10:00:00Z";
-        let (addr, seen) = spawn_mock_github(|target, _| {
-            if target == "/repos/acme/app/pulls?state=open&sort=updated&direction=desc&per_page=100&page=1" {
-                MockResponse::ok(Value::Array(vec![
-                    gh_pr_json(40, "Review me", "open", false, "feat/40", "sha40", "main", &[], "2026-10-18T10:00:00Z", "2026-10-19T10:05:00Z", None),
-                ]))
-            } else if target == "/repos/acme/app/pulls/40/reviews?per_page=100" {
-                MockResponse::ok(serde_json::json!([
-                    { "id": 1, "state": "COMMENTED", "user": { "login": "bob" }, "body": "nit", "html_url": "https://github.com/acme/app/pull/40#r1", "submitted_at": "2026-10-19T10:01:00Z" },
-                    { "id": 2, "state": "CHANGES_REQUESTED", "user": { "login": "bob" }, "body": "Old review", "html_url": "https://github.com/acme/app/pull/40#r2", "submitted_at": "2026-10-19T09:00:00Z" },
-                    { "id": 3, "state": "CHANGES_REQUESTED", "user": { "login": "carol" }, "body": "Please fix error handling", "html_url": "https://github.com/acme/app/pull/40#r3", "submitted_at": "2026-10-19T10:05:00Z" },
-                    { "id": 4, "state": "APPROVED", "user": { "login": "dave" }, "body": "LGTM", "html_url": "https://github.com/acme/app/pull/40#r4", "submitted_at": "2026-10-19T10:06:00Z" }
-                ]))
             } else if target == "/repos/acme/app/pulls/40/reviews/3/comments?per_page=100" {
-                MockResponse::ok(serde_json::json!([
-                    { "path": "src/main.rs", "line": 42, "body": "Handle None here" }
-                ]))
-            } else if target == "/repos/acme/app/pulls/40/reviews/4/comments?per_page=100" {
+                MockResponse::ok(serde_json::json!([{ "path": "src/main.rs", "line": 42, "body": "Handle None here" }]))
+            } else if target == "/repos/acme/app/pulls/40/reviews/4/comments?per_page=100" || target == "/repos/acme/app/pulls/40/reviews/6/comments?per_page=100" {
                 MockResponse::ok(serde_json::json!([]))
-            } else if target == "/repos/acme/app/pulls/41" {
-                MockResponse::ok(gh_pr_json(41, "Released PR", "open", false, "feat/41", "sha41", "main", &[], "2026-10-10T10:00:00Z", "2026-10-18T10:00:00Z", None))
-            } else if target == "/repos/acme/app/pulls/41/reviews/99" {
-                MockResponse::ok(serde_json::json!({
-                    "id": 99, "state": "CHANGES_REQUESTED", "user": { "login": "erin" }, "body": "Retry me", "html_url": "https://github.com/acme/app/pull/41#r99", "submitted_at": "2026-10-18T10:00:00Z"
-                }))
             } else if target == "/repos/acme/app/pulls/41/reviews/99/comments?per_page=100" {
-                MockResponse::ok(serde_json::json!([
-                    { "path": "src/lib.rs", "original_line": 12, "body": "Use Result" }
-                ]))
+                MockResponse::ok(serde_json::json!([{ "path": "src/lib.rs", "original_line": 12, "body": "Use Result" }]))
             } else {
                 MockResponse::err(500, &format!("unexpected {target}"))
             }
         });
         let _guard = TestApiGuard::set(addr);
 
-        let retry = vec![pr_match_key("acme/app", 41, PrEvent::ChangesRequested, "", Some(99))];
+        let retry = vec![
+            pr_match_key("acme/app", 41, PrEvent::ChangesRequested, "", Some(98)),
+            pr_match_key("acme/app", 41, PrEvent::ChangesRequested, "", Some(99)),
+        ];
         let q_changes = PrQuery { repo: "acme/app", event: PrEvent::ChangesRequested, base: "", label: "", drafts: false, forks: false, since };
-        let changes = run_async(poll_prs("t", &q_changes, &|_| false, &retry, None, None)).unwrap().matches;
-        assert_eq!(changes.len(), 2);
+        let changes = run_async(poll_prs("t", &q_changes, None, &|_| false, &retry)).unwrap().matches;
+        assert_eq!(changes.len(), 2, "must reject NONE/FIRST_TIME_CONTRIBUTOR/missing/superseded reviews and untrusted retry #98");
         assert_eq!(changes[0].pr.number, 41);
+        assert_eq!(changes[0].review.as_ref().unwrap().id, 99);
         assert_eq!(changes[0].review.as_ref().unwrap().comments[0].line, Some(12));
         assert_eq!(changes[1].pr.number, 40);
         let rev3 = changes[1].review.as_ref().unwrap();
         assert_eq!((rev3.id, rev3.author.as_str(), rev3.comments.len()), (3, "carol", 1));
         assert_eq!(rev3.comments[0].path, "src/main.rs");
-        assert!(!seen.lock().unwrap().iter().any(|r| r.contains("/reviews/1/comments")), "unmatched review skips /comments");
-        assert!(!seen.lock().unwrap().iter().any(|r| r.contains("/reviews/2/comments")), "old review skips /comments");
+        let reqs = seen.lock().unwrap().clone();
+        assert!(!reqs.iter().any(|(t, _)| t.contains("/reviews/1/comments") || t.contains("/reviews/2/comments") || t.contains("/reviews/5/comments") || t.contains("/reviews/10/comments") || t.contains("/reviews/98/comments")));
 
         let q_approved = PrQuery { repo: "acme/app", event: PrEvent::Approved, base: "", label: "", drafts: false, forks: false, since };
-        let approved = run_async(poll_prs("t", &q_approved, &|_| false, &[], None, None)).unwrap().matches;
-        assert_eq!(approved.len(), 1);
-        assert_eq!(approved[0].review.as_ref().unwrap().id, 4);
+        let approved = run_async(poll_prs("t", &q_approved, None, &|_| false, &[])).unwrap().matches;
+        let approved_ids: Vec<u64> = approved.iter().map(|m| m.review.as_ref().unwrap().id).collect();
+        assert_eq!(approved_ids, vec![4, 6], "OWNER #4 and COLLABORATOR #6 accepted; CONTRIBUTOR #12 rejected");
     }
 
     #[test]
-    fn poll_prs_merged_skips_closed_unmerged_filters_base_and_retries_released() {
+    fn poll_prs_merged_filters_base_since_and_retries_released() {
         let since = "2026-10-19T10:00:00Z";
-        let (addr, _) = spawn_mock_github(|target, _| {
-            if target == "/repos/acme/app/pulls?state=closed&sort=updated&direction=desc&per_page=100&page=1" {
-                MockResponse::ok(Value::Array(vec![
-                    // #50: closed without merge -> skipped
-                    gh_pr_json(50, "Closed unmerged", "closed", false, "feat/50", "sha50", "main", &[], "2026-10-18T10:00:00Z", "2026-10-19T10:05:00Z", None),
-                    // #51: merged into main after since -> matched
-                    gh_pr_json(51, "Shipped", "closed", false, "feat/51", "sha51", "main", &[], "2026-10-18T10:00:00Z", "2026-10-19T10:04:00Z", Some("2026-10-19T10:04:00Z")),
-                    // #52: merged into release branch -> filtered by base="main"
-                    gh_pr_json(52, "Other base", "closed", false, "feat/52", "sha52", "release", &[], "2026-10-18T10:00:00Z", "2026-10-19T10:03:00Z", Some("2026-10-19T10:03:00Z")),
-                    // #53: merged before since -> skipped
-                    gh_pr_json(53, "Old merge", "closed", false, "feat/53", "sha53", "main", &[], "2026-10-10T10:00:00Z", "2026-10-19T10:02:00Z", Some("2026-10-19T09:00:00Z")),
-                ]))
-            } else if target == "/repos/acme/app/pulls/54" {
-                MockResponse::ok(gh_pr_json(54, "Released merge", "closed", false, "feat/54", "sha54", "main", &[], "2026-10-10T10:00:00Z", "2026-10-18T10:00:00Z", Some("2026-10-18T10:00:00Z")))
+        let (addr, _) = spawn_mock_github(|target, body| {
+            assert_eq!(target, "/graphql");
+            let q = body["query"].as_str().unwrap_or_default();
+            if q.contains("states: [MERGED]") {
+                MockResponse::ok(serde_json::json!({
+                    "data": {
+                        "repository": {
+                            "pullRequests": {
+                                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                "nodes": [
+                                    // #50: missing mergedAt -> defensively skipped
+                                    gql_pr_node(50, "No mergedAt", "MERGED", false, "feat/50", "sha50", "main", &[], "2026-10-18T10:00:00Z", "2026-10-19T10:05:00Z", None),
+                                    // #51: merged into main after since -> matched
+                                    gql_pr_node(51, "Shipped", "MERGED", false, "feat/51", "sha51", "main", &[], "2026-10-18T10:00:00Z", "2026-10-19T10:04:00Z", Some("2026-10-19T10:04:00Z")),
+                                    // #52: merged into release branch -> filtered by base="main"
+                                    gql_pr_node(52, "Other base", "MERGED", false, "feat/52", "sha52", "release", &[], "2026-10-18T10:00:00Z", "2026-10-19T10:03:00Z", Some("2026-10-19T10:03:00Z")),
+                                    // #53: merged before since -> skipped
+                                    gql_pr_node(53, "Old merge", "MERGED", false, "feat/53", "sha53", "main", &[], "2026-10-10T10:00:00Z", "2026-10-19T10:02:00Z", Some("2026-10-19T09:00:00Z")),
+                                ]
+                            }
+                        }
+                    }
+                }))
+            } else if q.contains("pullRequest(number:") && body["variables"]["number"].as_u64() == Some(54) {
+                MockResponse::ok(serde_json::json!({
+                    "data": {
+                        "repository": {
+                            "pullRequest": gql_pr_node(54, "Released merge", "MERGED", false, "feat/54", "sha54", "main", &[], "2026-10-10T10:00:00Z", "2026-10-18T10:00:00Z", Some("2026-10-18T10:00:00Z"))
+                        }
+                    }
+                }))
             } else {
-                MockResponse::err(500, &format!("unexpected {target}"))
+                MockResponse::err(500, &format!("unexpected query {q}"))
             }
         });
         let _guard = TestApiGuard::set(addr);
 
         let retry = vec![pr_match_key("acme/app", 54, PrEvent::Merged, "", None)];
         let query = PrQuery { repo: "acme/app", event: PrEvent::Merged, base: "main", label: "", drafts: false, forks: false, since };
-        let found = run_async(poll_prs("t", &query, &|_| false, &retry, None, None)).unwrap().matches;
+        let found = run_async(poll_prs("t", &query, None, &|_| false, &retry)).unwrap().matches;
         let numbers: Vec<u64> = found.iter().map(|m| m.pr.number).collect();
         assert_eq!(numbers, vec![54, 51]);
     }
 
     #[test]
-    fn evaluate_checks_keeps_same_name_checks_across_suites_and_ignores_superseded_cancelled_suites() {
-        let since = "2026-10-19T10:00:00Z";
-        let (addr, _) = spawn_mock_github(|target, _| {
-            if target == "/repos/acme/app/pulls?state=open&sort=updated&direction=desc&per_page=100&page=1" {
-                MockResponse::ok(Value::Array(vec![
-                    // #60: two active suites (linux.yml + ui.yml) both have job "test" — one fails, one passes -> MUST fail, never pass
-                    gh_pr_json(60, "Same job name", "open", false, "feat/60", "sha60", "main", &[], "2026-10-18T10:00:00Z", "2026-10-18T10:00:00Z", None),
-                    // #61: older cancelled suite superseded by newer passing suite from same app -> passes
-                    gh_pr_json(61, "Superseded cancelled", "open", false, "feat/61", "sha61", "main", &[], "2026-10-18T10:00:00Z", "2026-10-18T10:00:00Z", None),
-                    // #62: cancelled run without /check-suites entry superseded by higher suite_id passing run -> passes
-                    gh_pr_json(62, "Fallback cancelled", "open", false, "feat/62", "sha62", "main", &[], "2026-10-18T10:00:00Z", "2026-10-18T10:00:00Z", None),
-                ]))
-            } else if target == "/repos/acme/app/commits/sha60/check-suites?per_page=100&page=1" {
-                MockResponse::ok(serde_json::json!({
-                    "check_suites": [
-                        { "id": 1001, "app": { "id": 15368 }, "status": "completed", "conclusion": "failure", "latest_check_runs_count": 1, "updated_at": "2026-10-19T10:02:00Z" },
-                        { "id": 1002, "app": { "id": 15368 }, "status": "completed", "conclusion": "success", "latest_check_runs_count": 1, "updated_at": "2026-10-19T10:05:00Z" }
-                    ]
-                }))
-            } else if target == "/repos/acme/app/commits/sha60/check-runs?filter=latest&per_page=100&page=1" {
-                MockResponse::ok(serde_json::json!({
-                    "check_runs": [
-                        { "id": 10, "name": "test", "app": { "id": 15368 }, "check_suite": { "id": 1001 }, "status": "completed", "conclusion": "failure", "completed_at": "2026-10-19T10:02:00Z" },
-                        { "id": 20, "name": "test", "app": { "id": 15368 }, "check_suite": { "id": 1002 }, "status": "completed", "conclusion": "success", "completed_at": "2026-10-19T10:05:00Z" }
-                    ]
-                }))
-            } else if target == "/repos/acme/app/commits/sha61/check-suites?per_page=100&page=1" {
-                MockResponse::ok(serde_json::json!({
-                    "check_suites": [
-                        { "id": 2001, "app": { "id": 15368 }, "status": "completed", "conclusion": "cancelled", "latest_check_runs_count": 1, "updated_at": "2026-10-19T10:01:00Z" },
-                        { "id": 2002, "app": { "id": 15368 }, "status": "completed", "conclusion": "success", "latest_check_runs_count": 1, "updated_at": "2026-10-19T10:05:00Z" }
-                    ]
-                }))
-            } else if target == "/repos/acme/app/commits/sha61/check-runs?filter=latest&per_page=100&page=1" {
-                MockResponse::ok(serde_json::json!({
-                    "check_runs": [
-                        { "id": 30, "name": "test", "app": { "id": 15368 }, "check_suite": { "id": 2001 }, "status": "completed", "conclusion": "cancelled", "completed_at": "2026-10-19T10:01:00Z" },
-                        { "id": 40, "name": "test", "app": { "id": 15368 }, "check_suite": { "id": 2002 }, "status": "completed", "conclusion": "success", "completed_at": "2026-10-19T10:05:00Z" }
-                    ]
-                }))
-            } else if target == "/repos/acme/app/commits/sha62/check-suites?per_page=100&page=1" {
-                MockResponse::ok(serde_json::json!({ "check_suites": [] }))
-            } else if target == "/repos/acme/app/commits/sha62/check-runs?filter=latest&per_page=100&page=1" {
-                MockResponse::ok(serde_json::json!({
-                    "check_runs": [
-                        { "id": 50, "name": "test", "app": { "id": 15368 }, "check_suite": { "id": 3001 }, "status": "completed", "conclusion": "cancelled", "completed_at": "2026-10-19T10:01:00Z" },
-                        { "id": 60, "name": "test", "app": { "id": 15368 }, "check_suite": { "id": 3002 }, "status": "completed", "conclusion": "success", "completed_at": "2026-10-19T10:05:00Z" }
-                    ]
-                }))
-            } else if target.ends_with("/status?per_page=100&page=1") {
-                MockResponse::ok(serde_json::json!({ "state": "pending", "statuses": [] }))
-            } else {
-                MockResponse::err(500, &format!("unexpected {target}"))
-            }
-        });
-        let _guard = TestApiGuard::set(addr);
-
-        let q_pass = PrQuery { repo: "acme/app", event: PrEvent::ChecksPassed, base: "", label: "", drafts: false, forks: false, since };
-        let passed = run_async(poll_prs("t", &q_pass, &|_| false, &[], None, None)).unwrap().matches;
-        let passed_nums: Vec<u64> = passed.iter().map(|m| m.pr.number).collect();
-        assert_eq!(passed_nums, vec![61, 62], "#60 must never pass when one suite's 'test' failed; #61 and #62 supersede old cancelled runs");
-
-        let q_fail = PrQuery { repo: "acme/app", event: PrEvent::ChecksFailed, base: "", label: "", drafts: false, forks: false, since };
-        let failed = run_async(poll_prs("t", &q_fail, &|_| false, &[], None, None)).unwrap().matches;
-        assert_eq!(failed.len(), 1);
-        assert_eq!(failed[0].pr.number, 60);
-        let checks = failed[0].checks.as_ref().unwrap();
-        assert_eq!((checks.total, checks.passed, checks.failed.len()), (2, 1, 1));
-    }
-
-    #[test]
-    fn evaluate_checks_blocks_on_queued_or_action_required_check_suites() {
-        let since = "2026-10-19T10:00:00Z";
-        let (addr, _) = spawn_mock_github(|target, _| {
-            if target == "/repos/acme/app/pulls?state=open&sort=updated&direction=desc&per_page=100&page=1" {
-                MockResponse::ok(Value::Array(vec![
-                    gh_pr_json(70, "Queued suite", "open", false, "feat/70", "sha70", "main", &[], "2026-10-18T10:00:00Z", "2026-10-18T10:00:00Z", None),
-                    gh_pr_json(71, "Approval needed", "open", false, "feat/71", "sha71", "main", &[], "2026-10-18T10:00:00Z", "2026-10-18T10:00:00Z", None),
-                ]))
-            } else if target == "/repos/acme/app/commits/sha70/check-suites?per_page=100&page=1" {
-                MockResponse::ok(serde_json::json!({
-                    "check_suites": [
-                        { "id": 1, "app": { "id": 1 }, "status": "completed", "conclusion": "success", "latest_check_runs_count": 1, "updated_at": "2026-10-19T10:05:00Z" },
-                        { "id": 2, "app": { "id": 2 }, "status": "queued", "conclusion": null, "latest_check_runs_count": 0, "updated_at": "2026-10-19T10:05:00Z" }
-                    ]
-                }))
-            } else if target == "/repos/acme/app/commits/sha71/check-suites?per_page=100&page=1" {
-                MockResponse::ok(serde_json::json!({
-                    "check_suites": [
-                        { "id": 3, "app": { "id": 1 }, "status": "completed", "conclusion": "action_required", "latest_check_runs_count": 0, "updated_at": "2026-10-19T10:05:00Z" }
-                    ]
-                }))
-            } else if target.contains("/check-runs?") {
-                MockResponse::ok(serde_json::json!({
-                    "check_runs": [
-                        { "id": 1, "name": "fast-lint", "app": { "id": 1 }, "check_suite": { "id": 1 }, "status": "completed", "conclusion": "success", "completed_at": "2026-10-19T10:05:00Z" }
-                    ]
-                }))
-            } else if target.ends_with("/status?per_page=100&page=1") {
-                MockResponse::ok(serde_json::json!({ "state": "pending", "statuses": [] }))
-            } else {
-                MockResponse::err(500, &format!("unexpected {target}"))
-            }
-        });
-        let _guard = TestApiGuard::set(addr);
-
-        let query = PrQuery { repo: "acme/app", event: PrEvent::ChecksPassed, base: "", label: "", drafts: false, forks: false, since };
-        let scan = run_async(poll_prs("t", &query, &|_| false, &[], None, None)).unwrap();
-        assert!(scan.matches.is_empty(), "queued and action_required check-suites must block checks-passed");
-    }
-
-    #[test]
     fn poll_prs_skips_fork_and_deleted_fork_prs_unless_forks_enabled() {
         let since = "2026-10-19T10:00:00Z";
-        let (addr, _) = spawn_mock_github(|target, _| {
-            let mut same = gh_pr_json(80, "Same repo", "open", false, "feat/80", "sha80", "main", &[], "2026-10-19T10:05:00Z", "2026-10-19T10:05:00Z", Some("2026-10-19T10:06:00Z"));
-            let mut fork = gh_pr_json(81, "Fork PR", "open", false, "feat/81", "sha81", "main", &[], "2026-10-19T10:05:00Z", "2026-10-19T10:05:00Z", Some("2026-10-19T10:06:00Z"));
-            fork["head"]["repo"] = serde_json::json!({ "full_name": "stranger/app" });
-            let mut deleted = gh_pr_json(82, "Deleted fork", "open", false, "feat/82", "sha82", "main", &[], "2026-10-19T10:05:00Z", "2026-10-19T10:05:00Z", Some("2026-10-19T10:06:00Z"));
-            deleted["head"]["repo"] = Value::Null;
-
-            if target.starts_with("/repos/acme/app/pulls?state=open") {
-                same["merged_at"] = Value::Null;
-                fork["merged_at"] = Value::Null;
-                deleted["merged_at"] = Value::Null;
-                MockResponse::ok(Value::Array(vec![same, fork, deleted]))
-            } else if target.starts_with("/repos/acme/app/pulls?state=closed") {
-                same["state"] = serde_json::json!("closed");
-                fork["state"] = serde_json::json!("closed");
-                deleted["state"] = serde_json::json!("closed");
-                MockResponse::ok(Value::Array(vec![same, fork, deleted]))
-            } else if target.contains("/check-suites?") {
-                MockResponse::ok(serde_json::json!({ "check_suites": [] }))
-            } else if target.contains("/check-runs?") {
-                MockResponse::ok(serde_json::json!({
-                    "check_runs": [
-                        { "id": 1, "name": "ci", "app": { "id": 1 }, "status": "completed", "conclusion": "success", "completed_at": "2026-10-19T10:05:00Z" }
-                    ]
-                }))
-            } else if target.contains("/status?") {
-                MockResponse::ok(serde_json::json!({ "state": "pending", "statuses": [] }))
-            } else {
-                MockResponse::err(500, &format!("unexpected {target}"))
+        let (addr, _) = spawn_mock_github(|target, body| {
+            assert_eq!(target, "/graphql");
+            let q = body["query"].as_str().unwrap_or_default();
+            let is_merged = q.contains("states: [MERGED]");
+            let is_checks = q.contains("statusCheckRollup");
+            let merged_at = is_merged.then_some("2026-10-19T10:06:00Z");
+            let state = if is_merged { "MERGED" } else { "OPEN" };
+            let mut same = gql_pr_node(80, "Same repo", state, false, "feat/80", "sha80", "main", &[], "2026-10-19T10:05:00Z", "2026-10-19T10:05:00Z", merged_at);
+            let mut fork = gql_pr_node(81, "Fork PR", state, false, "feat/81", "sha81", "main", &[], "2026-10-19T10:05:00Z", "2026-10-19T10:05:00Z", merged_at);
+            fork["headRepository"] = serde_json::json!({ "nameWithOwner": "stranger/app" });
+            let mut deleted = gql_pr_node(82, "Deleted fork", state, false, "feat/82", "sha82", "main", &[], "2026-10-19T10:05:00Z", "2026-10-19T10:05:00Z", merged_at);
+            deleted["headRepository"] = Value::Null;
+            if is_checks {
+                for (pr, sha) in [(&mut same, "sha80"), (&mut fork, "sha81"), (&mut deleted, "sha82")] {
+                    pr["commits"] = serde_json::json!({
+                        "nodes": [{
+                            "commit": {
+                                "oid": sha,
+                                "statusCheckRollup": {
+                                    "contexts": {
+                                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                        "nodes": [gql_workflow_check_run(1, "ci", "CI", "pull_request", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:05:00Z"), None, None)]
+                                    }
+                                },
+                                "checkSuites": { "nodes": [] }
+                            }
+                        }]
+                    });
+                }
             }
+            MockResponse::ok(serde_json::json!({
+                "data": { "repository": { "pullRequests": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [same, fork, deleted] } } }
+            }))
         });
         let _guard = TestApiGuard::set(addr);
 
         for event in [PrEvent::Opened, PrEvent::ChecksPassed, PrEvent::Merged] {
             let q_default = PrQuery { repo: "acme/app", event, base: "", label: "", drafts: false, forks: false, since };
-            let default_nums: Vec<u64> = run_async(poll_prs("t", &q_default, &|_| false, &[], None, None))
+            let default_nums: Vec<u64> = run_async(poll_prs("t", &q_default, None, &|_| false, &[]))
                 .unwrap()
                 .matches
                 .iter()
@@ -2278,7 +2534,7 @@ mod tests {
             assert_eq!(default_nums, vec![80], "event {event:?}: forks=false must skip fork and deleted-fork PRs");
 
             let q_forks = PrQuery { repo: "acme/app", event, base: "", label: "", drafts: false, forks: true, since };
-            let all_nums: Vec<u64> = run_async(poll_prs("t", &q_forks, &|_| false, &[], None, None))
+            let all_nums: Vec<u64> = run_async(poll_prs("t", &q_forks, None, &|_| false, &[]))
                 .unwrap()
                 .matches
                 .iter()
@@ -2289,163 +2545,41 @@ mod tests {
     }
 
     #[test]
-    fn lookup_caps_set_truncated_and_checks_rotation_with_304_cache_avoids_starvation() {
+    fn poll_prs_returns_next_cursor_when_truncated_and_resumes_from_after() {
         let since = "2026-10-19T10:00:00Z";
-        let (addr, _) = spawn_mock_github_req(|target, if_none_match, _| {
-            if target.starts_with("/repos/acme/app/issues?") {
-                // 27 old labeled issues -> exceeds EVENTS_LOOKUPS_MAX (25) -> truncated=true
-                let items: Vec<Value> = (1..=27)
-                    .map(|n| gh_issue_json(n, &format!("Old #{n}"), "2026-10-01T10:00:00Z", &["bug"], false))
-                    .collect();
-                MockResponse::ok(Value::Array(items))
-            } else if target.contains("/issues/") && target.ends_with("/events?per_page=100") {
-                MockResponse::ok(serde_json::json!([]))
-            } else if target == "/repos/acme/app/pulls?state=open&sort=updated&direction=desc&per_page=100&page=1" {
-                let prs: Vec<Value> = (1..=30)
-                    .map(|n| {
-                        gh_pr_json(
-                            n,
-                            &format!("PR #{n}"),
-                            "open",
-                            false,
-                            &format!("feat/{n}"),
-                            &format!("sha{n}"),
-                            "main",
-                            &["ready"],
-                            "2026-10-01T10:00:00Z",
-                            "2026-10-19T10:05:00Z",
-                            None,
-                        )
-                    })
-                    .collect();
-                MockResponse::ok(Value::Array(prs))
-            } else if target.contains("/reviews?per_page=100") {
-                MockResponse::ok(serde_json::json!([]))
-            } else if target.contains("/check-suites?per_page=100&page=1") {
-                if if_none_match == Some("\"etag-s\"") {
-                    return MockResponse { status: 304, headers: vec![], body: Value::Null };
+        let (addr, _) = spawn_mock_github(|target, body| {
+            assert_eq!(target, "/graphql");
+            let after = body["variables"]["after"].as_str();
+            let (num, next_cursor, updated_at) = match after {
+                None => (1, Some("p1"), "2026-10-19T10:05:00Z"),
+                Some("p1") => (2, Some("p2"), "2026-10-19T10:04:00Z"),
+                Some("p2") => (3, Some("p3"), "2026-10-19T10:03:00Z"),
+                Some("p3") => (4, None, "2026-10-19T10:02:00Z"),
+                other => return MockResponse::err(500, &format!("unexpected cursor {other:?}")),
+            };
+            let pr = gql_pr_node(num, &format!("PR #{num}"), "OPEN", false, &format!("feat/{num}"), &format!("sha{num}"), "main", &[], updated_at, updated_at, None);
+            MockResponse::ok(serde_json::json!({
+                "data": {
+                    "repository": {
+                        "pullRequests": {
+                            "pageInfo": { "hasNextPage": next_cursor.is_some(), "endCursor": next_cursor },
+                            "nodes": [pr]
+                        }
+                    }
                 }
-                MockResponse::ok(serde_json::json!({ "check_suites": [] })).with_header("ETag", "\"etag-s\"")
-            } else if target.contains("/check-runs?filter=latest&per_page=100&page=1") {
-                if if_none_match == Some("\"etag-r\"") {
-                    return MockResponse { status: 304, headers: vec![], body: Value::Null };
-                }
-                MockResponse::ok(serde_json::json!({
-                    "check_runs": [
-                        { "id": 1, "name": "ci", "app": { "id": 1 }, "status": "completed", "conclusion": "success", "completed_at": "2026-10-19T10:05:00Z" }
-                    ]
-                }))
-                .with_header("ETag", "\"etag-r\"")
-            } else if target.contains("/status?per_page=100&page=1") {
-                if if_none_match == Some("\"etag-st\"") {
-                    return MockResponse { status: 304, headers: vec![], body: Value::Null };
-                }
-                MockResponse::ok(serde_json::json!({ "state": "pending", "statuses": [] })).with_header("ETag", "\"etag-st\"")
-            } else {
-                MockResponse::err(500, &format!("unexpected {target}"))
-            }
+            }))
         });
         let _guard = TestApiGuard::set(addr);
 
-        // 1. labeled_issues hits EVENTS_LOOKUPS_MAX -> truncated=true
-        let issue_scan = run_async(labeled_issues("t", "acme/app", "bug", since, &|_| false)).unwrap();
-        assert!(issue_scan.truncated, "hitting EVENTS_LOOKUPS_MAX must report truncated=true");
+        let query = PrQuery { repo: "acme/app", event: PrEvent::Opened, base: "", label: "", drafts: false, forks: false, since };
+        let scan1 = run_async(poll_prs("t", &query, None, &|_| false, &[])).unwrap();
+        assert!(scan1.truncated, "hitting PR_PAGES with hasNextPage=true must set truncated=true");
+        assert_eq!(scan1.next_cursor.as_deref(), Some("p3"));
+        assert_eq!(scan1.matches.iter().map(|m| m.pr.number).collect::<Vec<_>>(), vec![3, 2, 1]);
 
-        // 2. poll_prs(Opened) hits EVENTS_LOOKUPS_MAX -> truncated=true
-        let q_open = PrQuery { repo: "acme/app", event: PrEvent::Opened, base: "", label: "ready", drafts: false, forks: false, since };
-        let open_scan = run_async(poll_prs("t", &q_open, &|_| false, &[], None, None)).unwrap();
-        assert!(open_scan.truncated, "Opened hitting EVENTS_LOOKUPS_MAX must report truncated=true");
-
-        // 3. poll_prs(ChangesRequested) hits PR_DETAIL_LOOKUPS_MAX -> truncated=true
-        let q_rev = PrQuery { repo: "acme/app", event: PrEvent::ChangesRequested, base: "", label: "", drafts: false, forks: false, since };
-        let rev_scan = run_async(poll_prs("t", &q_rev, &|_| false, &[], None, None)).unwrap();
-        assert!(rev_scan.truncated, "ChangesRequested hitting PR_DETAIL_LOOKUPS_MAX must report truncated=true");
-
-        // 4. Uncached rotation visits 1..=25 on poll 1 and reaches 26..=30 on poll 2.
-        let q_ci = PrQuery { repo: "acme/app", event: PrEvent::ChecksPassed, base: "", label: "", drafts: false, forks: false, since };
-        let mut cursor = 0usize;
-        let poll1 = run_async(poll_prs("t", &q_ci, &|_| false, &[], None, Some(&mut cursor))).unwrap();
-        assert!(poll1.truncated);
-        assert_eq!(poll1.matches.len(), 25);
-        assert_eq!(cursor, 25);
-        let poll2 = run_async(poll_prs("t", &q_ci, &|_| false, &[], None, Some(&mut cursor))).unwrap();
-        assert!(poll2.truncated);
-        let poll2_nums: HashSet<u64> = poll2.matches.iter().map(|m| m.pr.number).collect();
-        for n in 26..=30 {
-            assert!(poll2_nums.contains(&n), "rotation must reach PR #{n} on poll 2");
-        }
-
-        // 5. With ETag cache: poll 1 caches 1..=25 (truncated), poll 2 gets 200 on 26..=30 and 304 on 1..=25 -> all 30 visited with truncated=false!
-        let cache = EtagCache::new();
-        let mut cached_cursor = 0usize;
-        let c1 = run_async(poll_prs("t", &q_ci, &|_| false, &[], Some(&cache), Some(&mut cached_cursor))).unwrap();
-        assert!(c1.truncated);
-        assert_eq!(c1.matches.len(), 25);
-        let c2 = run_async(poll_prs("t", &q_ci, &|_| false, &[], Some(&cache), Some(&mut cached_cursor))).unwrap();
-        assert!(!c2.truncated, "304 Not Modified responses must not consume the 25-lookup cap");
-        assert_eq!(c2.matches.len(), 30);
-    }
-
-    #[test]
-    fn evaluate_checks_paginates_commit_statuses_past_first_page() {
-        let since = "2026-10-19T10:00:00Z";
-        let (addr, seen) = spawn_mock_github(|target, _| {
-            if target == "/repos/acme/app/pulls?state=open&sort=updated&direction=desc&per_page=100&page=1" {
-                MockResponse::ok(Value::Array(vec![
-                    gh_pr_json(90, "Many statuses", "open", false, "feat/90", "sha90", "main", &[], "2026-10-18T10:00:00Z", "2026-10-18T10:00:00Z", None),
-                ]))
-            } else if target == "/repos/acme/app/commits/sha90/check-suites?per_page=100&page=1" {
-                MockResponse::ok(serde_json::json!({ "check_suites": [] }))
-            } else if target == "/repos/acme/app/commits/sha90/check-runs?filter=latest&per_page=100&page=1" {
-                MockResponse::ok(serde_json::json!({ "check_runs": [] }))
-            } else if target == "/repos/acme/app/commits/sha90/status?per_page=100&page=1" {
-                let page1: Vec<Value> = (1..=100)
-                    .map(|i| serde_json::json!({ "context": format!("ctx-{i}"), "state": "success", "updated_at": "2026-10-19T10:02:00Z" }))
-                    .collect();
-                MockResponse::ok(serde_json::json!({ "state": "failure", "statuses": page1 }))
-            } else if target == "/repos/acme/app/commits/sha90/status?per_page=100&page=2" {
-                MockResponse::ok(serde_json::json!({
-                    "state": "failure",
-                    "statuses": [
-                        { "context": "ctx-101", "state": "failure", "description": "late failure", "updated_at": "2026-10-19T10:05:00Z" }
-                    ]
-                }))
-            } else {
-                MockResponse::err(500, &format!("unexpected {target}"))
-            }
-        });
-        let _guard = TestApiGuard::set(addr);
-
-        let q_fail = PrQuery { repo: "acme/app", event: PrEvent::ChecksFailed, base: "", label: "", drafts: false, forks: false, since };
-        let scan = run_async(poll_prs("t", &q_fail, &|_| false, &[], None, None)).unwrap();
-        assert_eq!(scan.matches.len(), 1);
-        let checks = scan.matches[0].checks.as_ref().unwrap();
-        assert_eq!((checks.total, checks.passed, checks.failed.len()), (101, 100, 1));
-        assert_eq!(checks.failed[0].name, "ctx-101");
-        assert!(seen.lock().unwrap().iter().any(|r| r.ends_with("/status?per_page=100&page=2")));
-    }
-
-    #[test]
-    fn etag_cache_expires_stale_entries_and_evicts_oldest_half_keeping_hot_entries() {
-        let cache = EtagCache::new();
-        let t0 = std::time::Instant::now();
-        for i in 0..ETAG_CACHE_MAX {
-            cache.put_at(format!("k{i}"), format!("e{i}"), serde_json::json!(i), t0 + std::time::Duration::from_secs(i as u64));
-        }
-        // Touch k0 so it becomes hot (most recently used).
-        let touch_time = t0 + std::time::Duration::from_secs((ETAG_CACHE_MAX + 10) as u64);
-        assert!(cache.get_at("k0", touch_time).is_some());
-
-        // Inserting one more evicts the oldest half, NOT k0 or the newest entries.
-        let insert_time = touch_time + std::time::Duration::from_secs(1);
-        cache.put_at("k_new".into(), "e_new".into(), serde_json::json!("new"), insert_time);
-        assert!(cache.get_at("k0", insert_time).is_some(), "hot entry must survive LRU eviction");
-        assert!(cache.get_at(&format!("k{}", ETAG_CACHE_MAX - 1), insert_time).is_some(), "newest entry must survive LRU eviction");
-        assert!(cache.get_at("k1", insert_time).is_none(), "oldest cold entry must be evicted");
-        assert!(cache.get_at("k_new", insert_time).is_some());
-
-        // Past TTL, entries expire on get.
-        let after_ttl = insert_time + ETAG_CACHE_TTL + std::time::Duration::from_secs(1);
-        assert!(cache.get_at("k0", after_ttl).is_none(), "expired entry must return None");
+        let scan2 = run_async(poll_prs("t", &query, scan1.next_cursor.as_deref(), &|_| false, &[])).unwrap();
+        assert!(!scan2.truncated, "reaching end of pages must clear truncated");
+        assert_eq!(scan2.next_cursor, None);
+        assert_eq!(scan2.matches.iter().map(|m| m.pr.number).collect::<Vec<_>>(), vec![4]);
     }
 }
