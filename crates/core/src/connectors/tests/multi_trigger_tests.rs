@@ -311,7 +311,6 @@ fn linear_status_and_assigned_join_fires_once_in_either_order_and_dedups_same_hi
     let wf = build_connector("w1", graph, ago(30));
     let connectors = setup_connectors(dir.clone(), vec![wf], "sa");
 
-    // 1. Already assigned to Ana, moves to Ready to Review -> fires ONCE.
     fake.lock().unwrap().linear_issues = vec![linear_issue_json(
         "i-1",
         "ENG-1",
@@ -327,7 +326,6 @@ fn linear_status_and_assigned_join_fires_once_in_either_order_and_dedups_same_hi
     assert_eq!(opened.len(), 1, "already assigned + moved to review fires once");
     assert_eq!(opened[0].subject, Subject::LinearIssue { issue: "i-1".into() });
 
-    // 2. Already in Ready to Review, assigned to Ana -> fires ONCE.
     fake.lock().unwrap().linear_issues = vec![linear_issue_json(
         "i-2",
         "ENG-2",
@@ -343,7 +341,6 @@ fn linear_status_and_assigned_join_fires_once_in_either_order_and_dedups_same_hi
     assert_eq!(opened.len(), 1, "already in review + assigned to Ana fires once");
     assert_eq!(opened[0].subject, Subject::LinearIssue { issue: "i-2".into() });
 
-    // 3. Moves to Ready to Review while assigned to Bob -> does NOT fire.
     fake.lock().unwrap().linear_issues = vec![linear_issue_json(
         "i-3",
         "ENG-3",
@@ -358,7 +355,6 @@ fn linear_status_and_assigned_join_fires_once_in_either_order_and_dedups_same_hi
     assert_eq!(err, None);
     assert_eq!(opened.len(), 0, "wrong assignee must not fire");
 
-    // 4. Simultaneous status + assignee in the SAME history entry -> fires ONCE.
     fake.lock().unwrap().linear_issues = vec![linear_issue_json(
         "i-4",
         "ENG-4",
@@ -414,7 +410,6 @@ fn linear_label_and_status_join_fires_once_in_either_order_and_skips_unlabeled()
     let wf = build_connector("w1", graph, ago(30));
     let connectors = setup_connectors(dir.clone(), vec![wf], "ls");
 
-    // 1. Already in Ready to Review, gets label Bug -> fires ONCE; second poll does NOT refire.
     let i1 = linear_issue_json(
         "i-10",
         "ENG-10",
@@ -434,7 +429,6 @@ fn linear_label_and_status_join_fires_once_in_either_order_and_skips_unlabeled()
     assert_eq!(err2, None);
     assert_eq!(opened2.len(), 0, "second poll must not refire same label event");
 
-    // 2. Issue carries Bug label while in Todo (Poll A -> no fire), then moves to Ready to Review (Poll B -> fires ONCE).
     let i2_todo = linear_issue_json(
         "i-11",
         "ENG-11",
@@ -482,7 +476,6 @@ fn linear_label_and_status_join_fires_once_in_either_order_and_skips_unlabeled()
     assert_eq!(err_again, None);
     assert_eq!(opened_again.len(), 0, "subsequent poll must not refire");
 
-    // 3. Issue WITHOUT Bug label moves to Ready to Review -> does NOT fire.
     fake.lock().unwrap().linear_labeled = vec![];
     fake.lock().unwrap().linear_issues = vec![linear_issue_json(
         "i-12",
@@ -541,7 +534,6 @@ fn cross_connector_linear_status_and_slack_mention_join_correlates_seeds_issue_a
     let wf = build_connector("w1", graph, ago(30));
     let connectors = setup_connectors(dir.clone(), vec![wf], "cross");
 
-    // --- Subcase 1: Linear first, then Slack ---
     fake.lock().unwrap().linear_issues = vec![linear_issue_json(
         "i-42",
         "ENG-42",
@@ -573,7 +565,6 @@ fn cross_connector_linear_status_and_slack_mention_join_correlates_seeds_issue_a
     assert!(prompt.contains("https://linear.example/ENG-42"), "prompt must include triggers.t_lin.url: {prompt}");
     assert_eq!(fake.lock().unwrap().linear_moves, vec!["i-42".to_owned()], "MoveColumn must move seeded Linear issue i-42");
 
-    // Verify run.context["issue"] and connector.created are seeded with ENG-42.
     let runs = connectors.graph_runs();
     let run = runs.last().unwrap();
     assert_eq!(run.log[0].node, NodeId("j1".into()));
@@ -582,7 +573,6 @@ fn cross_connector_linear_status_and_slack_mention_join_correlates_seeds_issue_a
     let created = connectors.store.lock().unwrap().connectors[0].created.get(&thread_key("CQA", &ts42)).cloned().unwrap();
     assert_eq!(created.identifier, "ENG-42");
 
-    // --- Subcase 2: Reverse order (Slack first, then Linear) ---
     let ts43 = slack_ts(recent(20));
     {
         let mut f = fake.lock().unwrap();
@@ -614,7 +604,6 @@ fn cross_connector_linear_status_and_slack_mention_join_correlates_seeds_issue_a
     assert_eq!(opened[0].subject, Subject::SlackThread { channel: "CQA".into(), thread: ts43 });
     assert_eq!(fake.lock().unwrap().linear_moves, vec!["i-43".to_owned()]);
 
-    // --- Subcase 3: Unrelated key OPS-99 does NOT match ENG-44 ---
     let ts99 = slack_ts(recent(10));
     {
         let mut f = fake.lock().unwrap();
@@ -636,7 +625,6 @@ fn cross_connector_linear_status_and_slack_mention_join_correlates_seeds_issue_a
     assert_eq!(err, None);
     assert_eq!(opened.len(), 0, "unrelated issue key must not complete join");
 
-    // --- Subcase 4: Expired arrival in joins.json does NOT fire after reload ---
     {
         let mut f = fake.lock().unwrap();
         f.slack_history.clear();
@@ -777,7 +765,6 @@ fn hybrid_and_or_workflow_runs_direct_edge_without_entering_join_until_all_join_
     let wf = build_connector("w1", graph, ago(30));
     let connectors = setup_connectors(dir.clone(), vec![wf], "hyb");
 
-    // Poll 1: Slack arrives alone -> runs direct Reply `ack`, does NOT open `talk` via `j1`.
     let ts77 = slack_ts(ago(10));
     {
         let mut f = fake.lock().unwrap();
@@ -789,7 +776,6 @@ fn hybrid_and_or_workflow_runs_direct_edge_without_entering_join_until_all_join_
     assert_eq!(opened.len(), 0, "direct OR edge must NOT enter Join");
     assert_eq!(fake.lock().unwrap().slack_posts.len(), 1, "direct Reply edge must execute");
 
-    // Poll 2: Linear ENG-77 arrives -> Join completes and opens `talk` from `j1`!
     {
         let mut f = fake.lock().unwrap();
         f.slack_history.clear();

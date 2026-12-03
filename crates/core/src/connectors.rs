@@ -4566,7 +4566,6 @@ impl Connectors {
             let outgoing = graph.next(&hit.trigger_id, &out);
             let mut had_storage_error = false;
 
-            // 1. Direct non-Join outgoing edges (OR).
             let has_direct = outgoing.iter().any(|target_id| graph.node(target_id).is_some_and(|n| !matches!(n.kind, NodeKind::Join(_))));
             if has_direct {
                 let subj_key = subject_key(&hit.subject);
@@ -4619,7 +4618,6 @@ impl Connectors {
                 }
             }
 
-            // 2. Join nodes that this trigger feeds into (AND).
             let mut visited_joins = BTreeSet::new();
             for target_id in outgoing {
                 let Some(target) = graph.node(target_id) else { continue };
