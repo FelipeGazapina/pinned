@@ -21,6 +21,11 @@ pub fn offer(agy: &Path) -> Result<(), String> {
     if read == 0 {
         return Err("agy was not installed".into());
     }
+    newest(agy)
+}
+
+/// Downloads the newest release, checks it and puts it at `agy`, with no question asked.
+pub fn newest(agy: &Path) -> Result<(), String> {
     let release = Release::newest()?;
     println!("Downloading agy {}…", release.version);
     release.install(agy)
@@ -51,14 +56,25 @@ impl Release {
     }
 
     fn install(&self, agy: &Path) -> Result<(), String> {
-        let bytes = get(&self.url, DOWNLOAD_WAIT)?;
-        let hash: String = Sha512::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-        if hash != self.sha512 {
-            return Err("the download is not the file Google published, so it was not installed".into());
-        }
+        self.land(&get(&self.url, DOWNLOAD_WAIT)?, agy)
+    }
+
+    /// Puts `bytes` at `agy` when they are the file this release names. Otherwise nothing is written.
+    fn land(&self, bytes: &[u8], agy: &Path) -> Result<(), String> {
+        checked(bytes, &self.sha512)?;
         let dir = agy.parent().ok_or("agy has no folder to go in")?;
         std::fs::create_dir_all(dir).map_err(|e| format!("could not make {}: {e}", dir.display()))?;
-        place(&bytes, dir, agy)
+        place(bytes, dir, agy)
+    }
+}
+
+/// Whether `bytes` hash to `sha512`, the lowercase hex a manifest names.
+fn checked(bytes: &[u8], sha512: &str) -> Result<(), String> {
+    let hash: String = Sha512::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if hash == sha512 {
+        Ok(())
+    } else {
+        Err("the download is not the file Google published, so it was not installed".into())
     }
 }
 
@@ -128,6 +144,18 @@ mod tests {
         assert_eq!(Release::read(&manifest("1.5.21", &format!("{RELEASES}1.5.21-99/../../other"), &hash)), None);
         assert_eq!(Release::read(&manifest("1.5.21", &url, "ab")), None);
         assert_eq!(Release::read(&manifest("latest", &url, &hash)), None);
+    }
+
+    #[test]
+    fn a_download_is_placed_only_when_its_sha512_is_the_manifests() {
+        // The sha512 of the bytes "abc", from FIPS 180-2.
+        let abc = "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f";
+        assert_eq!(checked(b"abc", abc), Ok(()));
+        let dir = tempfile::tempdir().unwrap();
+        let agy = dir.path().join("bin/agy");
+        let release = Release { version: "1.5.21".into(), url: String::new(), sha512: abc.into() };
+        assert_eq!(release.land(b"abd", &agy), Err("the download is not the file Google published, so it was not installed".into()));
+        assert!(!dir.path().join("bin").exists(), "nothing is written, not even the folder");
     }
 
     #[cfg(unix)]
