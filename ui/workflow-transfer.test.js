@@ -381,7 +381,7 @@ test("parseWorkflowImport rejects malformed payloads and strips injected non-por
           edges: [],
         },
       }),
-    /only one trigger/,
+    /cannot be combined with other triggers/,
   );
   assert.throws(
     () =>
@@ -990,7 +990,7 @@ test("personal Workflows UI supports manual triggers, export/import controls, an
   assert.deepEqual(await saveImported(errors("22"), [["trigger.source.project", "22"]]), ["Pick a PostHog project.", errors("22")]);
   assert.deepEqual(await saveImported(errors(), []), [errors("11")]);
   importOpts.onImport(parseWorkflowImport(formatWorkflowExport({ name: "Errors", trigger: errors("22") })));
-  assert.match(ctx.__connectorsHtml(), /data-bind="trigger\.source\.project"><option value="" disabled selected>Pick a project<\/option><option value="11">/);
+  assert.match(ctx.__connectorsHtml(), /data-bind="graph\.nodes\.0\.watch\.source\.project"><option value="" disabled selected>Pick a project<\/option><option value="11">/);
 });
 
 test("Team workspace exports bots, imports via wizard and sidebar, preserves portable config/limits, and updates Step 4", async () => {
@@ -1370,4 +1370,103 @@ test("a team import takes its steps in the order they run and keeps a session's 
   const noPrompt = draft([session("s", "", "Check the changelog")], [["t", "s"]]);
   assert.deepEqual(noPrompt.steps, ["Check the changelog"]);
   assert.equal(noPrompt.connectorConfig.instructions, "");
+});
+
+test("multi-trigger AND workflows (Linear+Linear and Linear+Slack) scrub secrets on export, validate joins, and round-trip into drafts", () => {
+  const linearAndLinear = {
+    name: "Review Alice's ready issues",
+    model: "opus",
+    effort: "high",
+    permissionMode: "auto",
+    instructions: "Review carefully.",
+    trigger: { kind: "linear-status", from: "In Dev", to: "Ready to Review", scope: { team: "ENG", project: "Core" }, by: "not-me" },
+    graph: {
+      nodes: [
+        { id: "t1", name: "Ready to review", position: [0, 0], type: "trigger", watch: { kind: "linear-status", from: "In Dev", to: "Ready to Review", scope: { team: "ENG", project: "Core" }, by: "not-me" } },
+        { id: "t2", name: "Assigned to Alice", position: [0, 150], type: "trigger", watch: { kind: "linear-assigned", to: { kind: "user", id: "u-alice-secret", name: "Alice Secret" }, scope: { team: "ENG", project: "" }, by: "anyone" } },
+        { id: "j1", name: "Join", position: [230, 75], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 },
+        { id: "s1", name: "Run", position: [460, 0], type: "session", prompt: "Review it", folder: "/secret/path", repo: "github.com/acme/priv" },
+      ],
+      edges: [
+        { from: "t1", port: "out", to: "j1" },
+        { from: "t2", port: "out", to: "j1" },
+        { from: "j1", port: "out", to: "s1" },
+      ],
+    },
+  };
+
+  const json = formatWorkflowExport(linearAndLinear);
+  for (const secret of ["In Dev", "Ready to Review", "ENG", "Core", "u-alice-secret", "Alice Secret", "/secret/path", "github.com/acme/priv"]) {
+    assert.ok(!json.includes(secret), `exported multi-trigger JSON must not leak ${secret}`);
+  }
+  const parsed = parseWorkflowImport(json);
+  assert.deepEqual(parsed.graph.nodes[0].watch, { kind: "linear-status", from: null, to: null, scope: { team: null, project: null }, by: "not-me" });
+  assert.deepEqual(parsed.graph.nodes[1].watch, { kind: "linear-assigned", to: { kind: "user" }, scope: { team: null, project: "" }, by: "anyone" });
+  assert.deepEqual(parsed.graph.nodes[2], { id: "j1", name: "Join", position: [230, 75], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 });
+
+  const personal = toPersonalDraft(parsed);
+  assert.equal(personal.graph.nodes.length, 4);
+  assert.deepEqual(personal.graph.nodes[0].watch, { kind: "linear-status", from: null, to: null, scope: { team: null, project: null }, by: "not-me" });
+  assert.deepEqual(personal.graph.nodes[1].watch, { kind: "linear-assigned", to: { kind: "user", id: "", name: "" }, scope: { team: null, project: "" }, by: "anyone" });
+  assert.deepEqual(personal.graph.nodes[2], { id: "j1", name: "Join", position: [230, 75], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 });
+  assert.equal(PinnedGraph.validate(personal.graph, () => true), null);
+
+  const crossConnector = {
+    name: "Linear + Slack QA",
+    trigger: { kind: "linear-label", label: "qa-secret" },
+    graph: {
+      nodes: [
+        { id: "t1", name: "QA label", position: [0, 0], type: "trigger", watch: { kind: "linear-label", label: "qa-secret" } },
+        { id: "t2", name: "QA ping", position: [0, 150], type: "trigger", watch: { kind: "slack-mention", channel: "qa-private" } },
+        { id: "j1", name: "Join", position: [230, 75], type: "join", matchBy: { kind: "any-in-window" }, windowMinutes: 120 },
+        { id: "s1", name: "Run", position: [460, 0], type: "session", prompt: "Verify" },
+      ],
+      edges: [
+        { from: "t1", port: "out", to: "j1" },
+        { from: "t2", port: "out", to: "j1" },
+        { from: "j1", port: "out", to: "s1" },
+      ],
+    },
+  };
+  const crossJson = formatWorkflowExport(crossConnector);
+  assert.ok(!crossJson.includes("qa-secret") && !crossJson.includes("qa-private"));
+  const crossDraft = toPersonalDraft(parseWorkflowImport(crossJson));
+  assert.deepEqual(crossDraft.graph.nodes[0].watch, { kind: "linear-label", label: "" });
+  assert.deepEqual(crossDraft.graph.nodes[1].watch, { kind: "slack-mention", channel: "" });
+  assert.deepEqual(crossDraft.graph.nodes[2].matchBy, { kind: "any-in-window" });
+  assert.equal(crossDraft.graph.nodes[2].windowMinutes, 120);
+
+  const teamDraft = toTeamWizardDraft(parseWorkflowImport(crossJson));
+  assert.equal(teamDraft.triggerAdjusted, true);
+  assert.equal(teamDraft.trigger, "manual");
+  assert.equal(teamDraft.hasNonLinearGraph, true);
+
+  // Invalid joins are rejected on both export and import.
+  const badJoin = (nodes, edges) => ({
+    kind: WORKFLOW_EXPORT_KIND,
+    version: WORKFLOW_EXPORT_VERSION,
+    name: "Bad join",
+    trigger: { kind: "linear-label" },
+    graph: { nodes, edges },
+  });
+  const t1 = { id: "t1", name: "T1", position: [0, 0], type: "trigger", watch: { kind: "linear-label" } };
+  const t2 = { id: "t2", name: "T2", position: [0, 150], type: "trigger", watch: { kind: "slack-mention" } };
+  const j = (extra = {}) => ({ id: "j1", name: "Join", position: [230, 0], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60, ...extra });
+
+  assert.throws(() => parseWorkflowImport(badJoin([t1, t2, j({ matchBy: { kind: "fuzzy" } })], [{ from: "t1", port: "out", to: "j1" }, { from: "t2", port: "out", to: "j1" }])), /Unsupported join match mode/);
+  assert.throws(() => parseWorkflowImport(badJoin([t1, t2, j({ windowMinutes: 0 })], [{ from: "t1", port: "out", to: "j1" }, { from: "t2", port: "out", to: "j1" }])), /between 1 and 10080/);
+  assert.throws(() => parseWorkflowImport(badJoin([t1, t2, j({ windowMinutes: 20000 })], [{ from: "t1", port: "out", to: "j1" }, { from: "t2", port: "out", to: "j1" }])), /between 1 and 10080/);
+  assert.throws(() => parseWorkflowImport(badJoin([t1, j()], [{ from: "t1", port: "out", to: "j1" }])), /at least two triggers/);
+  assert.throws(() => parseWorkflowImport(badJoin([t1, t2, j()], [{ from: "t1", port: "out", to: "j1" }, { from: "t1", port: "out", to: "j1" }])), /duplicate edge/);
+  assert.throws(() => parseWorkflowImport(badJoin([t1, { id: "s1", name: "S", position: [0, 150], type: "stop" }, j()], [{ from: "t1", port: "out", to: "j1" }, { from: "s1", port: "out", to: "j1" }])), /can only join triggers/);
+  assert.throws(
+    () =>
+      parseWorkflowImport(
+        badJoin(
+          [t1, { id: "t2", name: "Cron", position: [0, 150], type: "trigger", watch: { kind: "schedule", schedule: { kind: "cron", expr: "0 9 * * *" }, tz: "UTC" } }, j()],
+          [{ from: "t1", port: "out", to: "j1" }, { from: "t2", port: "out", to: "j1" }],
+        ),
+      ),
+    /cannot join trigger/,
+  );
 });

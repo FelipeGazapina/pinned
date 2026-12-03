@@ -13,6 +13,9 @@ const ASSIGNEE_KINDS = new Set(["anyone", "me", "nobody", "user"]);
 const SOURCES = new Set(["posthog"]);
 const GATES = new Set(["direct", "decide"]);
 const FALLBACKS = new Set(["none", "extra", "existing"]);
+const JOIN_MATCH_KINDS = new Set(["auto", "any-in-window"]);
+const NON_COMBINABLE_TRIGGERS = new Set(["called", "manual"]);
+const NON_JOINABLE_TRIGGERS = new Set(["called", "manual", "schedule"]);
 const TRIGGER_KINDS = new Set([
   "manual",
   "called",
@@ -26,6 +29,7 @@ const TRIGGER_KINDS = new Set([
 ]);
 const NODE_TYPES = new Set([
   "trigger",
+  "join",
   "classify",
   "switch",
   "talk",
@@ -177,7 +181,16 @@ function sanitizePosition(raw) {
   return [0, 0];
 }
 
-function sanitizeNode(raw) {
+function sanitizeWatch(raw) {
+  const clean = sanitizeTrigger(raw);
+  if (clean.kind === "slack-message") {
+    const { decide, ...rest } = clean;
+    return rest;
+  }
+  return clean;
+}
+
+function sanitizeNode(raw, { keepWatch = false } = {}) {
   if (!isRecord(raw)) throw new Error("Each graph node must be an object.");
   const id = str(raw.id).trim();
   if (!id) throw new Error("Every graph node must have a non-empty id.");
@@ -192,8 +205,24 @@ function sanitizeNode(raw) {
   };
   switch (type) {
     case "trigger":
-      // What it watches is the file's own `trigger`, so a file can never name two.
+      if (keepWatch) {
+        if (!isRecord(raw.watch)) throw new Error(`Trigger node "${base.name || base.id}" must include a watch configuration.`);
+        return { ...base, type: "trigger", watch: sanitizeWatch(raw.watch) };
+      }
+      // Single-trigger files take their watch from top-level `trigger`, so a file can never name two.
       return { ...base, type: "trigger" };
+    case "join": {
+      const matchKind = oneOf(JOIN_MATCH_KINDS, raw.matchBy?.kind ?? raw.match_by?.kind, "auto", "join match mode");
+      const rawWindow = raw.windowMinutes ?? raw.window_minutes;
+      let windowMinutes = 60;
+      if (rawWindow !== undefined && rawWindow !== null) {
+        if (typeof rawWindow !== "number" || !Number.isInteger(rawWindow) || rawWindow < 1 || rawWindow > 10080) {
+          throw new Error(`Join node "${base.name || base.id}" window must be an integer between 1 and 10080 minutes.`);
+        }
+        windowMinutes = rawWindow;
+      }
+      return { ...base, type: "join", matchBy: { kind: matchKind }, windowMinutes };
+    }
     case "classify": {
       const questions = Array.isArray(raw.questions)
         ? raw.questions.filter(isRecord).map((q) => ({
@@ -288,21 +317,31 @@ function sanitizeNode(raw) {
   }
 }
 
-function sanitizeGraph(raw) {
+function sanitizeGraph(raw, fallbackTrigger = null) {
   if (raw === undefined || raw === null) return null;
   if (!isRecord(raw) || !Array.isArray(raw.nodes) || !Array.isArray(raw.edges)) {
     throw new Error("Workflow graph must contain nodes and edges arrays.");
   }
-  const nodes = raw.nodes.map(sanitizeNode);
+  const triggerCount = raw.nodes.filter((n) => isRecord(n) && (n.type ?? n.kind) === "trigger").length;
+  const keepWatch = triggerCount > 1;
+  const nodes = raw.nodes.map((node) => sanitizeNode(node, { keepWatch }));
   const byId = new Map();
   for (const node of nodes) {
     if (byId.has(node.id)) throw new Error(`Duplicate node id "${node.id}".`);
     byId.set(node.id, node);
   }
   const triggers = nodes.filter((n) => n.type === "trigger");
-  if (triggers.length !== 1) {
-    throw new Error(triggers.length === 0 ? "Workflow graph must contain a trigger node." : "Workflow graph must contain only one trigger node.");
+  if (triggers.length === 0) {
+    throw new Error("Workflow graph must contain a trigger node.");
   }
+  if (triggers.length > 1) {
+    for (const t of triggers) {
+      if (NON_COMBINABLE_TRIGGERS.has(t.watch?.kind)) {
+        throw new Error(`Trigger "${t.name || t.id}" cannot be combined with other triggers.`);
+      }
+    }
+  }
+  const triggerIds = new Set(triggers.map((t) => t.id));
 
   const edges = raw.edges.map((rawEdge) => {
     if (!isRecord(rawEdge) || typeof rawEdge.from !== "string" || typeof rawEdge.port !== "string" || typeof rawEdge.to !== "string") {
@@ -312,11 +351,33 @@ function sanitizeGraph(raw) {
     if (!edge.from || !edge.port || !edge.to) throw new Error("Graph edges cannot have empty from, port, or to fields.");
     if (!byId.has(edge.from)) throw new Error(`Graph edge references unknown source node "${edge.from}".`);
     if (!byId.has(edge.to)) throw new Error(`Graph edge references unknown target node "${edge.to}".`);
-    if (edge.to === triggers[0].id) throw new Error("Nothing may connect into the trigger node.");
+    if (triggerIds.has(edge.to)) throw new Error("Nothing may connect into the trigger node.");
     return edge;
   });
 
   for (const node of nodes) {
+    if (node.type === "join") {
+      const seen = new Set();
+      for (const edge of edges) {
+        if (edge.to !== node.id) continue;
+        const from = byId.get(edge.from);
+        if (from.type !== "trigger") {
+          throw new Error(`Join node "${node.name || node.id}" can only join triggers, not "${from.name || from.id}".`);
+        }
+        const kind = from.watch?.kind ?? fallbackTrigger?.kind;
+        if (NON_JOINABLE_TRIGGERS.has(kind)) {
+          throw new Error(`Join node "${node.name || node.id}" cannot join trigger "${from.name || from.id}".`);
+        }
+        if (seen.has(edge.from)) {
+          throw new Error(`Join node "${node.name || node.id}" has a duplicate edge from "${from.name || from.id}".`);
+        }
+        seen.add(edge.from);
+      }
+      if (seen.size < 2) {
+        throw new Error(`Join node "${node.name || node.id}" needs at least two triggers wired into it.`);
+      }
+      continue;
+    }
     if (node.type !== "switch") continue;
     if (node.classify) {
       const target = byId.get(node.classify);
@@ -365,9 +426,9 @@ function sanitizeBot(raw) {
 /** The portable workflow in `raw`, a stored workflow or a file. Throws on what it can't carry, so nothing is dropped in silence. */
 function portable(raw, name, trigger, bot) {
   const ask = sanitizeAsk(raw.ask);
-  const graph = sanitizeGraph(raw.graph);
-  const botOut = sanitizeBot(bot);
   const watched = sanitizeTrigger(trigger);
+  const graph = sanitizeGraph(raw.graph, watched);
+  const botOut = sanitizeBot(bot);
   if (!graph && (ask?.questions.length || watched.decide?.categories.length)) {
     throw new Error("This workflow asks a question before it runs, and has no steps that ask it.");
   }
@@ -497,7 +558,9 @@ function expandNode(node, triggerWatch) {
   };
   switch (node.type) {
     case "trigger":
-      return { ...base, type: "trigger", watch: structuredClone(triggerWatch) };
+      return { ...base, type: "trigger", watch: node.watch ? expandWatch(node.watch) : structuredClone(triggerWatch) };
+    case "join":
+      return { ...base, type: "join", matchBy: { kind: node.matchBy?.kind ?? "auto" }, windowMinutes: node.windowMinutes ?? 60 };
     case "classify":
       return {
         ...base,
@@ -566,8 +629,9 @@ function expandNode(node, triggerWatch) {
 
 export function toPersonalDraft(portable, { startingGraph } = {}) {
   const clean = parseWorkflowImport(portable);
-  const trigger = expandTrigger(clean.trigger);
-  const triggerWatch = expandWatch(clean.trigger);
+  const firstGraphTrigger = clean.graph?.nodes?.find((n) => n.type === "trigger" && n.watch);
+  const trigger = expandTrigger(firstGraphTrigger?.watch ?? clean.trigger);
+  const triggerWatch = expandWatch(firstGraphTrigger?.watch ?? clean.trigger);
   const draft = {
     id: "",
     name: clean.name,
@@ -670,8 +734,9 @@ export function toTeamWizardDraft(portable, { policy = { usd: 5, minutes: 30 }, 
   const extracted = extractSteps(promptSource);
   const steps = extracted.length ? extracted : [""];
 
+  const triggerNodes = graph.nodes.filter((n) => n.type === "trigger");
   const triggerKind = clean.trigger.kind;
-  const triggerAdjusted = !TEAM_TRIGGERS.has(triggerKind);
+  const triggerAdjusted = triggerNodes.length > 1 || !TEAM_TRIGGERS.has(triggerKind);
   const trigger = triggerAdjusted ? "manual" : triggerKind;
 
   const once = Boolean(clean.bot?.once);

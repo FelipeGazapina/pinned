@@ -77,12 +77,18 @@ function wfTransferTriggerSummary(trigger) {
 function wfTransferPreviewHtml(parsed, target) {
   if (!parsed) return "";
   const nodes = parsed.graph?.nodes ?? [];
+  const triggers = nodes.filter((n) => n.type === "trigger" && n.watch);
+  const hasJoin = nodes.some((n) => n.type === "join");
+  const triggerText =
+    triggers.length > 1
+      ? triggers.map((t) => wfTransferTriggerSummary(t.watch)).join(hasJoin ? " + " : " · ")
+      : wfTransferTriggerSummary(parsed.trigger);
   const stepCount = nodes.length ? `${nodes.length} ${nodes.length === 1 ? "node" : "nodes"}` : "Default steps";
   const modelText = `${parsed.model || "Default model"} · ${parsed.effort}`;
   const permissions = new Set([parsed.permissionMode, ...nodes.map((n) => n.permission)].filter(Boolean));
   const rows = [
     ["Name", parsed.name],
-    ["Trigger", wfTransferTriggerSummary(parsed.trigger)],
+    [triggers.length > 1 ? "Triggers" : "Trigger", triggerText],
     ["Structure", stepCount],
     ["Model", modelText],
     ["Permissions", [...permissions].map((mode) => PERMISSIONS[mode]).join(" · ")],

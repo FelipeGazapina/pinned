@@ -144,16 +144,34 @@ function nearestClassify(graph, upstreamId) {
   }, null);
 }
 
-export function newNode(type, graph, upstreamId) {
+const LINEAR_WATCH_KINDS = new Set(["linear-label", "linear-status", "linear-assigned"]);
+const SLACK_WATCH_KINDS = new Set(["slack-mention", "slack-message", "called"]);
+const NON_COMBINABLE_WATCH_KINDS = new Set(["called", "manual"]);
+const NON_JOINABLE_WATCH_KINDS = new Set(["called", "manual", "schedule"]);
+const NEEDS_THREAD_OR_ISSUE = new Set(["reply", "page", "file-issue", "take-issue", "move-column", "stage-picked"]);
+
+function uniqueName(used, base) {
+  let name = base;
+  for (let i = 2; used.has(name); i += 1) name = `${base} ${i}`;
+  return name;
+}
+
+export function newNode(type, graph, upstreamId, watch) {
   const id = newId(type, graph);
-  const used = new Set(graph.nodes.map((n) => n.name));
-  let name = type;
-  for (let i = 2; used.has(name); i += 1) name = `${type} ${i}`;
+  const used = new Set((graph?.nodes ?? []).map((n) => n.name));
+  const name = uniqueName(used, type);
 
   const base = { id, name, position: [0, 0] };
   switch (type) {
-    case "trigger":
-      return { ...base, type: "trigger", watch: { kind: "called" } };
+    case "trigger": {
+      const existing = triggersOf(graph);
+      const preferY = existing.length ? Math.max(...existing.map((n) => n.position[1])) + ROW : 0;
+      const node = { ...base, name: uniqueName(used, "Trigger"), type: "trigger", watch: watch ? watchOf(watch) : { kind: "called" } };
+      if (graph?.nodes?.length) node.position = [0, clearY(graph, { ...node, position: [0, preferY] })];
+      return node;
+    }
+    case "join":
+      return { ...base, name: uniqueName(used, "Join"), type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 };
     case "classify":
       return {
         ...base,
@@ -357,8 +375,160 @@ export function remove(graph, nodeId) {
   return { nodes: graph.nodes.filter((n) => n.id !== nodeId), edges };
 }
 
-function triggers(graph) {
-  return graph.nodes.filter((n) => nodeKind(n) === "trigger");
+export function triggersOf(graph) {
+  return (graph?.nodes ?? []).filter((n) => nodeKind(n) === "trigger");
+}
+
+export function joinInputs(graph, joinId) {
+  const seen = new Set();
+  const result = [];
+  for (const e of graph?.edges ?? []) {
+    if (e.to !== joinId || seen.has(e.from)) continue;
+    const from = nodeById(graph, e.from);
+    if (from && nodeKind(from) === "trigger") {
+      seen.add(e.from);
+      result.push(from);
+    }
+  }
+  return result;
+}
+
+export function isAllLinearJoin(graph, joinId) {
+  const inputs = joinInputs(graph, joinId);
+  return inputs.length >= 2 && inputs.every((n) => LINEAR_WATCH_KINDS.has(n.watch?.kind));
+}
+
+export function addTrigger(graph, watch, options = {}) {
+  const trigger = newNode("trigger", graph, undefined, watch);
+  const mode = options?.mode;
+
+  if (mode === "or") {
+    const edges = graph.edges.slice();
+    if (options.connectTo && nodeById(graph, options.connectTo)) {
+      edges.push({ from: trigger.id, port: OUT, to: options.connectTo });
+    }
+    return { graph: { nodes: [...graph.nodes, trigger], edges }, triggerId: trigger.id, joinId: null };
+  }
+
+  if (mode === "join" && options?.joinId && nodeById(graph, options.joinId)) {
+    return {
+      graph: {
+        nodes: [...graph.nodes, trigger],
+        edges: [...graph.edges, { from: trigger.id, port: OUT, to: options.joinId }],
+      },
+      triggerId: trigger.id,
+      joinId: options.joinId,
+    };
+  }
+
+  if (mode === "and" && options?.withTriggerId) {
+    const withNode = nodeById(graph, options.withTriggerId);
+    if (!withNode) throw new Error("withTriggerId not found");
+
+    const existingJoinEdge = graph.edges.find((e) => {
+      if (e.from !== options.withTriggerId) return false;
+      const target = nodeById(graph, e.to);
+      return target && nodeKind(target) === "join";
+    });
+    if (existingJoinEdge) {
+      return {
+        graph: {
+          nodes: [...graph.nodes, trigger],
+          edges: [...graph.edges, { from: trigger.id, port: OUT, to: existingJoinEdge.to }],
+        },
+        triggerId: trigger.id,
+        joinId: existingJoinEdge.to,
+      };
+    }
+
+    const joinX = withNode.position[0] + COL;
+    const shifted = graph.nodes.map((n) => (n.position[0] >= joinX ? { ...n, position: [n.position[0] + COL, n.position[1]] } : n));
+    const withAll = { nodes: [...shifted, trigger], edges: graph.edges };
+    const join = newNode("join", withAll);
+    const preferY = Math.round((withNode.position[1] + trigger.position[1]) / 2);
+    join.position = [joinX, clearY(withAll, { ...join, position: [joinX, preferY] })];
+
+    const outgoing = graph.edges.filter((e) => e.from === options.withTriggerId);
+    const edges = graph.edges.filter((e) => e.from !== options.withTriggerId);
+    edges.push({ from: options.withTriggerId, port: OUT, to: join.id }, { from: trigger.id, port: OUT, to: join.id });
+    for (const e of outgoing) {
+      edges.push({ from: join.id, port: OUT, to: e.to });
+    }
+
+    return {
+      graph: { nodes: [...shifted, trigger, join], edges },
+      triggerId: trigger.id,
+      joinId: join.id,
+    };
+  }
+
+  return { graph: { nodes: [...graph.nodes, trigger], edges: graph.edges.slice() }, triggerId: trigger.id, joinId: null };
+}
+
+export function joinProblem(graph, node) {
+  if (nodeKind(node) !== "join") return null;
+  const windowMinutes = node.windowMinutes ?? node.window_minutes ?? 60;
+  if (typeof windowMinutes !== "number" || !Number.isInteger(windowMinutes) || windowMinutes < 1 || windowMinutes > 10080) {
+    return `“${node.name}” window must be between 1 and 10080 minutes.`;
+  }
+  const seen = new Set();
+  for (const e of graph.edges) {
+    if (e.to !== node.id) continue;
+    const from = nodeById(graph, e.from);
+    if (!from) continue;
+    if (nodeKind(from) !== "trigger") return `“${node.name}” can only join triggers, not “${from.name}”.`;
+    if (NON_JOINABLE_WATCH_KINDS.has(from.watch?.kind)) return `“${node.name}” cannot join trigger “${from.name}”.`;
+    if (seen.has(e.from)) return `“${node.name}” has a duplicate edge from “${from.name}”.`;
+    seen.add(e.from);
+  }
+  if (seen.size < 2) return `“${node.name}” needs at least two triggers wired into it.`;
+  return null;
+}
+
+function watchProvidesThread(watch) {
+  return SLACK_WATCH_KINDS.has(watch?.kind);
+}
+
+function watchProvidesIssue(watch) {
+  return LINEAR_WATCH_KINDS.has(watch?.kind);
+}
+
+function checkCapabilities(graph) {
+  const roots = [];
+  for (const node of graph.nodes) {
+    const type = nodeKind(node);
+    if (type === "trigger") {
+      if (node.watch?.kind === "manual" || node.watch?.kind === "schedule") continue;
+      roots.push([node.id, watchProvidesThread(node.watch), watchProvidesIssue(node.watch)]);
+    } else if (type === "join") {
+      const inputs = joinInputs(graph, node.id);
+      const hasThread = inputs.some((n) => watchProvidesThread(n.watch));
+      const hasIssue = inputs.some((n) => watchProvidesIssue(n.watch));
+      roots.push([node.id, hasThread, hasIssue]);
+    }
+  }
+  for (const [root, hasThread, hasIssue] of roots) {
+    const visited = new Set();
+    const stack = graph.edges.filter((e) => e.from === root).map((e) => [e.to, hasThread, hasIssue]);
+    while (stack.length) {
+      const [id, thread, issue] = stack.pop();
+      const key = `${id}\0${thread ? 1 : 0}\0${issue ? 1 : 0}`;
+      if (visited.has(key)) continue;
+      visited.add(key);
+      const node = nodeById(graph, id);
+      if (!node) continue;
+      const type = nodeKind(node);
+      if (type === "join" || type === "trigger") continue;
+      if (!thread && !issue && NEEDS_THREAD_OR_ISSUE.has(type)) {
+        return `“${node.name}” needs a Slack thread or a Linear issue, which an observability trigger does not give it.`;
+      }
+      const nextIssue = issue || type === "file-issue" || type === "take-issue";
+      for (const e of graph.edges) {
+        if (e.from === id) stack.push([e.to, thread, nextIssue]);
+      }
+    }
+  }
+  return null;
 }
 
 /** @param { (workflowId: string) => boolean } called */
@@ -369,16 +539,22 @@ export function validate(graph, called) {
     ids.add(n.id);
   }
 
-  const triggers = graph.nodes.filter((n) => nodeKind(n) === "trigger");
-  if (triggers.length !== 1) return triggers.length ? "Only one trigger node is allowed." : "Add a trigger node.";
+  const triggers = triggersOf(graph);
+  if (!triggers.length) return "Add a trigger node.";
   const bunnies = graph.nodes.filter((n) => nodeKind(n) === "bunny-storage");
   if (bunnies.length > 1) return "Only one Bunny Storage step is allowed.";
-  const trigger = triggers[0];
+  if (triggers.length > 1) {
+    for (const t of triggers) {
+      if (NON_COMBINABLE_WATCH_KINDS.has(t.watch?.kind)) {
+        return `“${t.name}” cannot be combined with other triggers.`;
+      }
+    }
+  }
 
   for (const e of graph.edges) {
-    if (e.to === trigger.id) return "Nothing may connect into the trigger.";
     const from = nodeById(graph, e.from);
     const to = nodeById(graph, e.to);
+    if (to && nodeKind(to) === "trigger") return "Nothing may connect into a trigger.";
     if (!from) return `Edge from unknown node “${e.from}”.`;
     if (!to) return `Edge to unknown node “${e.to}”.`;
     if (!ports(from).some((p) => p.id === e.port)) return `Invalid port “${e.port}” on “${from.name}”.`;
@@ -419,6 +595,8 @@ export function validate(graph, called) {
   }
 
   for (const n of graph.nodes) {
+    const jProblem = joinProblem(graph, n);
+    if (jProblem) return jProblem;
     if (nodeKind(n) === "call" && n.workflow) {
       if (!called(n.workflow)) return `“${n.name}” calls a missing workflow.`;
     }
@@ -426,7 +604,12 @@ export function validate(graph, called) {
     if (problem) return problem;
   }
 
-  return walk(trigger.id) ?? null;
+  for (const t of triggers) {
+    const err = walk(t.id);
+    if (err) return err;
+  }
+
+  return checkCapabilities(graph);
 }
 
 export function switchProblem(graph, node) {
@@ -506,4 +689,60 @@ export function startingGraph(connector) {
   };
 }
 
-export const PICKER_TYPES = ["classify", "switch", "session", "reply", "file-issue", "take-issue", "move-column", "proof", "convex-data", "bunny-storage", "page", "call", "stop"];
+export function nodeCapabilities(graph, nodeId) {
+  const triggers = triggersOf(graph);
+  const roots = [];
+  for (const node of graph?.nodes ?? []) {
+    const type = nodeKind(node);
+    if (type === "trigger") {
+      if (node.watch?.kind === "manual" || node.watch?.kind === "schedule") {
+        roots.push([node.id, true, true]);
+      } else {
+        roots.push([node.id, watchProvidesThread(node.watch), watchProvidesIssue(node.watch)]);
+      }
+    } else if (type === "join") {
+      const inputs = joinInputs(graph, node.id);
+      const hasThread = inputs.some((n) => watchProvidesThread(n.watch));
+      const hasIssue = inputs.some((n) => watchProvidesIssue(n.watch));
+      roots.push([node.id, hasThread, hasIssue]);
+    }
+  }
+  let reached = false;
+  let anyThread = false;
+  let anyIssue = false;
+  let lacksSubject = false;
+  for (const [root, hasThread, hasIssue] of roots) {
+    const visited = new Set();
+    const stack = (graph?.edges ?? []).filter((e) => e.from === root).map((e) => [e.to, hasThread, hasIssue]);
+    while (stack.length) {
+      const [id, thread, issue] = stack.pop();
+      const key = `${id}\0${thread ? 1 : 0}\0${issue ? 1 : 0}`;
+      if (visited.has(key)) continue;
+      visited.add(key);
+      if (id === nodeId) {
+        reached = true;
+        if (thread) anyThread = true;
+        if (issue) anyIssue = true;
+        if (!thread && !issue) lacksSubject = true;
+        continue;
+      }
+      const node = nodeById(graph, id);
+      if (!node) continue;
+      const type = nodeKind(node);
+      if (type === "join" || type === "trigger") continue;
+      const nextIssue = issue || type === "file-issue" || type === "take-issue";
+      for (const e of graph?.edges ?? []) {
+        if (e.from === id) stack.push([e.to, thread, nextIssue]);
+      }
+    }
+  }
+  if (!reached) {
+    const anyManual = triggers.some((t) => t.watch?.kind === "manual" || t.watch?.kind === "schedule");
+    anyThread = anyManual || triggers.some((t) => watchProvidesThread(t.watch));
+    anyIssue = anyManual || triggers.some((t) => watchProvidesIssue(t.watch));
+    lacksSubject = triggers.length > 0 && !anyThread && !anyIssue;
+  }
+  return { hasThread: anyThread, hasIssue: anyIssue, lacksSubject };
+}
+
+export const PICKER_TYPES = ["join", "classify", "switch", "session", "reply", "file-issue", "take-issue", "move-column", "proof", "convex-data", "bunny-storage", "page", "call", "stop"];

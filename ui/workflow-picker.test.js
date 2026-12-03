@@ -32,7 +32,7 @@ const BOT = { id: "UB1", teamId: "T1", team: "Acme", userId: "UB1", name: "pinne
 /** settings.js alone, on the Workflows page, with the hub's answers scripted per command. */
 const LISTS = new Set(["vercel_models", "github_repos", "slack_suggestions", "linear_suggestions"]);
 
-function load({ linear = null, bots = [], reply = () => ({}) } = {}) {
+function load({ linear = null, bots = [], linearSuggestions = null, reply = () => ({}) } = {}) {
   const elements = new Map();
   const byId = (id) => {
     if (!elements.has(id)) elements.set(id, element(id));
@@ -53,7 +53,7 @@ function load({ linear = null, bots = [], reply = () => ({}) } = {}) {
     hub: {
       async hub(call) {
         calls.push(call);
-        if (call.cmd === "linear_suggestions") return { labels: [], columns: [], teams: [] };
+        if (call.cmd === "linear_suggestions") return linearSuggestions ?? { labels: [], columns: [], teams: [] };
         if (LISTS.has(call.cmd)) return [];
         const got = reply(call);
         return call.cmd === "get_settings" && !got?.connectors ? context.__settings() : got;
@@ -86,6 +86,9 @@ function load({ linear = null, bots = [], reply = () => ({}) } = {}) {
   );
   context.__setSettings({ linear, slack: bots[0] ?? null, slack_bots: bots, connectors: [], checked: null });
   const html = () => byId("settings-page").innerHTML;
+  const fire = (type, target) => {
+    for (const fn of byId("settings-page").listeners[type] ?? []) fn({ target: { closest: () => null, ...target } });
+  };
   /** The picker's button for `kind`, as `{ action, hint }`. */
   const option = (kind) => {
     const at = html().indexOf(`data-kind="${kind}"`);
@@ -97,7 +100,7 @@ function load({ linear = null, bots = [], reply = () => ({}) } = {}) {
   };
   /** Clicks the picker's option for `kind`, as the page's click handler would. */
   const click = (kind) => context.__actions[option(kind).action]({ dataset: { kind }, closest: () => null });
-  return { context, calls, html, option, click, state: () => context.__state() };
+  return { context, calls, html, option, click, fire, byId, state: () => context.__state() };
 }
 
 /** Opens Settings › Workflows › New workflow. */
@@ -491,4 +494,185 @@ test("Settings search finds Workflows by posthog, error and observability", () =
   const env = load({});
   const workflows = env.context.__sections.find((s) => s.page === "connectors").search.find((item) => item.title === "Workflows");
   for (const word of ["posthog", "error", "observability"]) assert.ok(workflows.terms.join(" ").split(" ").includes(word), word);
+});
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+const plain = (value) => JSON.parse(JSON.stringify(value));
+
+test("Linear user picker loads users from linear_suggestions, deduplicates saved users, and saves { kind: 'user', id, name }", async () => {
+  const env = load({
+    linear: LINEAR,
+    linearSuggestions: {
+      labels: ["claude"],
+      columns: ["Ready to Review"],
+      teams: ["ENG"],
+      users: [
+        { id: "u-alice", name: "Alice" },
+        { id: "u-bob", name: "Bob" },
+      ],
+    },
+  });
+  env.context.showPage("connectors");
+  await flush();
+
+  await openPicker(env);
+  await env.click("linear-assigned");
+  const panel = env.html();
+  assert.match(panel, /data-bind="graph\.nodes\.0\.watch\.to\.kind"/);
+  assert.match(panel, /<optgroup label="Linear users"><option value="user:u-alice">Alice<\/option><option value="user:u-bob">Bob<\/option><\/optgroup>/);
+
+  env.fire("change", { dataset: { bind: "graph.nodes.0.watch.to.kind" }, value: "user:u-alice" });
+  const draft = env.state().view.draft;
+  assert.deepEqual(plain(draft.graph.nodes[0].watch.to), { kind: "user", id: "u-alice", name: "Alice" });
+  assert.deepEqual(plain(draft.trigger.to), { kind: "user", id: "u-alice", name: "Alice" });
+  assert.equal((env.html().match(/value="user:u-alice"/g) ?? []).length, 1, "saved user is not duplicated in optgroup");
+});
+
+test("multi-trigger AND + OR editor flow edits 2nd trigger without clobbering 1st, configures Join inspector, summarizes on card, and saves cleanly", async () => {
+  const saved = [];
+  const env = load({
+    linear: LINEAR,
+    bots: [BOT],
+    linearSuggestions: { labels: ["bug"], columns: ["Ready to Review"], teams: ["ENG"], users: [{ id: "u-alice", name: "Alice" }] },
+    reply: (call) => {
+      if (call.cmd !== "save_connector") return {};
+      saved.push(plain(call.connector));
+      return { ...call.connector, id: "c-multi-1" };
+    },
+  });
+  env.context.showPage("connectors");
+  await flush();
+
+  await openPicker(env);
+  await env.click("linear-status");
+  const draft0 = env.state().view.draft;
+  draft0.folder = "/repo";
+  assert.doesNotMatch(env.html(), /data-action="graph-delete-node"/, "single trigger cannot be deleted");
+
+  env.fire("input", { dataset: { bind: "graph.nodes.0.watch.to" }, type: "text", value: " Ready to Review " });
+  assert.equal(env.state().view.draft.graph.nodes[0].watch.to, " Ready to Review ");
+
+  // Add a 2nd trigger with AND -> opens inline picker -> pick linear-assigned
+  env.context.__actions["add-trigger-and"]({ dataset: { node: env.state().view.draft.graph.nodes[0].id } });
+  assert.match(env.html(), /class="trigger-add-picker"/);
+  env.context.__actions["pick-add-trigger"]({ dataset: { kind: "linear-assigned" } });
+
+  const afterAnd = env.state().view.draft;
+  const triggers = PinnedGraph.triggersOf(afterAnd.graph);
+  assert.equal(triggers.length, 2);
+  const t2Idx = afterAnd.graph.nodes.findIndex((n) => n.id === triggers[1].id);
+  const joinNode = afterAnd.graph.nodes.find((n) => n.type === "join");
+  assert.ok(joinNode, "Join node created");
+  assert.equal(env.state().view.open, triggers[1].id, "newly added trigger is selected immediately");
+  assert.match(env.html(), /data-action="graph-delete-node"/, "trigger is removable once there are 2+ triggers");
+
+  // Edit 2nd trigger to Assigned to Alice — must NOT clobber 1st trigger!
+  env.fire("change", { dataset: { bind: `graph.nodes.${t2Idx}.watch.to.kind` }, value: "user:u-alice" });
+  env.fire("input", { dataset: { bind: `graph.nodes.${t2Idx}.watch.scope.team` }, type: "text", value: " ENG " });
+
+  const afterEdit2 = env.state().view.draft;
+  assert.equal(afterEdit2.graph.nodes[0].watch.kind, "linear-status", "1st trigger stays linear-status");
+  assert.equal(afterEdit2.graph.nodes[0].watch.to, " Ready to Review ", "1st trigger column untouched");
+  assert.deepEqual(plain(afterEdit2.graph.nodes[t2Idx].watch.to), { kind: "user", id: "u-alice", name: "Alice" });
+
+  // Open Join inspector: all-Linear hides window & matchBy controls and explains same-issue evaluation
+  env.context.__actions["graph-open-node"]({ dataset: { node: joinNode.id } });
+  const linearJoinPanel = env.html();
+  assert.match(linearJoinPanel, /Connected triggers \(2\)/);
+  assert.match(linearJoinPanel, /All triggers are from Linear\. Runs when one issue matches every trigger\./);
+  assert.doesNotMatch(linearJoinPanel, /windowMinutes/, "all-Linear join hides irrelevant window control");
+  assert.equal(env.context.graphNodeSummary(joinNode, afterEdit2), "All match (same issue)");
+
+  // Add a 3rd Slack trigger directly into the Join -> becomes cross-connector and shows Match by + Window
+  env.context.__actions["add-trigger-to-join"]({ dataset: { node: joinNode.id } });
+  env.context.__actions["pick-add-trigger"]({ dataset: { kind: "slack-mention" } });
+  const afterCross = env.state().view.draft;
+  const t3Id = env.state().view.open;
+  const t3Idx = afterCross.graph.nodes.findIndex((n) => n.id === t3Id);
+  env.fire("input", { dataset: { bind: `graph.nodes.${t3Idx}.watch.channel` }, type: "text", value: " qa " });
+
+  const joinIdx = afterCross.graph.nodes.findIndex((n) => n.id === joinNode.id);
+  env.context.__actions["graph-open-node"]({ dataset: { node: joinNode.id } });
+  const crossJoinPanel = env.html();
+  assert.match(crossJoinPanel, /Connected triggers \(3\)/);
+  assert.match(crossJoinPanel, new RegExp(`data-bind="graph\\.nodes\\.${joinIdx}\\.matchBy\\.kind"`));
+  assert.match(crossJoinPanel, new RegExp(`data-bind="graph\\.nodes\\.${joinIdx}\\.windowMinutes"`));
+  assert.equal(env.context.graphNodeSummary(afterCross.graph.nodes[joinIdx], afterCross), "All match · auto · 60m");
+
+  env.fire("input", { dataset: { bind: `graph.nodes.${joinIdx}.matchBy.kind` }, type: "select-one", value: "any-in-window" });
+  env.fire("input", { dataset: { bind: `graph.nodes.${joinIdx}.windowMinutes` }, type: "number", value: "120" });
+  assert.equal(env.context.graphNodeSummary(env.state().view.draft.graph.nodes[joinIdx], env.state().view.draft), "All match · any · 120m");
+
+  // Save multi-trigger workflow and check trimmed payload + card summary
+  await env.context.__actions["save-connector"]();
+  assert.equal(saved.length, 1, `save error: ${env.byId("editor-error").textContent}`);
+  assert.equal(saved[0].graph.nodes[0].watch.to, "Ready to Review");
+  assert.deepEqual(saved[0].graph.nodes[t2Idx].watch.to, { kind: "user", id: "u-alice", name: "Alice" });
+  assert.equal(saved[0].graph.nodes[t2Idx].watch.scope.team, "ENG");
+  assert.equal(saved[0].graph.nodes[t3Idx].watch.channel, "qa");
+  assert.equal(saved[0].graph.nodes[joinIdx].windowMinutes, 120);
+  assert.deepEqual(saved[0].graph.nodes[joinIdx].matchBy, { kind: "any-in-window" });
+
+  // Card summary shows AND triggers clearly
+  const card = env.context.cardHtml(saved[0], 0);
+  assert.match(card, /“Ready to Review” AND Assigned to Alice AND @mention in #qa/);
+  assert.match(card, /Join triggers/);
+
+  // Multi-trigger template hint mentions {{triggers.<name>.text}}
+  const sessionId = saved[0].graph.nodes.find((n) => n.type === "session").id;
+  env.context.__actions["graph-open-node"]({ dataset: { node: sessionId } });
+  assert.match(env.html(), /\{\{triggers\.&lt;name&gt;\.text\}\}/);
+});
+
+test("multi-trigger OR and joined capabilities validate properly in graphNodeIssues and posthogProjectUsers", async () => {
+  const env = load({ linear: LINEAR, bots: [BOT] });
+  env.context.__setSettings({ ...env.context.__settings(), posthog: POSTHOG, posthog_projects: [POSTHOG] });
+
+  const obsPlusLinear = {
+    name: "PostHog + Linear",
+    folder: "/repo",
+    columns: { picked: "", coding: "", review: "" },
+    trigger: { kind: "observability", source: { kind: "posthog" } },
+    graph: {
+      nodes: [
+        { id: "t1", name: "Errors", position: [0, 0], type: "trigger", watch: { kind: "observability", source: { kind: "posthog" } } },
+        { id: "t2", name: "Labeled", position: [0, 150], type: "trigger", watch: { kind: "linear-label", label: "bug" } },
+        { id: "j1", name: "Join", position: [230, 75], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 },
+        { id: "m1", name: "Move", position: [460, 0], type: "move-column", column: "In Dev" },
+      ],
+      edges: [
+        { from: "t1", port: "out", to: "j1" },
+        { from: "t2", port: "out", to: "j1" },
+        { from: "j1", port: "out", to: "m1" },
+      ],
+    },
+  };
+  assert.deepEqual([...env.context.graphNodeIssues(obsPlusLinear.graph.nodes[3], obsPlusLinear)], [], "Linear in join provides issue for move-column");
+
+  const linearPlusPosthog = {
+    ...obsPlusLinear,
+    name: "Linear + PostHog",
+    trigger: { kind: "linear-label", label: "bug" },
+    graph: {
+      ...obsPlusLinear.graph,
+      nodes: [obsPlusLinear.graph.nodes[1], obsPlusLinear.graph.nodes[0], obsPlusLinear.graph.nodes[2], obsPlusLinear.graph.nodes[3]],
+    },
+  };
+  env.context.__setSettings({ ...env.context.__settings(), connectors: [linearPlusPosthog] });
+  assert.match(env.context.posthogCardHtml(), /Read by: Linear \+ PostHog/, "PostHog on trigger 2 is still listed under Read by");
+
+  // OR trigger button adds a 2nd trigger wired directly to the downstream step without creating a Join
+  await openPicker(env);
+  await env.click("linear-label");
+  const firstId = env.state().view.draft.graph.nodes[0].id;
+  const sessionId = env.state().view.draft.graph.nodes[1].id;
+  env.context.__actions["add-trigger-or"]({ dataset: { node: firstId } });
+  env.context.__actions["pick-add-trigger"]({ dataset: { kind: "slack-message" } });
+  const orDraft = env.state().view.draft;
+  assert.equal(PinnedGraph.triggersOf(orDraft.graph).length, 2);
+  assert.equal(orDraft.graph.nodes.some((n) => n.type === "join"), false);
+  const t2Id = PinnedGraph.triggersOf(orDraft.graph)[1].id;
+  assert.ok(orDraft.graph.edges.some((e) => e.from === t2Id && e.to === sessionId), "OR trigger wires to downstream session");
+  orDraft.graph.nodes.find((n) => n.id === t2Id).watch.channel = "incidents";
+  assert.match(env.context.cardHtml(orDraft, 0), /Label “claude” OR #incidents/);
 });
