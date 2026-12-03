@@ -908,7 +908,7 @@ impl<'h> Lexer<'h> {
                 _ => {}
             }
             match c {
-                '$' => self.dollar(&mut inner, d, in_dq),
+                '$' => self.dollar(&mut inner, d, in_dq && (self.shell == Shell::Zsh || self.at(1) != Some('\''))),
                 '`' => self.backtick(&mut inner, d),
                 '\\' => self.i += 2,
                 '"' => {
@@ -2139,6 +2139,7 @@ mod tests {
             ("function usage { echo usage: git push -f; }; usage", None),
             ("title=\"${title//'/}\"; git push -f", Some(ForcePush)),
             ("printf '%s\\n' \"${a[@]//'\"'/}\"; git push -f", Some(ForcePush)),
+            ("x=\"${x//$'\\''/}\"; y=\"${y//'\"'/}\"; git push -f", Some(ForcePush)),
             ("(( ok['))'] )); git push -f; echo ''", Some(ForcePush)),
             ("cat =(((git push -f) ))", Some(ForcePush)),
             ("x=((1 << 2))\ngit push -f", Some(ForcePush)),
