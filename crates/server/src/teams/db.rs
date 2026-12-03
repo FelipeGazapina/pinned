@@ -1445,17 +1445,6 @@ pub async fn waiting_count(db: &Db, team: Uuid, workflow: &str) -> Result<i64, S
     Ok(row.get(0))
 }
 
-/// Drops ungranted waiting GitHub PR check events of bot `workflow` whose subject starts with
-/// `prefix` (same repo, PR number, and check event) so a newer commit replaces older waiting ones.
-pub async fn drop_superseded_pr_waiting(held: &Client, team: Uuid, workflow: &str, prefix: &str) -> Result<u64, String> {
-    held.execute(
-        "delete from team_run_queue where team = $1 and workflow = $2 and granted_at is null and start->>'by' = 'event' and left(coalesce(start->'event'->'subject'->>'issue', ''), length($3)) = $3",
-        &[&team, &workflow, &prefix],
-    )
-    .await
-    .map_err(err)
-}
-
 /// Puts `start` at the end of the line of bot `workflow`, and drops its oldest beyond `most`.
 /// Answers how many it dropped. Written on `held`, in the team's turn, so a turn that fails
 /// leaves the line as it was and a retry cannot add the event twice.
@@ -1542,6 +1531,18 @@ pub async fn startable_waiting(db: &Db) -> Result<Vec<(Uuid, String)>, String> {
 pub async fn granted(db: &Db, team: Uuid) -> Result<Vec<i64>, String> {
     let rows = db.client().await?.query("select id from team_run_queue where team = $1 and granted_at is not null order by id", &[&team]).await.map_err(err)?;
     Ok(rows.iter().map(|r| r.get(0)).collect())
+}
+
+/// Reads granted event `id` without claiming it, so a pre-start check that fails leaves the row
+/// granted for the next check and across a restart.
+pub async fn peek_granted(db: &Db, team: Uuid, id: i64) -> Result<Option<serde_json::Value>, String> {
+    let row = db
+        .client()
+        .await?
+        .query_opt("select start from team_run_queue where team = $1 and id = $2 and granted_at is not null", &[&team, &id])
+        .await
+        .map_err(err)?;
+    Ok(row.map(|r| r.get(0)))
 }
 
 /// Claims granted event `id` for the poller that runs it: only the claim that deletes the row

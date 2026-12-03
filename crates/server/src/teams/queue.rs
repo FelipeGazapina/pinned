@@ -252,23 +252,9 @@ async fn decide(hub: &Arc<Hub>, turn: &Turn, team: &Arc<Account>, kind: &str, ev
             return Ok(Admitted::Reserved(run.id));
         }
     }
-    if let Some(prefix) = superseded_pr_prefix(&event) {
-        db::drop_superseded_pr_waiting(&turn.held, team.id, &workflow, &prefix).await?;
-    }
     let stored = serde_json::to_value(Stored::Event { kind: kind.to_owned(), event, replies: vec![], earlier: 0 }).map_err(|e| e.to_string())?;
     wait_in_line(turn, team, &workflow, &stored).await?;
     Ok(Admitted::Waiting)
-}
-
-fn superseded_pr_prefix(event: &Event) -> Option<String> {
-    let Event::Graph { input, .. } = event else { return None };
-    let pinned_core::connectors::TriggerInput::GithubPr { repo, number, event: pr_event, .. } = input else { return None };
-    let suffix = match pr_event {
-        pinned_core::github::PrEvent::ChecksPassed => "ci-pass:",
-        pinned_core::github::PrEvent::ChecksFailed => "ci-fail:",
-        _ => return None,
-    };
-    Some(format!("{}{}#{number}:{suffix}", pinned_core::github::PR_KEY_PREFIX, repo.to_ascii_lowercase()))
 }
 
 /// Holds a place for a run of bot `workflow` on `subject` in the team's turn: a live run with no
@@ -400,6 +386,23 @@ pub async fn release(hub: &Arc<Hub>, team: &Arc<Account>, workflow: &str, subjec
         Err(e) if e != calls::RUN_ENDED => Err(e),
         _ => Ok(()),
     }
+}
+
+/// Drops a granted event whose PR closed or moved to a newer commit while it waited: frees its
+/// reserved place and counts it as skipped (`SkipReason::StartFailed`), as `queue` counts other
+/// waiting events that start no run.
+pub async fn drop_granted(hub: &Arc<Hub>, team: &Arc<Account>, workflow: &str, subject: &Subject) -> Result<(), String> {
+    release(hub, team, workflow, subject).await?;
+    db::count_skipped(&hub.db, team.id, workflow, SkipReason::StartFailed, 1).await
+}
+
+/// Reads granted event `id` without claiming it.
+pub async fn peek(hub: &Arc<Hub>, team: &Arc<Account>, id: i64) -> Result<Option<Event>, String> {
+    let Some(start) = db::peek_granted(&hub.db, team.id, id).await? else { return Ok(None) };
+    Ok(match serde_json::from_value(start) {
+        Ok(Stored::Event { event, replies, earlier, .. }) => Some(with_replies(event, &replies, earlier)),
+        _ => None,
+    })
 }
 
 /// The team's poller claims granted event `id` (`db::grant`) right before it runs it from the
@@ -675,39 +678,5 @@ mod tests {
     fn a_waiting_run_without_replies_keeps_its_prompt() {
         let Event::Run(run) = with_replies(slack_run("Fix the footer."), &[], 0) else { panic!("a run") };
         assert_eq!(run.args.last().unwrap(), "Fix the footer.");
-    }
-
-    #[test]
-    fn superseded_pr_prefix_matches_checks_events_only() {
-        let make = |event: pinned_core::github::PrEvent| Event::Graph {
-            connector: "bot".into(),
-            subject: Subject::LinearIssue { issue: "github-pr:acme/app#77:ci-fail:sha1".into() },
-            input: pinned_core::connectors::TriggerInput::GithubPr {
-                event,
-                repo: "Acme/App".into(),
-                id: 77,
-                number: 77,
-                title: "Fix".into(),
-                body: None,
-                url: "https://github.com/Acme/App/pull/77".into(),
-                author: "alice".into(),
-                draft: false,
-                head_ref: "feat".into(),
-                head_sha: "sha1".into(),
-                base_ref: "main".into(),
-                labels: vec![],
-                merged_at: None,
-                checks: None,
-                review: None,
-            },
-            at: "2026-10-19T10:05:00Z".into(),
-        };
-        assert_eq!(superseded_pr_prefix(&make(pinned_core::github::PrEvent::ChecksFailed)).as_deref(), Some("github-pr:acme/app#77:ci-fail:"));
-        assert_eq!(superseded_pr_prefix(&make(pinned_core::github::PrEvent::ChecksPassed)).as_deref(), Some("github-pr:acme/app#77:ci-pass:"));
-        assert_eq!(superseded_pr_prefix(&make(pinned_core::github::PrEvent::Opened)), None);
-        assert_eq!(superseded_pr_prefix(&make(pinned_core::github::PrEvent::ChangesRequested)), None);
-        assert_eq!(superseded_pr_prefix(&make(pinned_core::github::PrEvent::Approved)), None);
-        assert_eq!(superseded_pr_prefix(&make(pinned_core::github::PrEvent::Merged)), None);
-        assert_eq!(superseded_pr_prefix(&slack_run("hi")), None);
     }
 }

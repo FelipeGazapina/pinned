@@ -1153,6 +1153,11 @@ struct Store {
     /// this shape cannot read, so the old key is ignored and its mark dropped.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     box_released_at: BTreeMap<String, BTreeMap<String, u64>>,
+    /// Guard-blocked GitHub PR keys freed on a team grant so a later check retries them after
+    /// cooldown, live run, or 24-hour cap even if `since` moved past them. Removed on claim, when
+    /// a retry finds the PR closed or review outdated, or when the workflow is deleted/reset.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    deferred_github_keys: BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Per workflow that reads app posts, by workflow id, the newest app post (`<channel id>:<ts>`)
     /// a check left out over `slack::APPS_PER_CHECK`, set once every app post that check took
     /// started (`Connectors::settle_apps`): the workflow takes no app post of that channel at or
@@ -1362,7 +1367,12 @@ impl Store {
     /// Drops the bots of threads no workflow handles or follows and no run works on anymore, and
     /// the box-end marks older than `BOX_RELEASE_WINDOW_MS` at `now` or of a deleted workflow.
     fn prune_thread_bots(&mut self, runs: &[runner::Run], starting: &[String], now: u64) -> bool {
-        let before = (self.slack_threads.len(), self.box_released_at.values().map(|keys| keys.len()).sum::<usize>(), self.apps_seen.len());
+        let before = (
+            self.slack_threads.len(),
+            self.box_released_at.values().map(|keys| keys.len()).sum::<usize>(),
+            self.deferred_github_keys.values().map(|keys| keys.len()).sum::<usize>(),
+            self.apps_seen.len(),
+        );
         let connectors = &self.connectors;
         let tracked = |key: &String| {
             connectors.iter().any(|c| c.handled.iter().any(|h| h == key) || c.followed.contains_key(key)) || runs.iter().any(|run| subject_key(&run.subject) == *key)
@@ -1370,12 +1380,18 @@ impl Store {
         };
         self.slack_threads.retain(|key, _| tracked(key));
         self.box_released_at.retain(|workflow, _| connectors.iter().any(|c| c.id == *workflow));
+        self.deferred_github_keys.retain(|workflow, keys| !keys.is_empty() && connectors.iter().any(|c| c.id == *workflow));
         self.apps_seen.retain(|workflow, _| connectors.iter().any(|c| c.id == *workflow));
         for keys in self.box_released_at.values_mut() {
             keys.retain(|_, at| box_release_is_live(Some(*at), now));
         }
         self.box_released_at.retain(|_, keys| !keys.is_empty());
-        (self.slack_threads.len(), self.box_released_at.values().map(|keys| keys.len()).sum::<usize>(), self.apps_seen.len()) != before
+        (
+            self.slack_threads.len(),
+            self.box_released_at.values().map(|keys| keys.len()).sum::<usize>(),
+            self.deferred_github_keys.values().map(|keys| keys.len()).sum::<usize>(),
+            self.apps_seen.len(),
+        ) != before
     }
 
     /// Frees `subject` of workflow `connector` after its run's box ended, as `release` allows:
@@ -1552,7 +1568,13 @@ impl Store {
                     }
                 }
                 if let Some(input) = found.trigger(now) {
-                    connector.claim(key);
+                    connector.claim(key.clone());
+                    if let Some(keys) = self.deferred_github_keys.get_mut(&id) {
+                        keys.remove(&key);
+                        if keys.is_empty() {
+                            self.deferred_github_keys.remove(&id);
+                        }
+                    }
                     *github_starts.entry(id.clone()).or_default() += 1;
                     if let Some(pr_key) = pr_key {
                         pending_pr_guards.push((id.clone(), pr_key));
@@ -2076,6 +2098,11 @@ pub trait Admission: Send + Sync {
     /// The admitted event of `connector` on `subject` ended before a session opened: its place is
     /// freed. A place whose session opened is left as it is.
     fn release(&self, connector: String, subject: Subject) -> Pending<()>;
+    /// Drops a granted event whose PR closed or moved to a newer commit while it waited: frees its
+    /// reserved place and counts it as skipped. Defaults to `release`.
+    fn drop_granted(&self, connector: String, subject: Subject) -> Pending<()> {
+        self.release(connector, subject)
+    }
     /// New replies of a Slack thread, before they go to a session or Slack hears of them.
     fn replies(&self, delivery: Delivery) -> Pending<Result<Replies, String>> {
         let _ = delivery;
@@ -2086,6 +2113,13 @@ pub trait Admission: Send + Sync {
     /// in memory, so a hub that restarts before its poller claims one still runs it.
     fn granted(&self) -> Pending<Result<Vec<i64>, String>> {
         Box::pin(async { Ok(vec![]) })
+    }
+
+    /// Reads granted event `id` without claiming it, so a pre-start check that fails leaves the
+    /// row granted for the next check and across a restart.
+    fn peek(&self, id: i64) -> Pending<Result<Option<Event>, String>> {
+        let _ = id;
+        Box::pin(async { Ok(None) })
     }
 
     /// Claims granted event `id` right before it runs: answered to exactly one claim, so of two
@@ -2589,17 +2623,14 @@ fn pr_guard_of_input(input: &TriggerInput) -> Option<String> {
     }
 }
 
-fn pr_event_head(input: &TriggerInput) -> Option<(String, String)> {
-    match input {
-        TriggerInput::GithubPr {
-            repo,
-            number,
-            event: github::PrEvent::ChecksPassed | github::PrEvent::ChecksFailed,
-            head_sha,
-            ..
-        } if !head_sha.is_empty() => Some((pr_guard_key(repo, *number), head_sha.clone())),
-        _ => None,
+fn pr_guard_of_key(key: &str) -> Option<&str> {
+    if !key.starts_with(github::PR_KEY_PREFIX) {
+        return None;
     }
+    key.split_once(":ci-pass:")
+        .or_else(|| key.split_once(":ci-fail:"))
+        .or_else(|| key.split_once(":review:"))
+        .map(|(pr_key, _)| pr_key)
 }
 
 fn guarded_pr_key(run: &runner::Run) -> Option<String> {
@@ -3109,8 +3140,6 @@ pub struct Connectors {
     scan_cursors: Mutex<HashMap<String, GithubScanState>>,
     /// Two-step check polling state (`list_cursor`, rotating candidates, 1-by-1 overload retries), keyed by workflow id.
     checks_state: Mutex<HashMap<String, github::ChecksState>>,
-    /// Newest admitted or started `(event_at, head_sha)` for `ChecksPassed`/`ChecksFailed`, keyed by `(workflow_id, pr_guard_key)`.
-    latest_pr_sha: Mutex<HashMap<(String, String), (DateTime<Utc>, String)>>,
     /// Earliest retry timestamp for GitHub runs that failed pre-session (`Session::None`), keyed by `(workflow_id, subject_key)`.
     pre_session_retry_after: Mutex<HashMap<(String, String), DateTime<Utc>>>,
 }
@@ -3258,28 +3287,6 @@ impl Connectors {
         let now = Utc::now();
         let mut guards = Guards::default();
         guards.rebuild_pr_guards(&runs, now);
-        let mut latest_pr_sha: HashMap<(String, String), (DateTime<Utc>, String)> = HashMap::new();
-        for run in &runs {
-            let Ok(input) = trigger_of(run) else { continue };
-            let Some((pr_key, head_sha)) = pr_event_head(&input) else { continue };
-            let at = run
-                .log
-                .first()
-                .and_then(|e| DateTime::parse_from_rfc3339(&e.at).ok())
-                .map(|dt| dt.with_timezone(&Utc))
-                .or_else(|| {
-                    run.id
-                        .0
-                        .rsplit_once(':')
-                        .and_then(|(_, ts)| DateTime::parse_from_rfc3339(ts).ok())
-                        .map(|dt| dt.with_timezone(&Utc))
-                })
-                .unwrap_or(now);
-            let slot_key = (run.connector.clone(), pr_key);
-            if latest_pr_sha.get(&slot_key).is_none_or(|(prev_at, _)| at >= *prev_at) {
-                latest_pr_sha.insert(slot_key, (at, head_sha));
-            }
-        }
         let checked = runs_broken.as_ref().map(|why| Check { at: now.to_rfc3339(), error: Some(why.clone()) });
         Self {
             storage: Box::new(storage),
@@ -3316,7 +3323,6 @@ impl Connectors {
             green_confirmed: Mutex::new(HashMap::new()),
             scan_cursors: Mutex::new(HashMap::new()),
             checks_state: Mutex::new(HashMap::new()),
-            latest_pr_sha: Mutex::new(latest_pr_sha),
             pre_session_retry_after: Mutex::new(HashMap::new()),
         }
     }
@@ -3343,10 +3349,20 @@ impl Connectors {
         self.wake.notify_one();
     }
 
+    fn pr_guard_blocks(&self, workflow: &str, pr_key: &str, now: DateTime<Utc>) -> bool {
+        let pr_prefix = format!("{pr_key}:");
+        let live_on_pr = self.runs.lock().unwrap().iter().any(|run| {
+            run.connector == workflow
+                && !matches!(run.status, Status::Done | Status::Failed { .. })
+                && subject_key(&run.subject).starts_with(&pr_prefix)
+        });
+        live_on_pr || self.guards.lock().unwrap().pr_refusal(workflow, pr_key, now, &[]).is_some()
+    }
+
     /// Runs every granted event this check claims (`Admission::claim`), each claimed right before
     /// it runs. A granted event a restart left unclaimed runs on the new hub's first check; one
     /// claimed before a restart is not run again, and its reserved run is left to the hub.
-    async fn run_granted<F, Fut, R>(&self, open: &F) -> Result<(), String>
+    async fn run_granted<F, Fut, R>(&self, now: DateTime<Utc>, open: &F) -> Result<(), String>
     where
         F: Fn(Work) -> Fut,
         Fut: Future<Output = R>,
@@ -3355,33 +3371,65 @@ impl Connectors {
         let Some(admission) = self.admission.get().cloned() else { return Ok(()) };
         let mut error = None;
         for id in admission.granted().await? {
+            let peeked = match admission.peek(id).await {
+                Ok(peeked) => peeked,
+                Err(e) => {
+                    error.get_or_insert(e);
+                    continue;
+                }
+            };
+            if let Some(Event::Graph {
+                input: TriggerInput::GithubPr { event, repo, number, head_sha, .. },
+                ..
+            }) = &peeked
+            {
+                if matches!(
+                    event,
+                    github::PrEvent::ChecksPassed
+                        | github::PrEvent::ChecksFailed
+                        | github::PrEvent::ChangesRequested
+                        | github::PrEvent::Approved
+                ) {
+                    let Some(token) = self.key(GITHUB_KEY) else {
+                        error.get_or_insert_with(|| "GitHub is not connected".to_owned());
+                        continue;
+                    };
+                    let stale = match github::pr_head_state(&token, repo, *number).await {
+                        Ok(Some((state, current_sha))) => {
+                            state != "OPEN"
+                                || (matches!(event, github::PrEvent::ChecksPassed | github::PrEvent::ChecksFailed)
+                                    && current_sha != *head_sha)
+                        }
+                        Ok(None) => true,
+                        Err(e) => {
+                            error.get_or_insert(e);
+                            continue;
+                        }
+                    };
+                    if stale {
+                        match admission.claim(id).await {
+                            Ok(Some((Event::Graph { connector, subject, .. }, _))) => {
+                                self.drop_granted_place(&connector, &subject).await;
+                            }
+                            Ok(Some((Event::Run(run), _))) => {
+                                self.drop_granted_place(&run.connector, &run.subject).await;
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                error.get_or_insert(e);
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
             let ran = match admission.claim(id).await {
                 Ok(Some((Event::Run(run), reservation))) => self.hand_over_run(Run { reservation, ..run }, open, true, None).await,
                 Ok(Some((graph @ Event::Graph { .. }, reservation))) => {
-                    if let Event::Graph { connector, subject, input, at } = &graph {
-                        let now = Utc::now();
-                        let drop_stale = pr_event_head(input).is_some_and(|(pr_key, head_sha)| {
-                            let ev_at = DateTime::parse_from_rfc3339(at).ok().map(|dt| dt.with_timezone(&Utc));
-                            self.latest_pr_sha.lock().unwrap().get(&(connector.clone(), pr_key)).is_some_and(|(latest_at, latest_sha)| {
-                                latest_sha != &head_sha && ev_at.is_none_or(|t| t <= *latest_at)
-                            })
-                        });
-                        let guard_blocked = !drop_stale
-                            && pr_guard_of_input(input).is_some_and(|pr_key| {
-                                let pr_prefix = format!("{pr_key}:");
-                                let live_on_pr = self.runs.lock().unwrap().iter().any(|run| {
-                                    run.connector == *connector
-                                        && !matches!(run.status, Status::Done | Status::Failed { .. })
-                                        && subject_key(&run.subject).starts_with(&pr_prefix)
-                                });
-                                live_on_pr || self.guards.lock().unwrap().pr_refusal(connector, &pr_key, now, &[]).is_some()
-                            });
-                        if drop_stale {
-                            self.release_place(connector, subject).await;
-                            continue;
-                        }
+                    if let Event::Graph { connector, subject, input, .. } = &graph {
+                        let guard_blocked = pr_guard_of_input(input).is_some_and(|pr_key| self.pr_guard_blocks(connector, &pr_key, now));
                         if guard_blocked {
-                            let _ = self.unclaim_subject(connector, subject);
+                            let _ = self.unclaim_and_defer_github_subject(connector, subject);
                             self.release_place(connector, subject).await;
                             continue;
                         }
@@ -3407,6 +3455,12 @@ impl Connectors {
     async fn release_place(&self, connector: &str, subject: &Subject) {
         if let Some(admission) = self.admission.get().cloned() {
             admission.release(connector.to_owned(), subject.clone()).await;
+        }
+    }
+
+    async fn drop_granted_place(&self, connector: &str, subject: &Subject) {
+        if let Some(admission) = self.admission.get().cloned() {
+            admission.drop_granted(connector.to_owned(), subject.clone()).await;
         }
     }
 
@@ -4082,6 +4136,49 @@ impl Connectors {
         self.save(&store)
     }
 
+    fn unclaim_and_defer_github_subject(&self, connector: &str, subject: &Subject) -> Result<(), String> {
+        let mut store = self.store.lock().unwrap();
+        let Some(c) = store.connectors.iter_mut().find(|c| c.id == connector) else { return Ok(()) };
+        c.unclaim(subject);
+        store.deferred_github_keys.entry(connector.to_owned()).or_default().insert(subject_key(subject));
+        self.save(&store)
+    }
+
+    fn drop_deferred_github_keys(&self, workflow: &str, keys: &[String]) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut store = self.store.lock().unwrap();
+        let Some(set) = store.deferred_github_keys.get_mut(workflow) else { return };
+        let before = set.len();
+        for key in keys {
+            set.remove(key);
+        }
+        if set.len() == before {
+            return;
+        }
+        if set.is_empty() {
+            store.deferred_github_keys.remove(workflow);
+        }
+        let _ = self.save(&store);
+    }
+
+    fn prune_deferred_checks_keys(&self, workflow: &str, live_keys: &std::collections::HashSet<String>) {
+        let mut store = self.store.lock().unwrap();
+        let Some(set) = store.deferred_github_keys.get_mut(workflow) else { return };
+        let before = set.len();
+        set.retain(|key| {
+            !(key.contains(":ci-pass:") || key.contains(":ci-fail:")) || live_keys.contains(key)
+        });
+        if set.len() == before {
+            return;
+        }
+        if set.is_empty() {
+            store.deferred_github_keys.remove(workflow);
+        }
+        let _ = self.save(&store);
+    }
+
     fn unclaim(&self, connector: &str, subject: &Subject, folder: &Path, why: &str) -> String {
         let booted = self.boot_failed.lock().unwrap().remove(&subject_key(subject));
         let mut error = open_again(folder, why);
@@ -4318,6 +4415,10 @@ impl Connectors {
                 let retry_keys = self.released_github_keys(&c.id, now);
                 let query = github::PrQuery { repo: &slug, event: *on, base, label, drafts: *drafts, forks: *forks, since: &c.since };
                 if matches!(on, github::PrEvent::ChecksPassed | github::PrEvent::ChecksFailed) {
+                    let checks_skip = |key: &str| {
+                        skip(key)
+                            || pr_guard_of_key(key).is_some_and(|pr_key| self.pr_guard_blocks(&c.id, pr_key, now))
+                    };
                     let confirming: std::collections::HashSet<String> = if *on == github::PrEvent::ChecksPassed {
                         self.green_confirmed
                             .lock()
@@ -4330,9 +4431,12 @@ impl Connectors {
                         std::collections::HashSet::new()
                     };
                     let mut state = self.checks_state.lock().unwrap().get(&c.id).cloned().unwrap_or_default();
-                    let result = github::poll_pr_checks(&token, &query, &mut state, &confirming, now, &skip, &retry_keys).await;
+                    let result = github::poll_pr_checks(&token, &query, &mut state, &confirming, now, &checks_skip, &retry_keys).await;
                     self.checks_state.lock().unwrap().insert(c.id.clone(), state);
                     let scan = result?;
+                    if let Some(cycle_open_keys) = &scan.cycle_open_keys {
+                        self.prune_deferred_checks_keys(&c.id, cycle_open_keys);
+                    }
                     let matches = if *on == github::PrEvent::ChecksPassed {
                         let mut confirmed = self.green_confirmed.lock().unwrap();
                         for key in &scan.evaluated_non_matches {
@@ -4374,6 +4478,9 @@ impl Connectors {
                 let prev_deferred = existing.as_ref().is_some_and(|s| s.deferred);
                 let after = existing.as_ref().map(|s| s.cursor.clone());
                 let scan = github::poll_prs(&token, &query, after.as_deref(), &skip, &retry_keys).await?;
+                if !scan.stale_retry_keys.is_empty() {
+                    self.drop_deferred_github_keys(&c.id, &scan.stale_retry_keys);
+                }
                 let advance_from = {
                     let mut cursors = self.scan_cursors.lock().unwrap();
                     if let Some(next) = scan.next_cursor.filter(|_| scan.truncated) {
@@ -4480,6 +4587,13 @@ impl Connectors {
                     }
                 }
             }
+            if let Some(deferred) = store.deferred_github_keys.get(workflow) {
+                for key in deferred {
+                    if is_gh_key(key) {
+                        keys.insert(key.clone());
+                    }
+                }
+            }
         }
         {
             let mut latest: HashMap<String, bool> = HashMap::new();
@@ -4496,7 +4610,13 @@ impl Connectors {
             }
         }
         self.pre_session_retry_after.lock().unwrap().retain(|_, until| *until > now);
-        keys.into_iter().filter(|key| !self.busy_for(workflow, key) && !self.in_retry_backoff(workflow, key, now)).collect()
+        keys.into_iter()
+            .filter(|key| {
+                !self.busy_for(workflow, key)
+                    && !self.in_retry_backoff(workflow, key, now)
+                    && !pr_guard_of_key(key).is_some_and(|pr_key| self.pr_guard_blocks(workflow, pr_key, now))
+            })
+            .collect()
     }
 
     /// Whether the thread `key` came back after a check took its post: the newest run on it
@@ -6324,7 +6444,7 @@ impl Connectors {
         }
         let _guard = self.lock_driving().await;
         let (work, mut error) = self.poll_at(now).await;
-        if let Err(e) = self.run_granted(open).await {
+        if let Err(e) = self.run_granted(now, open).await {
             error.get_or_insert(e);
         }
         for (work, fire) in work {
@@ -6548,20 +6668,7 @@ impl Connectors {
     /// A graph's start: a hub's team decides before its first step, which may move an issue,
     /// classify with a model or post to Slack.
     async fn start_graph(&self, event: Event) -> Result<(), String> {
-        let admitted = self.admit(&event).await?;
-        if matches!(admitted, Admitted::Go | Admitted::Reserved(_) | Admitted::Waiting) {
-            if let Event::Graph { connector, input, at, .. } = &event {
-                if let Some((pr_key, head_sha)) = pr_event_head(input) {
-                    let ev_at = DateTime::parse_from_rfc3339(at).map_or_else(|_| Utc::now(), |dt| dt.with_timezone(&Utc));
-                    let mut latest = self.latest_pr_sha.lock().unwrap();
-                    let slot = (connector.clone(), pr_key);
-                    if latest.get(&slot).is_none_or(|(prev_at, _)| ev_at >= *prev_at) {
-                        latest.insert(slot, (ev_at, head_sha));
-                    }
-                }
-            }
-        }
-        match admitted {
+        match self.admit(&event).await? {
             Admitted::Go => self.begin_admitted(event, None).await,
             Admitted::Reserved(id) => self.begin_admitted(event, Some(id)).await,
             Admitted::Held | Admitted::Waiting => Ok(()),
@@ -7850,10 +7957,10 @@ impl Connectors {
                 connector.since = now.clone();
             }
         }
+        store.deferred_github_keys.clear();
         self.save(&store)?;
         self.scan_cursors.lock().unwrap().clear();
         self.checks_state.lock().unwrap().clear();
-        self.latest_pr_sha.lock().unwrap().clear();
         self.pre_session_retry_after.lock().unwrap().clear();
         self.green_confirmed.lock().unwrap().clear();
         Ok(account)
@@ -8469,9 +8576,9 @@ impl Connectors {
             store.change_retries.remove(&connector.id);
         }
         if since_reset {
+            store.deferred_github_keys.remove(&connector.id);
             self.scan_cursors.lock().unwrap().remove(&connector.id);
             self.checks_state.lock().unwrap().remove(&connector.id);
-            self.latest_pr_sha.lock().unwrap().retain(|(wf, _), _| wf != &connector.id);
             self.pre_session_retry_after.lock().unwrap().retain(|(wf, _), _| wf != &connector.id);
             self.green_confirmed.lock().unwrap().retain(|(wf, _), _| wf != &connector.id);
         }
@@ -8484,9 +8591,9 @@ impl Connectors {
         let mut store = self.store.lock().unwrap();
         store.connectors.retain(|c| c.id != id);
         store.change_retries.remove(id);
+        store.deferred_github_keys.remove(id);
         self.scan_cursors.lock().unwrap().remove(id);
         self.checks_state.lock().unwrap().remove(id);
-        self.latest_pr_sha.lock().unwrap().retain(|(wf, _), _| wf != id);
         self.pre_session_retry_after.lock().unwrap().retain(|(wf, _), _| wf != id);
         self.green_confirmed.lock().unwrap().retain(|(wf, _), _| wf != id);
         self.save(&store)
@@ -15702,32 +15809,42 @@ mod tests {
             assert!(pass_tick.is_some_and(|t| t <= 7), "ChecksPassed on #250 must fire within <=7 checks at 300 PRs, got {pass_tick:?}");
             assert!(fail_tick.is_some_and(|t| t <= 6), "ChecksFailed on #260 must fire within <=6 checks at 300 PRs, got {fail_tick:?}");
 
-            // M-A #4: Put PR #51 in active cooldown, turn PR #51 green, move it from page 2 -> page 1 mid-cycle,
-            // and verify its green fingerprint is KEPT both when deferred by cooldown AND across the mid-cycle page move!
+            // M-A #4 + Item 1: Turn PR #51 green so it acquires its first green fingerprint, then put it in active
+            // cooldown and move it from page 2 -> page 1 mid-cycle. While cooled, it must cost 0 detail reads AND
+            // keep its green fingerprint across the mid-cycle page move, then fire on its first check after cooldown!
             let t_cd = t_events + chrono::Duration::minutes(10);
             let pr51_guard = pr_guard_key("acme/app", 51);
             let pr51_match = ("c_pass".to_owned(), github::pr_match_key("acme/app", 51, github::PrEvent::ChecksPassed, "sha51", None));
-            connectors.guards.lock().unwrap().pr_started("c_pass", &pr51_guard, t_cd);
             pr51_green.store(true, std::sync::atomic::Ordering::SeqCst);
-            // Run until PR #51 is discovered and confirmed green (but deferred by cooldown!).
+            let mut got_fp = false;
+            for step in 1..=7i64 {
+                assert_eq!(block_on(connectors.check_once_at(t_cd + chrono::Duration::seconds(step * 10), &open)).error, None);
+                if connectors.green_confirmed.lock().unwrap().contains_key(&pr51_match) {
+                    got_fp = true;
+                    break;
+                }
+            }
+            assert!(got_fp, "PR #51 must acquire its green fingerprint on first read");
+            assert!(!handed.lock().unwrap().iter().any(|r| r.connector == "c_pass" && subject_key(&r.subject).contains("#51:")));
+            connectors.guards.lock().unwrap().pr_started("c_pass", &pr51_guard, t_cd + chrono::Duration::minutes(2));
+            // Run a full cycle while cooled, moving PR #51 from page 2 to page 1 mid-cycle!
             for step in 1..=8i64 {
                 if step == 3 {
-                    // Move PR #51 from page 2 to page 1 right in the middle of the list cycle!
                     pr51_moved_to_p1.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
-                assert_eq!(block_on(connectors.check_once_at(t_cd + chrono::Duration::seconds(step * 10), &open)).error, None);
+                assert_eq!(block_on(connectors.check_once_at(t_cd + chrono::Duration::minutes(2) + chrono::Duration::seconds(step * 10), &open)).error, None);
             }
             assert!(
                 connectors.green_confirmed.lock().unwrap().contains_key(&pr51_match),
-                "deferred ChecksPassed match & mid-cycle moved PR #51 must KEEP its green fingerprint"
+                "cooled & mid-cycle moved PR #51 must KEEP its green fingerprint"
             );
             assert!(
                 !handed.lock().unwrap().iter().any(|r| r.connector == "c_pass" && subject_key(&r.subject).contains("#51:")),
                 "cooldown must still hold PR #51"
             );
 
-            // Once cooldown expires (+16m), PR #51 fires on its VERY NEXT check (1 read, not 2!) because its fingerprint was kept!
-            assert_eq!(block_on(connectors.check_once_at(t_cd + chrono::Duration::minutes(16), &open)).error, None);
+            // Once cooldown expires (+18m from t_cd, >15m after pr_started at t_cd+2m), PR #51 fires on its VERY NEXT check!
+            assert_eq!(block_on(connectors.check_once_at(t_cd + chrono::Duration::minutes(18), &open)).error, None);
             assert!(
                 handed.lock().unwrap().iter().any(|r| r.connector == "c_pass" && subject_key(&r.subject).contains("#51:")),
                 "PR #51 must fire immediately once cooldown expires using its preserved green fingerprint"
@@ -15738,16 +15855,20 @@ mod tests {
 
         #[test]
         fn team_granted_pr_events_enforce_guards_and_drop_superseded_head_shas() {
-            // M-B: On a team, PR #77 fails CI on sha1, sha2, sha3 while the bot is busy (all answer Waiting).
-            // When granted in order (sha1, sha2, sha3), sha1 & sha2 are dropped as stale (releasing their place),
-            // only sha3 opens a session. Then sha4 granted 2m later is blocked by the 15m cooldown and releases its place.
-            // Finally, after 4 opened sessions within 24h, a 5th granted event is blocked by the 24h cap!
+            // Item 3 (freshness check at grant via PR_SINGLE_QUERY):
+            // 1. checks-failed for sha1 waits; developer pushes sha2 (goes green, never admitted by this workflow!).
+            //    When sha1 is granted, run_granted reads PR #77 once, sees headRefOid=sha2 != sha1, and drops sha1 via drop_granted!
+            // 2. When PR_SINGLE_QUERY fails (HTTP 500), run_granted keeps the event granted (does NOT claim/drop/start blind),
+            //    and starts it cleanly on the next check when the read succeeds.
+            // 3. checks-failed, changes-requested, and approved events on a closed/merged PR are dropped via drop_granted.
+            // 4. Fresh granted events blocked by cooldown or 24h cap are unclaimed+deferred and released (not dropped).
             struct QueueAdmission {
                 busy: AtomicBool,
                 next_id: std::sync::atomic::AtomicI64,
                 waiting: Mutex<Vec<(i64, Event)>>,
                 granted: Mutex<Vec<(i64, Event)>>,
                 released: Mutex<Vec<(String, String)>>,
+                dropped: Mutex<Vec<(String, String)>>,
             }
 
             impl QueueAdmission {
@@ -15779,6 +15900,11 @@ mod tests {
                     Box::pin(async move { Ok(ids) })
                 }
 
+                fn peek(&self, id: i64) -> Pending<Result<Option<Event>, String>> {
+                    let found = self.granted.lock().unwrap().iter().find(|(gid, _)| *gid == id).map(|(_, ev)| ev.clone());
+                    Box::pin(async move { Ok(found) })
+                }
+
                 fn claim(&self, id: i64) -> Pending<Result<Option<(Event, Option<String>)>, String>> {
                     let mut g = self.granted.lock().unwrap();
                     let found = g.iter().position(|(gid, _)| *gid == id).map(|idx| g.remove(idx).1);
@@ -15789,54 +15915,84 @@ mod tests {
                     self.released.lock().unwrap().push((connector, subject_key(&subject)));
                     Box::pin(async {})
                 }
+
+                fn drop_granted(&self, connector: String, subject: Subject) -> Pending<()> {
+                    self.dropped.lock().unwrap().push((connector, subject_key(&subject)));
+                    Box::pin(async {})
+                }
             }
 
-            let sha_num = Arc::new(std::sync::atomic::AtomicU64::new(1));
-            let sha_bg = sha_num.clone();
+            // Live PR #77 state returned by PR_SINGLE_QUERY and list/detail queries.
+            // (pr_state, head_sha, fail_single_read, list_green)
+            let pr_live = Arc::new(Mutex::new(("OPEN".to_owned(), "sha1".to_owned(), false, false)));
+            let live_bg = pr_live.clone();
             let (addr, _) = spawn_mock_github(move |target, body| {
                 if target != "/graphql" {
                     return (500, None, json!({ "message": format!("unexpected {target}") }));
                 }
                 let q = body["query"].as_str().unwrap_or_default();
-                let n = sha_bg.load(std::sync::atomic::Ordering::SeqCst);
-                let sha = format!("sha{n}");
+                let (state, sha, fail_single, list_green) = live_bg.lock().unwrap().clone();
+                if q.contains("pullRequest(number:") {
+                    if fail_single {
+                        return (500, None, json!({ "message": "temporary GitHub outage" }));
+                    }
+                    return (
+                        200,
+                        None,
+                        json!({
+                            "data": {
+                                "repository": {
+                                    "nameWithOwner": "acme/app",
+                                    "pullRequest": {
+                                        "id": "PR_77", "databaseId": 77001, "number": 77, "title": "Fix CI", "body": "Body",
+                                        "url": "https://github.com/acme/app/pull/77", "author": { "login": "alice" },
+                                        "state": state, "isDraft": false, "isCrossRepository": false,
+                                        "headRefName": "feat/ci", "headRefOid": sha,
+                                        "headRepository": { "nameWithOwner": "acme/app" }, "baseRefName": "main",
+                                        "labels": { "nodes": [] }, "createdAt": "2026-10-19T09:00:00Z",
+                                        "updatedAt": "2026-10-19T10:05:00Z", "mergedAt": null
+                                    }
+                                }
+                            }
+                        }),
+                    );
+                }
                 if q.contains("nodes(ids:") {
                     let wf = json!({ "app": { "databaseId": 15368, "slug": "github-actions" }, "workflowRun": { "event": "pull_request", "workflow": { "name": "CI" } } });
+                    let conclusion = if list_green { "SUCCESS" } else { "FAILURE" };
                     return (
                         200,
                         None,
                         json!({
                             "data": {
                                 "nodes": [{
-                                    "id": "PR_77", "state": "OPEN", "number": 77, "headRefOid": sha,
-                                    "commits": { "nodes": [{ "commit": { "oid": sha, "statusCheckRollup": { "contexts": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [{ "__typename": "CheckRun", "databaseId": n, "name": "ci", "status": "COMPLETED", "conclusion": "FAILURE", "completedAt": "2026-10-19T10:05:00Z", "checkSuite": wf }] } }, "checkSuites": { "nodes": [] } } }] }
+                                    "id": "PR_77", "state": state, "number": 77, "headRefOid": sha,
+                                    "commits": { "nodes": [{ "commit": { "oid": sha, "statusCheckRollup": { "contexts": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [{ "__typename": "CheckRun", "databaseId": 1, "name": "ci", "status": "COMPLETED", "conclusion": conclusion, "completedAt": "2026-10-19T10:05:00Z", "checkSuite": wf }] } }, "checkSuites": { "nodes": [] } } }] }
                                 }]
                             }
                         }),
                     );
                 }
+                let rollup_state = if list_green { "SUCCESS" } else { "FAILURE" };
+                let nodes = if state == "OPEN" {
+                    vec![json!({
+                        "id": "PR_77", "databaseId": 77001, "number": 77, "title": "Fix CI", "body": "Body",
+                        "url": "https://github.com/acme/app/pull/77", "author": { "login": "alice" },
+                        "isDraft": false, "isCrossRepository": false,
+                        "headRefName": "feat/ci", "headRefOid": sha,
+                        "headRepository": { "nameWithOwner": "acme/app" }, "baseRefName": "main",
+                        "labels": { "nodes": [] }, "createdAt": "2026-10-19T09:00:00Z",
+                        "updatedAt": "2026-10-19T10:05:00Z", "mergedAt": null,
+                        "commits": { "nodes": [{ "commit": { "oid": sha, "statusCheckRollup": { "state": rollup_state } } }] }
+                    })]
+                } else {
+                    vec![]
+                };
                 (
                     200,
                     None,
                     json!({
-                        "data": {
-                            "repository": {
-                                "nameWithOwner": "acme/app",
-                                "pullRequests": {
-                                    "pageInfo": { "hasNextPage": false, "endCursor": null },
-                                    "nodes": [{
-                                        "id": "PR_77", "databaseId": 77001, "number": 77, "title": "Fix CI", "body": "Body",
-                                        "url": "https://github.com/acme/app/pull/77", "author": { "login": "alice" },
-                                        "isDraft": false, "isCrossRepository": false,
-                                        "headRefName": "feat/ci", "headRefOid": sha,
-                                        "headRepository": { "nameWithOwner": "acme/app" }, "baseRefName": "main",
-                                        "labels": { "nodes": [] }, "createdAt": "2026-10-19T09:00:00Z",
-                                        "updatedAt": "2026-10-19T10:05:00Z", "mergedAt": null,
-                                        "commits": { "nodes": [{ "commit": { "oid": sha, "statusCheckRollup": { "state": "FAILURE" } } }] }
-                                    }]
-                                }
-                            }
-                        }
+                        "data": { "repository": { "nameWithOwner": "acme/app", "pullRequests": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": nodes } } }
                     }),
                 )
             });
@@ -15849,6 +16005,7 @@ mod tests {
                 waiting: Mutex::new(Vec::new()),
                 granted: Mutex::new(Vec::new()),
                 released: Mutex::new(Vec::new()),
+                dropped: Mutex::new(Vec::new()),
             });
             connectors.set_admission(adm.clone());
 
@@ -15865,79 +16022,591 @@ mod tests {
             };
 
             let t0 = Utc::now();
-            // 1. PR #77 fails on sha1, sha2, sha3 while bot is busy -> all 3 enter waiting line.
-            for n in 1u64..=3 {
-                sha_num.store(n, std::sync::atomic::Ordering::SeqCst);
-                assert_eq!(block_on(connectors.check_once_at(t0 + chrono::Duration::seconds(n as i64 * 10), &open)).error, None);
-            }
-            assert_eq!(adm.waiting.lock().unwrap().len(), 3);
+            // 1. PR #77 fails on sha1 while bot is busy -> enters waiting line.
+            assert_eq!(block_on(connectors.check_once_at(t0, &open)).error, None);
+            assert_eq!(adm.waiting.lock().unwrap().len(), 1);
             assert!(handed.lock().unwrap().is_empty());
 
-            // 2. Grant sha1 -> dropped as stale (sha3 is newer!), releases place, opens NOTHING!
+            // Developer pushes sha2 and sha2 goes GREEN (this ChecksFailed workflow NEVER sees/admits sha2!).
+            // Grant sha1 -> run_granted reads PR #77, sees headRefOid=sha2 != sha1, drops sha1 via drop_granted!
+            {
+                let mut l = pr_live.lock().unwrap();
+                l.1 = "sha2".into();
+                l.3 = true;
+            }
             assert!(adm.grant_next());
-            assert_eq!(block_on(connectors.check_once_at(t0 + chrono::Duration::seconds(40), &open)).error, None);
-            assert!(handed.lock().unwrap().is_empty(), "superseded sha1 must be dropped when granted");
-            assert!(adm.released.lock().unwrap().iter().any(|(_, k)| k.ends_with("sha1")));
+            assert_eq!(block_on(connectors.check_once_at(t0 + chrono::Duration::seconds(30), &open)).error, None);
+            assert!(handed.lock().unwrap().is_empty(), "checks-failed for old sha1 must NOT start once sha2 is pushed");
+            assert_eq!(*adm.dropped.lock().unwrap(), vec![("c1".into(), "github-pr:acme/app#77:ci-fail:sha1".into())]);
+            assert!(adm.released.lock().unwrap().is_empty());
 
-            // 3. Grant sha2 -> dropped as stale too!
-            assert!(adm.grant_next());
-            assert_eq!(block_on(connectors.check_once_at(t0 + chrono::Duration::seconds(50), &open)).error, None);
-            assert!(handed.lock().unwrap().is_empty(), "superseded sha2 must be dropped when granted");
-            assert!(adm.released.lock().unwrap().iter().any(|(_, k)| k.ends_with("sha2")));
+            // 2. Grant sha3 while PR_SINGLE_QUERY returns HTTP 500 -> must NOT drop, must NOT start blind, must STAY granted!
+            {
+                let mut l = pr_live.lock().unwrap();
+                l.1 = "sha3".into();
+                l.2 = true; // fail single PR read!
+                l.3 = true;
+            }
+            let make_ev = |event: github::PrEvent, sha: &str, rev_id: Option<u64>, at: DateTime<Utc>| {
+                let mut m = sample_pr_match(event);
+                m.pr.head_sha = sha.into();
+                if let Some(rid) = rev_id {
+                    m.review = Some(github::Review {
+                        id: rid,
+                        author: "bob".into(),
+                        state: if event == github::PrEvent::Approved { "APPROVED" } else { "CHANGES_REQUESTED" }.into(),
+                        body: Some("review".into()),
+                        url: format!("https://github.com/acme/app/pull/77#pullrequestreview-{rid}"),
+                        submitted_at: at.to_rfc3339(),
+                        comments: vec![],
+                    });
+                }
+                Event::Graph {
+                    connector: "c1".into(),
+                    subject: Found::GithubPr(m.clone()).subject(),
+                    input: Found::GithubPr(m).trigger(at).unwrap(),
+                    at: at.to_rfc3339(),
+                }
+            };
+            adm.granted.lock().unwrap().push((10, make_ev(github::PrEvent::ChecksFailed, "sha3", None, t0 + chrono::Duration::seconds(40))));
+            let res_err = block_on(connectors.check_once_at(t0 + chrono::Duration::seconds(40), &open));
+            assert!(res_err.error.is_some(), "failed PR read must report an error");
+            assert!(handed.lock().unwrap().is_empty(), "failed PR read must NOT start blind");
+            assert_eq!(adm.granted.lock().unwrap().len(), 1, "failed PR read must keep event granted for next check");
+            assert_eq!(adm.dropped.lock().unwrap().len(), 1, "failed PR read must NOT drop the event");
 
-            // 4. Grant sha3 -> latest SHA, starts and opens a session (recording cooldown & cap)!
-            assert!(adm.grant_next());
+            // Next check: PR_SINGLE_QUERY recovers with OPEN + sha3 -> sha3 starts!
+            pr_live.lock().unwrap().2 = false;
             assert_eq!(block_on(connectors.check_once_at(t0 + chrono::Duration::seconds(60), &open)).error, None);
             assert_eq!(*handed.lock().unwrap(), vec!["github-pr:acme/app#77:ci-fail:sha3".to_owned()]);
-            // Mark sha3's run done so only cooldown (not live_on_pr) guards sha4.
+            assert!(adm.granted.lock().unwrap().is_empty());
             for run in connectors.runs.lock().unwrap().iter_mut() {
                 run.status = Status::Done;
             }
 
-            // 5. Enqueue sha4 manually as a waiting event (simulating an event that waited before sha3 opened) and grant it
-            //    while sha3's 15m cooldown is active -> run_granted MUST block it, release its place, and unclaim it!
-            let mut m4 = sample_pr_match(github::PrEvent::ChecksFailed);
-            m4.pr.head_sha = "sha4".into();
-            let ev4 = Event::Graph {
-                connector: "c1".into(),
-                subject: Found::GithubPr(m4.clone()).subject(),
-                input: Found::GithubPr(m4).trigger(t0 + chrono::Duration::minutes(2)).unwrap(),
-                at: (t0 + chrono::Duration::minutes(2)).to_rfc3339(),
-            };
+            // 3. Closed/merged PR drops checks-failed, changes-requested, and approved via drop_granted!
+            pr_live.lock().unwrap().0 = "MERGED".into();
+            adm.dropped.lock().unwrap().clear();
+            adm.granted.lock().unwrap().push((11, make_ev(github::PrEvent::ChecksFailed, "sha3", None, t0 + chrono::Duration::minutes(2))));
+            adm.granted.lock().unwrap().push((12, make_ev(github::PrEvent::ChangesRequested, "sha3", Some(701), t0 + chrono::Duration::minutes(2))));
+            adm.granted.lock().unwrap().push((13, make_ev(github::PrEvent::Approved, "sha3", Some(702), t0 + chrono::Duration::minutes(2))));
+            assert_eq!(block_on(connectors.check_once_at(t0 + chrono::Duration::minutes(20), &open)).error, None);
+            assert_eq!(handed.lock().unwrap().len(), 1, "merged PR must start none of the 3 granted events");
+            assert_eq!(adm.dropped.lock().unwrap().len(), 3, "all 3 merged-PR events must be counted as dropped");
+
+            // 4. Reopen PR #77 on sha4 inside sha3's 15m cooldown -> guard blocks, releases place, unclaims & defers!
+            {
+                let mut l = pr_live.lock().unwrap();
+                l.0 = "OPEN".into();
+                l.1 = "sha4".into();
+            }
             connectors.store.lock().unwrap().connectors[0].claim("github-pr:acme/app#77:ci-fail:sha4".into());
-            adm.granted.lock().unwrap().push((99, ev4));
+            adm.granted.lock().unwrap().push((99, make_ev(github::PrEvent::ChecksFailed, "sha4", None, t0 + chrono::Duration::minutes(2))));
             assert_eq!(block_on(connectors.check_once_at(t0 + chrono::Duration::minutes(2), &open)).error, None);
             assert_eq!(handed.lock().unwrap().len(), 1, "sha4 granted during 15m cooldown must NOT start");
             assert!(adm.released.lock().unwrap().iter().any(|(_, k)| k.ends_with("sha4")));
             assert!(
                 !connectors.store.lock().unwrap().connectors[0].handled.iter().any(|k| k.ends_with("sha4")),
-                "cooldown-blocked granted sha4 must be unclaimed so it can retry after cooldown"
+                "cooldown-blocked granted sha4 must be unclaimed"
+            );
+            assert!(
+                connectors.store.lock().unwrap().deferred_github_keys.get("c1").is_some_and(|s| s.contains("github-pr:acme/app#77:ci-fail:sha4")),
+                "cooldown-blocked granted event must be persisted in deferred_github_keys"
             );
 
-            // 6. Add 3 more historical opened starts within 24h (total 4 -> 24h cap reached), clear cooldown,
-            //    and grant sha5 -> run_granted MUST block it by the 24h cap!
+            // 5. 24h cap also blocks a fresh granted event!
+            pr_live.lock().unwrap().1 = "sha5".into();
             let pr_key = pr_guard_key("acme/app", 77);
             {
                 let mut g = connectors.guards.lock().unwrap();
-                let now = Utc::now();
                 g.last_start.clear();
                 for h in [2i64, 3, 4] {
-                    g.pr_started("c1", &pr_key, now - chrono::Duration::hours(h));
+                    g.pr_started("c1", &pr_key, t0 - chrono::Duration::hours(h));
                 }
-                g.last_start.insert(("c1".into(), pr_key), now - chrono::Duration::hours(1));
+                g.last_start.insert(("c1".into(), pr_key), t0 - chrono::Duration::hours(1));
             }
-            let mut m5 = sample_pr_match(github::PrEvent::ChecksFailed);
-            m5.pr.head_sha = "sha5".into();
-            let ev5 = Event::Graph {
-                connector: "c1".into(),
-                subject: Found::GithubPr(m5.clone()).subject(),
-                input: Found::GithubPr(m5).trigger(Utc::now()).unwrap(),
-                at: Utc::now().to_rfc3339(),
-            };
-            adm.granted.lock().unwrap().push((100, ev5));
-            assert_eq!(block_on(connectors.check_once(&open)).error, None);
+            adm.granted.lock().unwrap().push((100, make_ev(github::PrEvent::ChecksFailed, "sha5", None, t0 + chrono::Duration::minutes(3))));
+            assert_eq!(block_on(connectors.check_once_at(t0 + chrono::Duration::minutes(3), &open)).error, None);
             assert_eq!(handed.lock().unwrap().len(), 1, "5th granted run within 24h must be blocked by the 24h cap");
             assert!(adm.released.lock().unwrap().iter().any(|(_, k)| k.ends_with("sha5")));
+
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn checks_passed_with_60_open_prs_and_6_capped_lowest_starts_every_other_pr_then_capped_after_window() {
+            // Item 1: 60 open PRs (#1..#60). The 6 lowest numbers (#1..#6) are green and at the 24h cap,
+            // already holding confirmed green fingerprints. PRs #7..#60 turn green over time.
+            // Every one of PRs #7..#60 must start (the 6 capped PRs cost 0 detail reads while capped).
+            // Once PR #1's 24h cap expires, PR #1 starts too (with its preserved fingerprint).
+            let green_up_to = Arc::new(std::sync::atomic::AtomicU64::new(6));
+            let green_bg = green_up_to.clone();
+            let detail_reads = Arc::new(Mutex::new(Vec::<u64>::new()));
+            let reads_bg = detail_reads.clone();
+            let t0 = Utc::now();
+            let since = (t0 - chrono::Duration::hours(2)).to_rfc3339();
+            let completed_at = (t0 - chrono::Duration::hours(1)).to_rfc3339();
+            let since_bg = since.clone();
+            let completed_bg = completed_at.clone();
+
+            let (addr, _) = spawn_mock_github(move |target, body| {
+                assert_eq!(target, "/graphql");
+                let q = body["query"].as_str().unwrap_or_default();
+                let limit = green_bg.load(std::sync::atomic::Ordering::SeqCst);
+                if q.contains("pullRequests(") {
+                    let page = match body["variables"]["after"].as_str() {
+                        None => 0usize,
+                        Some("p1") => 1,
+                        other => return (500, None, json!({ "message": format!("bad cursor {other:?}") })),
+                    };
+                    let start = (page * 50) as u64 + 1;
+                    let end = (start + 49).min(60);
+                    let nodes: Vec<Value> = (start..=end)
+                        .map(|n| {
+                            let is_green = n <= limit;
+                            let state = if is_green { "SUCCESS" } else { "PENDING" };
+                            let pending_cnt = if is_green { 0 } else { 1 };
+                            let success_cnt = if is_green { 1 } else { 0 };
+                            json!({
+                                "id": format!("PR_{n}"), "databaseId": 9000 + n, "number": n,
+                                "title": format!("PR #{n}"), "body": "Body",
+                                "url": format!("https://github.com/acme/app/pull/{n}"),
+                                "author": { "login": "alice" }, "isDraft": false, "isCrossRepository": false,
+                                "headRefName": format!("feat/{n}"), "headRefOid": format!("sha{n}"),
+                                "headRepository": { "nameWithOwner": "acme/app" }, "baseRefName": "main",
+                                "labels": { "nodes": [] }, "createdAt": since_bg, "updatedAt": completed_bg, "mergedAt": null,
+                                "commits": { "nodes": [{ "commit": { "oid": format!("sha{n}"), "statusCheckRollup": {
+                                    "state": state,
+                                    "contexts": {
+                                        "checkRunCount": 1,
+                                        "checkRunCountsByState": [
+                                            { "state": "SUCCESS", "count": success_cnt },
+                                            { "state": "IN_PROGRESS", "count": pending_cnt }
+                                        ],
+                                        "statusContextCount": 0,
+                                        "statusContextCountsByState": []
+                                    }
+                                } } }] }
+                            })
+                        })
+                        .collect();
+                    let next = if page == 0 { Some("p1") } else { None };
+                    return (
+                        200,
+                        None,
+                        json!({ "data": { "repository": { "nameWithOwner": "acme/app", "pullRequests": { "pageInfo": { "hasNextPage": next.is_some(), "endCursor": next }, "nodes": nodes } } } }),
+                    );
+                }
+                if q.contains("nodes(ids:") {
+                    let ids: Vec<String> = body["variables"]["ids"].as_array().unwrap().iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+                    let wf = json!({ "app": { "databaseId": 15368, "slug": "github-actions" }, "workflowRun": { "event": "pull_request", "workflow": { "name": "CI" } } });
+                    let nodes: Vec<Value> = ids
+                        .iter()
+                        .map(|id| {
+                            let n: u64 = id.strip_prefix("PR_").unwrap().parse().unwrap();
+                            reads_bg.lock().unwrap().push(n);
+                            let is_green = n <= limit;
+                            let ctx = if is_green {
+                                json!({ "__typename": "CheckRun", "databaseId": n, "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS", "completedAt": completed_bg, "checkSuite": wf })
+                            } else {
+                                json!({ "__typename": "CheckRun", "databaseId": n, "name": "ci", "status": "IN_PROGRESS", "conclusion": null, "startedAt": completed_bg, "checkSuite": wf })
+                            };
+                            json!({
+                                "id": id, "state": "OPEN", "number": n, "headRefOid": format!("sha{n}"),
+                                "commits": { "nodes": [{ "commit": { "oid": format!("sha{n}"), "statusCheckRollup": { "contexts": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [ctx] } }, "checkSuites": { "nodes": [] } } }] }
+                            })
+                        })
+                        .collect();
+                    return (200, None, json!({ "data": { "nodes": nodes } }));
+                }
+                (500, None, json!({ "message": format!("unexpected {q}") }))
+            });
+            let _guard = github::TestApiGuard::set(addr);
+
+            let mut wf = watching_pr("c_pass", "acme/app", github::PrEvent::ChecksPassed);
+            wf.since = since.clone();
+            let (connectors, dir) = stored_with("gh-60-prs-6-capped", vec![wf], true);
+            // Put PRs #1..#6 at the 24h cap (PR_CAP = 4 starts within 24h) AND already holding green fingerprints.
+            // PR #1's oldest of the 4 starts is 22h ago so it stays capped through minute 60 (23h) and exits at t0 + 3h (25h).
+            {
+                let mut g = connectors.guards.lock().unwrap();
+                let mut fp = connectors.green_confirmed.lock().unwrap();
+                for n in 1u64..=6 {
+                    let pk = pr_guard_key("acme/app", n);
+                    let oldest_hours = if n == 1 { 22 } else { 10 };
+                    g.pr_started("c_pass", &pk, t0 - chrono::Duration::hours(oldest_hours));
+                    g.pr_started("c_pass", &pk, t0 - chrono::Duration::hours(5));
+                    g.pr_started("c_pass", &pk, t0 - chrono::Duration::hours(4));
+                    g.pr_started("c_pass", &pk, t0 - chrono::Duration::hours(3));
+                    let mkey = github::pr_match_key("acme/app", n, github::PrEvent::ChecksPassed, &format!("sha{n}"), None);
+                    fp.insert(("c_pass".into(), mkey), format!("1:1:{completed_at}"));
+                }
+            }
+
+            let started = Arc::new(Mutex::new(std::collections::BTreeSet::<u64>::new()));
+            let started_cb = started.clone();
+            let open = move |work: Work| {
+                let started_cb = started_cb.clone();
+                async move {
+                    if let Work::Run(run) = work {
+                        let k = subject_key(&run.subject);
+                        if let Some(n) = k.split('#').nth(1).and_then(|s| s.split(':').next()).and_then(|s| s.parse::<u64>().ok()) {
+                            started_cb.lock().unwrap().insert(n);
+                        }
+                    }
+                    Ok::<(), String>(())
+                }
+            };
+
+            // Gradually turn PRs #7..#60 green in waves across 60 minutes (well inside #1..#6's 24h cap!).
+            for minute in 1..=60i64 {
+                if minute <= 27 {
+                    green_up_to.store((6 + minute * 2).min(60) as u64, std::sync::atomic::Ordering::SeqCst);
+                }
+                assert_eq!(block_on(connectors.check_once_at(t0 + chrono::Duration::minutes(minute), &open)).error, None);
+            }
+            let got: Vec<u64> = started.lock().unwrap().iter().copied().collect();
+            let expected: Vec<u64> = (7u64..=60).collect();
+            assert_eq!(got, expected, "every non-capped PR #7..#60 must start while #1..#6 are capped");
+            assert!(
+                detail_reads.lock().unwrap().iter().all(|n| *n > 6),
+                "capped PRs #1..#6 must cost zero detail reads while at cap"
+            );
+            let pr1_key = ("c_pass".to_owned(), github::pr_match_key("acme/app", 1, github::PrEvent::ChecksPassed, "sha1", None));
+            assert!(
+                connectors.green_confirmed.lock().unwrap().contains_key(&pr1_key),
+                "PR #1's green fingerprint must stay preserved while skipped by the cap"
+            );
+
+            // Advance past PR #1's 24h window (t0 + 3h -> oldest start was 25h ago, only 3 starts remain in 24h).
+            // PR #1 is read first and starts on the very first check!
+            assert_eq!(block_on(connectors.check_once_at(t0 + chrono::Duration::hours(3), &open)).error, None);
+            assert!(
+                started.lock().unwrap().contains(&1),
+                "PR #1 must start as soon as its 24h cap ends"
+            );
+
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn team_guard_blocked_changes_requested_recovers_after_cooldown_restart_and_cap_and_drops_when_closed() {
+            // Item 2:
+            // - Two changes-requested reviews (R1, R2) on PR #7 on a team: R1 runs for 10m and ends,
+            //   R2 is granted inside the 15m cooldown (after `since` moved past R2), is deferred in
+            //   Store::deferred_github_keys, costs 0 retry calls during cooldown, and starts once after cooldown!
+            // - Same with a full Connectors restart in between (R3).
+            // - Same for the 24h cap (R4).
+            // - When a deferred review's PR closes or review becomes outdated (R5, R6), one retry drops the key
+            //   so later checks make 0 retry requests.
+            struct ReviewQueueAdmission {
+                busy: AtomicBool,
+                next_id: std::sync::atomic::AtomicI64,
+                granted: Mutex<Vec<(i64, Event)>>,
+                released: Mutex<Vec<(String, String)>>,
+            }
+
+            impl Admission for ReviewQueueAdmission {
+                fn admit(&self, event: Event) -> Pending<Result<Admitted, String>> {
+                    if self.busy.load(std::sync::atomic::Ordering::SeqCst) {
+                        let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        self.granted.lock().unwrap().push((id, event));
+                        Box::pin(async { Ok(Admitted::Waiting) })
+                    } else {
+                        Box::pin(async { Ok(Admitted::Reserved("res-direct".into())) })
+                    }
+                }
+
+                fn granted(&self) -> Pending<Result<Vec<i64>, String>> {
+                    let ids: Vec<i64> = self.granted.lock().unwrap().iter().map(|(id, _)| *id).collect();
+                    Box::pin(async move { Ok(ids) })
+                }
+
+                fn peek(&self, id: i64) -> Pending<Result<Option<Event>, String>> {
+                    let found = self.granted.lock().unwrap().iter().find(|(gid, _)| *gid == id).map(|(_, ev)| ev.clone());
+                    Box::pin(async move { Ok(found) })
+                }
+
+                fn claim(&self, id: i64) -> Pending<Result<Option<(Event, Option<String>)>, String>> {
+                    let mut g = self.granted.lock().unwrap();
+                    let found = g.iter().position(|(gid, _)| *gid == id).map(|idx| g.remove(idx).1);
+                    Box::pin(async move { Ok(found.map(|ev| (ev, Some(format!("res-{id}"))))) })
+                }
+
+                fn release(&self, connector: String, subject: Subject) -> Pending<()> {
+                    self.released.lock().unwrap().push((connector, subject_key(&subject)));
+                    Box::pin(async {})
+                }
+            }
+
+            #[derive(Clone)]
+            struct MockPr {
+                state: String,
+                reviews: Vec<Value>,
+            }
+            let pr_state = Arc::new(Mutex::new(MockPr { state: "OPEN".into(), reviews: vec![] }));
+            let pr_bg = pr_state.clone();
+            let single_review_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let single_bg = single_review_calls.clone();
+
+            let (addr, _) = spawn_mock_github(move |target, body| {
+                if target.starts_with("/repos/") {
+                    return (200, None, json!([]));
+                }
+                assert_eq!(target, "/graphql");
+                let q = body["query"].as_str().unwrap_or_default();
+                let st = pr_bg.lock().unwrap().clone();
+                if q.contains("pullRequest(number:") {
+                    if q.contains("reviews(last:") {
+                        single_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    return (
+                        200,
+                        None,
+                        json!({
+                            "data": {
+                                "repository": {
+                                    "nameWithOwner": "acme/app",
+                                    "pullRequest": {
+                                        "id": "PR_7", "databaseId": 7001, "number": 7, "title": "Fix bug", "body": "Body",
+                                        "url": "https://github.com/acme/app/pull/7", "author": { "login": "alice" },
+                                        "state": st.state, "isDraft": false, "isCrossRepository": false,
+                                        "headRefName": "feat/bug", "headRefOid": "sha7",
+                                        "headRepository": { "nameWithOwner": "acme/app" }, "baseRefName": "main",
+                                        "labels": { "nodes": [] }, "createdAt": "2026-10-19T09:00:00Z",
+                                        "updatedAt": "2026-10-19T10:05:00Z", "mergedAt": null,
+                                        "reviews": { "nodes": st.reviews }
+                                    }
+                                }
+                            }
+                        }),
+                    );
+                }
+                // List scan returns empty (simulating `since` having moved past the waiting review!).
+                (
+                    200,
+                    None,
+                    json!({ "data": { "repository": { "nameWithOwner": "acme/app", "pullRequests": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] } } } }),
+                )
+            });
+            let _guard = github::TestApiGuard::set(addr);
+
+            let make_review_node = |id: u64, author: &str, state: &str, at: DateTime<Utc>| {
+                json!({
+                    "databaseId": id,
+                    "state": state,
+                    "body": format!("Review {id}"),
+                    "submittedAt": at.to_rfc3339(),
+                    "authorAssociation": "MEMBER",
+                    "authorCanPushToRepository": true,
+                    "author": { "__typename": "User", "login": author }
+                })
+            };
+            let make_review_event = |id: u64, author: &str, at: DateTime<Utc>| {
+                let mut m = sample_pr_match(github::PrEvent::ChangesRequested);
+                m.pr.number = 7;
+                m.pr.head_sha = "sha7".into();
+                m.review = Some(github::Review {
+                    id,
+                    author: author.into(),
+                    state: "CHANGES_REQUESTED".into(),
+                    body: Some(format!("Review {id}")),
+                    url: format!("https://github.com/acme/app/pull/7#pullrequestreview-{id}"),
+                    submitted_at: at.to_rfc3339(),
+                    comments: vec![],
+                });
+                Event::Graph {
+                    connector: "c1".into(),
+                    subject: Found::GithubPr(m.clone()).subject(),
+                    input: Found::GithubPr(m).trigger(at).unwrap(),
+                    at: at.to_rfc3339(),
+                }
+            };
+
+            let t0 = Utc::now() - chrono::Duration::minutes(30);
+            let mut wf = watching_pr("c1", "acme/app", github::PrEvent::ChangesRequested);
+            wf.since = (t0 + chrono::Duration::minutes(5)).to_rfc3339();
+            let (connectors, dir) = stored_with("gh-team-review-defer", vec![wf], true);
+            let adm = Arc::new(ReviewQueueAdmission {
+                busy: AtomicBool::new(false),
+                next_id: std::sync::atomic::AtomicI64::new(1),
+                granted: Mutex::new(Vec::new()),
+                released: Mutex::new(Vec::new()),
+            });
+            connectors.set_admission(adm.clone());
+
+            let started = Arc::new(Mutex::new(Vec::<String>::new()));
+            let started_cb = started.clone();
+            let open = move |work: Work| {
+                let started_cb = started_cb.clone();
+                async move {
+                    if let Work::Run(run) = work {
+                        started_cb.lock().unwrap().push(subject_key(&run.subject));
+                    }
+                    Ok::<(), String>(())
+                }
+            };
+
+            // 1. R1 runs at t0 and ends after 10 minutes (t0 + 10m).
+            pr_state.lock().unwrap().reviews = vec![
+                make_review_node(101, "bob", "CHANGES_REQUESTED", t0),
+                make_review_node(102, "carol", "CHANGES_REQUESTED", t0 + chrono::Duration::minutes(1)),
+            ];
+            let r1_ev = make_review_event(101, "bob", t0);
+            connectors.store.lock().unwrap().connectors[0].claim("github-pr:acme/app#7:review:101".into());
+            adm.granted.lock().unwrap().push((1, r1_ev));
+            assert_eq!(block_on(connectors.check_once_at(t0, &open)).error, None);
+            assert_eq!(*started.lock().unwrap(), vec!["github-pr:acme/app#7:review:101".to_owned()]);
+            // Adjust R1's opened timestamp to t0 (drive_locked logs at Utc::now()), and mark R1 Done at t0+10m.
+            {
+                let mut runs = connectors.runs.lock().unwrap();
+                for run in runs.iter_mut() {
+                    for entry in &mut run.log {
+                        entry.at = t0.to_rfc3339();
+                    }
+                    run.status = Status::Done;
+                }
+                drop(runs);
+                let _ = connectors.save_runs();
+                let mut g = connectors.guards.lock().unwrap();
+                g.last_start.clear();
+                g.starts.clear();
+                g.pr_started("c1", &pr_guard_key("acme/app", 7), t0);
+            }
+
+            // R2 is granted at t0 + 10m (inside 15m cooldown; `since` is already at t0 + 5m > R2's t0 + 1m!).
+            let r2_key = "github-pr:acme/app#7:review:102".to_owned();
+            connectors.store.lock().unwrap().connectors[0].claim(r2_key.clone());
+            adm.granted.lock().unwrap().push((2, make_review_event(102, "carol", t0 + chrono::Duration::minutes(1))));
+            assert_eq!(block_on(connectors.check_once_at(t0 + chrono::Duration::minutes(10), &open)).error, None);
+            assert_eq!(started.lock().unwrap().len(), 1, "R2 must be blocked by 15m cooldown at t0+10m");
+            assert!(
+                connectors.store.lock().unwrap().deferred_github_keys.get("c1").is_some_and(|s| s.contains(&r2_key)),
+                "blocked R2 must be persisted in deferred_github_keys"
+            );
+
+            // At t0 + 12m (still in cooldown): 0 retry lookups and R2 still does not start.
+            single_review_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(block_on(connectors.check_once_at(t0 + chrono::Duration::minutes(12), &open)).error, None);
+            assert_eq!(single_review_calls.load(std::sync::atomic::Ordering::SeqCst), 0, "cooled deferred review must cost 0 retry lookups");
+            assert_eq!(started.lock().unwrap().len(), 1);
+
+            // At t0 + 16m (after cooldown): R2 starts ONCE and is removed from deferred_github_keys!
+            assert_eq!(block_on(connectors.check_once_at(t0 + chrono::Duration::minutes(16), &open)).error, None);
+            assert_eq!(*started.lock().unwrap(), vec!["github-pr:acme/app#7:review:101".to_owned(), r2_key.clone()]);
+            assert!(
+                !connectors.store.lock().unwrap().deferred_github_keys.get("c1").is_some_and(|s| s.contains(&r2_key)),
+                "claiming R2 must remove it from deferred_github_keys"
+            );
+            // Second check at t0 + 17m does NOT re-start R2.
+            assert_eq!(block_on(connectors.check_once_at(t0 + chrono::Duration::minutes(17), &open)).error, None);
+            assert_eq!(started.lock().unwrap().len(), 2, "R2 must start only once");
+
+            // 2. Same with a RESTART in between: R3 is blocked inside R2's cooldown at t0 + 20m,
+            //    then Connectors is reloaded from disk, and R3 starts once after cooldown!
+            let t_r2 = t0 + chrono::Duration::minutes(16);
+            {
+                let mut runs = connectors.runs.lock().unwrap();
+                for run in runs.iter_mut() {
+                    if subject_key(&run.subject) == r2_key {
+                        for entry in &mut run.log {
+                            entry.at = t_r2.to_rfc3339();
+                        }
+                    }
+                    run.status = Status::Done;
+                }
+                drop(runs);
+                let _ = connectors.save_runs();
+                let mut g = connectors.guards.lock().unwrap();
+                g.last_start.clear();
+                g.starts.clear();
+                g.pr_started("c1", &pr_guard_key("acme/app", 7), t0);
+                g.pr_started("c1", &pr_guard_key("acme/app", 7), t_r2);
+            }
+            let r3_key = "github-pr:acme/app#7:review:103".to_owned();
+            pr_state.lock().unwrap().reviews.push(make_review_node(103, "dave", "CHANGES_REQUESTED", t0 + chrono::Duration::minutes(2)));
+            connectors.store.lock().unwrap().connectors[0].claim(r3_key.clone());
+            adm.granted.lock().unwrap().push((3, make_review_event(103, "dave", t0 + chrono::Duration::minutes(2))));
+            assert_eq!(block_on(connectors.check_once_at(t_r2 + chrono::Duration::minutes(5), &open)).error, None);
+            assert_eq!(started.lock().unwrap().len(), 2, "R3 must be blocked inside R2's cooldown");
+
+            // Simulate hub restart by constructing a brand-new Connectors from the same directory on disk!
+            let connectors2 = Connectors::new(FileStorage::new(dir.clone()), "/bin/pinned".into());
+            connectors2.set_admission(adm.clone());
+            assert!(
+                connectors2.store.lock().unwrap().deferred_github_keys.get("c1").is_some_and(|s| s.contains(&r3_key)),
+                "deferred_github_keys must survive restart"
+            );
+            // Still in cooldown after restart -> does not start yet.
+            assert_eq!(block_on(connectors2.check_once_at(t_r2 + chrono::Duration::minutes(10), &open)).error, None);
+            assert_eq!(started.lock().unwrap().len(), 2, "cooldown must still hold R3 after restart");
+            // Past cooldown -> R3 starts once!
+            assert_eq!(block_on(connectors2.check_once_at(t_r2 + chrono::Duration::minutes(16), &open)).error, None);
+            assert_eq!(started.lock().unwrap().len(), 3, "R3 must start once after cooldown following restart");
+            assert_eq!(started.lock().unwrap().last().map(String::as_str), Some(r3_key.as_str()));
+
+            // 3. Same for the 24-hour cap (R4): 4 starts in 24h -> R4 deferred, does not start while capped,
+            //    starts once after the oldest start falls outside 24h!
+            let t_cap = t_r2 + chrono::Duration::minutes(20);
+            {
+                for run in connectors2.runs.lock().unwrap().iter_mut() {
+                    run.status = Status::Done;
+                }
+                let mut g = connectors2.guards.lock().unwrap();
+                g.last_start.clear();
+                g.starts.clear();
+                let pk = pr_guard_key("acme/app", 7);
+                for h in [23i64, 5, 4, 3] {
+                    g.pr_started("c1", &pk, t_cap - chrono::Duration::hours(h));
+                }
+            }
+            let r4_key = "github-pr:acme/app#7:review:104".to_owned();
+            pr_state.lock().unwrap().reviews.push(make_review_node(104, "erin", "CHANGES_REQUESTED", t0 + chrono::Duration::minutes(3)));
+            connectors2.store.lock().unwrap().connectors[0].claim(r4_key.clone());
+            adm.granted.lock().unwrap().push((4, make_review_event(104, "erin", t0 + chrono::Duration::minutes(3))));
+            assert_eq!(block_on(connectors2.check_once_at(t_cap, &open)).error, None);
+            assert_eq!(started.lock().unwrap().len(), 3, "R4 must be blocked by 24h cap");
+            assert_eq!(block_on(connectors2.check_once_at(t_cap + chrono::Duration::hours(2), &open)).error, None);
+            assert_eq!(started.lock().unwrap().len(), 4, "R4 must start once after 24h cap expires");
+            assert_eq!(started.lock().unwrap().last().map(String::as_str), Some(r4_key.as_str()));
+
+            // 4. Deferred review keys go away when the review becomes outdated (R5) OR the PR closes (R6),
+            //    so they do NOT cost a retry request every minute forever!
+            for run in connectors2.runs.lock().unwrap().iter_mut() {
+                run.status = Status::Done;
+            }
+            connectors2.guards.lock().unwrap().last_start.clear();
+            connectors2.guards.lock().unwrap().starts.clear();
+            let r5_key = "github-pr:acme/app#7:review:105".to_owned();
+            pr_state.lock().unwrap().reviews.push(make_review_node(105, "frank", "CHANGES_REQUESTED", t0 + chrono::Duration::minutes(3)));
+            pr_state.lock().unwrap().reviews.push(make_review_node(106, "frank", "APPROVED", t0 + chrono::Duration::minutes(4)));
+            {
+                let mut store = connectors2.store.lock().unwrap();
+                store.deferred_github_keys.entry("c1".into()).or_default().insert(r5_key.clone());
+                let _ = connectors2.save(&store);
+            }
+            single_review_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(block_on(connectors2.check_once_at(t_cap + chrono::Duration::hours(3), &open)).error, None);
+            assert_eq!(single_review_calls.load(std::sync::atomic::Ordering::SeqCst), 1, "outdated review checked once");
+            assert!(!connectors2.store.lock().unwrap().deferred_github_keys.get("c1").is_some_and(|s| s.contains(&r5_key)), "outdated review key must be dropped");
+            assert_eq!(block_on(connectors2.check_once_at(t_cap + chrono::Duration::hours(3) + chrono::Duration::minutes(1), &open)).error, None);
+            assert_eq!(single_review_calls.load(std::sync::atomic::Ordering::SeqCst), 1, "dropped outdated review must cost 0 requests on later checks");
+
+            // Same for a closed PR (R6).
+            let r6_key = "github-pr:acme/app#7:review:107".to_owned();
+            pr_state.lock().unwrap().state = "CLOSED".into();
+            pr_state.lock().unwrap().reviews.push(make_review_node(107, "grace", "CHANGES_REQUESTED", t0 + chrono::Duration::minutes(4)));
+            {
+                let mut store = connectors2.store.lock().unwrap();
+                store.deferred_github_keys.entry("c1".into()).or_default().insert(r6_key.clone());
+                let _ = connectors2.save(&store);
+            }
+            single_review_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(block_on(connectors2.check_once_at(t_cap + chrono::Duration::hours(4), &open)).error, None);
+            assert_eq!(single_review_calls.load(std::sync::atomic::Ordering::SeqCst), 1, "closed PR retry checked once");
+            assert!(!connectors2.store.lock().unwrap().deferred_github_keys.get("c1").is_some_and(|s| s.contains(&r6_key)), "closed PR deferred key must be dropped");
+            assert_eq!(block_on(connectors2.check_once_at(t_cap + chrono::Duration::hours(4) + chrono::Duration::minutes(1), &open)).error, None);
+            assert_eq!(single_review_calls.load(std::sync::atomic::Ordering::SeqCst), 1, "dropped closed PR key must cost 0 requests on later checks");
 
             let _ = std::fs::remove_dir_all(dir);
         }

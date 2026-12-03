@@ -165,6 +165,14 @@ impl Admission for TeamAdmission {
         Box::pin(async move { db::granted(&hub.ok_or("the hub is stopping")?.db, team).await })
     }
 
+    fn peek(&self, id: i64) -> Pending<Result<Option<Event>, String>> {
+        let (hub, team) = (self.hub.upgrade(), self.team);
+        Box::pin(async move {
+            let hub = hub.ok_or("the hub is stopping")?;
+            queue::peek(&hub, &hub.account(team).await?, id).await
+        })
+    }
+
     fn claim(&self, id: i64) -> Pending<Result<Option<(Event, Option<String>)>, String>> {
         let (hub, team) = (self.hub.upgrade(), self.team);
         Box::pin(async move {
@@ -180,6 +188,17 @@ impl Admission for TeamAdmission {
             let released = async { queue::release(&hub, &hub.account(team).await?, &connector, &subject).await };
             if let Err(e) = released.await {
                 eprintln!("pinned-server: team {team} workflow {connector}: the place of a run that opened no session was not freed: {e}");
+            }
+        })
+    }
+
+    fn drop_granted(&self, connector: String, subject: Subject) -> Pending<()> {
+        let (hub, team) = (self.hub.upgrade(), self.team);
+        Box::pin(async move {
+            let Some(hub) = hub else { return };
+            let dropped = async { queue::drop_granted(&hub, &hub.account(team).await?, &connector, &subject).await };
+            if let Err(e) = dropped.await {
+                eprintln!("pinned-server: team {team} workflow {connector}: a dropped waiting event's place was not freed: {e}");
             }
         })
     }

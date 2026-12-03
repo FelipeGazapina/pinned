@@ -154,6 +154,9 @@ pub struct PrScan {
     pub matches: Vec<PrMatch>,
     pub truncated: bool,
     pub next_cursor: Option<String>,
+    /// Retry keys looked up during this scan whose PR was closed/missing or whose review is no
+    /// longer current, so callers can drop them instead of re-querying every check.
+    pub stale_retry_keys: Vec<String>,
 }
 
 pub fn pr_match_key(slug: &str, number: u64, event: PrEvent, head_sha: &str, review_id: Option<u64>) -> String {
@@ -1318,7 +1321,7 @@ async fn fetch_pr_graphql(
     slug: &str,
     number: u64,
     include_reviews: bool,
-) -> Result<Option<(PullRequest, String, Vec<ParsedReview>)>, Error> {
+) -> Result<Option<(PullRequest, String, Vec<ParsedReview>, Option<String>)>, Error> {
     let (owner, name) = split_slug(slug);
     let query = if include_reviews { PR_SINGLE_REVIEWS_QUERY } else { PR_SINGLE_QUERY };
     let data = match client.graphql(query, serde_json::json!({ "owner": owner, "name": name, "number": number })).await {
@@ -1335,10 +1338,20 @@ async fn fetch_pr_graphql(
     if pr_node.is_null() || !pr_node.is_object() {
         return Ok(None);
     }
-    let repo_nwo = repo_obj["nameWithOwner"].as_str();
+    let repo_nwo = repo_obj["nameWithOwner"].as_str().filter(|s| !s.is_empty());
     let state = pr_node["state"].as_str().unwrap_or_default().to_ascii_uppercase();
     let reviews = if include_reviews { parse_gql_reviews(pr_node) } else { vec![] };
-    Ok(parse_gql_pr(slug, repo_nwo, pr_node).map(|pr| (pr, state, reviews)))
+    Ok(parse_gql_pr(slug, repo_nwo, pr_node).map(|pr| (pr, state, reviews, repo_nwo.map(str::to_owned))))
+}
+
+/// Reads one pull request's current state (`OPEN`, `CLOSED`, `MERGED`) and head commit SHA using
+/// `PR_SINGLE_QUERY`. Answers `Ok(None)` when the PR or repository is gone (404), and `Err` on
+/// transport, auth, or rate-limit errors.
+pub async fn pr_head_state(token: &str, repo: &str, number: u64) -> Result<Option<(String, String)>, String> {
+    let slug = parse_repo(repo)?;
+    let client = Client::new(token);
+    let fetched = fetch_pr_graphql(&client, &slug, number, false).await.map_err(|e| map_repo_error(&slug, e))?;
+    Ok(fetched.map(|(pr, state, _, _)| (state, pr.head_sha)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1767,7 +1780,7 @@ pub async fn poll_pr_checks(
             evaluated_non_matches.push(key);
         } else if done {
             finish_candidate(&node_id, cand.pr, key, &pending_ctx.contexts, &pending_ctx.suites, state, &mut matched, &mut evaluated_non_matches);
-        } else if !overloaded {
+        } else if !overloaded && partial_error.is_none() {
             if let Some(slot) = state.candidates.get_mut(&node_id) {
                 slot.pending_contexts = Some(pending_ctx);
             }
@@ -1809,20 +1822,33 @@ pub async fn poll_pr_checks(
                     .filter_map(|cand| {
                         let key = pr_match_key(&slug, cand.pr.number, query.event, &cand.pr.head_sha, None);
                         let is_confirming = confirming.contains(&key);
-                        let (tier, order_key) = if is_confirming {
-                            (0u8, 0u64)
+                        let (tier, pending_nonzero, order_key, prio) = if is_confirming {
+                            (0u8, false, cand.last_checked, 0u8)
                         } else if cand.last_checked == 0 {
-                            (1u8, 0u64)
+                            (
+                                1u8,
+                                cand.rollup.as_ref().is_some_and(|r| r.pending > 0),
+                                0u64,
+                                rollup_priority(query.event, cand.rollup.as_ref().map(|r| r.state.as_str())),
+                            )
                         } else if let Some(settled_at) = cand.settled_at {
                             if settled_at > reread_cutoff {
                                 return None;
                             }
-                            (3u8, settled_at.timestamp().max(0) as u64)
+                            (
+                                3u8,
+                                cand.rollup.as_ref().is_some_and(|r| r.pending > 0),
+                                settled_at.timestamp().max(0) as u64,
+                                rollup_priority(query.event, cand.rollup.as_ref().map(|r| r.state.as_str())),
+                            )
                         } else {
-                            (2u8, cand.last_checked)
+                            (
+                                2u8,
+                                cand.rollup.as_ref().is_some_and(|r| r.pending > 0),
+                                cand.last_checked,
+                                rollup_priority(query.event, cand.rollup.as_ref().map(|r| r.state.as_str())),
+                            )
                         };
-                        let pending_nonzero = cand.rollup.as_ref().is_some_and(|r| r.pending > 0);
-                        let prio = rollup_priority(query.event, cand.rollup.as_ref().map(|r| r.state.as_str()));
                         Some((tier, pending_nonzero, order_key, prio, cand.pr.number, cand.node_id.clone()))
                     })
                     .collect();
@@ -2051,6 +2077,7 @@ pub async fn poll_prs(
     let map_err = |e: Error| map_repo_error(&slug, e);
     let key_prefix = format!("{PR_KEY_PREFIX}{}#", slug.to_ascii_lowercase());
     let mut matched = Vec::new();
+    let mut stale_retry_keys = Vec::new();
     let mut cursor = after.map(str::to_owned);
     let mut truncated = false;
     let mut next_cursor = None;
@@ -2123,12 +2150,16 @@ pub async fn poll_prs(
                 if matched_numbers.contains(&number) || skip(rk) {
                     continue;
                 }
-                if let Some((pr, state, _)) = fetch_pr_graphql(&client, &slug, number, false).await.map_err(&map_err)? {
+                if let Some((pr, state, _, _)) = fetch_pr_graphql(&client, &slug, number, false).await.map_err(&map_err)? {
                     if state == "OPEN" && pr_matches_filters(&pr, query.base, query.label, query.drafts, query.forks, true) {
                         matched_numbers.insert(pr.number);
                         let matched_at = pr.created_at.clone();
                         matched.push(PrMatch { event: PrEvent::Opened, pr, checks: None, review: None, matched_at });
+                    } else {
+                        stale_retry_keys.push(rk.clone());
                     }
+                } else {
+                    stale_retry_keys.push(rk.clone());
                 }
             }
         }
@@ -2185,7 +2216,8 @@ pub async fn poll_prs(
                         if skip(&key) || !seen_keys.insert(key) {
                             continue;
                         }
-                        review.comments = fetch_review_comments(&client, &slug, pr.number, review.id).await.map_err(&map_err)?;
+                        let rest_repo = repo_nwo.filter(|s| !s.is_empty()).unwrap_or(&slug);
+                        review.comments = fetch_review_comments(&client, rest_repo, pr.number, review.id).await.map_err(&map_err)?;
                         let matched_at = review.submitted_at.clone();
                         matched.push(PrMatch { event: query.event, pr: pr.clone(), checks: None, review: Some(review), matched_at });
                     }
@@ -2212,22 +2244,31 @@ pub async fn poll_prs(
                 if seen_keys.contains(rk.as_str()) || skip(rk) {
                     continue;
                 }
-                let Some((pr, state, reviews)) = fetch_pr_graphql(&client, &slug, number, true).await.map_err(&map_err)? else { continue };
+                let Some((pr, state, reviews, repo_nwo)) = fetch_pr_graphql(&client, &slug, number, true).await.map_err(&map_err)? else {
+                    stale_retry_keys.push(rk.clone());
+                    continue;
+                };
                 if state != "OPEN" || !pr_matches_filters(&pr, query.base, query.label, query.drafts, query.forks, true) {
+                    stale_retry_keys.push(rk.clone());
                     continue;
                 }
                 let latest_by_reviewer = latest_reviewer_states(&reviews);
-                let Some(parsed) = reviews.into_iter().find(|r| r.review.id == review_id) else { continue };
+                let Some(parsed) = reviews.into_iter().find(|r| r.review.id == review_id) else {
+                    stale_retry_keys.push(rk.clone());
+                    continue;
+                };
                 let trusted = parsed.is_trusted();
                 let mut review = parsed.review;
                 if review.state != target_state || !trusted {
+                    stale_retry_keys.push(rk.clone());
                     continue;
                 }
                 let reviewer = review.author.to_ascii_lowercase();
                 if !latest_by_reviewer.get(&reviewer).is_some_and(|(st, _, _)| *st == target_state) {
+                    stale_retry_keys.push(rk.clone());
                     continue;
                 }
-                review.comments = fetch_review_comments(&client, &slug, number, review.id).await.map_err(&map_err)?;
+                review.comments = fetch_review_comments(&client, repo_nwo.as_deref().unwrap_or(&slug), number, review.id).await.map_err(&map_err)?;
                 seen_keys.insert(rk.clone());
                 let matched_at = review.submitted_at.clone();
                 matched.push(PrMatch { event: query.event, pr, checks: None, review: Some(review), matched_at });
@@ -2295,13 +2336,19 @@ pub async fn poll_prs(
                 if matched_numbers.contains(&number) || skip(rk) {
                     continue;
                 }
-                if let Some((pr, _, _)) = fetch_pr_graphql(&client, &slug, number, false).await.map_err(&map_err)? {
+                if let Some((pr, _, _, _)) = fetch_pr_graphql(&client, &slug, number, false).await.map_err(&map_err)? {
                     if let Some(merged_at) = pr.merged_at.clone() {
                         if pr_matches_filters(&pr, query.base, query.label, query.drafts, query.forks, false) {
                             matched_numbers.insert(pr.number);
                             matched.push(PrMatch { event: PrEvent::Merged, pr, checks: None, review: None, matched_at: merged_at });
+                        } else {
+                            stale_retry_keys.push(rk.clone());
                         }
+                    } else {
+                        stale_retry_keys.push(rk.clone());
                     }
+                } else {
+                    stale_retry_keys.push(rk.clone());
                 }
             }
         }
@@ -2314,7 +2361,7 @@ pub async fn poll_prs(
             .then_with(|| a.pr.number.cmp(&b.pr.number))
             .then_with(|| a.review.as_ref().map(|r| r.id).cmp(&b.review.as_ref().map(|r| r.id)))
     });
-    Ok(PrScan { matches: matched, truncated, next_cursor })
+    Ok(PrScan { matches: matched, truncated, next_cursor, stale_retry_keys })
 }
 
 async fn get(token: &str, path: &str) -> Result<Value, String> {
@@ -3950,5 +3997,189 @@ mod tests {
         let skip_pr2 = |k: &str| k.contains("#2:");
         let _ = run_async(poll_pr_checks("t", &query, &mut state, &empty, t0 + chrono::Duration::minutes(31), &skip_pr2, &[])).unwrap();
         assert_eq!(*read_ids.lock().unwrap(), vec![vec!["PR_1".to_owned()]], "settled PR_1 must re-read after 30m safety net");
+    }
+
+    #[test]
+    fn poll_pr_checks_tier_zero_sorts_by_last_checked_then_number_and_drops_carry_on_error() {
+        // Item 1 (tier 0 order) + Item 4a (drop pending_contexts on non-overload error).
+        let since = "2026-10-19T10:00:00Z";
+        let read_ids = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let read_bg = read_ids.clone();
+        let fail_ctx = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_ctx_bg = fail_ctx.clone();
+
+        let (addr, _) = spawn_mock_github(move |target, body| {
+            assert_eq!(target, "/graphql");
+            let q = body["query"].as_str().unwrap_or_default();
+            if q.contains("pullRequests(") {
+                let nodes: Vec<Value> = (1u64..=9)
+                    .map(|n| {
+                        let mut pr = gql_pr_node(n, &format!("PR #{n}"), "OPEN", false, &format!("feat/{n}"), &format!("sha{n}"), "main", &[], since, "2026-10-19T10:05:00Z", None);
+                        pr["commits"] = serde_json::json!({ "nodes": [{ "commit": { "oid": format!("sha{n}"), "statusCheckRollup": { "state": "SUCCESS" } } }] });
+                        pr
+                    })
+                    .collect();
+                MockResponse::ok(serde_json::json!({
+                    "data": { "repository": { "nameWithOwner": "acme/app", "pullRequests": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": nodes } } }
+                }))
+            } else if q.contains("nodes(ids:") {
+                let ids: Vec<String> = body["variables"]["ids"].as_array().unwrap().iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+                read_bg.lock().unwrap().push(ids.clone());
+                let nodes: Vec<Value> = ids
+                    .iter()
+                    .map(|id| {
+                        let n: u64 = id.strip_prefix("PR_").unwrap().parse().unwrap();
+                        let ctxs = vec![gql_workflow_check_run(n, "ci", "CI", "pull_request", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:05:00Z"), None, None)];
+                        serde_json::json!({
+                            "id": id, "state": "OPEN", "number": n, "headRefOid": format!("sha{n}"),
+                            "commits": { "nodes": [{ "commit": { "oid": format!("sha{n}"), "statusCheckRollup": { "contexts": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": ctxs } }, "checkSuites": { "nodes": [] } } }] }
+                        })
+                    })
+                    .collect();
+                MockResponse::ok(serde_json::json!({ "data": { "nodes": nodes } }))
+            } else if q.contains("object(oid:") {
+                if fail_ctx_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                    return MockResponse::err(429, "Too Many Requests");
+                }
+                MockResponse::ok(serde_json::json!({
+                    "data": { "repository": { "object": { "statusCheckRollup": { "contexts": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] } } } } }
+                }))
+            } else {
+                MockResponse::err(500, &format!("unexpected query {q}"))
+            }
+        });
+        let _guard = TestApiGuard::set(addr);
+
+        let query = PrQuery { repo: "acme/app", event: PrEvent::ChecksPassed, base: "", label: "", drafts: false, forks: false, since };
+        let mut state = ChecksState::default();
+        let confirming: HashSet<String> = (1u64..=9)
+            .map(|n| pr_match_key("acme/app", n, PrEvent::ChecksPassed, &format!("sha{n}"), None))
+            .collect();
+        let t0 = DateTime::parse_from_rfc3339("2026-10-19T10:10:00Z").unwrap().with_timezone(&Utc);
+
+        // Check 1: all 9 confirming PRs have last_checked=0, so PRs #1..#6 are read (budget=4 -> 2 batches of 3).
+        let _ = run_async(poll_pr_checks("t", &query, &mut state, &confirming, t0, &|_| false, &[])).unwrap();
+        assert_eq!(
+            *read_ids.lock().unwrap(),
+            vec![vec!["PR_1".to_owned(), "PR_2".to_owned(), "PR_3".to_owned()], vec!["PR_4".to_owned(), "PR_5".to_owned(), "PR_6".to_owned()]]
+        );
+
+        // Check 2: tier 0 sorts by last_checked then number -> PRs #7..#9 (last_checked=0) MUST be read before #1..#3!
+        read_ids.lock().unwrap().clear();
+        let _ = run_async(poll_pr_checks("t", &query, &mut state, &confirming, t0 + chrono::Duration::minutes(1), &|_| false, &[])).unwrap();
+        assert_eq!(
+            *read_ids.lock().unwrap(),
+            vec![vec!["PR_7".to_owned(), "PR_8".to_owned(), "PR_9".to_owned()], vec!["PR_1".to_owned(), "PR_2".to_owned(), "PR_3".to_owned()]],
+            "tier 0 confirming PRs must rotate by last_checked then number"
+        );
+
+        // Item 4a: Seed a carried context page on PR_1 and fail it with a non-overload 429 error.
+        // The carry MUST be dropped so PR_1 does not stay stuck ahead of all other detail reads on Check 4.
+        state.candidates.get_mut("PR_1").unwrap().pending_contexts = Some(PendingContexts {
+            head_sha: "sha1".into(),
+            contexts: vec![],
+            suites: vec![],
+            cursor: "bad-cur".into(),
+            pages_fetched: 1,
+        });
+        fail_ctx.store(true, std::sync::atomic::Ordering::SeqCst);
+        read_ids.lock().unwrap().clear();
+        let s3 = run_async(poll_pr_checks("t", &query, &mut state, &confirming, t0 + chrono::Duration::minutes(2), &|_| false, &[])).unwrap();
+        assert!(s3.error.is_some(), "non-overload carried page error must surface");
+        assert!(state.candidates["PR_1"].pending_contexts.is_none(), "non-overload error must drop pending_contexts carry");
+
+        // Check 4: normal detail reads resume without getting stuck on PR_1's failed carry.
+        read_ids.lock().unwrap().clear();
+        let s4 = run_async(poll_pr_checks("t", &query, &mut state, &confirming, t0 + chrono::Duration::minutes(3), &|_| false, &[])).unwrap();
+        assert!(s4.error.is_none());
+        assert_eq!(s4.matches.len(), 6, "next check must proceed cleanly with full detail budget");
+    }
+
+    #[test]
+    fn poll_prs_uses_canonical_name_with_owner_for_review_comments_on_renamed_repo() {
+        // Item 4b + Item 3 pr_head_state:
+        // Configured repo is oldorg/app; GitHub canonical nameWithOwner is neworg/app.
+        // Both list-scan and retry review comment fetches must hit /repos/neworg/app/..., never /repos/oldorg/app/...
+        let since = "2026-10-19T10:00:00Z";
+        let rest_targets = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rest_bg = rest_targets.clone();
+        let pr_state_mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let mode_bg = pr_state_mode.clone();
+
+        let (addr, _) = spawn_mock_github(move |target, body| {
+            if target.starts_with("/repos/") {
+                rest_bg.lock().unwrap().push(target.to_owned());
+                assert!(target.starts_with("/repos/neworg/app/"), "must use canonical nameWithOwner, got {target}");
+                return MockResponse::ok(serde_json::json!([{ "path": "src/lib.rs", "line": 12, "body": "Please fix." }]));
+            }
+            assert_eq!(target, "/graphql");
+            let q = body["query"].as_str().unwrap_or_default();
+            if q.contains("pullRequests(") {
+                let mut pr1 = gql_pr_node(1, "List PR", "OPEN", false, "feat/1", "sha1", "main", &[], since, "2026-10-19T10:05:00Z", None);
+                pr1["isCrossRepository"] = serde_json::json!(false);
+                pr1["headRepository"] = serde_json::json!({ "nameWithOwner": "neworg/app" });
+                pr1["reviews"] = serde_json::json!({
+                    "nodes": [{
+                        "databaseId": 501,
+                        "state": "CHANGES_REQUESTED",
+                        "body": "Fix it",
+                        "submittedAt": "2026-10-19T10:05:00Z",
+                        "authorAssociation": "MEMBER",
+                        "authorCanPushToRepository": true,
+                        "author": { "__typename": "User", "login": "bob" }
+                    }]
+                });
+                MockResponse::ok(serde_json::json!({
+                    "data": { "repository": { "nameWithOwner": "neworg/app", "pullRequests": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [pr1] } } }
+                }))
+            } else if q.contains("pullRequest(number:") {
+                let mode = mode_bg.load(std::sync::atomic::Ordering::SeqCst);
+                if mode == 2 {
+                    return MockResponse::err(500, "Internal Server Error");
+                }
+                let state = if mode == 1 { "CLOSED" } else { "OPEN" };
+                let num = body["variables"]["number"].as_u64().unwrap();
+                let mut pr = gql_pr_node(num, "Retry PR", state, false, "feat/retry", "sha-retry", "main", &[], "2026-10-19T09:00:00Z", "2026-10-19T09:30:00Z", None);
+                pr["isCrossRepository"] = serde_json::json!(false);
+                pr["headRepository"] = serde_json::json!({ "nameWithOwner": "neworg/app" });
+                pr["reviews"] = serde_json::json!({
+                    "nodes": [{
+                        "databaseId": 502,
+                        "state": "CHANGES_REQUESTED",
+                        "body": "Retry fix",
+                        "submittedAt": "2026-10-19T09:30:00Z",
+                        "authorAssociation": "MEMBER",
+                        "authorCanPushToRepository": true,
+                        "author": { "__typename": "User", "login": "bob" }
+                    }]
+                });
+                MockResponse::ok(serde_json::json!({
+                    "data": { "repository": { "nameWithOwner": "neworg/app", "pullRequest": pr } }
+                }))
+            } else {
+                MockResponse::err(500, &format!("unexpected query {q}"))
+            }
+        });
+        let _guard = TestApiGuard::set(addr);
+
+        let query = PrQuery { repo: "oldorg/app", event: PrEvent::ChangesRequested, base: "", label: "", drafts: false, forks: false, since };
+        let retry_key = pr_match_key("oldorg/app", 2, PrEvent::ChangesRequested, "", Some(502));
+        let scan = run_async(poll_prs("t", &query, None, &|_| false, &[retry_key])).unwrap();
+        assert_eq!(scan.matches.len(), 2);
+        assert!(scan.stale_retry_keys.is_empty());
+        assert_eq!(
+            *rest_targets.lock().unwrap(),
+            vec![
+                "/repos/neworg/app/pulls/1/reviews/501/comments?per_page=100".to_owned(),
+                "/repos/neworg/app/pulls/2/reviews/502/comments?per_page=100".to_owned(),
+            ]
+        );
+
+        // Verify pr_head_state reports OPEN, CLOSED, and Err on 500.
+        assert_eq!(run_async(pr_head_state("t", "oldorg/app", 2)).unwrap(), Some(("OPEN".into(), "sha-retry".into())));
+        pr_state_mode.store(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(run_async(pr_head_state("t", "oldorg/app", 2)).unwrap(), Some(("CLOSED".into(), "sha-retry".into())));
+        pr_state_mode.store(2, std::sync::atomic::Ordering::SeqCst);
+        assert!(run_async(pr_head_state("t", "oldorg/app", 2)).is_err());
     }
 }
