@@ -1,6 +1,7 @@
 pub mod box_exit;
 pub mod box_gate;
 pub mod boxes;
+pub mod bunny;
 pub mod db;
 pub mod dev;
 pub mod global_settings;

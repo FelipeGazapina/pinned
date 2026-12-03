@@ -69,6 +69,8 @@ function load({ signedIn = true, projects = [SHOP, SITE, BILLING], connections =
     agentAskingHtml: () => "",
     agentConsentHtml: () => "",
     externalAgentsCardHtml: () => "",
+    bunnyCardHtml: () => "",
+    BUNNY_STEP: { tone: "bunny", icon: "⬡", app: "Bunny", title: "Bunny Storage", about: "" },
     icon: (name) => `<svg data-icon="${name}"></svg>`,
     PinnedGraph,
     projectPathOf: (tab) => tab.view.cwd,

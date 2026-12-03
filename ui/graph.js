@@ -189,6 +189,11 @@ export function newNode(type, graph, upstreamId) {
       return { ...base, type: "proof" };
     case "convex-data":
       return { ...base, type: "convex-data", connection: "", tables: null };
+    case "bunny-storage": {
+      let bunnyName = "Bunny Storage";
+      for (let i = 2; used.has(bunnyName); i += 1) bunnyName = `Bunny Storage ${i}`;
+      return { ...base, name: bunnyName, type: "bunny-storage", zone: "", prefix: "", mode: "read_write" };
+    }
     case "session":
       return { ...base, type: "session", prompt: "", folder: "", repo: "", model: "", effort: "", permission: "", account: "", worktree: false, instructions: "" };
     case "page":
@@ -366,6 +371,8 @@ export function validate(graph, called) {
 
   const triggers = graph.nodes.filter((n) => nodeKind(n) === "trigger");
   if (triggers.length !== 1) return triggers.length ? "Only one trigger node is allowed." : "Add a trigger node.";
+  const bunnies = graph.nodes.filter((n) => nodeKind(n) === "bunny-storage");
+  if (bunnies.length > 1) return "Only one Bunny Storage step is allowed.";
   const trigger = triggers[0];
 
   for (const e of graph.edges) {
@@ -523,4 +530,4 @@ export function startingGraph(connector) {
   };
 }
 
-export const PICKER_TYPES = ["classify", "switch", "session", "reply", "file-issue", "take-issue", "move-column", "proof", "convex-data", "page", "call", "stop"];
+export const PICKER_TYPES = ["classify", "switch", "session", "reply", "file-issue", "take-issue", "move-column", "proof", "convex-data", "bunny-storage", "page", "call", "stop"];

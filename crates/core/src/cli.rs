@@ -2,7 +2,7 @@
 //! Every pinned binary answers them the same way, so a session can't tell which one hosts it.
 
 use crate::preauth::{team_hook, worker_guard};
-use crate::{evidence, hooks, mcp, reminders, team_call};
+use crate::{bunny, evidence, hooks, mcp, reminders, team_call};
 
 /// Runs the subcommand `args` names (the arguments after the program) and returns the exit
 /// code, or None when `args` is not one, so the caller goes on to start normally.
@@ -32,6 +32,7 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
         }
         team_call::SUBCOMMAND => return Some(team_call::main(rest)),
         crate::work_board::SUBCOMMAND => return Some(crate::work_board::main(rest)),
+        bunny::SUBCOMMAND => return Some(bunny::cli::run(rest)),
         reminders::SUBCOMMAND => {
             reminders::serve(first != Some(reminders::NO_REMINDERS));
             return Some(0);

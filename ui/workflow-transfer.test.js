@@ -243,6 +243,7 @@ test("exportWorkflow and parseWorkflowImport sanitize all 15 graph node types st
       { id: "n-move", name: "Move", position: [2300, 0], type: "move-column", column: "In Progress" },
       { id: "n-proof", name: "Proof", position: [2530, 0], type: "proof" },
       { id: "n-conv", name: "Convex", position: [2760, 0], type: "convex-data", connection: "prod-db", tables: ["users"] },
+      { id: "n-bunny", name: "Bunny", position: [2875, 0], type: "bunny-storage", zone: "media-prod", prefix: "workflows/reels/", mode: "full" },
       { id: "n-call", name: "Call", position: [2990, 0], type: "call", workflow: "c-other" },
       { id: "n-stop", name: "Stop", position: [3220, 0], type: "stop" },
     ],
@@ -278,6 +279,7 @@ test("exportWorkflow and parseWorkflowImport sanitize all 15 graph node types st
   assert.deepEqual(byId["n-take"], { id: "n-take", name: "Take", position: [2070, 0], type: "take-issue" });
   assert.deepEqual(byId["n-move"], { id: "n-move", name: "Move", position: [2300, 0], type: "move-column" });
   assert.deepEqual(byId["n-conv"], { id: "n-conv", name: "Convex", position: [2760, 0], type: "convex-data", tables: [] });
+  assert.deepEqual(byId["n-bunny"], { id: "n-bunny", name: "Bunny", position: [2875, 0], type: "bunny-storage", zone: null, prefix: null, mode: "full" });
   assert.deepEqual(byId["n-call"], { id: "n-call", name: "Call", position: [2990, 0], type: "call" });
 
   const reparsed = parseWorkflowImport(JSON.stringify(exported));
@@ -297,6 +299,9 @@ test("exportWorkflow and parseWorkflowImport sanitize all 15 graph node types st
   assert.equal(pById["n-move"].column, "");
   assert.equal(pById["n-conv"].connection, "");
   assert.deepEqual(pById["n-conv"].tables, [], "a step limited to some tables never opens to all of them");
+  assert.equal(pById["n-bunny"].zone, null, "a step pinned to a zone never falls back to account default on import");
+  assert.equal(pById["n-bunny"].prefix, null, "a step confined to a folder never opens to zone root on import");
+  assert.equal(pById["n-bunny"].mode, "full");
   assert.equal(pById["n-call"].workflow, "");
 });
 
@@ -318,6 +323,7 @@ test("a workflow this app can't carry whole is refused, never exported or import
     [{ trigger: { kind: "observability", source: { kind: "sentry" } } }, /Unsupported error source "sentry"/],
     [{ graph: graph({ id: "c", name: "C", position: [0, 0], type: "classify", questions: [], gate: { kind: "vote" } }) }, /Unsupported classify gate "vote"/],
     [{ graph: graph({ id: "c", name: "C", position: [0, 0], type: "classify", questions: [], fallback: { kind: "retry" } }) }, /Unsupported classify fallback "retry"/],
+    [{ graph: graph({ id: "b", name: "B", position: [0, 0], type: "bunny-storage", zone: "", prefix: "", mode: "admin" }) }, /Unsupported Bunny Storage mode "admin"/],
     [{ ask: { model: "m", questions: [{ name: "kind", ask: "Bug?", choices: ["bug", "other"], stopOn: ["other"] }] } }, /no steps that ask it/],
     [{ trigger: { kind: "slack-message", channel: "", decide: { model: "m", categories: [{ name: "bug" }] } } }, /no steps that ask it/],
   ];
@@ -329,6 +335,18 @@ test("a workflow this app can't carry whole is refused, never exported or import
   assert.deepEqual([" High ", "ultra", ""].map(effortOf), ["high", "", ""], "a step's effort is read as the hub reads it");
   const all = graph({ id: "c", name: "C", position: [0, 0], type: "convex-data", connection: "dep", tables: null });
   assert.equal(toPersonalDraft(exportWorkflow(flow({ graph: all }))).graph.nodes[1].tables, null);
+  const bunnyOpen = graph({ id: "b", name: "B", position: [0, 0], type: "bunny-storage", zone: "", prefix: "", mode: "read_only" });
+  const bunnyOpenOut = exportWorkflow(flow({ graph: bunnyOpen }));
+  assert.deepEqual(bunnyOpenOut.graph.nodes[1], { id: "b", name: "B", position: [0, 0], type: "bunny-storage", zone: "", prefix: "", mode: "read_only" });
+  assert.deepEqual(toPersonalDraft(parseWorkflowImport(JSON.stringify(bunnyOpenOut))).graph.nodes[1], {
+    id: "b",
+    name: "B",
+    position: [0, 0],
+    type: "bunny-storage",
+    zone: "",
+    prefix: "",
+    mode: "read_only",
+  });
 });
 
 test("parseWorkflowImport rejects malformed payloads and strips injected non-portable fields", () => {
@@ -868,6 +886,7 @@ test("personal Workflows UI supports manual triggers, export/import controls, an
     agentConsentHtml: () => "",
     externalAgentsCardHtml: () => "",
     convexCardHtml: () => "",
+    bunnyCardHtml: () => "",
     loadConvexProjects() {},
     loadExternalAgents() {},
     icon: (name) => `<svg data-icon="${name}"></svg>`,

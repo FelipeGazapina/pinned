@@ -523,6 +523,7 @@ function integrationsHtml() {
     ${elevenlabsCardHtml()}
     ${upstashCardHtml()}
     ${convexCardHtml()}
+    ${bunnyCardHtml()}
     ${externalAgentsCardHtml()}`;
 }
 
@@ -1719,6 +1720,7 @@ function graphNodeUi(node) {
   if (type === "move-column") return { tone: "linear", icon: "⇥", app: "Linear", title: "Move issue", about: "Moves the run's Linear issue to the named column." };
   if (type === "proof") return { tone: "proof", icon: "▶", app: "Playwright", title: "Proof video", about: "Requires a proof video on the pull request." };
   if (type === "convex-data") return CONVEX_STEP;
+  if (type === "bunny-storage") return BUNNY_STEP;
   if (type === "stage-picked") return { ...STEPS.picked, title: "Stage picked", about: "Moves the issue to the picked column when the session opens." };
   if (type === "call") return { tone: "called", icon: "↳", app: "Workflow", title: "Call workflow", about: "Runs another workflow's map with this run's session." };
   if (type === "stop") return { tone: "", icon: "■", app: "", title: "Stop", about: "Ends this branch on purpose." };
@@ -1762,6 +1764,7 @@ function graphNodeSummary(node, c) {
   if (type === "move-column") return (node.column ?? "").trim() ? `Move to ${(node.column ?? "").trim()}` : "Name a column";
   if (type === "proof") return "Require proof video";
   if (type === "convex-data") return convexStepSummary(node);
+  if (type === "bunny-storage") return bunnyStepSummary(node);
   if (type === "stage-picked") return c.columns.picked.trim() ? `Move to ${c.columns.picked.trim()}` : "Move to the picked column";
   if (type === "call") {
     const target = settings.connectors.find((k) => k.id === node.workflow);
@@ -1829,6 +1832,7 @@ function graphNodeIssues(node, c) {
   if (type === "stage-picked") return [noSubject(c)].filter(Boolean);
   if (type === "proof") return [];
   if (type === "convex-data") return convexStepIssues(node);
+  if (type === "bunny-storage") return bunnyStepIssues(node);
   if (type === "call") {
     const target = settings.connectors.find((k) => k.id === node.workflow);
     return [!node.workflow && "Choose a workflow.", node.workflow && !target && "That workflow was deleted."].filter(Boolean);
@@ -2187,6 +2191,8 @@ function graphNodePanel(c) {
     body = `<p class="hint">Requires a proof video on the pull request, like the connector's proof flag. The session drives the change in a Playwright script, records a video and posts it as a comment on the pull request. The video is uploaded to the repository's <code>pinned-evidence</code> prerelease and the comment links it, so it opens or downloads instead of playing inline: GitHub has no API for inline video. Nothing is committed to the repository.</p>`;
   } else if (type === "convex-data") {
     body = convexStepPanel(node);
+  } else if (type === "bunny-storage") {
+    body = bunnyStepPanel(node);
   } else if (type === "call") {
     const i = graphNodeIndex(node.id);
     const targets = settings.connectors.filter((k) => k.id !== c.id);
@@ -2473,7 +2479,9 @@ function tidy(c) {
     // The hub stores the graph watch and projects this trigger from it.
     c.trigger = out.trigger;
     syncWatchFromTrigger(c);
-    out.graph = c.graph;
+    // A disabled Bunny step saves without the zone and folder an imported file left unset.
+    const tidyNode = (n) => (n.type === "bunny-storage" && n.mode === "off" ? { ...n, zone: n.zone ?? "", prefix: n.prefix ?? "" } : n);
+    out.graph = { ...c.graph, nodes: c.graph.nodes.map(tidyNode) };
     out.trigger = c.trigger;
   }
   return out;
@@ -3147,6 +3155,7 @@ settingsPage.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && e.target.id === "claude-token") runAction("connect-upstash");
   if (e.key === "Enter" && e.target.id === "box-token") runAction("add-box-token");
   if (e.key === "Enter" && e.target.id === "convex-key") runAction("connect-convex");
+  if (e.key === "Enter" && e.target.id === "bunny-key") runAction("connect-bunny");
   if (view.name !== "edit" || page !== "connectors") return;
   if (e.key === "s" && (e.metaKey || e.ctrlKey)) {
     e.preventDefault();
@@ -3286,6 +3295,7 @@ settingsSection({ page: "integrations", label: "Connectors", icon: "plug", show:
   { title: "ElevenLabs", terms: ["voice listen read aloud speech audio tts api key connector"] },
   { title: "Upstash Box", terms: ["sandbox cloud box claude setup-token subscription connector permission fresh fixed ask"] },
   { title: "Convex", terms: ["database tables documents deploy key logs query connector"], id: "convex" },
+  { title: "Bunny Storage", terms: ["bunny storage cdn video image files upload bucket connector"], id: "bunny" },
 ] });
 settingsSection({ page: "projects", label: "Projects", icon: "folder", show: () => showProjectsPage(), search: [{ title: "Projects", terms: ["history turns changed files"] }] });
 settingsSection({ page: "connectors", label: "Workflows", icon: "workflow", show: () => {

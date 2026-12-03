@@ -137,6 +137,16 @@ pub enum NodeKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tables: Option<Vec<String>>,
     },
+    /// Configures Bunny Edge Storage access for the run's session: a Storage Zone (empty uses
+    /// the default connected zone), an optional directory prefix jail, and an access mode.
+    BunnyStorage {
+        #[serde(default)]
+        zone: String,
+        #[serde(default)]
+        prefix: String,
+        #[serde(default)]
+        mode: crate::bunny::AccessMode,
+    },
     /// Walks another connector's graph inside this run, with this run's session.
     Call { workflow: String },
     /// Ends this branch on purpose. A port with no edge also ends its branch.
@@ -361,6 +371,7 @@ impl NodeKind {
             | NodeKind::MoveColumn { .. }
             | NodeKind::Proof
             | NodeKind::ConvexData { .. }
+            | NodeKind::BunnyStorage { .. }
             | NodeKind::Call { .. } => {
                 vec![out_port()]
             }
@@ -394,6 +405,7 @@ impl Graph {
         let mut ids = BTreeSet::new();
         let mut trigger = None;
         let mut convex = None;
+        let mut bunny = None;
         for node in &self.nodes {
             if !ids.insert(node.id.0.clone()) {
                 return Err(format!("\"{}\" reuses the id \"{}\"", node.name, node.id.0));
@@ -407,6 +419,15 @@ impl Graph {
                 }
                 if tables.as_ref().is_some_and(Vec::is_empty) {
                     return Err(format!("\"{}\" limits Convex to no tables: pick some, or all tables", node.name));
+                }
+            }
+            if let NodeKind::BunnyStorage { prefix, .. } = &node.kind {
+                if bunny.replace(node).is_some() {
+                    return Err(format!("\"{}\" is a second Bunny Storage step", node.name));
+                }
+                if !prefix.trim().is_empty() {
+                    crate::bunny::normalize_prefix(prefix)
+                        .map_err(|e| format!("\"{}\" has an invalid Bunny Storage prefix: {e}", node.name))?;
                 }
             }
         }
@@ -555,6 +576,7 @@ mod tests {
         assert_eq!(NodeKind::StagePicked.ports(), vec![out()]);
         assert_eq!(NodeKind::Stop.ports(), vec![]);
         assert_eq!(NodeKind::ConvexData { connection: String::new(), tables: None }.ports(), vec![out()], "reading Convex has one way on");
+        assert_eq!(NodeKind::BunnyStorage { zone: String::new(), prefix: String::new(), mode: crate::bunny::AccessMode::ReadWrite }.ports(), vec![out()]);
         assert_eq!(
             classify(None, &[("bug", "Bug")], Gate::Decide { unsure_below: 0.6, page_at: 0.85 }, Fallback::Extra).ports(),
             vec![Port { id: PortId("out".into()), label: "out".into() }],
@@ -643,6 +665,20 @@ mod tests {
         assert_eq!(
             Graph { nodes: vec![trigger.clone(), convex("c", Some(vec![]))], edges: vec![] }.validate(&|_| true),
             Err("\"Read Convex data\" limits Convex to no tables: pick some, or all tables".into())
+        );
+        let bunny_node = |id: &str, prefix: &str| {
+            node(id, "Bunny Storage", NodeKind::BunnyStorage { zone: "media".into(), prefix: prefix.into(), mode: crate::bunny::AccessMode::ReadWrite })
+        };
+        assert_eq!(
+            Graph { nodes: vec![trigger.clone(), bunny_node("b", "reels/"), talk.clone()], edges: vec![edge("trigger", "out", "b"), edge("b", "out", "talk")] }.validate(&|_| false),
+            Ok(())
+        );
+        assert_eq!(
+            Graph { nodes: vec![trigger.clone(), bunny_node("b1", "reels/"), bunny_node("b2", "")], edges: vec![] }.validate(&|_| true),
+            Err("\"Bunny Storage\" is a second Bunny Storage step".into())
+        );
+        assert!(
+            Graph { nodes: vec![trigger.clone(), bunny_node("b", "../escape")], edges: vec![] }.validate(&|_| true).is_err()
         );
         let call = node("route", "Route", NodeKind::Call { workflow: "gone".into() });
         assert_eq!(

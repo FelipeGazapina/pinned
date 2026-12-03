@@ -464,7 +464,7 @@ pub fn guard(roots: &Roots, cwd: &Path, tool: &str, input: &Value) -> Result<(),
 
 /// `path` with `..` and every symlink resolved. A path that doesn't exist yet, such as a file
 /// about to be written, resolves its nearest existing folder and keeps the plain names after it.
-fn resolve(path: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve(path: &Path) -> Option<PathBuf> {
     if let Ok(real) = dunce::canonicalize(path) {
         return Some(real);
     }

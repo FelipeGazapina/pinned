@@ -99,6 +99,7 @@ pub fn current(version: &str, routes: &[&str]) -> Contract {
     outbound.insert("ClassifyAnswer".into(), schemas::<crate::classify::Answer>());
     outbound.insert("UpstashAccount".into(), schemas::<upstash::Account>());
     outbound.insert("ConvexConnection".into(), schemas::<crate::convex::Connection>());
+    outbound.insert("BunnyZone".into(), schemas::<crate::bunny::Zone>());
     outbound.insert("ExternalAgents".into(), schemas::<ExternalAgents>());
     outbound.insert("AgentRequest".into(), schemas::<AgentRequest>());
     outbound.insert("AgentRedirect".into(), schemas::<AgentRedirect>());

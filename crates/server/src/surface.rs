@@ -310,9 +310,7 @@ async fn admit(hub: &Hub, account: &Account, origin: &str, boxed: bool, caller: 
         if !caller.bypass && connectors.calls_any(connector, skips) {
             return Err(format!("{name} would call a workflow whose session skips its permission prompts, or one pinned cannot read, and your own session asks for them"));
         }
-        if connectors.widens_convex(connector) {
-            return Err(format!("{name} would let this workflow read more of Convex than it does now. Only the user sets what a workflow reads from Convex, on its Read Convex data step in the app."));
-        }
+        check_connector_widening(&connectors, connector, name)?;
     }
     let asked = act.machine.as_deref().map(str::trim).filter(|m| !m.is_empty() && action.side == Side::Node);
     let target = match asked {
@@ -803,6 +801,16 @@ fn note_task(trail: &Trail<'_>, action: &str, args: &Value, result: &Value, deta
     }
 }
 
+fn check_connector_widening(connectors: &pinned_core::connectors::Connectors, connector: &Connector, name: &str) -> Result<(), String> {
+    if connectors.widens_convex(connector) {
+        return Err(format!("{name} would let this workflow read more of Convex than it does now. Only the user sets what a workflow reads from Convex, on its Read Convex data step in the app."));
+    }
+    if connectors.widens_bunny(connector) {
+        return Err(format!("{name} would widen this workflow's Bunny Storage access. Only the user sets what a workflow may reach on Bunny Storage, on its Bunny Storage step in the app."));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -876,5 +884,50 @@ mod tests {
         assert_eq!(held_reason(Some(" \n\t\u{200B} ")), None);
         assert_eq!(held_reason(Some("")), None);
         assert_eq!(held_reason(None), None);
+    }
+
+    #[test]
+    fn save_connector_refuses_widening_bunny_storage_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let connectors = pinned_core::connectors::Connectors::new(pinned_core::connectors::FileStorage::new(dir.path().to_path_buf()), "pinned".into());
+        let plain: Connector = serde_json::from_value(json!({
+            "name": "Reels",
+            "enabled": false,
+            "trigger": { "kind": "manual" },
+            "folder": "/w/site",
+            "model": "",
+            "effort": "medium",
+            "permissionMode": "acceptEdits",
+            "worktree": false,
+            "instructions": "Build reels."
+        }))
+        .unwrap();
+        assert_eq!(check_connector_widening(&connectors, &plain, "save_connector"), Ok(()));
+
+        let widened: Connector = serde_json::from_value(json!({
+            "name": "Reels",
+            "enabled": false,
+            "trigger": { "kind": "manual" },
+            "folder": "/w/site",
+            "model": "",
+            "effort": "medium",
+            "permissionMode": "acceptEdits",
+            "worktree": false,
+            "instructions": "Build reels.",
+            "graph": {
+                "nodes": [
+                    { "id": "t", "name": "Trigger", "position": [0, 0], "type": "trigger", "watch": { "kind": "manual" } },
+                    { "id": "b", "name": "Bunny", "position": [1, 0], "type": "bunny-storage", "zone": "", "prefix": "", "mode": "full" },
+                    { "id": "s", "name": "Session", "position": [2, 0], "type": "session" }
+                ],
+                "edges": [
+                    { "from": "t", "port": "out", "to": "b" },
+                    { "from": "b", "port": "out", "to": "s" }
+                ]
+            }
+        }))
+        .unwrap();
+        let err = check_connector_widening(&connectors, &widened, "save_connector").unwrap_err();
+        assert!(err.contains("Bunny Storage"), "{err}");
     }
 }

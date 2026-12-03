@@ -6,6 +6,7 @@ pub mod auto_archive;
 pub mod board;
 pub mod boot;
 pub mod branches;
+pub mod bunny;
 pub mod chain;
 pub mod classify;
 pub mod claude_models;

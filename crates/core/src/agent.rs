@@ -444,6 +444,14 @@ pub enum Message {
         task: Option<String>,
         tool: crate::team_tools::TeamTool,
     },
+    /// A Bunny Edge Storage tool or CLI call, from a tab session or a delegated child.
+    Bunny {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
+        call: crate::bunny::ToolCall,
+    },
     /// `pinned call` and the team-box hook: a team bot's session asks the team's people. The node
     /// sends it to the hub as `TeamOp::AskPeople` and returns the hub's immediate answer.
     AskPeople {

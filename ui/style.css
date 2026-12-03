@@ -234,6 +234,15 @@ body[data-page="settings"] #workspace, body:not([data-page="settings"]) #setting
 .convex-scope .chips, #convex-chosen { margin: 0; }
 #convex-step-tables { display: flex; flex-direction: column; gap: 6px; }
 .convex-table-list { max-height: 220px; overflow: auto; display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; }
+.bunny-row { flex-wrap: wrap; align-items: flex-start; }
+.bunny-row > div:first-child { flex: 1 1 240px; min-width: 0; }
+.bunny-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.bunny-meta .badge { margin-left: 0; }
+.bunny-pull { margin-top: 4px; overflow-wrap: anywhere; }
+.bunny-pull-edit { margin-top: 6px; }
+.bunny-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.bunny-fields { flex-wrap: wrap; }
+.bunny-fields input { flex: 1 1 180px; }
 .logo.claude { background: #d97757; }
 .logo.codex { background: #10a37f; }
 .logo.cursor { background: #111; }
@@ -261,6 +270,7 @@ body[data-page="settings"] #workspace, body:not([data-page="settings"]) #setting
 [data-tone="switch"] { --tone: #3d6bf5; }
 [data-tone="vercel"] { --tone: #000; }
 [data-tone="convex"] { --tone: #0891b2; }
+[data-tone="bunny"] { --tone: #fd853a; }
 [data-tone="posthog"] { --tone: #f54e00; }
 [data-tone="github"] { --tone: #24292f; }
 [data-tone="elevenlabs"] { --tone: #000; }

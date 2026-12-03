@@ -70,6 +70,7 @@ function load({ linear = null, bots = [], reply = () => ({}) } = {}) {
     agentConsentHtml: () => "",
     externalAgentsCardHtml: () => "",
     convexCardHtml: () => "",
+    bunnyCardHtml: () => "",
     loadConvexProjects() {},
     loadExternalAgents() {},
     icon: (name) => `<svg data-icon="${name}"></svg>`,

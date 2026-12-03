@@ -7,7 +7,7 @@ use crate::graph::project::project;
 use crate::graph::runner::{self, Drive, Effect, Session, Status, Supplied, Wake};
 use crate::graph::{Answers, ChosenOn, Gate, Graph, NodeKind, SessionSetup, Watch};
 use crate::wire::{MachineId, RunSpec, TabId, TabView};
-use crate::{classify, convex, elevenlabs, github, linear, pinned_lines, posthog, schedule, slack, upstash, vercel};
+use crate::{bunny, classify, convex, elevenlabs, github, linear, pinned_lines, posthog, schedule, slack, upstash, vercel};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
@@ -1137,6 +1137,9 @@ struct Store {
     /// The connected Convex deployments. Their keys are keys, under `convex::key_name`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     convex: Vec<convex::Connection>,
+    /// Connected Bunny Edge Storage zones, the default first. Their access keys live under `bunny::key_name`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bunny: Vec<bunny::Zone>,
     /// The subjects a box end freed, by workflow id and then `subject_key`, with the unix millis it
     /// did. A later failed boot or offline end of the same subject keeps it handled while the mark
     /// is within `BOX_RELEASE_WINDOW_MS`. A mark is dropped when it is older than that or its
@@ -1846,6 +1849,9 @@ pub struct Settings {
     /// whose sessions read it. Only the hub keeps their keys.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub convex: Vec<convex::Connection>,
+    /// Connected Bunny Edge Storage zones, the default first, each with its key's last characters only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bunny: Vec<bunny::Zone>,
     /// The account's ideas. Only the hub fills it, from its own table, when it pushes or answers settings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ideas: Vec<crate::ideas::Idea>,
@@ -7039,9 +7045,11 @@ impl Connectors {
         let spec = match opened {
             Ok(mut spec) => {
                 let waiting = inbox_text(&inbox);
-                let note = self.convex_note(owner).unwrap_or_default();
+                let convex_note = self.convex_note(owner).unwrap_or_default();
+                let bunny_note = self.bunny_note(owner).unwrap_or_default();
                 if let Some(last) = spec.args.last_mut() {
-                    *last = join_text(&join_text(last, &note), &waiting);
+                    let with_notes = join_text(&join_text(last, &convex_note), &bunny_note);
+                    *last = join_text(&with_notes, &waiting);
                 }
                 spec
             }
@@ -7309,6 +7317,7 @@ impl Connectors {
             boxes: store.boxes.without_unnamed_rows(),
             box_asks: store.box_asks.clone(),
             convex: store.convex.clone(),
+            bunny: store.bunny.clone(),
             ideas: Vec::new(),
             repo_insight: store.repo_insight.clone(),
             schedules: vec![],
@@ -8082,8 +8091,19 @@ impl Connectors {
             pin_posthog_project(&mut connector, &project);
         }
         let graph = connector.graph.take();
-        let had = store.connectors.iter().find(|c| !connector.id.is_empty() && c.id == connector.id).and_then(convex_step);
-        save_checks(&store, &connector, graph.as_ref(), &store.convex, had.as_ref().map(|step| step.connection.as_str())).map_err(|refused| refused.error)?;
+        let existing = store.connectors.iter().find(|c| !connector.id.is_empty() && c.id == connector.id);
+        let had = existing.and_then(convex_step);
+        let had_bunny = existing.and_then(bunny_step);
+        save_checks(
+            &store,
+            &connector,
+            graph.as_ref(),
+            &store.convex,
+            had.as_ref().map(|step| step.connection.as_str()),
+            &store.bunny,
+            had_bunny.as_ref().map(|step| step.zone.as_str()).filter(|z| !z.is_empty()),
+        )
+        .map_err(|refused| refused.error)?;
         settle_graph(&store, &mut connector, graph);
         // Not a `save_checks` check: an import keeps such a workflow, whose key did not come along.
         let observes = matches!(connector.trigger, Trigger::Observability { .. });
@@ -8178,11 +8198,12 @@ impl Connectors {
         let mut imported: Store = serde_json::from_value(store).map_err(|e| format!("not a connectors store: {e}"))?;
         let mut current = self.store.lock().unwrap();
         let integrated = current.linear.is_some() || current.slack.is_some() || !current.slack_bots.is_empty() || current.github.is_some() || current.vercel.is_some();
-        if integrated || !current.convex.is_empty() || !current.connectors.is_empty() {
+        if integrated || !current.convex.is_empty() || !current.bunny.is_empty() || !current.connectors.is_empty() {
             return Ok(false);
         }
         for connector in &imported.connectors {
-            save_checks(&imported, connector, connector.graph.as_ref(), &current.convex, None).map_err(|_| import_refusal(&imported, connector, &current.convex))?;
+            save_checks(&imported, connector, connector.graph.as_ref(), &current.convex, None, &current.bunny, None)
+                .map_err(|_| import_refusal(&imported, connector, &current.convex, &current.bunny))?;
         }
         let present = |key: Option<String>| key.map(|k| k.trim().to_owned()).filter(|k| !k.is_empty());
         let (linear_key, slack_key, github_key, vercel_key) = (present(keys.linear), present(keys.slack), present(keys.github), present(keys.vercel));
@@ -8234,6 +8255,7 @@ impl Connectors {
         imported.slack_threads = std::mem::take(&mut current.slack_threads);
         imported.mcp_servers = std::mem::take(&mut current.mcp_servers);
         imported.convex = std::mem::take(&mut current.convex);
+        imported.bunny = std::mem::take(&mut current.bunny);
         *current = imported;
         self.save(&current)?;
         self.wake.notify_one();
@@ -8451,6 +8473,9 @@ impl Connectors {
         if let (Some(note), Some(last)) = (self.convex_note(&owner.id), run.args.last_mut()) {
             *last = join_text(last, &note);
         }
+        if let (Some(note), Some(last)) = (self.bunny_note(&owner.id), run.args.last_mut()) {
+            *last = join_text(last, &note);
+        }
         Ok(run)
     }
 }
@@ -8474,7 +8499,7 @@ fn in_refusal(text: &str, chars: usize) -> String {
 /// Why an import of `imported` is refused for `connector`, one line of bounded length. The checks
 /// run again on a copy whose workflow and step names are cut, so a name the file sets reaches the
 /// message cut, and the reason is cut once more for the ids it can carry.
-fn import_refusal(imported: &Store, connector: &Connector, connected: &[convex::Connection]) -> String {
+fn import_refusal(imported: &Store, connector: &Connector, connected: &[convex::Connection], bunny_zones: &[bunny::Zone]) -> String {
     let named = |c: &Connector| {
         let mut c = c.clone();
         c.name = in_refusal(&c.name, IMPORT_NAME_CHARS);
@@ -8485,7 +8510,7 @@ fn import_refusal(imported: &Store, connector: &Connector, connected: &[convex::
     };
     let shown = Store { connectors: imported.connectors.iter().map(named).collect(), ..Store::default() };
     let workflow = named(connector);
-    let (check, why) = match save_checks(&shown, &workflow, workflow.graph.as_ref(), connected, None) {
+    let (check, why) = match save_checks(&shown, &workflow, workflow.graph.as_ref(), connected, None, bunny_zones, None) {
         Err(refused) => (refused.check, refused.error),
         Ok(()) => ("save", "it fails a check a save runs".into()),
     };
@@ -8495,7 +8520,16 @@ fn import_refusal(imported: &Store, connector: &Connector, connected: &[convex::
 /// The checks a workflow passes before it is stored, by `save_connector` and by `import` alike.
 /// `store` is the store it joins, which its Call steps and cycles are read against; `connected` is
 /// the account's Convex deployments, and `had` the one the stored workflow already named.
-fn save_checks(store: &Store, connector: &Connector, graph: Option<&Graph>, connected: &[convex::Connection], had: Option<&str>) -> Result<(), Refused> {
+#[allow(clippy::too_many_arguments)]
+fn save_checks(
+    store: &Store,
+    connector: &Connector,
+    graph: Option<&Graph>,
+    connected: &[convex::Connection],
+    had: Option<&str>,
+    bunny_zones: &[bunny::Zone],
+    had_bunny: Option<&str>,
+) -> Result<(), Refused> {
     let refused = |check| move |error| Refused { check, error };
     if connector.model.trim().starts_with('-') {
         return Err(refused("model")("the workflow's model may not start with -, which claude could read as an option".into()));
@@ -8505,7 +8539,54 @@ fn save_checks(store: &Store, connector: &Connector, graph: Option<&Graph>, conn
     let called = |id: &str| call_target(store, connector.id.as_str(), graph, id);
     graph.validate(&called).map_err(refused("graph"))?;
     reject_call_cycle(connector.id.as_str(), graph, store).map_err(refused("call cycle"))?;
-    check_convex_step(graph, connected, had).map_err(refused("Convex step"))
+    check_convex_step(graph, connected, had).map_err(refused("Convex step"))?;
+    check_bunny_step(graph, bunny_zones, had_bunny).map_err(refused("Bunny Storage step"))
+}
+
+/// The workflow's Bunny Storage step, anywhere in its own stored graph.
+fn bunny_step(connector: &Connector) -> Option<bunny::access::Step> {
+    connector.graph.as_ref()?.nodes.iter().find_map(|node| match &node.kind {
+        NodeKind::BunnyStorage { zone, prefix, mode } => Some(bunny::access::Step {
+            zone: zone.clone(),
+            prefix: prefix.clone(),
+            mode: *mode,
+        }),
+        _ => None,
+    })
+}
+
+/// Refuses a Bunny Storage step that names a zone that is not connected. The zone the stored
+/// workflow already named (`had`) passes so the workflow can still be switched off or edited.
+fn check_bunny_step(graph: &Graph, connected: &[bunny::Zone], had: Option<&str>) -> Result<(), String> {
+    for node in &graph.nodes {
+        let NodeKind::BunnyStorage { zone, .. } = &node.kind else { continue };
+        let zone = zone.trim();
+        if zone.is_empty() {
+            continue;
+        }
+        if had != Some(zone) && !connected.iter().any(|z| z.id == zone) {
+            return Err(format!("\"{}\" uses Bunny Storage zone {zone}, which is not connected: connect it under Connectors", node.name));
+        }
+    }
+    Ok(())
+}
+
+fn format_bunny_note(zone: &bunny::Zone, prefix: Option<&str>, mode: bunny::AccessMode) -> String {
+    let tools = match mode {
+        bunny::AccessMode::Off => return String::new(),
+        bunny::AccessMode::ReadOnly => "bunny_list and bunny_download",
+        bunny::AccessMode::ReadWrite => "bunny_upload, bunny_download and bunny_list",
+        bunny::AccessMode::Full => "bunny_upload, bunny_download, bunny_list and bunny_delete",
+    };
+    let cdn = match &zone.pull_url {
+        Some(url) => format!(" (CDN: {url})"),
+        None => String::new(),
+    };
+    let scope = match prefix {
+        Some(p) if !p.is_empty() => format!(" under prefix `{p}`"),
+        _ => String::new(),
+    };
+    format!("You have Bunny Edge Storage access on zone `{}`{cdn}{scope} with {tools}.", zone.id)
 }
 
 /// The workflow's Convex step, anywhere in its own stored graph.
@@ -8700,6 +8781,190 @@ impl Connectors {
         let step = convex_step(store.connectors.iter().find(|c| c.id == owner)?)?;
         let connection = store.convex.iter().find(|c| c.id == step.connection)?;
         Some(convex_note(connection, step.tables.as_deref()))
+    }
+
+    /// Validates, verifies live against Bunny Edge Storage, keeps the access key, and upserts the zone.
+    pub async fn connect_bunny(&self, zone: &str, region: bunny::Region, key: &str, pull_url: Option<&str>) -> Result<bunny::Zone, String> {
+        self.connect_bunny_at(None, zone, region, key, pull_url).await
+    }
+
+    async fn connect_bunny_at(&self, base_url: Option<&str>, zone: &str, region: bunny::Region, key: &str, pull_url: Option<&str>) -> Result<bunny::Zone, String> {
+        let access_key = bunny::AccessKey::parse(zone, key)?;
+        let pull_url = bunny::validate_pull_url(pull_url)?;
+        match base_url {
+            Some(base) => bunny::client::verify_at(base, region, &access_key).await?,
+            None => bunny::client::verify(region, &access_key).await?,
+        }
+        access_key.keep(&*self.storage)?;
+        let saved = bunny::Zone {
+            id: access_key.zone().to_owned(),
+            region,
+            pull_url,
+            key_hint: access_key.hint(),
+        };
+        let mut store = self.store.lock().unwrap();
+        match store.bunny.iter().position(|z| z.id == saved.id) {
+            Some(at) => store.bunny[at] = saved.clone(),
+            None => store.bunny.push(saved.clone()),
+        }
+        self.save(&store)?;
+        Ok(saved)
+    }
+
+    /// Updates a connected Bunny Storage zone's Pull Zone URL (when `pull_url` is `Some`; `Some("")`
+    /// clears it) and/or promotes it to index 0 (default).
+    pub fn update_bunny(&self, zone: &str, pull_url: Option<&str>, make_default: bool) -> Result<Vec<bunny::Zone>, String> {
+        let mut store = self.store.lock().unwrap();
+        let pos = store
+            .bunny
+            .iter()
+            .position(|z| z.id == zone)
+            .ok_or_else(|| format!("No Bunny Storage zone `{zone}` is connected."))?;
+        if let Some(raw) = pull_url {
+            store.bunny[pos].pull_url = bunny::validate_pull_url(Some(raw))?;
+        }
+        if make_default && pos > 0 {
+            let promoted = store.bunny.remove(pos);
+            store.bunny.insert(0, promoted);
+        }
+        self.save(&store)?;
+        Ok(store.bunny.clone())
+    }
+
+    /// Forgets the access key and removes the Bunny Storage zone. Succeeds when already gone.
+    pub fn disconnect_bunny(&self, zone: &str) -> Result<(), String> {
+        self.storage.remove_key(&bunny::key_name(zone));
+        let mut store = self.store.lock().unwrap();
+        store.bunny.retain(|z| z.id != zone);
+        self.save(&store)
+    }
+
+    /// Resolves access control and loads the active zone's `AccessKey`. Used by both the hub
+    /// HTTP streaming proxy and signed-out `LocalBunny`.
+    pub fn bunny_grant(
+        &self,
+        machine: &str,
+        tab: &str,
+        find: &dyn Fn(&str, &str) -> Option<TabView>,
+        op: bunny::access::Op<'_>,
+    ) -> Result<(bunny::access::Grant, String, bunny::AccessKey), String> {
+        let (zones, steps) = {
+            let store = self.store.lock().unwrap();
+            let steps: HashMap<String, Option<bunny::access::Step>> = store.connectors.iter().map(|c| (c.id.clone(), bunny_step(c))).collect();
+            (store.bunny.clone(), steps)
+        };
+        let (grant, effective_path) = bunny::access::decide(machine, tab, find, &zones, &|id| steps.get(id).cloned(), op)?;
+        let key = bunny::AccessKey::kept(&*self.storage, &grant.active.id)?;
+        Ok((grant, effective_path, key))
+    }
+
+    /// Handles control-plane `bunny::Ask` calls (`Offer`, `List`, `Delete`).
+    pub async fn bunny_ask(
+        &self,
+        machine: &str,
+        tab: &str,
+        find: &(dyn Fn(&str, &str) -> Option<TabView> + Sync),
+        ask: bunny::Ask,
+    ) -> Result<Value, String> {
+        match ask {
+            bunny::Ask::Offer => {
+                let (zones, steps) = {
+                    let store = self.store.lock().unwrap();
+                    let steps: HashMap<String, Option<bunny::access::Step>> = store.connectors.iter().map(|c| (c.id.clone(), bunny_step(c))).collect();
+                    (store.bunny.clone(), steps)
+                };
+                let (grant, _) = bunny::access::decide(machine, tab, find, &zones, &|id| steps.get(id).cloned(), bunny::access::Op::Offer)?;
+                serde_json::to_value(grant.offer()).map_err(|e| e.to_string())
+            }
+            bunny::Ask::List { zone, prefix, limit } => {
+                let (grant, effective_prefix, key) = self.bunny_grant(
+                    machine,
+                    tab,
+                    find,
+                    bunny::access::Op::List { zone: zone.as_deref(), prefix: prefix.as_deref() },
+                )?;
+                let listed = bunny::client::list(&grant.active, &key, &effective_prefix, limit.unwrap_or(100)).await?;
+                serde_json::to_value(listed).map_err(|e| e.to_string())
+            }
+            bunny::Ask::Delete { zone, remote_path } => {
+                let (grant, effective_path, key) = self.bunny_grant(
+                    machine,
+                    tab,
+                    find,
+                    bunny::access::Op::Delete { zone: zone.as_deref(), remote_path: &remote_path },
+                )?;
+                bunny::client::delete(&grant.active, &key, &effective_path).await?;
+                Ok(json!({ "zone": grant.active.id, "path": effective_path, "deleted": true }))
+            }
+        }
+    }
+
+    /// Whether saving `incoming` would widen its Bunny Storage permissions over the stored workflow
+    /// (or over the zero-config default for a new workflow): widening `mode`, changing `zone`, or
+    /// broadening `prefix`.
+    pub fn widens_bunny(&self, incoming: &Connector) -> bool {
+        if incoming.graph.is_none() {
+            return false;
+        }
+        let store = self.store.lock().unwrap();
+        let existing = store.connectors.iter().find(|c| !incoming.id.is_empty() && c.id == incoming.id);
+        let asked = bunny_step(incoming);
+        match existing {
+            None => asked.is_some_and(|step| step.mode != bunny::AccessMode::Off),
+            Some(old) => {
+                let default_prefix = format!("workflows/{}/", old.id);
+                let (old_zone, old_prefix, old_mode) = match bunny_step(old) {
+                    Some(s) => (s.zone, bunny::normalize_prefix(&s.prefix).unwrap_or_default(), s.mode),
+                    None => (String::new(), default_prefix.clone(), bunny::AccessMode::ReadWrite),
+                };
+                let (new_zone, new_prefix, new_mode) = match asked {
+                    Some(s) => (s.zone, bunny::normalize_prefix(&s.prefix).unwrap_or_default(), s.mode),
+                    None => (String::new(), default_prefix, bunny::AccessMode::ReadWrite),
+                };
+                if new_mode == bunny::AccessMode::Off {
+                    return false;
+                }
+                if old_mode == bunny::AccessMode::Off {
+                    return true;
+                }
+                if new_mode.rank() > old_mode.rank() {
+                    return true;
+                }
+                if new_zone.trim() != old_zone.trim() {
+                    return true;
+                }
+                !new_prefix.starts_with(&old_prefix)
+            }
+        }
+    }
+
+    /// Opening prompt note for a workflow session when Bunny Storage is connected and not `Off`.
+    fn bunny_note(&self, owner: &str) -> Option<String> {
+        let store = self.store.lock().unwrap();
+        if store.bunny.is_empty() {
+            return None;
+        }
+        let connector = store.connectors.iter().find(|c| c.id == owner)?;
+        let (zone, prefix, mode) = match bunny_step(connector) {
+            Some(step) => {
+                if step.mode == bunny::AccessMode::Off {
+                    return None;
+                }
+                let wanted_zone = step.zone.trim();
+                let zone = if wanted_zone.is_empty() {
+                    &store.bunny[0]
+                } else {
+                    store.bunny.iter().find(|z| z.id == wanted_zone)?
+                };
+                let prefix = (!step.prefix.trim().is_empty())
+                    .then(|| bunny::normalize_prefix(&step.prefix).ok())
+                    .flatten();
+                (zone, prefix, step.mode)
+            }
+            None => (&store.bunny[0], Some(format!("workflows/{owner}/")), bunny::AccessMode::ReadWrite),
+        };
+        let note = format_bunny_note(zone, prefix.as_deref(), mode);
+        (!note.is_empty()).then_some(note)
     }
 }
 
@@ -18234,6 +18499,123 @@ mod tests {
         ];
         for (i, (trigger, change, viewer, expected)) in rows.iter().enumerate() {
             assert_eq!(matches(trigger, change, *viewer), *expected, "row {i}: {trigger:?} on {change:?} for viewer {viewer:?}");
+        }
+    }
+
+    mod bunny_connections {
+        use super::*;
+        use crate::bunny::{AccessMode, Region};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn mock_bunny(valid_key: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let authed = req.lines().any(|l| {
+                            l.split_once(':')
+                                .is_some_and(|(k, v)| k.eq_ignore_ascii_case("accesskey") && v.trim() == valid_key)
+                        });
+                        let resp = if authed {
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]"
+                        } else {
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUnauthorized"
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            format!("http://{addr}")
+        }
+
+        fn wf_with_bunny(id: &str, step: Option<(&str, &str, AccessMode)>) -> Connector {
+            let mut nodes = vec![
+                Node { id: NodeId("t".into()), name: "Start".into(), position: [0, 0], group_name: None, kind: NodeKind::Trigger { watch: Watch::Manual } },
+                Node { id: NodeId("s".into()), name: "Run".into(), position: [2, 0], group_name: None, kind: NodeKind::Talk { prompt: "Go".into() } },
+            ];
+            let mut edges = vec![Edge { from: NodeId("t".into()), port: PortId("out".into()), to: NodeId("s".into()) }];
+            if let Some((zone, prefix, mode)) = step {
+                nodes.push(Node {
+                    id: NodeId("b".into()),
+                    name: "Bunny Storage".into(),
+                    position: [1, 0],
+                    group_name: None,
+                    kind: NodeKind::BunnyStorage { zone: zone.into(), prefix: prefix.into(), mode },
+                });
+                edges = vec![
+                    Edge { from: NodeId("t".into()), port: PortId("out".into()), to: NodeId("b".into()) },
+                    Edge { from: NodeId("b".into()), port: PortId("out".into()), to: NodeId("s".into()) },
+                ];
+            }
+            let mut c = linear_connector();
+            c.trigger = Trigger::Manual;
+            c.id = id.into();
+            c.graph = Some(Graph { nodes, edges });
+            c
+        }
+
+        #[test]
+        fn connect_update_disconnect_widens_and_note() {
+            install_rustls();
+            block_on(async {
+                let storage = MemStorage::default();
+                let connectors = Connectors::new(storage.clone(), "/bin/pinned".into());
+                let base = mock_bunny("good-key-8888").await;
+
+                assert!(connectors.connect_bunny_at(Some(&base), "media-zone", Region::Ny, "wrong-key", None).await.is_err());
+
+                let z1 = connectors.connect_bunny_at(Some(&base), "media-zone", Region::Ny, "good-key-8888", Some("https://cdn.example.com/")).await.unwrap();
+                assert_eq!(z1.id, "media-zone");
+                assert_eq!(z1.pull_url.as_deref(), Some("https://cdn.example.com"));
+                assert_eq!(z1.key_hint, "…8888");
+                assert_eq!(storage.key(&bunny::key_name("media-zone")).as_deref(), Some("good-key-8888"));
+
+                let z2 = connectors.connect_bunny_at(Some(&base), "backup-zone", Region::De, "good-key-8888", None).await.unwrap();
+                assert_eq!(z2.id, "backup-zone");
+                assert_eq!(connectors.get_settings().bunny.iter().map(|z| z.id.as_str()).collect::<Vec<_>>(), ["media-zone", "backup-zone"]);
+
+                let updated = connectors.update_bunny("backup-zone", Some("https://backup.b-cdn.net/"), true).unwrap();
+                assert_eq!(updated.iter().map(|z| z.id.as_str()).collect::<Vec<_>>(), ["backup-zone", "media-zone"]);
+                assert_eq!(updated[0].pull_url.as_deref(), Some("https://backup.b-cdn.net"));
+
+                let cleared = connectors.update_bunny("backup-zone", Some(""), false).unwrap();
+                assert_eq!(cleared[0].pull_url, None);
+
+                assert!(connectors.save_connector(wf_with_bunny("", Some(("ghost-zone", "reels/", AccessMode::ReadWrite)))).is_err());
+
+                let saved = connectors.save_connector(wf_with_bunny("", None)).unwrap();
+                let note = connectors.bunny_note(&saved.id).unwrap();
+                assert!(note.contains("backup-zone") && note.contains(&format!("workflows/{}/", saved.id)), "{note}");
+
+                let same_default = wf_with_bunny(&saved.id, None);
+                assert!(!connectors.widens_bunny(&same_default));
+                let narrower_off = wf_with_bunny(&saved.id, Some(("", "", AccessMode::Off)));
+                assert!(!connectors.widens_bunny(&narrower_off));
+                let narrower_sub = wf_with_bunny(&saved.id, Some(("", &format!("workflows/{}/sub/", saved.id), AccessMode::ReadOnly)));
+                assert!(!connectors.widens_bunny(&narrower_sub));
+                let wider_mode = wf_with_bunny(&saved.id, Some(("", &format!("workflows/{}/", saved.id), AccessMode::Full)));
+                assert!(connectors.widens_bunny(&wider_mode));
+                let wider_prefix = wf_with_bunny(&saved.id, Some(("", "workflows/", AccessMode::ReadWrite)));
+                assert!(connectors.widens_bunny(&wider_prefix));
+                let wider_zone = wf_with_bunny(&saved.id, Some(("media-zone", &format!("workflows/{}/", saved.id), AccessMode::ReadWrite)));
+                assert!(connectors.widens_bunny(&wider_zone));
+
+                let turned_off = connectors.save_connector(narrower_off).unwrap();
+                assert_eq!(connectors.bunny_note(&turned_off.id), None);
+                assert!(connectors.widens_bunny(&wf_with_bunny(&turned_off.id, Some(("", "workflows/", AccessMode::ReadOnly)))));
+                let mut metadata_only = turned_off.clone();
+                metadata_only.graph = None;
+                assert!(!connectors.widens_bunny(&metadata_only));
+
+                connectors.disconnect_bunny("backup-zone").unwrap();
+                assert!(storage.key(&bunny::key_name("backup-zone")).is_none());
+                assert_eq!(connectors.get_settings().bunny.iter().map(|z| z.id.as_str()).collect::<Vec<_>>(), ["media-zone"]);
+            });
         }
     }
 
