@@ -1055,6 +1055,32 @@ test("under a github-pr trigger, steps that need a thread or a Linear issue say 
   }
 });
 
+test("a GitHub issue trigger beside a Linear one warns about an empty label and keeps the Linear session fields", async () => {
+  const env = load({ linear: LINEAR, github: GITHUB });
+  env.context.showPage("connectors");
+  await flush();
+  const hint = element("hint");
+  env.byId("settings-page").querySelector = (sel) => (sel === "[data-empty-label-hint]" ? hint : element("any"));
+
+  await openPicker(env);
+  await env.click("linear-label");
+  const t0Id = env.state().view.draft.graph.nodes[0].id;
+  env.context.__actions["add-trigger-or"]({ dataset: { node: t0Id } });
+  env.context.__actions["pick-add-trigger"]({ dataset: { kind: "github-issue" } });
+  const { draft, open } = env.state().view;
+  const index = draft.graph.nodes.findIndex((n) => n.watch?.kind === "github-issue");
+  assert.equal(open, draft.graph.nodes[index].id);
+  env.fire("input", { dataset: { bind: `graph.nodes.${index}.watch.label` }, value: " " });
+  assert.equal(hint.hidden, false);
+  env.fire("input", { dataset: { bind: `graph.nodes.${index}.watch.label` }, value: "claude" });
+  assert.equal(hint.hidden, true);
+
+  Object.assign(env.context, { machineName: () => "this Mac", accountOf: () => null, onlineMachines: () => [] });
+  const issue = { kind: "github-issue", repo: "acme/app", label: "claude" };
+  const beside = { ...draft, trigger: issue, graph: { ...draft.graph, nodes: [...draft.graph.nodes].reverse() } };
+  assert.match(env.context.sessionFields(beside), /Issue columns/);
+});
+
 test("multi-trigger editor supports adding a GitHub PR trigger, editing its watch fields independently, and Join(github-pr, linear) capabilities", async () => {
   const env = load({ linear: LINEAR, github: GITHUB });
   env.context.showPage("connectors");

@@ -289,14 +289,6 @@ impl Trigger {
             | Trigger::GithubPr { .. } => false,
         }
     }
-
-    /// The GitHub repository configured on this trigger, if it watches GitHub.
-    pub fn github_repo(&self) -> Option<&str> {
-        match self {
-            Trigger::GithubIssue { repo, .. } | Trigger::GithubPr { repo, .. } => Some(repo.as_str()),
-            _ => None,
-        }
-    }
 }
 
 /// A name with its accents and case dropped, so `Concluído`, `concluido` and `CONCLUÍDO` compare equal.
@@ -16302,7 +16294,6 @@ mod tests {
                 let connector = connector_with(json.clone());
                 round_trips(&connector, &want);
                 assert_eq!(serde_json::to_value(&want).unwrap(), json);
-                assert_eq!(want.github_repo(), Some("acme/app"));
                 assert_eq!(want.integration(), "GitHub");
                 assert!(!want.answers_threads());
                 let graph = migrate(&connector);

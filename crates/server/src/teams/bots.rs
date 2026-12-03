@@ -186,10 +186,12 @@ fn works_in_project(workflow: &Connector, project_key: &str) -> bool {
     if crate::boxes::project_key(&workflow.repo).as_deref() == Some(project_key) {
         return true;
     }
-    workflow
-        .trigger
-        .github_repo()
-        .is_some_and(|repo| crate::boxes::project_key(&pinned_core::github::clone_url(repo)).as_deref() == Some(project_key))
+    workflow.effective_triggers().iter().any(|(_, _, watch)| match watch {
+        Watch::GithubIssue { repo, .. } | Watch::GithubPr { repo, .. } => {
+            crate::boxes::project_key(&pinned_core::github::clone_url(repo)).as_deref() == Some(project_key)
+        }
+        _ => false,
+    })
 }
 
 /// Project `project` was taken out of the team: every bot that is on and works in it (its
@@ -816,6 +818,18 @@ mod tests {
             assert!(works_in_project(&gh_pr, "github.com/acme/other"), "workflow.repo still matches too");
             assert!(!works_in_project(&gh_pr, "github.com/acme/unrelated"));
         }
+
+        let node = |id: &str, watch: Watch| Node { id: NodeId(id.into()), name: id.into(), position: [0, 0], group_name: None, kind: NodeKind::Trigger { watch } };
+        let mut second = workflow(json!({ "kind": "linear-label", "label": "Bug" }));
+        second.graph = Some(Graph {
+            nodes: vec![
+                node("linear", Watch::LinearLabel { label: "Bug".into() }),
+                node("issue", Watch::GithubIssue { repo: "acme/app".into(), label: "bug".into() }),
+            ],
+            edges: vec![],
+        });
+        assert!(works_in_project(&second, "github.com/acme/app"), "a second trigger's repo matches too");
+        assert!(!works_in_project(&second, "github.com/acme/other"));
 
         let empty_issue = workflow(json!({ "kind": "github-issue", "repo": "", "label": "" }));
         assert!(!works_in_project(&empty_issue, "github.com/acme/app"));

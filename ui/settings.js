@@ -788,7 +788,6 @@ const posthogProjectOfWatch = (watch) => {
   if (id === null) return undefined;
   return id ? posthogProjects().find((p) => p.project === id) : posthogProjects()[0];
 };
-const posthogProjectOf = (c) => posthogProjectOfWatch(c.trigger);
 const posthogProjectName = (p) => p.project_name || `project ${p.project}`;
 /** The workflows that read a project; one that names none reads the default. */
 const posthogProjectUsers = (project) =>
@@ -1228,7 +1227,7 @@ ${slackBotSelect(c)}
     fields: (c, watch = c.trigger, prefix = "trigger", multi = false) => `${kindHtml(watch, prefix, multi)}${connectForHtml("github-issue")}
       <label>Repository ${input(`${prefix}.repo`, watch.repo ?? "", 'list="github-repos" placeholder="owner/repo" autocomplete="off" spellcheck="false"')}</label>
       <label>Label ${input(`${prefix}.label`, watch.label ?? "", 'placeholder="claude (leave empty for any new issue)" autocomplete="off"')}</label>
-      <p class="hint" data-empty-label-hint${watch.label !== null && !(watch.label ?? "").trim() ? "" : " hidden"}>With no label on a public repository, anyone who opens an issue can start a session.</p>
+      <p class="hint" data-empty-label-hint${startsOnAnyIssue(watch) ? "" : " hidden"}>With no label on a public repository, anyone who opens an issue can start a session.</p>
       <p class="hint">pinned checks GitHub every minute, only for open issues created or labeled after the workflow is saved, and starts each issue once.</p>`,
   },
   "github-pr-trigger": {
@@ -1793,6 +1792,7 @@ const WATCH_STEP = {
 };
 const LINEAR_TRIGGER = new Set(["linear-label", "linear-status", "linear-assigned"]);
 const GITHUB_TRIGGER = new Set(["github-issue", "github-pr"]);
+const startsOnAnyIssue = (watch) => watch?.kind === "github-issue" && watch.label !== null && !(watch.label ?? "").trim();
 
 const graphNodeKind = (node) => node.type ?? node.kind;
 
@@ -2307,7 +2307,7 @@ function sessionFields(c) {
   const watches = connectorWatches(c);
   if (watches.length && watches.every((w) => w?.kind === "observability")) return `${STEPS.agent.fields(c)}
     <h2 class="looks-title">File a Linear ticket</h2>${STEPS.ticket.fields(c)}`;
-  if (GITHUB_TRIGGER.has(c.trigger?.kind)) return `${STEPS.agent.fields(c)}
+  if (watches.length && watches.every((w) => GITHUB_TRIGGER.has(w?.kind))) return `${STEPS.agent.fields(c)}
     <h2 class="looks-title">Proof video</h2>
     ${check("proof", c.proof !== false, "Require a proof video on the pull request")}
     <p class="meta">${esc(STEPS.proof.summary())}. The session does it through its tools; a proof step in the map requires it the same way.</p>`;
@@ -2508,7 +2508,7 @@ function refresh() {
   const repo = document.getElementById("repo");
   if (repo) repo.innerHTML = repoHint(c);
   const emptyLabelHint = settingsPage.querySelector("[data-empty-label-hint]");
-  if (emptyLabelHint) emptyLabelHint.hidden = !(c.trigger.kind === "github-issue" && c.trigger.label !== null && !(c.trigger.label ?? "").trim());
+  if (emptyLabelHint) emptyLabelHint.hidden = !startsOnAnyIssue(graphTriggers(c).find((n) => n.id === view.open)?.watch ?? c.trigger);
 
   const save = document.getElementById("save-connector");
   save.disabled = !!c.id && !changed();
