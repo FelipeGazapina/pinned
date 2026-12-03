@@ -1,6 +1,8 @@
 use std::sync::{Arc, Mutex};
 
-use tauri::Url;
+use tauri::{LogicalPosition, LogicalSize, Url};
+
+use crate::always_on_top::Mode;
 
 pub struct FramePermit(pub Arc<Mutex<Option<Url>>>);
 
@@ -48,13 +50,47 @@ pub fn open_in_panel(window: tauri::WebviewWindow, url: &Url) {
     });
 }
 
-pub fn install_main_window(app: &tauri::AppHandle, frames: Arc<Mutex<Option<Url>>>) -> tauri::Result<tauri::WebviewWindow> {
+/// Where a window sits on the screen, and the size of its page.
+pub struct Spot {
+    position: LogicalPosition<f64>,
+    size: LogicalSize<f64>,
+}
+
+impl Spot {
+    /// None for a window in full screen, whose place and size are the screen's.
+    pub fn of(window: &tauri::WebviewWindow) -> Option<Spot> {
+        if window.is_fullscreen().ok()? {
+            return None;
+        }
+        let scale = window.scale_factor().ok()?;
+        Some(Spot { position: window.outer_position().ok()?.to_logical(scale), size: window.inner_size().ok()?.to_logical(scale) })
+    }
+}
+
+/// Centres the traffic lights in the page's 49 point top bar.
+#[cfg(target_os = "macos")]
+const TRAFFIC_LIGHTS: LogicalPosition<f64> = LogicalPosition { x: 14.0, y: 24.0 };
+
+/// Makes the main window, at `spot` or where the config puts it. The config describes the panel.
+pub fn install_main_window(app: &tauri::AppHandle, frames: Arc<Mutex<Option<Url>>>, mode: Mode, spot: Option<Spot>) -> tauri::Result<tauri::WebviewWindow> {
     let config = app.config().app.windows.iter().find(|window| window.label == "main").cloned().expect("main window");
     let nav_frames = frames.clone();
     let slot = Arc::new(Mutex::new(None));
     let nav_slot = slot.clone();
     let popup_slot = slot.clone();
-    let built = tauri::WebviewWindowBuilder::from_config(app, &config)?
+    let mut builder = tauri::WebviewWindowBuilder::from_config(app, &config)?
+        .initialization_script(format!("window.__PINNED_WINDOW = \"{}\";", mode.name()));
+    if mode == Mode::App {
+        builder = builder.decorations(true).closable(true).always_on_top(false).visible_on_all_workspaces(false).skip_taskbar(false);
+        #[cfg(target_os = "macos")]
+        {
+            builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true).traffic_light_position(TRAFFIC_LIGHTS);
+        }
+    }
+    if let Some(Spot { position, size }) = spot {
+        builder = builder.position(position.x, position.y).inner_size(size.width, size.height);
+    }
+    let built = builder
         .on_navigation(move |url| {
             let mut permit = nav_frames.lock().unwrap();
             if main_window_allows(url, &mut permit) {

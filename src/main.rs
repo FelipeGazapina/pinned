@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod account;
+mod always_on_top;
 mod awake;
 mod background;
 mod browser;
@@ -12,7 +13,9 @@ mod navigation;
 mod perf;
 mod ram;
 
+use always_on_top::{AlwaysOnTop, Mode};
 use background::{Background, Moment};
+use navigation::Spot;
 use pinned_core::machine::{AppWindow, Launch, Machine, SelfUpdate};
 use pinned_core::wire::{Call, MachineEvent, TabId, UpdateStatus};
 use pinned_core::taste::{TasteField, TastePatch, TasteScope, Tastes};
@@ -41,7 +44,14 @@ struct Panel {
     pill_pos: Mutex<Option<tauri::PhysicalPosition<i32>>>,
     update: Mutex<Option<Update>>,
     opacity: AtomicU8,
+    /// How the main window was born, or the last one while the app runs without.
+    mode: Mutex<Mode>,
+    /// Set while a retired window is on its way out and another takes its place.
+    replacement: Mutex<Option<Replacement>>,
 }
+
+/// Where the new window opens; None is where a first launch puts it.
+struct Replacement(Option<Spot>);
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -76,11 +86,47 @@ fn open_main(app: &AppHandle) -> tauri::Result<()> {
         let _ = window.set_focus();
         return Ok(());
     }
-    let window = navigation::install_main_window(app, app.state::<navigation::FramePermit>().0.clone())?;
-    window.set_min_size(Some(EXPANDED_MIN))?;
+    make_main(app, None)
+}
+
+/// Makes the main window the way Always on top asks for now.
+fn make_main(app: &AppHandle, spot: Option<Spot>) -> tauri::Result<()> {
+    let mode = app.state::<AlwaysOnTop>().mode();
+    *app.state::<Panel>().mode.lock().unwrap() = mode;
+    // Before the window, which AppKit lets into full screen only in an app the Dock shows.
     #[cfg(target_os = "macos")]
-    pin_above_fullscreen(&window)?;
+    app.set_activation_policy(match mode {
+        Mode::App => tauri::ActivationPolicy::Regular,
+        Mode::Panel => tauri::ActivationPolicy::Accessory,
+    })?;
+    let window = navigation::install_main_window(app, app.state::<navigation::FramePermit>().0.clone(), mode, spot)?;
+    window.set_min_size(Some(EXPANDED_MIN))?;
+    match mode {
+        // The panel it may replace took the keyboard without making the app the active one.
+        Mode::App => window.set_focus()?,
+        Mode::Panel => {
+            #[cfg(target_os = "macos")]
+            pin_above_fullscreen(&window)?;
+        }
+    }
     Ok(())
+}
+
+/// Whether the main window is the panel, which floats over every other window.
+fn floats(app: &AppHandle) -> bool {
+    *app.state::<Panel>().mode.lock().unwrap() == Mode::Panel
+}
+
+/// Retires a main window that was not born the way Always on top asks for now. Its label is taken
+/// until it is gone, so `run` makes the new one when the system says so.
+fn replace_main(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else { return };
+    let panel = app.state::<Panel>();
+    if *panel.mode.lock().unwrap() == app.state::<AlwaysOnTop>().mode() {
+        return;
+    }
+    *panel.replacement.lock().unwrap() = Some(Replacement(Spot::of(&window)));
+    retire_main(app);
 }
 
 /// Destroys the main window and everything that lives only for it, so its webview's memory goes:
@@ -135,21 +181,17 @@ fn get_background(machine: State<Arc<Machine>>) -> Option<bool> {
     machine.background()
 }
 
-/// Shows or hides the app in the Dock and the Cmd-Tab switcher (macOS), or in the taskbar (Linux).
-/// The window is an always-on-top panel with no Dock presence by default; when Always on top is
-/// off the app becomes a regular app so a buried window can be brought back from the Dock.
 #[tauri::command]
-fn set_dock_shown(app: AppHandle, shown: bool) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    app.set_activation_policy(if shown { tauri::ActivationPolicy::Regular } else { tauri::ActivationPolicy::Accessory })
-        .map_err(|e| e.to_string())?;
-    // The window starts out of the taskbar, so a buried one would have no way back there.
-    #[cfg(target_os = "linux")]
-    if let Some(window) = app.get_webview_window("main") {
-        window.set_skip_taskbar(!shown).map_err(|e| e.to_string())?;
-    }
-    #[cfg(windows)]
-    let _ = (app, shown);
+fn get_always_on_top(setting: State<AlwaysOnTop>) -> always_on_top::Choice {
+    setting.choice()
+}
+
+/// Saves the choice, then replaces a window that was not born that way. The page that asks goes
+/// with its window, so it may never read the answer.
+#[tauri::command]
+fn set_always_on_top(app: AppHandle, on: bool) -> Result<(), String> {
+    app.state::<AlwaysOnTop>().save(on)?;
+    replace_main(&app);
     Ok(())
 }
 
@@ -209,6 +251,10 @@ fn restore_tabs(machine: State<Arc<Machine>>) -> Vec<TabId> {
 
 #[tauri::command]
 fn set_view(window: Window, panel: State<Panel>, view: View) -> Result<(), String> {
+    // Only the panel shrinks to a pill and grows back; a normal window keeps the size the user gave it.
+    if !floats(window.app_handle()) {
+        return Ok(());
+    }
     let scale = window.scale_factor().map_err(|e| e.to_string())?;
     let current = window.inner_size().map_err(|e| e.to_string())?.to_logical(scale);
     let (leaving, entering, min) = match view {
@@ -566,7 +612,8 @@ fn main() {
     let builder = builder.plugin(tauri_nspanel::init());
     #[cfg(not(target_os = "macos"))]
     let builder = builder.plugin(tauri_plugin_notification::init());
-    builder
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut app = builder
         .invoke_handler(tauri::generate_handler![
             machine_call,
             machine_call_slow,
@@ -577,7 +624,8 @@ fn main() {
             set_view,
             focus_panel,
             close_tab,
-            set_dock_shown,
+            get_always_on_top,
+            set_always_on_top,
             awake::get_keep_awake,
             awake::set_keep_awake,
             get_background,
@@ -632,7 +680,6 @@ fn main() {
             let updater = handle.clone();
             let machine = Machine::new(launch, config.clone(), from_arg, move |event: MachineEvent| drop(handle.emit("machine", event)));
             machine.set_installer(Arc::new(DesktopUpdate { app: updater }));
-            app.manage(Background::load(config.clone()));
             // macOS and Linux (through the single-instance plugin) bring the window back when the
             // app is opened again. On Windows a second launch is a second process, which would come
             // up with no window too and take over the same sessions and the same hub link, so the
@@ -647,6 +694,8 @@ fn main() {
                 pill_pos: Mutex::new(None),
                 update: Mutex::new(None),
                 opacity: AtomicU8::new(saved_opacity(config.clone())),
+                mode: Mutex::new(app.state::<AlwaysOnTop>().mode()),
+                replacement: Mutex::new(None),
             });
             app.manage(awake::Awake::load(config.clone()));
             app.manage(reminders::Reminders::load(config));
@@ -656,8 +705,6 @@ fn main() {
             app.manage(account::Account::start(app.handle(), app.path().app_config_dir()?, machine.clone(), exe.display().to_string()));
             app.manage(std::sync::Arc::new(dictation::Dictation::new(app.handle().clone())));
             fn_key::watch(app.handle());
-            #[cfg(target_os = "macos")]
-            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             add_tray_or_go_without(app)?;
             let handle = app.handle().clone();
             machine.listen(move |message| match message {
@@ -711,32 +758,50 @@ fn main() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("tauri build failed")
-        .run(|app, event| {
-            // Reopen only exists on macOS; other targets must not name it.
-            #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { .. } = event {
-                settle(app, Moment::Reopen);
+        .expect("tauri build failed");
+    let config = app.path().app_config_dir().ok();
+    app.manage(AlwaysOnTop::load(config.clone()));
+    app.manage(Background::load(config));
+    // tao gives the app its place in the Dock as it finishes launching, before `setup` runs.
+    #[cfg(target_os = "macos")]
+    if app.state::<AlwaysOnTop>().mode() == Mode::Panel || app.state::<Background>().is_on() {
+        app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+    }
+    app.run(|app, event| {
+        // Reopen only exists on macOS; other targets must not name it.
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { .. } = event {
+            settle(app, Moment::Reopen);
+        }
+        if let tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::CloseRequested { api, .. }, .. } = &event {
+            if label == "main" {
+                api.prevent_close();
+                settle(app, Moment::Settle);
             }
-            if let tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::CloseRequested { api, .. }, .. } = &event {
-                if label == "main" {
-                    api.prevent_close();
-                    settle(app, Moment::Settle);
+        }
+        if let tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } = &event {
+            if label == "main" {
+                let replacement = app.state::<Panel>().replacement.lock().unwrap().take();
+                if let Some(Replacement(spot)) = replacement {
+                    if let Err(e) = make_main(app, spot) {
+                        eprintln!("pinned: could not replace the window: {e}");
+                    }
                 }
             }
-            // No code: the last window went, which only happens when the app retires its own to
-            // run in the background. Quitting asks with a code.
-            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = &event {
-                api.prevent_exit();
-                return;
-            }
-            if let tauri::RunEvent::ExitRequested { .. } = event {
-                app.state::<Arc<Machine>>().quit();
-            }
-            if let tauri::RunEvent::Exit = event {
-                let _ = std::fs::remove_file(&app.state::<Arc<Machine>>().launch().sock);
-            }
-        });
+        }
+        // No code: the last window went, which only happens when the app retires its own, to
+        // run in the background or to make another. Quitting asks with a code.
+        if let tauri::RunEvent::ExitRequested { code: None, api, .. } = &event {
+            api.prevent_exit();
+            return;
+        }
+        if let tauri::RunEvent::ExitRequested { .. } = event {
+            app.state::<Arc<Machine>>().quit();
+        }
+        if let tauri::RunEvent::Exit = event {
+            let _ = std::fs::remove_file(&app.state::<Arc<Machine>>().launch().sock);
+        }
+    });
 }
 
 #[cfg(target_os = "macos")]
@@ -751,14 +816,18 @@ tauri_nspanel::tauri_panel! {
 
 // An open panel, such as the one a file input shows, opens at the modal panel level, below the
 // status level the panel floats at, so it would open under the panel and out of reach. One
-// observer serves every window the app makes again after running in the background.
+// observer serves every window the app makes, and leaves the dialogs of a normal one alone.
 #[cfg(target_os = "macos")]
-fn raise_open_panels() {
+fn raise_open_panels(app: &AppHandle) {
     use objc2_app_kit::{NSSavePanel, NSStatusWindowLevel, NSWindowDidBecomeKeyNotification};
     use objc2_foundation::{NSNotification, NSNotificationCenter};
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let raise = block2::RcBlock::new(|note: std::ptr::NonNull<NSNotification>| {
+        let app = app.clone();
+        let raise = block2::RcBlock::new(move |note: std::ptr::NonNull<NSNotification>| {
+            if !floats(&app) {
+                return;
+            }
             if let Some(panel) = unsafe { note.as_ref() }.object().and_then(|o| o.downcast::<NSSavePanel>().ok()) {
                 panel.setLevel(NSStatusWindowLevel + 1);
             }
@@ -777,7 +846,7 @@ fn pin_above_fullscreen(window: &WebviewWindow) -> tauri::Result<()> {
     use tauri_nspanel::{CollectionBehavior, PanelLevel, StyleMask, WebviewWindowExt};
     let panel = window.to_panel::<PinnedPanel>()?;
     panel.set_level(PanelLevel::Status.value());
-    raise_open_panels();
+    raise_open_panels(window.app_handle());
     panel
         .add_style_mask(StyleMask::empty().nonactivating_panel().value())
         .expect("nonactivating style mask rejected");

@@ -294,7 +294,7 @@ pub fn browser_do(app: AppHandle, id: String, action: Action) -> Result<(), Stri
         Action::Reload => webview.reload(),
         Action::Zoom { factor } => webview.set_zoom(factor.clamp(0.25, 5.0)),
         // Docked, the inspector would take the page's own small frame, so it gets a window, and one
-        // above the app's, which floats over every other window.
+        // above the panel, which floats over every other window.
         Action::Devtools => {
             if webview.is_devtools_open() {
                 webview.close_devtools();
@@ -305,7 +305,12 @@ pub fn browser_do(app: AppHandle, id: String, action: Action) -> Result<(), Stri
                     std::thread::sleep(Duration::from_millis(300));
                     let _ = page.with_webview(|pw| native::detach_inspector(&pw));
                     std::thread::sleep(Duration::from_millis(300));
-                    let _ = app.run_on_main_thread(native::raise_inspectors);
+                    let floating = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        if crate::floats(&floating) {
+                            native::raise_inspectors();
+                        }
+                    });
                 });
             }
             Ok(())
