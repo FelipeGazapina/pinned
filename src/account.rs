@@ -429,7 +429,7 @@ mod tests {
         let exe = home.join("pinned").display().to_string();
         let connectors = Connectors::new(FileStorage::new(copy.clone()), exe.clone());
         let saved = connectors.save_connector(workflow("one")).unwrap();
-        let (items, _, _) = connectors.copy_parts();
+        let (items, _, _) = connectors.copy_parts().unwrap();
         std::fs::write(copy.join("standby.json"), serde_json::to_vec_pretty(&json!({ "copy": { "tag": "base", "at": 1 }, "base": items })).unwrap()).unwrap();
         let mut again = saved;
         again.instructions = "two".into();

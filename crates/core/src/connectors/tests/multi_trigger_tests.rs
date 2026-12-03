@@ -3158,3 +3158,419 @@ fn cr_3_mid_scan_watch_change_rejects_stale_hit() {
     assert!(routed.pending.is_empty(), "hit from old #qa watch must be rejected after watch changed to #ops");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn r3_two_mentions_in_one_thread_in_one_check_open_one_session() {
+    let _api = slack::lock_api();
+    let _restore = RestoreApis;
+    let fake = Arc::new(Mutex::new(MultiFake::default()));
+    let root = serve_multi(fake.clone());
+    linear::set_api(Some(format!("{root}graphql")));
+    slack::set_api_root(Some(root));
+
+    let graph = Graph {
+        nodes: vec![
+            node("t_slk", "QA", NodeKind::Trigger { watch: Watch::SlackMention { channel: "#qa".into() } }),
+            node("t_lin", "Bug", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("talk", "Talk", NodeKind::Talk { prompt: "Handle {{trigger.text}}".into() }),
+        ],
+        edges: vec![edge("t_slk", "out", "talk"), edge("t_lin", "out", "talk")],
+    };
+    let dir = temp_dir("r3-two-mentions");
+    let wf = build_connector("w1", graph, ago(20));
+    let connectors = setup_connectors(dir.clone(), vec![wf], "r3m");
+
+    let ts_root = slack_ts(ago(5));
+    let ts_reply = slack_ts(ago(4));
+    let root_msg = json!({ "ts": ts_root, "thread_ts": ts_root, "user": "U1", "text": "<@UBOT> fix X", "reply_count": 1, "latest_reply": ts_reply });
+    let reply_msg = json!({ "ts": ts_reply, "thread_ts": ts_root, "user": "U1", "text": "<@UBOT> also Y" });
+    {
+        let mut f = fake.lock().unwrap();
+        f.slack_history = vec![root_msg.clone()];
+        f.slack_replies.insert(ts_root.clone(), vec![root_msg, reply_msg]);
+    }
+
+    let (opened1, err1) = run_check(&connectors);
+    assert_eq!(err1, None);
+    assert_eq!(opened1.len(), 1, "two mentions in one thread in one check open exactly one session");
+    assert!(
+        connectors.store.lock().unwrap().connectors[0].pending_starts.is_empty(),
+        "second mention in same thread must not remain queued in pending_starts"
+    );
+
+    for run in connectors.runs.lock().unwrap().iter_mut() {
+        run.status = Status::Done;
+    }
+    let (opened2, err2) = run_check(&connectors);
+    assert_eq!(err2, None);
+    assert_eq!(opened2.len(), 0, "finishing the first run must not open a second session for the same check's second mention");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn r3_two_labels_and_status_plus_label_on_one_issue_in_one_check_open_one_session() {
+    let _api = slack::lock_api();
+    let _restore = RestoreApis;
+    let fake = Arc::new(Mutex::new(MultiFake::default()));
+    let root = serve_multi(fake.clone());
+    linear::set_api(Some(format!("{root}graphql")));
+
+    let g_labels = Graph {
+        nodes: vec![
+            node("t_bug", "Bug", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("t_urg", "Urgent", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Urgent".into() } }),
+            node("talk", "Talk", NodeKind::Talk { prompt: "Handle {{trigger.identifier}}".into() }),
+        ],
+        edges: vec![edge("t_bug", "out", "talk"), edge("t_urg", "out", "talk")],
+    };
+    let dir1 = temp_dir("r3-two-labels");
+    let connectors1 = setup_connectors(dir1.clone(), vec![build_connector("w1", g_labels, ago(20))], "r3l");
+    let t_at = ago(5);
+    fake.lock().unwrap().linear_labeled = vec![linear_issue_json(
+        "i-lbl",
+        "ENG-101",
+        "Todo",
+        None,
+        &["Bug", "Urgent"],
+        t_at,
+        ago(60),
+        vec![label_entry("hl-1", t_at, "Bug"), label_entry("hl-2", t_at, "Urgent")],
+    )];
+    let (opened1, err1) = run_check(&connectors1);
+    assert_eq!(err1, None);
+    assert_eq!(opened1.len(), 1, "two labels added in one check open one session");
+    for run in connectors1.runs.lock().unwrap().iter_mut() {
+        run.status = Status::Done;
+    }
+    let (opened1b, err1b) = run_check(&connectors1);
+    assert_eq!(err1b, None);
+    assert_eq!(opened1b.len(), 0, "no second session opens after first finishes for same-check dual labels");
+
+    let g_status_label = Graph {
+        nodes: vec![
+            node(
+                "t_st",
+                "Review",
+                NodeKind::Trigger {
+                    watch: Watch::LinearStatus {
+                        from: String::new(),
+                        to: "Ready to Review".into(),
+                        scope: LinearScope::default(),
+                        by: By::Anyone,
+                    },
+                },
+            ),
+            node("t_lbl", "Bug", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("talk", "Talk", NodeKind::Talk { prompt: "Handle {{trigger.identifier}}".into() }),
+        ],
+        edges: vec![edge("t_st", "out", "talk"), edge("t_lbl", "out", "talk")],
+    };
+    let dir2 = temp_dir("r3-status-plus-label");
+    let connectors2 = setup_connectors(dir2.clone(), vec![build_connector("w2", g_status_label, ago(20))], "r3sl");
+    let issue_sl = linear_issue_json(
+        "i-sl",
+        "ENG-102",
+        "Ready to Review",
+        None,
+        &["Bug"],
+        t_at,
+        ago(60),
+        vec![status_entry("hs-sl", t_at, "Todo", "Ready to Review"), label_entry("hl-sl", t_at, "Bug")],
+    );
+    {
+        let mut f = fake.lock().unwrap();
+        f.linear_issues = vec![issue_sl.clone()];
+        f.linear_labeled = vec![issue_sl];
+    }
+    let (opened2, err2) = run_check(&connectors2);
+    assert_eq!(err2, None);
+    assert_eq!(opened2.len(), 1, "status change plus label in one check into same step open one session");
+    for run in connectors2.runs.lock().unwrap().iter_mut() {
+        run.status = Status::Done;
+    }
+    let (opened2b, err2b) = run_check(&connectors2);
+    assert_eq!(err2b, None);
+    assert_eq!(opened2b.len(), 0, "no second session opens after first finishes for same-check status plus label");
+
+    let _ = std::fs::remove_dir_all(dir1);
+    let _ = std::fs::remove_dir_all(dir2);
+}
+
+#[test]
+fn r3_status_then_label_and_label_then_status_on_separate_branches_both_run_once() {
+    let _api = slack::lock_api();
+    let _restore = RestoreApis;
+    let fake = Arc::new(Mutex::new(MultiFake::default()));
+    let root = serve_multi(fake.clone());
+    linear::set_api(Some(format!("{root}graphql")));
+
+    let make_graph = || Graph {
+        nodes: vec![
+            node(
+                "t_st",
+                "Review",
+                NodeKind::Trigger {
+                    watch: Watch::LinearStatus {
+                        from: String::new(),
+                        to: "Ready to Review".into(),
+                        scope: LinearScope::default(),
+                        by: By::Anyone,
+                    },
+                },
+            ),
+            node("t_lbl", "Escalate", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Escalate".into() } }),
+            node("b_review", "Review branch", NodeKind::Talk { prompt: "branch-review {{trigger.identifier}}".into() }),
+            node("b_esc", "Escalate branch", NodeKind::Talk { prompt: "branch-escalate {{trigger.identifier}}".into() }),
+        ],
+        edges: vec![edge("t_st", "out", "b_review"), edge("t_lbl", "out", "b_esc")],
+    };
+
+    let dir_a = temp_dir("r3-status-then-label");
+    let connectors_a = setup_connectors(dir_a.clone(), vec![build_connector("wa", make_graph(), ago(30))], "r3a");
+    let t1 = ago(10);
+    fake.lock().unwrap().linear_issues = vec![linear_issue_json(
+        "i-ord-a",
+        "ENG-201",
+        "Ready to Review",
+        None,
+        &[],
+        t1,
+        ago(60),
+        vec![status_entry("hs-a", t1, "Todo", "Ready to Review")],
+    )];
+    let (runs_a1, err_a1) = run_check(&connectors_a);
+    assert_eq!(err_a1, None);
+    assert_eq!(runs_a1.len(), 1);
+    assert!(runs_a1[0].args.last().unwrap().contains("branch-review"));
+    for run in connectors_a.runs.lock().unwrap().iter_mut() {
+        run.status = Status::Done;
+    }
+    connectors_a.store.lock().unwrap().connectors[0].claim("i-ord-a".into());
+    let t2 = recent(15);
+    {
+        let mut f = fake.lock().unwrap();
+        f.linear_issues.clear();
+        f.linear_labeled = vec![linear_issue_json(
+            "i-ord-a",
+            "ENG-201",
+            "Ready to Review",
+            None,
+            &["Escalate"],
+            t2,
+            ago(60),
+            vec![label_entry("hl-a", t2, "Escalate")],
+        )];
+    }
+    let (runs_a2, err_a2) = run_check(&connectors_a);
+    assert_eq!(err_a2, None);
+    assert_eq!(runs_a2.len(), 1, "label added after status run finished must run the escalate branch");
+    assert!(runs_a2[0].args.last().unwrap().contains("branch-escalate"));
+
+    let dir_b = temp_dir("r3-label-then-status");
+    let connectors_b = setup_connectors(dir_b.clone(), vec![build_connector("wb", make_graph(), ago(30))], "r3b");
+    {
+        let mut f = fake.lock().unwrap();
+        f.linear_issues.clear();
+        f.linear_labeled = vec![linear_issue_json(
+            "i-ord-b",
+            "ENG-202",
+            "Todo",
+            None,
+            &["Escalate"],
+            t1,
+            ago(60),
+            vec![label_entry("hl-b", t1, "Escalate")],
+        )];
+    }
+    let (runs_b1, err_b1) = run_check(&connectors_b);
+    assert_eq!(err_b1, None);
+    assert_eq!(runs_b1.len(), 1);
+    assert!(runs_b1[0].args.last().unwrap().contains("branch-escalate"));
+    for run in connectors_b.runs.lock().unwrap().iter_mut() {
+        run.status = Status::Done;
+    }
+    {
+        let mut f = fake.lock().unwrap();
+        f.linear_labeled.clear();
+        f.linear_issues = vec![linear_issue_json(
+            "i-ord-b",
+            "ENG-202",
+            "Ready to Review",
+            None,
+            &["Escalate"],
+            t2,
+            ago(60),
+            vec![status_entry("hs-b", t2, "Todo", "Ready to Review")],
+        )];
+    }
+    let (runs_b2, err_b2) = run_check(&connectors_b);
+    assert_eq!(err_b2, None);
+    assert_eq!(runs_b2.len(), 1, "status change after label run finished must run the review branch");
+    assert!(runs_b2[0].args.last().unwrap().contains("branch-review"));
+
+    let _ = std::fs::remove_dir_all(dir_a);
+    let _ = std::fs::remove_dir_all(dir_b);
+}
+
+#[test]
+fn r3_trigger_feeding_direct_step_and_join_completes_join_when_label_arrives_after_direct_run() {
+    let _api = slack::lock_api();
+    let _restore = RestoreApis;
+    let fake = Arc::new(Mutex::new(MultiFake::default()));
+    let root = serve_multi(fake.clone());
+    linear::set_api(Some(format!("{root}graphql")));
+
+    let graph = Graph {
+        nodes: vec![
+            node(
+                "t_st",
+                "Review",
+                NodeKind::Trigger {
+                    watch: Watch::LinearStatus {
+                        from: String::new(),
+                        to: "Ready to Review".into(),
+                        scope: LinearScope::default(),
+                        by: By::Anyone,
+                    },
+                },
+            ),
+            node("t_lbl", "Bug", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("j1", "Wait", NodeKind::Join(Join::default())),
+            node("direct_talk", "Direct", NodeKind::Talk { prompt: "direct-step {{trigger.identifier}}".into() }),
+            node("join_talk", "Joined", NodeKind::Talk { prompt: "joined-step {{trigger.identifier}}".into() }),
+        ],
+        edges: vec![
+            edge("t_st", "out", "direct_talk"),
+            edge("t_st", "out", "j1"),
+            edge("t_lbl", "out", "j1"),
+            edge("j1", "out", "join_talk"),
+        ],
+    };
+    let dir = temp_dir("r3-direct-then-join-label");
+    let connectors = setup_connectors(dir.clone(), vec![build_connector("w1", graph, ago(30))], "r3dj");
+
+    let t1 = ago(10);
+    fake.lock().unwrap().linear_issues = vec![linear_issue_json(
+        "i-dj",
+        "ENG-210",
+        "Ready to Review",
+        None,
+        &[],
+        t1,
+        ago(60),
+        vec![status_entry("hs-dj", t1, "Todo", "Ready to Review")],
+    )];
+    let (runs1, err1) = run_check(&connectors);
+    assert_eq!(err1, None);
+    assert_eq!(runs1.len(), 1);
+    assert!(runs1[0].args.last().unwrap().contains("direct-step"));
+    for run in connectors.runs.lock().unwrap().iter_mut() {
+        run.status = Status::Done;
+    }
+    connectors.store.lock().unwrap().connectors[0].claim("i-dj".into());
+
+    let t2 = recent(15);
+    {
+        let mut f = fake.lock().unwrap();
+        f.linear_issues.clear();
+        f.linear_labeled = vec![linear_issue_json(
+            "i-dj",
+            "ENG-210",
+            "Ready to Review",
+            None,
+            &["Bug"],
+            t2,
+            ago(60),
+            vec![status_entry("hs-dj", t1, "Todo", "Ready to Review"), label_entry("hl-dj", t2, "Bug")],
+        )];
+    }
+    let (runs2, err2) = run_check(&connectors);
+    assert_eq!(err2, None);
+    assert_eq!(runs2.len(), 1, "Join must complete when label arrives after direct run already handled the issue");
+    assert!(runs2[0].args.last().unwrap().contains("joined-step"));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn r3_120_hits_in_one_check_queue_and_start_all_120() {
+    let _api = slack::lock_api();
+    let _restore = RestoreApis;
+    let fake = Arc::new(Mutex::new(MultiFake::default()));
+    let root = serve_multi(fake.clone());
+    linear::set_api(Some(format!("{root}graphql")));
+
+    let graph = Graph {
+        nodes: vec![
+            node("t_bug", "Bug", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("t_urg", "Urgent", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Urgent".into() } }),
+            node("talk", "Talk", NodeKind::Talk { prompt: "Handle {{trigger.identifier}}".into() }),
+        ],
+        edges: vec![edge("t_bug", "out", "talk"), edge("t_urg", "out", "talk")],
+    };
+    let dir = temp_dir("r3-120-hits");
+    let connectors = setup_connectors(dir.clone(), vec![build_connector("w120", graph, ago(30))], "r3120");
+    let t_at = ago(5);
+    fake.lock().unwrap().linear_labeled = (1..=120)
+        .map(|n| {
+            linear_issue_json(
+                &format!("i-{n}"),
+                &format!("ENG-{n}"),
+                "Todo",
+                None,
+                &["Bug"],
+                t_at,
+                ago(60),
+                vec![label_entry(&format!("hl-{n}"), t_at, "Bug")],
+            )
+        })
+        .collect();
+
+    let (opened, err) = run_check(&connectors);
+    assert_eq!(err, None);
+    assert_eq!(opened.len(), 120, "all 120 matched issues in one check must queue and start with zero eviction");
+    assert!(connectors.store.lock().unwrap().connectors[0].pending_starts.is_empty());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn r3_stored_linear_workflow_with_page_step_can_be_turned_off() {
+    let dir = temp_dir("r3-legacy-linear-page");
+    let legacy_graph = Graph {
+        nodes: vec![
+            node("t1", "Bug", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("p1", "Page team", NodeKind::Page { group: "oncall".into() }),
+            node("talk", "Talk", NodeKind::Talk { prompt: String::new() }),
+        ],
+        edges: vec![edge("t1", "out", "p1"), edge("p1", "out", "talk")],
+    };
+    let stored = Connector {
+        id: "wf-legacy-page".into(),
+        name: "Legacy Linear Page".into(),
+        enabled: true,
+        trigger: Trigger::LinearLabel { label: "Bug".into() },
+        graph: Some(legacy_graph.clone()),
+        ..linear_connector()
+    };
+    let connectors = setup_connectors(dir.clone(), vec![stored.clone()], "r3lp");
+
+    let mut turning_off = stored;
+    turning_off.enabled = false;
+    let saved = connectors.save_connector(turning_off).expect("stored Linear workflow with Page step can be turned off");
+    assert!(!saved.enabled);
+
+    let brand_new = Connector {
+        id: String::new(),
+        name: "New Linear Page".into(),
+        enabled: true,
+        trigger: Trigger::LinearLabel { label: "Bug".into() },
+        graph: Some(legacy_graph),
+        ..linear_connector()
+    };
+    let refused = connectors.save_connector(brand_new);
+    assert!(refused.is_err(), "brand new Linear workflow with Page step is still refused");
+
+    let _ = std::fs::remove_dir_all(dir);
+}

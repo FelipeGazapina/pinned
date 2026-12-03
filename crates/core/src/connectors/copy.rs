@@ -1,7 +1,7 @@
 //! A connectors store as a copy's items, progress and fixed part, and the store those make again.
 
 use super::{
-    join_signature, mcp_key, named_claude_key, slack_bot_key, BoxAccess, BoxAsk, BoxGrant, ChangeCounts, Connector, Connectors, GITHUB_KEY, LINEAR_KEY, MAX_PENDING_STARTS, RepoInsight, SLACK_KEY,
+    join_signature, mcp_key, named_claude_key, slack_bot_key, BoxAccess, BoxAsk, BoxGrant, ChangeCounts, Connector, Connectors, GITHUB_KEY, LINEAR_KEY, RepoInsight, SLACK_KEY,
     Storage, UPSTASH_KEY, VERCEL_KEY,
 };
 use crate::account_copy::{Author, Changes, Copy, Edit, Fire, Item, Note, Progress, Recorded, Version, WorkflowProgress};
@@ -485,12 +485,7 @@ fn apply_items(store: &mut super::Store, existing: Option<&super::Store>, items:
                     })
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
-                let mut pending = part.pending_starts.clone();
-                if pending.len() > MAX_PENDING_STARTS {
-                    let drop_n = pending.len() - MAX_PENDING_STARTS;
-                    pending.drain(0..drop_n);
-                }
-                connector.pending_starts = pending;
+                connector.pending_starts = part.pending_starts.clone();
                 let mut handled: Vec<String> = part.handled.iter().cloned().collect();
                 handled.sort();
                 connector.handled = handled;

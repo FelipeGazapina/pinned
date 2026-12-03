@@ -590,7 +590,27 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
-pub(super) const MAX_PENDING_STARTS: usize = 100;
+/// Canonical sorted key of direct (non-Join) target node ids reached from a trigger `entry`.
+/// Returns `None` for `NodeKind::Join` entries, whose starts keep one key per event.
+fn direct_targets_key(graph: &Graph, entry: &crate::graph::NodeId) -> Option<String> {
+    let node = graph.node(entry)?;
+    if !matches!(node.kind, NodeKind::Trigger { .. }) {
+        return None;
+    }
+    let out = crate::graph::PortId(crate::graph::PortId::OUT.into());
+    let mut targets: Vec<&str> = graph
+        .next(entry, &out)
+        .into_iter()
+        .filter(|tid| graph.node(tid).is_some_and(|n| !matches!(n.kind, NodeKind::Join(_))))
+        .map(|tid| tid.0.as_str())
+        .collect();
+    if targets.is_empty() {
+        return None;
+    }
+    targets.sort_unstable();
+    targets.dedup();
+    Some(targets.join(","))
+}
 
 fn on() -> bool {
     true
@@ -1071,11 +1091,17 @@ impl Connector {
         if self.pending_starts.iter().any(|p| p.id == item.id) {
             return false;
         }
-        self.pending_starts.push(item);
-        if self.pending_starts.len() > MAX_PENDING_STARTS {
-            let drop_n = self.pending_starts.len() - MAX_PENDING_STARTS;
-            self.pending_starts.drain(0..drop_n);
+        let graph = run_graph(self);
+        if let Some(targets) = direct_targets_key(&graph, &item.entry) {
+            if self
+                .pending_starts
+                .iter()
+                .any(|p| p.subject == item.subject && direct_targets_key(&graph, &p.entry).as_deref() == Some(targets.as_str()))
+            {
+                return false;
+            }
         }
+        self.pending_starts.push(item);
         true
     }
 
@@ -4191,16 +4217,16 @@ impl Connectors {
     }
 
     async fn drain_pending_starts(&self, now: DateTime<Utc>, admits: Option<fn(&Connector) -> bool>, errors: &mut Vec<String>) {
-        let queued: Vec<(String, bool, Vec<PendingStart>)> = {
+        let queued: Vec<(String, bool, Graph, Vec<PendingStart>)> = {
             let store = self.store.lock().unwrap();
             store
                 .connectors
                 .iter()
                 .filter(|c| !c.pending_starts.is_empty() && admits.map_or(true, |admit| admit(c)))
-                .map(|c| (c.id.clone(), c.enabled, c.pending_starts.clone()))
+                .map(|c| (c.id.clone(), c.enabled, run_graph(c), c.pending_starts.clone()))
                 .collect()
         };
-        for (wf_id, enabled, items) in queued {
+        for (wf_id, enabled, graph, items) in queued {
             if !enabled {
                 let mut store = self.store.lock().unwrap();
                 if let Some(c) = store.connectors.iter_mut().find(|c| c.id == wf_id) {
@@ -4212,7 +4238,34 @@ impl Connectors {
                 continue;
             }
             for item in items {
-                if run_open(&self.runs.lock().unwrap(), &wf_id, &item.subject) {
+                let item_targets = direct_targets_key(&graph, &item.entry);
+                let (already_ran_same_direct, subject_busy) = {
+                    let runs = self.runs.lock().unwrap();
+                    let queued_at = DateTime::parse_from_rfc3339(&item.queued_at).ok();
+                    let same_direct = item_targets.as_deref().is_some_and(|targets| {
+                        runs.iter().any(|r| {
+                            if r.connector != wf_id || r.subject != item.subject {
+                                return false;
+                            }
+                            let Some(first) = r.log.first() else { return false };
+                            if direct_targets_key(&graph, &first.node).as_deref() != Some(targets) {
+                                return false;
+                            }
+                            let live = matches!(r.status, Status::Running | Status::Waiting);
+                            let since_queued = match (DateTime::parse_from_rfc3339(&first.at).ok(), queued_at) {
+                                (Some(started), Some(queued)) => started >= queued,
+                                _ => false,
+                            };
+                            live || since_queued
+                        })
+                    });
+                    (same_direct, run_open(&runs, &wf_id, &item.subject))
+                };
+                if already_ran_same_direct {
+                    self.remove_pending_start(&wf_id, &item.id, errors);
+                    continue;
+                }
+                if subject_busy {
                     continue;
                 }
                 let input: TriggerInput = match serde_json::from_value(item.input.clone()) {
@@ -4963,6 +5016,7 @@ impl Connectors {
     ) -> RoutedHits {
         let mut out_hits = RoutedHits::default();
         let mut seen_this_poll: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut direct_targets_this_poll: BTreeSet<(String, String, String)> = BTreeSet::new();
         let mut linear_joined_this_poll: BTreeSet<(String, String, String)> = BTreeSet::new();
         let mut pending_guard: Vec<(String, String, DateTime<Utc>)> = vec![];
         let mut issue_snapshots: HashMap<String, linear::IssueSnapshot> = HashMap::new();
@@ -4987,13 +5041,10 @@ impl Connectors {
                     }
                 }
                 let seen_key = format!("seen:{}:{}", hit.trigger_id.0, hit.event_key);
-                let already_handled_raw = match &hit.input {
-                    TriggerInput::Issue { .. } if !hit.is_linear_change => c.handled.contains(&raw_key),
-                    TriggerInput::Observed { .. } => c.handled.contains(&raw_key),
-                    TriggerInput::Slack { request: None, .. } => c.handled.contains(&raw_key),
-                    _ => false,
-                };
-                if !hit.is_linear_change && (c.handled.contains(&seen_key) || already_handled_raw) {
+                let seen_migrated = format!("seen:{}:{raw_key}", hit.trigger_id.0);
+                if !hit.is_linear_change
+                    && (c.handled.contains(&seen_key) || (matches!(hit.watch, Watch::LinearLabel { .. }) && c.handled.contains(&seen_migrated)))
+                {
                     continue;
                 }
                 let other_owns_issue = match &hit.subject {
@@ -5014,9 +5065,11 @@ impl Connectors {
             let mut had_storage_error = false;
             let trig_pair = (hit.workflow_id.clone(), hit.trigger_id.0.clone());
 
-            let has_direct = outgoing.iter().any(|target_id| graph.node(target_id).is_some_and(|n| !matches!(n.kind, NodeKind::Join(_))));
-            if has_direct {
+            let direct_targets = direct_targets_key(&graph, &hit.trigger_id);
+            if let Some(targets_key) = direct_targets {
                 let subj_key = subject_key(&hit.subject);
+                let direct_dedup = (hit.workflow_id.clone(), subj_key.clone(), targets_key);
+                let already_queued_this_poll = direct_targets_this_poll.contains(&direct_dedup);
                 if hit.is_linear_change {
                     if let (Some(change), Some(change_at)) = (&hit.change, hit.change_at) {
                         let direct_key = format!("{}:{}", hit.event_key, hit.trigger_id.0);
@@ -5024,7 +5077,9 @@ impl Connectors {
                         match self.claim_change(&hit.workflow_id, &direct_key, change_at) {
                             Ok(true) => match refused {
                                 Some(refusal) => self.refuse(&hit.workflow_id, &direct_key, &change.issue_id, refusal, now),
+                                None if already_queued_this_poll => {}
                                 None => {
+                                    direct_targets_this_poll.insert(direct_dedup);
                                     out_hits.won_claims.push((hit.workflow_id.clone(), direct_key.clone()));
                                     pending_guard.push((hit.workflow_id.clone(), change.issue_id.clone(), change_at));
                                     if let Ok(input_val) = serde_json::to_value(&hit.input) {
@@ -5055,13 +5110,11 @@ impl Connectors {
                             }
                         }
                     }
-                } else if !other_owns_issue && !other_handles_subject {
+                } else if !already_queued_this_poll && !other_owns_issue && !other_handles_subject {
+                    direct_targets_this_poll.insert(direct_dedup);
                     if matches!(hit.subject, Subject::SlackThread { .. }) {
                         let bot = if !hit.bot.is_empty() { hit.bot.clone() } else { workflow_bot.clone() };
                         out_hits.thread_bots.push((subj_key.clone(), bot));
-                    }
-                    if hit.observed_check.is_some() {
-                        out_hits.seen_to_mark.push((hit.workflow_id.clone(), subj_key, None));
                     }
                     if let Ok(input_val) = serde_json::to_value(&hit.input) {
                         out_hits.pending.push((
@@ -9129,6 +9182,7 @@ impl Connectors {
         let existing = store.connectors.iter().find(|c| !connector.id.is_empty() && c.id == connector.id);
         let had = existing.and_then(convex_step);
         let had_bunny = existing.and_then(bunny_step);
+        let legacy_thread = existing.map(|c| run_graph(c).legacy_thread_steps()).unwrap_or_default();
         save_checks(
             &store,
             &connector,
@@ -9137,6 +9191,7 @@ impl Connectors {
             had.as_ref().map(|step| step.connection.as_str()),
             &store.bunny,
             had_bunny.as_ref().map(|step| step.zone.as_str()).filter(|z| !z.is_empty()),
+            &legacy_thread,
         )
         .map_err(|refused| refused.error)?;
         settle_graph(&store, &mut connector, graph);
@@ -9240,6 +9295,35 @@ impl Connectors {
                     Vec::new()
                 };
                 connector.handled = std::mem::take(&mut existing.handled);
+                if !was_multi && connector.is_multi_trigger() {
+                    if let Some((old_id, _, old_watch)) = existing_watches.iter().next().map(|(id, w)| (id.as_str(), (), w)) {
+                        let new_triggers = connector.effective_triggers();
+                        let target_id = new_triggers
+                            .iter()
+                            .find(|(nid, _, w)| nid.0 == old_id && std::mem::discriminant(w) == std::mem::discriminant(old_watch))
+                            .or_else(|| new_triggers.iter().find(|(_, _, w)| w == old_watch))
+                            .or_else(|| new_triggers.iter().find(|(_, _, w)| std::mem::discriminant(w) == std::mem::discriminant(old_watch)))
+                            .map(|(nid, _, _)| nid.0.clone());
+                        if let Some(tid) = target_id {
+                            let is_slack_mention = matches!(old_watch, Watch::SlackMention { .. });
+                            let raw_keys: Vec<String> = connector.handled.iter().filter(|k| !k.starts_with("seen:")).cloned().collect();
+                            for raw in raw_keys {
+                                let key = format!("seen:{tid}:{raw}");
+                                if !connector.handled.contains(&key) {
+                                    connector.handled.push(key);
+                                }
+                                if is_slack_mention {
+                                    if let Some((_, thread)) = raw.split_once(':') {
+                                        let mention_key = format!("seen:{tid}:{raw}#{thread}");
+                                        if !connector.handled.contains(&mention_key) {
+                                            connector.handled.push(mention_key);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 connector.created = std::mem::take(&mut existing.created);
                 connector.followed = std::mem::take(&mut existing.followed);
                 connector.paged = std::mem::take(&mut existing.paged);
@@ -9318,8 +9402,9 @@ impl Connectors {
         if integrated || !current.convex.is_empty() || !current.bunny.is_empty() || !current.connectors.is_empty() {
             return Ok(false);
         }
+        let no_legacy = BTreeSet::new();
         for connector in &imported.connectors {
-            save_checks(&imported, connector, connector.graph.as_ref(), &current.convex, None, &current.bunny, None)
+            save_checks(&imported, connector, connector.graph.as_ref(), &current.convex, None, &current.bunny, None, &no_legacy)
                 .map_err(|_| import_refusal(&imported, connector, &current.convex, &current.bunny))?;
         }
         let present = |key: Option<String>| key.map(|k| k.trim().to_owned()).filter(|k| !k.is_empty());
@@ -9595,7 +9680,8 @@ fn import_refusal(imported: &Store, connector: &Connector, connected: &[convex::
     };
     let shown = Store { connectors: imported.connectors.iter().map(named).collect(), ..Store::default() };
     let workflow = named(connector);
-    let (check, why) = match save_checks(&shown, &workflow, workflow.graph.as_ref(), connected, None, bunny_zones, None) {
+    let no_legacy = BTreeSet::new();
+    let (check, why) = match save_checks(&shown, &workflow, workflow.graph.as_ref(), connected, None, bunny_zones, None, &no_legacy) {
         Err(refused) => (refused.check, refused.error),
         Ok(()) => ("save", "it fails a check a save runs".into()),
     };
@@ -9614,6 +9700,7 @@ fn save_checks(
     had: Option<&str>,
     bunny_zones: &[bunny::Zone],
     had_bunny: Option<&str>,
+    legacy_thread: &BTreeSet<crate::graph::NodeId>,
 ) -> Result<(), Refused> {
     let refused = |check| move |error| Refused { check, error };
     if connector.model.trim().starts_with('-') {
@@ -9622,7 +9709,7 @@ fn save_checks(
     check_triggers(connector, graph).map_err(refused("trigger"))?;
     let Some(graph) = graph else { return Ok(()) };
     let called = |id: &str| call_target(store, connector.id.as_str(), graph, id);
-    graph.validate(&called).map_err(refused("graph"))?;
+    graph.validate_with_legacy(&called, legacy_thread).map_err(refused("graph"))?;
     reject_call_cycle(connector.id.as_str(), graph, store).map_err(refused("call cycle"))?;
     check_convex_step(graph, connected, had).map_err(refused("Convex step"))?;
     check_bunny_step(graph, bunny_zones, had_bunny).map_err(refused("Bunny Storage step"))
