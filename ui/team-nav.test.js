@@ -4,7 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 
 // The team sidebar (gui-team-nav.js) over the store it draws, with the bot wizard and the bot page that change the bots.
-const files = ["gui-team-store.js", "gui-team-nav.js", "gui-teams-bots.js"].map((name) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8"));
+const files = ["gui-cron.js", "gui-team-store.js", "gui-team-nav.js", "gui-teams-bots.js"].map((name) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8"));
 const flush = async () => {
   for (let i = 0; i < 6; i++) await new Promise((resolve) => setImmediate(resolve));
 };

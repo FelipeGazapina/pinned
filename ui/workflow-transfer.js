@@ -716,7 +716,7 @@ export function toPersonalDraft(portable, { startingGraph } = {}) {
   return draft;
 }
 
-const TEAM_TRIGGERS = new Set(["manual", "linear-label", "slack-mention", "github-issue", "github-pr"]);
+const TEAM_TRIGGERS = new Set(["manual", "schedule", "linear-label", "slack-mention", "github-issue", "github-pr"]);
 const LINEAR_CHANGE_TRIGGERS = new Set(["linear-status", "linear-assigned"]);
 const LINEAR_NODE_TYPES = new Set(["trigger", "session", "talk"]);
 
@@ -815,6 +815,7 @@ export function toTeamWizardDraft(portable, { policy = { usd: 5, minutes: 30 }, 
     hasLinearChangeJoin,
     label: trigger === "github-issue" || trigger === "github-pr" ? clean.trigger.label : "",
     channel: "",
+    ...(trigger === "schedule" ? { cron: clean.trigger } : {}),
     ...(trigger === "github-pr"
       ? {
           prEvent: clean.trigger.on || "opened",

@@ -19,6 +19,7 @@ const {
 } = transfer;
 
 const guiTransferSrc = readFileSync(new URL("./gui-workflow-transfer.js", import.meta.url), "utf8");
+const cronSrc = readFileSync(new URL("./gui-cron.js", import.meta.url), "utf8");
 const settingsSrc = readFileSync(new URL("./settings.js", import.meta.url), "utf8");
 const teamsBotsSrc = readFileSync(new URL("./gui-teams-bots.js", import.meta.url), "utf8");
 const teamStoreSrc = readFileSync(new URL("./gui-team-store.js", import.meta.url), "utf8");
@@ -908,7 +909,6 @@ test("personal Workflows UI supports manual triggers, export/import controls, an
 
   ctx.__setSettings({ linear: null, slack: null, slack_bots: [], connectors: [], checked: null });
   const emptyHtml = ctx.__connectorsHtml();
-  assert.match(emptyHtml, /Connect Linear, Slack, GitHub or PostHog first\./);
   assert.match(emptyHtml, /data-action="import-connector">Import workflow/);
 
   ctx.__actions["import-connector"]();
@@ -1098,6 +1098,7 @@ test("Team workspace exports bots, imports via wizard and sidebar, preserves por
   vm.createContext(ctx);
   vm.runInContext(teamStoreSrc, ctx);
   vm.runInContext(teamNavSrc, ctx);
+  vm.runInContext(cronSrc, ctx);
   vm.runInContext(teamsBotsSrc, ctx);
 
   vm.runInContext("tcNavDraw()", ctx);
@@ -1280,6 +1281,7 @@ test("Team bot page disables Export when bot workflow fails to load", async () =
   };
   ctx.globalThis = ctx;
   vm.createContext(ctx);
+  vm.runInContext(cronSrc, ctx);
   vm.runInContext(teamsBotsSrc, ctx);
   ctx.openTeamBot("c1");
   await flush();
@@ -1613,6 +1615,7 @@ test("team workspace import flags Linear status/assignee triggers and joins with
   };
   teamCtx.globalThis = teamCtx;
   vm.createContext(teamCtx);
+  vm.runInContext(cronSrc, teamCtx);
   vm.runInContext(teamsBotsSrc, teamCtx);
 
   teamCtx.openTeamBotNew();

@@ -137,7 +137,7 @@ const TB_TEXT = {
     ideas: [
       { id: "review", title: "Review every new PR", text: "Reads each open PR nobody reviewed, checks that it has tests and points out what looks wrong.", name: "PR reviewer" },
       { id: "publish", title: "Publish to the test environment", text: "Runs the tests and publishes, stopping before it goes live.", name: "Test publisher" },
-      { id: "weekly", title: "Weekly summary", text: "Gathers what the team did in each project and writes a summary.", name: "Weekly summary" },
+      { id: "weekly", title: "Weekly summary", text: "Gathers what the team did in each project and writes a summary.", name: "Weekly summary", cron: "0 16 * * 5" },
     ],
     own: "Or describe it in your own words",
     ownPlaceholder: "E.g. whenever a PR is open, check that it has tests",
@@ -154,6 +154,7 @@ const TB_TEXT = {
     when: "What starts it",
     triggers: [
       { kind: "manual", label: "Only when someone runs it" },
+      { kind: "schedule", label: "On a schedule (cron)" },
       { kind: "linear-label", label: "A Linear issue gets a label" },
       { kind: "slack-mention", label: "Someone mentions it in a Slack channel" },
       { kind: "github-issue", label: "A GitHub issue gets a label" },
@@ -187,6 +188,7 @@ const TB_TEXT = {
     channelPlaceholder: "E.g. #releases",
     fires: {
       manual: "Nothing starts it but Run now, on its page.",
+      schedule: (when) => `A run starts ${when}. Times that pass while the bot is off are skipped.`,
       "linear-label": (label) => `A run starts for each new Linear issue that gets the label “${label || "…"}”. Events that arrive while the bot is off are not picked up later.`,
       "github-issue": (label) =>
         label
@@ -408,7 +410,7 @@ function tbCallStep(text) {
 const tbIsGithubTrigger = (kind) => kind === "github-issue" || kind === "github-pr";
 const tbPrEvent = (on) => TB_TEXT.wiz.prEvents.find((x) => x.value === on) ?? TB_TEXT.wiz.prEvents[0];
 
-/** "when a Linear issue gets “x”", "when a GitHub issue in o/r gets “x”", "when a GitHub pull request in o/r …" or "when someone mentions it in #c" for a workflow's trigger; "" for a trigger the page does not name. */
+/** "when a Linear issue gets “x”", "when a GitHub issue in o/r gets “x”", "when a GitHub pull request in o/r …", "every weekday at 09:00 (UTC)" or "when someone mentions it in #c" for a workflow's trigger; "" for a trigger the page does not name. */
 function tbTriggerHeading(trigger) {
   if (trigger?.kind === "linear-label" && trigger.label && trigger.label !== TB_MANUAL_LABEL) return `when a Linear issue gets “${trigger.label}”`;
   if (trigger?.kind === "github-issue") {
@@ -422,6 +424,7 @@ function tbTriggerHeading(trigger) {
     const scope = parts.length ? ` (${parts.join(", ")})` : "";
     return `when a GitHub pull request${where} ${ev.heading}${scope}`;
   }
+  if (trigger?.kind === "schedule") return cronText(trigger);
   if (trigger?.kind === "slack-mention" && trigger.channel) return `when someone mentions it in ${trigger.channel}`;
   return "";
 }
@@ -443,9 +446,10 @@ function tbLinearChangeNote(workflow) {
 /** The numbered steps a bot's workflow is saved with. */
 const tbPromptOf = (steps) => steps.map((s, i) => `${i + 1}. ${s.trim()}`).join("\n");
 
-/** The trigger a bot made here has, as the hub's `Trigger` reads it: Run now only, a Linear label, a GitHub issue or pull request, or a mention in a Slack channel.
+/** The trigger a bot made here has, as the hub's `Trigger` reads it: Run now only, a cron schedule, a Linear label, a GitHub issue or pull request, or a mention in a Slack channel.
  * A routing trigger (`slack-message`, which sorts every message) is never offered: the hub refuses it on a team. */
-function tbTrigger({ trigger = "manual", label = "", channel = "", repo = "", prEvent = "opened", base = "", drafts = false, forks = false } = {}) {
+function tbTrigger({ trigger = "manual", label = "", channel = "", repo = "", prEvent = "opened", base = "", drafts = false, forks = false, cron } = {}) {
+  if (trigger === "schedule") return { kind: "schedule", schedule: { kind: "cron", expr: cron.schedule.expr.trim() }, tz: cron.tz.trim() };
   if (trigger === "linear-label") return { kind: "linear-label", label: String(label ?? "").trim() };
   if (trigger === "github-issue") return { kind: "github-issue", repo: String(repo ?? "").trim(), label: String(label ?? "").trim() };
   if (trigger === "github-pr") {
@@ -468,6 +472,7 @@ const tbFires = (s) => {
   const f = TB_TEXT.wiz.fires;
   const label = (s.label ?? "").trim();
   const base = (s.base ?? "").trim();
+  if (s.trigger === "schedule") return cronProblem(s.cron) || f.schedule(cronText(s.cron));
   if (s.trigger === "linear-label") return f["linear-label"](label);
   if (s.trigger === "github-issue") return f["github-issue"](label);
   if (s.trigger === "github-pr") return f["github-pr"](s.prEvent, base, label);
@@ -475,6 +480,7 @@ const tbFires = (s) => {
   return f.manual;
 };
 const tbTriggerOk = (s) => {
+  if (s.trigger === "schedule") return !cronProblem(s.cron);
   if (s.trigger === "linear-label") return !!(s.label ?? "").trim();
   if (s.trigger === "slack-mention") return !!(s.channel ?? "").trim();
   if (s.trigger === "github-issue") return s.label !== null;
@@ -1038,6 +1044,7 @@ function tbWizReset() {
     /** An import accepted before the wizard's data came, applied when it does. */
     imported: null,
     trigger: "manual",
+    cron: cronDefault(),
     prEvent: "opened",
     base: "",
     drafts: false,
@@ -1128,6 +1135,7 @@ function tbWizHtml(team) {
       <div class="tb-actions">${tbButton('data-tb="add-step"', w.addStep, "quiet")}</div>
       <div class="tb-field"><div class="tb-label" id="tb-when">${tbEsc(w.when)}</div><div class="tb-pills" role="radiogroup" aria-labelledby="tb-when">
         ${w.triggers.map((x) => `<button type="button" class="tb-pill" role="radio" data-tb="trigger" data-kind="${x.kind}" aria-checked="${s.trigger === x.kind}">${tbEsc(x.label)}</button>`).join("")}</div>
+        ${s.trigger === "schedule" ? cronFieldsHtml(s.cron) : ""}
         ${s.trigger === "linear-label" ? `<label class="tb-sub-field" for="tb-label-in"><span>${tbEsc(w.labelField)}</span><input id="tb-label-in" type="text" data-tb-input="label" value="${tbEsc(s.label ?? "")}" placeholder="${tbEsc(w.labelPlaceholder)}" autocomplete="off"></label>` : ""}
         ${s.trigger === "github-issue" ? `<label class="tb-sub-field" for="tb-label-in"><span>${tbEsc(w.githubLabelField)}</span><input id="tb-label-in" type="text" data-tb-input="label" value="${tbEsc(s.label ?? "")}" placeholder="${tbEsc(w.githubLabelPlaceholder)}" autocomplete="off"></label>${s.label === null ? `<div class="tb-note" data-imported-filter="label"><span>${tbEsc(w.importedLabelNote)}</span> ${tbButton('data-tb="clear-label"', w.clearLabelBtn, "quiet")}</div>` : ""}<p class="tb-foot" data-empty-label-hint${s.label === null || s.label.trim() ? " hidden" : ""}>${s.label === null || s.label.trim() ? "" : tbEsc(w.githubEmptyLabelHint)}</p>` : ""}
         ${s.trigger === "github-pr" ? `<label class="tb-sub-field" for="tb-pr-event"><span>${tbEsc(w.prEventField)}</span><select id="tb-pr-event" data-tb-input="prEvent">${w.prEvents.map((e) => `<option value="${e.value}"${s.prEvent === e.value ? " selected" : ""}>${tbEsc(e.label)}</option>`).join("")}</select></label>
@@ -1196,11 +1204,11 @@ function tbApplyImported(parsed) {
   });
   const notes = ["Imported basic workflow settings. Choose the trigger details, who to call, and project for this team."];
   if (draft.hasLinearChangeJoin) {
-    notes.push("Trigger switched to manual: a team bot can't join on Linear status or assignee triggers yet (team bots support manual, Linear label, Slack mention, and GitHub triggers).");
+    notes.push("Trigger switched to manual: a team bot can't join on Linear status or assignee triggers yet (team bots support manual, schedule, Linear label, Slack mention, and GitHub triggers).");
   } else if (draft.hasLinearChangeTrigger) {
-    notes.push("Trigger switched to manual because Linear status and assignee triggers are not active on team workspaces yet (team bots support manual, Linear label, Slack mention, and GitHub triggers).");
+    notes.push("Trigger switched to manual because Linear status and assignee triggers are not active on team workspaces yet (team bots support manual, schedule, Linear label, Slack mention, and GitHub triggers).");
   } else if (draft.triggerAdjusted) {
-    notes.push("Trigger switched to manual because team bots support manual, Linear label, Slack mention, and GitHub triggers.");
+    notes.push("Trigger switched to manual because team bots support manual, schedule, Linear label, Slack mention, and GitHub triggers.");
   }
   if (draft.hasNonLinearGraph) notes.push("Only basic steps and portable settings were carried into this team bot. Check the steps and their order.");
   Object.assign(tbWiz, {
@@ -1212,6 +1220,7 @@ function tbApplyImported(parsed) {
     name: draft.name,
     steps: draft.steps,
     trigger: draft.trigger,
+    cron: draft.cron ?? cronDefault(),
     prEvent: draft.prEvent ?? "opened",
     base: draft.base === undefined ? "" : draft.base,
     drafts: (draft.prEvent ?? "opened") !== "merged" && Boolean(draft.drafts),
@@ -1305,6 +1314,9 @@ const TB_WIZ_ACTS = {
   idea(b) {
     const idea = TB_TEXT.wiz.ideas.find((i) => i.id === b.dataset.idea);
     if (!idea) return;
+    if (idea.cron) Object.assign(tbWiz, { trigger: "schedule", cron: cronDefault(idea.cron) });
+    // Leaving an idea that has a schedule drops the schedule. Any other trigger stays.
+    else if (tbIdea()?.cron && tbWiz.trigger === "schedule") tbWiz.trigger = "manual";
     Object.assign(tbWiz, { idea: idea.id, desc: "", name: idea.name, steps: [...TB_IDEA_STEPS[idea.id]], limits: null, connectorConfig: null, importNote: "" });
     tbWizDraw();
   },
@@ -1358,7 +1370,7 @@ const TB_WIZ_ACTS = {
   trigger(b) {
     if (!TB_TEXT.wiz.triggers.some((x) => x.kind === b.dataset.kind)) return;
     tbWiz.trigger = b.dataset.kind;
-    tbWiz.focus = b.dataset.kind === "github-pr" ? "#tb-pr-event" : b.dataset.kind === "linear-label" || b.dataset.kind === "github-issue" ? "#tb-label-in" : b.dataset.kind === "slack-mention" ? "#tb-channel-in" : null;
+    tbWiz.focus = b.dataset.kind === "schedule" ? '[data-cron="every"]' : b.dataset.kind === "github-pr" ? "#tb-pr-event" : b.dataset.kind === "linear-label" || b.dataset.kind === "github-issue" ? "#tb-label-in" : b.dataset.kind === "slack-mention" ? "#tb-channel-in" : null;
     tbWizDraw();
   },
   who(b) {
@@ -1408,12 +1420,14 @@ if (typeof pageView !== "undefined" && pageView?.addEventListener) {
   // Typing keeps the page as it is: the text goes to the state and nothing is drawn again.
   pageView.addEventListener("input", (e) => {
     if (tbShown() !== "team-bot-new") return;
+    if (e.target?.dataset?.cron) return tbTypeCron(e);
     const field = e.target?.dataset?.tbInput;
     if (!field) return;
     const value = String(e.target.value ?? "");
     if (field === "desc") {
       tbWiz.desc = value;
       if (tbWiz.idea) {
+        if (tbIdea().cron && tbWiz.trigger === "schedule") tbWiz.trigger = "manual";
         tbWiz.idea = null;
         for (const el of pageView.querySelectorAll?.('[data-tb="idea"]') ?? []) el.setAttribute("aria-pressed", "false");
       }
@@ -1446,6 +1460,7 @@ if (typeof pageView !== "undefined" && pageView?.addEventListener) {
     }
   });
   pageView.addEventListener("change", (e) => {
+    if (tbShown() === "team-bot-new" && e.target?.dataset?.cron) return tbTypeCron(e);
     if (tbShown() !== "team-bot-new" || e.target?.dataset?.tbInput !== "prEvent") return;
     const next = String(e.target.value ?? "opened");
     const clearingDrafts = next === "merged" && tbWiz.drafts;
@@ -1455,6 +1470,12 @@ if (typeof pageView !== "undefined" && pageView?.addEventListener) {
     tbWiz.focus = "#tb-pr-event";
     tbWizDraw();
   });
+}
+function tbTypeCron(e) {
+  tbWiz.cron = cronTyped(e, tbWiz.cron);
+  const line = pageView.querySelector("[data-fires]");
+  if (line) line.textContent = tbFires(tbWiz);
+  tbWizSyncNext();
 }
 /** Keeps the Continue button's enabled state in step with the typing. */
 function tbWizSyncNext() {

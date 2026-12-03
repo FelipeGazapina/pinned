@@ -260,6 +260,17 @@ const TRIGGERS = {
     instructions: () => "",
     sentence: (c, where) => `Runs only when you click Run now; ${who(c)} runs it${where}.`,
   },
+  schedule: {
+    text: "On a schedule (cron)",
+    pitch: "Runs by itself at the times you set, such as every weekday at 09:00.",
+    step: "schedule-trigger",
+    steps: () => [["agent", "time comes"]],
+    subject: "run",
+    name: "Scheduled workflow",
+    trigger: (was) => (was?.kind === "schedule" ? was : cronDefault()),
+    instructions: () => "",
+    sentence: (c, where) => `Runs ${cronText(c.trigger)}; ${who(c)} runs it${where}.`,
+  },
   "github-issue": {
     text: "A GitHub issue gets a label",
     pitch: "Claude resolves the GitHub issue and opens a pull request.",
@@ -778,6 +789,8 @@ const connectorWatches = (c) => {
   return list.length ? list : c?.trigger ? [c.trigger] : [];
 };
 const COMBINABLE_TRIGGERS = Object.keys(TRIGGERS).filter((k) => k !== "called" && k !== "manual");
+/** The kinds a trigger beside others may have: "and" and "join" put it in a join, which takes no schedule. */
+const combinableTriggers = (mode) => (mode === "and" || mode === "join" ? COMBINABLE_TRIGGERS.filter((k) => k !== "schedule") : COMBINABLE_TRIGGERS);
 
 /** Every connected PostHog project, the default first. An older hub only answers the one `posthog`. */
 const posthogProjects = () => (settings.posthog_projects?.length ? settings.posthog_projects : settings.posthog ? [settings.posthog] : []);
@@ -1006,9 +1019,12 @@ function posthogProjectSelect(watch, prefix = "trigger") {
 
 const kindHtml = (watch, prefix = "trigger", multi = false) => {
   const current = watch?.kind ?? "called";
-  const kinds = multi ? [...new Set([current, ...COMBINABLE_TRIGGERS])] : Object.keys(TRIGGERS);
+  const kinds = multi ? [...new Set([current, ...combinableTriggers(multi)])] : Object.keys(TRIGGERS);
   return `<label>Starts when ${select(`${prefix}.kind`, kinds, (t) => TRIGGERS[t]?.text ?? t, current)}</label>`;
 };
+
+/** On each schedule field, the path of the watch it edits. */
+const cronAttrs = (path) => `data-watch="${esc(path)}"`;
 
 /** A column the session moves the Linear issue to, matching the backend's `Stage`. The session
  * defaults panel edits the name; a move-column step in the map moves it hub-side. */
@@ -1181,6 +1197,21 @@ ${slackBotSelect(c)}
     issues: () => [],
     fields: (c, watch = c.trigger, prefix = "trigger", multi = false) => `${kindHtml(watch, prefix, multi)}
       <p class="hint">This workflow does not watch any integration. Start it whenever you want with Run now.</p>`,
+  },
+  "schedule-trigger": {
+    tone: "called",
+    icon: "◷",
+    app: "Workflow",
+    title: "On a schedule",
+    trigger: true,
+    summary: (c, watch = c.trigger) => {
+      const text = cronText(watch);
+      return text[0].toUpperCase() + text.slice(1);
+    },
+    issues: (c, watch = c.trigger) => [cronProblem(watch)].filter(Boolean),
+    fields: (c, watch = c.trigger, prefix = "trigger", multi = false) => `${kindHtml(watch, prefix, multi)}
+      ${cronFieldsHtml(watch, cronAttrs(prefix))}
+      <p class="hint">pinned checks every minute. Times missed while the hub was away more than an hour are skipped, and several missed ones run once.</p>`,
   },
   "observability-trigger": {
     tone: "posthog",
@@ -1627,13 +1658,8 @@ function connectorsHtml() {
   if (view.name === "edit") return workflowEditorHtml();
   if (view.name === "pick") return triggerChoiceHtml();
   const intro = `<h2>Workflows</h2>
-    <p class="hint">A workflow watches a connector and opens a Claude Code tab on its own when something happens, so the agent starts before you ask.</p>
+    <p class="hint">A workflow opens a Claude Code tab on its own when something happens in a connector, or at the times you set, so the agent starts before you ask.</p>
     ${workflowNotice()}`;
-  if (!settings.linear && !hasSlack() && !settings.github && !settings.posthog && !settings.connectors.length) {
-    return `${intro}<div class="card"><p>Connect Linear, Slack, GitHub or PostHog first.</p>
-      <div class="actions"><button class="primary" data-action="go-integrations">Go to Connectors</button>
-      <button class="secondary" data-action="import-connector">Import workflow</button></div></div>`;
-  }
   return `${intro}
     ${settings.connectors.map(cardHtml).join("")}
     <div class="workflow-list-actions">
@@ -1719,6 +1745,7 @@ function shortWatchPhrase(watch) {
   if (kind === "observability") return "PostHog error";
   if (kind === "called") return "Called";
   if (kind === "manual") return "Manual";
+  if (kind === "schedule") return cronText(watch);
   return kind ?? "Trigger";
 }
 
@@ -1830,6 +1857,7 @@ const WATCH_STEP = {
   called: "called-trigger",
   observability: "observability-trigger",
   manual: "manual-trigger",
+  schedule: "schedule-trigger",
   "github-issue": "github-trigger",
   "github-pr": "github-pr-trigger",
 };
@@ -2287,7 +2315,7 @@ function choiceEnders(node) {
 }
 
 function triggerAddPickerHtml() {
-  const items = COMBINABLE_TRIGGERS.map((kind) => {
+  const items = combinableTriggers(view.triggerPick?.mode).map((kind) => {
     const info = TRIGGERS[kind];
     const ready = triggerReady(kind);
     const hint = ready ? "" : ` <span class="hint">(Connect ${esc(NEEDS[info.needs]?.name ?? "")})</span>`;
@@ -2303,11 +2331,12 @@ function triggerAddPickerHtml() {
 function combineTriggersHtml(node) {
   const kind = node.watch?.kind;
   if (kind === "called" || kind === "manual") return "";
-  const picking = view.triggerPick?.nodeId === node.id && (view.triggerPick.mode === "and" || view.triggerPick.mode === "or");
+  const joinable = kind !== "schedule";
+  const picking = view.triggerPick?.nodeId === node.id && (view.triggerPick.mode === "or" || (joinable && view.triggerPick.mode === "and"));
   return `<div class="combine-triggers">
     <h2 class="looks-title">Combine triggers</h2>
     <div class="actions start">
-      <button type="button" class="secondary" data-action="add-trigger-and" data-node="${esc(node.id)}">+ Require another trigger (AND)</button>
+      ${joinable ? `<button type="button" class="secondary" data-action="add-trigger-and" data-node="${esc(node.id)}">+ Require another trigger (AND)</button>` : ""}
       <button type="button" class="secondary" data-action="add-trigger-or" data-node="${esc(node.id)}">+ Also trigger on (OR)</button>
     </div>
     ${picking ? triggerAddPickerHtml() : ""}
@@ -2387,7 +2416,8 @@ function graphNodePanel(c) {
   let body = "";
   if (type === "trigger") {
     const i = graphNodeIndex(node.id);
-    const multi = graphTriggers(c).length > 1;
+    const joined = c.graph.edges.some((e) => e.from === node.id && c.graph.nodes.some((n) => n.id === e.to && graphNodeKind(n) === "join"));
+    const multi = graphTriggers(c).length > 1 && (joined ? "join" : "or");
     const watch = node.watch ?? { kind: "called" };
     body = `${(STEPS[WATCH_STEP[watch.kind]] ?? STEPS["called-trigger"]).fields(c, watch, `graph.nodes.${i}.watch`, multi)}${combineTriggersHtml(node)}`;
   } else if (type === "join") body = joinFields(node, c);
@@ -2899,6 +2929,17 @@ function bind(path, value) {
   keys.reduce((o, key) => o[key], view.draft)[last] = value;
 }
 
+/** An `input` or `change` of a schedule field: the trigger and its graph node keep the same watch. */
+function typeCron(e) {
+  const path = e.target.dataset.watch;
+  const watch = path.split(".").reduce((o, key) => o[key], view.draft);
+  bind(path, cronTyped(e, watch, cronAttrs(path)));
+  if (path === "trigger") syncWatchFromTrigger(view.draft);
+  else syncLegacyFromGraph(view.draft);
+  // `input` already drew this value, and a redraw on `change` loses the click that ended the typing.
+  if (e.type === "input") refresh();
+}
+
 /** Makes a destructive button take two clicks: the first relabels it, a second within 3 seconds acts. */
 function armed(button, text) {
   if ("armed" in button.dataset) return true;
@@ -2922,7 +2963,6 @@ function showStep(id, focus) {
 }
 
 const actions = {
-  "go-integrations": () => showPage("integrations"),
   async "release-workflows"() {
     const name = runnerLabel(settings.workflows_held_for);
     if (typeof confirm === "function" && !confirm(`Anything ${name} started while the hub was off may start again.`)) return;
@@ -3596,6 +3636,7 @@ settingsPage.addEventListener("change", (e) => {
 });
 
 settingsPage.addEventListener("input", (e) => {
+  if (e.target.dataset.cron) return typeCron(e);
   const path = e.target.dataset.bind;
   if (!path || reshapeFor(path)) return;
 
@@ -3638,6 +3679,7 @@ settingsPage.addEventListener("input", (e) => {
 });
 
 settingsPage.addEventListener("change", async (e) => {
+  if (e.target.dataset.cron) return typeCron(e);
   if (e.target.id === "elevenlabs-voice") {
     try {
       settings.elevenlabs = await connectorCall("set_elevenlabs_voice", { voice: e.target.value });
@@ -3727,7 +3769,7 @@ settingsSection({ page: "connectors", label: "Workflows", icon: "workflow", show
   refreshCopy().then(() => {
     if (page === "connectors") redraw();
   });
-}, search: [{ title: "Workflows", terms: ["linear label status assigned column slack mention github issue issues pr pull request ci checks review merge automation trigger posthog error errors observability"] }] });
+}, search: [{ title: "Workflows", terms: ["linear label status assigned column slack mention github issue issues pr pull request ci checks review merge automation trigger schedule cron posthog error errors observability"] }] });
 settingsSection({ page: "account", label: "Account", icon: "circle-user", show: () => showAccount(), search: [{ title: "Password", terms: ["account change sign in out email"] }] });
 settingsSection({ page: "machines", label: "Machines", icon: "server", show: () => showMachinesAndRecheckSync(), search: [{ title: "Machines", terms: ["pair rename remove server node computer run in the background window"] }] });
 settingsSection({ page: "archive", label: "Archive", icon: "archive", show: () => showArchive(), search: [{ title: "Archive", terms: ["archived threads unarchive delete restore"] }] });

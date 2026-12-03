@@ -4,7 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 import * as transfer from "./workflow-transfer.js";
 
-const src = readFileSync(new URL("./gui-teams-bots.js", import.meta.url), "utf8");
+const src = ["./gui-cron.js", "./gui-teams-bots.js"].map((name) => readFileSync(new URL(name, import.meta.url), "utf8")).join("\n");
 const flush = async () => {
   for (let i = 0; i < 6; i++) await new Promise((resolve) => setImmediate(resolve));
 };
@@ -101,11 +101,17 @@ function app({ answers = {}, team = OWNER_TEAM, email = "bruno@acme.dev", pages 
     listeners.click({ target: { closest: (sel) => (sel === "[data-tb]" ? el : null) } });
     await flush();
   };
+  /** Types in a schedule field of a page that holds no other one. */
+  const cron = async (field, value) => {
+    const box = { querySelector: () => ({ dataset: {} }), querySelectorAll: () => [] };
+    listeners.input({ type: "input", target: { dataset: { cron: field }, value, closest: () => box } });
+    await flush();
+  };
   const input = async (field, value, data = {}) => {
     listeners.input({ target: { dataset: { tbInput: field, ...data }, value } });
     await flush();
   };
-  return { context, frames, shown, page, open, click, input, control, docListeners, listeners, read: (code) => here(vm.runInContext(code, context)) };
+  return { context, frames, shown, page, open, click, input, cron, control, docListeners, listeners, read: (code) => here(vm.runInContext(code, context)) };
 }
 
 const ASKS_LEAD = "It asks the team before the steps on this list:";
@@ -190,7 +196,7 @@ test("the wizard reads the team's people, groups and projects when it opens", as
   assert.deepEqual(a.control("next"), { disabled: true }, "nothing chosen yet");
 });
 
-test("an idea fills its fixed steps, the plan says nothing was understood, and the trigger chooser offers Manual, Linear, Slack and GitHub issues", async () => {
+test("an idea fills its fixed steps, the plan says nothing was understood, and the trigger chooser offers Manual, a schedule, Linear, Slack and GitHub", async () => {
   const a = app({ answers: wizardAnswers() });
   await a.open("team-bot-new");
   await a.click("idea", { idea: "publish" });
@@ -201,10 +207,10 @@ test("an idea fills its fixed steps, the plan says nothing was understood, and t
   assert.ok(t.includes("Nothing was worked out from your words"));
   const steps = [...a.page().matchAll(/data-tb-input="step" data-i="(\d)" value="([^"]*)"/g)].map((m) => m[2]);
   assert.deepEqual(steps, ["Take what entered the project since the last publish.", "Run all the tests.", "Stop and call a person before publishing.", "Publish to the test environment and tell whoever made the changes the result."]);
-  assert.match(t, /What starts it Only when someone runs it A Linear issue gets a label Someone mentions it in a Slack channel A GitHub issue gets a label A GitHub pull request event Nothing starts it but Run now, on its page\./);
+  assert.match(t, /What starts it Only when someone runs it On a schedule \(cron\) A Linear issue gets a label Someone mentions it in a Slack channel A GitHub issue gets a label A GitHub pull request event Nothing starts it but Run now, on its page\./);
   const pills = [...a.page().matchAll(/class="tb-pill" role="radio" data-tb="trigger" data-kind="([a-z-]+)" aria-checked="(true|false)"/g)].map((m) => [m[1], m[2]]);
-  assert.deepEqual(pills, [["manual", "true"], ["linear-label", "false"], ["slack-mention", "false"], ["github-issue", "false"], ["github-pr", "false"]]);
-  assert.ok(!/schedule|every weekday|routing|decide|Not available yet/i.test(t), "no scheduled or routing trigger is offered");
+  assert.deepEqual(pills, [["manual", "true"], ["schedule", "false"], ["linear-label", "false"], ["slack-mention", "false"], ["github-issue", "false"], ["github-pr", "false"]]);
+  assert.ok(!/routing|decide|Not available yet/i.test(t), "no routing trigger is offered");
   assert.ok(t.includes("Run once, then discard"));
 });
 
@@ -246,6 +252,23 @@ test("a team whose Slack is connected is not warned, and a Slack trigger is save
   await a.click("next");
   const saved = a.frames.find((f) => f.op === "save_bot");
   assert.deepEqual(saved.connector.trigger, { kind: "slack-mention", channel: "#weekly" });
+});
+
+test("a trigger picked by hand outlives the weekly idea, whose own schedule goes with it", async () => {
+  const a = app({ answers: wizardAnswers(saving()) });
+  const picked = () => a.page().match(/data-kind="([^"]+)" aria-checked="true"/)[1];
+  await a.open("team-bot-new");
+  for (const [by, left] of [[null, "manual"], ["github-issue", "github-issue"]]) {
+    await a.click("idea", { idea: "weekly" });
+    await a.click("next");
+    assert.equal(picked(), "schedule");
+    if (by) await a.click("trigger", { kind: by });
+    await a.click("prev");
+    await a.click("idea", { idea: "review" });
+    await a.click("next");
+    assert.equal(picked(), left);
+    await a.click("prev");
+  }
 });
 
 test("a Linear trigger asks for its label, warns while the team's Linear is not connected, and is saved as that trigger", async () => {
@@ -446,7 +469,7 @@ test("a routing trigger is never offered; if the hub refuses one anyway, its wor
   await a.click("next");
   assert.ok(text(a.page()).includes(`Could not create the bot: ${refusal}`), text(a.page()));
   assert.deepEqual(a.control("next"), { disabled: false }, "the person can try again");
-  assert.equal(a.read("TB_TEXT.wiz.triggers.map((x) => x.kind).join()"), "manual,linear-label,slack-mention,github-issue,github-pr");
+  assert.equal(a.read("TB_TEXT.wiz.triggers.map((x) => x.kind).join()"), "manual,schedule,linear-label,slack-mention,github-issue,github-pr");
 });
 
 test("a description of the person's own becomes one editable step, not a plan", async () => {
@@ -460,7 +483,7 @@ test("a description of the person's own becomes one editable step, not a plan", 
   assert.ok(!t.includes("Nothing was worked out"), "no claim of having understood anything");
   assert.deepEqual([...a.page().matchAll(/data-tb-input="step" data-i="(\d)" value="([^"]*)"/g)].map((m) => m[2]), ["whenever a PR is open, check that it has tests"]);
   assert.ok(a.page().includes('data-tb-input="name" value="whenever a PR is open, check"'));
-  assert.match(text(a.page()), /What starts it Only when someone runs it A Linear issue gets a label Someone mentions it in a Slack channel/);
+  assert.match(text(a.page()), /What starts it Only when someone runs it On a schedule \(cron\) A Linear issue gets a label Someone mentions it in a Slack channel/);
   await a.click("add-step");
   await a.input("step", "Say so in the PR.", { i: "1" });
   await a.click("remove-step", { i: "0" });
@@ -1528,7 +1551,7 @@ test("github-issue bot shows public-repo warning hint when label is empty and hi
   assert.equal(hintEl.hidden, true, "typing a label must hide the live hint immediately");
   assert.equal(hintEl.textContent, "", "typing a label must clear the live hint text");
   await a.click("next");
-  await a.click("back");
+  await a.click("prev");
   assert.ok(
     !text(a.page()).includes("With no label on a public repository, anyone who opens an issue can start a session."),
     "non-empty github-issue label must stay hidden on redraw",
@@ -1539,4 +1562,60 @@ test("github-issue bot shows public-repo warning hint when label is empty and hi
     hintEl.textContent,
     "With no label on a public repository, anyone who opens an issue can start a session.",
   );
+});
+
+test("a scheduled bot asks for its times, says when it runs, and is saved as exactly the hub's schedule", async () => {
+  const a = app({ answers: wizardAnswers(saving()) });
+  await a.open("team-bot-new");
+  await a.click("idea", { idea: "review" });
+  await a.click("next");
+  await a.click("trigger", { kind: "schedule" });
+  assert.match(a.page(), /data-cron="every"/);
+  await a.cron("tz", "");
+  await a.click("trigger", { kind: "schedule" });
+  assert.deepEqual(a.control("next"), { disabled: true }, "a schedule needs its zone");
+  assert.ok(text(a.page()).includes("Pick a time zone."));
+  await a.cron("tz", " America/Sao_Paulo ");
+  await a.cron("every", "day");
+  await a.cron("every", "weekday");
+  await a.click("trigger", { kind: "schedule" });
+  assert.ok(text(a.page()).includes("A run starts every weekday at 09:00 (America/Sao_Paulo). Times that pass while the bot is off are skipped."), text(a.page()));
+  await a.click("next");
+  await a.click("next");
+  await a.click("project", { key: "github.com/acme/site" });
+  a.frames.length = 0;
+  await a.click("next");
+  const { connector } = a.frames.find((f) => f.op === "save_bot");
+  const schedule = { kind: "schedule", schedule: { kind: "cron", expr: "0 9 * * 1-5" }, tz: "America/Sao_Paulo" };
+  assert.deepEqual(connector.trigger, schedule);
+  assert.deepEqual(connector.graph.nodes[0], { id: "trigger-1", name: "Trigger", position: [0, 0], type: "trigger", watch: schedule });
+
+  const page = app({ answers: { ...botAnswers({ runs: [], calls: [] }), bot_workflow: workflow({ trigger: schedule }) } });
+  await openBot(page);
+  assert.ok(text(page.page()).includes("What it does, every weekday at 09:00 (America/Sao_Paulo)"), text(page.page()));
+});
+
+test("the weekly idea comes with Friday 16:00, which leaves with it", async () => {
+  const a = app({ answers: wizardAnswers() });
+  const trigger = () => a.read("tbTrigger(tbWiz)");
+  const friday = { kind: "schedule", schedule: { kind: "cron", expr: "0 16 * * 5" }, tz: Intl.DateTimeFormat().resolvedOptions().timeZone };
+  await a.open("team-bot-new");
+  await a.click("idea", { idea: "weekly" });
+  assert.deepEqual(trigger(), friday);
+  await a.click("idea", { idea: "review" });
+  assert.deepEqual(trigger(), { kind: "manual" });
+  await a.click("idea", { idea: "weekly" });
+  await a.input("desc", "check the open PRs");
+  assert.deepEqual(trigger(), { kind: "manual" });
+});
+
+test("an imported schedule fills the wizard", async () => {
+  const schedule = { kind: "schedule", schedule: { kind: "cron", expr: "15 7 1 * *" }, tz: "Europe/Lisbon" };
+  const a = app({ answers: wizardAnswers() });
+  await a.open("team-bot-new");
+  a.context.tbApplyImported(transfer.exportWorkflow({ name: "Monthly report", trigger: schedule, instructions: "Write the report." }));
+  assert.deepEqual(a.read("tbTrigger(tbWiz)"), schedule);
+  assert.deepEqual(a.control("next"), { disabled: false });
+  assert.ok(text(a.page()).includes("A run starts on day 1 of every month at 07:15 (Europe/Lisbon)."), text(a.page()));
+  assert.ok(!text(a.page()).includes("switched to manual"));
 });
