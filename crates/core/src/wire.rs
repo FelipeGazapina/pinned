@@ -1713,6 +1713,20 @@ pub enum HubCall {
     /// From a machine only: `Vec<mcp::Load>`, the account's enabled servers with their secrets, to
     /// load into the sessions it starts.
     LoadMcpServers,
+    /// From a machine only: `mcp::ProxyAnswer`, a box session's JSON-RPC `message` for the
+    /// account's HTTP MCP server `server` (its id, as `mcp::for_box` marks it), which the hub
+    /// sends with the server's sealed headers. `session` is the server's Mcp-Session-Id and
+    /// `protocol` the MCP-Protocol-Version the session agreed on; `end` closes that session.
+    McpProxy {
+        server: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol: Option<String>,
+        message: serde_json::Value,
+        #[serde(default)]
+        end: bool,
+    },
     /// `convex::Connection`, once Convex took the deploy key: connects its deployment to `repos`
     /// (repo keys, as `github.com/owner/repo`) beside the ones it had. A repo moves off any other
     /// deployment. Only the hub keeps Convex keys, so this has no Tauri command.
@@ -2899,6 +2913,15 @@ mod tests {
             json!({ "cmd": "import_mcp_server", "machine": "m1", "account": "claude", "name": "linear", "project": "github.com/a/b" }),
         );
         round_trip(HubCall::LoadMcpServers, json!({ "cmd": "load_mcp_servers" }));
+        let message = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+        round_trip(
+            HubCall::McpProxy { server: "linear".into(), session: None, protocol: None, message: message.clone(), end: false },
+            json!({ "cmd": "mcp_proxy", "server": "linear", "message": message, "end": false }),
+        );
+        round_trip(
+            HubCall::McpProxy { server: "linear".into(), session: Some("abc".into()), protocol: Some("2025-06-18".into()), message: Value::Null, end: true },
+            json!({ "cmd": "mcp_proxy", "server": "linear", "session": "abc", "protocol": "2025-06-18", "message": null, "end": true }),
+        );
         round_trip(HubCall::ListIdeas { project: None }, json!({ "cmd": "list_ideas" }));
         round_trip(HubCall::ListIdeas { project: Some("github.com/a/b".into()) }, json!({ "cmd": "list_ideas", "project": "github.com/a/b" }));
         round_trip(HubCall::SaveIdea { id: None, title: "An iPad app".into(), text: String::new(), project: None, status: None }, json!({ "cmd": "save_idea", "title": "An iPad app" }));

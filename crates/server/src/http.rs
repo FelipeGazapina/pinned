@@ -291,32 +291,35 @@ fn loopback_hop(peer: SocketAddr, headers: &HeaderMap) -> Option<&str> {
     (peer.ip().is_loopback() && !hop.is_empty()).then_some(hop)
 }
 
+/// Whether `ip` is not a public address: loopback, private, link-local, unspecified, shared, documentation,
+/// multicast or reserved. An IPv4-mapped IPv6 address is judged by its IPv4.
+pub(crate) fn reserved_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            let shared = a == 100 && (64..128).contains(&b);
+            let reserved = (a == 192 && b == 0 && c == 0) || (a == 198 && (18..20).contains(&b)) || a >= 224 || a == 0;
+            ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_documentation() || shared || reserved
+        }
+        IpAddr::V6(ip) => {
+            let [first, second, ..] = ip.segments();
+            let local = (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80;
+            let documentation = first == 0x2001 && second == 0x0db8;
+            ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || local || documentation
+        }
+    }
+}
+
 /// Which kind of address `client_address` keys on, never the address: what the hub's log may say.
 pub(crate) fn address_class(trusted: TrustedProxy, peer: SocketAddr, headers: &HeaderMap) -> &'static str {
     use std::net::IpAddr;
     if trusted == TrustedProxy::Railway {
         return match real_ip(headers) {
             None => "header missing or unusable, proxy peer",
-            Some(IpAddr::V4(ip)) => {
-                let [a, b, c, _] = ip.octets();
-                let shared = a == 100 && (64..128).contains(&b);
-                let reserved = (a == 192 && b == 0 && c == 0) || (a == 198 && (18..20).contains(&b)) || a >= 224 || a == 0;
-                if ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_documentation() || shared || reserved {
-                    "edge header, private, shared or reserved range"
-                } else {
-                    "edge header, public IPv4"
-                }
-            }
-            Some(IpAddr::V6(ip)) => {
-                let [first, second, ..] = ip.segments();
-                let local = (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80;
-                let documentation = first == 0x2001 && second == 0x0db8;
-                if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || local || documentation {
-                    "edge header, private, shared or reserved range"
-                } else {
-                    "edge header, public IPv6"
-                }
-            }
+            Some(ip) if reserved_ip(ip) => "edge header, private, shared or reserved range",
+            Some(IpAddr::V4(_)) => "edge header, public IPv4",
+            Some(IpAddr::V6(_)) => "edge header, public IPv6",
         };
     }
     if loopback_hop(peer, headers).is_some() { "loopback forwarded hop" } else { "direct peer" }
@@ -1317,7 +1320,8 @@ pub(crate) fn run_work(call: &HubCall) -> Option<(String, Subject)> {
 /// A box may only pull the account's files (`box_gate`): it is held to that for the whole
 /// connection it signed in with as a box, even once its row is gone.
 async fn forward(hub: Arc<Hub>, account: Arc<Account>, machine: String, socket: u64, boxed: bool, id: u64, call: HubCall) {
-    if crate::box_gate::is_box(boxed, &account, &machine) {
+    let in_box = crate::box_gate::is_box(boxed, &account, &machine);
+    if in_box {
         if let Err(refused) = crate::box_gate::box_may_send(&call) {
             eprintln!("pinned-server: box machine {machine} of account {} was refused {}", account.id, surface::cmd_of(&call));
             return account.to_machine(&machine, socket, &ToMachine::Reply(Reply::new(id, Err(refused))));
@@ -1350,11 +1354,29 @@ async fn forward(hub: Arc<Hub>, account: Arc<Account>, machine: String, socket: 
         return account.to_machine(&machine, socket, &ToMachine::Reply(Reply::new(id, result)));
     }
     // The account's MCP servers with their secrets, which only its machines get, to load into
-    // the sessions they start.
+    // the sessions they start. A box gets them as `mcp::for_box` leaves them, with no secret.
     if matches!(call, HubCall::LoadMcpServers) {
-        let result = hub.connectors(&account).await.and_then(|c| serde_json::to_value(c.load_mcp_servers()).map_err(|e| e.to_string()));
+        let result = hub.connectors(&account).await.and_then(|c| {
+            let loads = c.load_mcp_servers();
+            serde_json::to_value(if in_box { pinned_core::mcp::for_box(loads) } else { loads }).map_err(|e| e.to_string())
+        });
         if let Err(e) = &result {
             eprintln!("pinned-server: machine {machine} could not load the account's MCP servers: {e}");
+        }
+        return account.to_machine(&machine, socket, &ToMachine::Reply(Reply::new(id, result)));
+    }
+    // A box's message to one of the account's HTTP MCP servers, which the hub sends with the
+    // server's headers. The servers are the connection's own account's, so no other account's
+    // box reaches them. Nothing the server said is logged.
+    if let HubCall::McpProxy { server, session, protocol, message, end } = call {
+        let result = match hub.connectors(&account).await {
+            Ok(c) => crate::mcp_proxy::answer(c.load_mcp_servers(), &server, session, protocol, message, end, crate::mcp_proxy::Hosts::Public).await.and_then(|answer| serde_json::to_value(answer).map_err(|e| e.to_string())),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = &result {
+            // The name comes from the box: quoted and cut, so it cannot forge a log line or flood the log.
+            let shown = format!("{server:?}");
+            eprintln!("pinned-server: machine {machine} could not reach the account's MCP server {shown:.64}: {e}");
         }
         return account.to_machine(&machine, socket, &ToMachine::Reply(Reply::new(id, result)));
     }

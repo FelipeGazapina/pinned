@@ -343,6 +343,7 @@ pub fn hub_rule(call: &HubCall) -> Rule {
         | HubCall::RemoveMcpServer { .. }
         | HubCall::ImportMcpServer { .. }
         | HubCall::LoadMcpServers { .. }
+        | HubCall::McpProxy { .. }
         // Machines, pairing, the hub's invites, a box opened by hand and its answers.
         | HubCall::Machines { .. }
         | HubCall::MachineStates { .. }

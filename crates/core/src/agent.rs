@@ -482,6 +482,18 @@ pub enum Message {
     CancelReminder { id: u64 },
     /// Not flattened, since a tool's own `kind` argument would collide with the message's tag.
     Project { tab: String, tool: ProjectTool },
+    /// `pinned mcp-proxy`: one JSON-RPC `message` of a box session for its HTTP MCP server `server`.
+    /// The node sends it to the hub as `HubCall::McpProxy` and answers the hub's `mcp::ProxyAnswer`.
+    McpProxy {
+        server: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol: Option<String>,
+        message: serde_json::Value,
+        #[serde(default)]
+        end: bool,
+    },
     /// Claude Code's PreToolUse hook in the global orchestrator's session: may tool `tool` run
     /// with `input`? Ok("") lets it, Err says why not.
     Guard { tab: String, tool: String, input: serde_json::Value },

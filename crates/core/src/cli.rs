@@ -44,6 +44,7 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
         evidence::SUBCOMMAND => evidence::run(rest),
         mcp::RUN_SUBCOMMAND => mcp::run(rest),
         mcp::HEADERS_SUBCOMMAND => mcp::headers(rest),
+        mcp::PROXY_SUBCOMMAND => return Some(mcp::proxy(rest)),
         _ => return None,
     };
     Some(match answer {

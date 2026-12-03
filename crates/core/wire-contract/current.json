@@ -7930,6 +7930,42 @@
                 ]
               },
               {
+                "description": "From a machine only: `mcp::ProxyAnswer`, a box session's JSON-RPC `message` for the\naccount's HTTP MCP server `server` (its id, as `mcp::for_box` marks it), which the hub\nsends with the server's sealed headers. `session` is the server's Mcp-Session-Id and\n`protocol` the MCP-Protocol-Version the session agreed on; `end` closes that session.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "mcp_proxy"
+                  },
+                  "server": {
+                    "type": "string"
+                  },
+                  "session": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "protocol": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "message": true,
+                  "end": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "server",
+                  "message",
+                  "end"
+                ]
+              },
+              {
                 "description": "`convex::Connection`, once Convex took the deploy key: connects its deployment to `repos`\n(repo keys, as `github.com/owner/repo`) beside the ones it had. A repo moves off any other\ndeployment. Only the hub keeps Convex keys, so this has no Tauri command.",
                 "type": "object",
                 "properties": {
@@ -23068,6 +23104,41 @@
                 ]
               },
               {
+                "description": "From a machine only: `mcp::ProxyAnswer`, a box session's JSON-RPC `message` for the\naccount's HTTP MCP server `server` (its id, as `mcp::for_box` marks it), which the hub\nsends with the server's sealed headers. `session` is the server's Mcp-Session-Id and\n`protocol` the MCP-Protocol-Version the session agreed on; `end` closes that session.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "mcp_proxy"
+                  },
+                  "server": {
+                    "type": "string"
+                  },
+                  "session": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "protocol": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "message": true,
+                  "end": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "server",
+                  "message"
+                ]
+              },
+              {
                 "description": "`convex::Connection`, once Convex took the deploy key: connects its deployment to `repos`\n(repo keys, as `github.com/owner/repo`) beside the ones it had. A repo moves off any other\ndeployment. Only the hub keeps Convex keys, so this has no Tauri command.",
                 "type": "object",
                 "properties": {
@@ -34205,6 +34276,42 @@
                 },
                 "required": [
                   "cmd"
+                ]
+              },
+              {
+                "description": "From a machine only: `mcp::ProxyAnswer`, a box session's JSON-RPC `message` for the\naccount's HTTP MCP server `server` (its id, as `mcp::for_box` marks it), which the hub\nsends with the server's sealed headers. `session` is the server's Mcp-Session-Id and\n`protocol` the MCP-Protocol-Version the session agreed on; `end` closes that session.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "mcp_proxy"
+                  },
+                  "server": {
+                    "type": "string"
+                  },
+                  "session": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "protocol": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "message": true,
+                  "end": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "server",
+                  "message",
+                  "end"
                 ]
               },
               {
@@ -46195,6 +46302,41 @@
                 },
                 "required": [
                   "cmd"
+                ]
+              },
+              {
+                "description": "From a machine only: `mcp::ProxyAnswer`, a box session's JSON-RPC `message` for the\naccount's HTTP MCP server `server` (its id, as `mcp::for_box` marks it), which the hub\nsends with the server's sealed headers. `session` is the server's Mcp-Session-Id and\n`protocol` the MCP-Protocol-Version the session agreed on; `end` closes that session.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "mcp_proxy"
+                  },
+                  "server": {
+                    "type": "string"
+                  },
+                  "session": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "protocol": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "message": true,
+                  "end": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "server",
+                  "message"
                 ]
               },
               {
@@ -62212,12 +62354,23 @@
         "description": "An enabled server with its secrets, as the hub hands it to a machine that starts a session.",
         "type": "object",
         "properties": {
+          "id": {
+            "description": "The server's id in the account's list.",
+            "type": "string"
+          },
           "server": {
             "$ref": "#/$defs/Spec"
           },
           "secrets": {
             "$ref": "#/$defs/Secrets",
             "default": {}
+          },
+          "via_hub": {
+            "description": "The server's id when a box reaches it through the hub, which keeps its secret.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -62357,12 +62510,23 @@
         "description": "An enabled server with its secrets, as the hub hands it to a machine that starts a session.",
         "type": "object",
         "properties": {
+          "id": {
+            "description": "The server's id in the account's list.",
+            "type": "string"
+          },
           "server": {
             "$ref": "#/$defs/Spec"
           },
           "secrets": {
             "$ref": "#/$defs/Secrets",
             "default": {}
+          },
+          "via_hub": {
+            "description": "The server's id when a box reaches it through the hub, which keeps its secret.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

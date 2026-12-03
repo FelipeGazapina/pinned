@@ -3,10 +3,14 @@
 //! and the account's own list on the hub, which pinned loads into every session it starts. MCP
 //! servers that plugins bring are not read.
 
+use crate::agent::Message;
+use crate::hooks::ask_at;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Where a server is configured, as `claude mcp add --scope` names it.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema)]
@@ -233,9 +237,41 @@ pub struct Entry {
 /// An enabled server with its secrets, as the hub hands it to a machine that starts a session.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, schemars::JsonSchema)]
 pub struct Load {
+    /// The server's id in the account's list.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     pub server: Spec,
     #[serde(default)]
     pub secrets: Secrets,
+    /// The server's id when a box reaches it through the hub, which keeps its secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_hub: Option<String>,
+}
+
+impl Load {
+    /// How a session starts or reaches the server: through `exe mcp-proxy` with pinned's socket
+    /// `sock` when the hub keeps its secret.
+    fn reach(&self, exe: &Path, sock: &Path) -> Reach {
+        match &self.via_hub {
+            Some(server) => Reach::Stdio {
+                command: exe.display().to_string(),
+                args: vec![PROXY_SUBCOMMAND.into(), server.clone(), sock.display().to_string()],
+                env: vec![],
+            },
+            None => self.server.transport.clone(),
+        }
+    }
+}
+
+/// What the HTTP server answered to one message proxied by `HubCall::McpProxy`.
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+pub struct ProxyAnswer {
+    /// The server's Mcp-Session-Id, to send with the next message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// The server's JSON-RPC messages.
+    #[serde(default)]
+    pub messages: Vec<Value>,
 }
 
 /// What `Call::McpImportable` finds in a Claude account's config: a server with the names of its
@@ -324,6 +360,21 @@ impl Spec {
     }
 }
 
+/// The servers of `loads` as the hub hands them to a box, whose sessions can read whatever its
+/// node writes or starts, so a server's keys stay on the hub: a server that needs none as it is,
+/// and a streamable HTTP server that needs one marked to be reached through the hub. A program or
+/// an SSE server that needs a secret stays off the box.
+pub fn for_box(loads: Vec<Load>) -> Vec<Load> {
+    loads
+        .into_iter()
+        .filter_map(|load| match load.server.transport {
+            _ if load.secrets.is_empty() => Some(load),
+            Reach::Http { .. } => Some(Load { via_hub: Some(load.id.clone()), secrets: Secrets::default(), ..load }),
+            Reach::Stdio { .. } | Reach::Sse { .. } => None,
+        })
+        .collect()
+}
+
 /// The servers of `loads` a session in the project `repo` loads: those for every project and
 /// those for `repo`, where one for `repo` replaces one for every project with its name. A name
 /// in `taken`, which the session's account already configures itself, stays the account's own.
@@ -338,18 +389,20 @@ pub fn for_session<'a>(loads: &'a [Load], repo: Option<&str>, taken: &[String]) 
     picked.into_iter().filter(|(name, _)| !name.eq_ignore_ascii_case(OWN) && !taken.iter().any(|t| t == name)).map(|(_, load)| load).collect()
 }
 
-/// The `--mcp-config` document of `loads`, secrets in place.
-pub fn session_config(loads: &[&Load]) -> Value {
+/// The `--mcp-config` document of `loads`, secrets in place; `exe` is the pinned a server reached
+/// through the hub runs, which talks to pinned's socket `sock`.
+pub fn session_config(loads: &[&Load], exe: &Path, sock: &Path) -> Value {
     let servers: Map<String, Value> = loads
         .iter()
         .map(|load| {
-            let config = match &load.server.transport {
+            let reach = load.reach(exe, sock);
+            let config = match &reach {
                 Reach::Stdio { command, args, env } => {
                     let env: Map<String, Value> = env.iter().filter_map(|n| Some((n.clone(), Value::String(load.secrets.env.get(n)?.clone())))).collect();
                     json!({ "type": "stdio", "command": command, "args": args, "env": env })
                 }
                 Reach::Http { url, headers } | Reach::Sse { url, headers } => {
-                    let kind = if matches!(load.server.transport, Reach::Http { .. }) { "http" } else { "sse" };
+                    let kind = if matches!(reach, Reach::Http { .. }) { "http" } else { "sse" };
                     let headers: Map<String, Value> = headers.iter().filter_map(|n| Some((n.clone(), Value::String(load.secrets.headers.get(n)?.clone())))).collect();
                     json!({ "type": kind, "url": url, "headers": headers })
                 }
@@ -373,12 +426,12 @@ const DIR_PREFIX: &str = "pinned-mcp-";
 
 impl SessionFiles {
     /// Writes the config of `loads`, or nothing when there are none.
-    pub fn write(loads: &[&Load]) -> std::io::Result<Option<SessionFiles>> {
+    pub fn write(loads: &[&Load], exe: &Path, sock: &Path) -> std::io::Result<Option<SessionFiles>> {
         if loads.is_empty() {
             return Ok(None);
         }
-        let (dir, file) = private_file("servers.json", session_config(loads).to_string().as_bytes())?;
-        let servers = loads.iter().map(|l| (l.server.name.clone(), l.server.transport.clone())).collect();
+        let (dir, file) = private_file("servers.json", session_config(loads, exe, sock).to_string().as_bytes())?;
+        let servers = loads.iter().map(|l| (l.server.name.clone(), l.reach(exe, sock))).collect();
         Ok(Some(SessionFiles { dir, file, servers }))
     }
 
@@ -519,6 +572,13 @@ fn shell_quote(text: &str) -> String {
 /// `pinned mcp-run <file> <name>`: runs the program of server `name` in a session's MCP config
 /// with its environment, for Codex.
 pub const RUN_SUBCOMMAND: &str = "mcp-run";
+/// `pinned mcp-proxy <server> <sock>`: the stdio bridge a box session runs for a server whose secret
+/// the hub keeps.
+pub const PROXY_SUBCOMMAND: &str = "mcp-proxy";
+/// The hub's refusal of a `HubCall::McpProxy` whose session the HTTP server no longer knows: the
+/// bridge starts the session again and sends the message once more; when that fails too, it answers
+/// the request with this error.
+pub const PROXY_SESSION_GONE: &str = "the MCP server ended this session; start it again";
 /// `pinned mcp-headers <file> <name>`: prints the headers of server `name` as a JSON object, for
 /// Codex's `http_headers_helper`.
 pub const HEADERS_SUBCOMMAND: &str = "mcp-headers";
@@ -557,6 +617,136 @@ pub fn run(args: &[String]) -> Result<String, String> {
         let status = child.status().map_err(|e| format!("could not run {command}: {e}"))?;
         std::process::exit(status.code().unwrap_or(1));
     }
+}
+
+/// How long the proxy waits for pinned to answer one message: it outlasts the node's 60 s wait for the hub.
+const PROXY_WAIT: Duration = Duration::from_secs(75);
+
+/// `pinned mcp-proxy <server> <sock>`: the stdio bridge a box session runs for a server whose secret
+/// the hub keeps, talking to pinned's socket `sock`. It returns the exit code; stdout carries only
+/// the MCP client's JSON lines.
+pub fn proxy(args: &[String]) -> i32 {
+    let [server, sock] = args else {
+        eprintln!("pinned: mcp-proxy takes a server id and pinned's socket");
+        return 1;
+    };
+    let send = |session: Option<String>, protocol: Option<String>, message: Value, end: bool| {
+        let text = ask_at(Path::new(sock), Message::McpProxy { server: server.clone(), session, protocol, message, end }, PROXY_WAIT)?;
+        serde_json::from_str::<ProxyAnswer>(&text).map_err(|e| format!("pinned sent a bad answer: {e}"))
+    };
+    match bridge(std::io::stdin().lock(), std::io::stdout().lock(), send) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("pinned: mcp-proxy: {e}");
+            1
+        }
+    }
+}
+
+/// The bridge's loop. Each line of `input` is one JSON-RPC message or a batch, and each goes to
+/// `send` in order, with the session and protocol the bridge holds. `send` answers what the server
+/// said. When the server dropped the session, the bridge starts it again once and sends the message
+/// once more. A request the server leaves unanswered, or whose call fails, is answered with an error,
+/// so the client never waits for it.
+pub fn bridge(
+    input: impl BufRead,
+    mut output: impl Write,
+    mut send: impl FnMut(Option<String>, Option<String>, Value, bool) -> Result<ProxyAnswer, String>,
+) -> std::io::Result<()> {
+    let (mut session, mut protocol) = (None::<String>, None::<String>);
+    let (mut initialize, mut initialized) = (None::<Value>, false);
+    for line in input.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let message: Value = match serde_json::from_str(&line) {
+            Ok(message) => message,
+            Err(e) => {
+                write_line(&mut output, &json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": format!("not a JSON-RPC message: {e}") } }))?;
+                continue;
+            }
+        };
+        let mut result = send(session.clone(), protocol.clone(), message.clone(), false);
+        let dropped = matches!(&result, Err(e) if e == PROXY_SESSION_GONE) && message["method"] != "initialize";
+        if let (true, Some(handshake)) = (dropped, &initialize) {
+            if let Ok((restarted, restarted_protocol)) = restart(&mut send, handshake, initialized) {
+                (session, protocol) = (restarted, restarted_protocol);
+                result = send(session.clone(), protocol.clone(), message.clone(), false);
+            }
+        }
+        match result {
+            Ok(answer) => {
+                session = answer.session.or(session);
+                protocol = negotiated(&message, &answer.messages).or(protocol);
+                for reply in &answer.messages {
+                    write_line(&mut output, reply)?;
+                }
+                for id in request_ids(&message) {
+                    let answered = answer.messages.iter().any(|reply| reply["id"] == id && reply.get("method").is_none() && (reply.get("result").is_some() || reply.get("error").is_some()));
+                    if !answered {
+                        write_line(&mut output, &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": "the MCP server sent no answer to this request" } }))?;
+                    }
+                }
+            }
+            Err(e) => {
+                for id in request_ids(&message) {
+                    write_line(&mut output, &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": e } }))?;
+                }
+                if e == PROXY_SESSION_GONE {
+                    (session, protocol) = (None, None);
+                }
+            }
+        }
+        if message["method"] == "initialize" {
+            (initialize, initialized) = (Some(message), false);
+        } else if message["method"] == "notifications/initialized" {
+            initialized = true;
+        }
+    }
+    if session.is_some() {
+        let _ = send(session, protocol, Value::Null, true);
+    }
+    Ok(())
+}
+
+/// Starts a session the server dropped again: sends the client's `initialize` with no session and,
+/// when the client had sent `notifications/initialized`, that too. The client never sees these
+/// answers, so they are not written. Returns the new session and protocol.
+fn restart(
+    send: &mut impl FnMut(Option<String>, Option<String>, Value, bool) -> Result<ProxyAnswer, String>,
+    initialize: &Value,
+    initialized: bool,
+) -> Result<(Option<String>, Option<String>), String> {
+    let answer = send(None, None, initialize.clone(), false)?;
+    let protocol = negotiated(initialize, &answer.messages);
+    if initialized {
+        send(answer.session.clone(), protocol.clone(), json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), false)?;
+    }
+    Ok((answer.session, protocol))
+}
+
+fn write_line(output: &mut impl Write, value: &Value) -> std::io::Result<()> {
+    writeln!(output, "{value}")?;
+    output.flush()
+}
+
+/// The protocol version an `initialize` request agreed on, from its response.
+fn negotiated(message: &Value, answered: &[Value]) -> Option<String> {
+    if message["method"] != "initialize" {
+        return None;
+    }
+    let id = &message["id"];
+    answered.iter().find(|reply| reply["id"] == *id).and_then(|reply| reply["result"]["protocolVersion"].as_str()).map(str::to_owned)
+}
+
+/// The ids of the requests in a message or a batch: the objects with a method and an id.
+fn request_ids(message: &Value) -> Vec<Value> {
+    let items: Vec<&Value> = match message {
+        Value::Array(items) => items.iter().collect(),
+        single => vec![single],
+    };
+    items.into_iter().filter(|item| item.get("method").is_some()).filter_map(|item| item.get("id").filter(|id| !id.is_null()).cloned()).collect()
 }
 
 /// The MCP server names a Codex `config.toml` defines, as `[mcp_servers.<name>]` tables,
@@ -707,6 +897,166 @@ mod tests {
     }
 
     #[test]
+    fn the_bridge_sends_each_line_in_order_with_the_session_and_protocol_it_holds() {
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            "\n\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            "\n",
+        );
+        let mut calls = vec![];
+        let mut out = vec![];
+        super::bridge(input.as_bytes(), &mut out, |session, protocol, message, end| {
+            calls.push((session.clone(), protocol.clone(), end, message.clone()));
+            Ok(match message["method"].as_str() {
+                Some("initialize") => ProxyAnswer { session: Some("s-1".into()), messages: vec![json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": "2025-06-18", "capabilities": {} } })] },
+                Some("tools/list") => ProxyAnswer { session: None, messages: vec![json!({ "jsonrpc": "2.0", "id": 2, "result": { "tools": [] } })] },
+                _ => ProxyAnswer { session: None, messages: vec![] },
+            })
+        })
+        .unwrap();
+        let s = |text: &str| Some(text.to_owned());
+        let seen: Vec<_> = calls.iter().map(|(session, protocol, end, _)| (session.clone(), protocol.clone(), *end)).collect();
+        assert_eq!(
+            seen,
+            vec![(None, None, false), (s("s-1"), s("2025-06-18"), false), (s("s-1"), s("2025-06-18"), false), (s("s-1"), s("2025-06-18"), true)]
+        );
+        assert_eq!(calls[3].3, Value::Null);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            concat!(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{}}}"#,
+                "\n",
+                r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}"#,
+                "\n",
+            )
+        );
+    }
+
+    #[test]
+    fn a_session_the_server_ended_is_answered_per_request_and_the_next_call_starts_again() {
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ctx"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/list"}"#,
+            "\n",
+        );
+        let mut calls = vec![];
+        let mut out = vec![];
+        super::bridge(input.as_bytes(), &mut out, |session, protocol, message, _end| {
+            calls.push((session.clone(), protocol.clone(), message["method"].as_str().map(str::to_owned)));
+            match message["method"].as_str() {
+                Some("initialize") if calls.len() == 1 => Ok(ProxyAnswer { session: Some("s-1".into()), messages: vec![json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": "2025-06-18" } })] }),
+                Some("initialize") => Err("the hub is away".into()),
+                Some("tools/call") => Err(PROXY_SESSION_GONE.into()),
+                Some("notifications/cancelled") => Err("the hub is away".into()),
+                _ => Ok(ProxyAnswer { session: None, messages: vec![json!({ "jsonrpc": "2.0", "id": 8, "result": { "tools": [] } })] }),
+            }
+        })
+        .unwrap();
+        let s = |text: &str| Some(text.to_owned());
+        assert_eq!(
+            calls,
+            vec![
+                (None, None, s("initialize")),
+                (s("s-1"), s("2025-06-18"), s("tools/call")),
+                (None, None, s("initialize")),
+                (None, None, s("notifications/cancelled")),
+                (None, None, s("tools/list")),
+            ]
+        );
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            concat!(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}"#,
+                "\n",
+                r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32603,"message":"the MCP server ended this session; start it again"}}"#,
+                "\n",
+                r#"{"jsonrpc":"2.0","id":8,"result":{"tools":[]}}"#,
+                "\n",
+            )
+        );
+    }
+
+    #[test]
+    fn a_session_the_server_dropped_is_started_again_and_the_call_answered() {
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            "\n",
+        );
+        let mut calls = vec![];
+        let mut out = vec![];
+        let mut starts = 0;
+        super::bridge(input.as_bytes(), &mut out, |session, protocol, message, _end| {
+            calls.push((session.clone(), protocol.clone(), message["method"].as_str().map(str::to_owned)));
+            match message["method"].as_str() {
+                Some("initialize") => {
+                    starts += 1;
+                    Ok(ProxyAnswer { session: Some(format!("s-{starts}")), messages: vec![json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": "2025-06-18", "capabilities": {} } })] })
+                }
+                Some("tools/list") if session.as_deref() == Some("s-1") => Err(PROXY_SESSION_GONE.into()),
+                Some("tools/list") => Ok(ProxyAnswer { session: None, messages: vec![json!({ "jsonrpc": "2.0", "id": 2, "result": { "tools": [] } })] }),
+                _ => Ok(ProxyAnswer { session: None, messages: vec![] }),
+            }
+        })
+        .unwrap();
+        let s = |text: &str| Some(text.to_owned());
+        assert_eq!(
+            calls,
+            vec![
+                (None, None, s("initialize")),
+                (s("s-1"), s("2025-06-18"), s("notifications/initialized")),
+                (s("s-1"), s("2025-06-18"), s("tools/list")),
+                (None, None, s("initialize")),
+                (s("s-2"), s("2025-06-18"), s("notifications/initialized")),
+                (s("s-2"), s("2025-06-18"), s("tools/list")),
+                (s("s-2"), s("2025-06-18"), None),
+            ]
+        );
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            concat!(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{}}}"#,
+                "\n",
+                r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}"#,
+                "\n",
+            )
+        );
+    }
+
+    #[test]
+    fn a_request_the_server_left_unanswered_gets_an_error() {
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled"}"#,
+            "\n",
+        );
+        let mut calls = vec![];
+        let mut out = vec![];
+        super::bridge(input.as_bytes(), &mut out, |_, _, message, _| {
+            calls.push(message["method"].as_str().map(str::to_owned));
+            Ok(ProxyAnswer { session: None, messages: vec![] })
+        })
+        .unwrap();
+        assert_eq!(calls, vec![Some("tools/call".to_owned()), Some("notifications/cancelled".to_owned())]);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            concat!(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"the MCP server sent no answer to this request"}}"#, "\n")
+        );
+    }
+
+    #[test]
     fn a_server_pinned_cant_load_or_that_shows_a_key_is_refused() {
         assert_eq!(stdio("ctx", None, &["API_KEY", "_X1"]).check(), Ok(()));
         assert_eq!(http("lin", &["Authorization", "X-Org_Id"]).check(), Ok(()));
@@ -779,7 +1129,7 @@ mod tests {
     }
 
     fn load(spec: Spec, values: Secrets) -> Load {
-        Load { server: spec, secrets: values }
+        Load { id: format!("mcp-{}", spec.name), server: spec, secrets: values, via_hub: None }
     }
 
     #[test]
@@ -800,6 +1150,58 @@ mod tests {
         assert_eq!(names(for_session(&loads, None, &[])), [("ctx".to_owned(), None), ("db".to_owned(), None), ("linear".to_owned(), None)]);
     }
 
+    #[test]
+    fn a_box_gets_keyless_servers_as_they_are_keyed_http_ones_through_the_hub_and_no_secret() {
+        let boxed = for_box(vec![
+            load(stdio("notes", None, &[]), Secrets::default()),
+            load(http("lin", &["Authorization"]), values(&[], &[("Authorization", "Bearer lin-secret-2")])),
+            load(stdio("ctx", None, &["API_KEY"]), values(&[("API_KEY", "ctx-secret-1")], &[])),
+            load(Spec { transport: Reach::Sse { url: "https://ev.example.com/sse".into(), headers: vec!["X-Key".into()] }, ..http("ev", &[]) }, values(&[], &[("X-Key", "ev-secret-3")])),
+        ]);
+        let sent = serde_json::to_value(&boxed).unwrap();
+        assert_eq!(
+            sent,
+            json!([
+                { "id": "mcp-notes", "server": { "name": "notes", "transport": { "type": "stdio", "command": "npx", "args": ["-y", "@acme/notes"] } }, "secrets": {} },
+                { "id": "mcp-lin", "server": { "name": "lin", "transport": { "type": "http", "url": "https://lin.example.com/mcp", "headers": ["Authorization"] } }, "secrets": {}, "via_hub": "mcp-lin" },
+            ])
+        );
+        assert!(!sent.to_string().contains("secret-"), "{sent}");
+        let exe = Path::new("/opt/pinned/bin/pinned");
+        let files = SessionFiles::write(&[&boxed[1]], exe, Path::new("/run/pinned.sock")).unwrap().unwrap();
+        assert_eq!(
+            read_json(&files.file).unwrap(),
+            json!({ "mcpServers": { "lin": { "type": "stdio", "command": "/opt/pinned/bin/pinned", "args": ["mcp-proxy", "mcp-lin", "/run/pinned.sock"], "env": {} } } })
+        );
+        assert_eq!(
+            files.codex_flags(exe),
+            [
+                "-c".to_owned(),
+                "mcp_servers.lin.command=\"/opt/pinned/bin/pinned\"".to_owned(),
+                "-c".to_owned(),
+                format!("mcp_servers.lin.args=[\"mcp-run\",{},\"lin\"]", crate::delegate::toml_str(&files.file.display().to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_box_server_runs_under_codex_with_the_socket_in_its_proxy_arguments() {
+        let boxed = for_box(vec![load(http("lin", &["Authorization"]), values(&[], &[("Authorization", "Bearer lin-secret-2")]))]);
+        let exe = Path::new("/opt/pinned/bin/pinned");
+        let files = SessionFiles::write(&[&boxed[0]], exe, Path::new("/run/pinned.sock")).unwrap().unwrap();
+        let file = files.file.display().to_string();
+        assert_eq!(
+            files.codex_flags(exe),
+            [
+                "-c".to_owned(),
+                "mcp_servers.lin.command=\"/opt/pinned/bin/pinned\"".to_owned(),
+                "-c".to_owned(),
+                format!("mcp_servers.lin.args=[\"mcp-run\",{},\"lin\"]", crate::delegate::toml_str(&file)),
+            ]
+        );
+        assert_eq!(read_json(&files.file).unwrap()["mcpServers"]["lin"]["args"], json!(["mcp-proxy", "mcp-lin", "/run/pinned.sock"]));
+    }
+
     #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(path).unwrap().permissions()) & 0o777
@@ -812,8 +1214,10 @@ mod tests {
             load(http("lin", &["Authorization"]), values(&[], &[("Authorization", "Bearer lin-secret-2")])),
             load(Spec { transport: Reach::Sse { url: "http://localhost:8080/sse".into(), headers: vec![] }, ..http("ev", &[]) }, Secrets::default()),
         ];
-        assert!(SessionFiles::write(&[]).unwrap().is_none(), "no servers, no file");
-        let files = SessionFiles::write(&loads.iter().collect::<Vec<_>>()).unwrap().unwrap();
+        let exe = Path::new("/opt/pinned/bin/pinned");
+        let sock = Path::new("/run/pinned.sock");
+        assert!(SessionFiles::write(&[], exe, sock).unwrap().is_none(), "no servers, no file");
+        let files = SessionFiles::write(&loads.iter().collect::<Vec<_>>(), exe, sock).unwrap().unwrap();
         let dir = files.dir().to_owned();
         #[cfg(unix)]
         assert_eq!((mode(&dir), mode(&files.file)), (0o700, 0o600));

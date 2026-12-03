@@ -112,6 +112,25 @@ test("a server's card shows what it runs, where it loads, and that each secret i
   assert.doesNotMatch(keyed, /OAuth/, "a server that sends a header of its own signs in with it");
 });
 
+test("the box note says how a server with a secret reaches boxes, and a server without one has none", () => {
+  const { context } = app();
+  const mcpBoxNote = (server) => vm.runInContext(`mcpBoxNote(${JSON.stringify(server)})`, context);
+  const sse = { name: "events", transport: { type: "sse", url: "https://events.acme.dev/sse", headers: ["X-Api-Key"] } };
+  const keyed = { ...linear, transport: { ...linear.transport, headers: ["X-Api-Key"] } };
+  assert.equal(mcpBoxNote(keyed), "On boxes through the hub, which adds the key.");
+  assert.equal(mcpBoxNote(ctx), "Stays off boxes: a stdio server that needs a secret would show it to the box.");
+  assert.equal(mcpBoxNote(sse), "Stays off boxes: an SSE server with a secret can't go through the hub yet.");
+  assert.equal(mcpBoxNote(linear), "", "a server with no secret loads on boxes as on any machine");
+  assert.equal(mcpBoxNote({ ...ctx, transport: { ...ctx.transport, env: [] } }), "");
+});
+
+test("the row of an http server with a header carries its box note", () => {
+  const { context } = app();
+  const keyed = { ...linear, transport: { ...linear.transport, headers: ["Authorization"] } };
+  const row = context.mcpRowHtml({ id: "mcp-4", enabled: true, server: keyed });
+  assert.match(row, /<p class="hint">On boxes through the hub, which adds the key\.<\/p>/);
+});
+
 test("the form's fields become the server, and only the secrets typed go with it", () => {
   const { context } = app();
   const server = context.mcpServerOf({ name: " ctx ", project: "", type: "stdio", command: "npx ", args: "-y\n @acme/ctx \n", url: "", names: "API_KEY, REGION" });
