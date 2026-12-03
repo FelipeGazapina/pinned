@@ -214,9 +214,26 @@ impl Storage for Claims {
         expected_triggers: &[String],
         arrival: &crate::trigger_join::JoinArrival,
         window_secs: u64,
-    ) -> Result<Option<Vec<crate::trigger_join::JoinArrival>>, String> {
+        claimer: &str,
+    ) -> Result<Option<(String, Vec<crate::trigger_join::JoinArrival>)>, String> {
         self.note_lock("record_join_arrival");
-        self.inner.record_join_arrival(workflow, join_node, correlation_key, expected_triggers, arrival, window_secs)
+        let mut entries = self.inner.joins.lock().unwrap();
+        let mut next = entries.clone();
+        let completed = record_join_in_vec(&mut next, workflow, join_node, correlation_key, expected_triggers, arrival, window_secs, Utc::now().timestamp());
+        let claimed = match completed {
+            Some(arrivals) => {
+                let fire_key = crate::trigger_join::cross_join_fire_key(&crate::graph::NodeId(join_node.into()), correlation_key, &arrivals);
+                let won = self.claim_fire(workflow, &fire_key, claimer, false)?;
+                if won { Some((fire_key, arrivals)) } else { None }
+            }
+            None => None,
+        };
+        *entries = next;
+        Ok(claimed)
+    }
+    fn clear_join_arrivals(&self, workflow: &str) -> Result<(), String> {
+        self.note_lock("clear_join_arrivals");
+        self.inner.clear_join_arrivals(workflow)
     }
 }
 

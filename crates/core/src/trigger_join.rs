@@ -3,7 +3,7 @@
 //! merging.
 
 use crate::agent::Subject;
-use crate::connectors::{fold, Assignee, JoinedTrigger, LinearScope, TriggerInput};
+use crate::connectors::{fold, Assignee, By, JoinedTrigger, LinearScope, TriggerInput};
 use crate::graph::{JoinMatch, NodeId, Watch};
 use crate::linear;
 use serde::{Deserialize, Serialize};
@@ -38,18 +38,58 @@ pub fn matches_snapshot(watch: &Watch, snapshot: &linear::IssueSnapshot, viewer:
         (named(&scope.team, &snapshot.team_key) || named(&scope.team, &snapshot.team_name))
             && (scope.project.trim().is_empty() || snapshot.project.as_deref().is_some_and(|p| named(&scope.project, p)))
     };
+    let mine = |who: &linear::Person| viewer.is_some_and(|me| !who.id.is_empty() && who.id == me);
+    let actor_matches = |by: &By, who: &linear::Person| match by {
+        By::Anyone => true,
+        By::Me => mine(who),
+        By::NotMe => viewer.is_some() && !mine(who),
+    };
     match watch {
-        Watch::LinearStatus { to, scope, .. } => {
-            scoped(scope) && (to.trim().is_empty() || snapshot.state.as_deref().is_some_and(|s| named(to, s)))
+        Watch::LinearStatus { from, to, scope, by } => {
+            if !scoped(scope) {
+                return false;
+            }
+            if !to.trim().is_empty() && !snapshot.state.as_deref().is_some_and(|s| named(to, s)) {
+                return false;
+            }
+            if !from.trim().is_empty() {
+                let left_from = snapshot
+                    .last_status
+                    .as_ref()
+                    .and_then(|t| t.from.as_deref())
+                    .is_some_and(|f| named(from, f));
+                if !left_from {
+                    return false;
+                }
+                if to.trim().is_empty() && snapshot.state.as_deref().is_some_and(|s| named(from, s)) {
+                    return false;
+                }
+            }
+            if *by != By::Anyone {
+                let Some(last) = snapshot.last_status.as_ref() else { return false };
+                if !actor_matches(by, &last.actor) {
+                    return false;
+                }
+            }
+            true
         }
-        Watch::LinearAssigned { to, scope, .. } => {
+        Watch::LinearAssigned { to, scope, by } => {
             let assigned = match to {
                 Assignee::Anyone => snapshot.assignee.is_some(),
                 Assignee::Nobody => snapshot.assignee.is_none(),
                 Assignee::Me => snapshot.assignee.as_ref().is_some_and(|p| viewer == Some(p.id.as_str())),
                 Assignee::User { id, .. } => snapshot.assignee.as_ref().is_some_and(|p| &p.id == id),
             };
-            scoped(scope) && assigned
+            if !scoped(scope) || !assigned {
+                return false;
+            }
+            if *by != By::Anyone {
+                let Some(last) = snapshot.last_assignee.as_ref() else { return false };
+                if !actor_matches(by, &last.actor) {
+                    return false;
+                }
+            }
+            true
         }
         Watch::LinearLabel { label } => {
             let want = fold(label);
@@ -217,6 +257,16 @@ mod tests {
             team_key: "ENG".into(),
             team_name: "Engenharia".into(),
             project: Some("Lançamento".into()),
+            last_status: Some(linear::StatusTransition {
+                from: Some("Todo".into()),
+                to: Some("Em Revisão".into()),
+                actor: linear::Person { id: "u-bruno".into(), name: "Bruno".into() },
+            }),
+            last_assignee: Some(linear::AssigneeTransition {
+                from: None,
+                to: Some(linear::Person { id: "u-ana".into(), name: "Ana Souza".into() }),
+                actor: linear::Person { id: "u-ana".into(), name: "Ana Souza".into() },
+            }),
         }
     }
 
@@ -288,6 +338,72 @@ mod tests {
         // Non-Linear watches always return false.
         assert!(!matches_snapshot(&Watch::SlackMention { channel: "#ops".into() }, &snap, None));
         assert!(!matches_snapshot(&Watch::Manual, &snap, None));
+    }
+
+    #[test]
+    fn matches_snapshot_enforces_from_and_by_on_sibling_triggers() {
+        let scope = LinearScope::default();
+        let in_backlog = linear::IssueSnapshot {
+            state: Some("Backlog".into()),
+            assignee: Some(linear::Person { id: "u-ana".into(), name: "Ana".into() }),
+            team_key: "ENG".into(),
+            team_name: "Engineering".into(),
+            last_status: Some(linear::StatusTransition {
+                from: Some("Backlog".into()),
+                to: Some("Backlog".into()),
+                actor: linear::Person { id: "u-bruno".into(), name: "Bruno".into() },
+            }),
+            last_assignee: Some(linear::AssigneeTransition {
+                from: None,
+                to: Some(linear::Person { id: "u-ana".into(), name: "Ana".into() }),
+                actor: linear::Person { id: "u-me".into(), name: "Me".into() },
+            }),
+            ..linear::IssueSnapshot::default()
+        };
+        let leaves_backlog = Watch::LinearStatus {
+            from: "Backlog".into(),
+            to: String::new(),
+            scope: scope.clone(),
+            by: By::Anyone,
+        };
+        assert!(!matches_snapshot(&leaves_backlog, &in_backlog, Some("u-me")));
+
+        let no_history = linear::IssueSnapshot { state: Some("In Progress".into()), last_status: None, ..in_backlog.clone() };
+        assert!(!matches_snapshot(&leaves_backlog, &no_history, Some("u-me")));
+
+        let left_backlog = linear::IssueSnapshot {
+            state: Some("In Progress".into()),
+            last_status: Some(linear::StatusTransition {
+                from: Some("Backlog".into()),
+                to: Some("In Progress".into()),
+                actor: linear::Person { id: "u-bruno".into(), name: "Bruno".into() },
+            }),
+            ..in_backlog.clone()
+        };
+        assert!(matches_snapshot(&leaves_backlog, &left_backlog, Some("u-me")));
+
+        let status_by_me = Watch::LinearStatus { from: "Backlog".into(), to: String::new(), scope: scope.clone(), by: By::Me };
+        let status_by_not_me = Watch::LinearStatus { from: "Backlog".into(), to: String::new(), scope: scope.clone(), by: By::NotMe };
+        assert!(!matches_snapshot(&status_by_me, &left_backlog, Some("u-me")));
+        assert!(matches_snapshot(&status_by_not_me, &left_backlog, Some("u-me")));
+        assert!(matches_snapshot(&status_by_me, &left_backlog, Some("u-bruno")));
+        assert!(!matches_snapshot(&status_by_not_me, &left_backlog, Some("u-bruno")));
+        assert!(!matches_snapshot(&status_by_not_me, &left_backlog, None));
+
+        let assign_by_me = Watch::LinearAssigned {
+            to: Assignee::User { id: "u-ana".into(), name: "Ana".into() },
+            scope: scope.clone(),
+            by: By::Me,
+        };
+        let assign_by_not_me = Watch::LinearAssigned {
+            to: Assignee::User { id: "u-ana".into(), name: "Ana".into() },
+            scope,
+            by: By::NotMe,
+        };
+        assert!(matches_snapshot(&assign_by_me, &left_backlog, Some("u-me")));
+        assert!(!matches_snapshot(&assign_by_not_me, &left_backlog, Some("u-me")));
+        let no_assign_history = linear::IssueSnapshot { last_assignee: None, ..left_backlog };
+        assert!(!matches_snapshot(&assign_by_me, &no_assign_history, Some("u-me")));
     }
 
     #[test]

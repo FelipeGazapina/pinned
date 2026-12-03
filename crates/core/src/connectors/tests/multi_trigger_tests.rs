@@ -10,6 +10,8 @@ struct MultiFake {
     linear_issues: Vec<Value>,
     linear_labeled: Vec<Value>,
     linear_moves: Vec<String>,
+    fail_snapshot: bool,
+    snapshot_calls: usize,
     slack_history: Vec<Value>,
     slack_replies: BTreeMap<String, Vec<Value>>,
     slack_posts: Vec<String>,
@@ -59,13 +61,35 @@ fn serve_multi(fake: Arc<Mutex<MultiFake>>) -> String {
                     json!({ "data": { "issues": { "nodes": f.linear_labeled.clone() } } })
                 } else if query.contains("issues(") {
                     json!({ "data": { "issues": { "nodes": f.linear_issues.clone(), "pageInfo": { "endCursor": "c-1" } } } })
-                } else if query.contains("issue(id: $id)") {
+                } else if query.contains("issue(id: $id)") && query.contains("states { nodes") {
                     let states = json!([
                         { "id": "s-todo", "name": "Todo" },
                         { "id": "s-review", "name": "Ready to Review" },
                         { "id": "s-progress", "name": "In Progress" }
                     ]);
                     json!({ "data": { "issue": { "identifier": "ENG-42", "team": { "name": "Engineering", "states": { "nodes": states } } } } })
+                } else if query.contains("issue(id: $id)") {
+                    f.snapshot_calls += 1;
+                    if f.fail_snapshot {
+                        json!({ "errors": [{ "message": "temporary linear outage" }] })
+                    } else {
+                        let want_id = body["variables"]["id"].as_str().unwrap_or_default();
+                        let found = f
+                            .linear_issues
+                            .iter()
+                            .chain(f.linear_labeled.iter())
+                            .find(|i| i["id"].as_str() == Some(want_id) || i["identifier"].as_str() == Some(want_id))
+                            .cloned();
+                        match found {
+                            Some(mut issue) => {
+                                if let Some(labels) = issue.get_mut("labels").and_then(Value::as_object_mut) {
+                                    labels.entry("pageInfo").or_insert_with(|| json!({ "hasNextPage": false, "endCursor": null }));
+                                }
+                                json!({ "data": { "issue": issue } })
+                            }
+                            None => json!({ "data": { "issue": null } }),
+                        }
+                    }
                 } else if query.contains("issueUpdate(") {
                     let issue = body["variables"]["id"].as_str().unwrap_or_default().to_owned();
                     f.linear_moves.push(issue);
@@ -74,7 +98,10 @@ fn serve_multi(fake: Arc<Mutex<MultiFake>>) -> String {
                     json!({ "errors": [{ "message": format!("unexpected query: {query}") }] })
                 }
             } else if first_line.contains("conversations.list") {
-                json!({ "ok": true, "channels": [{ "id": "CQA", "name": "qa", "is_member": true }] })
+                json!({ "ok": true, "channels": [
+                    { "id": "CQA", "name": "qa", "is_member": true },
+                    { "id": "COPS", "name": "ops", "is_member": true }
+                ] })
             } else if first_line.contains("conversations.history") {
                 json!({ "ok": true, "messages": f.slack_history.clone() })
             } else if first_line.contains("conversations.replies") {
@@ -980,4 +1007,973 @@ fn save_connector_preserves_resets_and_prunes_trigger_since_for_multi_trigger_wo
         })
         .unwrap();
     assert!(!pruned.trigger_since.contains_key("t3"), "removed trigger watermark is pruned");
+}
+
+fn run_check_answering(connectors: &Connectors, fail_with: Option<&str>) -> (Vec<Run>, Option<String>) {
+    let opened = Mutex::new(vec![]);
+    let err = fail_with.map(str::to_owned);
+    let open = |work: Work| {
+        if let Work::Run(run) = &work {
+            opened.lock().unwrap().push(run.clone());
+        }
+        let err = err.clone();
+        async move {
+            match err {
+                Some(why) => Err(why),
+                None => Ok::<Option<Placement>, String>(Some(Placement { machine: "m1".into(), tab: "t1".into() })),
+            }
+        }
+    };
+    let check = block_on(connectors.check_once(&open));
+    (opened.into_inner().unwrap(), check.error)
+}
+
+#[derive(Clone, Default)]
+struct FaultyStorage {
+    inner: MemStorage,
+    fires: Arc<Mutex<BTreeMap<(String, String), String>>>,
+    fail_save: Arc<AtomicBool>,
+    fail_join: Arc<AtomicBool>,
+    fail_claim_on_complete: Arc<AtomicBool>,
+    released: Arc<Mutex<Vec<String>>>,
+}
+
+impl Storage for FaultyStorage {
+    fn load(&self) -> Option<Vec<u8>> {
+        self.inner.load()
+    }
+    fn save(&self, store: &[u8]) -> Result<(), String> {
+        if self.fail_save.load(Ordering::SeqCst) {
+            return Err("disk full".into());
+        }
+        self.inner.save(store)
+    }
+    fn key(&self, name: &str) -> Option<String> {
+        self.inner.key(name)
+    }
+    fn write_key(&self, name: &str, key: &str) -> Result<(), String> {
+        self.inner.write_key(name, key)
+    }
+    fn remove_key(&self, name: &str) {
+        self.inner.remove_key(name)
+    }
+    fn load_runs(&self) -> Option<Vec<u8>> {
+        None
+    }
+    fn save_runs(&self, _: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+    fn claim_fire(&self, workflow: &str, key: &str, claimer: &str, retry: bool) -> Result<bool, String> {
+        let mut fires = self.fires.lock().unwrap();
+        let id = (workflow.to_owned(), key.to_owned());
+        match fires.get(&id) {
+            Some(who) => Ok(retry && who == claimer),
+            None => {
+                fires.insert(id, claimer.to_owned());
+                Ok(true)
+            }
+        }
+    }
+    fn release_fire(&self, workflow: &str, key: &str, claimer: &str) -> Result<(), String> {
+        self.released.lock().unwrap().push(key.to_owned());
+        let mut fires = self.fires.lock().unwrap();
+        let id = (workflow.to_owned(), key.to_owned());
+        if fires.get(&id).is_some_and(|w| w == claimer) {
+            fires.remove(&id);
+        }
+        Ok(())
+    }
+    fn record_join_arrival(
+        &self,
+        workflow: &str,
+        join_node: &str,
+        correlation_key: &str,
+        expected_triggers: &[String],
+        arrival: &crate::trigger_join::JoinArrival,
+        window_secs: u64,
+        claimer: &str,
+    ) -> Result<Option<(String, Vec<crate::trigger_join::JoinArrival>)>, String> {
+        if self.fail_join.load(Ordering::SeqCst) {
+            return Err("join storage unavailable".into());
+        }
+        let mut entries = self.inner.joins.lock().unwrap();
+        let mut next = entries.clone();
+        let completed = record_join_in_vec(
+            &mut next,
+            workflow,
+            join_node,
+            correlation_key,
+            expected_triggers,
+            arrival,
+            window_secs,
+            Utc::now().timestamp(),
+        );
+        let claimed = match completed {
+            Some(arrivals) => {
+                if self.fail_claim_on_complete.load(Ordering::SeqCst) {
+                    return Err("claim failed on completion".into());
+                }
+                let fire_key = crate::trigger_join::cross_join_fire_key(&NodeId(join_node.into()), correlation_key, &arrivals);
+                let won = self.claim_fire(workflow, &fire_key, claimer, false)?;
+                if won { Some((fire_key, arrivals)) } else { None }
+            }
+            None => None,
+        };
+        *entries = next;
+        Ok(claimed)
+    }
+    fn clear_join_arrivals(&self, workflow: &str) -> Result<(), String> {
+        self.inner.clear_join_arrivals(workflow)
+    }
+}
+
+#[test]
+fn adding_second_trigger_does_not_replay_existing_handled_issues_or_errors() {
+    let _api = slack::lock_api();
+    let _restore = RestoreApis;
+    let fake = Arc::new(Mutex::new(MultiFake::default()));
+    let root = serve_multi(fake.clone());
+    linear::set_api(Some(format!("{root}graphql")));
+    slack::set_api_root(Some(root.clone()));
+
+    let t_add = ago(5);
+    fake.lock().unwrap().linear_labeled = vec![linear_issue_json(
+        "i-1",
+        "ENG-1",
+        "Todo",
+        None,
+        &["Bug"],
+        t_add,
+        ago(60),
+        vec![label_entry("hl-1", t_add, "Bug")],
+    )];
+
+    let dir = temp_dir("multi-s2-no-replay");
+    let ph_account = posthog::Account { host: posthog::US.into(), project: "p1".into(), project_name: "Proj 1".into(), key_hint: String::new() };
+    let wf_lin = Connector {
+        id: "wf-lin".into(),
+        name: "Bug".into(),
+        enabled: true,
+        trigger: Trigger::LinearLabel { label: "Bug".into() },
+        since: stamp(ago(20)),
+        handled: vec!["i-1".into()],
+        ..linear_connector()
+    };
+    let wf_obs = Connector {
+        id: "wf-obs".into(),
+        name: "Errors".into(),
+        enabled: true,
+        trigger: Trigger::Observability { source: ObservabilitySource::Posthog { project: "p1".into() } },
+        since: stamp(ago(20)),
+        handled: vec!["posthog:p1:e-1".into()],
+        ..linear_connector()
+    };
+    let bot = slack::Bot {
+        id: "UBOT".into(),
+        team_id: "T1".into(),
+        team: "Acme".into(),
+        user_id: "UBOT".into(),
+        name: "bot".into(),
+        app_id: "A1".into(),
+        key_hint: "1234".into(),
+    };
+    let store = Store {
+        slack: Some(bot.account()),
+        slack_bots: vec![bot],
+        posthog: Some(ph_account.clone()),
+        posthog_projects: vec![ph_account],
+        connectors: vec![wf_lin, wf_obs],
+        ..Store::default()
+    };
+    let storage = FileStorage::new(dir.clone());
+    storage.save(&serde_json::to_vec(&store).unwrap()).unwrap();
+    storage.write_key(LINEAR_KEY, "lin-s2").unwrap();
+    storage.write_key(SLACK_KEY, "xoxb-s2").unwrap();
+    storage.write_key(&slack_bot_key("UBOT"), "xoxb-s2").unwrap();
+    storage.write_key(POSTHOG_KEY, "phx-s2").unwrap();
+    storage.write_key(&posthog_key("p1"), "phx-s2").unwrap();
+    let connectors = Connectors::new(storage, "/bin/pinned".into());
+
+    let g_lin = Graph {
+        nodes: vec![
+            node("trigger", "Bug", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("t_slk", "QA", NodeKind::Trigger { watch: Watch::SlackMention { channel: "#qa".into() } }),
+            node("talk", "Talk", NodeKind::Talk { prompt: String::new() }),
+        ],
+        edges: vec![edge("trigger", "out", "talk"), edge("t_slk", "out", "talk")],
+    };
+    connectors
+        .save_connector(Connector { id: "wf-lin".into(), name: "Bug".into(), enabled: true, graph: Some(g_lin), ..linear_connector() })
+        .unwrap();
+
+    let g_obs = Graph {
+        nodes: vec![
+            node("trigger", "Errors", NodeKind::Trigger { watch: Watch::Observability { source: ObservabilitySource::Posthog { project: "p1".into() } } }),
+            node("t_slk", "QA", NodeKind::Trigger { watch: Watch::SlackMention { channel: "#qa".into() } }),
+            node("talk", "Talk", NodeKind::Talk { prompt: String::new() }),
+        ],
+        edges: vec![edge("trigger", "out", "talk"), edge("t_slk", "out", "talk")],
+    };
+    connectors
+        .save_connector(Connector { id: "wf-obs".into(), name: "Errors".into(), enabled: true, graph: Some(g_obs), ..linear_connector() })
+        .unwrap();
+
+    {
+        let mut s = connectors.store.lock().unwrap();
+        s.connectors.iter_mut().find(|c| c.id == "wf-obs").unwrap().enabled = false;
+    }
+    let (runs, err) = run_check(&connectors);
+    assert_eq!(err, None);
+    assert!(runs.is_empty(), "previously handled Linear issue i-1 must not replay after adding a second trigger");
+
+    {
+        let mut s = connectors.store.lock().unwrap();
+        s.connectors.iter_mut().find(|c| c.id == "wf-obs").unwrap().enabled = true;
+    }
+    let obs_hit = |eid: &str| {
+        let ek = observed_key("p1", eid);
+        let issue = posthog::Issue {
+            id: eid.into(),
+            title: "TypeError".into(),
+            description: Some("crash".into()),
+            occurrences: 3,
+            first_seen: stamp(t_add),
+            last_seen: stamp(t_add),
+            status: "active".into(),
+        };
+        TriggerHit {
+            workflow_id: "wf-obs".into(),
+            trigger_id: NodeId("trigger".into()),
+            trigger_name: "Errors".into(),
+            event_key: ek.clone(),
+            subject: Subject::LinearIssue { issue: ek },
+            input: TriggerInput::Observed {
+                source: ObservabilitySource::Posthog { project: "p1".into() },
+                project: "p1".into(),
+                id: eid.into(),
+                title: "TypeError".into(),
+                description: Some("crash".into()),
+                occurrences: 3,
+                first_seen: stamp(t_add),
+                last_seen: stamp(t_add),
+                url: "https://us.posthog.com/project/p1/error_tracking/e".into(),
+            },
+            history_id: None,
+            at: stamp(Utc::now()),
+            is_linear_change: false,
+            change_at: None,
+            change: None,
+            bot: String::new(),
+            observed_check: Some(("p1".into(), issue)),
+        }
+    };
+    let routed = block_on(connectors.route_trigger_hits(vec![obs_hit("e-1"), obs_hit("e-2")], None, Utc::now()));
+    assert_eq!(routed.errors, Vec::<String>::new());
+    assert_eq!(routed.starts.len(), 1, "already-handled e-1 is skipped while new e-2 starts");
+    assert_eq!(routed.starts[0].subject, Subject::LinearIssue { issue: "posthog:p1:e-2".into() });
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn downgrading_to_single_trigger_preserves_watermark_and_avoids_linear_change_refire() {
+    let _api = slack::lock_api();
+    let _restore = RestoreApis;
+    let fake = Arc::new(Mutex::new(MultiFake::default()));
+    let root = serve_multi(fake.clone());
+    linear::set_api(Some(format!("{root}graphql")));
+
+    let dir = temp_dir("multi-s3-downgrade");
+    let old_30d = stamp(ago(30 * 24 * 60));
+    let recent_watermark = stamp(ago(5));
+    let g_label_multi = Graph {
+        nodes: vec![
+            node("trigger", "Bug", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("t2", "QA", NodeKind::Trigger { watch: Watch::SlackMention { channel: "#qa".into() } }),
+            node("talk", "Talk", NodeKind::Talk { prompt: String::new() }),
+        ],
+        edges: vec![edge("trigger", "out", "talk"), edge("t2", "out", "talk")],
+    };
+    let mut wf_label = build_connector("wf-label", g_label_multi, ago(5));
+    wf_label.since = old_30d.clone();
+    wf_label.trigger_since.insert("trigger".into(), recent_watermark.clone());
+
+    let g_change_multi = Graph {
+        nodes: vec![
+            node("t_status", "Ready", NodeKind::Trigger {
+                watch: Watch::LinearStatus { from: String::new(), to: "Ready to Review".into(), scope: LinearScope::default(), by: By::Anyone },
+            }),
+            node("t_slk", "QA", NodeKind::Trigger { watch: Watch::SlackMention { channel: "#qa".into() } }),
+            node("talk", "Talk", NodeKind::Talk { prompt: String::new() }),
+        ],
+        edges: vec![edge("t_status", "out", "talk"), edge("t_slk", "out", "talk")],
+    };
+    let mut wf_change = build_connector("wf-change", g_change_multi, ago(30));
+    wf_change.since = old_30d;
+
+    let connectors = setup_connectors(dir.clone(), vec![wf_label, wf_change], "s3");
+
+    let g_label_single = Graph {
+        nodes: vec![
+            node("trigger", "Bug", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("talk", "Talk", NodeKind::Talk { prompt: String::new() }),
+        ],
+        edges: vec![edge("trigger", "out", "talk")],
+    };
+    let saved_label = connectors
+        .save_connector(Connector { id: "wf-label".into(), name: "WF".into(), enabled: true, graph: Some(g_label_single), ..linear_connector() })
+        .unwrap();
+    assert_eq!(saved_label.since, recent_watermark);
+    assert!(saved_label.trigger_since.is_empty());
+
+    let t_change = ago(10);
+    fake.lock().unwrap().linear_issues = vec![linear_issue_json(
+        "i-old-change",
+        "ENG-88",
+        "Ready to Review",
+        None,
+        &[],
+        t_change,
+        ago(60),
+        vec![status_entry("h-88", t_change, "Todo", "Ready to Review")],
+    )];
+    let g_change_single = Graph {
+        nodes: vec![
+            node("t_status", "Ready", NodeKind::Trigger {
+                watch: Watch::LinearStatus { from: String::new(), to: "Ready to Review".into(), scope: LinearScope::default(), by: By::Anyone },
+            }),
+            node("talk", "Talk", NodeKind::Talk { prompt: String::new() }),
+        ],
+        edges: vec![edge("t_status", "out", "talk")],
+    };
+    connectors
+        .save_connector(Connector { id: "wf-change".into(), name: "WF".into(), enabled: true, graph: Some(g_change_single), ..linear_connector() })
+        .unwrap();
+
+    let (runs, err) = run_check(&connectors);
+    assert_eq!(err, None);
+    assert!(runs.is_empty(), "10-minute-old Linear change must not refire after downgrading to single-trigger");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn failed_open_on_scan_trigger_and_all_linear_label_join_retries_next_check() {
+    let _api = slack::lock_api();
+    let _restore = RestoreApis;
+    let fake = Arc::new(Mutex::new(MultiFake::default()));
+    let root = serve_multi(fake.clone());
+    linear::set_api(Some(format!("{root}graphql")));
+
+    let t_add = recent(20);
+    fake.lock().unwrap().linear_labeled = vec![linear_issue_json(
+        "i-scan",
+        "ENG-11",
+        "Ready to Review",
+        None,
+        &["Bug"],
+        t_add,
+        ago(30),
+        vec![label_entry("hl-11", t_add, "Bug")],
+    )];
+
+    let g_or = Graph {
+        nodes: vec![
+            node("t1", "Bug", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("t2", "Urgent", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Urgent".into() } }),
+            node("talk", "Talk", NodeKind::Talk { prompt: String::new() }),
+        ],
+        edges: vec![edge("t1", "out", "talk"), edge("t2", "out", "talk")],
+    };
+    let g_join = Graph {
+        nodes: vec![
+            node("t_lbl", "Bug", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("t_st", "Ready", NodeKind::Trigger {
+                watch: Watch::LinearStatus { from: String::new(), to: "Ready to Review".into(), scope: LinearScope::default(), by: By::Anyone },
+            }),
+            node("j1", "Wait", NodeKind::Join(Join::default())),
+            node("talk", "Talk", NodeKind::Talk { prompt: String::new() }),
+        ],
+        edges: vec![edge("t_lbl", "out", "j1"), edge("t_st", "out", "j1"), edge("j1", "out", "talk")],
+    };
+
+    for (tag, g) in [("s4-or", g_or), ("s4-join", g_join)] {
+        let dir = temp_dir(tag);
+        let wf = build_connector("wf-s4", g, ago(10));
+        let connectors = setup_connectors(dir.clone(), vec![wf], tag);
+
+        let (runs1, err1) = run_check_answering(&connectors, Some("machine offline"));
+        assert_eq!(runs1.len(), 1);
+        assert!(err1.is_some(), "{tag}: failed open reports error");
+
+        let (runs2, err2) = run_check_answering(&connectors, None);
+        assert_eq!(err2, None, "{tag}: retry succeeds cleanly");
+        assert_eq!(runs2.len(), 1, "{tag}: next check retries and opens the session");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn failed_open_on_multi_trigger_linear_change_retries_via_change_retries() {
+    let _api = slack::lock_api();
+    let _restore = RestoreApis;
+    let fake = Arc::new(Mutex::new(MultiFake::default()));
+    let root = serve_multi(fake.clone());
+    linear::set_api(Some(format!("{root}graphql")));
+    slack::set_api_root(Some(root));
+
+    let t_move = ago(10);
+    fake.lock().unwrap().linear_issues = vec![linear_issue_json(
+        "i-chg",
+        "ENG-12",
+        "Ready to Review",
+        None,
+        &[],
+        t_move,
+        ago(60),
+        vec![status_entry("h-12", t_move, "Todo", "Ready to Review")],
+    )];
+
+    let g = Graph {
+        nodes: vec![
+            node("t_st", "Ready", NodeKind::Trigger {
+                watch: Watch::LinearStatus { from: String::new(), to: "Ready to Review".into(), scope: LinearScope::default(), by: By::Anyone },
+            }),
+            node("t_slk", "QA", NodeKind::Trigger { watch: Watch::SlackMention { channel: "#qa".into() } }),
+            node("talk", "Talk", NodeKind::Talk { prompt: String::new() }),
+        ],
+        edges: vec![edge("t_st", "out", "talk"), edge("t_slk", "out", "talk")],
+    };
+    let dir = temp_dir("multi-s4-change-retry");
+    let wf = build_connector("wf-s4-chg", g, ago(20));
+    let connectors = setup_connectors(dir.clone(), vec![wf], "s4-chg");
+
+    let (runs1, err1) = run_check_answering(&connectors, Some("machine offline"));
+    assert_eq!(runs1.len(), 1);
+    assert!(err1.is_some());
+    assert!(
+        !connectors.store.lock().unwrap().change_retries.get("wf-s4-chg").map_or(true, BTreeMap::is_empty),
+        "failed open must persist retry in change_retries"
+    );
+
+    let (runs2, err2) = run_check_answering(&connectors, None);
+    assert_eq!(err2, None);
+    assert_eq!(runs2.len(), 1, "check 2 retries via change_retries even though trigger_since passed t_move");
+    assert!(
+        connectors.store.lock().unwrap().change_retries.get("wf-s4-chg").map_or(true, BTreeMap::is_empty),
+        "retry is cleared after succeeding"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn storage_error_during_cross_join_arrival_or_claim_preserves_join_for_retry() {
+    let _api = slack::lock_api();
+    let _restore = RestoreApis;
+    let fake = Arc::new(Mutex::new(MultiFake::default()));
+    let root = serve_multi(fake.clone());
+    linear::set_api(Some(format!("{root}graphql")));
+    slack::set_api_root(Some(root));
+
+    let g = Graph {
+        nodes: vec![
+            node("t_lin", "Moved", NodeKind::Trigger {
+                watch: Watch::LinearStatus { from: String::new(), to: "Ready to Review".into(), scope: LinearScope::default(), by: By::Anyone },
+            }),
+            node("t_slk", "QA", NodeKind::Trigger { watch: Watch::SlackMention { channel: "#qa".into() } }),
+            node("j1", "Wait", NodeKind::Join(Join { match_by: JoinMatch::Auto, window_minutes: 60 })),
+            node("talk", "Talk", NodeKind::Talk { prompt: String::new() }),
+        ],
+        edges: vec![edge("t_lin", "out", "j1"), edge("t_slk", "out", "j1"), edge("j1", "out", "talk")],
+    };
+    let bot = slack::Bot {
+        id: "UBOT".into(),
+        team_id: "T1".into(),
+        team: "Acme".into(),
+        user_id: "UBOT".into(),
+        name: "bot".into(),
+        app_id: "A1".into(),
+        key_hint: "1234".into(),
+    };
+    let wf = build_connector("wf-m1", g, ago(20));
+    let store = Store { slack: Some(bot.account()), slack_bots: vec![bot], connectors: vec![wf], ..Store::default() };
+    let storage = FaultyStorage::default();
+    storage.save(&serde_json::to_vec(&store).unwrap()).unwrap();
+    storage.write_key(LINEAR_KEY, "lin-m1").unwrap();
+    storage.write_key(SLACK_KEY, "xoxb-m1").unwrap();
+    storage.write_key(&slack_bot_key("UBOT"), "xoxb-m1").unwrap();
+    let connectors = Connectors::new(storage.clone(), "/bin/pinned".into());
+
+    let t_move = recent(20);
+    fake.lock().unwrap().linear_issues = vec![linear_issue_json(
+        "i-m1",
+        "ENG-55",
+        "Ready to Review",
+        None,
+        &[],
+        t_move,
+        ago(60),
+        vec![status_entry("h-m1", t_move, "Todo", "Ready to Review")],
+    )];
+    storage.fail_join.store(true, Ordering::SeqCst);
+    let (runs, err) = run_check(&connectors);
+    assert!(runs.is_empty());
+    assert!(err.is_some());
+    assert!(
+        storage.released.lock().unwrap().iter().any(|k| k.starts_with("arrival:j1:t_lin:")),
+        "failed record_join_arrival must release arrival: claim"
+    );
+
+    storage.fail_join.store(false, Ordering::SeqCst);
+    let (runs, err) = run_check(&connectors);
+    assert_eq!(err, None);
+    assert!(runs.is_empty());
+
+    let ts = slack_ts(recent(10));
+    let msg = json!({ "ts": ts, "thread_ts": ts, "user": "UANA", "text": "<@UBOT> check ENG-55" });
+    fake.lock().unwrap().slack_history = vec![msg.clone()];
+    fake.lock().unwrap().slack_replies.insert(ts, vec![msg]);
+    storage.fail_claim_on_complete.store(true, Ordering::SeqCst);
+    let (runs, err) = run_check(&connectors);
+    assert!(runs.is_empty());
+    assert!(err.is_some());
+
+    storage.fail_claim_on_complete.store(false, Ordering::SeqCst);
+    let (runs, err) = run_check(&connectors);
+    assert_eq!(err, None);
+    assert_eq!(runs.len(), 1, "join completes cleanly once transient storage error clears");
+}
+
+#[test]
+fn two_edits_in_one_check_do_not_refire_after_restart_or_second_hub() {
+    let _api = slack::lock_api();
+    let _restore = RestoreApis;
+    let fake = Arc::new(Mutex::new(MultiFake::default()));
+    let root = serve_multi(fake.clone());
+    linear::set_api(Some(format!("{root}graphql")));
+
+    let t1 = recent(20);
+    let t2 = recent(10);
+    fake.lock().unwrap().linear_issues = vec![linear_issue_json(
+        "i-m2",
+        "ENG-22",
+        "Ready to Review",
+        Some(("u-ana", "Ana")),
+        &[],
+        t2,
+        ago(60),
+        vec![
+            assigned_entry("h-1", t1, "u-ana", "Ana"),
+            status_entry("h-2", t2, "Todo", "Ready to Review"),
+        ],
+    )];
+
+    let g = Graph {
+        nodes: vec![
+            node("t_st", "Ready", NodeKind::Trigger {
+                watch: Watch::LinearStatus { from: String::new(), to: "Ready to Review".into(), scope: LinearScope::default(), by: By::Anyone },
+            }),
+            node("t_as", "Ana", NodeKind::Trigger {
+                watch: Watch::LinearAssigned { to: Assignee::User { id: "u-ana".into(), name: "Ana".into() }, scope: LinearScope::default(), by: By::Anyone },
+            }),
+            node("j1", "Wait", NodeKind::Join(Join::default())),
+            node("talk", "Talk", NodeKind::Talk { prompt: String::new() }),
+        ],
+        edges: vec![edge("t_st", "out", "j1"), edge("t_as", "out", "j1"), edge("j1", "out", "talk")],
+    };
+    let dir = temp_dir("multi-m2-two-edits");
+    let wf = build_connector("wf-m2", g, ago(10));
+    let instance1 = setup_connectors(dir.clone(), vec![wf], "m2");
+
+    let (runs1, err1) = run_check(&instance1);
+    assert_eq!(err1, None);
+    assert_eq!(runs1.len(), 1, "instance 1 fires once for assign + move in one check");
+
+    let instance2 = Connectors::new(FileStorage::new(dir.clone()), "/bin/pinned".into());
+    let (runs2, err2) = run_check(&instance2);
+    assert_eq!(err2, None);
+    assert_eq!(runs2.len(), 0, "second hub / restart must not refire on h-2");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn second_mention_in_same_slack_thread_completes_join() {
+    let _api = slack::lock_api();
+    let _restore = RestoreApis;
+    let fake = Arc::new(Mutex::new(MultiFake::default()));
+    let root = serve_multi(fake.clone());
+    linear::set_api(Some(format!("{root}graphql")));
+    slack::set_api_root(Some(root));
+
+    let g = Graph {
+        nodes: vec![
+            node("t_lin", "Bug", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("t_slk", "QA", NodeKind::Trigger { watch: Watch::SlackMention { channel: "#qa".into() } }),
+            node("j1", "Wait", NodeKind::Join(Join { match_by: JoinMatch::Auto, window_minutes: 60 })),
+            node("talk", "Talk", NodeKind::Talk { prompt: String::new() }),
+        ],
+        edges: vec![edge("t_lin", "out", "j1"), edge("t_slk", "out", "j1"), edge("j1", "out", "talk")],
+    };
+    let dir = temp_dir("multi-m3-second-mention");
+    let wf = build_connector("wf-m3", g, ago(10));
+    let connectors = setup_connectors(dir.clone(), vec![wf], "m3");
+
+    let t_add = recent(25);
+    let ts_root = slack_ts(recent(20));
+    let m1 = json!({ "ts": ts_root, "thread_ts": ts_root, "user": "UANA", "text": "<@UBOT> hi" });
+    {
+        let mut f = fake.lock().unwrap();
+        f.linear_labeled = vec![linear_issue_json("i-42", "ENG-42", "Todo", None, &["Bug"], t_add, ago(60), vec![label_entry("hl-42", t_add, "Bug")])];
+        f.slack_history = vec![m1.clone()];
+        f.slack_replies.insert(ts_root.clone(), vec![m1.clone()]);
+    }
+    let (runs1, err1) = run_check(&connectors);
+    assert_eq!(err1, None);
+    assert!(runs1.is_empty(), "first mention has no issue key so join stays pending");
+
+    let ts_reply = slack_ts(recent(5));
+    let m2 = json!({ "ts": ts_reply, "thread_ts": ts_root, "user": "UANA", "text": "<@UBOT> check ENG-42" });
+    let root_with_reply = json!({ "ts": ts_root, "thread_ts": ts_root, "latest_reply": ts_reply, "user": "UANA", "text": "<@UBOT> hi" });
+    {
+        let mut f = fake.lock().unwrap();
+        f.slack_history = vec![root_with_reply];
+        f.slack_replies.insert(ts_root.clone(), vec![m1, m2]);
+    }
+    let (runs2, err2) = run_check(&connectors);
+    assert_eq!(err2, None);
+    assert_eq!(runs2.len(), 1, "second mention in same thread must complete the join");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn all_linear_join_enforces_from_and_by_on_sibling_triggers_via_issue_snapshot() {
+    let _api = slack::lock_api();
+    let _restore = RestoreApis;
+    let fake = Arc::new(Mutex::new(MultiFake::default()));
+    let root = serve_multi(fake.clone());
+    linear::set_api(Some(format!("{root}graphql")));
+
+    let g = Graph {
+        nodes: vec![
+            node("t_leave", "Leaves Backlog", NodeKind::Trigger {
+                watch: Watch::LinearStatus { from: "Backlog".into(), to: String::new(), scope: LinearScope::default(), by: By::NotMe },
+            }),
+            node("t_assign", "Assigned to Ana", NodeKind::Trigger {
+                watch: Watch::LinearAssigned { to: Assignee::User { id: "u-ana".into(), name: "Ana".into() }, scope: LinearScope::default(), by: By::Anyone },
+            }),
+            node("j1", "Wait", NodeKind::Join(Join::default())),
+            node("talk", "Talk", NodeKind::Talk { prompt: String::new() }),
+        ],
+        edges: vec![edge("t_leave", "out", "j1"), edge("t_assign", "out", "j1"), edge("j1", "out", "talk")],
+    };
+    let dir = temp_dir("multi-m4-from-by");
+    let wf = build_connector("wf-m4", g, ago(20));
+    let connectors = setup_connectors(dir.clone(), vec![wf], "m4");
+
+    let t1 = recent(30);
+    fake.lock().unwrap().linear_issues = vec![linear_issue_json(
+        "i-m4",
+        "ENG-44",
+        "Backlog",
+        Some(("u-ana", "Ana")),
+        &[],
+        t1,
+        ago(60),
+        vec![assigned_entry("h-a1", t1, "u-ana", "Ana")],
+    )];
+    let (runs1, err1) = run_check(&connectors);
+    assert_eq!(err1, None);
+    assert!(runs1.is_empty(), "must not fire while issue is still in Backlog");
+    assert!(fake.lock().unwrap().snapshot_calls >= 1, "must fetch issue_snapshot on demand");
+
+    let t2 = recent(20);
+    fake.lock().unwrap().linear_issues = vec![linear_issue_json(
+        "i-m4",
+        "ENG-44",
+        "In Progress",
+        Some(("u-ana", "Ana")),
+        &[],
+        t2,
+        ago(60),
+        vec![
+            assigned_entry("h-a1", t1, "u-ana", "Ana"),
+            json!({
+                "id": "h-me",
+                "createdAt": stamp(t2),
+                "actor": { "id": "u-me", "name": "Me" },
+                "fromState": { "name": "Backlog" },
+                "toState": { "name": "In Progress" },
+                "fromAssignee": null,
+                "toAssignee": null,
+            }),
+        ],
+    )];
+    let (runs2, err2) = run_check(&connectors);
+    assert_eq!(err2, None);
+    assert!(runs2.is_empty(), "status move by viewer must not match By::NotMe");
+
+    let t3 = recent(10);
+    fake.lock().unwrap().linear_issues = vec![linear_issue_json(
+        "i-m4",
+        "ENG-44",
+        "In Progress",
+        Some(("u-ana", "Ana")),
+        &[],
+        t3,
+        ago(60),
+        vec![
+            assigned_entry("h-a1", t1, "u-ana", "Ana"),
+            status_entry("h-other", t3, "Backlog", "In Progress"),
+        ],
+    )];
+    let (runs3, err3) = run_check(&connectors);
+    assert_eq!(err3, None);
+    assert_eq!(runs3.len(), 1, "fires once issue leaves Backlog by NotMe while assigned to Ana");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn failed_store_save_rolls_back_seen_and_releases_claims() {
+    let _api = slack::lock_api();
+    let _restore = RestoreApis;
+    let fake = Arc::new(Mutex::new(MultiFake::default()));
+    let root = serve_multi(fake.clone());
+    linear::set_api(Some(format!("{root}graphql")));
+
+    let t_add = recent(20);
+    fake.lock().unwrap().linear_labeled = vec![linear_issue_json(
+        "i-m5",
+        "ENG-51",
+        "Ready to Review",
+        None,
+        &["Bug"],
+        t_add,
+        ago(60),
+        vec![label_entry("hl-51", t_add, "Bug")],
+    )];
+
+    let g = Graph {
+        nodes: vec![
+            node("t_lbl", "Bug", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("t_st", "Ready", NodeKind::Trigger {
+                watch: Watch::LinearStatus { from: String::new(), to: "Ready to Review".into(), scope: LinearScope::default(), by: By::Anyone },
+            }),
+            node("j1", "Wait", NodeKind::Join(Join::default())),
+            node("talk", "Talk", NodeKind::Talk { prompt: String::new() }),
+        ],
+        edges: vec![edge("t_lbl", "out", "j1"), edge("t_st", "out", "j1"), edge("j1", "out", "talk")],
+    };
+    let wf = build_connector("wf-m5", g, ago(10));
+    let store = Store { connectors: vec![wf], ..Store::default() };
+    let storage = FaultyStorage::default();
+    storage.save(&serde_json::to_vec(&store).unwrap()).unwrap();
+    storage.write_key(LINEAR_KEY, "lin-m5").unwrap();
+    let connectors = Connectors::new(storage.clone(), "/bin/pinned".into());
+
+    storage.fail_save.store(true, Ordering::SeqCst);
+    let (runs1, err1) = run_check(&connectors);
+    assert!(runs1.is_empty(), "failed save must not start runs");
+    assert!(err1.is_some());
+    assert!(
+        connectors.store.lock().unwrap().connectors[0].handled.is_empty(),
+        "failed save must roll back in-memory seen entries"
+    );
+    assert!(storage.fires.lock().unwrap().is_empty(), "failed save must release won claim_fire keys");
+
+    storage.fail_save.store(false, Ordering::SeqCst);
+    let (runs2, err2) = run_check(&connectors);
+    assert_eq!(err2, None);
+    assert_eq!(runs2.len(), 1, "check 2 succeeds and fires once after save recovers");
+}
+
+#[test]
+fn unparseable_store_refuses_save_and_preserves_original_bytes() {
+    let dir = temp_dir("multi-m6-broken-store");
+    let raw = br#"{ "connectors": [{ "id": "c1", "graph": { "nodes": [{ "kind": { "futureUnknown": true } }] } }] }"#;
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("connectors.json"), raw).unwrap();
+
+    let connectors = Connectors::new(FileStorage::new(dir.clone()), "/bin/pinned".into());
+    assert!(connectors.last_check().and_then(|c| c.error).is_some(), "broken store error is surfaced");
+    let res = connectors.save_connector(Connector { id: String::new(), name: "New".into(), enabled: true, ..linear_connector() });
+    assert!(res.is_err(), "save_connector must refuse while store is broken");
+    assert_eq!(std::fs::read(dir.join("connectors.json")).unwrap(), raw, "original bytes on disk must remain untouched");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn changing_joined_trigger_or_deleting_workflow_clears_stale_join_arrivals() {
+    let _api = slack::lock_api();
+    let _restore = RestoreApis;
+    let fake = Arc::new(Mutex::new(MultiFake::default()));
+    let root = serve_multi(fake.clone());
+    linear::set_api(Some(format!("{root}graphql")));
+    slack::set_api_root(Some(root));
+
+    let g_qa = Graph {
+        nodes: vec![
+            node("t_lin", "Bug", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("t_slk", "QA", NodeKind::Trigger { watch: Watch::SlackMention { channel: "#qa".into() } }),
+            node("j1", "Wait", NodeKind::Join(Join { match_by: JoinMatch::Auto, window_minutes: 60 })),
+            node("talk", "Talk", NodeKind::Talk { prompt: String::new() }),
+        ],
+        edges: vec![edge("t_lin", "out", "j1"), edge("t_slk", "out", "j1"), edge("j1", "out", "talk")],
+    };
+    let dir = temp_dir("multi-m7-clear-joins");
+    let wf = build_connector("wf-m7", g_qa, ago(10));
+    let connectors = setup_connectors(dir.clone(), vec![wf], "m7");
+
+    let ts = slack_ts(recent(15));
+    let msg = json!({ "ts": ts, "thread_ts": ts, "user": "UANA", "text": "<@UBOT> check ENG-70" });
+    fake.lock().unwrap().slack_history = vec![msg.clone()];
+    fake.lock().unwrap().slack_replies.insert(ts, vec![msg]);
+    let (runs1, err1) = run_check(&connectors);
+    assert_eq!(err1, None);
+    assert!(runs1.is_empty());
+
+    let g_ops = Graph {
+        nodes: vec![
+            node("t_lin", "Bug", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("t_slk", "Ops", NodeKind::Trigger { watch: Watch::SlackMention { channel: "#ops".into() } }),
+            node("j1", "Wait", NodeKind::Join(Join { match_by: JoinMatch::Auto, window_minutes: 60 })),
+            node("talk", "Talk", NodeKind::Talk { prompt: String::new() }),
+        ],
+        edges: vec![edge("t_lin", "out", "j1"), edge("t_slk", "out", "j1"), edge("j1", "out", "talk")],
+    };
+    connectors
+        .save_connector(Connector { id: "wf-m7".into(), name: "WF".into(), enabled: true, graph: Some(g_ops), ..linear_connector() })
+        .unwrap();
+
+    let t_add = recent(5);
+    {
+        let mut f = fake.lock().unwrap();
+        f.slack_history.clear();
+        f.linear_labeled = vec![linear_issue_json("i-70", "ENG-70", "Todo", None, &["Bug"], t_add, ago(60), vec![label_entry("hl-70", t_add, "Bug")])];
+    }
+    let (runs2, err2) = run_check(&connectors);
+    assert_eq!(err2, None);
+    assert!(runs2.is_empty(), "Linear arrival must not complete with cleared stale #qa arrival");
+
+    let before_del: Vec<FileJoinArrival> = serde_json::from_slice(&std::fs::read(dir.join(JOINS_FILE)).unwrap()).unwrap();
+    assert_eq!(before_del.len(), 1, "Linear ENG-70 arrival is currently pending in joins.json");
+    connectors.delete_connector("wf-m7").unwrap();
+    let after_del: Vec<FileJoinArrival> = serde_json::from_slice(&std::fs::read(dir.join(JOINS_FILE)).unwrap()).unwrap();
+    assert!(after_del.is_empty(), "delete_connector must clear joins.json arrivals for the deleted workflow");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn seen_handled_is_bounded_and_stripped_from_presented() {
+    let mut handled = vec!["raw-issue-1".to_owned(), "raw-issue-2".to_owned()];
+    for i in 0..(MAX_SEEN_HANDLED + 50) {
+        assert!(push_seen(&mut handled, format!("seen:t1:ev-{i}")));
+    }
+    assert_eq!(handled.iter().filter(|k| k.starts_with("seen:")).count(), MAX_SEEN_HANDLED);
+    assert!(handled.contains(&"raw-issue-1".to_owned()), "non-seen entries are preserved");
+    assert!(handled.contains(&"raw-issue-2".to_owned()));
+    assert!(!handled.contains(&"seen:t1:ev-0".to_owned()), "oldest seen entries are evicted");
+    assert!(handled.contains(&format!("seen:t1:ev-{}", MAX_SEEN_HANDLED + 49)));
+
+    let c = Connector { handled, ..linear_connector() };
+    let view = presented(c);
+    assert_eq!(view.handled, vec!["raw-issue-1", "raw-issue-2"], "presented strips seen: entries");
+}
+
+#[test]
+fn keep_posthog_first_project_resets_multi_trigger_observability_since() {
+    let storage = MemStorage::default();
+    let old = "2026-01-01T00:00:00Z".to_owned();
+    let g = Graph {
+        nodes: vec![
+            node("t_obs", "PostHog", NodeKind::Trigger { watch: Watch::Observability { source: ObservabilitySource::Posthog { project: String::new() } } }),
+            node("t_slk", "QA", NodeKind::Trigger { watch: Watch::SlackMention { channel: "#qa".into() } }),
+            node("talk", "Talk", NodeKind::Talk { prompt: String::new() }),
+        ],
+        edges: vec![edge("t_obs", "out", "talk"), edge("t_slk", "out", "talk")],
+    };
+    let mut wf = build_connector("wf-ph", g, ago(10));
+    wf.enabled = false;
+    wf.trigger_since.insert("t_obs".into(), old.clone());
+    wf.trigger_since.insert("t_slk".into(), old.clone());
+    storage.save(&serde_json::to_vec(&Store { connectors: vec![wf], ..Store::default() }).unwrap()).unwrap();
+    let connectors = Connectors::new(storage, "/bin/pinned".into());
+
+    let account = posthog::Account { host: "https://us.posthog.com".into(), project: "123".into(), project_name: "Main".into(), key_hint: String::new() };
+    connectors.keep_posthog(account, "phx-first").unwrap();
+    let store = connectors.store.lock().unwrap();
+    let c = store.connectors.iter().find(|c| c.id == "wf-ph").unwrap();
+    assert_ne!(c.since_for("t_obs"), old, "empty-project observability trigger watermark resets on first PostHog connect");
+    assert_eq!(c.since_for("t_slk"), old, "non-observability trigger watermark stays untouched");
+}
+
+#[test]
+fn run_now_succeeds_for_multi_trigger_starting_with_slack_message() {
+    let storage = MemStorage::default();
+    let g = Graph {
+        nodes: vec![
+            node("t1", "Msgs", NodeKind::Trigger { watch: Watch::SlackMessage { channel: "#qa".into(), apps: false } }),
+            node("t2", "Bug", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("j1", "Wait", NodeKind::Join(Join::default())),
+            node("talk", "Talk", NodeKind::Talk { prompt: "Inspect".into() }),
+        ],
+        edges: vec![edge("t1", "out", "j1"), edge("t2", "out", "j1"), edge("j1", "out", "talk")],
+    };
+    let wf = build_connector("wf-run-now", g, ago(10));
+    storage.save(&serde_json::to_vec(&Store { connectors: vec![wf], ..Store::default() }).unwrap()).unwrap();
+    let connectors = Connectors::new(storage, "/bin/pinned".into());
+
+    let run = connectors.run_now("wf-run-now", "Ana").expect("multi-trigger workflow starting with SlackMessage supports run_now");
+    assert_eq!(run.connector, "wf-run-now");
+}
+
+#[test]
+fn multiple_issue_keys_in_one_slack_thread_complete_sequentially_without_dropping() {
+    let _api = slack::lock_api();
+    let _restore = RestoreApis;
+    let fake = Arc::new(Mutex::new(MultiFake::default()));
+    let root = serve_multi(fake.clone());
+    linear::set_api(Some(format!("{root}graphql")));
+    slack::set_api_root(Some(root));
+
+    let g = Graph {
+        nodes: vec![
+            node("t_lin", "Bug", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("t_slk", "QA", NodeKind::Trigger { watch: Watch::SlackMention { channel: "#qa".into() } }),
+            node("j1", "Wait", NodeKind::Join(Join { match_by: JoinMatch::Auto, window_minutes: 60 })),
+            node("talk", "Talk", NodeKind::Talk { prompt: "Work on {{issue.identifier}}".into() }),
+        ],
+        edges: vec![edge("t_lin", "out", "j1"), edge("t_slk", "out", "j1"), edge("j1", "out", "talk")],
+    };
+    let dir = temp_dir("multi-two-keys-one-thread");
+    let wf = build_connector("wf-2k", g, ago(10));
+    let connectors = setup_connectors(dir.clone(), vec![wf], "2k");
+
+    let t_add = recent(20);
+    fake.lock().unwrap().linear_labeled = vec![
+        linear_issue_json("i-1", "ENG-1", "Todo", None, &["Bug"], t_add, ago(60), vec![label_entry("hl-1", t_add, "Bug")]),
+        linear_issue_json("i-2", "ENG-2", "Todo", None, &["Bug"], t_add, ago(60), vec![label_entry("hl-2", t_add, "Bug")]),
+    ];
+    let (runs0, err0) = run_check(&connectors);
+    assert_eq!(err0, None);
+    assert!(runs0.is_empty());
+
+    let ts = slack_ts(recent(10));
+    let msg = json!({ "ts": ts, "thread_ts": ts, "user": "UANA", "text": "<@UBOT> check ENG-1 and ENG-2" });
+    {
+        let mut f = fake.lock().unwrap();
+        f.slack_history = vec![msg.clone()];
+        f.slack_replies.insert(ts, vec![msg]);
+    }
+    let (runs1, err1) = run_check(&connectors);
+    assert_eq!(err1, None);
+    assert_eq!(runs1.len(), 1, "check 1 starts ENG-1 without dropping ENG-2");
+    assert!(runs1[0].args.last().unwrap().contains("ENG-1"));
+
+    for run in connectors.runs.lock().unwrap().iter_mut() {
+        run.status = Status::Done;
+    }
+
+    let (runs2, err2) = run_check(&connectors);
+    assert_eq!(err2, None);
+    assert_eq!(runs2.len(), 1, "check 2 completes ENG-2 without dropping it");
+    assert!(runs2[0].args.last().unwrap().contains("ENG-2"));
+    let _ = std::fs::remove_dir_all(dir);
 }

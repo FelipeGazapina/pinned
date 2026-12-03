@@ -2526,7 +2526,8 @@ impl Storage for PgStorage {
         expected_triggers: &[String],
         arrival: &pinned_core::trigger_join::JoinArrival,
         window_secs: u64,
-    ) -> Result<Option<Vec<pinned_core::trigger_join::JoinArrival>>, String> {
+        claimer: &str,
+    ) -> Result<Option<(String, Vec<pinned_core::trigger_join::JoinArrival>)>, String> {
         let Some(fires) = &self.0.fires else { return Err("no database to record join arrival in".into()) };
         let payload = serde_json::to_value(arrival).map_err(|e| e.to_string())?;
         let record = async {
@@ -2541,17 +2542,24 @@ impl Storage for PgStorage {
                     &arrival.trigger_node,
                     &payload,
                     window_secs,
+                    claimer,
                 ),
             )
             .await
             .map_err(|_| "could not record join arrival: the database did not answer".to_owned())?
         };
-        let Some(values) = wait_on_fires(fires, record)? else { return Ok(None) };
-        let mut arrivals = Vec::with_capacity(values.len());
-        for value in values {
-            arrivals.push(serde_json::from_value(value).map_err(|e| format!("could not read join arrival: {e}"))?);
-        }
-        Ok(Some(arrivals))
+        wait_on_fires(fires, record)
+    }
+
+    fn clear_join_arrivals(&self, workflow: &str) -> Result<(), String> {
+        let Some(fires) = &self.0.fires else { return Ok(()) };
+        let clear = async {
+            tokio::time::timeout(CLAIM_WAIT, fires.db.clear_join_arrivals(fires.account, workflow))
+                .await
+                .map_err(|_| "could not clear join arrivals: the database did not answer".to_owned())?
+                .map(drop)
+        };
+        wait_on_fires(fires, clear)
     }
 }
 

@@ -23,6 +23,20 @@ pub struct LinearUser {
     pub name: String,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct StatusTransition {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub actor: Person,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct AssigneeTransition {
+    pub from: Option<Person>,
+    pub to: Option<Person>,
+    pub actor: Person,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 pub struct IssueSnapshot {
     pub state: Option<String>,
@@ -31,6 +45,10 @@ pub struct IssueSnapshot {
     pub team_key: String,
     pub team_name: String,
     pub project: Option<String>,
+    #[serde(default)]
+    pub last_status: Option<StatusTransition>,
+    #[serde(default)]
+    pub last_assignee: Option<AssigneeTransition>,
 }
 
 #[derive(Deserialize, Debug, PartialEq)]
@@ -40,8 +58,6 @@ pub struct Issue {
     pub title: String,
     pub description: Option<String>,
     pub url: String,
-    #[serde(default)]
-    pub snapshot: IssueSnapshot,
     #[serde(default)]
     pub history_id: Option<String>,
 }
@@ -290,35 +306,75 @@ fn labeled(data: &Value, label: &str, since: &str) -> Result<Vec<Issue>, String>
             continue;
         }
         let mut issue: Issue = serde_json::from_value(i.clone()).map_err(|e| format!("Linear sent a bad issue: {e}"))?;
-        issue.snapshot = snapshot_of(i);
         issue.history_id = added.and_then(|h| h["id"].as_str()).filter(|id| !id.is_empty()).map(str::to_owned);
         out.push(issue);
     }
     Ok(out)
 }
 
+fn labeled_issues_query() -> &'static str {
+    "query($label: String!, $since: DateTimeOrDuration!) {
+       issues(first: 50, orderBy: updatedAt, filter: { updatedAt: { gt: $since }, labels: { some: { name: { eqIgnoreCase: $label } } } }) {
+         nodes {
+           id identifier title description url createdAt
+           history(first: 50) { nodes { id createdAt addedLabels { name } } }
+         }
+       }
+     }"
+}
+
 /// Issues carrying `label` that were created after `since` (RFC 3339), or that had `label` added
 /// after it. Adding a label bumps `updatedAt`, so filtering on that finds both kinds.
 pub async fn labeled_issues(key: &str, label: &str, since: &str) -> Result<Vec<Issue>, String> {
-    let data = query(
-        key,
-        "query($label: String!, $since: DateTimeOrDuration!) {
-           issues(first: 50, orderBy: updatedAt, filter: { updatedAt: { gt: $since }, labels: { some: { name: { eqIgnoreCase: $label } } } }) {
-             nodes {
-               id identifier title description url createdAt
-               state { name }
-               assignee { id name }
-               labels(first: 50) { nodes { name } }
-               team { key name }
-               project { name }
-               history(first: 50) { nodes { id createdAt addedLabels { name } } }
-             }
-           }
-         }",
-        json!({ "label": label, "since": since }),
-    )
-    .await?;
+    let data = query(key, labeled_issues_query(), json!({ "label": label, "since": since })).await?;
     labeled(&data, label, since)
+}
+
+fn issue_snapshot_query() -> &'static str {
+    "query($id: String!) {
+       issue(id: $id) {
+         state { name }
+         assignee { id name }
+         team { key name }
+         project { name }
+         labels(first: 100) { nodes { name } pageInfo { hasNextPage endCursor } }
+         history(first: 20) { nodes { id createdAt actor { id name } fromState { name } toState { name } fromAssignee { id name } toAssignee { id name } } }
+       }
+     }"
+}
+
+fn issue_labels_page_query() -> &'static str {
+    "query($id: String!, $after: String!) {
+       issue(id: $id) {
+         labels(first: 100, after: $after) { nodes { name } pageInfo { hasNextPage endCursor } }
+       }
+     }"
+}
+
+/// Reads the live state, assignee, team, project, full label list (paginating past 100 labels),
+/// and most recent status/assignee transitions for a single Linear issue.
+pub async fn issue_snapshot(key: &str, issue_id: &str) -> Result<IssueSnapshot, String> {
+    let data = query(key, issue_snapshot_query(), json!({ "id": issue_id })).await?;
+    let issue = &data["issue"];
+    if issue.is_null() {
+        return Err(format!("Linear has no issue {issue_id}"));
+    }
+    let mut snapshot = snapshot_of(issue);
+    let mut page_info = issue["labels"]["pageInfo"].clone();
+    loop {
+        let Some(cursor) = (page_info["hasNextPage"].as_bool() == Some(true))
+            .then(|| page_info["endCursor"].as_str())
+            .flatten()
+            .filter(|c| !c.is_empty())
+        else {
+            break;
+        };
+        let next = query(key, issue_labels_page_query(), json!({ "id": issue_id, "after": cursor })).await?;
+        let labels = &next["issue"]["labels"];
+        snapshot.labels.extend(nodes(labels).filter_map(|l| l["name"].as_str().map(str::to_owned)));
+        page_info = labels["pageInfo"].clone();
+    }
+    Ok(snapshot)
 }
 
 /// Every open issue in `team`, a team name or key: id, identifier, title and url. Reads every
@@ -391,7 +447,6 @@ pub struct Change {
     pub team_key: String,
     pub team_name: String,
     pub project: Option<String>,
-    pub snapshot: IssueSnapshot,
 }
 
 /// Which issues a read covers: a team and a project, each by name or key. Empty means any.
@@ -425,7 +480,6 @@ fn changes_query(page: usize) -> String {
         "query($filter: IssueFilter, $before: String) {{
   issues(last: {page}, before: $before, orderBy: updatedAt, filter: $filter) {{
     nodes {{ id identifier title description url updatedAt team {{ key name }} project {{ name }}
-      state {{ name }} assignee {{ id name }} labels(first: 50) {{ nodes {{ name }} }}
       history(first: 20) {{ nodes {{ id createdAt actor {{ id name }} fromState {{ name }} toState {{ name }}
         fromAssignee {{ id name }} toAssignee {{ id name }} }} }} }}
     pageInfo {{ endCursor }}
@@ -518,21 +572,41 @@ fn text(v: &Value, key: &str) -> String {
 }
 
 fn snapshot_of(issue: &Value) -> IssueSnapshot {
-    let state = issue["state"]["name"].as_str().map(str::to_owned);
-    let assignee = (!issue["assignee"].is_null()).then(|| Person {
-        id: text(&issue["assignee"], "id"),
-        name: text(&issue["assignee"], "name"),
-    });
+    let person = |v: &Value| (!v.is_null()).then(|| Person { id: text(v, "id"), name: text(v, "name") });
+    let name = |v: &Value| v["name"].as_str().map(str::to_owned);
+    let state = name(&issue["state"]);
+    let assignee = person(&issue["assignee"]);
     let labels = nodes(&issue["labels"])
         .filter_map(|l| l["name"].as_str().map(str::to_owned))
         .collect();
+    let parse_time = |v: &Value| v.as_str().and_then(|t| DateTime::parse_from_rfc3339(t).ok());
+    let last_status = nodes(&issue["history"])
+        .enumerate()
+        .filter(|(_, e)| !e["fromState"].is_null() || !e["toState"].is_null())
+        .max_by_key(|(idx, e)| (parse_time(&e["createdAt"]), *idx))
+        .map(|(_, e)| StatusTransition {
+            from: name(&e["fromState"]),
+            to: name(&e["toState"]),
+            actor: person(&e["actor"]).unwrap_or(Person { id: String::new(), name: String::new() }),
+        });
+    let last_assignee = nodes(&issue["history"])
+        .enumerate()
+        .filter(|(_, e)| !e["fromAssignee"].is_null() || !e["toAssignee"].is_null())
+        .max_by_key(|(idx, e)| (parse_time(&e["createdAt"]), *idx))
+        .map(|(_, e)| AssigneeTransition {
+            from: person(&e["fromAssignee"]),
+            to: person(&e["toAssignee"]),
+            actor: person(&e["actor"]).unwrap_or(Person { id: String::new(), name: String::new() }),
+        });
     IssueSnapshot {
         state,
         assignee,
         labels,
         team_key: text(&issue["team"], "key"),
         team_name: text(&issue["team"], "name"),
-        project: issue["project"]["name"].as_str().map(str::to_owned),
+        project: name(&issue["project"]),
+        last_status,
+        last_assignee,
     }
 }
 
@@ -544,7 +618,6 @@ fn changes_in(data: &Value, since: &str) -> Result<Vec<Change>, String> {
     let name = |v: &Value| v["name"].as_str().map(str::to_owned);
     let mut changes = Vec::new();
     for issue in nodes(&data["issues"]) {
-        let snapshot = snapshot_of(issue);
         for entry in nodes(&issue["history"]) {
             let after = entry["createdAt"].as_str().and_then(|t| DateTime::parse_from_rfc3339(t).ok()).is_some_and(|t| t > since);
             if !after {
@@ -568,7 +641,6 @@ fn changes_in(data: &Value, since: &str) -> Result<Vec<Change>, String> {
                 team_key: text(&issue["team"], "key"),
                 team_name: text(&issue["team"], "name"),
                 project: issue["project"]["name"].as_str().map(str::to_owned),
-                snapshot: snapshot.clone(),
             };
             if !entry["fromState"].is_null() || !entry["toState"].is_null() {
                 changes.push(Change { from_state: name(&entry["fromState"]), to_state: name(&entry["toState"]), ..base.clone() });
@@ -685,7 +757,6 @@ mod tests {
                 title: "Export 500s".into(),
                 description: Some("From Slack".into()),
                 url: "https://linear.app/x/issue/ENG-12".into(),
-                snapshot: IssueSnapshot::default(),
                 history_id: None,
             })
         );
@@ -728,7 +799,6 @@ mod tests {
                 title: "t".into(),
                 description: None,
                 url: "u".into(),
-                snapshot: IssueSnapshot::default(),
                 history_id: None,
             }
         );
@@ -837,14 +907,6 @@ mod tests {
             team_key: "ENG".into(),
             team_name: "Engineering".into(),
             project: Some("Exports".into()),
-            snapshot: IssueSnapshot {
-                state: None,
-                assignee: None,
-                labels: Vec::new(),
-                team_key: "ENG".into(),
-                team_name: "Engineering".into(),
-                project: Some("Exports".into()),
-            },
         }
     }
 
@@ -1032,14 +1094,6 @@ mod tests {
             team_key: "ENG".into(),
             team_name: "Engineering".into(),
             project: None,
-            snapshot: IssueSnapshot {
-                state: None,
-                assignee: None,
-                labels: Vec::new(),
-                team_key: "ENG".into(),
-                team_name: "Engineering".into(),
-                project: None,
-            },
         }
     }
 
@@ -1361,15 +1415,10 @@ mod tests {
     }
 
     #[test]
-    fn labeled_and_changes_populate_issue_snapshot_and_history_id() {
+    fn labeled_populates_newest_history_id() {
         let labeled_data = json!({ "issues": { "nodes": [{
             "id": "i-1", "identifier": "ENG-42", "title": "Fix bug", "description": null, "url": "https://linear.app/x/issue/ENG-42",
             "createdAt": "2026-10-08T10:00:00.000Z",
-            "state": { "name": "In Progress" },
-            "assignee": { "id": "u-ana", "name": "Ana Souza" },
-            "labels": { "nodes": [{ "name": "Bug" }, { "name": "urgent" }] },
-            "team": { "key": "ENG", "name": "Engineering" },
-            "project": { "name": "Core" },
             "history": { "nodes": [
                 { "id": "h-old", "createdAt": "2026-10-22T10:00:00.000Z", "addedLabels": [{ "name": "urgent" }] },
                 { "id": "h-new", "createdAt": "2026-10-22T12:00:00.000Z", "addedLabels": [{ "name": "URGENT" }] },
@@ -1378,45 +1427,241 @@ mod tests {
         let found = labeled(&labeled_data, "urgent", "2026-10-21T00:00:00Z").unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].history_id.as_deref(), Some("h-new"));
-        assert_eq!(
-            found[0].snapshot,
-            IssueSnapshot {
-                state: Some("In Progress".into()),
-                assignee: Some(person("u-ana", "Ana Souza")),
-                labels: vec!["Bug".into(), "urgent".into()],
-                team_key: "ENG".into(),
-                team_name: "Engineering".into(),
-                project: Some("Core".into()),
-            }
-        );
+    }
 
-        let changes_data = json!({ "issues": { "nodes": [{
-            "id": "i-1", "identifier": "ENG-42", "title": "Fix bug", "description": null, "url": "u",
-            "updatedAt": "2026-11-10T10:00:00.000Z",
-            "state": { "name": "Ready" },
-            "assignee": { "id": "u-ana", "name": "Ana Souza" },
-            "labels": { "nodes": [{ "name": "urgent" }] },
-            "team": { "key": "ENG", "name": "Engineering" },
-            "project": { "name": "Core" },
-            "history": { "nodes": [{
-                "id": "h-1", "createdAt": "2026-11-10T10:00:00.000Z",
-                "actor": { "id": "u-ana", "name": "Ana Souza" },
-                "fromState": { "name": "Todo" }, "toState": { "name": "Ready" },
-                "fromAssignee": null, "toAssignee": null,
-            }] },
-        }] } });
-        let changed = changes_in(&changes_data, SINCE).unwrap();
-        assert_eq!(changed.len(), 1);
-        assert_eq!(
-            changed[0].snapshot,
-            IssueSnapshot {
-                state: Some("Ready".into()),
-                assignee: Some(person("u-ana", "Ana Souza")),
-                labels: vec!["urgent".into()],
-                team_key: "ENG".into(),
-                team_name: "Engineering".into(),
-                project: Some("Core".into()),
+    fn graphql_complexity(query: &str) -> f64 {
+        let bytes = query.as_bytes();
+        let len = bytes.len();
+        let mut pos = 0;
+
+        fn skip_ws(b: &[u8], pos: &mut usize) {
+            while *pos < b.len() && (b[*pos].is_ascii_whitespace() || b[*pos] == b',') {
+                *pos += 1;
             }
+        }
+
+        fn read_ident<'a>(b: &'a [u8], pos: &mut usize) -> &'a str {
+            let start = *pos;
+            while *pos < b.len() && (b[*pos].is_ascii_alphanumeric() || b[*pos] == b'_') {
+                *pos += 1;
+            }
+            std::str::from_utf8(&b[start..*pos]).unwrap_or("")
+        }
+
+        fn parse_args_limit(b: &[u8], pos: &mut usize) -> f64 {
+            let mut limit = 1.0_f64;
+            if *pos >= b.len() || b[*pos] != b'(' {
+                return limit;
+            }
+            *pos += 1;
+            let mut depth = 1usize;
+            while *pos < b.len() && depth > 0 {
+                skip_ws(b, pos);
+                if *pos >= b.len() {
+                    break;
+                }
+                match b[*pos] {
+                    b'(' | b'{' | b'[' => {
+                        depth += 1;
+                        *pos += 1;
+                    }
+                    b')' | b'}' | b']' => {
+                        depth -= 1;
+                        *pos += 1;
+                    }
+                    b'"' => {
+                        *pos += 1;
+                        while *pos < b.len() && b[*pos] != b'"' {
+                            if b[*pos] == b'\\' {
+                                *pos += 1;
+                            }
+                            *pos += 1;
+                        }
+                        if *pos < b.len() {
+                            *pos += 1;
+                        }
+                    }
+                    c if depth == 1 && (c.is_ascii_alphabetic() || c == b'_') => {
+                        let key = read_ident(b, pos);
+                        skip_ws(b, pos);
+                        if *pos < b.len() && b[*pos] == b':' {
+                            *pos += 1;
+                            skip_ws(b, pos);
+                            if key == "first" || key == "last" {
+                                let start = *pos;
+                                while *pos < b.len() && b[*pos].is_ascii_digit() {
+                                    *pos += 1;
+                                }
+                                if let Ok(n) = std::str::from_utf8(&b[start..*pos]).unwrap_or("").parse::<f64>() {
+                                    limit = n;
+                                }
+                            }
+                        }
+                    }
+                    _ => *pos += 1,
+                }
+            }
+            limit
+        }
+
+        fn parse_selection_set(b: &[u8], pos: &mut usize) -> f64 {
+            skip_ws(b, pos);
+            assert!(*pos < b.len() && b[*pos] == b'{', "expected selection set");
+            *pos += 1;
+            let mut total = 0.0_f64;
+            loop {
+                skip_ws(b, pos);
+                if *pos >= b.len() || b[*pos] == b'}' {
+                    if *pos < b.len() {
+                        *pos += 1;
+                    }
+                    break;
+                }
+                let _name = read_ident(b, pos);
+                skip_ws(b, pos);
+                let mult = if *pos < b.len() && b[*pos] == b'(' { parse_args_limit(b, pos) } else { 1.0 };
+                skip_ws(b, pos);
+                if *pos < b.len() && b[*pos] == b'{' {
+                    let children = parse_selection_set(b, pos);
+                    total += 1.0 + mult * children;
+                } else {
+                    total += 0.1;
+                }
+            }
+            total
+        }
+
+        while pos < len && bytes[pos] != b'{' {
+            if bytes[pos] == b'(' {
+                parse_args_limit(bytes, &mut pos);
+            } else {
+                pos += 1;
+            }
+        }
+        parse_selection_set(bytes, &mut pos)
+    }
+
+    #[test]
+    fn graphql_query_complexity_stays_below_linear_limit() {
+        let changes_cost = graphql_complexity(&changes_query(CHANGES_PAGE));
+        let labeled_cost = graphql_complexity(labeled_issues_query());
+        let snapshot_cost = graphql_complexity(issue_snapshot_query());
+        let labels_page_cost = graphql_complexity(issue_labels_page_query());
+
+        assert!(changes_cost < 8_000.0, "changes_query({CHANGES_PAGE}) complexity {changes_cost} must stay below 8000");
+        assert!(labeled_cost < 8_000.0, "labeled_issues_query complexity {labeled_cost} must stay below 8000");
+        assert!(snapshot_cost < 8_000.0, "issue_snapshot_query complexity {snapshot_cost} must stay below 8000");
+        assert!(labels_page_cost < 8_000.0, "issue_labels_page_query complexity {labels_page_cost} must stay below 8000");
+
+        let bloated = "query($filter: IssueFilter, $before: String) {
+          issues(last: 50, before: $before, orderBy: updatedAt, filter: $filter) {
+            nodes { id identifier title description url updatedAt team { key name } project { name }
+              state { name } assignee { id name } labels(first: 50) { nodes { name } }
+              history(first: 20) { nodes { id createdAt actor { id name } fromState { name } toState { name }
+                fromAssignee { id name } toAssignee { id name } } } }
+            pageInfo { endCursor }
+          }
+        }";
+        assert!(graphql_complexity(bloated) > 10_000.0, "calculator must catch queries exceeding Linear's 10,000 limit");
+    }
+
+    #[test]
+    fn issue_snapshot_paginates_labels_and_extracts_latest_transitions() {
+        let _api = crate::slack::lock_api();
+        let _restore = RestoreLinear;
+        let (root, seen) = stand_in(|body| {
+            let after = body["variables"]["after"].as_str();
+            if after.is_none() {
+                (
+                    200,
+                    json!({ "data": { "issue": {
+                        "state": { "name": "In Progress" },
+                        "assignee": { "id": "u-ana", "name": "Ana Souza" },
+                        "team": { "key": "ENG", "name": "Engineering" },
+                        "project": { "name": "Core" },
+                        "labels": {
+                            "nodes": [{ "name": "Bug" }, { "name": "Backend" }],
+                            "pageInfo": { "hasNextPage": true, "endCursor": "lbl-p1" }
+                        },
+                        "history": { "nodes": [
+                            {
+                                "id": "h-old-state",
+                                "createdAt": "2026-11-10T09:00:00.000Z",
+                                "actor": { "id": "u-old", "name": "Old" },
+                                "fromState": { "name": "Backlog" },
+                                "toState": { "name": "Todo" },
+                                "fromAssignee": null,
+                                "toAssignee": null
+                            },
+                            {
+                                "id": "h-new-state",
+                                "createdAt": "2026-11-10T11:00:00.000Z",
+                                "actor": { "id": "u-bruno", "name": "Bruno" },
+                                "fromState": { "name": "Todo" },
+                                "toState": { "name": "In Progress" },
+                                "fromAssignee": null,
+                                "toAssignee": null
+                            },
+                            {
+                                "id": "h-assign",
+                                "createdAt": "2026-11-10T10:30:00.000Z",
+                                "actor": { "id": "u-me", "name": "Me" },
+                                "fromState": null,
+                                "toState": null,
+                                "fromAssignee": null,
+                                "toAssignee": { "id": "u-ana", "name": "Ana Souza" }
+                            }
+                        ] }
+                    } } }).to_string(),
+                )
+            } else if after == Some("lbl-p1") {
+                (
+                    200,
+                    json!({ "data": { "issue": {
+                        "labels": {
+                            "nodes": [{ "name": "Urgent" }, { "name": "Page2" }],
+                            "pageInfo": { "hasNextPage": true, "endCursor": "lbl-p2" }
+                        }
+                    } } }).to_string(),
+                )
+            } else {
+                (
+                    200,
+                    json!({ "data": { "issue": {
+                        "labels": {
+                            "nodes": [{ "name": "Page3" }],
+                            "pageInfo": { "hasNextPage": false, "endCursor": null }
+                        }
+                    } } }).to_string(),
+                )
+            }
+        });
+        set_api(Some(root));
+        let snap = block_on(issue_snapshot("lin-snap", "i-42")).unwrap();
+        assert_eq!(snap.labels, vec!["Bug", "Backend", "Urgent", "Page2", "Page3"]);
+        assert_eq!(snap.state.as_deref(), Some("In Progress"));
+        assert_eq!(snap.assignee, Some(person("u-ana", "Ana Souza")));
+        assert_eq!(snap.team_key, "ENG");
+        assert_eq!(snap.project.as_deref(), Some("Core"));
+        assert_eq!(
+            snap.last_status,
+            Some(StatusTransition {
+                from: Some("Todo".into()),
+                to: Some("In Progress".into()),
+                actor: person("u-bruno", "Bruno"),
+            })
         );
+        assert_eq!(
+            snap.last_assignee,
+            Some(AssigneeTransition {
+                from: None,
+                to: Some(person("u-ana", "Ana Souza")),
+                actor: person("u-me", "Me"),
+            })
+        );
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3, "initial snapshot plus two label pages");
+        assert_eq!(requests[1]["variables"]["after"], "lbl-p1");
+        assert_eq!(requests[2]["variables"]["after"], "lbl-p2");
     }
 }

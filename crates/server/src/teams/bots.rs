@@ -46,6 +46,9 @@ pub const SORTS_AT_THE_CHECK: &str =
 /// PostHog key, and its poller reads no PostHog project.
 pub const OBSERVABILITY_NOT_YET: &str = "a team bot can't use an observability trigger yet";
 
+/// What a workflow whose Join includes a Linear status or assignee trigger is refused with as a bot.
+pub const JOIN_LINEAR_CHANGE_NOT_YET: &str = "a team bot can't join on Linear status or assignee triggers yet";
+
 /// Refuses a workflow whose trigger is not one a bot can have yet ("GitHub-event bots are not
 /// available yet"). Linear, Slack, called, manual and schedule triggers are fine; an
 /// observability trigger is not (`OBSERVABILITY_NOT_YET`). The matches name every kind on
@@ -67,21 +70,30 @@ fn available(workflow: &Connector, workflows: &[Connector]) -> Result<(), String
     if workflow.sorts_messages_at_the_check() {
         return Err(SORTS_AT_THE_CHECK.into());
     }
-    let triggers = workflow.graph.iter().flat_map(|g| g.nodes.iter()).filter_map(|n| match &n.kind {
-        NodeKind::Trigger { watch } => Some(watch),
-        _ => None,
-    });
-    for watch in triggers {
-        match watch {
-            Watch::LinearLabel { .. }
-            | Watch::SlackMention { .. }
-            | Watch::SlackMessage { .. }
-            | Watch::Called
-            | Watch::Manual
-            | Watch::LinearStatus { .. }
-            | Watch::LinearAssigned { .. }
-            | Watch::Schedule { .. } => {}
-            Watch::Observability { .. } => return Err(OBSERVABILITY_NOT_YET.into()),
+    if let Some(graph) = &workflow.graph {
+        for node in &graph.nodes {
+            match &node.kind {
+                NodeKind::Trigger { watch } => match watch {
+                    Watch::LinearLabel { .. }
+                    | Watch::SlackMention { .. }
+                    | Watch::SlackMessage { .. }
+                    | Watch::Called
+                    | Watch::Manual
+                    | Watch::LinearStatus { .. }
+                    | Watch::LinearAssigned { .. }
+                    | Watch::Schedule { .. } => {}
+                    Watch::Observability { .. } => return Err(OBSERVABILITY_NOT_YET.into()),
+                },
+                NodeKind::Join(_) => {
+                    let has_change = graph.join_inputs(&node.id).iter().any(|input| {
+                        matches!(input.kind, NodeKind::Trigger { watch: Watch::LinearStatus { .. } | Watch::LinearAssigned { .. } })
+                    });
+                    if has_change {
+                        return Err(JOIN_LINEAR_CHANGE_NOT_YET.into());
+                    }
+                }
+                _ => {}
+            }
         }
     }
     let library: Library = workflows.iter().map(|c| (c.id.clone(), c.graph.clone().unwrap_or_else(|| migrate(c)))).collect();
@@ -653,5 +665,39 @@ mod tests {
         assert_eq!(available(&drawn, std::slice::from_ref(&drawn)), Err(OBSERVABILITY_NOT_YET.into()), "a graph's observability watch too");
         let manual = workflow(json!({ "kind": "manual" }));
         assert_eq!(available(&manual, std::slice::from_ref(&manual)), Ok(()));
+    }
+
+    #[test]
+    fn a_bot_refuses_a_join_with_linear_change_triggers() {
+        use pinned_core::connectors::{By, LinearScope};
+        use pinned_core::graph::Join;
+        let node = |id: &str, kind: NodeKind| Node { id: NodeId(id.into()), name: id.into(), position: [0, 0], group_name: None, kind };
+        let edge = |from: &str, to: &str| Edge { from: NodeId(from.into()), port: PortId("out".into()), to: NodeId(to.into()) };
+
+        let mut joined_change = workflow(json!({ "kind": "linear-label", "label": "Bug" }));
+        joined_change.graph = Some(Graph {
+            nodes: vec![
+                node("t1", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+                node("t2", NodeKind::Trigger {
+                    watch: Watch::LinearStatus { from: String::new(), to: "Ready".into(), scope: LinearScope::default(), by: By::Anyone },
+                }),
+                node("j1", NodeKind::Join(Join::default())),
+                node("talk", NodeKind::Talk { prompt: String::new() }),
+            ],
+            edges: vec![edge("t1", "j1"), edge("t2", "j1"), edge("j1", "talk")],
+        });
+        assert_eq!(available(&joined_change, std::slice::from_ref(&joined_change)), Err(JOIN_LINEAR_CHANGE_NOT_YET.into()));
+
+        let mut joined_non_change = workflow(json!({ "kind": "linear-label", "label": "Bug" }));
+        joined_non_change.graph = Some(Graph {
+            nodes: vec![
+                node("t1", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+                node("t2", NodeKind::Trigger { watch: Watch::SlackMention { channel: "#qa".into() } }),
+                node("j1", NodeKind::Join(Join::default())),
+                node("talk", NodeKind::Talk { prompt: String::new() }),
+            ],
+            edges: vec![edge("t1", "j1"), edge("t2", "j1"), edge("j1", "talk")],
+        });
+        assert_eq!(available(&joined_non_change, std::slice::from_ref(&joined_non_change)), Ok(()));
     }
 }

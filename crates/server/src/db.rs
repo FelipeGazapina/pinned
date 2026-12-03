@@ -1789,8 +1789,9 @@ impl Db {
     /// Records one trigger arrival for `(account, workflow, join_node, correlation_key, trigger_node)`
     /// inside a transaction serialized by an advisory lock on that join key. Prunes expired rows for
     /// that key, upserts this arrival with `expires_at = now() + window_secs`, and when every id in
-    /// `expected_triggers` is present, atomically deletes those rows and returns their payloads in
-    /// `expected_triggers` order.
+    /// `expected_triggers` is present, atomically claims the join fire key in `trigger_fires`, deletes
+    /// the consumed `join_arrivals` rows, and returns `(fire_key, arrivals)` in `expected_triggers`
+    /// order if this call won the claim.
     #[allow(clippy::too_many_arguments)]
     pub async fn record_join_arrival(
         &self,
@@ -1802,7 +1803,8 @@ impl Db {
         trigger_node: &str,
         payload: &Value,
         window_secs: u64,
-    ) -> Result<Option<Vec<Value>>, String> {
+        claimer: &str,
+    ) -> Result<Option<(String, Vec<pinned_core::trigger_join::JoinArrival>)>, String> {
         if expected_triggers.is_empty() {
             return Ok(None);
         }
@@ -1839,18 +1841,45 @@ impl Db {
             by_trigger.insert(row.get(0), row.get(1));
         }
         let result = if expected_triggers.iter().all(|id| by_trigger.contains_key(id)) {
+            let mut arrivals = Vec::with_capacity(expected_triggers.len());
+            for id in expected_triggers {
+                let value = by_trigger.remove(id).expect("checked above");
+                arrivals.push(serde_json::from_value(value).map_err(|e| format!("could not read join arrival: {e}"))?);
+            }
+            let fire_key = pinned_core::trigger_join::cross_join_fire_key(
+                &pinned_core::graph::NodeId(join_node.into()),
+                correlation_key,
+                &arrivals,
+            );
+            let inserted = tx
+                .execute(
+                    "insert into trigger_fires (account, workflow, key, at, claimer) values ($1, $2, $3, now(), $4)
+                     on conflict (account, workflow, key) do nothing",
+                    &[&account, &workflow, &fire_key, &claimer],
+                )
+                .await
+                .map_err(err)?;
             tx.execute(
                 "delete from join_arrivals where account = $1 and workflow = $2 and join_node = $3 and correlation_key = $4",
                 &[&account, &workflow, &join_node, &correlation_key],
             )
             .await
             .map_err(err)?;
-            Some(expected_triggers.iter().filter_map(|id| by_trigger.remove(id)).collect())
+            (inserted == 1).then_some((fire_key, arrivals))
         } else {
             None
         };
         tx.commit().await.map_err(err)?;
         Ok(result)
+    }
+
+    /// Deletes all pending join arrivals for `(account, workflow)`, and returns how many.
+    pub async fn clear_join_arrivals(&self, account: Uuid, workflow: &str) -> Result<u64, String> {
+        self.client()
+            .await?
+            .execute("delete from join_arrivals where account = $1 and workflow = $2", &[&account, &workflow])
+            .await
+            .map_err(err)
     }
 
     /// Deletes expired join arrivals across every account, and returns how many.
