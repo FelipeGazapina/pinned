@@ -12261,7 +12261,8 @@ pub(crate) mod tests {
 
     /// A machine with the project `app` on the Antigravity account `google`, which is signed in and
     /// was offered two models; the built-in account is signed out. The Claude Code account `work` is
-    /// signed in, and its sessions write their home and arguments to `claude.<tab>`. Returns the
+    /// signed in, and its sessions write their home and arguments to `claude.<tab>` and what they are
+    /// typed to `claude.typed.<tab>`. Returns the
     /// machine, its folder and the pinned its sessions run through.
     #[cfg(unix)]
     fn antigravity_machine(name: &str) -> (Arc<Machine>, PathBuf, PathBuf) {
@@ -12269,7 +12270,7 @@ pub(crate) mod tests {
         let (app, agy, pinned, claude) = (dir.join("app"), dir.join("agy"), dir.join("pinned"), dir.join("claude"));
         std::fs::create_dir_all(&app).unwrap();
         std::fs::write(&agy, "").unwrap();
-        std::fs::write(&claude, "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && { echo '{\"loggedIn\":true,\"email\":\"ana@acme.dev\"}'; exit; }\nprintf '%s\\0' \"$CLAUDE_CONFIG_DIR\" \"$@\" > \"$0.tmp.$PINNED_TAB\" && mv \"$0.tmp.$PINNED_TAB\" \"$0.$PINNED_TAB\"\nexec sleep 30\n").unwrap();
+        std::fs::write(&claude, "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && { echo '{\"loggedIn\":true,\"email\":\"ana@acme.dev\"}'; exit; }\nprintf '%s\\0' \"$CLAUDE_CONFIG_DIR\" \"$@\" > \"$0.tmp.$PINNED_TAB\" && mv \"$0.tmp.$PINNED_TAB\" \"$0.$PINNED_TAB\"\nstty raw -echo; echo ready; exec cat > \"$0.typed.$PINNED_TAB\"\n").unwrap();
         std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         std::fs::write(
             &pinned,
@@ -12397,6 +12398,152 @@ pub(crate) mod tests {
         assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.claude_session.clone())).unwrap(), ("work".into(), None));
         assert_eq!(std::fs::read_to_string(&gone).unwrap(), "{\"sessionId\":\"g1\"}\n");
         assert!(old.is_file());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn without_the_users_confirmation_another_provider_is_refused_and_the_same_provider_keeps_the_conversation_anyway() {
+        let (m, dir, _) = antigravity_machine("provider-confirmation");
+        let claude = dir.join("claude");
+        m.call(Call::AddAccount { provider: Provider::Claude, name: "Home".into(), auth: None, key: None }).unwrap();
+        let tab = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), vec![], vec![], false, None);
+        m.start_claude(&tab, 80, 24).unwrap();
+        started(&claude, &tab);
+        hold_conversation(&m, &tab, &dir.join("config/accounts/work"), "c1");
+        m.tab(&tab, |t| t.model = Some("claude-opus-5-5".into())).unwrap();
+        let held = || m.tab(&tab, |t| (t.account.id.clone(), t.model.clone(), t.claude_session.clone())).unwrap();
+
+        assert_eq!(switch_model(&m, &tab, "gemini-3.1-pro", "google", false), Err("account google runs Antigravity, which can't resume a conversation of Claude Code".into()));
+        assert_eq!(held(), ("work".into(), Some("claude-opus-5-5".into()), Some("c1".into())));
+
+        switch_model(&m, &tab, "claude-sonnet-5-5", "home", true).unwrap();
+        let args = started(&claude, &tab);
+        assert!(args[0].ends_with("accounts/home") && args.windows(2).any(|w| w == ["--resume", "c1"]), "the conversation moved, not dropped: {args:?}");
+        assert_eq!(held(), ("home".into(), Some("claude-sonnet-5-5".into()), Some("c1".into())));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_new_conversation_is_refused_for_the_global_orchestrator_a_running_turn_a_signed_out_account_a_model_not_offered_and_a_running_task() {
+        let (m, dir, pinned) = antigravity_machine("provider-refused");
+        let work = dir.join("config/accounts/work");
+        m.call(Call::AddAccount { provider: Provider::Antigravity, name: "Lab".into(), auth: None, key: None }).unwrap();
+        let held = |tab: &str| m.tab(tab, |t| (t.account.id.clone(), t.model.clone(), t.claude_session.clone(), t.launch.clone())).unwrap();
+
+        let global = m.open_global_orchestrator().unwrap();
+        m.tab(&global, |t| t.claude_session = Some("o1".into())).unwrap();
+        let before = held(&global);
+        assert_eq!(switch_model(&m, &global, "gemini-3.1-pro", "google", true), Err("account google runs Antigravity, which can't resume a conversation of Claude Code".into()));
+        assert_eq!(held(&global), before);
+
+        let tab = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), vec![], vec![], false, None);
+        hold_conversation(&m, &tab, &work, "c1");
+        let before = held(&tab);
+        m.tab(&tab, |t| t.status = Some(AgentStatus::Working)).unwrap();
+        assert_eq!(switch_model(&m, &tab, "gemini-3.1-pro", "google", true), Err("claude is working in this tab. Switch accounts when the turn ends.".into()));
+        m.tab(&tab, |t| t.status = Some(AgentStatus::Done)).unwrap();
+        assert_eq!(switch_model(&m, &tab, "gemini-3.1-pro", "lab", true), Err("account lab is not signed in on this machine".into()));
+        assert_eq!(switch_model(&m, &tab, "opus", "google", true), Err("account google does not offer the model opus. Pick one of: gemini-3.1-pro, gemini-3.8-flash".into()));
+        assert_eq!(held(&tab), before);
+
+        let captain = m.open_orchestrator(&dir.join("app").display().to_string()).unwrap();
+        let target = json!({ "providerInstanceId": "google", "model": "gemini-3.8-flash" });
+        delegate_task(&m, &captain, json!({ "title": "Fix the form", "task": "Fix the form.", "mode": "async", "runtimeMode": "auto", "target": target }));
+        let worker = m.tabs.lock().unwrap().iter().find(|(_, t)| t.task.is_some()).map(|(id, _)| id.clone()).expect("a worker thread");
+        started(&pinned, &worker);
+        hold_conversation(&m, &worker, &dir.join("config/accounts/google"), "w1");
+        m.tab(&worker, |t| t.status = Some(AgentStatus::Done)).unwrap();
+        let before = held(&worker);
+        assert_eq!(switch_model(&m, &worker, "claude-opus-5-5", "work", true), Err("this thread's task still runs, and its brief is in the conversation a new one would leave. Pick the model once the task ends.".into()));
+        assert_eq!(held(&worker), before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_new_conversation_that_cannot_start_leaves_the_old_one_and_the_next_start_resumes_it() {
+        let (m, dir, pinned) = antigravity_machine("provider-spawn-fails");
+        let (claude, away) = (dir.join("claude"), dir.join("claude.away"));
+        let tab = m.add_tab(dir.join("app"), m.accounts.get("google").unwrap(), vec![], vec![], false, None);
+        m.tab(&tab, |t| t.model = Some("gemini-3.1-pro".into())).unwrap();
+        m.start_claude(&tab, 80, 24).unwrap();
+        started(&pinned, &tab);
+        hold_conversation(&m, &tab, &dir.join("config/accounts/google"), "g1");
+        m.tab(&tab, |t| t.title = Some("Fix the form".into())).unwrap();
+        let script = std::fs::read_to_string(&claude).unwrap();
+        // Signed in when asked, and gone by the time the session would start.
+        std::fs::write(&claude, format!("#!/bin/sh\nmv \"$0\" '{}'\necho '{{\"loggedIn\":true,\"email\":\"ana@acme.dev\"}}'\n", away.display())).unwrap();
+
+        assert!(switch_model(&m, &tab, "claude-opus-5-5", "work", true).is_err());
+        assert!(away.exists(), "the sign-in was asked");
+        assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.model.clone(), t.claude_session.clone(), t.title.clone())).unwrap(), ("google".into(), Some("gemini-3.1-pro".into()), Some("g1".into()), Some("Fix the form".into())));
+        std::fs::write(&claude, script).unwrap();
+        m.start_claude(&tab, 80, 24).unwrap();
+        let args = started(&pinned, &tab);
+        assert!(args[0].ends_with("accounts/google") && args.windows(2).any(|w| w == ["--resume", "g1"]), "{args:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_captain_that_picks_a_model_of_another_provider_stays_the_projects_captain_with_its_plans_and_its_queue() {
+        let (m, dir, pinned) = antigravity_machine("provider-captain");
+        let (claude, app) = (dir.join("claude"), dir.join("app").display().to_string());
+        let captain = m.open_orchestrator(&app).unwrap();
+        m.start_claude(&captain, 80, 24).unwrap();
+        let before = started(&pinned, &captain);
+        hold_conversation(&m, &captain, &dir.join("config/accounts/google"), "g1");
+        let plan = crate::plan::SetCall { title: Some("Ship".into()), lists: vec![crate::plan::ListInput { id: None, name: "Build".into(), steps: vec![crate::plan::StepInput { id: None, name: "Write".into(), what: None }] }], ..Default::default() };
+        m.plans.lock().unwrap().write("g1", |plans| crate::plan::set(plans, plan, 1, &[], 1)).unwrap();
+
+        switch_model(&m, &captain, "claude-opus-5-5", "work", true).unwrap();
+        let after = started(&claude, &captain);
+        let value = |args: &[String], flag: &str| args.iter().position(|a| a == flag).map(|at| args[at + 1].clone());
+        assert!(!after.iter().any(|a| a == "--resume"), "{after:?}");
+        assert!(value(&after, "--append-system-prompt").is_some() && value(&after, "--append-system-prompt") == value(&before, "--append-system-prompt"), "the Captain's prompt: {after:?}");
+        assert!(value(&after, "--disallowedTools").is_some() && value(&after, "--disallowedTools") == value(&before, "--disallowedTools"), "the Captain's refused tools: {after:?}");
+        assert_eq!(m.open_orchestrator(&app), Ok(captain.clone()), "it is still the project's Captain");
+
+        m.record_event(AgentEvent { session: Some("c2".into()), ..hook(&captain, AgentStatus::Done) });
+        let plans = m.call(Call::Plan { tab: captain.clone(), plan: None }).unwrap();
+        assert_eq!(plans.as_array().map(|p| p.iter().map(|p| p["title"].clone()).collect::<Vec<_>>()), Some(vec![json!("Ship")]), "{plans}");
+        assert!(m.plans.lock().unwrap().get("g1").is_none());
+
+        assert_eq!(enqueue(&m, &app, "Ship the form.", "r-1"), Ok(json!({ "outcome": "entregue", "tab": captain })));
+        let message = b"\x1b[200~[Orchestrator] Ship the form.\x1b[201~\r";
+        assert_eq!(typed(&dir.join(format!("claude.typed.{captain}")), message), message);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_agent_cannot_leave_a_conversation_for_a_new_one() {
+        let (m, dir, _) = antigravity_machine("provider-agent");
+        let tab = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), vec![], vec![], false, None);
+        hold_conversation(&m, &tab, &dir.join("config/accounts/work"), "c1");
+        let call = serde_json::to_value(Call::SetModel { tab: tab.clone(), model: "gemini-3.1-pro".into(), cols: 80, rows: 24, account: Some("google".into()), new_conversation: true }).unwrap();
+        let refused = Err("set_model with new_conversation leaves the session's conversation for a new one, which is the user's choice to make in the app".to_owned());
+        assert_eq!(m.act_for(&tab, call.clone()), refused);
+        assert_eq!(m.act_for("", call), refused, "as an act from another machine arrives");
+        assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.claude_session.clone())).unwrap(), ("work".into(), Some("c1".into())));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_resumed_run_that_names_no_account_runs_on_the_account_that_keeps_its_transcript() {
+        let (m, dir, _) = antigravity_machine("provider-archive");
+        let app = dir.join("app").display().to_string();
+        let tab = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), vec![], vec![], false, None);
+        hold_conversation(&m, &tab, &dir.join("config/accounts/work"), "c1");
+        let open = |account: Option<&str>, session: &str| m.open_run(&RunSpec { folder: app.clone(), repo: None, args: vec!["--resume".into(), session.into()], env: vec![], token: None, account: account.map(str::to_owned), budget_usd: None });
+
+        let back = open(None, "c1").unwrap();
+        assert_eq!(m.tab(&back, |t| t.account.id.clone()).unwrap(), "work", "the project's account google does not keep it");
+        assert_eq!(open(Some("google"), "c1"), Err("No conversation found".into()), "a run that names its account stays on it");
+        assert_eq!(open(None, "c9"), Err("No conversation found".into()), "a conversation no account keeps runs on the project's, as before");
         let _ = std::fs::remove_dir_all(dir);
     }
 
