@@ -337,9 +337,14 @@ fn focus_panel(app: AppHandle, window: Window) {
 #[tauri::command]
 fn close_tab(app: AppHandle, machine: State<Arc<Machine>>, account: State<account::Account>, tab: String) {
     if machine.close_tab(&tab) && !account.is_signed_in() {
-        machine.quit();
-        app.exit(0);
+        quit(&app);
     }
+}
+
+/// Ends the sessions, keeping them saved for the next launch, and the app.
+fn quit(app: &AppHandle) {
+    app.state::<Arc<Machine>>().quit();
+    app.exit(0);
 }
 
 #[tauri::command]
@@ -565,11 +570,6 @@ fn add_tray(app: &tauri::App) -> tauri::Result<()> {
                 settle(app, Moment::Reopen);
                 return;
             }
-            if e.id() == "quit" {
-                app.state::<Arc<Machine>>().quit();
-                app.exit(0);
-                return;
-            }
             let Some(percent) = e.id().as_ref().strip_prefix("opacity-").and_then(|p| p.parse::<u8>().ok()) else {
                 return;
             };
@@ -634,6 +634,12 @@ fn main() {
     let builder = builder.plugin(tauri_plugin_notification::init());
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut app = builder
+        // Every menu reports here, so the tray's Quit and the menu bar's are the same item.
+        .on_menu_event(|app, e| {
+            if e.id() == "quit" {
+                quit(app);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             machine_call,
             machine_call_slow,
@@ -819,7 +825,10 @@ fn main() {
             app.state::<Arc<Machine>>().quit();
         }
         if let tauri::RunEvent::Exit = event {
-            let _ = std::fs::remove_file(&app.state::<Arc<Machine>>().launch().sock);
+            let machine = app.state::<Arc<Machine>>();
+            // The Dock's Quit and a logout end the app with no ExitRequested before this.
+            machine.quit();
+            let _ = std::fs::remove_file(&machine.launch().sock);
         }
     });
 }
