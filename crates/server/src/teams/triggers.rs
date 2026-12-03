@@ -208,6 +208,9 @@ fn subject_name(subject: &Subject) -> &'static str {
     if pinned_core::connectors::is_github_pr(subject) {
         return "pull request";
     }
+    if pinned_core::connectors::is_scheduled(subject) {
+        return "scheduled time";
+    }
     match subject {
         Subject::LinearIssue { .. } => "issue",
         Subject::SlackThread { .. } => "thread",
@@ -250,6 +253,7 @@ mod tests {
         assert_eq!(subject_name(&Subject::LinearIssue { issue: "github-pr:acme/app#42:opened".into() }), "pull request");
         assert_eq!(subject_name(&Subject::LinearIssue { issue: "github:acme/app#7".into() }), "issue");
         assert_eq!(subject_name(&Subject::LinearIssue { issue: "ENG-123".into() }), "issue");
+        assert_eq!(subject_name(&Subject::LinearIssue { issue: "schedule:c1:trigger:1796299200".into() }), "scheduled time");
         assert_eq!(subject_name(&Subject::SlackThread { channel: "C1".into(), thread: "1.2".into() }), "thread");
     }
 }

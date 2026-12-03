@@ -61,6 +61,12 @@ const githubPrFailed = {
   trigger: { kind: "github-pr", event: "checks-failed", repo: "acme/app", number: 43, id: 901, title: "Fix <broken> test", body: "", url: "https://github.com/acme/app/pull/43", author: "octocat", head_ref: "fix/ci", head_sha: "def", base_ref: "main", draft: false, labels: [] },
   classified: [], session: { state: "none" }, steps: [],
 };
+const scheduled = {
+  id: "schedule:c9:trigger-1:1", workflow: "c9", workflow_name: "Daily report", subject: { issue: "schedule:c9:trigger-1:1" }, status: "done",
+  started_at: AT, last_step_at: LATER,
+  trigger: { kind: "scheduled", id: "schedule:c9:trigger-1:1", at: "Thu 03 Dec 2026 09:00 -03", cron: "0 9 * * 1-5", tz: "America/Sao_Paulo" },
+  classified: [], session: { state: "none" }, steps: [],
+};
 const done = {
   id: "c4:posthog:1", workflow: "c4", workflow_name: "Triage PostHog errors", subject: { issue: "posthog:12345:0193" }, status: "done",
   started_at: AT, last_step_at: LATER, trigger: observedTrigger, classified: [], session: { state: "detached", claude: "ses_9" },
@@ -210,6 +216,12 @@ test("each run is one row with its workflow, subject, status and times", async (
   assert.match(drawn[1], /Waiting on <b>Ask Claude<\/b> in Triage Slack · last step 5m ago/);
   assert.match(drawn[0], /Waiting on <b>Sort<\/b> in Resolve/);
   assert.doesNotMatch(drawn[2], /Waiting on|Failed:/, "a done run has neither");
+});
+
+test("a scheduled run's row says the time it was due", async () => {
+  const { html, open } = app({ answer: async () => [scheduled] });
+  await open();
+  assert.match(html(), /<b>Daily report<\/b> <span>Scheduled for Thu 03 Dec 2026 09:00 -03<\/span>/);
 });
 
 test("a row's detail holds the trigger, the classify answers, the session and every step", async () => {

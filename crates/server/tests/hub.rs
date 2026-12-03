@@ -12113,6 +12113,33 @@ fn an_agent_save_with_approvals_waits_for_the_user_and_is_not_saved() {
 }
 
 #[test]
+fn an_agents_workflow_that_starts_on_a_schedule_waits_for_the_user() {
+    let mut s = Schedules::start("sched_workflow");
+    let workflow = |id: &str, name: &str, enabled: bool, expr: &str| {
+        json!({ "connector": {
+            "id": id, "name": name, "enabled": enabled, "trigger": { "kind": "schedule", "schedule": { "kind": "cron", "expr": expr }, "tz": "America/Sao_Paulo" },
+            "folder": "/w/site", "model": "", "effort": "medium", "permissionMode": "acceptEdits", "worktree": false, "instructions": "Write the digest.",
+        } })
+    };
+    let off = s.act("save_connector", workflow("", "Digest", false, "0 9 * * 1-5")).unwrap();
+    assert_eq!(off["outcome"], "done", "saved off, it starts nothing");
+    let id = off["result"]["id"].as_str().unwrap().to_owned();
+    let held = s.act("save_connector", workflow(&id, "Digest", true, "0 9 * * 1-5")).unwrap();
+    assert_eq!(held["outcome"], "pending");
+    let stored = |s: &mut Schedules| s.ana.hub(json!({ "cmd": "get_settings" })).unwrap()["connectors"][0].clone();
+    assert_eq!(stored(&mut s)["enabled"], false);
+    let confirmation = held["id"].as_str().unwrap();
+    s.ana.wait("the confirmation", |f| {
+        f["type"] == "confirmations" && f["items"][0]["id"] == confirmation && f["items"][0]["about"] == "workflow \"Digest\" would start by itself on cron 0 9 * * 1-5 (America/Sao_Paulo)"
+    });
+    s.ana.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    assert_eq!(s.ana.hub(json!({ "cmd": "decide_confirmation", "id": confirmation, "approve": true })).unwrap()["outcome"], "done");
+    assert_eq!(stored(&mut s)["enabled"], true);
+    assert_eq!(s.act("save_connector", workflow(&id, "Weekday digest", true, "0 9 * * 1-5")).unwrap()["outcome"], "done", "the schedule the user approved");
+    assert_eq!(s.act("save_connector", workflow(&id, "Weekday digest", true, "* * * * *")).unwrap()["outcome"], "pending", "another one");
+}
+
+#[test]
 fn an_agent_may_not_repeat_every_five_minutes_nor_hold_more_than_twenty_tasks() {
     let mut s = Schedules::start("sched_caps");
     let mut fast = task_body("Fast");

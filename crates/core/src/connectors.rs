@@ -26,7 +26,8 @@ const INTERVAL: Duration = Duration::from_secs(60);
 const TRY_OPEN_AGAIN: &str = "try the session step again\n";
 /// How far back a check takes a Linear change trigger's changes. A check whose workflow's `since`
 /// is older (pinned was away) reads from `now - CATCH_UP` and skips the rest, counted per workflow
-/// (`ChangeCounts::skipped_away`), so coming back fires no backlog.
+/// (`ChangeCounts::skipped_away`), so coming back fires no backlog. A cron time older than this
+/// starts nothing either (`scheduled`).
 pub const CATCH_UP: Duration = Duration::from_secs(60 * 60);
 /// How long a claimed fire is kept: the hub's `trigger_fires` rows and a node's `fires.json`. A
 /// change older than `CATCH_UP` never fires, so its key is never claimed again once dropped.
@@ -2482,6 +2483,15 @@ pub enum TriggerInput {
         last_seen: String,
         url: String,
     },
+    /// A schedule trigger's cron time came. Every field is pinned's own or the workflow's.
+    Scheduled {
+        /// What its run's subject names, one per trigger and time.
+        id: String,
+        /// When it was due, in `tz` (`schedule::local_minute`).
+        at: String,
+        cron: String,
+        tz: String,
+    },
     /// Several triggers joined together by a `NodeKind::Join` node.
     Joined {
         primary: Box<TriggerInput>,
@@ -4789,6 +4799,7 @@ impl Connectors {
                 }
             }
         }
+        self.queue_scheduled(now, admits, &mut errors);
         self.drain_pending_starts(now, admits, &mut errors).await;
         // A run of this check that no tab opened yet has not started.
         let opening: Vec<String> = work.iter().filter_map(|(work, _)| match work { Work::Run(run) => Some(subject_key(&run.subject)), _ => None }).collect();
@@ -4829,6 +4840,10 @@ impl Connectors {
                 continue;
             }
             for item in items {
+                if is_scheduled(&item.subject) && !scheduled::still_due(&item.subject, now) {
+                    self.remove_pending_start(&wf_id, &item.id, errors);
+                    continue;
+                }
                 let input: TriggerInput = match serde_json::from_value(item.input.clone()) {
                     Ok(input) => input,
                     Err(e) => {
@@ -6637,6 +6652,9 @@ impl Connectors {
         if is_observed(subject) {
             return Ok("an observability run has no Linear issue to move".into());
         }
+        if is_scheduled(subject) {
+            return Ok("a scheduled run has no Linear issue to move".into());
+        }
         if is_github_issue(subject) {
             return Ok("a GitHub issue run has no Linear issue to move".into());
         }
@@ -7382,11 +7400,11 @@ fn run_owns(runs: &[runner::Run], subject: &Subject) -> bool {
 }
 
 /// What a run's opening prompt shows of its trigger text `input`: where `framed` the Linear issue
-/// or the Slack thread framed as data from outside pinned. A Run now's input is
-/// pinned's own and stays as it is.
+/// or the Slack thread framed as data from outside pinned. A Run now's or a
+/// scheduled run's input is pinned's own and stays as it is.
 fn trigger_shown(subject: &Subject, input: &str, framed: bool) -> String {
     let source = match subject {
-        _ if !framed || is_run_now(subject) || input.trim().is_empty() => return input.to_owned(),
+        _ if !framed || is_run_now(subject) || is_scheduled(subject) || input.trim().is_empty() => return input.to_owned(),
         _ if is_observed(subject) => crate::untrusted::POSTHOG_ERROR,
         _ if is_github_issue(subject) => crate::untrusted::GITHUB_ISSUE,
         _ if is_github_pr(subject) => crate::untrusted::GITHUB_PR,
@@ -7439,7 +7457,7 @@ fn frame_trigger_text(run: &mut Run) -> Result<(), String> {
 fn name_on_a_team(run: &mut Run) {
     let name = match &run.subject {
         Subject::SlackThread { channel, .. } => format!("Slack thread {channel}"),
-        Subject::LinearIssue { .. } if !is_run_now(&run.subject) && !is_observed(&run.subject) && !is_github(&run.subject) => match run.input.split_once(": ") {
+        Subject::LinearIssue { .. } if !is_run_now(&run.subject) && !is_observed(&run.subject) && !is_scheduled(&run.subject) && !is_github(&run.subject) => match run.input.split_once(": ") {
             Some((identifier, _)) => identifier.to_owned(),
             None => return,
         },
@@ -7464,18 +7482,20 @@ fn trigger_source(input: &TriggerInput) -> &'static str {
         TriggerInput::Observed { .. } => crate::untrusted::POSTHOG_ERROR,
         TriggerInput::GithubIssue { .. } => crate::untrusted::GITHUB_ISSUE,
         TriggerInput::GithubPr { .. } => crate::untrusted::GITHUB_PR,
+        TriggerInput::Scheduled { .. } => "pinned's schedule",
         TriggerInput::Joined { primary, .. } => trigger_source(primary),
     }
 }
 
 /// Whether the text of `input` reaches a model or a session framed as data from outside pinned:
 /// where `framed` (`Connectors::framed`), and for a Linear change trigger, an observed error and
-/// GitHub items on a person's account too.
+/// GitHub items on a person's account too. A scheduled run's text is pinned's own.
 fn frames(framed: bool, input: &TriggerInput) -> bool {
     match input {
         TriggerInput::Joined { primary, triggers } => {
             frames(framed, primary) || triggers.iter().any(|t| frames(framed, &t.input))
         }
+        TriggerInput::Scheduled { .. } => false,
         _ => framed || matches!(input, TriggerInput::Issue { change: Some(_), .. } | TriggerInput::Observed { .. } | TriggerInput::GithubIssue { .. } | TriggerInput::GithubPr { .. }),
     }
 }
@@ -7519,6 +7539,7 @@ fn trigger_text(input: &TriggerInput) -> String {
             "{title}\n\n{}\n\nSeen {occurrences} times, first {first_seen}, last {last_seen}.\n{url}",
             description.as_deref().unwrap_or("(no description)")
         ),
+        TriggerInput::Scheduled { at, cron, tz, .. } => format!("Scheduled run for {at} (cron {cron}, {tz})."),
         TriggerInput::Joined { primary, triggers } => {
             if triggers.is_empty() {
                 trigger_text(primary)
@@ -7796,6 +7817,11 @@ fn trigger_fields(input: &TriggerInput, framed: bool) -> serde_json::Map<String,
             map.insert("title".into(), outside(title.clone()).into());
             map.insert("url".into(), outside(url.clone()).into());
         }
+        TriggerInput::Scheduled { at, cron, tz, .. } => {
+            map.insert("at".into(), at.clone().into());
+            map.insert("cron".into(), cron.clone().into());
+            map.insert("tz".into(), tz.clone().into());
+        }
         TriggerInput::GithubIssue { repo, number, id, title, body, url, author, labels } => {
             map.insert("repo".into(), repo.clone().into());
             map.insert("number".into(), (*number).into());
@@ -7983,6 +8009,7 @@ fn decide_state(trigger: &TriggerInput, framed: bool) -> Value {
         }
         TriggerInput::Issue { .. }
         | TriggerInput::Observed { .. }
+        | TriggerInput::Scheduled { .. }
         | TriggerInput::GithubIssue { .. }
         | TriggerInput::GithubPr { .. }
         | TriggerInput::Joined { .. } => {
@@ -8241,6 +8268,7 @@ fn open_single_trigger(owner: &Connector, trigger: &TriggerInput, exe: &str, fra
             opened
         }
         TriggerInput::Observed { project, id, .. } => observed_opening(owner, project, id, &pinned_lines::guard(&trigger_text(trigger)), exe),
+        TriggerInput::Scheduled { id, at, .. } => scheduled::opening(owner, id, at, &trigger_text(trigger), exe),
         TriggerInput::GithubIssue { repo, number, .. } => github_issue_opening(owner, repo, *number, &pinned_lines::guard(&trigger_text(trigger)), exe),
         TriggerInput::GithubPr { event, repo, number, head_sha, review, .. } => github_pr_opening(
             owner,
@@ -9246,6 +9274,8 @@ impl Connectors {
         R: Taken,
     {
         match effect {
+            // `queue_scheduled` already claimed this cron time.
+            Effect::Claim { .. } if is_scheduled(&run.subject) => Ok(Supplied::Done),
             Effect::Claim { connector, key } => {
                 let mut store = self.store.lock().unwrap();
                 if is_github_pr(&run.subject) {
@@ -9573,6 +9603,15 @@ impl Connectors {
                 self.restore_inbox(inbox);
                 Err(why)
             }
+            // No check finds a cron time again, so the run retries its open while `still_due`. A
+            // team's run fails instead, which frees its bot's place.
+            Err(why) if is_scheduled(&run.subject) && matches!(run.session, Session::None) => {
+                self.restore_inbox(inbox);
+                Err(match self.admission.get().is_none() && scheduled::still_due(&run.subject, Utc::now()) {
+                    true => format!("{TRY_OPEN_AGAIN}{}", open_again(&folder, &why)),
+                    false => format!("could not open a session in {}: {why}", folder.display()),
+                })
+            }
             // Every machine waits for memory: the run keeps its subject at this step, and a later
             // pass opens it once a machine has room, as a worker waits.
             Err(why) if waits_for_memory(&why) => {
@@ -9748,7 +9787,7 @@ impl Connectors {
         let issue = match run_issue_id(run) {
             Some(id) => id,
             None => {
-                if is_run_now(&run.subject) || is_observed(&run.subject) || is_github(&run.subject) {
+                if is_run_now(&run.subject) || is_observed(&run.subject) || is_scheduled(&run.subject) || is_github(&run.subject) {
                     return Err("this run has no Linear issue to move".into());
                 }
                 let store = self.store.lock().unwrap();
@@ -10654,6 +10693,7 @@ impl Connectors {
         settle_graph(&store, &mut connector, graph);
         // Not a `save_checks` check: an import keeps such a workflow, whose key did not come along.
         let observes = matches!(connector.trigger, Trigger::Observability { .. });
+        let scheduled = matches!(connector.trigger, Trigger::Schedule { .. });
         if connector.enabled {
             for (_, _, watch) in connector.effective_triggers() {
                 if let Watch::Observability { source: ObservabilitySource::Posthog { project } } = watch {
@@ -10709,15 +10749,16 @@ impl Connectors {
                         let is_gh = matches!(watch, Watch::GithubIssue { .. } | Watch::GithubPr { .. });
                         let same_kind = old_watch.is_some_and(|old| {
                             std::mem::discriminant(old) == std::mem::discriminant(&watch)
-                                && !(matches!(watch, Watch::Observability { .. } | Watch::LinearLabel { .. }) && old != &watch)
+                                && !(matches!(watch, Watch::Observability { .. } | Watch::LinearLabel { .. } | Watch::Schedule { .. }) && old != &watch)
                                 && !(is_gh && !same_github_watch_node(old, &watch))
                         });
                         let is_lin_change = is_change_watch(&watch);
                         let is_obs = matches!(watch, Watch::Observability { .. });
                         let is_label = matches!(watch, Watch::LinearLabel { .. });
+                        let is_schedule = matches!(watch, Watch::Schedule { .. });
                         let reset_node = old_watch.is_none()
-                            || (turned_on && (is_lin_change || is_obs || is_gh))
-                            || (!same_kind && (is_lin_change || is_obs || is_label || is_gh));
+                            || (turned_on && (is_lin_change || is_obs || is_gh || is_schedule))
+                            || (!same_kind && (is_lin_change || is_obs || is_label || is_gh || is_schedule));
                         if reset_node {
                             next_since.insert(node_id.0, now_str.clone());
                             if is_lin_change {
@@ -10760,20 +10801,20 @@ impl Connectors {
                 } else {
                     connector.trigger_since.clear();
                     // A Linear change workflow turned on, or turned into one, drops what changed
-                    // before: only what changes from now fires it. An observability or GitHub
-                    // workflow does too, so only what happens from now starts it.
+                    // before: only what changes from now fires it. An observability, GitHub or
+                    // scheduled workflow does too, so only what happens from now starts it.
                     let new_kind = std::mem::discriminant(&connector.trigger) != std::mem::discriminant(&existing.trigger)
-                        || (observes && connector.trigger != existing.trigger)
+                        || ((observes || scheduled) && connector.trigger != existing.trigger)
                         || (github_watch && !same_github_watch(&connector.trigger, &existing.trigger));
                     let reset = is_change(&connector.trigger) && (turned_on || new_kind);
-                    let since_reset = reset || ((observes || github_watch) && (turned_on || new_kind));
+                    let since_reset = reset || ((observes || github_watch || scheduled) && (turned_on || new_kind));
                     if since_reset {
                         connector.since = chrono::Utc::now().to_rfc3339();
                     }
                     (reset, since_reset)
                 };
                 connector.join_gen = if joins_changed { existing.join_gen.saturating_add(1) } else { existing.join_gen };
-                connector.pending_starts = if connector.is_multi_trigger() {
+                connector.pending_starts = if connector.is_multi_trigger() || scheduled {
                     let g = run_graph(&connector);
                     std::mem::take(&mut existing.pending_starts)
                         .into_iter()
@@ -11697,6 +11738,8 @@ impl Connectors {
 }
 
 mod copy;
+mod scheduled;
+pub use scheduled::{is_scheduled, series as scheduled_series};
 
 #[cfg(test)]
 mod tests {
@@ -23510,4 +23553,5 @@ mod tests {
 
     mod change_tests;
     mod multi_trigger_tests;
+    mod scheduled_tests;
 }

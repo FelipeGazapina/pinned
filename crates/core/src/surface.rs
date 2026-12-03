@@ -300,7 +300,7 @@ pub const ACTIONS: &[Action] = &[
     h("sync_push", Excluded, SYNC),
     h("sync_pull", Excluded, SYNC),
     h("sync_mark_executable", Excluded, SYNC),
-    h("save_connector", Write, "Saves a workflow (a new one with no id, else the one with that id) and answers it as stored. A workflow with a session that skips permission prompts needs a session that skips them too.").wired(),
+    h("save_connector", Write, "Saves a workflow (a new one with no id, else the one with that id) and answers it as stored. A workflow with a session that skips permission prompts needs a session that skips them too. A trigger {\"kind\":\"schedule\",\"schedule\":{\"kind\":\"cron\",\"expr\":\"0 9 * * 1-5\"},\"tz\":\"America/Sao_Paulo\"} starts it at those times, and saving it enabled waits for the user's approval.").wired(),
     h("delete_connector", Confirm, "Deletes a workflow.").wired(),
     h("generate_workflow", Excluded, "kept on the wire for 0.18.1 apps, whose Generate with AI button still sends it and gets an error; an agent creates a workflow with save_connector"),
     h("run_workflow", Write, "Runs the saved workflow id now, with no Linear issue or Slack thread behind it, and answers the session it started: its machine and tab. The session has the setup the workflow gives its sessions and opens on your own machine; a workflow set to another machine or an Upstash Box is refused. It is your task: it counts against its project's workers-at-once limit, is held to the project's tier, effort, time limit and budget, and you get its notice when its first turn ends. A workflow that only sorts Slack messages or only answers threads another workflow hands it has nothing to run.").wired().starts_work(),

@@ -224,7 +224,7 @@ pub fn correlation_keys(match_by: &JoinMatch, has_linear: bool, all_github_pr: b
             }
             collect(url);
         }
-        TriggerInput::Joined { .. } => {}
+        TriggerInput::Scheduled { .. } | TriggerInput::Joined { .. } => {}
     }
     out
 }

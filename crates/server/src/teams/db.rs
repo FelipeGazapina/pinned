@@ -1493,6 +1493,21 @@ pub async fn waiting_event_for(db: &Db, team: Uuid, workflow: &str, subject: &Su
     Ok(row.map(|r| Waiting { id: r.get(0), workflow: r.get(1), start: r.get(2) }))
 }
 
+/// Whether a time of schedule `series` (`connectors::scheduled_series`) waits in bot `workflow`'s
+/// line: a bot slower than its cron has one time waiting, not a line of them.
+pub async fn scheduled_waits(db: &Db, team: Uuid, workflow: &str, series: &str) -> Result<bool, String> {
+    let row = db
+        .client()
+        .await?
+        .query_one(
+            "select exists (select 1 from team_run_queue where team = $1 and workflow = $2 and start->>'by' = 'event' and starts_with(start->'event'->'subject'->>'issue', $3 || ':'))",
+            &[&team, &workflow, &series],
+        )
+        .await
+        .map_err(err)?;
+    Ok(row.get(0))
+}
+
 /// Stores what waiting event `id` starts with: false when its row is gone, as when a poller
 /// claimed it meanwhile. Written on `held`, in the team's turn.
 pub async fn set_waiting(held: &Client, id: i64, start: &serde_json::Value) -> Result<bool, String> {

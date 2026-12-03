@@ -1,0 +1,11 @@
+.cron-fields { display: flex; flex-direction: column; gap: 10px; }
+.cron-fields label { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.cron-fields p { margin: 0; }
+.cron-when { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 10px; }
+.cron-when:empty { display: none; }
+.cron-when p { grid-column: 1 / -1; }
+
+.tb-field .cron-fields { max-width: 360px; margin-top: 10px; }
+.tb-field .cron-fields :is(input, select) { width: 100%; box-sizing: border-box; }
+.tb-field .cron-fields select { min-height: 40px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--g-input); background: rgb(var(--g-ink-rgb) / 0.03); color: var(--g-fg); font: inherit; font-size: 14px; }
+.tb-field .cron-fields select:focus { border-color: rgb(var(--g-primary-rgb) / 0.8); box-shadow: 0 0 0 3px rgb(var(--g-primary-rgb) / 0.2); outline: 0; }

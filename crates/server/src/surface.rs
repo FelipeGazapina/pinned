@@ -740,7 +740,8 @@ async fn waiting(hub: &Hub, account: &Account) -> Result<Vec<Confirmation>, Stri
 /// - a save that carries approvals, or whose action is a workflow (`schedule::save_needs_ok`), as a
 ///   dry run never does;
 /// - an edit, a pause or a start again, or a delete of a task the user created;
-/// - starting again a task that carries approvals or whose action is a workflow, whoever created it.
+/// - starting again a task that carries approvals or whose action is a workflow, whoever created it;
+/// - a workflow saved enabled with a schedule trigger it does not already run on (`schedules_started`).
 ///
 /// It fails closed: a task id it cannot read, or a task the account does not hold, is an error that
 /// refuses the act, never a "no". It reads ids with `hub::task_key`, as `Hub::schedule_call` does.
@@ -773,6 +774,10 @@ async fn schedule_needs_ok(hub: &Hub, account: &Account, call: &Parsed) -> Resul
             }
             why.extend(schedule::save_needs_ok(task));
             why
+        }
+        HubCall::SaveConnector { connector } => {
+            let started = hub.connectors(account).await?.schedules_started(connector);
+            (!started.is_empty()).then(|| format!("workflow \"{}\" would start by itself on {}", connector.name, started.join(" and "))).into_iter().collect()
         }
         _ => Vec::new(),
     };

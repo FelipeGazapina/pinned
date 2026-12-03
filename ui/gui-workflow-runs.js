@@ -36,6 +36,7 @@ function workflowRunTriggerSubject(trigger) {
     return [head, trigger.title].filter(Boolean).join(" ");
   }
   if (trigger.kind === "observed") return trigger.title ?? "";
+  if (trigger.kind === "scheduled") return `Scheduled for ${trigger.at}`;
   if (trigger.kind === "slack") return `#${trigger.channelName ?? ""}`;
   return "";
 }

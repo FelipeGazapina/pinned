@@ -294,8 +294,13 @@ impl Crew {
 
     /// A Slack mention bot of channel `C0ACME001`; bob saved it and ana turned it on.
     fn slack_bot(&self, name: &str) -> String {
+        self.bot_on(name, json!({ "kind": "slack-mention", "channel": "C0ACME001" }))
+    }
+
+    /// A bot `trigger` starts, whose one step is its session; bob saved it and ana turned it on.
+    fn bot_on(&self, name: &str, trigger: Value) -> String {
         let id = save_team_workflow(&self.hub, &self.bob, self.team, json!({
-            "name": name, "enabled": false, "trigger": { "kind": "slack-mention", "channel": "C0ACME001" },
+            "name": name, "enabled": false, "trigger": trigger,
             "folder": self.folder, "model": "", "effort": "high", "permissionMode": "acceptEdits", "worktree": false,
             "instructions": "", "machine": { "kind": "upstash-box", "size": "small" },
         }))
@@ -617,6 +622,28 @@ fn teams_a_subject_run_opened_while_waiting_for_the_turn_takes_the_event() {
     assert_eq!(crew.waiting(&docs), 0);
     assert_eq!(crew.live_of(&docs).len(), 1);
     assert_eq!(crew.skipped(&docs), Value::Null);
+}
+
+/// What the team's poller finds when bot `id`'s schedule came due at `due`, in unix seconds.
+fn scheduled_at(id: &str, due: i64) -> Event {
+    let at = format!("schedule:{id}:trigger:{due}");
+    let input = pinned_core::connectors::TriggerInput::Scheduled { id: at.clone(), at: "2026-12-03 09:00 +00:00".into(), cron: "* * * * *".into(), tz: "UTC".into() };
+    Event::Graph { connector: id.to_owned(), subject: super::issue(&at), input, at: "2026-12-03T09:00:00Z".into(), entry: None, issue_seed: None }
+}
+
+/// A bot slower than its cron: one time waits behind the live run and the later ones are dropped,
+/// so its line keeps room for what else starts it.
+#[test]
+fn teams_a_schedule_waits_in_its_bots_line_once() {
+    let crew = Crew::new("ta_schedule");
+    // Midnight on 29 February: the team's own poller finds nothing due while this runs.
+    let id = crew.bot_on("Digest", json!({ "kind": "schedule", "schedule": { "kind": "cron", "expr": "0 0 29 2 *" }, "tz": "UTC" }));
+    assert_eq!(crew.found(scheduled_at(&id, 60)), Ok(()));
+    assert_eq!(crew.runs(), vec![("working".to_owned(), "trigger:schedule".to_owned())]);
+    assert_eq!(crew.admit(scheduled_at(&id, 120)), Ok(Admitted::Waiting));
+    assert_eq!(crew.admit(scheduled_at(&id, 180)), Ok(Admitted::Held));
+    assert_eq!(crew.waiting(&id), 1);
+    assert_eq!(crew.skipped(&id), Value::Null, "the line never filled");
 }
 
 /// The line keeps an event once only while it waits: claimed, run and ended, the same issue read
