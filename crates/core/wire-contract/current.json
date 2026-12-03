@@ -5717,7 +5717,7 @@
                 ]
               },
               {
-                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in the connected voice.",
+                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in `voice`.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -5726,11 +5726,122 @@
                   },
                   "text": {
                     "type": "string"
+                  },
+                  "voice": {
+                    "description": "A voice id from `elevenlabs_voices`; the voice picked on the ElevenLabs card when left out.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
                   "cmd",
                   "text"
+                ]
+              },
+              {
+                "description": "An agent's call to any ElevenLabs endpoint with the account's key: free and checked routes.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "elevenlabs_api"
+                  },
+                  "method": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "description": "`/v1/...` or `/v2/...`.",
+                    "type": "string"
+                  },
+                  "query": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "json": true,
+                  "form": {
+                    "description": "Multipart text fields, sent with `files`.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "files": {
+                    "description": "Files on the session's machine, uploaded as multipart fields.",
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/FileArg"
+                    }
+                  },
+                  "save": {
+                    "description": "The file name a binary answer is saved under, in the session's folder.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "method",
+                  "path"
+                ]
+              },
+              {
+                "description": "An agent's call to an ElevenLabs endpoint the owner approves: deletes, the workspace, billing, phone calls, voice cloning.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "elevenlabs_admin"
+                  },
+                  "method": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "description": "`/v1/...` or `/v2/...`.",
+                    "type": "string"
+                  },
+                  "query": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "json": true,
+                  "form": {
+                    "description": "Multipart text fields, sent with `files`.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "files": {
+                    "description": "Files on the session's machine, uploaded as multipart fields.",
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/FileArg"
+                    }
+                  },
+                  "save": {
+                    "description": "The file name a binary answer is saved under, in the session's folder.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "method",
+                  "path"
                 ]
               },
               {
@@ -8353,6 +8464,21 @@
                   "sure_at"
                 ]
               }
+            ]
+          },
+          "FileArg": {
+            "type": "object",
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "path"
             ]
           },
           "BoxAccess": {
@@ -20871,7 +20997,7 @@
                 ]
               },
               {
-                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in the connected voice.",
+                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in `voice`.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -20880,11 +21006,122 @@
                   },
                   "text": {
                     "type": "string"
+                  },
+                  "voice": {
+                    "description": "A voice id from `elevenlabs_voices`; the voice picked on the ElevenLabs card when left out.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
                   "cmd",
                   "text"
+                ]
+              },
+              {
+                "description": "An agent's call to any ElevenLabs endpoint with the account's key: free and checked routes.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "elevenlabs_api"
+                  },
+                  "method": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "description": "`/v1/...` or `/v2/...`.",
+                    "type": "string"
+                  },
+                  "query": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "json": true,
+                  "form": {
+                    "description": "Multipart text fields, sent with `files`.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "files": {
+                    "description": "Files on the session's machine, uploaded as multipart fields.",
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/FileArg"
+                    }
+                  },
+                  "save": {
+                    "description": "The file name a binary answer is saved under, in the session's folder.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "method",
+                  "path"
+                ]
+              },
+              {
+                "description": "An agent's call to an ElevenLabs endpoint the owner approves: deletes, the workspace, billing, phone calls, voice cloning.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "elevenlabs_admin"
+                  },
+                  "method": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "description": "`/v1/...` or `/v2/...`.",
+                    "type": "string"
+                  },
+                  "query": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "json": true,
+                  "form": {
+                    "description": "Multipart text fields, sent with `files`.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "files": {
+                    "description": "Files on the session's machine, uploaded as multipart fields.",
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/FileArg"
+                    }
+                  },
+                  "save": {
+                    "description": "The file name a binary answer is saved under, in the session's folder.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "method",
+                  "path"
                 ]
               },
               {
@@ -23480,6 +23717,21 @@
                   "text"
                 ]
               }
+            ]
+          },
+          "FileArg": {
+            "type": "object",
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "path"
             ]
           },
           "BoxAccess": {
@@ -31995,7 +32247,7 @@
                 ]
               },
               {
-                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in the connected voice.",
+                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in `voice`.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -32004,11 +32256,122 @@
                   },
                   "text": {
                     "type": "string"
+                  },
+                  "voice": {
+                    "description": "A voice id from `elevenlabs_voices`; the voice picked on the ElevenLabs card when left out.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
                   "cmd",
                   "text"
+                ]
+              },
+              {
+                "description": "An agent's call to any ElevenLabs endpoint with the account's key: free and checked routes.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "elevenlabs_api"
+                  },
+                  "method": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "description": "`/v1/...` or `/v2/...`.",
+                    "type": "string"
+                  },
+                  "query": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "json": true,
+                  "form": {
+                    "description": "Multipart text fields, sent with `files`.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "files": {
+                    "description": "Files on the session's machine, uploaded as multipart fields.",
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/FileArg"
+                    }
+                  },
+                  "save": {
+                    "description": "The file name a binary answer is saved under, in the session's folder.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "method",
+                  "path"
+                ]
+              },
+              {
+                "description": "An agent's call to an ElevenLabs endpoint the owner approves: deletes, the workspace, billing, phone calls, voice cloning.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "elevenlabs_admin"
+                  },
+                  "method": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "description": "`/v1/...` or `/v2/...`.",
+                    "type": "string"
+                  },
+                  "query": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "json": true,
+                  "form": {
+                    "description": "Multipart text fields, sent with `files`.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "files": {
+                    "description": "Files on the session's machine, uploaded as multipart fields.",
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/FileArg"
+                    }
+                  },
+                  "save": {
+                    "description": "The file name a binary answer is saved under, in the session's folder.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "method",
+                  "path"
                 ]
               },
               {
@@ -34631,6 +34994,21 @@
                   "sure_at"
                 ]
               }
+            ]
+          },
+          "FileArg": {
+            "type": "object",
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "path"
             ]
           },
           "BoxAccess": {
@@ -44001,7 +44379,7 @@
                 ]
               },
               {
-                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in the connected voice.",
+                "description": "`elevenlabs::Speech`: the markdown `text` of a message, read aloud in `voice`.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -44010,11 +44388,122 @@
                   },
                   "text": {
                     "type": "string"
+                  },
+                  "voice": {
+                    "description": "A voice id from `elevenlabs_voices`; the voice picked on the ElevenLabs card when left out.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
                   "cmd",
                   "text"
+                ]
+              },
+              {
+                "description": "An agent's call to any ElevenLabs endpoint with the account's key: free and checked routes.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "elevenlabs_api"
+                  },
+                  "method": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "description": "`/v1/...` or `/v2/...`.",
+                    "type": "string"
+                  },
+                  "query": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "json": true,
+                  "form": {
+                    "description": "Multipart text fields, sent with `files`.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "files": {
+                    "description": "Files on the session's machine, uploaded as multipart fields.",
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/FileArg"
+                    }
+                  },
+                  "save": {
+                    "description": "The file name a binary answer is saved under, in the session's folder.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "method",
+                  "path"
+                ]
+              },
+              {
+                "description": "An agent's call to an ElevenLabs endpoint the owner approves: deletes, the workspace, billing, phone calls, voice cloning.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "elevenlabs_admin"
+                  },
+                  "method": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "description": "`/v1/...` or `/v2/...`.",
+                    "type": "string"
+                  },
+                  "query": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "json": true,
+                  "form": {
+                    "description": "Multipart text fields, sent with `files`.",
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "files": {
+                    "description": "Files on the session's machine, uploaded as multipart fields.",
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/FileArg"
+                    }
+                  },
+                  "save": {
+                    "description": "The file name a binary answer is saved under, in the session's folder.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "method",
+                  "path"
                 ]
               },
               {
@@ -46610,6 +47099,21 @@
                   "text"
                 ]
               }
+            ]
+          },
+          "FileArg": {
+            "type": "object",
+            "properties": {
+              "field": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "field",
+              "path"
             ]
           },
           "BoxAccess": {

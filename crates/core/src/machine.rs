@@ -7,7 +7,7 @@ use crate::wire::{CutBySleep, Call, HubCall, MachineEvent, Program, ProjectView,
 use crate::global_orchestrator::{self as global, BusyPolicy, CaptainReport, Handoff, Progress};
 use crate::taste::{self, TasteField, TastePatch, TasteScope, Tastes};
 use crate::panel::{DeviceHub, FileServer, Shells};
-use crate::{sleep, branches, commands, favicon, files, github, history, hooks, mcp, memory, model2vec, panel, plugin, process, projects, pty, pulls, reading, reminders, scaffold, scripts, session_costs, sessions, skills, subagents, surface, sync, thread, titles, uploads, usage, workspace};
+use crate::{sleep, branches, commands, elevenlabs, favicon, files, github, history, hooks, mcp, memory, model2vec, panel, plugin, process, projects, pty, pulls, reading, reminders, scaffold, scripts, session_costs, sessions, skills, subagents, surface, sync, thread, titles, uploads, usage, workspace};
 use portable_pty::{CommandBuilder, PtySize};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -920,6 +920,8 @@ struct Tab {
     headless: bool,
     /// Why the last session ended mid-turn, until a new session or input.
     stopped: Option<String>,
+    /// The temp folder made for the audio this tab's sessions asked for, when they have no scratchpad.
+    speech: Option<PathBuf>,
 }
 
 impl Tab {
@@ -4383,13 +4385,48 @@ impl Machine {
             ProjectTool::Actions { search } => text_json(json!({ "actions": surface::listing(search.as_deref()) })),
             ProjectTool::Convex { ask } => self.convex(tab, ask),
             ProjectTool::Act { action, args, request_id, machine, reason } => {
+                let speaks = action == surface::ELEVENLABS_SPEAK;
                 let act = surface::AgentAct { tab: tab.to_owned(), action, args, request_id, machine, reason };
                 match self.call_hub(HubCall::Act { act }) {
+                    Ok(answer) if speaks => self.keep_speech(tab, answer),
                     Ok(answer) => text_json(answer),
                     Err(e) => Err(Self::why_no_hub(&e).map_or(e, |why| format!("{why}, and act writes its audit trail there"))),
                 }
             }
         }
+    }
+
+    /// The hub's answer to the speech the session in `tab` asked for, with its audio kept as a file
+    /// on this machine: the session hears where it is, never the audio.
+    fn keep_speech(&self, tab: &str, answer: Value) -> Result<String, String> {
+        // An error here quotes nothing of the answer, which holds the audio.
+        const UNREAD: &str = "the hub answered elevenlabs_speak in a way this machine can't read";
+        match serde_json::from_value(answer).map_err(|_| UNREAD)? {
+            surface::ActAnswer::Done { result } => {
+                let speech: elevenlabs::Speech = serde_json::from_value(result).map_err(|_| UNREAD)?;
+                let saved = speech.save(&self.speech_dir(tab)?)?;
+                text_json(surface::ActAnswer::Done { result: json(saved)? })
+            }
+            unrun => text_json(unrun),
+        }
+    }
+
+    /// Where the audio of the session in `tab` goes: its Claude Code scratchpad when it has one,
+    /// else a temp folder of its own.
+    fn speech_dir(&self, tab: &str) -> Result<PathBuf, String> {
+        let (cwd, session, made) = self.tab(tab, |t| (t.cwd.clone(), t.claude_session.clone(), t.speech.clone()))?;
+        if let Some(dir) = session.and_then(|session| claude_scratchpad(&cwd, &session)).or_else(|| made.filter(|dir| dir.is_dir())) {
+            return Ok(dir);
+        }
+        // A fresh folder only this user reads, since Linux shares /tmp, as `Launch::prepare` makes one.
+        let prefix = format!("pinned-speech-{tab}-");
+        let mut folder = tempfile::Builder::new();
+        folder.prefix(&prefix);
+        #[cfg(unix)]
+        folder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        let dir = folder.tempdir().map_err(|e| format!("could not make a folder for the audio: {e}"))?.keep();
+        self.tab(tab, |t| t.speech = Some(dir.clone()))?;
+        Ok(dir)
     }
 
     /// A Convex tool's ask, which the hub answers for the project of the tab's checkout, by its
@@ -7537,6 +7574,7 @@ impl Machine {
             launch,
             headless: false,
             stopped: None,
+            speech: None,
             asleep: false,
             bare: false,
             waking: false,
@@ -8344,6 +8382,17 @@ pub(crate) fn claude_tmp() -> PathBuf {
     return PathBuf::from(format!("/tmp/claude-{}", unsafe { libc::getuid() }));
     #[cfg(not(unix))]
     return std::env::temp_dir().join("claude");
+}
+
+/// The scratchpad Claude Code made for `session`, a conversation it runs in `cwd`, when it is there.
+fn claude_scratchpad(cwd: &Path, session: &str) -> Option<PathBuf> {
+    // A session id is one plain name; anything else would point elsewhere.
+    if !Path::new(session).components().eq([std::path::Component::Normal(session.as_ref())]) {
+        return None;
+    }
+    let start = dunce::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
+    let dir = claude_tmp().join(claude_slug(&start)).join(session).join("scratchpad");
+    dir.symlink_metadata().is_ok_and(|found| found.is_dir()).then_some(dir)
 }
 
 /// The folders the global orchestrator's own file tools reach. It reads the user's uploads, its
@@ -20749,6 +20798,62 @@ Have another model review a risky change before it goes ahead.";
         m.set_installer(Arc::new(Fixed(current.clone())));
         assert_eq!(m.call(Call::UpdateSelf).unwrap(), status(current));
         assert_eq!(seen.lock().unwrap().len(), 2, "the installer's own report reached the window too");
+    }
+
+    #[test]
+    fn an_agent_that_speaks_gets_a_file_in_its_sessions_folder_and_never_the_audio() {
+        use base64::Engine;
+        let dir = temp("speech");
+        let project = dir.join("site");
+        std::fs::create_dir_all(&project).unwrap();
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let tab = m.call(Call::OpenTab { path: Some(project.display().to_string()), bypass: false }).unwrap().as_str().unwrap().to_owned();
+        // 50 frames of MPEG-2 Layer III at 32 kbps and 22,050 Hz.
+        let mut frame = vec![0xff, 0xf3, 0x40, 0xc4];
+        frame.resize(104, 0);
+        let audio = frame.repeat(50);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&audio);
+        let hub_answers = |answer: Result<Value, String>| m.set_hub(Arc::new(move |call| match call {
+            HubCall::Act { act } if act.action == "elevenlabs_speak" => answer.clone(),
+            _ => Err("not an act that speaks".into()),
+        }));
+        let speak = || m.project_tool(&tab, serde_json::from_value(json!({ "name": "act", "action": "elevenlabs_speak", "args": { "text": "Feito." } })).unwrap());
+        let saved = || {
+            let said = speak().unwrap();
+            assert!(!said.contains(&encoded), "{said}");
+            let said: Value = serde_json::from_str(&said).unwrap();
+            let path = PathBuf::from(said["result"]["path"].as_str().unwrap_or_else(|| panic!("no path: {said}")));
+            assert_eq!(said, json!({ "outcome": "done", "result": { "path": path, "seconds": 1.31, "cached": false } }));
+            assert_eq!(std::fs::read(&path).unwrap(), audio);
+            path
+        };
+        hub_answers(Ok(json!({ "outcome": "done", "result": { "audio": encoded, "mime": "audio/mpeg", "cached": false } })));
+
+        let first = saved();
+        let own = first.parent().unwrap().to_owned();
+        assert!(own.starts_with(std::env::temp_dir()) && own.file_name().unwrap().to_string_lossy().starts_with(&format!("pinned-speech-{tab}-")), "{}", own.display());
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&own).unwrap().permissions()) & 0o777, 0o700);
+        assert_eq!(saved().parent(), Some(own.as_path()), "a session keeps one folder");
+
+        let slug = claude_tmp().join(claude_slug(&project));
+        let scratchpad = slug.join("11111111-2222-3333-4444-555555555555").join("scratchpad");
+        std::fs::create_dir_all(&scratchpad).unwrap();
+        m.tab(&tab, |t| t.claude_session = Some("11111111-2222-3333-4444-555555555555".into())).unwrap();
+        assert_eq!(saved().parent(), Some(scratchpad.as_path()));
+        m.tab(&tab, |t| t.claude_session = Some("11111111-2222-3333-4444-555555555555/../11111111-2222-3333-4444-555555555555".into())).unwrap();
+        assert_eq!(saved().parent(), Some(own.as_path()), "a session id that is not one name finds no scratchpad");
+
+        hub_answers(Ok(json!({ "outcome": "repeat", "earlier": "done", "at": 5 })));
+        assert_eq!(serde_json::from_str::<Value>(&speak().unwrap()).unwrap(), json!({ "outcome": "repeat", "earlier": "done", "at": 5 }));
+        hub_answers(Err("ElevenLabs is not connected: connect it in pinned's Connectors settings".into()));
+        assert_eq!(speak(), Err("ElevenLabs is not connected: connect it in pinned's Connectors settings".into()));
+        hub_answers(Ok(json!({ "outcome": "done", "result": { "audio": [encoded.clone()] } })));
+        assert_eq!(speak(), Err("the hub answered elevenlabs_speak in a way this machine can't read".into()));
+
+        for made in [slug, own, dir] {
+            let _ = std::fs::remove_dir_all(made);
+        }
     }
 
     #[test]

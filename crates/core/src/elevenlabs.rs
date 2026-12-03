@@ -1,12 +1,15 @@
 //! ElevenLabs text to speech, which reads an Orchestrator's or a Captain's message aloud when the
-//! user presses Listen. The key stays where the account keeps its keys: the app sends the message's
-//! text, and gets back the audio. The HTTP JSON is parsed here and never leaves the module.
+//! user presses Listen, and speaks the text an agent sends with `elevenlabs_speak`. The key stays
+//! where the account keeps its keys: the caller sends the text and gets back the audio, which an
+//! agent's machine keeps as a file. The HTTP JSON is parsed here and never leaves the module.
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -54,6 +57,75 @@ pub struct Speech {
     /// It came from the cache, so it cost nothing.
     #[serde(default)]
     pub cached: bool,
+}
+
+/// A `Speech` kept as a file, which is all an agent hears of it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Saved {
+    pub path: PathBuf,
+    /// How long it plays, to the hundredth.
+    pub seconds: f64,
+    pub cached: bool,
+}
+
+impl Speech {
+    /// Writes the MP3 to a new file in `dir`, which only this user may read.
+    pub fn save(&self, dir: &Path) -> Result<Saved, String> {
+        let audio = base64::engine::general_purpose::STANDARD.decode(&self.audio).map_err(|_| "ElevenLabs audio arrived damaged")?;
+        let seconds = mp3_seconds(&audio).ok_or("ElevenLabs sent audio that is not an MP3")?;
+        let unsaved = |e: std::io::Error| format!("could not save the audio in {}: {e}", dir.display());
+        let mut file = tempfile::Builder::new().prefix("speech-").suffix(".mp3").tempfile_in(dir).map_err(unsaved)?;
+        file.write_all(&audio).map_err(unsaved)?;
+        let (_, path) = file.keep().map_err(|e| unsaved(e.error))?;
+        Ok(Saved { path, seconds: (seconds * 100.0).round() / 100.0, cached: self.cached })
+    }
+}
+
+/// How long the MP3 `audio` plays, counted over its Layer III frames. None when it holds none.
+fn mp3_seconds(audio: &[u8]) -> Option<f64> {
+    let mut at = id3_length(audio);
+    let mut seconds = 0.0;
+    while let Some(header) = audio.get(at..).and_then(|rest| rest.first_chunk::<4>()) {
+        match mp3_frame(*header) {
+            Some((bytes, plays)) => {
+                seconds += plays;
+                at += bytes;
+            }
+            None => at += 1,
+        }
+    }
+    (seconds > 0.0).then_some(seconds)
+}
+
+/// The bytes of the ID3v2 tag in front of `audio`, 0 without one. Its own bytes can look like a frame.
+fn id3_length(audio: &[u8]) -> usize {
+    match audio.first_chunk::<10>() {
+        Some([b'I', b'D', b'3', _, _, flags, size @ ..]) => {
+            let body = size.iter().fold(0, |length, byte| (length << 7) | usize::from(byte & 0x7f));
+            let footer = if flags & 0x10 != 0 { 10 } else { 0 };
+            10 + body + footer
+        }
+        _ => 0,
+    }
+}
+
+/// The length in bytes of the Layer III frame with this header, and the seconds it plays.
+fn mp3_frame([sync, kind, rates, _]: [u8; 4]) -> Option<(usize, f64)> {
+    const LAYER_III: u8 = 0b01;
+    if sync != 0xff || kind & 0xe0 != 0xe0 || (kind >> 1) & 0b11 != LAYER_III {
+        return None;
+    }
+    // MPEG-1, MPEG-2 and MPEG-2.5: the later two halve and quarter the sample rate.
+    let (divisor, samples, kbps): (usize, usize, [usize; 15]) = match (kind >> 3) & 0b11 {
+        0b11 => (1, 1152, [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]),
+        0b10 => (2, 576, [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]),
+        0b00 => (4, 576, [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]),
+        _ => return None,
+    };
+    let rate = [44_100, 48_000, 32_000].get(usize::from((rates >> 2) & 0b11))? / divisor;
+    let kbps = *kbps.get(usize::from(rates >> 4)).filter(|kbps| **kbps > 0)?;
+    let padding = usize::from((rates >> 1) & 1);
+    Some((samples / 8 * kbps * 1000 / rate + padding, samples as f64 / rate as f64))
 }
 
 fn client() -> Result<reqwest::Client, String> {
@@ -179,23 +251,23 @@ fn remember(id: String, audio: Vec<u8>) {
     }
 }
 
-/// `message` read aloud in `account`'s voice: its words as `spoken_text` leaves them. The same
-/// words in the same voice come from the cache and cost nothing.
-pub async fn speak(key: &str, account: &Account, message: &str) -> Result<Speech, String> {
+/// `message` read aloud in the voice with id `voice`: its words as `spoken_text` leaves them. The
+/// same words in the same voice come from the cache and cost nothing.
+pub async fn speak(key: &str, voice: &str, message: &str) -> Result<Speech, String> {
     let text = spoken_text(message);
     if text.is_empty() {
         return Err("This message has nothing to read aloud".into());
     }
-    if !plain_id(&account.voice) {
-        return Err("Pick a voice on the ElevenLabs card".into());
+    if !plain_id(voice) {
+        return Err("That is not an ElevenLabs voice id: take one from elevenlabs_voices, or pick the voice on the ElevenLabs card".into());
     }
-    let id = cache_key(key.trim(), &account.voice, &text);
+    let id = cache_key(key.trim(), voice, &text);
     let encode = |audio: &[u8], cached: bool| Speech { audio: base64::engine::general_purpose::STANDARD.encode(audio), mime: "audio/mpeg".into(), cached };
     if let Some(audio) = cached(&id) {
         return Ok(encode(&audio, true));
     }
     let response = client()?
-        .post(format!("{API}/v1/text-to-speech/{}?output_format={FORMAT}", account.voice))
+        .post(format!("{API}/v1/text-to-speech/{voice}?output_format={FORMAT}"))
         .header("xi-api-key", key.trim())
         .json(&json!({ "text": text, "model_id": MODEL }))
         .send()
@@ -274,6 +346,161 @@ fn cut(text: &str) -> String {
     }
 }
 
+/// How the hub treats an agent's call to ElevenLabs' API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// Runs at once: reads, speech and transcription.
+    Free,
+    /// Generates media: a classifier reads the request first, and holds it for the owner when it looks abusive.
+    Checked,
+    /// Waits for the owner's approval: deletes, the workspace, billing, phone calls and voice cloning.
+    Owner,
+    /// Never runs: it would hand the agent a credential, or it is not a path of the API.
+    Refused,
+}
+
+/// An agent's call to ElevenLabs' API, which the hub makes with the account's key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ApiRequest {
+    pub method: String,
+    /// `/v1/...` or `/v2/...`.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<serde_json::Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json: Option<Value>,
+    /// Multipart text fields, sent with `files`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<serde_json::Map<String, Value>>,
+    /// Files on the session's machine, uploaded as multipart fields.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileArg>,
+    /// The file name a binary answer is saved under, in the session's folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FileArg {
+    pub field: String,
+    pub path: String,
+}
+
+/// `elevenlabs_api` takes free and checked routes.
+pub fn api_check(request: &ApiRequest) -> Result<(), String> {
+    match route(&request.method, &request.path) {
+        Route::Free | Route::Checked => Ok(()),
+        Route::Owner => Err(format!("{} {} waits for the owner: call elevenlabs_admin", method_of(request), request.path)),
+        Route::Refused => Err(not_api_path(request)),
+    }
+}
+
+/// `elevenlabs_admin` takes the owner's routes.
+pub fn admin_check(request: &ApiRequest) -> Result<(), String> {
+    match route(&request.method, &request.path) {
+        Route::Owner => Ok(()),
+        Route::Free | Route::Checked => Err(format!("{} {} needs no owner: call elevenlabs_api", method_of(request), request.path)),
+        Route::Refused => Err(not_api_path(request)),
+    }
+}
+
+/// The `elevenlabs_api` action's argument check.
+pub fn agent_check_api(parsed: &crate::surface::Parsed) -> Result<(), String> {
+    let crate::surface::Parsed::Hub(crate::wire::HubCall::ElevenlabsApi { request }) = parsed else { return Ok(()) };
+    api_check(request)
+}
+
+/// The `elevenlabs_admin` action's argument check.
+pub fn agent_check_admin(parsed: &crate::surface::Parsed) -> Result<(), String> {
+    let crate::surface::Parsed::Hub(crate::wire::HubCall::ElevenlabsAdmin { request }) = parsed else { return Ok(()) };
+    admin_check(request)
+}
+
+fn method_of(request: &ApiRequest) -> String {
+    request.method.to_ascii_uppercase()
+}
+
+fn not_api_path(request: &ApiRequest) -> String {
+    format!("{} {} is not an ElevenLabs API path an agent may call", method_of(request), request.path)
+}
+
+/// Writes that wait for the owner: the workspace, billing, phone lines, outbound calls and campaigns, WhatsApp,
+/// reception and voice cloning. A segment that says `outbound` and a voice's `edit` also wait (see `route`).
+const OWNER_WRITES: &[&str] = &[
+    "/v1/workspace",
+    "/v1/user/subscription",
+    "/v1/billing",
+    "/v1/convai/batch-calling",
+    "/v1/convai/twilio",
+    "/v1/convai/sip-trunk",
+    "/v1/convai/outbound-campaigns",
+    "/v1/convai/whatsapp",
+    "/v1/convai/whatsapp-accounts",
+    "/v1/convai/phone-numbers",
+    "/v1/reception",
+    "/v1/voices/add",
+    "/v1/voices/pvc",
+];
+/// Writes that speak, transcribe or tidy the history: they run at once.
+const FREE_WRITES: &[&str] = &["/v1/text-to-speech", "/v1/speech-to-text", "/v1/history"];
+/// Segments that name a credential. An agent never sees one, so a path with one is refused.
+const CREDENTIAL_SEGMENTS: &[&str] = &[
+    "api-key",
+    "api_key",
+    "apikey",
+    "service-account",
+    "service_account",
+    "single-use-token",
+    "signed-url",
+    "signed_url",
+    "client_secret",
+    "client-secret",
+];
+
+/// How the hub routes an agent's call to ElevenLabs' API, from its HTTP method and path.
+pub fn route(method: &str, path: &str) -> Route {
+    let method = method.to_ascii_uppercase();
+    if !matches!(method.as_str(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE") || !is_api_path(path) {
+        return Route::Refused;
+    }
+    match method.as_str() {
+        "GET" | "HEAD" => Route::Free,
+        "DELETE" => Route::Owner,
+        _ if OWNER_WRITES.iter().any(|prefix| under(path, prefix)) || path.split('/').any(is_outbound) || is_voice_edit(path) => Route::Owner,
+        _ if FREE_WRITES.iter().any(|prefix| under(path, prefix)) => Route::Free,
+        _ => Route::Checked,
+    }
+}
+
+/// A path of the API: under `/v1/` or `/v2/`, made only of ASCII letters, digits and `. _ / -`, with no empty,
+/// `.` or `..` segment and no credential. The allowlist also refuses queries, fragments, escapes and spaces.
+fn is_api_path(path: &str) -> bool {
+    (path.starts_with("/v1/") || path.starts_with("/v2/"))
+        && path.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
+        && path.split('/').skip(1).all(|segment| !matches!(segment, "" | "." | "..") && !is_credential(segment))
+}
+
+/// Whether a path segment names a credential, or is a token.
+fn is_credential(segment: &str) -> bool {
+    let segment = segment.to_ascii_lowercase();
+    matches!(segment.as_str(), "token" | "tokens") || CREDENTIAL_SEGMENTS.iter().any(|credential| segment.contains(credential))
+}
+
+/// Whether `path` is `prefix` or sits under it, matched by whole segments.
+fn under(path: &str, prefix: &str) -> bool {
+    path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Whether a segment says `outbound`, as in an outbound call or message.
+fn is_outbound(segment: &str) -> bool {
+    segment.to_ascii_lowercase().contains("outbound")
+}
+
+/// Whether `path` is `/v1/voices/{id}/edit`, the edit of one voice.
+fn is_voice_edit(path: &str) -> bool {
+    matches!(path.split('/').collect::<Vec<_>>().as_slice(), ["", "v1", "voices", _, "edit"])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,6 +520,49 @@ mod tests {
         let long = sentence.repeat(SPOKEN_MAX / sentence.len() + 10);
         let spoken = spoken_text(&long);
         assert!(spoken.chars().count() <= SPOKEN_MAX && spoken.ends_with('.'), "{}", spoken.len());
+    }
+
+    /// An MP3 of `count` frames, each `length` bytes of silence behind `header`.
+    fn mp3(header: [u8; 4], length: usize, count: usize) -> Vec<u8> {
+        let mut frame = header.to_vec();
+        frame.resize(length, 0);
+        frame.repeat(count)
+    }
+
+    fn speech(audio: &[u8], cached: bool) -> Speech {
+        Speech { audio: base64::engine::general_purpose::STANDARD.encode(audio), mime: "audio/mpeg".into(), cached }
+    }
+
+    #[test]
+    fn saved_speech_is_the_mp3_in_a_file_with_the_seconds_its_frames_play() {
+        let dir = tempfile::tempdir().unwrap();
+        // MPEG-2 Layer III, 32 kbps, 22,050 Hz, as ElevenLabs sends it: 576 samples in 104 bytes.
+        let frames = mp3([0xff, 0xf3, 0x40, 0xc4], 104, 50);
+        let saved = speech(&frames, true).save(dir.path()).unwrap();
+        assert_eq!((saved.seconds, saved.cached), (1.31, true));
+        assert_eq!((saved.path.parent(), saved.path.extension().and_then(|e| e.to_str())), (Some(dir.path()), Some("mp3")));
+        assert_eq!(std::fs::read(&saved.path).unwrap(), frames);
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&saved.path).unwrap().permissions()) & 0o777, 0o600);
+
+        // An ID3v2 tag of 4 bytes that read as a frame header plays nothing.
+        let tagged = [b"ID3\x04\x00\x00\x00\x00\x00\x04".as_slice(), &[0xff, 0xf3, 0x40, 0xc4], &frames].concat();
+        let again = speech(&tagged, false).save(dir.path()).unwrap();
+        assert_eq!((again.seconds, again.cached), (1.31, false));
+        assert_ne!(again.path, saved.path, "an earlier file is never written over");
+
+        // MPEG-1, 128 kbps, 44,100 Hz, padded: 1,152 samples in 418 bytes.
+        let padded = mp3([0xff, 0xfb, 0x92, 0x00], 418, 100);
+        assert_eq!(speech(&padded, false).save(dir.path()).unwrap().seconds, 2.61);
+    }
+
+    #[test]
+    fn speech_that_is_no_mp3_is_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(speech(b"<html>busy</html>", false).save(dir.path()), Err("ElevenLabs sent audio that is not an MP3".into()));
+        let damaged = Speech { audio: "not base64!".into(), mime: "audio/mpeg".into(), cached: false };
+        assert_eq!(damaged.save(dir.path()), Err("ElevenLabs audio arrived damaged".into()));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
@@ -329,5 +599,81 @@ mod tests {
         let account = Account { voice: "v1".into(), voice_name: "Rachel".into(), key_hint: crate::account_copy::secret_tail("sk_secretkey1234") };
         let shown = serde_json::to_string(&account).unwrap();
         assert!(shown.contains("…1234") && !shown.contains("sk_secretkey1234"), "{shown}");
+    }
+
+    #[test]
+    fn an_agents_call_is_routed_by_method_and_path() {
+        use Route::*;
+        let cases = [
+            ("GET", "/v1/flows/video/abc", Free),
+            ("get", "/v2/voices", Free),
+            ("HEAD", "/v1/user", Free),
+            ("POST", "/v1/text-to-speech/21m00Tcm4TlvDq8ndO7r", Free),
+            ("POST", "/v1/speech-to-text", Free),
+            ("POST", "/v1/flows/video", Checked),
+            ("POST", "/v1/flows/image", Checked),
+            ("POST", "/v1/music", Checked),
+            ("POST", "/v1/dubbing", Checked),
+            ("PATCH", "/v1/convai/agents/a1", Checked),
+            ("POST", "/v1/workspaces-x", Checked),
+            ("DELETE", "/v1/history/h1", Owner),
+            ("POST", "/v1/workspace/invites/add", Owner),
+            ("POST", "/v1/voices/add", Owner),
+            ("POST", "/v1/convai/twilio/outbound-call", Owner),
+            ("POST", "/v1/convai/sip-trunk/outbound-call", Owner),
+            ("GET", "/v1/service-accounts/s1/api-keys", Refused),
+            ("POST", "/v1/single-use-token/realtime_scribe", Refused),
+            ("GET", "/v3/x", Refused),
+            ("GET", "v1/voices", Refused),
+            ("GET", "/v1/../admin", Refused),
+            ("GET", "/v1/voices?x=1", Refused),
+            ("GET", "https://evil.example/v1/voices", Refused),
+            ("TRACE", "/v1/voices", Refused),
+            ("GET", "/v1/voices%2f..", Refused),
+            ("POST", "/v1/./voices/add", Refused),
+            ("POST", "/v1/user/./subscription", Refused),
+            ("POST", "/v1/voices/add\u{1}", Refused),
+            ("POST", "/v1/workspace\u{0}", Refused),
+            ("GET", "/v1/voices/", Refused),
+            ("GET", "/v1//voices", Refused),
+            ("GET", "/v1/convai/conversation/get-signed-url", Refused),
+            ("GET", "/v1/convai/conversation/get_signed_url", Refused),
+            ("GET", "/v1/convai/conversation/token", Refused),
+            ("POST", "/v1/convai/realtime/client_secrets", Refused),
+            ("POST", "/v1/convai/outbound-campaigns/campaigns/submit", Owner),
+            ("POST", "/v1/convai/whatsapp/outbound-message", Owner),
+            ("POST", "/v1/convai/phone-numbers", Owner),
+            ("PATCH", "/v1/convai/whatsapp-accounts/w1", Owner),
+            ("POST", "/v1/reception/team/invites", Owner),
+            ("POST", "/v1/voices/v1abc/edit", Owner),
+            ("POST", "/v1/voices/v1abc/settings/edit", Checked),
+            ("GET", "/v1/convai/phone-numbers", Free),
+        ];
+        for (method, path, want) in cases {
+            assert_eq!(route(method, path), want, "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn api_and_admin_take_their_own_routes() {
+        let call = |method: &str, path: &str| ApiRequest {
+            method: method.into(),
+            path: path.into(),
+            query: None,
+            json: None,
+            form: None,
+            files: vec![],
+            save: None,
+        };
+        let video = call("POST", "/v1/flows/video");
+        assert_eq!(api_check(&video), Ok(()));
+        assert_eq!(admin_check(&video), Err("POST /v1/flows/video needs no owner: call elevenlabs_api".to_string()));
+        let invite = call("post", "/v1/workspace/invites/add");
+        assert_eq!(api_check(&invite), Err("POST /v1/workspace/invites/add waits for the owner: call elevenlabs_admin".to_string()));
+        assert_eq!(admin_check(&invite), Ok(()));
+        let key = call("GET", "/v1/service-accounts/s/api-keys");
+        let refused = "GET /v1/service-accounts/s/api-keys is not an ElevenLabs API path an agent may call";
+        assert_eq!(api_check(&key), Err(refused.to_string()));
+        assert_eq!(admin_check(&key), Err(refused.to_string()));
     }
 }

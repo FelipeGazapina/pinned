@@ -10276,10 +10276,11 @@ impl Connectors {
         Ok(account)
     }
 
-    /// A message read aloud in the connected voice.
-    pub async fn speak(&self, text: &str) -> Result<elevenlabs::Speech, String> {
+    /// A message read aloud in `voice`, or in the connected voice when none is named.
+    pub async fn speak(&self, text: &str, voice: Option<&str>) -> Result<elevenlabs::Speech, String> {
         let (key, account) = self.elevenlabs()?;
-        elevenlabs::speak(&key, &account, text).await
+        let voice = voice.map(str::trim).filter(|voice| !voice.is_empty()).unwrap_or(&account.voice);
+        elevenlabs::speak(&key, voice, text).await
     }
 
     /// Chat models tagged `structured-output`, and every decision model. The list needs no key.
@@ -15517,7 +15518,7 @@ mod tests {
         #[tokio::test]
         async fn elevenlabs_speaks_only_once_connected_and_settings_never_show_its_key() {
             let (connectors, dir) = stored_with("elevenlabs-settings", vec![], false);
-            assert_eq!(connectors.speak("olá").await.err().as_deref(), Some(ELEVENLABS_NOT_CONNECTED));
+            assert_eq!(connectors.speak("olá", None).await.err().as_deref(), Some(ELEVENLABS_NOT_CONNECTED));
             let account = elevenlabs::Account { voice: "v1".into(), voice_name: "Rachel".into(), key_hint: crate::account_copy::secret_tail(KEY) };
             connectors.store.lock().unwrap().elevenlabs = Some(account.clone());
             assert_eq!(connectors.elevenlabs_voices().await.err().as_deref(), Some(ELEVENLABS_NOT_CONNECTED), "the key must be there too");
@@ -15525,7 +15526,9 @@ mod tests {
             let settings = serde_json::to_value(connectors.get_settings()).unwrap();
             assert_eq!(settings["elevenlabs"], json!({ "voice": "v1", "voice_name": "Rachel", "key_hint": "…k3y9" }));
             assert!(!settings.to_string().contains(KEY));
-            assert_eq!(connectors.speak("```\nonly code\n```").await.err().as_deref(), Some("This message has nothing to read aloud"), "nothing reaches ElevenLabs");
+            assert_eq!(connectors.speak("```\nonly code\n```", None).await.err().as_deref(), Some("This message has nothing to read aloud"), "nothing reaches ElevenLabs");
+            let named = connectors.speak("olá", Some("../v2")).await.err().unwrap_or_default();
+            assert!(named.starts_with("That is not an ElevenLabs voice id"), "the named voice speaks, not the connected one: {named}");
             connectors.disconnect_elevenlabs().unwrap();
             assert!(connectors.get_settings().elevenlabs.is_none());
             assert_eq!(connectors.key(ELEVENLABS_KEY), None);

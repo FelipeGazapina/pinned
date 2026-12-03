@@ -737,11 +737,11 @@ function elevenlabsCardHtml() {
   const body = account
     ? `<p class="connected">Key <b>${esc(account.key_hint)}</b></p>
        <div class="row"><label for="elevenlabs-voice">Voice</label>${elevenlabsVoiceHtml()}</div>
-       <p class="hint">A Listen button on Orchestrator answers and Captain reports reads them aloud when you press it.</p>
+       <p class="hint">A Listen button on Orchestrator answers and Captain reports reads them aloud when you press it. Agents, workflows and boxes also call the ElevenLabs API through this key, which stays on the hub, and spend this account's credits.</p>
        <div class="actions"><button class="secondary" data-action="disconnect-elevenlabs">Disconnect</button></div>
        <p class="error" id="elevenlabs-error"></p>`
     : `<ol class="steps">
-         <li>Create an API key in ElevenLabs. A restricted key needs Text to Speech and Voices read access.
+         <li>Create an API key in ElevenLabs. Agents can only reach what the key allows, so give it the access you want them to have.
            <button class="secondary" data-action="open-elevenlabs-keys">Open ElevenLabs ↗</button></li>
          <li>Paste the key here.
            <div class="row"><input id="elevenlabs-key" type="password" aria-label="ElevenLabs API key" placeholder="sk_…" autocomplete="off">
@@ -749,7 +749,7 @@ function elevenlabsCardHtml() {
        </ol>
        <p class="error" id="elevenlabs-error"></p>`;
   return `<div class="card" id="elevenlabs-card">
-      <div class="card-head"><span class="logo elevenlabs" data-tone="elevenlabs">${icon("volume-2")}</span><div><b>ElevenLabs</b><div class="hint">Listen to Orchestrator and Captain messages</div></div>
+      <div class="card-head"><span class="logo elevenlabs" data-tone="elevenlabs">${icon("volume-2")}</span><div><b>ElevenLabs</b><div class="hint">Voice, audio and video for agents, and Listen on messages</div></div>
         <span class="badge" data-on="${!!account}">${account ? "Connected" : "Not connected"}</span></div>
       ${body}
     </div>`;

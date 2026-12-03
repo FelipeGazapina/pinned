@@ -215,7 +215,8 @@ impl LocalHub<'_> {
             HubCall::DisconnectElevenlabs => done(self.connectors.disconnect_elevenlabs()),
             HubCall::ElevenlabsVoices => done(self.connectors.elevenlabs_voices().await),
             HubCall::SetElevenlabsVoice { voice } => done(self.connectors.set_elevenlabs_voice(&voice).await),
-            HubCall::Speak { text } => done(self.connectors.speak(&text).await),
+            HubCall::Speak { text, voice } => done(self.connectors.speak(&text, voice.as_deref()).await),
+            HubCall::ElevenlabsApi { .. } | HubCall::ElevenlabsAdmin { .. } => done::<()>(Err("elevenlabs_api is not ready on this hub yet".into())),
             HubCall::VercelModels => done(self.connectors.vercel_models().await),
             HubCall::Classify { text, categories, question, instructions, model, unsure_below, sure_at } => {
                 done(self.connectors.agent_classify(crate::classify::Ask { text, categories, question, instructions, model, unsure_below, sure_at }).await)
@@ -725,6 +726,26 @@ mod tests {
         let kept = Kept(std::sync::Mutex::new(vec![]));
         let signed_in = LocalHub { connectors: &connectors, machine: &machine, place_as: "macbook", taste_dir: None, account: Some(&kept) };
         assert_eq!(drive(&signed_in, classify()), not_connected);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn with_no_elevenlabs_connector_an_agents_voices_and_speech_say_to_connect_it() {
+        refuse_real_home();
+        let dir = scratch("elevenlabs");
+        let connectors = Arc::new(Connectors::new(FileStorage::new(dir.join("store")), "/bin/pinned".into()));
+        let machine = machine_in(&dir);
+        let hub = LocalHub { connectors: &connectors, machine: &machine, place_as: "local", taste_dir: None, account: None };
+        let asks = [
+            ("elevenlabs_voices", serde_json::json!({})),
+            ("elevenlabs_speak", serde_json::json!({ "text": "Feito." })),
+            ("elevenlabs_speak", serde_json::json!({ "text": "Feito.", "voice": "abc123" })),
+        ];
+        for (action, args) in asks {
+            let Ok(crate::surface::Parsed::Hub(call)) = crate::surface::parse(crate::surface::find(action).unwrap(), &args) else { panic!("{action} is a hub action") };
+            let refused = "ElevenLabs is not connected: connect it in pinned's Connectors settings";
+            assert_eq!(drive(&hub, call), Answer::Done(Err(refused.into())), "{action} {args}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

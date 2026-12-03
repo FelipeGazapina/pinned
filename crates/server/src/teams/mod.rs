@@ -321,6 +321,8 @@ pub fn hub_rule(call: &HubCall) -> Rule {
         | HubCall::ElevenlabsVoices { .. }
         | HubCall::SetElevenlabsVoice { .. }
         | HubCall::Speak { .. }
+        | HubCall::ElevenlabsApi { .. }
+        | HubCall::ElevenlabsAdmin { .. }
         | HubCall::VercelModels { .. }
         | HubCall::Classify { .. }
         | HubCall::ConnectConvex { .. }
