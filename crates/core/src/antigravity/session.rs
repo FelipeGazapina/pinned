@@ -175,6 +175,11 @@ impl Turn {
         !self.awaits_hooks && !self.compacts && self.stopped.is_none() && self.refused.is_none()
     }
 
+    /// The agent did something that is not in the transcript yet.
+    fn works(&self) -> bool {
+        self.error.is_some() || !(self.text.is_empty() && self.thought.is_empty() && self.calls.is_empty())
+    }
+
     /// Adds to the message that streams in.
     fn says(&mut self, text: &str) {
         if std::mem::take(&mut self.said) {
@@ -420,7 +425,7 @@ impl Session {
                     self.key(key);
                 }
             }
-            Event::Gone => self.over = Some(0),
+            Event::Gone => self.over = self.over.or(Some(0)),
             Event::Hooked(stage, said) => self.hooked(stage, said),
         }
     }
@@ -753,13 +758,18 @@ impl Session {
 
     fn agent_works(&mut self) {
         if self.turn.is_none() {
-            self.turn = Some(Turn { woke: true, ..Turn::new() });
-            self.hook("UserPromptSubmit", json!({ "prompt": "<task-notification>" }), None);
+            self.woke();
         }
         let turn = self.turn();
         turn.had_no_error();
         turn.heard = Instant::now();
         self.leave_running();
+    }
+
+    /// The agent works with no prompt, as a background command ended.
+    fn woke(&mut self) {
+        self.turn().woke = true;
+        self.hook("UserPromptSubmit", json!({ "prompt": "<task-notification>" }), None);
     }
 
     /// The turn, or one that nobody prompted.
@@ -963,7 +973,7 @@ impl Session {
         }
         self.close_turn();
         let turn = self.turn();
-        turn.awaits_hooks = true;
+        (turn.awaits_hooks, turn.said) = (true, true);
         let extra = json!({ "stop_hook_active": turn.kept, "last_assistant_message": turn.last_text.trim_end() });
         self.hook("Stop", extra, Some(Step::Stop));
     }
@@ -1128,6 +1138,10 @@ impl Session {
                     if !more.is_empty() {
                         self.turn().kept = true;
                         return self.go_on(&more);
+                    }
+                    if self.turn().works() || !self.asks.is_empty() {
+                        self.woke();
+                        return self.take_queued();
                     }
                 }
                 if let Some(turn) = self.turn.take() {
@@ -1461,6 +1475,10 @@ mod tests {
         dir: tempfile::TempDir,
     }
 
+    fn transcript(dir: &tempfile::TempDir) -> String {
+        std::fs::read_to_string(Transcript::open(dir.path(), dir.path(), "s").file()).unwrap()
+    }
+
     impl Played {
         fn new(flags: &[&str]) -> Played {
             let dir = tempfile::tempdir().unwrap();
@@ -1593,14 +1611,14 @@ mod tests {
         }
 
         fn transcript(&self) -> String {
-            std::fs::read_to_string(Transcript::open(self.dir.path(), self.dir.path(), "s").file()).unwrap()
+            transcript(&self.dir)
         }
 
         /// The session's exit code, and what its transcript holds of each message.
         fn leaves(self) -> (i32, Vec<String>) {
             let _ = self.events.send(Event::Gone);
-            let text = self.transcript();
             let code = self.run.join().unwrap();
+            let text = transcript(&self.dir);
             let said = |line: &str| {
                 let content = serde_json::from_str::<Value>(line).unwrap()["message"]["content"].take();
                 let block = |b: &Value| ["text", "name", "content"].iter().find_map(|key| b[*key].as_str().map(str::to_owned));
@@ -1649,6 +1667,7 @@ mod tests {
         agy.says("Kept them.");
         agy.ends(&on);
         agy.shows("● Kept them.");
+        agy.waits("Working…", false);
         let (code, said) = agy.leaves();
         assert_eq!((code, &said[..2], said.last().unwrap().as_str()), (0, &["clean up".to_owned(), "Bash".to_owned()][..], "Kept them."));
         assert_eq!(said[2], "The user did not allow it, and said: keep the logs");
@@ -1782,7 +1801,7 @@ mod tests {
         agy.send(json!({ "id": "q1", "method": "elicitation/create", "params": { "requestedSchema": form } }));
         agy.shows("Which one?");
         agy.send(json!({ "id": steer["id"], "error": { "code": -32603, "message": "a question is open" } }));
-        agy.shows("❯ also this\n");
+        agy.shows("  ❯ also this\n");
         agy.types("1");
         assert_eq!(agy.hears("q1")["result"]["content"]["q"], "a");
         let again = agy.hears("session/prompt");
@@ -1926,6 +1945,7 @@ mod tests {
         agy.says("Done.");
         agy.ends(&joined);
         agy.shows("● Done.");
+        agy.waits("Working…", false);
         let (_, said) = agy.leaves();
         assert_eq!([&said[1], said.last().unwrap()], ["⚠ It is slow.\n⚠️ Wait.", "Done."], "{said:?}");
     }
@@ -1966,6 +1986,7 @@ mod tests {
         agy.says("Done.");
         agy.ends(&again);
         agy.shows("● Done.");
+        agy.waits("Working…", false);
         let (_, said) = agy.leaves();
         assert_eq!(said[3..], ["API Error: 500 It broke.", "again", "Done."]);
     }
@@ -2187,6 +2208,31 @@ mod tests {
         let (_, said) = agy.leaves();
         assert!(said[2].starts_with("Command running in background with ID: t1"), "{said:?}");
         assert!(said[said.len() - 2].contains("<status>completed</status>"), "{said:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_the_agent_says_while_the_hooks_of_a_turn_s_end_run_is_written() {
+        let slow = hook("Stop", "touch began; while [ ! -e go ]; do sleep 0.02; done");
+        let mut agy = Played::new(&["--dangerously-skip-permissions", "--settings", &slow, "serve"]);
+        let prompt = agy.hears("session/prompt");
+        agy.serves("tool_call", "in_progress", true);
+        agy.says("It runs.");
+        agy.ends(&prompt);
+        while !agy.dir.path().join("began").exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        agy.serves("tool_call_update", "completed", true);
+        agy.says("It st");
+        agy.shows("● It st");
+        std::fs::write(agy.dir.path().join("go"), "").unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        agy.says("opped.");
+        agy.updates(json!({ "sessionUpdate": "usage_update", "used": 12 }));
+        agy.shows("● It stopped.");
+        agy.waits("Working…", false);
+        let (_, said) = agy.leaves();
+        assert!(said[said.len() - 2].contains("<status>completed</status>") && said[said.len() - 1] == "It stopped.", "{said:?}");
     }
 
     #[test]

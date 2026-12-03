@@ -12396,14 +12396,43 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn a_record_an_older_hub_cannot_read_holds_back_none_behind_it() {
-        use crate::delegate::{Access, Mode, NewTask, Parent, TaskRecord};
+    /// A machine with the records of three tasks to send, the second of which an older hub can't read.
+    fn machine_with_three_records() -> Arc<Machine> {
+        use crate::delegate::{Access, Mode, NewTask, Parent};
         let m = machine();
         for (title, provider) in [("First", Provider::Claude), ("Second", Provider::Antigravity), ("Third", Provider::Claude)] {
             let task = m.delegates.begin(NewTask { parent: Parent::Tab("tab-x".into()), tool: None, title: title.into(), account: provider.spec().builtin.into(), provider, model: None, cwd: "/app".into(), mode: Mode::Async, access: Access::Auto, isolated: false, caller_key: "tab:tab-x".into(), client_request_id: None, role: None });
             m.delegates.fail(&task.id, "stopped".into(), None);
         }
+        m
+    }
+
+    const CANT_READ: &str = "this hub runs pinned 0.19.0, which can't answer that: unknown variant `antigravity`, expected one of `claude`, `codex`, `cursor`";
+
+    #[test]
+    fn a_hub_that_stops_answering_is_sent_no_more_records() {
+        let m = machine_with_three_records();
+        let sent: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+        let heard = sent.clone();
+        m.set_hub(Arc::new(move |call| {
+            let HubCall::RecordTasks { records } = call else { panic!("only records are sent") };
+            let titles: Vec<_> = records.into_iter().map(|r| r.title).collect();
+            heard.lock().unwrap().push(titles.clone());
+            match titles.as_slice() {
+                [one] if one == "First" => Ok(Value::Null),
+                [_] => Err(crate::link::HUB_TIMEOUT.into()),
+                _ => Err(CANT_READ.into()),
+            }
+        }));
+        m.record_now();
+        assert_eq!(*sent.lock().unwrap(), [vec!["First", "Second", "Third"], vec!["First"], vec!["Second"]]);
+        assert_eq!(m.delegates.unrecorded(10).len(), 2);
+    }
+
+    #[test]
+    fn a_record_an_older_hub_cannot_read_holds_back_none_behind_it() {
+        use crate::delegate::TaskRecord;
+        let m = machine_with_three_records();
         let titles = |records: &[TaskRecord]| records.iter().map(|r| r.title.clone()).collect::<Vec<_>>();
         let kept: Arc<Mutex<Vec<TaskRecord>>> = Arc::default();
         let hub = |reads_antigravity: bool| {
@@ -12413,7 +12442,7 @@ pub(crate) mod tests {
                     kept.lock().unwrap().extend(records);
                     Ok(Value::Null)
                 }
-                _ => Err("this hub runs pinned 0.19.0, which can't answer that: unknown variant `antigravity`, expected one of `claude`, `codex`, `cursor`".into()),
+                _ => Err(CANT_READ.into()),
             }));
         };
         hub(false);

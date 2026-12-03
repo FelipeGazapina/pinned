@@ -1255,11 +1255,13 @@ function sessionModels(c, step) {
   const own = antigravityFor(c, step);
   return own ? (own.models ?? []).map((m) => m.slug) : MODELS;
 }
-/** Whether the account a session of the workflow runs on has `model`. Claude takes more than pinned lists. */
+/** Whether the account a session of the workflow runs on has `model`. Claude takes more than pinned
+ * lists, and an Antigravity account that never signed in lists none. */
 function hasModel(c, step, model) {
-  if (antigravityFor(c, step)) return sessionModels(c, step).includes(model);
+  const claudes = MODELS.includes(model) || model.startsWith("claude");
+  if (antigravityFor(c, step)) return sessionModels(c, step).length ? sessionModels(c, step).includes(model) : !claudes;
   const others = (machines.get(folderMachine(c))?.accounts ?? []).filter((a) => a.provider === "antigravity");
-  return model.startsWith("claude") || !others.some((a) => a.models?.some((m) => m.slug === model));
+  return claudes || !others.some((a) => a.models?.some((m) => m.slug === model));
 }
 /** Takes back the model that a session of the workflow can't run on its account. An empty one is the
  * workflow's for a step, which then names the first of its own where the workflow's won't run either. */
@@ -1293,6 +1295,7 @@ const repoHint = (c) =>
 
 
 async function loadFolders(c) {
+  const editing = view;
   const machine = folderMachine(c);
   suggestions.folders = [];
   suggestions.projects = [];
@@ -1303,8 +1306,9 @@ async function loadFolders(c) {
   fillList("folders", suggestions.folders);
   if (machine && !machines.get(machine)?.accounts) {
     await accountsOf(machine).catch(console.warn);
-    if (!c.id) fitModels(c);
-    if (page === "connectors" && view.name === "edit" && view.draft === c) redraw();
+    if (view !== editing) return;
+    if (!view.draft.id) fitModels(view.draft);
+    if (page === "connectors") redraw();
   }
 }
 

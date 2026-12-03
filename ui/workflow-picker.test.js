@@ -561,14 +561,19 @@ test("a workflow of an Antigravity project offers its account's models in every 
   assert.equal(placed("google", ["opus", "gemini-3.8-flash"]), "gemini-3.8-flash");
   assert.equal(placed("claude", ["opus", "gemini-3.8-flash"]), "");
   assert.equal(placed("claude", ["", "claude-opus-5-5"]), "claude-opus-5-5", "Claude takes a model pinned does not list");
+  env.context.accountOf("local", "google").models = [];
+  assert.equal(placed("google", ["", "gemini-3.1-pro"]), "gemini-3.1-pro", "an account that never signed in does not say what it has");
+  assert.equal(placed("google", ["", "opus"]), "");
 });
 
 test("a new workflow gives up its Claude model once the machine's accounts show that Antigravity runs it", async () => {
   const env = antigravityProject({ late: true });
   await openPicker(env);
   await env.click("linear-label");
+  env.context.document.getElementById("settings-page").listeners.change.forEach((run) => run({ target: { id: "", dataset: { bind: "fix" }, value: "auto" } }));
   await new Promise((r) => setImmediate(r));
   const { draft } = env.state().view;
+  assert.equal(draft.fix, "auto", "what was changed meanwhile stays");
   assert.deepEqual([draft.model, draft.graph.nodes[1].model], ["", ""]);
   assert.equal(env.context.who(draft), "Antigravity");
 });

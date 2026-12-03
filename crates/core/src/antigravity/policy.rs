@@ -259,21 +259,21 @@ impl Hook {
 }
 
 struct Printed {
-    /// None once it was taken, as a program the hook left behind may go on printing.
-    text: Arc<Mutex<Option<Vec<u8>>>>,
+    /// Only this keeps it, as a program the hook left behind may go on printing for as long as it lives.
+    text: Arc<Mutex<Vec<u8>>>,
     closed: Receiver<()>,
 }
 
 impl Printed {
     fn by(mut program: impl Read + Send + 'static) -> Printed {
-        let (text, (open, closed)) = (Arc::new(Mutex::new(Some(vec![]))), channel());
-        let heard = text.clone();
+        let (text, (open, closed)) = (Arc::new(Mutex::new(vec![])), channel());
+        let heard = Arc::downgrade(&text);
         std::thread::spawn(move || {
             let _open = open;
             let mut bytes = [0; 4096];
             while let Ok(read @ 1..) = program.read(&mut bytes) {
-                if let Some(text) = heard.lock().unwrap().as_mut() {
-                    text.extend_from_slice(&bytes[..read]);
+                if let Some(text) = heard.upgrade() {
+                    text.lock().unwrap().extend_from_slice(&bytes[..read]);
                 }
             }
         });
@@ -282,7 +282,7 @@ impl Printed {
 
     fn text(self) -> String {
         let _ = self.closed.recv_timeout(DRAIN_WAIT);
-        String::from_utf8_lossy(&self.text.lock().unwrap().take().unwrap_or_default()).into_owned()
+        String::from_utf8_lossy(&self.text.lock().unwrap()).into_owned()
     }
 }
 
