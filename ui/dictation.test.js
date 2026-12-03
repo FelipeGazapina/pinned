@@ -273,3 +273,38 @@ test("the web UI on Linux keeps dictation enabled for the browser's engine", () 
   assert.equal(button.disabled, false);
   assert.equal(button.title, "Dictate with your voice");
 });
+
+// The native side stops its helper as it hides the window. The page starts a helper that stops while
+// the session is wanted, so it must have given the session up first.
+test("hiding the window ends the dictation, and the stopped helper is not started again", async () => {
+  const src = readFileSync(new URL("./gui-dictation.js", import.meta.url), "utf8");
+  const between = (from, to) => src.slice(src.indexOf(from), src.indexOf(to, src.indexOf(from)));
+  const handlers = {};
+  const invoked = [];
+  const noop = () => {};
+  const context = {
+    TAURI: {},
+    IS_MAC: true,
+    account: null,
+    prompt: { focus: noop },
+    composerNote: { textContent: "" },
+    DICTATION_VOCABULARY: [],
+    dictationState: { want: false, engine: null, unlisten: [] },
+    listen: async (event, handler) => ((handlers[event] = handler), () => delete handlers[event]),
+    invoke: async (cmd) => void invoked.push(cmd),
+  };
+  for (const name of ["dictationUnavailable", "dropDictationFeedback", "dictationLocale", "renderDictationButton", "dictationClearNotice", "dropWebDictation", "dictationShow", "toggleDictation"]) context[name] = noop;
+  vm.createContext(context);
+  vm.runInContext(`const DICTATION_ALLOWED_NOTE = "";\n${between("async function startDictation()", "/** The session the helper dropped")}
+    ${between("/** The session the helper dropped", "function dropWebDictation")}\n${between('if (TAURI) listen("dictation://toggle"', "renderDictationButton();")}`, context);
+
+  await context.startDictation();
+  handlers["dictation://status"]({ running: false });
+  assert.deepEqual(invoked, ["dictation_start", "dictation_start"], "a helper that stops by itself is started again");
+
+  const status = handlers["dictation://status"];
+  handlers["dictation://end"](null);
+  status({ running: false });
+  assert.deepEqual(invoked, ["dictation_start", "dictation_start", "dictation_stop"]);
+  assert.equal(context.dictationState.want, false);
+});

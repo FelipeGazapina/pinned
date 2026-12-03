@@ -2,6 +2,7 @@
 //! of it, with no window at all. The window's webview is destroyed rather than hidden, since the
 //! point is the memory it holds.
 
+use crate::always_on_top::Mode;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -42,17 +43,38 @@ impl Background {
 /// What asks the app whether it should have its window.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Moment {
-    /// A launch, the window closed, or the setting changed: the setting decides.
+    /// A launch, or the setting changed: the setting decides.
     Settle,
+    /// The user closed the window, with its button or the menu, and it fills the screen or not.
+    Closed { full_screen: bool },
     /// The user opened the app again while it runs, from Finder, Spotlight, the Dock or the menu bar icon.
     Reopen,
 }
 
-/// Whether the app has its window after `moment`, with Run in the background `on`. Signed out, no
+/// What becomes of the main window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fate {
+    Shown,
+    /// Out of sight with its page as it was, so a reopen brings the same screen back at once.
+    Hidden,
+    /// Destroyed, for the memory its webview holds.
+    Gone,
+    /// Still closing: it leaves full screen, and is closed again when that ends.
+    LeavesFullScreen,
+}
+
+/// What `moment` makes of a window born as `mode`, with Run in the background `on`. Signed out, no
 /// web app can reach the machine, so the setting holds only while `signed_in`. A reopen shows the
 /// window for this run whatever the setting: a user whose hub is out of reach still gets it back.
-pub fn has_window(moment: Moment, on: bool, signed_in: bool) -> bool {
-    moment == Moment::Reopen || !(on && signed_in)
+/// The panel has no close button, so it stays up unless the setting takes it.
+pub fn fate(moment: Moment, mode: Mode, on: bool, signed_in: bool) -> Fate {
+    match (moment, mode) {
+        (Moment::Reopen, _) => Fate::Shown,
+        (Moment::Closed { full_screen: true }, Mode::App) => Fate::LeavesFullScreen,
+        _ if on && signed_in => Fate::Gone,
+        (Moment::Closed { .. }, Mode::App) => Fate::Hidden,
+        _ => Fate::Shown,
+    }
 }
 
 #[cfg(test)]
@@ -88,15 +110,39 @@ mod tests {
         assert!(background.is_on());
     }
 
+    /// The fates with the setting off signed out, off signed in, on signed out, and on signed in.
+    fn fates(moment: Moment, mode: Mode) -> [Fate; 4] {
+        [(false, false), (false, true), (true, false), (true, true)].map(|(on, signed_in)| fate(moment, mode, on, signed_in))
+    }
+
     #[test]
     fn a_launch_opens_no_window_only_when_on_and_signed_in() {
-        let launch = |on, signed_in| has_window(Moment::Settle, on, signed_in);
-        assert_eq!([launch(false, false), launch(false, true), launch(true, false), launch(true, true)], [true, true, true, false]);
+        for mode in [Mode::App, Mode::Panel] {
+            assert_eq!(fates(Moment::Settle, mode), [Fate::Shown, Fate::Shown, Fate::Shown, Fate::Gone], "{mode:?}");
+        }
     }
 
     #[test]
     fn a_reopen_always_shows_the_window() {
-        let reopen = |on, signed_in| has_window(Moment::Reopen, on, signed_in);
-        assert_eq!([reopen(false, false), reopen(false, true), reopen(true, false), reopen(true, true)], [true, true, true, true]);
+        for mode in [Mode::App, Mode::Panel] {
+            assert_eq!(fates(Moment::Reopen, mode), [Fate::Shown; 4], "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn closing_hides_the_window_and_destroys_it_only_when_on_and_signed_in() {
+        assert_eq!(fates(Moment::Closed { full_screen: false }, Mode::App), [Fate::Hidden, Fate::Hidden, Fate::Hidden, Fate::Gone]);
+    }
+
+    #[test]
+    fn a_window_in_full_screen_leaves_it_before_it_closes() {
+        assert_eq!(fates(Moment::Closed { full_screen: true }, Mode::App), [Fate::LeavesFullScreen; 4]);
+    }
+
+    #[test]
+    fn the_panel_is_never_hidden() {
+        for full_screen in [false, true] {
+            assert_eq!(fates(Moment::Closed { full_screen }, Mode::Panel), [Fate::Shown, Fate::Shown, Fate::Shown, Fate::Gone]);
+        }
     }
 }

@@ -711,6 +711,8 @@ if (TAURI) listen("dictation://toggle", () => {
   toggleDictation();
   prompt.focus();
 });
+// The window is going out of sight, and nobody dictates to a window they can't see.
+if (TAURI) listen("dictation://end", () => stopDictation());
 renderDictationButton();
 
 // Typing confirms the provisional text: what the user touches becomes final.

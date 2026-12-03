@@ -14,14 +14,14 @@ mod perf;
 mod ram;
 
 use always_on_top::{AlwaysOnTop, Mode};
-use background::{Background, Moment};
+use background::{Background, Fate, Moment};
 use navigation::Spot;
 use pinned_core::machine::{AppWindow, Launch, Machine, SelfUpdate};
 use pinned_core::wire::{Call, MachineEvent, TabId, UpdateStatus};
 use pinned_core::taste::{TasteField, TastePatch, TasteScope, Tastes};
 use pinned_core::{agent, connectors, reminders, uploads};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, Submenu};
@@ -48,6 +48,8 @@ struct Panel {
     mode: Mutex<Mode>,
     /// Set while a retired window is on its way out and another takes its place.
     replacement: Mutex<Option<Replacement>>,
+    /// Set while a closed window leaves full screen. Opening the app again calls the close off.
+    closing: AtomicBool,
 }
 
 /// Where the new window opens; None is where a first launch puts it.
@@ -63,23 +65,44 @@ enum View {
 /// Gives the app the window `moment` asks for, on the main thread, where AppKit makes and closes windows.
 fn settle(app: &AppHandle, moment: Moment) {
     let handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        let on = handle.state::<Arc<Machine>>().background().unwrap_or(false);
-        let signed_in = handle.state::<account::Account>().is_signed_in();
-        if background::has_window(moment, on, signed_in) {
+    let _ = app.run_on_main_thread(move || match fate(&handle, moment) {
+        Fate::Shown => {
             if let Err(e) = open_main(&handle) {
                 eprintln!("pinned: could not open the window: {e}");
             }
-        } else {
-            retire_main(&handle);
         }
+        Fate::Hidden => hide_main(&handle),
+        Fate::Gone => retire_main(&handle),
+        Fate::LeavesFullScreen => leave_full_screen(&handle),
     });
+}
+
+fn fate(app: &AppHandle, moment: Moment) -> Fate {
+    let mode = *app.state::<Panel>().mode.lock().unwrap();
+    let on = app.state::<Arc<Machine>>().background().unwrap_or(false);
+    background::fate(moment, mode, on, app.state::<account::Account>().is_signed_in())
+}
+
+/// Closes the main window as its close button does.
+fn close_main(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else { return };
+    // tao calls the window out of full screen as soon as it starts to leave.
+    let full_screen = app.state::<Panel>().closing.load(Ordering::SeqCst) || window.is_fullscreen().unwrap_or(false);
+    settle(app, Moment::Closed { full_screen });
+}
+
+/// Puts the main window out of sight and keeps its page, so the same screen comes back.
+fn hide_main(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else { return };
+    app.state::<Arc<dictation::Dictation>>().end();
+    let _ = window.hide();
 }
 
 /// Brings the main window back, making it again when the app runs without one: unminimize, show,
 /// and focus. The tray icon, the Dock icon and Cmd-Tab all land here, so a window buried under
 /// other apps is never lost.
 fn open_main(app: &AppHandle) -> tauri::Result<()> {
+    app.state::<Panel>().closing.store(false, Ordering::SeqCst);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
@@ -133,10 +156,7 @@ fn replace_main(app: &AppHandle) {
 /// the dictation mic, the tabs' output and transcript watches sent to it, and the browser pages.
 fn retire_main(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else { return };
-    let dictation = app.state::<Arc<dictation::Dictation>>();
-    if dictation.running() {
-        let _ = dictation.stop();
-    }
+    app.state::<Arc<dictation::Dictation>>().end();
     let machine = app.state::<Arc<Machine>>();
     for tab in machine.tabs() {
         machine.detach(&tab.id, LOCAL);
@@ -696,6 +716,7 @@ fn main() {
                 opacity: AtomicU8::new(saved_opacity(config.clone())),
                 mode: Mutex::new(app.state::<AlwaysOnTop>().mode()),
                 replacement: Mutex::new(None),
+                closing: AtomicBool::new(false),
             });
             app.manage(awake::Awake::load(config.clone()));
             app.manage(reminders::Reminders::load(config));
@@ -739,8 +760,7 @@ fn main() {
                     },
                 },
             })?;
-            let signed_in = app.state::<account::Account>().is_signed_in();
-            if background::has_window(Moment::Settle, machine.background().unwrap_or(false), signed_in) {
+            if fate(app.handle(), Moment::Settle) == Fate::Shown {
                 open_main(app.handle())?;
             } else {
                 // The window's boot reopens the sessions still going at the last quit; with no
@@ -776,7 +796,7 @@ fn main() {
         if let tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::CloseRequested { api, .. }, .. } = &event {
             if label == "main" {
                 api.prevent_close();
-                settle(app, Moment::Settle);
+                close_main(app);
             }
         }
         if let tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } = &event {
@@ -837,6 +857,40 @@ fn raise_open_panels(app: &AppHandle) {
         };
         std::mem::forget(observer);
     });
+}
+
+/// Takes the main window out of full screen and closes it once the animation has ended: hidden
+/// before that, it would leave its empty Space behind.
+#[cfg(target_os = "macos")]
+fn leave_full_screen(app: &AppHandle) {
+    use objc2_app_kit::NSWindowDidExitFullScreenNotification;
+    use objc2_foundation::{NSNotification, NSNotificationCenter};
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let app = app.clone();
+        let left = block2::RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
+            if app.state::<Panel>().closing.swap(false, Ordering::SeqCst) {
+                // From another thread it runs after tao has heard the same news.
+                let app = app.clone();
+                std::thread::spawn(move || settle(&app, Moment::Closed { full_screen: false }));
+            }
+        });
+        let observer = unsafe {
+            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(Some(NSWindowDidExitFullScreenNotification), None, None, &left)
+        };
+        std::mem::forget(observer);
+    });
+    let Some(window) = app.get_webview_window("main") else { return };
+    app.state::<Panel>().closing.store(true, Ordering::SeqCst);
+    let _ = window.set_fullscreen(false);
+}
+
+/// Only macOS animates a window out of full screen, so here it closes at once.
+#[cfg(not(target_os = "macos"))]
+fn leave_full_screen(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else { return };
+    let _ = window.set_fullscreen(false);
+    settle(app, Moment::Closed { full_screen: false });
 }
 
 // Only a nonactivating NSPanel may enter another app's fullscreen Space; a plain NSWindow

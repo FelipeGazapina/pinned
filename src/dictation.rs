@@ -16,6 +16,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 const EVENT_RESULT: &str = "dictation://result";
 const EVENT_STATUS: &str = "dictation://status";
 const EVENT_NOTICE: &str = "dictation://notice";
+const EVENT_END: &str = "dictation://end";
 /// Bounds on the expected-words list the webview hands the helper.
 const VOCABULARY_WORDS: usize = 200;
 const VOCABULARY_WORD_CHARS: usize = 64;
@@ -117,6 +118,15 @@ impl Dictation {
         self.stop_silent();
         emit_status(&self.app, false, None);
         Ok(())
+    }
+
+    /// Ends the session for a window going out of sight. The page hears first, since it starts the
+    /// helper again when one it still wants stops.
+    pub fn end(&self) {
+        let _ = self.app.emit(EVENT_END, ());
+        if self.running() {
+            let _ = self.stop();
+        }
     }
 
     fn stop_silent(&self) {
