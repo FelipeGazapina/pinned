@@ -12,6 +12,7 @@ import {
   joinInputs,
   joinProblem,
   layout,
+  legacyThreadSteps,
   move,
   newNode,
   nextCaseId,
@@ -888,4 +889,25 @@ test("addTrigger AND on a trigger feeding both a direct step and a Join guards b
   assert.ok(res.graph.edges.some((e) => e.from === join.id && e.to === deploy.id));
   assert.equal(validate(res.graph, () => true), null);
   assert.deepEqual(collisions(layout(res.graph)), []);
+});
+
+test("legacyThreadSteps and validate allow stored Linear + Page by (id, kind) while rejecting kind swaps and observability", () => {
+  const lin = { id: "t1", name: "Bug", position: [0, 0], type: "trigger", watch: { kind: "linear-label", label: "bug" } };
+  const obs = { id: "t1", name: "PostHog", position: [0, 0], type: "trigger", watch: { kind: "observability", source: { kind: "posthog" } } };
+  const page = { id: "p1", name: "Page team", position: [COL, 0], type: "page", group: "@oncall" };
+  const stored = { nodes: [lin, page], edges: [{ from: "t1", port: OUT, to: "p1" }] };
+
+  const legacy = legacyThreadSteps(stored);
+  assert.deepEqual([...legacy], ["p1\0page"]);
+  assert.equal(validate(stored, () => true, legacy), null, "stored Linear + Page validates with legacy set");
+  assert.match(validate(stored, () => true), /needs a Slack thread on every path into it/, "new Linear + Page still fails");
+
+  const swappedKind = {
+    nodes: [lin, { id: "p1", name: "Reply", position: [COL, 0], type: "reply", text: "hi" }],
+    edges: [{ from: "t1", port: OUT, to: "p1" }],
+  };
+  assert.match(validate(swappedKind, () => true, legacy), /needs a Slack thread on every path into it/, "changing step kind under same id is rejected");
+
+  const switchedToObs = { nodes: [obs, page], edges: [{ from: "t1", port: OUT, to: "p1" }] };
+  assert.match(validate(switchedToObs, () => true, legacy), /observability trigger does not give it/, "observability + Page is still rejected");
 });

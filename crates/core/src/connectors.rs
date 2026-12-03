@@ -4064,12 +4064,7 @@ impl Connectors {
             }
             for (wf_id, key, cap_prefix) in &routed.seen_to_mark {
                 if let Some(c) = store.connectors.iter_mut().find(|c| &c.id == wf_id) {
-                    let changed = if key.starts_with("seen:") {
-                        push_seen(&mut c.handled, key.clone(), cap_prefix.as_deref())
-                    } else {
-                        c.claim(key.clone())
-                    };
-                    if changed {
+                    if push_seen(&mut c.handled, key.clone(), cap_prefix.as_deref()) {
                         settled.needs_save = true;
                     }
                 }
@@ -4256,7 +4251,11 @@ impl Connectors {
                                 (Some(started), Some(queued)) => started >= queued,
                                 _ => false,
                             };
-                            live || since_queued
+                            if item.fire.is_some() {
+                                since_queued
+                            } else {
+                                live || since_queued
+                            }
                         })
                     });
                     (same_direct, run_open(&runs, &wf_id, &item.subject))
@@ -5042,21 +5041,25 @@ impl Connectors {
                 }
                 let seen_key = format!("seen:{}:{}", hit.trigger_id.0, hit.event_key);
                 let seen_migrated = format!("seen:{}:{raw_key}", hit.trigger_id.0);
-                if !hit.is_linear_change
-                    && (c.handled.contains(&seen_key) || (matches!(hit.watch, Watch::LinearLabel { .. }) && c.handled.contains(&seen_migrated)))
-                {
+                let label_prefix = format!("{seen_migrated}#");
+                let already_seen = c.handled.contains(&seen_key)
+                    || (matches!(hit.watch, Watch::LinearLabel { .. })
+                        && (c.handled.contains(&seen_migrated)
+                            || (hit.history_id.as_deref().is_none_or(str::is_empty)
+                                && c.handled.iter().any(|k| k.starts_with(&label_prefix)))));
+                if !hit.is_linear_change && already_seen {
                     continue;
                 }
-                let other_owns_issue = match &hit.subject {
+                let issue_owned = match &hit.subject {
                     Subject::LinearIssue { issue } if !hit.is_linear_change && hit.observed_check.is_none() => {
-                        store.working_on(issue).is_some_and(|(owner, _)| owner.id != c.id)
+                        store.working_on(issue).is_some_and(|(owner, thread)| owner.id != c.id || thread.is_some())
                     }
                     _ => false,
                 };
                 let other_handles_subject = store.connectors.iter().any(|other| other.id != c.id && other.handled.iter().any(|h| h == &raw_key));
-                (graph, seen_key, store.workflow_bot_id(&c.id), c.join_gen, other_owns_issue, other_handles_subject)
+                (graph, seen_key, store.workflow_bot_id(&c.id), c.join_gen, issue_owned, other_handles_subject)
             };
-            let (graph, seen_key, workflow_bot, join_gen, other_owns_issue, other_handles_subject) = snapshot_state;
+            let (graph, seen_key, workflow_bot, join_gen, issue_owned, other_handles_subject) = snapshot_state;
             if !hit.is_linear_change && !seen_this_poll.insert((hit.workflow_id.clone(), seen_key.clone())) {
                 continue;
             }
@@ -5110,7 +5113,7 @@ impl Connectors {
                             }
                         }
                     }
-                } else if !already_queued_this_poll && !other_owns_issue && !other_handles_subject {
+                } else if !already_queued_this_poll && !issue_owned && !other_handles_subject {
                     direct_targets_this_poll.insert(direct_dedup);
                     if matches!(hit.subject, Subject::SlackThread { .. }) {
                         let bot = if !hit.bot.is_empty() { hit.bot.clone() } else { workflow_bot.clone() };
@@ -9229,7 +9232,7 @@ impl Connectors {
                         let old_watch = existing_watches.get(&node_id.0);
                         let same_kind = old_watch.is_some_and(|old| {
                             std::mem::discriminant(old) == std::mem::discriminant(&watch)
-                                && !(matches!(watch, Watch::Observability { .. }) && old != &watch)
+                                && !(matches!(watch, Watch::Observability { .. } | Watch::LinearLabel { .. }) && old != &watch)
                         });
                         let is_lin_change = is_change_watch(&watch);
                         let is_obs = matches!(watch, Watch::Observability { .. });
@@ -9296,11 +9299,11 @@ impl Connectors {
                 };
                 connector.handled = std::mem::take(&mut existing.handled);
                 if !was_multi && connector.is_multi_trigger() {
-                    if let Some((old_id, _, old_watch)) = existing_watches.iter().next().map(|(id, w)| (id.as_str(), (), w)) {
+                    if let Some((old_id, old_watch)) = existing_watches.iter().next() {
                         let new_triggers = connector.effective_triggers();
                         let target_id = new_triggers
                             .iter()
-                            .find(|(nid, _, w)| nid.0 == old_id && std::mem::discriminant(w) == std::mem::discriminant(old_watch))
+                            .find(|(nid, _, w)| nid.0 == *old_id && std::mem::discriminant(w) == std::mem::discriminant(old_watch))
                             .or_else(|| new_triggers.iter().find(|(_, _, w)| w == old_watch))
                             .or_else(|| new_triggers.iter().find(|(_, _, w)| std::mem::discriminant(w) == std::mem::discriminant(old_watch)))
                             .map(|(nid, _, _)| nid.0.clone());
@@ -9402,9 +9405,9 @@ impl Connectors {
         if integrated || !current.convex.is_empty() || !current.bunny.is_empty() || !current.connectors.is_empty() {
             return Ok(false);
         }
-        let no_legacy = BTreeSet::new();
         for connector in &imported.connectors {
-            save_checks(&imported, connector, connector.graph.as_ref(), &current.convex, None, &current.bunny, None, &no_legacy)
+            let legacy_thread = run_graph(connector).legacy_thread_steps();
+            save_checks(&imported, connector, connector.graph.as_ref(), &current.convex, None, &current.bunny, None, &legacy_thread)
                 .map_err(|_| import_refusal(&imported, connector, &current.convex, &current.bunny))?;
         }
         let present = |key: Option<String>| key.map(|k| k.trim().to_owned()).filter(|k| !k.is_empty());
@@ -9680,8 +9683,8 @@ fn import_refusal(imported: &Store, connector: &Connector, connected: &[convex::
     };
     let shown = Store { connectors: imported.connectors.iter().map(named).collect(), ..Store::default() };
     let workflow = named(connector);
-    let no_legacy = BTreeSet::new();
-    let (check, why) = match save_checks(&shown, &workflow, workflow.graph.as_ref(), connected, None, bunny_zones, None, &no_legacy) {
+    let legacy_thread = run_graph(&workflow).legacy_thread_steps();
+    let (check, why) = match save_checks(&shown, &workflow, workflow.graph.as_ref(), connected, None, bunny_zones, None, &legacy_thread) {
         Err(refused) => (refused.check, refused.error),
         Ok(()) => ("save", "it fails a check a save runs".into()),
     };
@@ -9700,7 +9703,7 @@ fn save_checks(
     had: Option<&str>,
     bunny_zones: &[bunny::Zone],
     had_bunny: Option<&str>,
-    legacy_thread: &BTreeSet<crate::graph::NodeId>,
+    legacy_thread: &BTreeSet<(crate::graph::NodeId, &'static str)>,
 ) -> Result<(), Refused> {
     let refused = |check| move |error| Refused { check, error };
     if connector.model.trim().starts_with('-') {
@@ -9709,7 +9712,7 @@ fn save_checks(
     check_triggers(connector, graph).map_err(refused("trigger"))?;
     let Some(graph) = graph else { return Ok(()) };
     let called = |id: &str| call_target(store, connector.id.as_str(), graph, id);
-    graph.validate_with_legacy(&called, legacy_thread).map_err(refused("graph"))?;
+    graph.validate(&called, legacy_thread).map_err(refused("graph"))?;
     reject_call_cycle(connector.id.as_str(), graph, store).map_err(refused("call cycle"))?;
     check_convex_step(graph, connected, had).map_err(refused("Convex step"))?;
     check_bunny_step(graph, bunny_zones, had_bunny).map_err(refused("Bunny Storage step"))
@@ -13635,7 +13638,7 @@ mod tests {
             assert_eq!(serde_json::to_value(watch).unwrap(), json);
             assert!(!connector.columns.picked.is_empty());
             assert!(!graph.nodes.iter().any(|n| matches!(n.kind, NodeKind::StagePicked)), "no stage-picked step, though the picked column is set");
-            assert_eq!(graph.validate(&|_| false), Ok(()));
+            assert_eq!(graph.validate(&|_| false, &BTreeSet::new()), Ok(()));
             assert_eq!(want.integration(), "PostHog");
             assert!(!want.answers_threads());
         }

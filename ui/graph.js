@@ -581,9 +581,9 @@ function watchProvidesIssue(watch) {
   return LINEAR_WATCH_KINDS.has(watch?.kind);
 }
 
-function checkCapabilities(graph) {
+function capabilityRoots(graph) {
   const roots = [];
-  for (const node of graph.nodes) {
+  for (const node of graph?.nodes ?? []) {
     const type = nodeKind(node);
     if (type === "trigger") {
       if (node.watch?.kind === "manual" || node.watch?.kind === "schedule") continue;
@@ -595,7 +595,38 @@ function checkCapabilities(graph) {
       roots.push([node.id, hasThread, hasIssue]);
     }
   }
-  for (const [root, hasThread, hasIssue] of roots) {
+  return roots;
+}
+
+/** Thread-only steps already reachable without a Slack thread (with an issue) in a stored graph, keyed by `id\0kind`. */
+export function legacyThreadSteps(graph) {
+  const legacy = new Set();
+  for (const [root, hasThread, hasIssue] of capabilityRoots(graph)) {
+    const visited = new Set();
+    const stack = (graph?.edges ?? []).filter((e) => e.from === root).map((e) => [e.to, hasThread, hasIssue]);
+    while (stack.length) {
+      const [id, thread, issue] = stack.pop();
+      const key = `${id}\0${thread ? 1 : 0}\0${issue ? 1 : 0}`;
+      if (visited.has(key)) continue;
+      visited.add(key);
+      const node = nodeById(graph, id);
+      if (!node) continue;
+      const type = nodeKind(node);
+      if (type === "join" || type === "trigger") continue;
+      if (!thread && issue && NEEDS_THREAD.has(type)) {
+        legacy.add(`${node.id}\0${type}`);
+      }
+      const nextIssue = issue || type === "file-issue" || type === "take-issue";
+      for (const e of graph?.edges ?? []) {
+        if (e.from === id) stack.push([e.to, thread, nextIssue]);
+      }
+    }
+  }
+  return legacy;
+}
+
+function checkCapabilities(graph, allowLegacyThreadSteps = null) {
+  for (const [root, hasThread, hasIssue] of capabilityRoots(graph)) {
     const visited = new Set();
     const stack = graph.edges.filter((e) => e.from === root).map((e) => [e.to, hasThread, hasIssue]);
     while (stack.length) {
@@ -611,7 +642,9 @@ function checkCapabilities(graph) {
         return `“${node.name}” needs a Slack thread or a Linear issue, which an observability trigger does not give it.`;
       }
       if (!thread && NEEDS_THREAD.has(type)) {
-        return `“${node.name}” needs a Slack thread on every path into it.`;
+        if (!allowLegacyThreadSteps?.has(`${node.id}\0${type}`)) {
+          return `“${node.name}” needs a Slack thread on every path into it.`;
+        }
       }
       const nextIssue = issue || type === "file-issue" || type === "take-issue";
       for (const e of graph.edges) {
@@ -623,7 +656,7 @@ function checkCapabilities(graph) {
 }
 
 /** @param { (workflowId: string) => boolean } called */
-export function validate(graph, called) {
+export function validate(graph, called, allowLegacyThreadSteps = null) {
   const ids = new Set();
   for (const n of graph.nodes) {
     if (ids.has(n.id)) return `Duplicate node id “${n.id}”.`;
@@ -700,7 +733,7 @@ export function validate(graph, called) {
     if (err) return err;
   }
 
-  return checkCapabilities(graph);
+  return checkCapabilities(graph, allowLegacyThreadSteps);
 }
 
 export function switchProblem(graph, node) {

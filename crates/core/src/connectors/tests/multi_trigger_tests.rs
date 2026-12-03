@@ -962,10 +962,10 @@ fn save_connector_preserves_resets_and_prunes_trigger_since_for_multi_trigger_wo
         c.trigger_since.insert("t2".into(), old.clone());
     }
 
-    // Save again: t1 unchanged (same kind), t2 changed from SlackMention -> LinearStatus (reset!), t3 added (reset!), old gone if dropped.
+    // Save again: t1 unchanged, t2 changed from SlackMention -> LinearStatus (reset!), t3 added (reset!), old gone if dropped.
     let g2 = Graph {
         nodes: vec![
-            node("t1", "Label", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Urgent".into() } }),
+            node("t1", "Label", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
             node(
                 "t2",
                 "Now Status",
@@ -987,14 +987,14 @@ fn save_connector_preserves_resets_and_prunes_trigger_since_for_multi_trigger_wo
             ..linear_connector()
         })
         .unwrap();
-    assert_eq!(updated.trigger_since.get("t1"), Some(&old), "unchanged trigger kind preserves trigger_since");
+    assert_eq!(updated.trigger_since.get("t1"), Some(&old), "unchanged trigger preserves trigger_since");
     assert_ne!(updated.trigger_since.get("t2"), Some(&old), "kind-changed trigger resets trigger_since");
     assert!(updated.trigger_since.contains_key("t3"), "newly added trigger gets trigger_since");
 
     // Drop t3 and confirm its watermark is pruned.
     let g3 = Graph {
         nodes: vec![
-            node("t1", "Label", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Urgent".into() } }),
+            node("t1", "Label", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
             node(
                 "t2",
                 "Now Status",
@@ -3573,4 +3573,292 @@ fn r3_stored_linear_workflow_with_page_step_can_be_turned_off() {
     assert!(refused.is_err(), "brand new Linear workflow with Page step is still refused");
 
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn r4_accepted_linear_change_waits_for_live_run_and_starts_once_when_it_ends() {
+    let _api = slack::lock_api();
+    let _restore = RestoreApis;
+    let fake = Arc::new(Mutex::new(MultiFake::default()));
+    let root = serve_multi(fake.clone());
+    linear::set_api(Some(format!("{root}graphql")));
+
+    let graph = Graph {
+        nodes: vec![
+            node("t_st", "Ready to Review", NodeKind::Trigger {
+                watch: Watch::LinearStatus { from: String::new(), to: "Ready to Review".into(), scope: LinearScope::default(), by: By::Anyone },
+            }),
+            node("t_lbl", "Bug", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("talk", "Talk", NodeKind::Talk { prompt: "Review {{trigger.identifier}}".into() }),
+        ],
+        edges: vec![edge("t_st", "out", "talk"), edge("t_lbl", "out", "talk")],
+    };
+    let dir = temp_dir("r4-m1-change-waits-for-live");
+    let connectors = setup_connectors(dir.clone(), vec![build_connector("w-m1", graph, ago(40))], "r4m1");
+
+    // Minute 0: issue enters Ready to Review and opens Run 1.
+    let t1 = ago(25);
+    fake.lock().unwrap().linear_issues = vec![linear_issue_json(
+        "i-m1",
+        "ENG-301",
+        "Ready to Review",
+        None,
+        &[],
+        t1,
+        ago(60),
+        vec![status_entry("hc-1", t1, "Todo", "Ready to Review")],
+    )];
+    let (runs1, err1) = run_check(&connectors);
+    assert_eq!(err1, None);
+    assert_eq!(runs1.len(), 1, "first change starts Run 1");
+    assert_eq!(connectors.runs.lock().unwrap().len(), 1);
+    // Backdate Run 1's start to simulate it already running when minute 20 arrives.
+    {
+        let mut runs = connectors.runs.lock().unwrap();
+        runs[0].status = Status::Running;
+        runs[0].log[0].at = stamp(ago(20));
+    }
+
+    // Minute 20 (past 10m cooldown, while Run 1 is still live): issue re-enters Ready to Review.
+    let t2 = recent(5);
+    fake.lock().unwrap().linear_issues = vec![linear_issue_json(
+        "i-m1",
+        "ENG-301",
+        "Ready to Review",
+        None,
+        &[],
+        t2,
+        ago(60),
+        vec![status_entry("hc-1", t1, "Todo", "Ready to Review"), status_entry("hc-2", t2, "Todo", "Ready to Review")],
+    )];
+    let (runs2, err2) = run_check(&connectors);
+    assert_eq!(err2, None);
+    assert!(runs2.is_empty(), "second change waits while Run 1 is still live");
+    assert_eq!(
+        connectors.store.lock().unwrap().connectors[0].pending_starts.len(),
+        1,
+        "accepted Linear change with fire must remain queued, not be deleted while Run 1 is live"
+    );
+
+    // Minute 25: Run 1 ends.
+    {
+        let mut runs = connectors.runs.lock().unwrap();
+        runs[0].status = Status::Done;
+    }
+
+    // Next check drains the waiting change and starts Run 2 exactly once.
+    let (runs3, err3) = run_check(&connectors);
+    assert_eq!(err3, None);
+    assert_eq!(runs3.len(), 1, "waiting change starts once Run 1 ends");
+    assert!(connectors.store.lock().unwrap().connectors[0].pending_starts.is_empty());
+
+    let (runs4, err4) = run_check(&connectors);
+    assert_eq!(err4, None);
+    assert!(runs4.is_empty(), "second change must not start a third session");
+    assert_eq!(connectors.runs.lock().unwrap().len(), 2);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn r4_workflow_does_not_open_second_session_on_issue_it_filed_itself() {
+    let _api = slack::lock_api();
+    let _restore = RestoreApis;
+    let fake = Arc::new(Mutex::new(MultiFake::default()));
+    let root = serve_multi(fake.clone());
+    linear::set_api(Some(format!("{root}graphql")));
+    slack::set_api_root(Some(root));
+
+    let graph = Graph {
+        nodes: vec![
+            node("t_slk", "Slack", NodeKind::Trigger { watch: Watch::SlackMention { channel: "#ops".into() } }),
+            node("t_lbl", "Bug", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("talk", "Talk", NodeKind::Talk { prompt: "Handle {{trigger.identifier}}".into() }),
+        ],
+        edges: vec![edge("t_slk", "out", "talk"), edge("t_lbl", "out", "talk")],
+    };
+    let dir = temp_dir("r4-m2-own-filed-issue");
+    let mut wf = build_connector("w-m2", graph, ago(30));
+    wf.created.insert(
+        "COPS:1700000000.000100".into(),
+        Filed { id: "i-eng5".into(), identifier: "ENG-5".into(), url: "https://linear.app/issue/ENG-5".into() },
+    );
+    let connectors = setup_connectors(dir.clone(), vec![wf], "r4m2");
+
+    let t_at = ago(5);
+    fake.lock().unwrap().linear_labeled = vec![
+        linear_issue_json("i-eng5", "ENG-5", "Todo", None, &["Bug"], t_at, ago(60), vec![label_entry("hl-5", t_at, "Bug")]),
+        linear_issue_json("i-eng6", "ENG-6", "Todo", None, &["Bug"], t_at, ago(60), vec![label_entry("hl-6", t_at, "Bug")]),
+    ];
+
+    let (runs, err) = run_check(&connectors);
+    assert_eq!(err, None);
+    assert_eq!(runs.len(), 1, "must skip ENG-5 filed by this workflow's Slack thread and only open ENG-6");
+    assert_eq!(runs[0].subject, Subject::LinearIssue { issue: "i-eng6".into() });
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn r4_labelled_issue_does_not_replay_when_history_id_falls_off_window() {
+    let _api = slack::lock_api();
+    let _restore = RestoreApis;
+    let fake = Arc::new(Mutex::new(MultiFake::default()));
+    let root = serve_multi(fake.clone());
+    linear::set_api(Some(format!("{root}graphql")));
+
+    let graph = Graph {
+        nodes: vec![
+            node("t_lbl", "Bug", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("t_st", "Ready", NodeKind::Trigger {
+                watch: Watch::LinearStatus { from: String::new(), to: "Ready to Review".into(), scope: LinearScope::default(), by: By::Anyone },
+            }),
+            node("talk", "Talk", NodeKind::Talk { prompt: "Handle {{trigger.identifier}}".into() }),
+        ],
+        edges: vec![edge("t_lbl", "out", "talk"), edge("t_st", "out", "talk")],
+    };
+    let dir = temp_dir("r4-s1-label-history-evicted");
+    let connectors = setup_connectors(dir.clone(), vec![build_connector("w-s1", graph, ago(30))], "r4s1");
+
+    // Poll 1: label history entry hl-1 is present.
+    let t1 = ago(10);
+    fake.lock().unwrap().linear_labeled = vec![linear_issue_json(
+        "i-s1",
+        "ENG-401",
+        "Todo",
+        None,
+        &["Bug"],
+        t1,
+        ago(60),
+        vec![label_entry("hl-1", t1, "Bug")],
+    )];
+    let (runs1, err1) = run_check(&connectors);
+    assert_eq!(err1, None);
+    assert_eq!(runs1.len(), 1);
+    for r in connectors.runs.lock().unwrap().iter_mut() {
+        r.status = Status::Done;
+    }
+
+    // Poll 2: hl-1 fell outside Linear's 50-entry history window, so history has no matching label entry.
+    fake.lock().unwrap().linear_labeled = vec![linear_issue_json(
+        "i-s1",
+        "ENG-401",
+        "Todo",
+        None,
+        &["Bug"],
+        t1,
+        ago(60),
+        vec![],
+    )];
+    let (runs2, err2) = run_check(&connectors);
+    assert_eq!(err2, None);
+    assert!(runs2.is_empty(), "bare issue id must match seen:t_lbl:i-s1#hl-1 and not replay");
+
+    // Poll 3: label removed and re-added with a new history id hl-2 still fires.
+    let t2 = recent(5);
+    fake.lock().unwrap().linear_labeled = vec![linear_issue_json(
+        "i-s1",
+        "ENG-401",
+        "Todo",
+        None,
+        &["Bug"],
+        t2,
+        ago(60),
+        vec![label_entry("hl-2", t2, "Bug")],
+    )];
+    let (runs3, err3) = run_check(&connectors);
+    assert_eq!(err3, None);
+    assert_eq!(runs3.len(), 1, "re-added label with a fresh history id still starts");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn r4_renaming_label_on_multi_trigger_workflow_resets_watermark() {
+    let dir = temp_dir("r4-s2-rename-label-watermark");
+    let old_watermark = "2025-01-01T00:00:00+00:00";
+    let graph = Graph {
+        nodes: vec![
+            node("t_lbl", "Bug", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("t_slk", "Slack", NodeKind::Trigger { watch: Watch::SlackMention { channel: "#ops".into() } }),
+            node("talk", "Talk", NodeKind::Talk { prompt: String::new() }),
+        ],
+        edges: vec![edge("t_lbl", "out", "talk"), edge("t_slk", "out", "talk")],
+    };
+    let mut wf = build_connector("w-s2", graph.clone(), ago(30));
+    wf.trigger_since.insert("t_lbl".into(), old_watermark.into());
+    wf.trigger_since.insert("t_slk".into(), old_watermark.into());
+    let connectors = setup_connectors(dir.clone(), vec![wf.clone()], "r4s2");
+
+    let mut renamed = wf;
+    if let Some(NodeKind::Trigger { watch: Watch::LinearLabel { label } }) = renamed.graph.as_mut().and_then(|g| g.nodes.first_mut()).map(|n| &mut n.kind) {
+        *label = "Urgent".into();
+    }
+    let saved = connectors.save_connector(renamed).expect("renaming label saves cleanly");
+    assert_ne!(
+        saved.trigger_since.get("t_lbl").map(String::as_str),
+        Some(old_watermark),
+        "renaming label text must reset that trigger's watermark"
+    );
+    assert_eq!(
+        saved.trigger_since.get("t_slk").map(String::as_str),
+        Some(old_watermark),
+        "unchanged sibling trigger keeps its watermark"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn r4_import_accepts_stored_linear_workflow_with_legacy_page_step() {
+    let dir = temp_dir("r4-s4-import-legacy-linear-page");
+    let connectors = Connectors::new(FileStorage::new(dir.clone()), "/bin/pinned".into());
+    let legacy_graph = Graph {
+        nodes: vec![
+            node("t1", "Bug", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("p1", "Page team", NodeKind::Page { group: "oncall".into() }),
+            node("talk", "Talk", NodeKind::Talk { prompt: String::new() }),
+        ],
+        edges: vec![edge("t1", "out", "p1"), edge("p1", "out", "talk")],
+    };
+    let legacy_wf = Connector {
+        id: "wf-import-legacy-page".into(),
+        name: "Legacy Linear Page".into(),
+        enabled: true,
+        trigger: Trigger::LinearLabel { label: "Bug".into() },
+        graph: Some(legacy_graph),
+        ..linear_connector()
+    };
+    let exported = Store { connectors: vec![legacy_wf], ..Store::default() };
+    let imported = connectors
+        .import(serde_json::to_value(&exported).unwrap(), Keys::default())
+        .expect("import must accept legacy Linear + Page workflow from main");
+    assert!(imported);
+    assert_eq!(connectors.store.lock().unwrap().connectors.len(), 1);
+
+    // An observability workflow with a Page step is still refused on import.
+    let dir2 = temp_dir("r4-s4-import-obs-page-refused");
+    let connectors2 = Connectors::new(FileStorage::new(dir2.clone()), "/bin/pinned".into());
+    let obs_page = Connector {
+        id: "wf-import-obs-page".into(),
+        name: "Obs Page".into(),
+        enabled: true,
+        trigger: Trigger::Observability { source: ObservabilitySource::Posthog { project: String::new() } },
+        graph: Some(Graph {
+            nodes: vec![
+                node("t1", "PostHog", NodeKind::Trigger { watch: Watch::Observability { source: ObservabilitySource::Posthog { project: String::new() } } }),
+                node("p1", "Page team", NodeKind::Page { group: "oncall".into() }),
+            ],
+            edges: vec![edge("t1", "out", "p1")],
+        }),
+        ..linear_connector()
+    };
+    let exported_bad = Store { connectors: vec![obs_page], ..Store::default() };
+    assert!(
+        connectors2.import(serde_json::to_value(&exported_bad).unwrap(), Keys::default()).is_err(),
+        "import must still refuse observability + Page"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(dir2);
 }

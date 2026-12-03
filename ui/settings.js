@@ -1700,8 +1700,18 @@ function graphNodeSummary(node, c) {
   return node.name ?? "";
 }
 
+function legacyThreadStepsFor(c) {
+  const api = graphApi();
+  if (!c?.id || !api?.legacyThreadSteps) return null;
+  const stored = (settings.connectors ?? []).find((k) => k.id === c.id);
+  return stored?.graph ? api.legacyThreadSteps(stored.graph) : null;
+}
+
 /** Whether every path into `node` (or the workflow's triggers) provides a Slack thread. */
 function slackRun(c, node) {
+  if (node && legacyThreadStepsFor(c)?.has(`${node.id}\0${graphNodeKind(node)}`)) {
+    return true;
+  }
   const api = graphApi();
   if (node && c?.graph && api?.nodeCapabilities) {
     const caps = api.nodeCapabilities(c.graph, node.id);
@@ -3067,7 +3077,7 @@ const actions = {
       return settingsPage.querySelector(".editor-bar .title").focus();
     }
     const api = graphApi();
-    const graphErr = api?.validate(c.graph, (id) => settings.connectors.some((k) => k.id === id && k.trigger?.kind === "called"));
+    const graphErr = api?.validate(c.graph, (id) => settings.connectors.some((k) => k.id === id && k.trigger?.kind === "called"), legacyThreadStepsFor(c));
     if (graphErr) {
       document.getElementById("editor-error").textContent = graphErr;
       return;

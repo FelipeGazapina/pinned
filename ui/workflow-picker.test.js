@@ -800,3 +800,62 @@ test("Slack OR Linear into reply, page, file-issue, or take-issue is flagged by 
     assert.equal(saved.length, 1, `Join ${step.type} saves cleanly: ${env.byId("editor-error").textContent}`);
   }
 });
+
+test("stored Linear workflow with a legacy Page step saves in the editor, while a new Page step or kind swap is blocked", async () => {
+  const saved = [];
+  const env = load({
+    linear: LINEAR,
+    bots: [BOT],
+    reply: (call) => {
+      if (call.cmd !== "save_connector") return {};
+      saved.push(plain(call.connector));
+      return call.connector;
+    },
+  });
+  env.context.showPage("connectors");
+  await flush();
+
+  const lin = { id: "t-lin", name: "Linear", position: [0, 0], type: "trigger", watch: { kind: "linear-label", label: "bug" } };
+  const page = { id: "p1", name: "Page team", position: [230, 0], type: "page", group: "@oncall" };
+  const stored = {
+    ...env.context.blank("linear-label"),
+    id: "wf-legacy-page",
+    name: "Legacy Linear Page",
+    folder: "/repo",
+    trigger: { kind: "linear-label", label: "bug" },
+    graph: { nodes: [lin, page], edges: [{ from: "t-lin", port: "out", to: "p1" }] },
+  };
+  env.context.__setSettings({ ...env.context.__settings(), connectors: [stored] });
+
+  assert.deepEqual([...env.context.graphNodeIssues(page, stored)], [], "stored legacy Page step has no editor issue");
+  env.context.__actions["edit-connector"]({ closest: () => ({ dataset: { index: "0" } }) });
+  env.byId("editor-error").textContent = "";
+  await env.context.__actions["save-connector"]();
+  assert.equal(saved.length, 1, `stored Linear + Page saves cleanly: ${env.byId("editor-error").textContent}`);
+
+  // Replacing p1 with a Reply step keeping id p1 is still refused.
+  const swapped = {
+    ...stored,
+    graph: {
+      nodes: [lin, { id: "p1", name: "Reply", position: [230, 0], type: "reply", text: "hi" }],
+      edges: [{ from: "t-lin", port: "out", to: "p1" }],
+    },
+  };
+  const swapIssues = [...env.context.graphNodeIssues(swapped.graph.nodes[1], swapped)];
+  assert.ok(swapIssues.some((m) => /needs a Slack thread on every path into it/.test(m)), `kind swap flagged: ${JSON.stringify(swapIssues)}`);
+
+  // Adding a brand new Page step p2 to the stored workflow is still refused.
+  const addedPage = { id: "p2", name: "Second page", position: [460, 0], type: "page", group: "@oncall" };
+  const withNewPage = {
+    ...stored,
+    graph: {
+      nodes: [lin, page, addedPage],
+      edges: [
+        { from: "t-lin", port: "out", to: "p1" },
+        { from: "p1", port: "out", to: "p2" },
+      ],
+    },
+  };
+  const addedIssues = [...env.context.graphNodeIssues(addedPage, withNewPage)];
+  assert.ok(addedIssues.some((m) => /needs a Slack thread on every path into it/.test(m)), `new Page step flagged: ${JSON.stringify(addedIssues)}`);
+});
