@@ -230,6 +230,25 @@ pub enum Watch {
     Schedule { schedule: crate::schedule::Schedule, tz: String },
     /// `Trigger::Observability`: each new error `source` reports.
     Observability { source: ObservabilitySource },
+    /// `Trigger::GithubIssue`: an open GitHub issue in `repo` (`owner/name`) created with or given `label` (empty matches any new issue).
+    GithubIssue {
+        repo: String,
+        #[serde(default)]
+        label: String,
+    },
+    /// `Trigger::GithubPr`: a GitHub pull request event (`on`) in `repo` (`owner/name`).
+    GithubPr {
+        repo: String,
+        on: crate::github::PrEvent,
+        #[serde(default)]
+        base: String,
+        #[serde(default)]
+        label: String,
+        #[serde(default)]
+        drafts: bool,
+        #[serde(default)]
+        forks: bool,
+    },
 }
 
 impl Watch {
@@ -556,7 +575,7 @@ impl Graph {
     /// Page) can still be saved, turned off, or imported without letting another step reuse the id.
     pub fn legacy_thread_steps(&self) -> BTreeSet<(NodeId, &'static str)> {
         let mut legacy = BTreeSet::new();
-        for (root, has_thread, has_issue) in self.capability_roots() {
+        for (root, has_thread, has_issue, _) in self.capability_roots() {
             let mut visited: BTreeSet<(NodeId, bool, bool)> = BTreeSet::new();
             let mut stack: Vec<(NodeId, bool, bool)> = self
                 .edges
@@ -586,8 +605,17 @@ impl Graph {
         legacy
     }
 
-    fn capability_roots(&self) -> Vec<(&NodeId, bool, bool)> {
-        let mut roots: Vec<(&NodeId, bool, bool)> = Vec::new();
+    fn subjectless_source(watch: &Watch) -> &'static str {
+        match watch {
+            Watch::GithubIssue { .. } => "a GitHub issue trigger",
+            Watch::GithubPr { .. } => "a GitHub pull request trigger",
+            Watch::Observability { .. } => "an observability trigger",
+            _ => "a GitHub or observability trigger",
+        }
+    }
+
+    fn capability_roots(&self) -> Vec<(&NodeId, bool, bool, &'static str)> {
+        let mut roots: Vec<(&NodeId, bool, bool, &'static str)> = Vec::new();
         for node in &self.nodes {
             match &node.kind {
                 NodeKind::Trigger { watch } => {
@@ -595,13 +623,24 @@ impl Graph {
                     if matches!(watch, Watch::Manual | Watch::Schedule { .. }) {
                         continue;
                     }
-                    roots.push((&node.id, watch.provides_thread(), watch.provides_issue()));
+                    roots.push((&node.id, watch.provides_thread(), watch.provides_issue(), Self::subjectless_source(watch)));
                 }
                 NodeKind::Join(_) => {
                     let inputs = self.join_inputs(&node.id);
                     let has_thread = inputs.iter().any(|n| matches!(&n.kind, NodeKind::Trigger { watch } if watch.provides_thread()));
                     let has_issue = inputs.iter().any(|n| matches!(&n.kind, NodeKind::Trigger { watch } if watch.provides_issue()));
-                    roots.push((&node.id, has_thread, has_issue));
+                    let mut sources = BTreeSet::new();
+                    for n in &inputs {
+                        if let NodeKind::Trigger { watch } = &n.kind {
+                            sources.insert(Self::subjectless_source(watch));
+                        }
+                    }
+                    let source = if sources.len() == 1 {
+                        sources.into_iter().next().unwrap()
+                    } else {
+                        "a GitHub or observability trigger"
+                    };
+                    roots.push((&node.id, has_thread, has_issue, source));
                 }
                 _ => {}
             }
@@ -610,7 +649,7 @@ impl Graph {
     }
 
     fn check_capabilities(&self, allow_legacy_thread_steps: &BTreeSet<(NodeId, &'static str)>) -> Result<(), String> {
-        for (root, has_thread, has_issue) in self.capability_roots() {
+        for (root, has_thread, has_issue, source) in self.capability_roots() {
             let mut visited: BTreeSet<(NodeId, bool, bool)> = BTreeSet::new();
             let mut stack: Vec<(NodeId, bool, bool)> = self
                 .edges
@@ -630,7 +669,7 @@ impl Graph {
                 if !thread {
                     if let Some(kind) = node.kind.thread_step_kind() {
                         if !issue {
-                            return Err(format!("\"{}\" needs a Slack thread or a Linear issue, which an observability trigger does not give it", node.name));
+                            return Err(format!("\"{}\" needs a Slack thread or a Linear issue, which {source} does not give it", node.name));
                         }
                         if !allow_legacy_thread_steps.contains(&(node.id.clone(), kind)) {
                             return Err(format!("\"{}\" needs a Slack thread on every path into it", node.name));
@@ -638,7 +677,7 @@ impl Graph {
                     }
                 }
                 if !thread && !issue && node.kind.needs_thread_or_issue() {
-                    return Err(format!("\"{}\" needs a Slack thread or a Linear issue, which an observability trigger does not give it", node.name));
+                    return Err(format!("\"{}\" needs a Slack thread or a Linear issue, which {source} does not give it", node.name));
                 }
                 let next_issue = issue || matches!(node.kind, NodeKind::FileIssue { .. } | NodeKind::TakeIssue { .. });
                 for edge in self.edges.iter().filter(|e| e.from == id) {
@@ -904,6 +943,74 @@ mod tests {
             let manual = node("trigger", "Start", NodeKind::Trigger { watch: Watch::Manual });
             let elsewhere = Graph { nodes: vec![manual, node("step", name, kind)], edges: vec![edge("trigger", "out", "step")] };
             assert_eq!(elsewhere.validate(&|_| false, &none), Ok(()), "{name} is fine under another trigger");
+        }
+    }
+
+    #[test]
+    fn a_github_issue_trigger_refuses_linear_and_slack_steps_and_accepts_classify_switch_session() {
+        let trigger = node("trigger", "Start", NodeKind::Trigger { watch: Watch::GithubIssue { repo: "acme/app".into(), label: "bug".into() } });
+        let ask = node("ask", "Ask", classify(None, &[("yes", "Yes"), ("no", "No")], Gate::Direct, Fallback::None));
+        let switch = node("sw", "Switch", switch_kind("ask", "kind", &[("no", "no")]));
+        let stop = node("stop", "Stop", NodeKind::Stop);
+        let session = node("session", "Session", NodeKind::Session(SessionSetup::default()));
+        let ok = Graph {
+            nodes: vec![trigger.clone(), ask, switch, stop, session],
+            edges: vec![edge("trigger", "out", "ask"), edge("ask", "out", "sw"), edge("sw", "no", "stop"), edge("sw", "out", "session")],
+        };
+        let none = BTreeSet::new();
+        assert_eq!(ok.validate(&|_| false, &none), Ok(()));
+
+        let steps = [
+            ("Reply", NodeKind::Reply { text: String::new() }),
+            ("Page", NodeKind::Page { group: "@oncall".into() }),
+            ("File", NodeKind::FileIssue { team: String::new(), label: String::new(), assignee: String::new(), title: String::new(), description: String::new() }),
+            ("Take", NodeKind::TakeIssue { issue: String::new() }),
+            ("Move", NodeKind::MoveColumn { column: "Done".into() }),
+            ("Picked", NodeKind::StagePicked),
+        ];
+        for (name, kind) in steps {
+            let graph = Graph { nodes: vec![trigger.clone(), node("step", name, kind)], edges: vec![edge("trigger", "out", "step")] };
+            assert_eq!(
+                graph.validate(&|_| false, &none),
+                Err(format!("\"{name}\" needs a Slack thread or a Linear issue, which a GitHub issue trigger does not give it"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_github_pr_trigger_refuses_linear_and_slack_steps_and_accepts_classify_switch_session() {
+        let none = BTreeSet::new();
+        let trigger = node(
+            "trigger",
+            "Start",
+            NodeKind::Trigger {
+                watch: Watch::GithubPr { repo: "acme/app".into(), on: crate::github::PrEvent::ChecksFailed, base: "main".into(), label: String::new(), drafts: false, forks: false },
+            },
+        );
+        let ask = node("ask", "Ask", classify(None, &[("yes", "Yes"), ("no", "No")], Gate::Direct, Fallback::None));
+        let switch = node("sw", "Switch", switch_kind("ask", "kind", &[("no", "no")]));
+        let stop = node("stop", "Stop", NodeKind::Stop);
+        let session = node("session", "Session", NodeKind::Session(SessionSetup::default()));
+        let ok = Graph {
+            nodes: vec![trigger.clone(), ask, switch, stop, session],
+            edges: vec![edge("trigger", "out", "ask"), edge("ask", "out", "sw"), edge("sw", "no", "stop"), edge("sw", "out", "session")],
+        };
+        assert_eq!(ok.validate(&|_| false, &none), Ok(()));
+
+        let steps = [
+            ("Reply", NodeKind::Reply { text: String::new() }),
+            ("Page", NodeKind::Page { group: "@oncall".into() }),
+            ("File", NodeKind::FileIssue { team: String::new(), label: String::new(), assignee: String::new(), title: String::new(), description: String::new() }),
+            ("Take", NodeKind::TakeIssue { issue: String::new() }),
+            ("Move", NodeKind::MoveColumn { column: "Done".into() }),
+            ("Picked", NodeKind::StagePicked),
+        ];
+        for (name, kind) in steps {
+            let graph = Graph { nodes: vec![trigger.clone(), node("step", name, kind)], edges: vec![edge("trigger", "out", "step")] };
+            assert_eq!(
+                graph.validate(&|_| false, &none),
+                Err(format!("\"{name}\" needs a Slack thread or a Linear issue, which a GitHub pull request trigger does not give it"))
+            );
         }
     }
 

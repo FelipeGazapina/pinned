@@ -14,6 +14,11 @@ const DEFAULT_INSTRUCTIONS = `Resolve the Linear issue below in this repository,
 2. Implement the change and run the project's existing tests and checks.
 3. Commit, push and open a pull request with gh pr create. Put the issue identifier in the title and summarize the change.
 4. If a Linear tool is available, comment the pull request link on the issue.`;
+const GITHUB_ISSUE_INSTRUCTIONS = `Resolve the GitHub issue below in this repository, end to end, without waiting for me.
+
+1. Read the issue and the code it touches. Create a branch named after the issue number.
+2. Implement the change and run the project's existing tests and checks.
+3. Commit, push and open a pull request with gh pr create. Reference the issue in the body and summarize the change.`;
 const SLACK_INSTRUCTIONS = `Someone mentioned you in the Slack thread below. Triage it in this repository, without waiting for me.
 
 - If it reports a bug, reproduce it or trace it through the code, and reply with your analysis: the cause, where it lives, and how to fix it.
@@ -55,6 +60,76 @@ const DEFAULT_CATEGORIES = [
 ];
 const sessionSteps = (c, event) => [["ask", event], ["agent", ""], ["reply", ""], ["bug", ""], ...(c.fix === "off" ? [] : [["coding", "starts the fix"], ["review", "pull request opened"], ["proof", ""]])];
 const ISSUE_STEPS = () => [["ask", "new issue"], ["picked", ""], ["agent", ""], ["coding", "starts changing code"], ["review", "pull request opened"], ["proof", ""]];
+const GITHUB_ISSUE_STEPS = () => [["ask", "new issue"], ["agent", ""], ["proof", ""]];
+const GITHUB_PR_EVENTS = {
+  opened: {
+    label: "PR is opened or ready",
+    short: "PR opened",
+    name: "Review GitHub pull requests",
+    when: (repo, filters) => `a pull request is opened in ${repo}${filters}`,
+    instructions: `Review the GitHub pull request below in this repository, without waiting for me.
+
+1. Read the pull request description and inspect its diff carefully.
+2. Check for bugs, edge cases, missing tests, and unintended side effects.
+3. Post clear, constructive review feedback on the pull request with gh pr review.`,
+  },
+  "checks-passed": {
+    label: "All CI checks pass",
+    short: "CI passed",
+    name: "Act when GitHub CI passes",
+    when: (repo, filters) => `all CI checks pass on a pull request in ${repo}${filters}`,
+    instructions: `All CI checks passed on the GitHub pull request below in this repository. Handle the next steps without waiting for me.
+
+1. Review the pull request state, commits, and passing checks.
+2. Perform any final verification or follow-up actions needed for this pull request.
+3. Summarize the outcome on the pull request.`,
+  },
+  "checks-failed": {
+    label: "CI checks fail",
+    short: "CI failed",
+    name: "Fix failing GitHub CI",
+    when: (repo, filters) => `CI checks fail on a pull request in ${repo}${filters}`,
+    instructions: `CI checks failed on the GitHub pull request below in this repository. Fix the failure end to end, without waiting for me.
+
+1. Inspect the failing checks with gh pr checks and read the failing logs with gh run view --log-failed.
+2. Check out the pull request branch, reproduce the failure locally, and fix the root cause.
+3. Run the relevant tests and checks locally, then commit and push the fix to the pull request branch.`,
+  },
+  "changes-requested": {
+    label: "Changes requested on PR",
+    short: "changes requested",
+    name: "Address GitHub PR review",
+    when: (repo, filters) => `changes are requested on a pull request in ${repo}${filters}`,
+    instructions: `A reviewer requested changes on the GitHub pull request below in this repository. Address the review end to end, without waiting for me.
+
+1. Read the review summary and every inline review comment on the pull request.
+2. Check out the pull request branch, implement the requested fixes, and run the project's tests and checks.
+3. Commit and push your changes, and reply to the review summarizing what you fixed.`,
+  },
+  approved: {
+    label: "PR is approved",
+    short: "PR approved",
+    name: "Act on approved GitHub PRs",
+    when: (repo, filters) => `a pull request is approved in ${repo}${filters}`,
+    instructions: `The GitHub pull request below was approved in this repository. Handle the post-approval steps without waiting for me.
+
+1. Check that the pull request is up to date, has passing checks, and has no unresolved review threads.
+2. Perform any final pre-merge verification or merge steps appropriate for this repository.
+3. Comment on the pull request with the result.`,
+  },
+  merged: {
+    label: "PR is merged",
+    short: "PR merged",
+    name: "Follow up on merged GitHub PRs",
+    when: (repo, filters) => `a pull request is merged in ${repo}${filters}`,
+    instructions: `The GitHub pull request below was merged in this repository. Handle the post-merge follow-up without waiting for me.
+
+1. Review the merged changes and their impact on documentation, changelog, or release notes.
+2. Run any post-merge verification steps needed for this repository.
+3. Report what was verified or updated.`,
+  },
+};
+const githubPrEvent = (trigger) => GITHUB_PR_EVENTS[trigger?.on] ?? GITHUB_PR_EVENTS.opened;
 const LINEAR_SCOPE = () => ({ team: "", project: "" });
 const CHANGED_BY = { anyone: "Anyone", me: "Me", "not-me": "Someone else" };
 const statusMove = (trigger) => {
@@ -184,6 +259,53 @@ const TRIGGERS = {
     trigger: () => ({ kind: "manual" }),
     instructions: () => "",
     sentence: (c, where) => `Runs only when you click Run now; ${who(c)} runs it${where}.`,
+  },
+  "github-issue": {
+    text: "A GitHub issue gets a label",
+    pitch: "Claude resolves the GitHub issue and opens a pull request.",
+    needs: "github",
+    step: "github-trigger",
+    steps: GITHUB_ISSUE_STEPS,
+    subject: "issue",
+    name: "Resolve labeled GitHub issues",
+    defaults: { worktree: true, columns: { picked: "", coding: "", review: "" } },
+    trigger: (was) => ({ kind: "github-issue", repo: was?.repo ?? suggestions.repos[0] ?? "", label: was?.label ?? "claude" }),
+    instructions: () => GITHUB_ISSUE_INSTRUCTIONS,
+    sentence: (c, where) => {
+      const repo = (c.trigger.repo ?? "").trim() || "a GitHub repo";
+      const label = (c.trigger.label ?? "").trim();
+      return label
+        ? `When an issue in ${repo} gets the label “${label}”, ${who(c)} picks it up${where}.`
+        : `When an issue is opened in ${repo}, ${who(c)} picks it up${where}.`;
+    },
+  },
+  "github-pr": {
+    text: "A GitHub pull request event",
+    pitch: "Claude reacts when a PR opens, CI passes or fails, a review lands, or a PR merges.",
+    needs: "github",
+    step: "github-pr-trigger",
+    steps: GITHUB_ISSUE_STEPS,
+    subject: "pull request",
+    name: GITHUB_PR_EVENTS.opened.name,
+    defaults: { worktree: true, columns: { picked: "", coding: "", review: "" } },
+    trigger: (was) => ({
+      kind: "github-pr",
+      repo: was?.repo ?? suggestions.repos[0] ?? "",
+      on: was?.on ?? "opened",
+      base: was?.base ?? "",
+      label: was?.label ?? "",
+      ...(was?.drafts ? { drafts: true } : {}),
+      ...(was?.forks ? { forks: true } : {}),
+    }),
+    instructions: (c) => githubPrEvent(c?.trigger).instructions,
+    sentence: (c, where) => {
+      const repo = (c.trigger.repo ?? "").trim() || "a GitHub repo";
+      const base = (c.trigger.base ?? "").trim();
+      const label = (c.trigger.label ?? "").trim();
+      const parts = [base && `targeting ${base}`, label && `with label “${label}”`].filter(Boolean);
+      const filters = parts.length ? ` (${parts.join(", ")})` : "";
+      return `When ${githubPrEvent(c.trigger).when(repo, filters)}, ${who(c)} picks it up${where}.`;
+    },
   },
 };
 const orList = (names) => new Intl.ListFormat("en", { type: "disjunction" }).format(names);
@@ -565,8 +687,8 @@ function githubCardHtml() {
            <button class="primary" data-action="connect-github">Connect</button></div></li>
        </ol>
        <p class="error" id="github-error"></p>`;
-  return `<div class="card">
-      <div class="card-head"><span class="logo" data-logo="github">${LOGOS.github}</span><div><b>GitHub</b><div class="hint">Clones your repositories on any machine that lacks them, private ones too</div></div>
+  return `<div class="card" id="github-card">
+      <div class="card-head"><span class="logo" data-logo="github">${LOGOS.github}</span><div><b>GitHub</b><div class="hint">Clones your repositories and starts workflows from GitHub issues and pull requests</div></div>
         <span class="badge" data-on="${!!account}">${account ? "Connected" : "Not connected"}</span></div>
       ${body}
     </div>`;
@@ -717,6 +839,7 @@ const hasSlack = () => !!(settings.slack_bots?.length || settings.slack);
 const NEEDS = {
   linear: { name: "Linear", connected: () => !!settings.linear },
   slack: { name: "Slack", connected: () => hasSlack() },
+  github: { name: "GitHub", connected: () => !!settings.github },
   posthog: { name: "PostHog", connected: () => posthogProjects().length > 0 },
 };
 const triggerReady = (kind) => NEEDS[TRIGGERS[kind]?.needs]?.connected() ?? true;
@@ -1083,6 +1206,66 @@ ${slackBotSelect(c)}
       <p class="hint">pinned checks PostHog every minute, only for errors first seen after the workflow is saved, turned on or moved to another project, and starts each error once. Resolved and suppressed errors start nothing.</p>`;
     },
   },
+  "github-trigger": {
+    tone: "github",
+    icon: "◉",
+    app: "GitHub",
+    title: "Issue gets a label",
+    trigger: true,
+    summary: (c, watch = c.trigger) => {
+      const repo = (watch.repo ?? "").trim();
+      if (watch.repo === null || !repo) return "Pick a repository";
+      if (watch.label === null) return "Name a label";
+      const label = (watch.label ?? "").trim();
+      return label ? `${repo} · “${label}”` : `${repo} · any new issue`;
+    },
+    issues: (c, watch = c.trigger) =>
+      [
+        !settings.github && "Connect GitHub under Connectors.",
+        (watch.repo === null || !(watch.repo ?? "").trim()) && "Pick a GitHub repository (owner/repo).",
+        watch.label === null && "Name the GitHub label.",
+      ].filter(Boolean),
+    fields: (c, watch = c.trigger, prefix = "trigger", multi = false) => `${kindHtml(watch, prefix, multi)}${connectForHtml("github-issue")}
+      <label>Repository ${input(`${prefix}.repo`, watch.repo ?? "", 'list="github-repos" placeholder="owner/repo" autocomplete="off" spellcheck="false"')}</label>
+      <label>Label ${input(`${prefix}.label`, watch.label ?? "", 'placeholder="claude (leave empty for any new issue)" autocomplete="off"')}</label>
+      <p class="hint" data-empty-label-hint${watch.label !== null && !(watch.label ?? "").trim() ? "" : " hidden"}>With no label on a public repository, anyone who opens an issue can start a session.</p>
+      <p class="hint">pinned checks GitHub every minute, only for open issues created or labeled after the workflow is saved, and starts each issue once.</p>`,
+  },
+  "github-pr-trigger": {
+    tone: "github",
+    icon: "",
+    app: "GitHub",
+    title: "Pull request event",
+    trigger: true,
+    summary: (c, watch = c.trigger) => {
+      const repo = (watch.repo ?? "").trim();
+      if (watch.repo === null || !repo) return "Pick a repository";
+      if (watch.base === null) return "Name a base branch";
+      if (watch.label === null) return "Name a label";
+      const parts = [repo, githubPrEvent(watch).short];
+      const base = (watch.base ?? "").trim();
+      const label = (watch.label ?? "").trim();
+      if (base) parts.push(`base ${base}`);
+      if (label) parts.push(`“${label}”`);
+      return parts.join(" · ");
+    },
+    issues: (c, watch = c.trigger) =>
+      [
+        !settings.github && "Connect GitHub under Connectors.",
+        (watch.repo === null || !(watch.repo ?? "").trim()) && "Pick a GitHub repository (owner/repo).",
+        watch.base === null && "Name the base branch.",
+        watch.label === null && "Name the GitHub label.",
+      ].filter(Boolean),
+    fields: (c, watch = c.trigger, prefix = "trigger", multi = false) => `${kindHtml(watch, prefix, multi)}${connectForHtml("github-pr")}
+      <label>Event ${select(`${prefix}.on`, Object.keys(GITHUB_PR_EVENTS), (k) => GITHUB_PR_EVENTS[k].label, watch.on || "opened")}</label>
+      <label>Repository ${input(`${prefix}.repo`, watch.repo ?? "", 'list="github-repos" placeholder="owner/repo" autocomplete="off" spellcheck="false"')}</label>
+      <label>Base branch ${input(`${prefix}.base`, watch.base ?? "", 'placeholder="Any branch (e.g. main)" autocomplete="off" spellcheck="false"')}</label>
+      <label>Label ${input(`${prefix}.label`, watch.label ?? "", 'placeholder="Any label (optional)" autocomplete="off"')}</label>
+      ${watch.on === "merged" ? "" : check(`${prefix}.drafts`, !!watch.drafts, "Include draft pull requests")}
+      ${check(`${prefix}.forks`, !!watch.forks, "Include pull requests from forks")}
+      <p class="hint">Off by default so pull requests from outside forks do not run untrusted code.</p>
+      <p class="hint">pinned checks GitHub every minute and starts a session when a matching pull request event happens after the workflow is saved.</p>`,
+  },
   join: {
     tone: "join",
     icon: "⋀",
@@ -1407,8 +1590,8 @@ function connectorsHtml() {
   const intro = `<h2>Workflows</h2>
     <p class="hint">A workflow watches a connector and opens a Claude Code tab on its own when something happens, so the agent starts before you ask.</p>
     ${workflowNotice()}`;
-  if (!settings.linear && !hasSlack() && !settings.posthog && !settings.connectors.length) {
-    return `${intro}<div class="card"><p>Connect Linear, Slack or PostHog first.</p>
+  if (!settings.linear && !hasSlack() && !settings.github && !settings.posthog && !settings.connectors.length) {
+    return `${intro}<div class="card"><p>Connect Linear, Slack, GitHub or PostHog first.</p>
       <div class="actions"><button class="primary" data-action="go-integrations">Go to Connectors</button>
       <button class="secondary" data-action="import-connector">Import workflow</button></div></div>`;
   }
@@ -1605,8 +1788,11 @@ const WATCH_STEP = {
   called: "called-trigger",
   observability: "observability-trigger",
   manual: "manual-trigger",
+  "github-issue": "github-trigger",
+  "github-pr": "github-pr-trigger",
 };
 const LINEAR_TRIGGER = new Set(["linear-label", "linear-status", "linear-assigned"]);
+const GITHUB_TRIGGER = new Set(["github-issue", "github-pr"]);
 
 const graphNodeKind = (node) => node.type ?? node.kind;
 
@@ -1718,15 +1904,22 @@ function slackRun(c, node) {
     return caps.hasThread && !caps.lacksThread;
   }
   const watches = connectorWatches(c);
-  return watches.length > 0 && watches.every((w) => !LINEAR_TRIGGER.has(w?.kind) && w?.kind !== "observability");
+  return watches.length > 0 && watches.every((w) => !LINEAR_TRIGGER.has(w?.kind) && w?.kind !== "observability" && !GITHUB_TRIGGER.has(w?.kind));
 }
-/** What a step that acts on the run's thread or issue says under an unjoined observability trigger. */
+/** What a step that acts on the run's thread or issue says under an unjoined observability or GitHub trigger. */
 function noSubject(c, node) {
   const api = graphApi();
-  const lacks = node && c?.graph && api?.nodeCapabilities
-    ? api.nodeCapabilities(c.graph, node.id).lacksSubject
-    : connectorWatches(c).every((w) => w?.kind === "observability");
-  return lacks && "This step needs a Slack thread or a Linear issue, which an observability trigger does not give it.";
+  if (node && c?.graph && api?.nodeCapabilities) {
+    if (!api.nodeCapabilities(c.graph, node.id).lacksSubject) return false;
+    const source = api.missingSubjectSource?.(c.graph, node.id) ?? "an observability trigger";
+    return `This step needs a Slack thread or a Linear issue, which ${source} does not give it.`;
+  }
+  const watches = connectorWatches(c);
+  if (!watches.length) return false;
+  if (watches.every((w) => w?.kind === "observability")) return "This step needs a Slack thread or a Linear issue, which an observability trigger does not give it.";
+  if (watches.every((w) => w?.kind === "github-issue")) return "This step needs a Slack thread or a Linear issue, which a GitHub issue trigger does not give it.";
+  if (watches.every((w) => w?.kind === "github-pr")) return "This step needs a Slack thread or a Linear issue, which a GitHub pull request trigger does not give it.";
+  return false;
 }
 /** A session step's one-line summary: its prompt, or where and how it opens. Empty fields read
  * as the connector's own session settings, so the summary falls back to those. */
@@ -2114,6 +2307,10 @@ function sessionFields(c) {
   const watches = connectorWatches(c);
   if (watches.length && watches.every((w) => w?.kind === "observability")) return `${STEPS.agent.fields(c)}
     <h2 class="looks-title">File a Linear ticket</h2>${STEPS.ticket.fields(c)}`;
+  if (GITHUB_TRIGGER.has(c.trigger?.kind)) return `${STEPS.agent.fields(c)}
+    <h2 class="looks-title">Proof video</h2>
+    ${check("proof", c.proof !== false, "Require a proof video on the pull request")}
+    <p class="meta">${esc(STEPS.proof.summary())}. The session does it through its tools; a proof step in the map requires it the same way.</p>`;
   return `${STEPS.agent.fields(c)}
     <h2 class="looks-title">If it reports a bug</h2>${STEPS.bug.fields(c)}
     <h2 class="looks-title">Issue columns</h2>
@@ -2255,6 +2452,12 @@ function syncLegacyFromGraph(c) {
   if (trigger?.watch) syncTriggerFromWatch(c, trigger.watch);
 }
 
+function syncWatchFromTrigger(c) {
+  const trigger = c.graph?.nodes?.find((n) => graphNodeKind(n) === "trigger");
+  const api = graphApi();
+  if (trigger && api?.watchOf) trigger.watch = api.watchOf(c.trigger);
+}
+
 const READABLE_ZOOM = 0.75;
 const MIN_ZOOM = 0.5;
 const MAX_ZOOM = 1.5;
@@ -2304,6 +2507,8 @@ function refresh() {
   if (command) command.textContent = commandPreview(c);
   const repo = document.getElementById("repo");
   if (repo) repo.innerHTML = repoHint(c);
+  const emptyLabelHint = settingsPage.querySelector("[data-empty-label-hint]");
+  if (emptyLabelHint) emptyLabelHint.hidden = !(c.trigger.kind === "github-issue" && c.trigger.label !== null && !(c.trigger.label ?? "").trim());
 
   const save = document.getElementById("save-connector");
   save.disabled = !!c.id && !changed();
@@ -2407,14 +2612,28 @@ function tidyAssignee(to) {
 }
 
 /** Null is a name an imported file leaves out, which `STEPS` asks for before a save. */
-const tidyLinearName = (name) => (name === null ? null : trimmed(name));
+const tidyTriggerName = (name) => (name === null ? null : trimmed(name));
 
 function tidyTrigger(trigger) {
-  const { kind, label, channel, decide, apps } = trigger ?? {};
+  const { kind, label, channel, repo, decide, apps } = trigger ?? {};
   const out = { kind };
-  if (label !== undefined) out.label = trimmed(label);
+  if (label !== undefined) out.label = GITHUB_TRIGGER.has(kind) ? tidyTriggerName(label) : trimmed(label);
   if (channel !== undefined) out.channel = trimmed(channel);
+  if (repo !== undefined) out.repo = GITHUB_TRIGGER.has(kind) ? tidyTriggerName(repo) : trimmed(repo);
   if (kind === "slack-message" && apps) out.apps = true;
+  if (kind === "github-issue") {
+    out.repo = tidyTriggerName(repo);
+    out.label = tidyTriggerName(label);
+  }
+  if (kind === "github-pr") {
+    const on = trigger.on || "opened";
+    out.on = on;
+    out.repo = tidyTriggerName(repo);
+    out.base = tidyTriggerName(trigger.base);
+    out.label = tidyTriggerName(label);
+    if (trigger.drafts && on !== "merged") out.drafts = true;
+    if (trigger.forks) out.forks = true;
+  }
   if (kind === "schedule" && trigger?.schedule?.kind === "cron") {
     out.schedule = { kind: "cron", expr: trimmed(trigger.schedule.expr) };
     out.tz = trimmed(trigger.tz);
@@ -2440,12 +2659,12 @@ function tidyTrigger(trigger) {
     };
   }
   if (kind === "linear-status" || kind === "linear-assigned") {
-    out.scope = { team: tidyLinearName(trigger.scope?.team), project: tidyLinearName(trigger.scope?.project) };
+    out.scope = { team: tidyTriggerName(trigger.scope?.team), project: tidyTriggerName(trigger.scope?.project) };
     out.by = trigger.by || "anyone";
   }
   if (kind === "linear-status") {
-    out.from = tidyLinearName(trigger.from);
-    out.to = tidyLinearName(trigger.to);
+    out.from = tidyTriggerName(trigger.from);
+    out.to = tidyTriggerName(trigger.to);
   }
   if (kind === "linear-assigned") out.to = tidyAssignee(trigger.to);
   return out;
@@ -2515,6 +2734,7 @@ function tidy(c) {
 }
 
 const defaultText = (c) => TRIGGERS[c.trigger?.kind]?.instructions?.(c) ?? "";
+const defaultName = (c) => (c.trigger?.kind === "github-pr" ? githubPrEvent(c.trigger).name : TRIGGERS[c.trigger?.kind]?.name);
 
 function resolveAssignee(prev, value) {
   if (String(value).startsWith("user:")) {
@@ -2528,11 +2748,33 @@ function resolveAssignee(prev, value) {
 
 /** Fields that change which steps the flow has, so the draft is reshaped and the editor redrawn. */
 const RESHAPES = {
+  "trigger.kind": (c, kind) => {
+    const next = {
+      ...c,
+      trigger: TRIGGERS[kind].trigger(c.trigger),
+      ...(GITHUB_TRIGGER.has(kind) ? { columns: { picked: "", coding: "", review: "" } } : {}),
+    };
+    if (next.graph) syncWatchFromTrigger(next);
+    return next;
+  },
+  "trigger.on": (c, on) => {
+    const trigger = { ...c.trigger, on };
+    if (on === "merged") delete trigger.drafts;
+    const next = { ...c, trigger };
+    if (next.graph) syncWatchFromTrigger(next);
+    return next;
+  },
+  "trigger.to.kind": (c, value) => {
+    const next = { ...c, trigger: { ...c.trigger, to: resolveAssignee(c.trigger.to, value) } };
+    if (next.graph) syncWatchFromTrigger(next);
+    return next;
+  },
   fix: (c, fix) => ({ ...c, fix }),
   machine: (c, machine) => ({ ...c, machine: machine === BOX ? { kind: BOX, size: "medium" } : machine }),
 };
 
 const NODE_WATCH_KIND_RE = /^graph\.nodes\.(\d+)\.watch\.kind$/;
+const NODE_WATCH_ON_RE = /^graph\.nodes\.(\d+)\.watch\.on$/;
 const NODE_WATCH_TO_KIND_RE = /^graph\.nodes\.(\d+)\.watch\.to\.kind$/;
 
 function reshapeFor(path) {
@@ -2546,6 +2788,22 @@ function reshapeFor(path) {
       if (!node) return c;
       const fresh = TRIGGERS[kind].trigger(node.watch);
       node.watch = graphApi()?.watchOf?.(fresh) ?? fresh;
+      if (GITHUB_TRIGGER.has(kind) && graphTriggers(c).every((t) => GITHUB_TRIGGER.has(t.watch?.kind))) {
+        c.columns = { picked: "", coding: "", review: "" };
+      }
+      syncLegacyFromGraph(c);
+      return c;
+    };
+  }
+  const onMatch = NODE_WATCH_ON_RE.exec(path);
+  if (onMatch) {
+    const idx = Number(onMatch[1]);
+    return (c, on) => {
+      const node = c.graph?.nodes?.[idx];
+      if (!node?.watch) return c;
+      const next = { ...node.watch, on };
+      if (on === "merged") delete next.drafts;
+      node.watch = next;
       syncLegacyFromGraph(c);
       return c;
     };
@@ -2568,10 +2826,15 @@ function reshapeFor(path) {
 function reshape(change) {
   const before = view.draft;
   const after = change(clone(before));
-  const beforeName = TRIGGERS[before.trigger?.kind]?.name;
-  const afterName = TRIGGERS[after.trigger?.kind]?.name;
+  const beforeName = defaultName(before);
+  const afterName = defaultName(after);
   if (beforeName && afterName && before.name === beforeName) after.name = afterName;
-  if (before.instructions.trim() === defaultText(before).trim()) after.instructions = defaultText(after);
+  const text = defaultText(before).trim();
+  if (before.instructions.trim() === text) after.instructions = defaultText(after);
+  // `startingGraph` copies the default into the session step, and the step's own text wins at the run.
+  for (const node of after.graph?.nodes ?? []) {
+    if (text && graphNodeKind(node) === "session" && (node.instructions ?? "").trim() === text) node.instructions = defaultText(after);
+  }
   view.draft = after;
   if (JSON.stringify(before.machine) !== JSON.stringify(after.machine)) {
     loadFolders(after);
@@ -2735,6 +2998,7 @@ const actions = {
     try {
       settings.github = await connectorCall("connect_github", { token });
       suggestions.repos = [];
+      if (pendingWorkflow && triggerReady(pendingWorkflow.kind)) return await resumeWorkflow();
       showPage("integrations");
     } catch (e) {
       document.getElementById("github-error").textContent = e;
@@ -2873,8 +3137,10 @@ const actions = {
   "connect-for-trigger"(button) {
     pendingWorkflow = { kind: button.dataset.kind };
     showPage("integrations");
-    // The PostHog card sits below the fold, under the note that sent the user here.
-    if (TRIGGERS[pendingWorkflow.kind].needs === "posthog") document.getElementById("posthog-card")?.scrollIntoView({ block: "center" });
+    const needs = TRIGGERS[pendingWorkflow.kind].needs;
+    // Cards lower on Connectors sit below the fold, under the note that sent the user here.
+    if (needs === "posthog") document.getElementById("posthog-card")?.scrollIntoView({ block: "center" });
+    if (needs === "github") document.getElementById("github-card")?.scrollIntoView({ block: "center" });
   },
   "resume-workflow": () => resumeWorkflow(),
   "forget-pending-workflow"() {
@@ -3233,6 +3499,7 @@ settingsPage.addEventListener(
 settingsPage.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && e.target.id === "linear-key") runAction("connect-linear");
   if (e.key === "Enter" && e.target.id === "slack-token") runAction("connect-slack");
+  if (e.key === "Enter" && e.target.id === "github-token") runAction("connect-github");
   if (e.key === "Enter" && e.target.id === "vercel-key") runAction("connect-vercel");
   if (e.key === "Enter" && e.target.id === "posthog-key") runAction("connect-posthog");
   if (e.key === "Enter" && e.target.id === "elevenlabs-key") runAction("connect-elevenlabs");
@@ -3291,6 +3558,13 @@ settingsPage.addEventListener("input", (e) => {
     value = String(value).trim() === "" ? Number.NaN : Number(value);
   }
   bind(path, value);
+  if (!value && (path === "trigger.forks" || path === "trigger.drafts")) {
+    delete view.draft.trigger[path.slice("trigger.".length)];
+  }
+  if (!value && /^graph\.nodes\.(\d+)\.watch\.(forks|drafts)$/.test(path)) {
+    const node = boundGraphNode(path);
+    if (node?.watch) delete node.watch[path.endsWith(".forks") ? "forks" : "drafts"];
+  }
   if (path.startsWith("graph.nodes.") && (path.endsWith(".classify") || path.endsWith(".question") || /\.cases\.\d+\.equals$/.test(path))) {
     const node = boundGraphNode(path);
     if (node && graphNodeKind(node) === "switch") {
@@ -3307,6 +3581,7 @@ settingsPage.addEventListener("input", (e) => {
     redraw();
     return;
   }
+  if (path.startsWith("trigger.") && view.draft.graph) syncWatchFromTrigger(view.draft);
   if (path.startsWith("graph.nodes") && path.includes(".watch.")) syncLegacyFromGraph(view.draft);
   refresh();
 });
@@ -3341,6 +3616,10 @@ settingsPage.addEventListener("change", async (e) => {
   const fn = reshapeFor(path);
   if (fn) return reshape((c) => fn(c, e.target.value));
   if (path === "folder") return fillRepo();
+  if ((path === "trigger.repo" || /^graph\.nodes\.\d+\.watch\.repo$/.test(path)) && !view.draft.folder.trim() && !view.draft.repo.trim()) {
+    view.draft.repo = e.target.value.trim();
+    return refresh();
+  }
   if (path === "slackBot") return void loadSlackChannels(e.target.value);
   if (e.target.dataset.toggle !== "enabled") return;
   // The list's switch saves right away, as the connector's other fields are already saved.
@@ -3376,7 +3655,7 @@ settingsSection({ page: "integrations", label: "Connectors", icon: "plug", show:
   { title: "External agents (MCP)", terms: ["mcp oauth grok external agent remote connector orchestrator captain capitao capitão token revoke"], id: "external-agents" },
   { title: "Linear", terms: ["api key issues labels connector"] },
   { title: "Slack", terms: ["bot token channels mentions connector"] },
-  { title: "GitHub", terms: ["token repositories clone connector"] },
+  { title: "GitHub", terms: ["token repositories clone issue issues pr pull request ci checks review merge connector"] },
   { title: "Vercel AI Gateway", terms: ["api key models classify connector"] },
   { title: "PostHog", terms: ["errors error tracking observability project api key connector"] },
   { title: "ElevenLabs", terms: ["voice listen read aloud speech audio tts api key connector"] },
@@ -3390,7 +3669,7 @@ settingsSection({ page: "connectors", label: "Workflows", icon: "workflow", show
   refreshCopy().then(() => {
     if (page === "connectors") redraw();
   });
-}, search: [{ title: "Workflows", terms: ["linear label status assigned column slack mention automation trigger posthog error errors observability"] }] });
+}, search: [{ title: "Workflows", terms: ["linear label status assigned column slack mention github issue issues pr pull request ci checks review merge automation trigger posthog error errors observability"] }] });
 settingsSection({ page: "account", label: "Account", icon: "circle-user", show: () => showAccount(), search: [{ title: "Password", terms: ["account change sign in out email"] }] });
 settingsSection({ page: "machines", label: "Machines", icon: "server", show: () => showMachinesAndRecheckSync(), search: [{ title: "Machines", terms: ["pair rename remove server node computer run in the background window"] }] });
 settingsSection({ page: "archive", label: "Archive", icon: "archive", show: () => showArchive(), search: [{ title: "Archive", terms: ["archived threads unarchive delete restore"] }] });

@@ -1533,6 +1533,18 @@ pub async fn granted(db: &Db, team: Uuid) -> Result<Vec<i64>, String> {
     Ok(rows.iter().map(|r| r.get(0)).collect())
 }
 
+/// Reads granted event `id` without claiming it, so a pre-start check that fails leaves the row
+/// granted for the next check and across a restart.
+pub async fn peek_granted(db: &Db, team: Uuid, id: i64) -> Result<Option<serde_json::Value>, String> {
+    let row = db
+        .client()
+        .await?
+        .query_opt("select start from team_run_queue where team = $1 and id = $2 and granted_at is not null", &[&team, &id])
+        .await
+        .map_err(err)?;
+    Ok(row.map(|r| r.get(0)))
+}
+
 /// Claims granted event `id` for the poller that runs it: only the claim that deletes the row
 /// gets its stored event and the reserved run that holds its place, so of two hubs exactly one runs it.
 /// Only while that run is still live and reserved, and in the same statement the claim holds that

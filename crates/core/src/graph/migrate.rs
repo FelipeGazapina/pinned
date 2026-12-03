@@ -72,8 +72,8 @@ pub fn migrate(connector: &Connector) -> Graph {
         lay_decide(&mut built, column, &tails, decide);
         return built.finish();
     }
-    let observes = matches!(connector.trigger, Trigger::Observability { .. });
-    if !tails.is_empty() && !observes && !connector.columns.picked.trim().is_empty() {
+    let no_linear_stage = matches!(connector.trigger, Trigger::Observability { .. } | Trigger::GithubIssue { .. } | Trigger::GithubPr { .. });
+    if !tails.is_empty() && !no_linear_stage && !connector.columns.picked.trim().is_empty() {
         let stage = built.add("stage", "Picked", column, 0, NodeKind::StagePicked);
         built.link(&tails, &stage);
         tails = vec![Tail { from: stage, port: PortId::OUT.into() }];
@@ -97,6 +97,10 @@ pub(crate) fn watch_of(trigger: &Trigger) -> Watch {
         Trigger::LinearAssigned { to, scope, by } => Watch::LinearAssigned { to: to.clone(), scope: scope.clone(), by: by.clone() },
         Trigger::Schedule { schedule, tz } => Watch::Schedule { schedule: schedule.clone(), tz: tz.clone() },
         Trigger::Observability { source } => Watch::Observability { source: source.clone() },
+        Trigger::GithubIssue { repo, label } => Watch::GithubIssue { repo: repo.clone(), label: label.clone() },
+        Trigger::GithubPr { repo, on, base, label, drafts, forks } => {
+            Watch::GithubPr { repo: repo.clone(), on: *on, base: base.clone(), label: label.clone(), drafts: *drafts, forks: *forks }
+        }
     }
 }
 
@@ -619,5 +623,71 @@ mod tests {
         assert_eq!(classify.gate, Gate::Decide { unsure_below: 0.6, page_at: 0.85 });
         let reloaded: Graph = serde_json::from_value(serde_json::to_value(&graph).unwrap()).unwrap();
         assert_eq!(reloaded, graph);
+    }
+
+    #[test]
+    fn a_github_issue_trigger_round_trips_and_skips_stage_picked() {
+        let connector = workflow(Trigger::GithubIssue { repo: "acme/app".into(), label: "triage".into() }, None, "Analyzing");
+        let graph = migrate(&connector);
+        assert_eq!(
+            graph,
+            Graph {
+                nodes: vec![
+                    node("trigger", "Trigger", at(0, 0), NodeKind::Trigger { watch: Watch::GithubIssue { repo: "acme/app".into(), label: "triage".into() } }),
+                    node("session", "Session", at(1, 0), NodeKind::Session(SessionSetup::default())),
+                ],
+                edges: vec![edge("trigger", "out", "session")],
+            }
+        );
+        round_trip(&connector);
+        let without_label: Watch = serde_json::from_str(r#"{ "kind": "github-issue", "repo": "acme/app" }"#).unwrap();
+        assert_eq!(without_label, Watch::GithubIssue { repo: "acme/app".into(), label: String::new() });
+    }
+
+    #[test]
+    fn a_github_pr_trigger_round_trips_and_skips_stage_picked() {
+        let connector = workflow(
+            Trigger::GithubPr {
+                repo: "acme/app".into(),
+                on: crate::github::PrEvent::ChecksFailed,
+                base: "main".into(),
+                label: "ci".into(),
+                drafts: true,
+                forks: true,
+            },
+            None,
+            "Analyzing",
+        );
+        let graph = migrate(&connector);
+        assert_eq!(
+            graph,
+            Graph {
+                nodes: vec![
+                    node(
+                        "trigger",
+                        "Trigger",
+                        at(0, 0),
+                        NodeKind::Trigger {
+                            watch: Watch::GithubPr {
+                                repo: "acme/app".into(),
+                                on: crate::github::PrEvent::ChecksFailed,
+                                base: "main".into(),
+                                label: "ci".into(),
+                                drafts: true,
+                                forks: true,
+                            },
+                        },
+                    ),
+                    node("session", "Session", at(1, 0), NodeKind::Session(SessionSetup::default())),
+                ],
+                edges: vec![edge("trigger", "out", "session")],
+            }
+        );
+        round_trip(&connector);
+        let minimal: Watch = serde_json::from_str(r#"{ "kind": "github-pr", "repo": "acme/app", "on": "opened" }"#).unwrap();
+        assert_eq!(
+            minimal,
+            Watch::GithubPr { repo: "acme/app".into(), on: crate::github::PrEvent::Opened, base: String::new(), label: String::new(), drafts: false, forks: false }
+        );
     }
 }

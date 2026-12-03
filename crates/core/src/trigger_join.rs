@@ -168,8 +168,17 @@ pub fn extract_issue_keys(text: &str) -> Vec<String> {
 }
 
 /// The correlation keys `input` matches under for a cross-source `Join`.
-pub fn correlation_keys(match_by: &JoinMatch, has_linear: bool, input: &TriggerInput) -> Vec<String> {
-    if matches!(match_by, JoinMatch::AnyInWindow) || !has_linear {
+pub fn correlation_keys(match_by: &JoinMatch, has_linear: bool, all_github_pr: bool, input: &TriggerInput) -> Vec<String> {
+    if matches!(match_by, JoinMatch::AnyInWindow) {
+        return vec!["*".into()];
+    }
+    if !has_linear {
+        if all_github_pr {
+            if let TriggerInput::GithubPr { repo, number, .. } = input {
+                return vec![format!("{}{}#{number}", crate::github::PR_KEY_PREFIX, repo.to_ascii_lowercase())];
+            }
+            return vec![];
+        }
         return vec!["*".into()];
     }
     let mut seen = BTreeSet::new();
@@ -197,6 +206,21 @@ pub fn correlation_keys(match_by: &JoinMatch, has_linear: bool, input: &TriggerI
             collect(title);
             if let Some(desc) = description {
                 collect(desc);
+            }
+            collect(url);
+        }
+        TriggerInput::GithubIssue { title, body, url, .. } => {
+            collect(title);
+            if let Some(body) = body {
+                collect(body);
+            }
+            collect(url);
+        }
+        TriggerInput::GithubPr { title, body, head_ref, url, .. } => {
+            collect(title);
+            collect(head_ref);
+            if let Some(body) = body {
+                collect(body);
             }
             collect(url);
         }
@@ -240,11 +264,7 @@ pub fn combine_inputs(arrivals: Vec<JoinArrival>) -> (Subject, TriggerInput, Opt
     let primary_idx = arrivals
         .iter()
         .position(|a| matches!(a.subject, Subject::SlackThread { .. }))
-        .or_else(|| {
-            arrivals.iter().position(|a| {
-                matches!(&a.subject, Subject::LinearIssue { issue } if !issue.starts_with("posthog:"))
-            })
-        })
+        .or_else(|| arrivals.iter().position(|a| matches!(&a.input, TriggerInput::Issue { .. })))
         .unwrap_or(0);
 
     let subject = arrivals[primary_idx].subject.clone();
@@ -479,13 +499,46 @@ mod tests {
             url: "https://us.posthog.com/project/1/error_tracking/0195a3b2-1234-7000-8000-000000000001".into(),
         };
 
-        assert_eq!(correlation_keys(&JoinMatch::Auto, true, &issue), vec!["ENG-42"]);
-        assert_eq!(correlation_keys(&JoinMatch::Auto, true, &slack), vec!["ENG-42", "OPS-7"]);
-        assert_eq!(correlation_keys(&JoinMatch::Auto, true, &observed), vec!["ENG-42", "OPS-7"]);
-        assert_eq!(correlation_keys(&JoinMatch::AnyInWindow, true, &issue), vec!["*"]);
-        assert_eq!(correlation_keys(&JoinMatch::Auto, false, &slack), vec!["*"]);
+        let gh_issue = TriggerInput::GithubIssue {
+            repo: "acme/app".into(),
+            number: 12,
+            id: 100,
+            title: "Fix ENG-42 crash".into(),
+            body: Some("Relates to OPS-7".into()),
+            url: "https://github.com/acme/app/issues/12".into(),
+            author: "octocat".into(),
+            labels: vec!["bug".into()],
+        };
+        let gh_pr = TriggerInput::GithubPr {
+            event: crate::github::PrEvent::Approved,
+            repo: "Acme/App".into(),
+            number: 99,
+            id: 200,
+            title: "Ship fix".into(),
+            body: None,
+            url: "https://github.com/Acme/App/pull/99".into(),
+            author: "octocat".into(),
+            draft: false,
+            head_ref: "feat/eng-42-fix".into(),
+            head_sha: "abc1234".into(),
+            base_ref: "main".into(),
+            labels: vec![],
+            checks: None,
+            review: None,
+            merged_at: None,
+        };
+
+        assert_eq!(correlation_keys(&JoinMatch::Auto, true, false, &issue), vec!["ENG-42"]);
+        assert_eq!(correlation_keys(&JoinMatch::Auto, true, false, &slack), vec!["ENG-42", "OPS-7"]);
+        assert_eq!(correlation_keys(&JoinMatch::Auto, true, false, &observed), vec!["ENG-42", "OPS-7"]);
+        assert_eq!(correlation_keys(&JoinMatch::Auto, true, false, &gh_issue), vec!["ENG-42", "OPS-7"]);
+        assert_eq!(correlation_keys(&JoinMatch::Auto, true, false, &gh_pr), vec!["ENG-42"]);
+        assert_eq!(correlation_keys(&JoinMatch::Auto, false, true, &gh_pr), vec!["github-pr:acme/app#99"]);
+        assert_eq!(correlation_keys(&JoinMatch::AnyInWindow, true, false, &issue), vec!["*"]);
+        assert_eq!(correlation_keys(&JoinMatch::AnyInWindow, false, true, &gh_pr), vec!["*"]);
+        assert_eq!(correlation_keys(&JoinMatch::Auto, false, false, &slack), vec!["*"]);
         let joined = TriggerInput::Joined { primary: Box::new(issue), triggers: vec![] };
-        assert!(correlation_keys(&JoinMatch::Auto, true, &joined).is_empty());
+        assert!(correlation_keys(&JoinMatch::Auto, true, false, &joined).is_empty());
     }
 
     #[test]

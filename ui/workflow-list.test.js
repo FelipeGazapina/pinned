@@ -78,6 +78,62 @@ test("a linear status workflow names the move on its card", () => {
   assert.match(html, /moves to “Ready to Dev”/);
 });
 
+test("a github-issue workflow renders its card with and without a label", () => {
+  const base = {
+    id: "c4",
+    name: "Resolve GitHub bugs",
+    enabled: true,
+    folder: "/repo",
+    machine: "",
+    model: "",
+    effort: "high",
+    permissionMode: "auto",
+    worktree: true,
+    instructions: "Fix it.",
+    fix: "off",
+    proof: true,
+    columns: { picked: "", coding: "", review: "" },
+  };
+  const labeled = listWorld([{ ...base, trigger: { kind: "github-issue", repo: "acme/app", label: "claude" } }]).connectorsHtml();
+  assert.match(labeled, /Resolve GitHub bugs/);
+  assert.match(labeled, /data-logo="github"/);
+  assert.match(labeled, /When an issue in acme\/app gets the label “claude”, Claude picks it up in repo\./);
+
+  const unlabeled = listWorld([{ ...base, trigger: { kind: "github-issue", repo: "acme/app", label: "" } }]).connectorsHtml();
+  assert.match(unlabeled, /When an issue is opened in acme\/app, Claude picks it up in repo\./);
+});
+
+test("a github-pr workflow renders its card across every PR event with optional base and label", () => {
+  const base = {
+    id: "c5",
+    name: "PR workflow",
+    enabled: true,
+    folder: "/repo",
+    machine: "",
+    model: "",
+    effort: "high",
+    permissionMode: "auto",
+    worktree: true,
+    instructions: "Act.",
+    fix: "off",
+    proof: true,
+    columns: { picked: "", coding: "", review: "" },
+  };
+  const cases = [
+    [{ on: "opened", base: "", label: "" }, /When a pull request is opened in acme\/app, Claude picks it up in repo\./],
+    [{ on: "checks-passed", base: "main", label: "automerge" }, /When all CI checks pass on a pull request in acme\/app \(targeting main, with label “automerge”\), Claude picks it up in repo\./],
+    [{ on: "checks-failed", base: "main", label: "" }, /When CI checks fail on a pull request in acme\/app \(targeting main\), Claude picks it up in repo\./],
+    [{ on: "changes-requested", base: "", label: "" }, /When changes are requested on a pull request in acme\/app, Claude picks it up in repo\./],
+    [{ on: "approved", base: "", label: "ready" }, /When a pull request is approved in acme\/app \(with label “ready”\), Claude picks it up in repo\./],
+    [{ on: "merged", base: "main", label: "" }, /When a pull request is merged in acme\/app \(targeting main\), Claude picks it up in repo\./],
+  ];
+  for (const [over, want] of cases) {
+    const html = listWorld([{ ...base, trigger: { kind: "github-pr", repo: "acme/app", ...over } }]).connectorsHtml();
+    assert.match(html, /data-logo="github"/, over.on);
+    assert.match(html, want, over.on);
+  }
+});
+
 test("a connector without a trigger still renders a card", () => {
   const context = listWorld([{ id: "c0", name: "Old thing", enabled: false, folder: "/repo", machine: "", columns: {} }]);
   const html = context.connectorsHtml();

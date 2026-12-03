@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
+import * as transfer from "./workflow-transfer.js";
 
 const src = readFileSync(new URL("./gui-teams-bots.js", import.meta.url), "utf8");
 const flush = async () => {
@@ -47,6 +48,7 @@ function app({ answers = {}, team = OWNER_TEAM, email = "bruno@acme.dev", pages 
     console,
     Date,
     crypto,
+    PinnedWorkflowTransfer: transfer,
     document: { body: { dataset: { page: "" } }, addEventListener: (type, fn) => (docListeners[type] = fn) },
     SHELL_PAGES: Object.fromEntries(pages.map((p) => [p, {}])),
     pageView: { addEventListener: (type, fn) => (listeners[type] = fn), querySelector: () => null },
@@ -80,6 +82,7 @@ function app({ answers = {}, team = OWNER_TEAM, email = "bruno@acme.dev", pages 
       return here(out ?? null);
     },
   };
+  context.globalThis = context;
   vm.createContext(context);
   vm.runInContext(src, context);
   const page = () => shown[shown.length - 1] ?? "";
@@ -187,7 +190,7 @@ test("the wizard reads the team's people, groups and projects when it opens", as
   assert.deepEqual(a.control("next"), { disabled: true }, "nothing chosen yet");
 });
 
-test("an idea fills its fixed steps, the plan says nothing was understood, and the trigger chooser offers Manual, Linear and Slack only", async () => {
+test("an idea fills its fixed steps, the plan says nothing was understood, and the trigger chooser offers Manual, Linear, Slack and GitHub issues", async () => {
   const a = app({ answers: wizardAnswers() });
   await a.open("team-bot-new");
   await a.click("idea", { idea: "publish" });
@@ -198,10 +201,10 @@ test("an idea fills its fixed steps, the plan says nothing was understood, and t
   assert.ok(t.includes("Nothing was worked out from your words"));
   const steps = [...a.page().matchAll(/data-tb-input="step" data-i="(\d)" value="([^"]*)"/g)].map((m) => m[2]);
   assert.deepEqual(steps, ["Take what entered the project since the last publish.", "Run all the tests.", "Stop and call a person before publishing.", "Publish to the test environment and tell whoever made the changes the result."]);
-  assert.match(t, /What starts it Only when someone runs it A Linear issue gets a label Someone mentions it in a Slack channel Nothing starts it but Run now, on its page\./);
+  assert.match(t, /What starts it Only when someone runs it A Linear issue gets a label Someone mentions it in a Slack channel A GitHub issue gets a label A GitHub pull request event Nothing starts it but Run now, on its page\./);
   const pills = [...a.page().matchAll(/class="tb-pill" role="radio" data-tb="trigger" data-kind="([a-z-]+)" aria-checked="(true|false)"/g)].map((m) => [m[1], m[2]]);
-  assert.deepEqual(pills, [["manual", "true"], ["linear-label", "false"], ["slack-mention", "false"]]);
-  assert.ok(!/schedule|every weekday|GitHub|routing|decide|Not available yet/i.test(t), "no scheduled, GitHub-event or routing trigger is offered");
+  assert.deepEqual(pills, [["manual", "true"], ["linear-label", "false"], ["slack-mention", "false"], ["github-issue", "false"], ["github-pr", "false"]]);
+  assert.ok(!/schedule|every weekday|routing|decide|Not available yet/i.test(t), "no scheduled or routing trigger is offered");
   assert.ok(t.includes("Run once, then discard"));
 });
 
@@ -277,6 +280,108 @@ test("a team whose Linear is connected is not warned about a Linear trigger", as
   assert.ok(!text(a.page()).includes("Linear is not connected"));
 });
 
+test("a GitHub issue trigger derives owner/repo from the chosen GitHub project, allows empty or named labels, warns without GitHub, and rejects non-GitHub projects", async () => {
+  const projects = [...PROJECTS, { key: "gitlab.com/acme/internal", name: "internal", repo: "https://gitlab.com/acme/internal.git", member: "a1" }];
+  const a = app({
+    team: { ...OWNER_TEAM, credential: { ...OWNER_TEAM.credential, github: false } },
+    answers: wizardAnswers(saving("c-gh", { projects })),
+  });
+  await a.open("team-bot-new");
+  await a.click("idea", { idea: "review" });
+  await a.click("next");
+  await a.click("trigger", { kind: "github-issue" });
+  assert.ok(a.page().includes('data-tb-input="label"') && !a.page().includes('data-tb-input="channel"'));
+  assert.deepEqual(a.control("next"), { disabled: false }, "empty label is allowed for any new issue");
+  assert.ok(text(a.page()).includes("A run starts for each new GitHub issue opened in the project."));
+  assert.ok(text(a.page()).includes("The team's GitHub is not connected yet, so this starts nothing until the owner connects it."));
+  await a.input("label", "  claude  ");
+  await a.click("trigger", { kind: "github-issue" });
+  assert.ok(text(a.page()).includes("A run starts for each open GitHub issue in the project that gets the label “claude”."), text(a.page()));
+  await a.click("next");
+  await a.click("next");
+  assert.deepEqual(a.control("next"), { disabled: true }, "needs a project chosen");
+  await a.click("project", { key: "gitlab.com/acme/internal" });
+  assert.deepEqual(a.control("next"), { disabled: true }, "non-GitHub project is refused");
+  assert.ok(text(a.page()).includes("A GitHub issue trigger needs a GitHub repository. Pick a GitHub project."));
+  await a.click("project", { key: "github.com/acme/site" });
+  assert.deepEqual(a.control("next"), { disabled: false });
+  a.frames.length = 0;
+  await a.click("next");
+  const saved = a.frames.find((f) => f.op === "save_bot");
+  assert.deepEqual(saved.connector.trigger, { kind: "github-issue", repo: "acme/site", label: "claude" });
+  assert.deepEqual(saved.connector.graph.nodes[0], {
+    id: "trigger-1",
+    name: "Trigger",
+    position: [0, 0],
+    type: "trigger",
+    watch: { kind: "github-issue", repo: "acme/site", label: "claude" },
+  });
+});
+
+test("a team whose GitHub is connected is not warned, and a GitHub issue bot page shows its heading with or without a label", async () => {
+  const wiz = app({ team: OWNER_TEAM, answers: wizardAnswers() });
+  await wiz.open("team-bot-new");
+  await wiz.click("idea", { idea: "review" });
+  await wiz.click("next");
+  await wiz.click("trigger", { kind: "github-issue" });
+  assert.ok(!text(wiz.page()).includes("GitHub is not connected"));
+
+  const labeled = app({ answers: { ...botAnswers({ runs: [], calls: [] }), bot_workflow: workflow({ trigger: { kind: "github-issue", repo: "acme/site", label: "claude" } }) } });
+  await openBot(labeled);
+  assert.ok(text(labeled.page()).includes("What it does, when a GitHub issue in acme/site gets “claude”"), text(labeled.page()));
+
+  const unlabeled = app({ answers: { ...botAnswers({ runs: [], calls: [] }), bot_workflow: workflow({ trigger: { kind: "github-issue", repo: "acme/site", label: "" } }) } });
+  await openBot(unlabeled);
+  assert.ok(text(unlabeled.page()).includes("What it does, when a GitHub issue is opened in acme/site"), text(unlabeled.page()));
+});
+
+test("a GitHub PR trigger picks event/base/label, warns without GitHub, rejects non-GitHub projects, saves owner/repo, and formats bot heading", async () => {
+  const projects = [...PROJECTS, { key: "gitlab.com/acme/internal", name: "internal", repo: "https://gitlab.com/acme/internal.git", member: "a1" }];
+  const a = app({
+    team: { ...OWNER_TEAM, credential: { ...OWNER_TEAM.credential, github: false } },
+    answers: wizardAnswers(saving("c-pr", { projects })),
+  });
+  await a.open("team-bot-new");
+  await a.click("idea", { idea: "review" });
+  await a.click("next");
+  await a.click("trigger", { kind: "github-pr" });
+  assert.ok(a.page().includes('id="tb-pr-event"') && a.page().includes('id="tb-base-in"') && a.page().includes('id="tb-label-in"'));
+  assert.ok(text(a.page()).includes("The team's GitHub is not connected yet, so this starts nothing until the owner connects it."));
+  assert.ok(text(a.page()).includes("A run starts when a pull request is opened in the project."));
+  await a.input("prEvent", "checks-passed");
+  await a.input("base", " main ");
+  await a.input("label", " automerge ");
+  await a.click("trigger", { kind: "github-pr" });
+  assert.ok(text(a.page()).includes("A run starts when all CI checks pass on a pull request in the project (targeting main, with label “automerge”)."), text(a.page()));
+  await a.click("next");
+  await a.click("next");
+  await a.click("project", { key: "gitlab.com/acme/internal" });
+  assert.deepEqual(a.control("next"), { disabled: true }, "non-GitHub project is refused");
+  assert.ok(text(a.page()).includes("A GitHub pull request trigger needs a GitHub repository. Pick a GitHub project."));
+  await a.click("project", { key: "github.com/acme/site" });
+  assert.deepEqual(a.control("next"), { disabled: false });
+  a.frames.length = 0;
+  await a.click("next");
+  const saved = a.frames.find((f) => f.op === "save_bot");
+  assert.deepEqual(saved.connector.trigger, { kind: "github-pr", repo: "acme/site", on: "checks-passed", base: "main", label: "automerge" });
+  assert.deepEqual(saved.connector.graph.nodes[0], {
+    id: "trigger-1",
+    name: "Trigger",
+    position: [0, 0],
+    type: "trigger",
+    watch: { kind: "github-pr", repo: "acme/site", on: "checks-passed", base: "main", label: "automerge" },
+  });
+
+  const prBot = app({
+    answers: {
+      ...botAnswers({ runs: [], calls: [] }),
+      bot_workflow: workflow({ trigger: { kind: "github-pr", repo: "acme/site", on: "checks-passed", base: "main", label: "" } }),
+    },
+  });
+  await openBot(prBot);
+  assert.ok(text(prBot.page()).includes("What it does, when a GitHub pull request in acme/site passes all CI checks (targeting main)"), text(prBot.page()));
+});
+
 test("a Slack-mention bot is saved with exactly this save_bot, and a Linear label is never sent", async () => {
   const a = app({ answers: wizardAnswers(saving()) });
   await a.open("team-bot-new");
@@ -341,7 +446,7 @@ test("a routing trigger is never offered; if the hub refuses one anyway, its wor
   await a.click("next");
   assert.ok(text(a.page()).includes(`Could not create the bot: ${refusal}`), text(a.page()));
   assert.deepEqual(a.control("next"), { disabled: false }, "the person can try again");
-  assert.equal(a.read("TB_TEXT.wiz.triggers.map((x) => x.kind).join()"), "manual,linear-label,slack-mention");
+  assert.equal(a.read("TB_TEXT.wiz.triggers.map((x) => x.kind).join()"), "manual,linear-label,slack-mention,github-issue,github-pr");
 });
 
 test("a description of the person's own becomes one editable step, not a plan", async () => {
@@ -1253,4 +1358,185 @@ test("an on bot in a team with no Claude token says it needs the AI account", as
   const a = app({ team, answers: botAnswers({ bots: [bot({ on: true })] }) });
   await openBot(a);
   assert.ok(text(a.page()).includes("The team needs its Upstash key and Claude token before a bot can run."), text(a.page()));
+});
+
+test("importing a github-issue bot with a stripped label blocks Continue until a label is typed or explicitly cleared", async () => {
+  const exported = transfer.exportWorkflow({
+    name: "Issue Triager",
+    trigger: { kind: "github-issue", repo: "acme/private", label: "bug" },
+    instructions: "Triage the issue.",
+  });
+
+  // Path 1: explicitly clear the label with Match any label.
+  const a = app({ answers: wizardAnswers(saving("c-gh-clear")) });
+  await a.open("team-bot-new");
+  a.context.tbApplyImported(exported);
+  assert.equal(a.read("tbWiz.label"), null);
+  assert.deepEqual(a.control("next"), { disabled: true }, "Continue is blocked while imported label is null");
+  assert.ok(text(a.page()).includes("Imported workflows leave the label out. Enter a label, or click Match any label."));
+  assert.deepEqual(a.control("clear-label"), { disabled: false });
+  assert.ok(!a.page().includes('value="null"'), "input renders empty string, not null");
+  await a.click("next");
+  assert.equal(a.read("tbWiz.step"), 2, "clicking next while blocked does not advance");
+
+  await a.click("clear-label");
+  assert.equal(a.read("tbWiz.label"), "");
+  assert.deepEqual(a.control("next"), { disabled: false });
+  assert.equal(a.control("clear-label"), null);
+  await a.click("next");
+  await a.click("next");
+  await a.click("project", { key: "github.com/acme/site" });
+  a.frames.length = 0;
+  await a.click("next");
+  assert.deepEqual(a.frames.find((f) => f.op === "save_bot").connector.trigger, { kind: "github-issue", repo: "acme/site", label: "" });
+
+  // Path 2: typing a label unblocks Continue without clicking clear-label.
+  const b = app({ answers: wizardAnswers(saving("c-gh-typed")) });
+  await b.open("team-bot-new");
+  b.context.tbApplyImported(exported);
+  assert.deepEqual(b.control("next"), { disabled: true });
+  await b.input("label", "  triage  ");
+  assert.equal(b.read("tbWiz.label"), "  triage  ");
+  assert.equal(b.read("tbWizReady()"), true);
+  await b.click("next");
+  assert.equal(b.read("tbWiz.step"), 3);
+  await b.click("next");
+  await b.click("project", { key: "github.com/acme/site" });
+  b.frames.length = 0;
+  await b.click("next");
+  assert.deepEqual(b.frames.find((f) => f.op === "save_bot").connector.trigger, { kind: "github-issue", repo: "acme/site", label: "triage" });
+
+  // Unfiltered import (label: "") is immediately ready to continue.
+  const unfiltered = transfer.exportWorkflow({
+    name: "Any Issue",
+    trigger: { kind: "github-issue", repo: "acme/private", label: "" },
+    instructions: "Read every new issue.",
+  });
+  const c = app({ answers: wizardAnswers(saving()) });
+  await c.open("team-bot-new");
+  c.context.tbApplyImported(unfiltered);
+  assert.equal(c.read("tbWiz.label"), "");
+  assert.deepEqual(c.control("next"), { disabled: false });
+  assert.equal(c.control("clear-label"), null);
+});
+
+test("importing a github-pr bot blocks Continue until base and label are resolved, shows checked drafts/forks, and saves both", async () => {
+  const exported = transfer.exportWorkflow({
+    name: "PR Guard",
+    trigger: { kind: "github-pr", repo: "acme/private", on: "checks-failed", base: "main", label: "ci", drafts: true, forks: true },
+    instructions: "Fix the failing CI.",
+  });
+
+  const a = app({ answers: wizardAnswers(saving("c-pr-imp")) });
+  await a.open("team-bot-new");
+  a.context.tbApplyImported(exported);
+  assert.equal(a.read("tbWiz.base"), null);
+  assert.equal(a.read("tbWiz.label"), null);
+  assert.equal(a.read("tbWiz.drafts"), true);
+  assert.equal(a.read("tbWiz.forks"), true);
+  assert.deepEqual(a.control("next"), { disabled: true });
+  assert.ok(text(a.page()).includes("Imported workflows leave the base branch out. Enter a branch, or click Match any branch."));
+  assert.ok(text(a.page()).includes("Imported workflows leave the label out. Enter a label, or click Match any label."));
+  assert.deepEqual(a.control("clear-base"), { disabled: false });
+  assert.deepEqual(a.control("clear-label"), { disabled: false });
+  assert.match(a.page(), /<input id="tb-drafts-in" type="checkbox" data-tb="drafts" checked>/);
+  assert.match(a.page(), /<input id="tb-forks-in" type="checkbox" data-tb="forks" checked>/);
+
+  // Resolving only base still blocks Continue until label is also resolved.
+  await a.click("clear-base");
+  assert.equal(a.read("tbWiz.base"), "");
+  assert.equal(a.control("clear-base"), null);
+  assert.deepEqual(a.control("next"), { disabled: true }, "still blocked while label is null");
+
+  await a.input("label", "needs-fix");
+  assert.equal(a.read("tbWizReady()"), true);
+  await a.click("next");
+  assert.equal(a.read("tbWiz.step"), 3);
+  await a.click("next");
+  await a.click("project", { key: "github.com/acme/site" });
+  a.frames.length = 0;
+  await a.click("next");
+  const saved = a.frames.find((f) => f.op === "save_bot");
+  assert.deepEqual(saved.connector.trigger, {
+    kind: "github-pr",
+    repo: "acme/site",
+    on: "checks-failed",
+    base: "",
+    label: "needs-fix",
+    drafts: true,
+    forks: true,
+  });
+  assert.deepEqual(saved.connector.graph.nodes[0].watch, saved.connector.trigger);
+});
+
+test("fresh github-pr bot defaults drafts and forks off, toggles both, and clears drafts on merged while keeping forks", async () => {
+  const a = app({ answers: wizardAnswers(saving("c-pr-fresh")) });
+  await a.open("team-bot-new");
+  await a.click("idea", { idea: "review" });
+  await a.click("next");
+  await a.click("trigger", { kind: "github-pr" });
+  assert.equal(a.read("tbWiz.drafts"), false);
+  assert.equal(a.read("tbWiz.forks"), false);
+  assert.match(a.page(), /<input id="tb-drafts-in" type="checkbox" data-tb="drafts">/);
+  assert.match(a.page(), /<input id="tb-forks-in" type="checkbox" data-tb="forks">/);
+  assert.ok(text(a.page()).includes("Include draft pull requests"));
+  assert.ok(text(a.page()).includes("Include pull requests from forks"));
+
+  // Saving fresh defaults omits both drafts and forks.
+  const freshConnector = a.read(`tbConnector({ name: "PR", steps: ["Review"], repo: "github.com/acme/site", trigger: tbWiz })`);
+  assert.deepEqual(freshConnector.trigger, { kind: "github-pr", repo: "acme/site", on: "opened", base: "", label: "" });
+  assert.equal("drafts" in freshConnector.trigger, false);
+  assert.equal("forks" in freshConnector.trigger, false);
+
+  // Toggling drafts and forks on, then switching prEvent to merged clears drafts and hides its checkbox while keeping forks.
+  await a.click("drafts");
+  await a.click("forks");
+  assert.equal(a.read("tbWiz.drafts"), true);
+  assert.equal(a.read("tbWiz.forks"), true);
+  assert.match(a.page(), /<input id="tb-drafts-in" type="checkbox" data-tb="drafts" checked>/);
+  assert.match(a.page(), /<input id="tb-forks-in" type="checkbox" data-tb="forks" checked>/);
+
+  await a.input("prEvent", "merged");
+  assert.equal(a.read("tbWiz.prEvent"), "merged");
+  assert.equal(a.read("tbWiz.drafts"), false);
+  assert.equal(a.read("tbWiz.forks"), true);
+  assert.doesNotMatch(a.page(), /id="tb-drafts-in"/);
+  assert.match(a.page(), /<input id="tb-forks-in" type="checkbox" data-tb="forks" checked>/);
+
+  await a.click("next");
+  await a.click("next");
+  await a.click("project", { key: "github.com/acme/site" });
+  a.frames.length = 0;
+  await a.click("next");
+  const saved = a.frames.find((f) => f.op === "save_bot");
+  assert.deepEqual(saved.connector.trigger, { kind: "github-pr", repo: "acme/site", on: "merged", base: "", label: "", forks: true });
+});
+
+test("github-issue bot shows public-repo warning hint when label is empty and hides it once a label is entered", async () => {
+  const a = app({ answers: wizardAnswers(saving("c-issue-hint")) });
+  const hintEl = { hidden: false, textContent: "" };
+  a.context.pageView.querySelector = (sel) => (sel === "[data-empty-label-hint]" ? hintEl : null);
+  await a.open("team-bot-new");
+  await a.click("idea", { idea: "review" });
+  await a.click("next");
+  await a.click("trigger", { kind: "github-issue" });
+  assert.ok(
+    text(a.page()).includes("With no label on a public repository, anyone who opens an issue can start a session."),
+    "empty github-issue label must show public-repo hint",
+  );
+  await a.input("label", "claude");
+  assert.equal(hintEl.hidden, true, "typing a label must hide the live hint immediately");
+  assert.equal(hintEl.textContent, "", "typing a label must clear the live hint text");
+  await a.click("next");
+  await a.click("back");
+  assert.ok(
+    !text(a.page()).includes("With no label on a public repository, anyone who opens an issue can start a session."),
+    "non-empty github-issue label must stay hidden on redraw",
+  );
+  await a.input("label", "");
+  assert.equal(hintEl.hidden, false, "clearing the label must reveal the live hint again");
+  assert.equal(
+    hintEl.textContent,
+    "With no label on a public repository, anyone who opens an issue can start a session.",
+  );
 });

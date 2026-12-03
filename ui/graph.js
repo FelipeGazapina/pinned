@@ -581,18 +581,27 @@ function watchProvidesIssue(watch) {
   return LINEAR_WATCH_KINDS.has(watch?.kind);
 }
 
+function subjectlessLabel(kind) {
+  if (kind === "github-issue") return "a GitHub issue trigger";
+  if (kind === "github-pr") return "a GitHub pull request trigger";
+  if (kind === "observability") return "an observability trigger";
+  return "a GitHub or observability trigger";
+}
+
 function capabilityRoots(graph) {
   const roots = [];
   for (const node of graph?.nodes ?? []) {
     const type = nodeKind(node);
     if (type === "trigger") {
       if (node.watch?.kind === "manual" || node.watch?.kind === "schedule") continue;
-      roots.push([node.id, watchProvidesThread(node.watch), watchProvidesIssue(node.watch)]);
+      roots.push([node.id, watchProvidesThread(node.watch), watchProvidesIssue(node.watch), node.watch?.kind ?? ""]);
     } else if (type === "join") {
       const inputs = joinInputs(graph, node.id);
       const hasThread = inputs.some((n) => watchProvidesThread(n.watch));
       const hasIssue = inputs.some((n) => watchProvidesIssue(n.watch));
-      roots.push([node.id, hasThread, hasIssue]);
+      const kinds = new Set(inputs.map((n) => n.watch?.kind).filter(Boolean));
+      const sourceKind = kinds.size === 1 ? [...kinds][0] : "mixed";
+      roots.push([node.id, hasThread, hasIssue, sourceKind]);
     }
   }
   return roots;
@@ -626,7 +635,7 @@ export function legacyThreadSteps(graph) {
 }
 
 function checkCapabilities(graph, allowLegacyThreadSteps = null) {
-  for (const [root, hasThread, hasIssue] of capabilityRoots(graph)) {
+  for (const [root, hasThread, hasIssue, sourceKind] of capabilityRoots(graph)) {
     const visited = new Set();
     const stack = graph.edges.filter((e) => e.from === root).map((e) => [e.to, hasThread, hasIssue]);
     while (stack.length) {
@@ -639,7 +648,7 @@ function checkCapabilities(graph, allowLegacyThreadSteps = null) {
       const type = nodeKind(node);
       if (type === "join" || type === "trigger") continue;
       if (!thread && !issue && NEEDS_THREAD_OR_ISSUE.has(type)) {
-        return `“${node.name}” needs a Slack thread or a Linear issue, which an observability trigger does not give it.`;
+        return `“${node.name}” needs a Slack thread or a Linear issue, which ${subjectlessLabel(sourceKind)} does not give it.`;
       }
       if (!thread && NEEDS_THREAD.has(type)) {
         if (!allowLegacyThreadSteps?.has(`${node.id}\0${type}`)) {
@@ -752,11 +761,11 @@ export function switchProblem(graph, node) {
   return null;
 }
 
-/** A Linear name a trigger matches. Null stays: an import sets it on a name its file leaves out, and the editor asks for it. */
-const linearNameOf = (name) => (name === null ? null : typeof name === "string" ? name : "");
+/** A Linear or GitHub name a trigger matches. Null stays: an import sets it on a name its file leaves out, and the editor asks for it. */
+const triggerNameOf = (name) => (name === null ? null : typeof name === "string" ? name : "");
 
 function scopeOf(scope) {
-  return { team: linearNameOf(scope?.team), project: linearNameOf(scope?.project) };
+  return { team: triggerNameOf(scope?.team), project: triggerNameOf(scope?.project) };
 }
 
 /** An assignee the hub's `Assignee` reads. A leftover id on Anyone, Me or Nobody is dropped. */
@@ -776,11 +785,23 @@ export function watchOf(trigger) {
   if (kind === "manual") return { kind };
   if (kind === "schedule") return { kind, schedule: { kind: "cron", expr: trigger.schedule?.expr ?? "" }, tz: trigger.tz ?? "" };
   if (kind === "linear-label") return { kind, label: trigger.label ?? "" };
-  if (kind === "linear-status") return { kind, from: linearNameOf(trigger.from), to: linearNameOf(trigger.to), scope: scopeOf(trigger.scope), by: trigger.by || "anyone" };
+  if (kind === "linear-status") return { kind, from: triggerNameOf(trigger.from), to: triggerNameOf(trigger.to), scope: scopeOf(trigger.scope), by: trigger.by || "anyone" };
   if (kind === "linear-assigned") return { kind, to: assigneeOf(trigger.to), scope: scopeOf(trigger.scope), by: trigger.by || "anyone" };
   if (kind === "slack-message") return { kind, channel: trigger.channel ?? "", ...(trigger.apps ? { apps: true } : {}) };
   if (kind === "slack-mention") return { kind, channel: trigger.channel ?? "" };
   if (kind === "observability") return { kind, source: sourceOf(trigger.source) };
+  if (kind === "github-issue") return { kind, repo: triggerNameOf(trigger.repo), label: triggerNameOf(trigger.label) };
+  if (kind === "github-pr") {
+    return {
+      kind,
+      repo: triggerNameOf(trigger.repo),
+      on: trigger.on || "opened",
+      base: triggerNameOf(trigger.base),
+      label: triggerNameOf(trigger.label),
+      ...(trigger.drafts ? { drafts: true } : {}),
+      ...(trigger.forks ? { forks: true } : {}),
+    };
+  }
   return { kind: "called" };
 }
 
@@ -790,11 +811,23 @@ export function triggerFromWatch(watch) {
   if (kind === "manual") return { kind };
   if (kind === "schedule") return { kind, schedule: { kind: "cron", expr: watch.schedule?.expr ?? "" }, tz: watch.tz ?? "" };
   if (kind === "linear-label") return { kind, label: watch.label ?? "" };
-  if (kind === "linear-status") return { kind, from: linearNameOf(watch.from), to: linearNameOf(watch.to), scope: scopeOf(watch.scope), by: watch.by || "anyone" };
+  if (kind === "linear-status") return { kind, from: triggerNameOf(watch.from), to: triggerNameOf(watch.to), scope: scopeOf(watch.scope), by: watch.by || "anyone" };
   if (kind === "linear-assigned") return { kind, to: assigneeOf(watch.to), scope: scopeOf(watch.scope), by: watch.by || "anyone" };
   if (kind === "slack-message") return { kind, channel: watch.channel ?? "", ...(watch.apps ? { apps: true } : {}) };
   if (kind === "slack-mention") return { kind, channel: watch.channel ?? "" };
   if (kind === "observability") return { kind, source: sourceOf(watch.source) };
+  if (kind === "github-issue") return { kind, repo: triggerNameOf(watch.repo), label: triggerNameOf(watch.label) };
+  if (kind === "github-pr") {
+    return {
+      kind,
+      repo: triggerNameOf(watch.repo),
+      on: watch.on || "opened",
+      base: triggerNameOf(watch.base),
+      label: triggerNameOf(watch.label),
+      ...(watch.drafts ? { drafts: true } : {}),
+      ...(watch.forks ? { forks: true } : {}),
+    };
+  }
   return { kind: "called" };
 }
 
@@ -870,6 +903,47 @@ export function nodeCapabilities(graph, nodeId) {
     lacksThread = triggers.length > 0 && !anyThread;
   }
   return { hasThread: anyThread, hasIssue: anyIssue, lacksSubject, lacksThread };
+}
+
+export function missingSubjectSource(graph, nodeId) {
+  const triggers = triggersOf(graph);
+  const sources = new Set();
+  let reached = false;
+  for (const [root, hasThread, hasIssue, sourceKind] of capabilityRoots(graph)) {
+    const visited = new Set();
+    const stack = (graph?.edges ?? []).filter((e) => e.from === root).map((e) => [e.to, hasThread, hasIssue]);
+    while (stack.length) {
+      const [id, thread, issue] = stack.pop();
+      const key = `${id}\0${thread ? 1 : 0}\0${issue ? 1 : 0}`;
+      if (visited.has(key)) continue;
+      visited.add(key);
+      if (id === nodeId) {
+        reached = true;
+        if (!thread && !issue) sources.add(sourceKind);
+        continue;
+      }
+      const node = nodeById(graph, id);
+      if (!node) continue;
+      const type = nodeKind(node);
+      if (type === "join" || type === "trigger") continue;
+      const nextIssue = issue || type === "file-issue" || type === "take-issue";
+      for (const e of graph?.edges ?? []) {
+        if (e.from === id) stack.push([e.to, thread, nextIssue]);
+      }
+    }
+  }
+  if (!reached) {
+    const subjectless = triggers.filter((t) => {
+      const k = t.watch?.kind;
+      return k !== "manual" && k !== "schedule" && !watchProvidesThread(t.watch) && !watchProvidesIssue(t.watch);
+    });
+    if (subjectless.length && subjectless.length === triggers.length) {
+      for (const t of subjectless) sources.add(t.watch?.kind);
+    }
+  }
+  if (!sources.size) return null;
+  if (sources.size === 1) return subjectlessLabel([...sources][0]);
+  return "a GitHub or observability trigger";
 }
 
 export const PICKER_TYPES = ["join", "classify", "switch", "session", "reply", "file-issue", "take-issue", "move-column", "proof", "convex-data", "bunny-storage", "page", "call", "stop"];

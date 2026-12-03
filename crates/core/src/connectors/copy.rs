@@ -34,6 +34,8 @@ struct Fixed {
     change_counts: BTreeMap<String, ChangeCounts>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     box_released_at: BTreeMap<String, BTreeMap<String, u64>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    deferred_github_keys: BTreeMap<String, std::collections::BTreeSet<String>>,
 }
 
 fn repo_off(insight: &RepoInsight) -> bool {
@@ -244,6 +246,7 @@ fn project(store: &super::Store, storage: &dyn Storage, fires: Vec<Fire>) -> (BT
         mcp_servers,
         convex,
         box_released_at,
+        deferred_github_keys,
         apps_seen,
         linear_changes_from,
         change_counts,
@@ -310,6 +313,7 @@ fn project(store: &super::Store, storage: &dyn Storage, fires: Vec<Fire>) -> (BT
         repo_insight: repo_insight.clone(),
         change_counts: change_counts.clone(),
         box_released_at: box_released_at.clone(),
+        deferred_github_keys: deferred_github_keys.clone(),
     })
     .expect("fixed");
     (items, progress, fixed)
@@ -413,6 +417,7 @@ fn assemble(existing: Option<&super::Store>, items: &BTreeMap<Item, Version>, pr
             repo_insight: existing.repo_insight.clone(),
             change_counts: existing.change_counts.clone(),
             box_released_at: existing.box_released_at.clone(),
+            deferred_github_keys: existing.deferred_github_keys.clone(),
             offline_runner: existing.offline_runner.clone(),
             held_for: existing.held_for.clone(),
             handbacks: existing.handbacks.clone(),
@@ -434,6 +439,7 @@ fn assemble(existing: Option<&super::Store>, items: &BTreeMap<Item, Version>, pr
         store.repo_insight = fixed.repo_insight;
         store.change_counts = fixed.change_counts;
         store.box_released_at = fixed.box_released_at;
+        store.deferred_github_keys = fixed.deferred_github_keys;
     }
     let keys = apply_items(&mut store, existing, items, progress)?;
     Ok((store, keys))

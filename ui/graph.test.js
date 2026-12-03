@@ -464,6 +464,41 @@ test("manual and schedule triggers round-trip through the graph watch", () => {
   assert.deepEqual(triggerFromWatch(watchOf(scheduled)), scheduled);
 });
 
+test("a github-issue trigger round-trips through the graph watch and startingGraph, with and without a label, preserving null placeholders", () => {
+  const labeled = { kind: "github-issue", repo: "acme/app", label: "claude" };
+  assert.deepEqual(watchOf(labeled), labeled);
+  assert.deepEqual(triggerFromWatch(watchOf(labeled)), labeled);
+  const anyIssue = { kind: "github-issue", repo: "acme/app", label: "" };
+  assert.deepEqual(watchOf({ kind: "github-issue", repo: "acme/app" }), anyIssue);
+  assert.deepEqual(triggerFromWatch(watchOf(anyIssue)), anyIssue);
+  const imported = { kind: "github-issue", repo: null, label: null };
+  assert.deepEqual(watchOf(imported), imported);
+  assert.deepEqual(triggerFromWatch(watchOf(imported)), imported);
+  const graph = startingGraph({ trigger: labeled, repo: "acme/app" });
+  assert.deepEqual(graph.nodes[0].watch, labeled);
+  assert.equal(graph.nodes[1].repo, "acme/app");
+});
+
+test("a github-pr trigger round-trips through the graph watch and startingGraph with drafts, forks, and null placeholders", () => {
+  const full = { kind: "github-pr", repo: "acme/app", on: "checks-failed", base: "main", label: "ci", drafts: true, forks: true };
+  assert.deepEqual(watchOf(full), full);
+  assert.deepEqual(triggerFromWatch(watchOf(full)), full);
+
+  const minimal = { kind: "github-pr", repo: "acme/app", on: "opened", base: "", label: "" };
+  assert.deepEqual(watchOf({ kind: "github-pr", repo: "acme/app", drafts: false, forks: false }), minimal);
+  assert.deepEqual(triggerFromWatch(watchOf(minimal)), minimal);
+  assert.equal("forks" in watchOf({ kind: "github-pr", repo: "acme/app", forks: false }), false);
+  assert.equal("forks" in triggerFromWatch({ kind: "github-pr", repo: "acme/app", forks: false }), false);
+
+  const imported = { kind: "github-pr", repo: null, on: "changes-requested", base: null, label: null };
+  assert.deepEqual(watchOf(imported), imported);
+  assert.deepEqual(triggerFromWatch(watchOf(imported)), imported);
+
+  const graph = startingGraph({ trigger: full, repo: "acme/app" });
+  assert.deepEqual(graph.nodes[0].watch, full);
+  assert.equal(graph.nodes[1].repo, "acme/app");
+});
+
 test("starting graph keeps a linear status watch", () => {
   const graph = startingGraph({ trigger: { kind: "linear-status", from: "", to: "Ready", scope: { team: "ENG", project: "" }, by: "anyone" } });
   assert.deepEqual(graph.nodes[0].watch, { kind: "linear-status", from: "", to: "Ready", scope: { team: "ENG", project: "" }, by: "anyone" });
@@ -910,4 +945,31 @@ test("legacyThreadSteps and validate allow stored Linear + Page by (id, kind) wh
 
   const switchedToObs = { nodes: [obs, page], edges: [{ from: "t1", port: OUT, to: "p1" }] };
   assert.match(validate(switchedToObs, () => true, legacy), /observability trigger does not give it/, "observability + Page is still rejected");
+});
+
+test("validate allows Join(github-pr, linear) -> move-column and Join(github-issue, slack) -> reply while rejecting unjoined OR paths", () => {
+  const pr = { id: "t-pr", name: "PR", position: [0, 0], type: "trigger", watch: { kind: "github-pr", repo: "acme/app", on: "approved", base: "", label: "" } };
+  const iss = { id: "t-iss", name: "Issue", position: [0, 0], type: "trigger", watch: { kind: "github-issue", repo: "acme/app", label: "bug" } };
+  const lin = { id: "t-lin", name: "Linear", position: [0, ROW], type: "trigger", watch: { kind: "linear-label", label: "bug" } };
+  const slk = { id: "t-slk", name: "Slack", position: [0, ROW], type: "trigger", watch: { kind: "slack-mention", channel: "ops" } };
+  const j = { id: "j1", name: "Join", position: [COL, 0], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 };
+  const mv = { id: "m1", name: "Move", position: [COL * 2, 0], type: "move-column", column: "Done" };
+  const rep = { id: "r1", name: "Reply", position: [COL * 2, 0], type: "reply", text: "Done" };
+
+  assert.equal(
+    validate({ nodes: [pr, lin, j, mv], edges: [{ from: pr.id, port: OUT, to: j.id }, { from: lin.id, port: OUT, to: j.id }, { from: j.id, port: OUT, to: mv.id }] }, () => true),
+    null,
+  );
+  assert.match(
+    validate({ nodes: [pr, lin, mv], edges: [{ from: pr.id, port: OUT, to: mv.id }, { from: lin.id, port: OUT, to: mv.id }] }, () => true),
+    /which a GitHub pull request trigger does not give it/,
+  );
+  assert.equal(
+    validate({ nodes: [iss, slk, j, rep], edges: [{ from: iss.id, port: OUT, to: j.id }, { from: slk.id, port: OUT, to: j.id }, { from: j.id, port: OUT, to: rep.id }] }, () => true),
+    null,
+  );
+  assert.match(
+    validate({ nodes: [iss, slk, rep], edges: [{ from: iss.id, port: OUT, to: rep.id }, { from: slk.id, port: OUT, to: rep.id }] }, () => true),
+    /which a GitHub issue trigger does not give it/,
+  );
 });

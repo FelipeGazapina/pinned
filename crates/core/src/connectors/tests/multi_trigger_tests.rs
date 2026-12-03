@@ -3862,3 +3862,399 @@ fn r4_import_accepts_stored_linear_workflow_with_legacy_page_step() {
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(dir2);
 }
+
+fn serve_mock_github<F>(handler: F) -> String
+where
+    F: Fn(&str, &Value) -> Value + Send + Sync + 'static,
+{
+    install_rustls();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let (head, body_str) = read_http_request(&mut stream);
+            let target = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+            let body: Value = serde_json::from_str(&body_str).unwrap_or(Value::Null);
+            let reply = handler(target, &body);
+            let payload = serde_json::to_string(&reply).unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[test]
+fn r4_github_issue_and_pr_work_in_multi_trigger_or_and_joins() {
+    let _api = slack::lock_api();
+    let _restore = RestoreApis;
+    let lin_fake = Arc::new(Mutex::new(MultiFake::default()));
+    let lin_root = serve_multi(lin_fake.clone());
+    linear::set_api(Some(format!("{lin_root}graphql")));
+
+    let t_ev = stamp(recent(10));
+    let t_ev_clone = t_ev.clone();
+    let gh_addr = serve_mock_github(move |target, body| {
+        if target.contains("/comments") {
+            return json!([]);
+        }
+        assert_eq!(target, "/graphql");
+        let q = body["query"].as_str().unwrap_or_default();
+        if q.contains("timelineItems(") {
+            // GitHub issues query
+            json!({
+                "data": {
+                    "repository": {
+                        "issues": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [{
+                                "databaseId": 90012,
+                                "number": 12,
+                                "title": "Crash on save",
+                                "body": "Repro steps",
+                                "url": "https://github.com/acme/app/issues/12",
+                                "author": { "login": "octocat" },
+                                "labels": { "nodes": [{ "name": "bug" }] },
+                                "createdAt": t_ev_clone,
+                                "updatedAt": t_ev_clone,
+                                "timelineItems": { "nodes": [] }
+                            }]
+                        }
+                    }
+                }
+            })
+        } else if q.contains("nodes(ids:") {
+            // PR checks detail query: PR #42 and PR #43 both green
+            let check = json!({
+                "__typename": "CheckRun", "databaseId": 1, "name": "ci",
+                "status": "COMPLETED", "conclusion": "SUCCESS", "completedAt": t_ev_clone,
+                "checkSuite": { "app": { "databaseId": 15368, "slug": "github-actions" }, "workflowRun": { "event": "pull_request", "workflow": { "name": "CI" } } }
+            });
+            json!({
+                "data": {
+                    "nodes": [
+                        {
+                            "id": "PR_42", "state": "OPEN", "number": 42, "headRefOid": "sha42",
+                            "commits": { "nodes": [{ "commit": { "oid": "sha42", "statusCheckRollup": { "contexts": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [check.clone()] } }, "checkSuites": { "nodes": [] } } }] }
+                        },
+                        {
+                            "id": "PR_43", "state": "OPEN", "number": 43, "headRefOid": "sha43",
+                            "commits": { "nodes": [{ "commit": { "oid": "sha43", "statusCheckRollup": { "contexts": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [check] } }, "checkSuites": { "nodes": [] } } }] }
+                        }
+                    ]
+                }
+            })
+        } else {
+            // Pull requests list query (returns PR #42 approved on feat/eng-77-fix, PR #43 unapproved)
+            json!({
+                "data": {
+                    "repository": {
+                        "nameWithOwner": "acme/app",
+                        "pullRequests": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                {
+                                    "id": "PR_42", "databaseId": 42001, "number": 42, "title": "Fix checkout", "body": "Fixes bug",
+                                    "url": "https://github.com/acme/app/pull/42", "author": { "login": "alice" },
+                                    "isDraft": false, "isCrossRepository": false, "headRefName": "feat/eng-77-fix", "headRefOid": "sha42",
+                                    "headRepository": { "nameWithOwner": "acme/app" }, "baseRefName": "main",
+                                    "labels": { "nodes": [] }, "createdAt": t_ev_clone, "updatedAt": t_ev_clone, "mergedAt": null,
+                                    "reviews": { "nodes": [{ "databaseId": 5001, "state": "APPROVED", "authorAssociation": "MEMBER", "body": "LGTM", "url": "https://github.com/acme/app/pull/42#pullrequestreview-5001", "submittedAt": t_ev_clone, "author": { "login": "bob" }, "comments": { "nodes": [] } }] },
+                                    "commits": { "nodes": [{ "commit": { "oid": "sha42", "statusCheckRollup": { "state": "SUCCESS" } } }] }
+                                },
+                                {
+                                    "id": "PR_43", "databaseId": 43001, "number": 43, "title": "Other PR", "body": "Other",
+                                    "url": "https://github.com/acme/app/pull/43", "author": { "login": "carol" },
+                                    "isDraft": false, "isCrossRepository": false, "headRefName": "feat/other", "headRefOid": "sha43",
+                                    "headRepository": { "nameWithOwner": "acme/app" }, "baseRefName": "main",
+                                    "labels": { "nodes": [] }, "createdAt": t_ev_clone, "updatedAt": t_ev_clone, "mergedAt": null,
+                                    "reviews": { "nodes": [] },
+                                    "commits": { "nodes": [{ "commit": { "oid": "sha43", "statusCheckRollup": { "state": "SUCCESS" } } }] }
+                                }
+                            ]
+                        }
+                    }
+                }
+            })
+        }
+    });
+    let _gh_guard = github::TestApiGuard::set(gh_addr);
+
+    // 1) GithubIssue OR LinearStatus
+    let g_or = Graph {
+        nodes: vec![
+            node("t_gh", "GH Bug", NodeKind::Trigger { watch: Watch::GithubIssue { repo: "acme/app".into(), label: "bug".into() } }),
+            node("t_lin", "Lin Ready", NodeKind::Trigger { watch: Watch::LinearStatus { from: String::new(), to: "Todo".into(), scope: LinearScope::default(), by: By::Anyone } }),
+            node("talk", "Talk", NodeKind::Talk { prompt: "Handle {{trigger.identifier}}".into() }),
+        ],
+        edges: vec![edge("t_gh", "out", "talk"), edge("t_lin", "out", "talk")],
+    };
+    // 2) Join(GithubPr(approved), LinearLabel) correlated via PR branch feat/eng-77-fix -> ENG-77
+    let g_pr_lin = Graph {
+        nodes: vec![
+            node("t_pr", "PR Approved", NodeKind::Trigger {
+                watch: Watch::GithubPr { repo: "acme/app".into(), on: github::PrEvent::Approved, base: String::new(), label: String::new(), drafts: false, forks: false },
+            }),
+            node("t_lin", "Lin Bug", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("j1", "Wait", NodeKind::Join(Join { match_by: JoinMatch::Auto, window_minutes: 60 })),
+            node("talk", "Talk", NodeKind::Talk { prompt: "Ship {{triggers.t_pr.identifier}} for {{triggers.t_lin.identifier}}".into() }),
+        ],
+        edges: vec![edge("t_pr", "out", "j1"), edge("t_lin", "out", "j1"), edge("j1", "out", "talk")],
+    };
+    // 3) Join(GithubPr(approved), GithubPr(checks-passed)) correlated by PR key (PR #42 joins; PR #43 does not)
+    let g_pr_pr = Graph {
+        nodes: vec![
+            node("t_app", "Approved", NodeKind::Trigger {
+                watch: Watch::GithubPr { repo: "acme/app".into(), on: github::PrEvent::Approved, base: String::new(), label: String::new(), drafts: false, forks: false },
+            }),
+            node("t_ci", "CI Passed", NodeKind::Trigger {
+                watch: Watch::GithubPr { repo: "acme/app".into(), on: github::PrEvent::ChecksPassed, base: String::new(), label: String::new(), drafts: false, forks: false },
+            }),
+            node("j1", "Ready", NodeKind::Join(Join { match_by: JoinMatch::Auto, window_minutes: 60 })),
+            node("talk", "Talk", NodeKind::Talk { prompt: "Merge {{triggers.t_app.identifier}}".into() }),
+        ],
+        edges: vec![edge("t_app", "out", "j1"), edge("t_ci", "out", "j1"), edge("j1", "out", "talk")],
+    };
+
+    let dir = temp_dir("r4-gh-multi-or-join");
+    let connectors = setup_connectors(
+        dir.clone(),
+        vec![
+            build_connector("w-or", g_or, ago(30)),
+            build_connector("w-pr-lin", g_pr_lin, ago(30)),
+            build_connector("w-pr-pr", g_pr_pr, ago(30)),
+        ],
+        "r4gh",
+    );
+    connectors.storage.write_key(GITHUB_KEY, "ghp_multi_test").unwrap();
+
+    // Linear has ENG-76 moved to Todo (for w-or) and ENG-77 labeled Bug (for w-pr-lin)
+    {
+        let mut fake = lin_fake.lock().unwrap();
+        fake.linear_issues = vec![linear_issue_json(
+            "i-76",
+            "ENG-76",
+            "Todo",
+            None,
+            &[],
+            recent(12),
+            ago(60),
+            vec![status_entry("hs-76", recent(12), "Backlog", "Todo")],
+        )];
+        fake.linear_labeled = vec![linear_issue_json(
+            "i-77",
+            "ENG-77",
+            "Todo",
+            None,
+            &["Bug"],
+            recent(12),
+            ago(60),
+            vec![label_entry("hl-77", recent(12), "Bug")],
+        )];
+    }
+
+    // Poll 1:
+    // - w-or fires for GH issue #12 AND Linear ENG-76 (2 runs)
+    // - w-pr-lin joins PR #42 (branch feat/eng-77-fix) + Linear ENG-77 (1 run, primary subject = Linear issue!)
+    // - w-pr-pr records PR #42 approved; ChecksPassed awaits 2nd consecutive green poll (0 runs yet)
+    let (runs1, err1) = run_check(&connectors);
+    assert_eq!(err1, None);
+    let or_runs: Vec<_> = runs1.iter().filter(|r| r.connector == "w-or").collect();
+    assert_eq!(or_runs.len(), 2, "w-or starts both GH issue #12 and Linear ENG-76");
+    assert!(or_runs.iter().any(|r| r.subject == Subject::LinearIssue { issue: "github:acme/app#12".into() }));
+    assert!(or_runs.iter().any(|r| r.subject == Subject::LinearIssue { issue: "i-76".into() }));
+
+    let pr_lin_runs: Vec<_> = runs1.iter().filter(|r| r.connector == "w-pr-lin").collect();
+    assert_eq!(pr_lin_runs.len(), 1, "Join(GithubPr, LinearLabel) correlates via branch ENG-77");
+    assert_eq!(pr_lin_runs[0].subject, Subject::LinearIssue { issue: "i-77".into() }, "Linear issue wins primary subject over GithubPr");
+    assert!(pr_lin_runs[0].args.last().unwrap().contains("acme/app#42"));
+    assert!(pr_lin_runs[0].args.last().unwrap().contains("ENG-77"));
+
+    assert_eq!(runs1.iter().filter(|r| r.connector == "w-pr-pr").count(), 0, "ChecksPassed awaits 2-poll green confirm");
+
+    // Poll 2: ChecksPassed confirms green on PR #42 and PR #43; ONLY PR #42 joins with its Approved arrival!
+    let (runs2, err2) = run_check(&connectors);
+    assert_eq!(err2, None);
+    let pr_pr_runs: Vec<_> = runs2.iter().filter(|r| r.connector == "w-pr-pr").collect();
+    assert_eq!(pr_pr_runs.len(), 1, "Join(Approved, ChecksPassed) fires once for PR #42 and ignores unapproved PR #43");
+    assert!(pr_pr_runs[0].args.last().unwrap().contains("acme/app#42"));
+
+    // Poll 3: nothing replays.
+    let (runs3, err3) = run_check(&connectors);
+    assert_eq!(err3, None);
+    assert!(runs3.is_empty(), "no multi-trigger GitHub workflow replays on poll 3");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn r4_github_pr_multi_trigger_enforces_pr_guards_and_defers_on_start_failure() {
+    let _api = slack::lock_api();
+    let _restore = RestoreApis;
+
+    struct FlakyAdmission {
+        fail: AtomicBool,
+    }
+    impl Admission for FlakyAdmission {
+        fn admit(&self, _event: Event) -> Pending<Result<Admitted, String>> {
+            let fail = self.fail.load(Ordering::SeqCst);
+            Box::pin(async move { if fail { Err("admission unavailable".into()) } else { Ok(Admitted::Go) } })
+        }
+        fn release(&self, _connector: String, _subject: Subject) -> Pending<()> {
+            Box::pin(async {})
+        }
+    }
+
+    let head_sha = Arc::new(Mutex::new("sha1".to_owned()));
+    let head_sha_srv = head_sha.clone();
+    let t_ev = stamp(recent(5));
+    let gh_addr = serve_mock_github(move |_, body| {
+        let sha = head_sha_srv.lock().unwrap().clone();
+        let q = body["query"].as_str().unwrap_or_default();
+        if q.contains("timelineItems(") {
+            json!({ "data": { "repository": { "issues": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [] } } } })
+        } else if q.contains("nodes(ids:") {
+            let check = json!({
+                "__typename": "CheckRun", "databaseId": 1, "name": "test",
+                "status": "COMPLETED", "conclusion": "FAILURE", "completedAt": t_ev,
+                "checkSuite": { "app": { "databaseId": 15368, "slug": "github-actions" }, "workflowRun": { "event": "pull_request", "workflow": { "name": "CI" } } }
+            });
+            json!({
+                "data": {
+                    "nodes": [{
+                        "id": "PR_10", "state": "OPEN", "number": 10, "headRefOid": sha,
+                        "commits": { "nodes": [{ "commit": { "oid": sha, "statusCheckRollup": { "contexts": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [check] } }, "checkSuites": { "nodes": [] } } }] }
+                    }]
+                }
+            })
+        } else {
+            json!({
+                "data": {
+                    "repository": {
+                        "pullRequests": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [{
+                                "id": "PR_10", "databaseId": 10001, "number": 10, "title": "Fix PR", "body": "Body",
+                                "url": "https://github.com/acme/app/pull/10", "author": { "login": "alice" },
+                                "isDraft": false, "headRefName": "fix/pr", "headRefOid": sha,
+                                "headRepository": { "nameWithOwner": "acme/app" }, "baseRefName": "main",
+                                "labels": { "nodes": [] }, "createdAt": t_ev, "updatedAt": t_ev, "mergedAt": null,
+                                "commits": { "nodes": [{ "commit": { "oid": sha, "statusCheckRollup": { "state": "FAILURE" } } }] }
+                            }]
+                        }
+                    }
+                }
+            })
+        }
+    });
+    let _gh_guard = github::TestApiGuard::set(gh_addr);
+
+    let graph = Graph {
+        nodes: vec![
+            node("t_pr", "CI Failed", NodeKind::Trigger {
+                watch: Watch::GithubPr { repo: "acme/app".into(), on: github::PrEvent::ChecksFailed, base: String::new(), label: String::new(), drafts: false, forks: false },
+            }),
+            node("t_iss", "GH Issue", NodeKind::Trigger { watch: Watch::GithubIssue { repo: "acme/app".into(), label: "bug".into() } }),
+            node("talk", "Talk", NodeKind::Talk { prompt: "Fix {{trigger.identifier}}".into() }),
+        ],
+        edges: vec![edge("t_pr", "out", "talk"), edge("t_iss", "out", "talk")],
+    };
+    let dir = temp_dir("r4-gh-pr-guards-defer");
+    let connectors = setup_connectors(dir.clone(), vec![build_connector("w-pr", graph, ago(30))], "r4prg");
+    connectors.storage.write_key(GITHUB_KEY, "ghp_guard_test").unwrap();
+    let adm = Arc::new(FlakyAdmission { fail: AtomicBool::new(true) });
+    connectors.set_admission(adm.clone());
+
+    let key1 = "github-pr:acme/app#10:ci-fail:sha1";
+    // 1) Admission fails on start_graph -> unclaims seen key and persists key1 in deferred_github_keys!
+    let (runs1, err1) = run_check(&connectors);
+    assert!(runs1.is_empty());
+    assert!(err1.as_deref().is_some_and(|e| e.contains("admission unavailable")));
+    {
+        let store = connectors.store.lock().unwrap();
+        assert!(store.connectors[0].pending_starts.is_empty(), "failed direct PR start moved to deferred_github_keys");
+        assert!(!store.connectors[0].handled.iter().any(|k| k.ends_with(key1)), "failed direct PR start unclaimed seen key");
+        assert!(store.deferred_github_keys.get("w-pr").is_some_and(|s| s.contains(key1)), "failed direct PR start persisted in deferred_github_keys");
+    }
+
+    // 2) Admission recovers -> deferred key1 retries and starts cleanly!
+    adm.fail.store(false, Ordering::SeqCst);
+    let (runs2, err2) = run_check(&connectors);
+    assert_eq!(err2, None);
+    assert_eq!(runs2.len(), 1, "deferred PR event retries and starts once admission recovers");
+    assert!(!connectors.store.lock().unwrap().deferred_github_keys.get("w-pr").is_some_and(|s| s.contains(key1)));
+
+    // 3) New failing SHA (sha2) while Run 1 on PR #10 is still live -> blocked by PR live-run/cooldown guard!
+    *head_sha.lock().unwrap() = "sha2".into();
+    let (runs3, err3) = run_check(&connectors);
+    assert_eq!(err3, None);
+    assert!(runs3.is_empty(), "live run / cooldown guard blocks sha2 on same PR #10");
+
+    // 4) Run 1 finishes, but 24h PR cap is already reached -> sha2 stays blocked!
+    for r in connectors.runs.lock().unwrap().iter_mut() {
+        r.status = Status::Done;
+    }
+    let pr_key = pr_guard_key("acme/app", 10);
+    {
+        let mut g = connectors.guards.lock().unwrap();
+        g.last_start.clear();
+        let now = Utc::now();
+        for h in 1..=PR_CAP {
+            g.starts.entry(format!("w-pr\n{pr_key}")).or_default().push(now - chrono::Duration::hours(h as i64));
+        }
+    }
+    let (runs4, err4) = run_check(&connectors);
+    assert_eq!(err4, None);
+    assert!(runs4.is_empty(), "24h PR cap blocks sha2 on multi-trigger PR workflow");
+
+    // 5) Once cap clears, sha2 starts!
+    connectors.guards.lock().unwrap().starts.clear();
+    let (runs5, err5) = run_check(&connectors);
+    assert_eq!(err5, None);
+    assert_eq!(runs5.len(), 1, "sha2 starts once PR guards clear");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn r4_save_connector_validates_and_resets_multi_trigger_github_triggers() {
+    let dir = temp_dir("r4-gh-multi-save");
+    let make_graph = |base: &str| Graph {
+        nodes: vec![
+            node("t_lin", "Lin", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+            node("t_pr", "PR", NodeKind::Trigger {
+                watch: Watch::GithubPr { repo: "acme/app".into(), on: github::PrEvent::Opened, base: base.into(), label: String::new(), drafts: false, forks: false },
+            }),
+            node("talk", "Talk", NodeKind::Talk { prompt: String::new() }),
+        ],
+        edges: vec![edge("t_lin", "out", "talk"), edge("t_pr", "out", "talk")],
+    };
+    let connectors = setup_connectors(dir.clone(), vec![], "r4ghsave");
+    // Without GITHUB_KEY, saving an enabled multi-trigger workflow with a GitHub trigger fails.
+    let err = connectors.save_connector(build_connector("w-gh", make_graph("main"), ago(30))).err().unwrap();
+    assert_eq!(err, GITHUB_NOT_CONNECTED);
+
+    // With GITHUB_KEY connected, save succeeds; changing base branch resets t_pr watermark & clears deferred_github_keys.
+    connectors.storage.write_key(GITHUB_KEY, "ghp_save_test").unwrap();
+    let mut saved = connectors.save_connector(build_connector("w-gh", make_graph("main"), ago(30))).unwrap();
+    let old = "2025-01-01T00:00:00+00:00";
+    {
+        let mut store = connectors.store.lock().unwrap();
+        let c = store.connectors.iter_mut().find(|c| c.id == saved.id).unwrap();
+        c.trigger_since.insert("t_lin".into(), old.into());
+        c.trigger_since.insert("t_pr".into(), old.into());
+        store.deferred_github_keys.entry(saved.id.clone()).or_default().insert("github-pr:acme/app#1:open".into());
+    }
+    saved.graph = Some(make_graph("release"));
+    let updated = connectors.save_connector(saved).unwrap();
+    assert_ne!(updated.trigger_since.get("t_pr").map(String::as_str), Some(old), "changing PR base resets t_pr watermark");
+    assert_eq!(updated.trigger_since.get("t_lin").map(String::as_str), Some(old), "sibling Linear trigger keeps watermark");
+    assert!(!connectors.store.lock().unwrap().deferred_github_keys.contains_key(&updated.id), "resetting PR trigger clears deferred_github_keys");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
