@@ -58,7 +58,7 @@ pub struct Spot {
 
 impl Spot {
     /// None for a window in full screen, whose place and size are the screen's.
-    pub fn of(window: &tauri::WebviewWindow) -> Option<Spot> {
+    pub fn of(window: &tauri::Window) -> Option<Spot> {
         if window.is_fullscreen().ok()? {
             return None;
         }

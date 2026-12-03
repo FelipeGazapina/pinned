@@ -83,9 +83,10 @@ fn fate(app: &AppHandle, moment: Moment) -> Fate {
     background::fate(moment, mode, on, app.state::<account::Account>().is_signed_in())
 }
 
-/// Closes the main window as its close button does.
+/// Closes the main window as its close button does. Every lookup here asks for the window and not
+/// the webview window, which tauri says is gone while a browser page is open in it.
 fn close_main(app: &AppHandle) {
-    let Some(window) = app.get_webview_window("main") else { return };
+    let Some(window) = app.get_window("main") else { return };
     // tao calls the window out of full screen as soon as it starts to leave.
     let full_screen = app.state::<Panel>().closing.load(Ordering::SeqCst) || window.is_fullscreen().unwrap_or(false);
     settle(app, Moment::Closed { full_screen });
@@ -93,7 +94,7 @@ fn close_main(app: &AppHandle) {
 
 /// Puts the main window out of sight and keeps its page, so the same screen comes back.
 fn hide_main(app: &AppHandle) {
-    let Some(window) = app.get_webview_window("main") else { return };
+    let Some(window) = app.get_window("main") else { return };
     app.state::<Arc<dictation::Dictation>>().end();
     let _ = window.hide();
 }
@@ -103,7 +104,7 @@ fn hide_main(app: &AppHandle) {
 /// other apps is never lost.
 fn open_main(app: &AppHandle) -> tauri::Result<()> {
     app.state::<Panel>().closing.store(false, Ordering::SeqCst);
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = app.get_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
@@ -143,7 +144,7 @@ fn floats(app: &AppHandle) -> bool {
 /// Retires a main window that was not born the way Always on top asks for now. Its label is taken
 /// until it is gone, so `run` makes the new one when the system says so.
 fn replace_main(app: &AppHandle) {
-    let Some(window) = app.get_webview_window("main") else { return };
+    let Some(window) = app.get_window("main") else { return };
     let panel = app.state::<Panel>();
     if *panel.mode.lock().unwrap() == app.state::<AlwaysOnTop>().mode() {
         return;
@@ -155,7 +156,7 @@ fn replace_main(app: &AppHandle) {
 /// Destroys the main window and everything that lives only for it, so its webview's memory goes:
 /// the dictation mic, the tabs' output and transcript watches sent to it, and the browser pages.
 fn retire_main(app: &AppHandle) {
-    let Some(window) = app.get_webview_window("main") else { return };
+    let Some(window) = app.get_window("main") else { return };
     app.state::<Arc<dictation::Dictation>>().end();
     let machine = app.state::<Arc<Machine>>();
     for tab in machine.tabs() {
@@ -889,7 +890,7 @@ fn leave_full_screen(app: &AppHandle) {
         };
         std::mem::forget(observer);
     });
-    let Some(window) = app.get_webview_window("main") else { return };
+    let Some(window) = app.get_window("main") else { return };
     app.state::<Panel>().closing.store(true, Ordering::SeqCst);
     let _ = window.set_fullscreen(false);
 }
@@ -897,7 +898,7 @@ fn leave_full_screen(app: &AppHandle) {
 /// Only macOS animates a window out of full screen, so here it closes at once.
 #[cfg(not(target_os = "macos"))]
 fn leave_full_screen(app: &AppHandle) {
-    let Some(window) = app.get_webview_window("main") else { return };
+    let Some(window) = app.get_window("main") else { return };
     let _ = window.set_fullscreen(false);
     settle(app, Moment::Closed { full_screen: false });
 }
