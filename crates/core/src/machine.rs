@@ -860,6 +860,9 @@ struct Tab {
     claude_session: Option<String>,
     /// The session a fresh start left, whose plans go to the next session a hook reports.
     left_session: Option<String>,
+    /// The conversation the tab left for one on another provider. A conversation of one provider never
+    /// runs on the other, so an event that names it is late. Not saved: a restart ends the old process too.
+    left_behind: Option<String>,
     /// `claude_session`'s transcript as read so far, which starts over whenever the session changes.
     tally: Tally,
     /// Held through each read of the transcript into `tally`, so a slower read never writes an
@@ -3114,6 +3117,7 @@ impl Machine {
                     std::mem::replace(&mut t.permission_mode, mode),
                     (t.title.take(), t.message.take(), t.question.take(), t.ask_detail.take(), t.status.take(), t.stopped.take(), t.stopped_on_error.take()),
                     (t.resume_at.take(), std::mem::take(&mut t.held_at_limit), std::mem::take(&mut t.interrupted), t.cut_by_sleep.take(), std::mem::take(&mut t.api_error), t.background_wait.take(), std::mem::take(&mut t.asleep)),
+                    std::mem::replace(&mut t.left_behind, t.claude_session.clone()),
                 );
                 t.launch.clear();
                 return Ok(Some(left));
@@ -3134,7 +3138,7 @@ impl Machine {
         self.relaunch(tab, cols, rows).inspect_err(|_| {
             // The old conversation stays the tab's, and its next start resumes it.
             let _ = self.tab(tab, |t| {
-                (t.account, t.model, t.claude_session, t.left_session, t.permission_mode, (t.title, t.message, t.question, t.ask_detail, t.status, t.stopped, t.stopped_on_error), (t.resume_at, t.held_at_limit, t.interrupted, t.cut_by_sleep, t.api_error, t.background_wait, t.asleep)) = left;
+                (t.account, t.model, t.claude_session, t.left_session, t.permission_mode, (t.title, t.message, t.question, t.ask_detail, t.status, t.stopped, t.stopped_on_error), (t.resume_at, t.held_at_limit, t.interrupted, t.cut_by_sleep, t.api_error, t.background_wait, t.asleep), t.left_behind) = left;
                 t.reopen(None);
             });
             self.save_sessions();
@@ -7598,7 +7602,16 @@ impl Machine {
         Ok(id)
     }
 
+    /// True when `event` is a late hook of the conversation its tab left for another provider.
+    fn is_stale_event(&self, event: &AgentEvent) -> bool {
+        let (Some(tab), Some(session)) = (event.tab.as_deref(), event.session.as_deref()) else { return false };
+        self.tab(tab, |t| t.left_behind.as_deref() == Some(session)).unwrap_or(false)
+    }
+
     fn record_event(&self, event: AgentEvent) {
+        if self.is_stale_event(&event) {
+            return;
+        }
         if let Some(tab) = &event.tab {
             let new_session = event.session.as_ref().is_some_and(|s| self.record_session(tab, s.clone(), event.cwd.as_deref()));
             let (before, role, waiting) = self.tab(tab, |t| (t.status, role_of(&t.env), t.background_wait.is_some())).unwrap_or_default();
@@ -7685,6 +7698,7 @@ impl Machine {
             bypass,
             claude_session,
             left_session: None,
+            left_behind: None,
             tally: Tally::default(),
             tally_read: Arc::default(),
             last_found_transcript: None,
@@ -7818,6 +7832,9 @@ impl Machine {
     /// Claims the notices the hook adds to the session's context. They stay queued until
     /// `handed` learns whether the hook read them.
     fn take_notices(&self, event: &AgentEvent) -> (String, Option<Taken>) {
+        if self.is_stale_event(event) {
+            return Default::default();
+        }
         let Some(tab) = event.tab.as_deref() else { return Default::default() };
         let wants = event.status == AgentStatus::Done || (event.status == AgentStatus::Working && event.prompt.is_some());
         if !wants {
@@ -12262,8 +12279,8 @@ pub(crate) mod tests {
     /// A machine with the project `app` on the Antigravity account `google`, which is signed in and
     /// was offered two models; the built-in account is signed out. The Claude Code account `work` is
     /// signed in, and its sessions write their home and arguments to `claude.<tab>` and what they are
-    /// typed to `claude.typed.<tab>`. Returns the
-    /// machine, its folder and the pinned its sessions run through.
+    /// typed to `claude.typed.<tab>`.
+    /// Returns the machine, its folder and the pinned its sessions run through.
     #[cfg(unix)]
     fn antigravity_machine(name: &str) -> (Arc<Machine>, PathBuf, PathBuf) {
         let dir = temp(name);
@@ -12398,6 +12415,79 @@ pub(crate) mod tests {
         assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.claude_session.clone())).unwrap(), ("work".into(), None));
         assert_eq!(std::fs::read_to_string(&gone).unwrap(), "{\"sessionId\":\"g1\"}\n");
         assert!(old.is_file());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_late_event_of_the_conversation_a_tab_left_for_another_provider_changes_nothing() {
+        let (m, dir, pinned) = antigravity_machine("provider-late-event");
+        let (claude, work, google) = (dir.join("claude"), dir.join("config/accounts/work"), dir.join("config/accounts/google"));
+        let tab = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), vec![], vec![], false, None);
+        m.start_claude(&tab, 80, 24).unwrap();
+        started(&claude, &tab);
+        hold_conversation(&m, &tab, &work, "c1");
+        let state = || m.tab(&tab, |t| (t.claude_session.clone(), t.status, t.message.clone())).unwrap();
+
+        switch_model(&m, &tab, "gemini-3.1-pro", "google", true).unwrap();
+        started(&pinned, &tab);
+        m.record_event(AgentEvent { session: Some("c1".into()), ..hook(&tab, AgentStatus::Done) });
+        assert_eq!(state(), (None, None, None), "a late Done of the old conversation, before the new one has an id");
+
+        hold_conversation(&m, &tab, &google, "g1");
+        m.record_event(AgentEvent { session: Some("g1".into()), ..hook(&tab, AgentStatus::Working) });
+        m.record_event(AgentEvent { session: Some("c1".into()), ..hook(&tab, AgentStatus::Done) });
+        assert_eq!(state(), (Some("g1".into()), Some(AgentStatus::Working), None), "a late Done of the old conversation, once the new one runs");
+
+        m.record_event(AgentEvent { session: Some("g1".into()), ..hook(&tab, AgentStatus::Done) });
+        assert_eq!(state(), (Some("g1".into()), Some(AgentStatus::Done), None), "the new conversation's own Done");
+        m.record_event(AgentEvent { session: Some("g2".into()), ..hook(&tab, AgentStatus::Done) });
+        assert_eq!(state(), (Some("g2".into()), Some(AgentStatus::Done), None), "a /clear inside the new process is taken over");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_late_event_of_the_conversation_a_tab_left_last_is_ignored_after_a_switch_there_and_back() {
+        let (m, dir, pinned) = antigravity_machine("provider-late-back");
+        let (claude, work, google) = (dir.join("claude"), dir.join("config/accounts/work"), dir.join("config/accounts/google"));
+        let tab = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), vec![], vec![], false, None);
+        m.start_claude(&tab, 80, 24).unwrap();
+        started(&claude, &tab);
+        hold_conversation(&m, &tab, &work, "c1");
+        switch_model(&m, &tab, "gemini-3.1-pro", "google", true).unwrap();
+        started(&pinned, &tab);
+        hold_conversation(&m, &tab, &google, "g1");
+        switch_model(&m, &tab, "claude-opus-5-5", "work", true).unwrap();
+        started(&claude, &tab);
+        m.record_event(AgentEvent { session: Some("w1".into()), ..hook(&tab, AgentStatus::Done) });
+        let state = || m.tab(&tab, |t| (t.claude_session.clone(), t.status)).unwrap();
+        assert_eq!(state(), (Some("w1".into()), Some(AgentStatus::Done)));
+
+        m.record_event(AgentEvent { session: Some("g1".into()), ..hook(&tab, AgentStatus::Working) });
+        assert_eq!(state(), (Some("w1".into()), Some(AgentStatus::Done)), "a late Working of the conversation left last");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn another_provider_switch_that_cannot_start_gives_the_old_conversations_events_back() {
+        let (m, dir, pinned) = antigravity_machine("provider-late-failed");
+        let (claude, away) = (dir.join("claude"), dir.join("claude.away"));
+        let tab = m.add_tab(dir.join("app"), m.accounts.get("google").unwrap(), vec![], vec![], false, None);
+        m.tab(&tab, |t| t.model = Some("gemini-3.1-pro".into())).unwrap();
+        m.start_claude(&tab, 80, 24).unwrap();
+        started(&pinned, &tab);
+        hold_conversation(&m, &tab, &dir.join("config/accounts/google"), "g1");
+        let script = std::fs::read_to_string(&claude).unwrap();
+        // Signed in when asked, and gone by the time the session would start.
+        std::fs::write(&claude, format!("#!/bin/sh\nmv \"$0\" '{}'\necho '{{\"loggedIn\":true,\"email\":\"ana@acme.dev\"}}'\n", away.display())).unwrap();
+
+        assert!(switch_model(&m, &tab, "claude-opus-5-5", "work", true).is_err());
+        assert!(away.exists(), "the sign-in was asked");
+        std::fs::write(&claude, script).unwrap();
+        m.record_event(AgentEvent { session: Some("g1".into()), ..hook(&tab, AgentStatus::Done) });
+        assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.claude_session.clone(), t.status)).unwrap(), ("google".into(), Some("g1".into()), Some(AgentStatus::Done)), "the tab still holds the old conversation");
         let _ = std::fs::remove_dir_all(dir);
     }
 
