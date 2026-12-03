@@ -278,8 +278,8 @@ test("a workflow saved with the apps option off stores no apps field, in its tri
   });
   context.__setSettings({ linear: null, slack: SUPPORT, slack_bots: [SUPPORT], connectors: [alerts()], checked: null });
   context.__actions["edit-connector"]({ closest: () => ({ dataset: { index: "0" } }) });
-  fire("input", { dataset: { bind: "trigger.apps" }, type: "checkbox", checked: true });
-  fire("input", { dataset: { bind: "trigger.apps" }, type: "checkbox", checked: false });
+  fire("input", { dataset: { bind: "graph.nodes.0.watch.apps" }, type: "checkbox", checked: true });
+  fire("input", { dataset: { bind: "graph.nodes.0.watch.apps" }, type: "checkbox", checked: false });
   await context.__actions["save-connector"]();
   const sent = saved.at(-1);
   assert.ok(!("apps" in sent.trigger), JSON.stringify(sent.trigger));

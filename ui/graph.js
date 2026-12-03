@@ -148,6 +148,7 @@ const LINEAR_WATCH_KINDS = new Set(["linear-label", "linear-status", "linear-ass
 const SLACK_WATCH_KINDS = new Set(["slack-mention", "slack-message", "called"]);
 const NON_COMBINABLE_WATCH_KINDS = new Set(["called", "manual"]);
 const NON_JOINABLE_WATCH_KINDS = new Set(["called", "manual", "schedule"]);
+const NEEDS_THREAD = new Set(["reply", "page", "file-issue", "take-issue"]);
 const NEEDS_THREAD_OR_ISSUE = new Set(["reply", "page", "file-issue", "take-issue", "move-column", "stage-picked"]);
 
 function uniqueName(used, base) {
@@ -410,8 +411,8 @@ export function isAllLinearJoin(graph, joinId) {
 
 export function orTargets(graph, triggerId) {
   const edges = graph?.edges ?? [];
-  const direct = [];
-  const directSeen = new Set();
+  const targets = [];
+  const seen = new Set();
   const joins = [];
   const joinSeen = new Set();
   for (const e of edges) {
@@ -423,24 +424,21 @@ export function orTargets(graph, triggerId) {
         joinSeen.add(target.id);
         joins.push(target.id);
       }
-    } else if (!directSeen.has(target.id)) {
-      directSeen.add(target.id);
-      direct.push(target.id);
+    } else if (!seen.has(target.id)) {
+      seen.add(target.id);
+      targets.push(target.id);
     }
   }
-  if (direct.length) return direct;
-  const through = [];
-  const throughSeen = new Set();
   for (const joinId of joins) {
     for (const e of edges) {
       if (e.from !== joinId) continue;
       const target = nodeById(graph, e.to);
-      if (!target || nodeKind(target) === "join" || throughSeen.has(target.id)) continue;
-      throughSeen.add(target.id);
-      through.push(target.id);
+      if (!target || nodeKind(target) === "join" || seen.has(target.id)) continue;
+      seen.add(target.id);
+      targets.push(target.id);
     }
   }
-  return through;
+  return targets;
 }
 
 export function addTrigger(graph, watch, options = {}) {
@@ -485,19 +483,37 @@ export function addTrigger(graph, watch, options = {}) {
     const withNode = nodeById(graph, options.withTriggerId);
     if (!withNode) throw new Error("withTriggerId not found");
 
-    const existingJoinEdge = graph.edges.find((e) => {
-      if (e.from !== options.withTriggerId) return false;
+    const existingJoins = [];
+    const existingJoinSet = new Set();
+    const directOutgoing = [];
+    for (const e of graph.edges) {
+      if (e.from !== options.withTriggerId) continue;
       const target = nodeById(graph, e.to);
-      return target && nodeKind(target) === "join";
-    });
-    if (existingJoinEdge) {
+      if (target && nodeKind(target) === "join") {
+        if (!existingJoinSet.has(target.id)) {
+          existingJoinSet.add(target.id);
+          existingJoins.push(target.id);
+        }
+      } else {
+        directOutgoing.push(e);
+      }
+    }
+
+    if (existingJoins.length && !directOutgoing.length) {
+      const edges = graph.edges.slice();
+      const seen = new Set(edges.map(edgeKey));
+      for (const jId of existingJoins) {
+        const edge = { from: trigger.id, port: OUT, to: jId };
+        const key = edgeKey(edge);
+        if (!seen.has(key)) {
+          seen.add(key);
+          edges.push(edge);
+        }
+      }
       return {
-        graph: {
-          nodes: [...graph.nodes, trigger],
-          edges: [...graph.edges, { from: trigger.id, port: OUT, to: existingJoinEdge.to }],
-        },
+        graph: { nodes: [...graph.nodes, trigger], edges },
         triggerId: trigger.id,
-        joinId: existingJoinEdge.to,
+        joinId: existingJoins[0],
       };
     }
 
@@ -508,11 +524,23 @@ export function addTrigger(graph, watch, options = {}) {
     const preferY = Math.round((withNode.position[1] + trigger.position[1]) / 2);
     join.position = [joinX, clearY(withAll, { ...join, position: [joinX, preferY] })];
 
-    const outgoing = graph.edges.filter((e) => e.from === options.withTriggerId);
-    const edges = graph.edges.filter((e) => e.from !== options.withTriggerId);
-    edges.push({ from: options.withTriggerId, port: OUT, to: join.id }, { from: trigger.id, port: OUT, to: join.id });
-    for (const e of outgoing) {
-      edges.push({ from: join.id, port: OUT, to: e.to });
+    const directSet = new Set(directOutgoing);
+    const edges = graph.edges.filter((e) => !directSet.has(e));
+    const seen = new Set(edges.map(edgeKey));
+    const pushEdge = (edge) => {
+      const key = edgeKey(edge);
+      if (!seen.has(key)) {
+        seen.add(key);
+        edges.push(edge);
+      }
+    };
+    for (const jId of existingJoins) {
+      pushEdge({ from: trigger.id, port: OUT, to: jId });
+    }
+    pushEdge({ from: options.withTriggerId, port: OUT, to: join.id });
+    pushEdge({ from: trigger.id, port: OUT, to: join.id });
+    for (const e of directOutgoing) {
+      pushEdge({ from: join.id, port: OUT, to: e.to });
     }
 
     return {
@@ -581,6 +609,9 @@ function checkCapabilities(graph) {
       if (type === "join" || type === "trigger") continue;
       if (!thread && !issue && NEEDS_THREAD_OR_ISSUE.has(type)) {
         return `“${node.name}” needs a Slack thread or a Linear issue, which an observability trigger does not give it.`;
+      }
+      if (!thread && NEEDS_THREAD.has(type)) {
+        return `“${node.name}” needs a Slack thread on every path into it.`;
       }
       const nextIssue = issue || type === "file-issue" || type === "take-issue";
       for (const e of graph.edges) {
@@ -771,6 +802,7 @@ export function nodeCapabilities(graph, nodeId) {
   let anyThread = false;
   let anyIssue = false;
   let lacksSubject = false;
+  let lacksThread = false;
   for (const [root, hasThread, hasIssue] of roots) {
     const visited = new Set();
     const stack = (graph?.edges ?? []).filter((e) => e.from === root).map((e) => [e.to, hasThread, hasIssue]);
@@ -784,6 +816,7 @@ export function nodeCapabilities(graph, nodeId) {
         if (thread) anyThread = true;
         if (issue) anyIssue = true;
         if (!thread && !issue) lacksSubject = true;
+        if (!thread) lacksThread = true;
         continue;
       }
       const node = nodeById(graph, id);
@@ -801,8 +834,9 @@ export function nodeCapabilities(graph, nodeId) {
     anyThread = anyManual || triggers.some((t) => watchProvidesThread(t.watch));
     anyIssue = anyManual || triggers.some((t) => watchProvidesIssue(t.watch));
     lacksSubject = triggers.length > 0 && !anyThread && !anyIssue;
+    lacksThread = triggers.length > 0 && !anyThread;
   }
-  return { hasThread: anyThread, hasIssue: anyIssue, lacksSubject };
+  return { hasThread: anyThread, hasIssue: anyIssue, lacksSubject, lacksThread };
 }
 
 export const PICKER_TYPES = ["join", "classify", "switch", "session", "reply", "file-issue", "take-issue", "move-column", "proof", "convex-data", "bunny-storage", "page", "call", "stop"];

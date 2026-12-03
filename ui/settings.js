@@ -1618,13 +1618,6 @@ function syncTriggerFromWatch(c, watch) {
   else c.trigger = next;
 }
 
-function syncWatchFromTrigger(c) {
-  const node = c.graph?.nodes?.find((n) => graphNodeKind(n) === "trigger");
-  const watch = graphApi()?.watchOf?.(c.trigger);
-  if (!node || !watch) return;
-  node.watch = watch;
-}
-
 const OLDER_HUB = "This workflow comes from an older hub; update the hub.";
 
 /** What each node does, in its own words on the canvas picker and at the top of its panel. */
@@ -1660,8 +1653,9 @@ function graphNodeSummary(node, c) {
     const api = graphApi();
     const inputs = api?.joinInputs?.(c.graph, node.id) ?? [];
     if (inputs.length < 2) return "Connect 2+ triggers";
-    if (api?.isAllLinearJoin?.(c.graph, node.id)) return "All match (same issue)";
-    const mode = (node.matchBy?.kind ?? "auto") === "any-in-window" ? "any" : "auto";
+    const matchBy = node.matchBy?.kind ?? "auto";
+    if (api?.isAllLinearJoin?.(c.graph, node.id) && matchBy === "auto") return "All match (same issue)";
+    const mode = matchBy === "any-in-window" ? "any" : "auto";
     const mins = node.windowMinutes ?? 60;
     return `All match · ${mode} · ${mins}m`;
   }
@@ -1706,13 +1700,16 @@ function graphNodeSummary(node, c) {
   return node.name ?? "";
 }
 
-/** Whether the draft's graph (or a specific node's upstream triggers/joins) provides a Slack subject. */
+/** Whether every path into `node` (or the workflow's triggers) provides a Slack thread. */
 function slackRun(c, node) {
   const api = graphApi();
-  if (node && c?.graph && api?.nodeCapabilities) return api.nodeCapabilities(c.graph, node.id).hasThread;
-  return connectorWatches(c).some((w) => !LINEAR_TRIGGER.has(w?.kind) && w?.kind !== "observability");
+  if (node && c?.graph && api?.nodeCapabilities) {
+    const caps = api.nodeCapabilities(c.graph, node.id);
+    return caps.hasThread && !caps.lacksThread;
+  }
+  const watches = connectorWatches(c);
+  return watches.length > 0 && watches.every((w) => !LINEAR_TRIGGER.has(w?.kind) && w?.kind !== "observability");
 }
-const runKind = (c) => c.graph?.nodes?.find((n) => graphNodeKind(n) === "trigger")?.watch?.kind ?? c.trigger?.kind ?? "called";
 /** What a step that acts on the run's thread or issue says under an unjoined observability trigger. */
 function noSubject(c, node) {
   const api = graphApi();
@@ -1761,10 +1758,10 @@ function graphNodeIssues(node, c) {
   }
   if (type === "talk") return [];
   if (type === "session") return sessionNodeIssues(node, c);
-  if (type === "page") return [noSubject(c, node), !node.group?.trim() && "Name the Slack user group to page."].filter(Boolean);
-  if (type === "reply") return [noSubject(c, node) || (!slackRun(c, node) && "A reply step needs a Slack trigger."), !(node.text ?? "").trim() && "Write the reply text."].filter(Boolean);
-  if (type === "file-issue") return [noSubject(c, node) || (!slackRun(c, node) && "A file-issue step needs a Slack trigger."), !(node.team ?? "").trim() && "Name the Linear team.", !(node.title ?? "").trim() && "Name the issue title."].filter(Boolean);
-  if (type === "take-issue") return [noSubject(c, node) || (!slackRun(c, node) && "A take-issue step needs a Slack trigger.")].filter(Boolean);
+  if (type === "page") return [noSubject(c, node) || (!slackRun(c, node) && "A page step needs a Slack thread on every path into it."), !node.group?.trim() && "Name the Slack user group to page."].filter(Boolean);
+  if (type === "reply") return [noSubject(c, node) || (!slackRun(c, node) && "A reply step needs a Slack thread on every path into it."), !(node.text ?? "").trim() && "Write the reply text."].filter(Boolean);
+  if (type === "file-issue") return [noSubject(c, node) || (!slackRun(c, node) && "A file-issue step needs a Slack thread on every path into it."), !(node.team ?? "").trim() && "Name the Linear team.", !(node.title ?? "").trim() && "Name the issue title."].filter(Boolean);
+  if (type === "take-issue") return [noSubject(c, node) || (!slackRun(c, node) && "A take-issue step needs a Slack thread on every path into it.")].filter(Boolean);
   if (type === "move-column") return [noSubject(c, node), !(node.column ?? "").trim() && "Name the column."].filter(Boolean);
   if (type === "stage-picked") return [noSubject(c, node)].filter(Boolean);
   if (type === "proof") return [];
@@ -2076,6 +2073,8 @@ function joinFields(node, c) {
   const base = `graph.nodes.${i}`;
   const inputs = api?.joinInputs?.(c.graph, node.id) ?? [];
   const allLinear = api?.isAllLinearJoin?.(c.graph, node.id) ?? false;
+  const matchBy = node.matchBy?.kind ?? "auto";
+  const autoLabel = allLinear ? "Same Linear issue" : "Same Linear issue key (when Linear is included)";
   const list = inputs.length
     ? `<ul class="join-trigger-list">${inputs
         .map(
@@ -2085,10 +2084,11 @@ function joinFields(node, c) {
         .join("")}</ul>`
     : `<p class="hint">Connect at least two triggers into this join.</p>`;
   const picking = view.triggerPick?.mode === "join" && view.triggerPick?.nodeId === node.id;
-  const matching = allLinear
-    ? `<p class="hint">All triggers are from Linear. Runs when one issue matches every trigger.</p>`
-    : `<label>Match by ${select(`${base}.matchBy.kind`, ["auto", "any-in-window"], (k) => (k === "any-in-window" ? "Any arrival within window" : "Same Linear issue key (when Linear is included)"), node.matchBy?.kind ?? "auto")}</label>
-      <label>Window (minutes) ${input(`${base}.windowMinutes`, node.windowMinutes ?? 60, 'type="number" min="1" max="10080" step="1"')}</label>
+  const matchSelect = `<label>Match by ${select(`${base}.matchBy.kind`, ["auto", "any-in-window"], (k) => (k === "any-in-window" ? "Any arrival within window" : autoLabel), matchBy)}</label>`;
+  const windowHtml =
+    allLinear && matchBy === "auto"
+      ? `<p class="hint">Runs when one Linear issue matches every trigger.</p>`
+      : `<label>Window (minutes) ${input(`${base}.windowMinutes`, node.windowMinutes ?? 60, 'type="number" min="1" max="10080" step="1"')}</label>
       <p class="hint">How long the join waits for every connected trigger to arrive (1 to 10080 minutes).</p>`;
   return `<div class="join-inputs">
       <h2 class="looks-title">Connected triggers (${inputs.length})</h2>
@@ -2096,7 +2096,8 @@ function joinFields(node, c) {
       <div class="actions start"><button type="button" class="secondary" data-action="add-trigger-to-join" data-node="${esc(node.id)}">+ Add trigger to join</button></div>
       ${picking ? triggerAddPickerHtml() : ""}
     </div>
-    ${matching}`;
+    ${matchSelect}
+    ${windowHtml}`;
 }
 
 function sessionFields(c) {
@@ -2517,8 +2518,6 @@ function resolveAssignee(prev, value) {
 
 /** Fields that change which steps the flow has, so the draft is reshaped and the editor redrawn. */
 const RESHAPES = {
-  "trigger.kind": (c, kind) => ({ ...c, trigger: TRIGGERS[kind].trigger(c.trigger) }),
-  "trigger.to.kind": (c, value) => ({ ...c, trigger: { ...c.trigger, to: resolveAssignee(c.trigger.to, value) } }),
   fix: (c, fix) => ({ ...c, fix }),
   machine: (c, machine) => ({ ...c, machine: machine === BOX ? { kind: BOX, size: "medium" } : machine }),
 };
@@ -2528,51 +2527,41 @@ const NODE_WATCH_TO_KIND_RE = /^graph\.nodes\.(\d+)\.watch\.to\.kind$/;
 
 function reshapeFor(path) {
   if (!path) return null;
-  if (path in RESHAPES) return { fn: RESHAPES[path], syncFromTrigger: true };
+  if (path in RESHAPES) return RESHAPES[path];
   const kindMatch = NODE_WATCH_KIND_RE.exec(path);
   if (kindMatch) {
     const idx = Number(kindMatch[1]);
-    return {
-      fn: (c, kind) => {
-        const node = c.graph?.nodes?.[idx];
-        if (!node) return c;
-        const fresh = TRIGGERS[kind].trigger(node.watch);
-        node.watch = graphApi()?.watchOf?.(fresh) ?? fresh;
-        syncLegacyFromGraph(c);
-        return c;
-      },
-      syncFromTrigger: false,
-      keepOpen: true,
+    return (c, kind) => {
+      const node = c.graph?.nodes?.[idx];
+      if (!node) return c;
+      const fresh = TRIGGERS[kind].trigger(node.watch);
+      node.watch = graphApi()?.watchOf?.(fresh) ?? fresh;
+      syncLegacyFromGraph(c);
+      return c;
     };
   }
   const toMatch = NODE_WATCH_TO_KIND_RE.exec(path);
   if (toMatch) {
     const idx = Number(toMatch[1]);
-    return {
-      fn: (c, value) => {
-        const node = c.graph?.nodes?.[idx];
-        if (!node?.watch) return c;
-        node.watch = { ...node.watch, to: resolveAssignee(node.watch.to, value) };
-        syncLegacyFromGraph(c);
-        return c;
-      },
-      syncFromTrigger: false,
-      keepOpen: true,
+    return (c, value) => {
+      const node = c.graph?.nodes?.[idx];
+      if (!node?.watch) return c;
+      node.watch = { ...node.watch, to: resolveAssignee(node.watch.to, value) };
+      syncLegacyFromGraph(c);
+      return c;
     };
   }
   return null;
 }
 
 /** Applies `change` to the draft, swapping in the new defaults where the old ones were untouched. */
-function reshape(change, { syncFromTrigger = true, keepOpen = false } = {}) {
+function reshape(change) {
   const before = view.draft;
   const after = change(clone(before));
   const beforeName = TRIGGERS[before.trigger?.kind]?.name;
   const afterName = TRIGGERS[after.trigger?.kind]?.name;
   if (beforeName && afterName && before.name === beforeName) after.name = afterName;
   if (before.instructions.trim() === defaultText(before).trim()) after.instructions = defaultText(after);
-  if (!keepOpen && before.trigger.kind !== after.trigger.kind) view.open = after.graph?.nodes?.find((n) => graphNodeKind(n) === "trigger")?.id ?? view.open;
-  if (syncFromTrigger && after.graph) syncWatchFromTrigger(after);
   view.draft = after;
   if (JSON.stringify(before.machine) !== JSON.stringify(after.machine)) {
     loadFolders(after);
@@ -3304,7 +3293,10 @@ settingsPage.addEventListener("input", (e) => {
       }
     }
   }
-  if (path.startsWith("trigger.")) syncWatchFromTrigger(view.draft);
+  if (path.startsWith("graph.nodes.") && path.endsWith(".matchBy.kind")) {
+    redraw();
+    return;
+  }
   if (path.startsWith("graph.nodes") && path.includes(".watch.")) syncLegacyFromGraph(view.draft);
   refresh();
 });
@@ -3336,8 +3328,8 @@ settingsPage.addEventListener("change", async (e) => {
     return;
   }
   const path = e.target.dataset.bind;
-  const spec = reshapeFor(path);
-  if (spec) return reshape((c) => spec.fn(c, e.target.value), spec);
+  const fn = reshapeFor(path);
+  if (fn) return reshape((c) => fn(c, e.target.value));
   if (path === "folder") return fillRepo();
   if (path === "slackBot") return void loadSlackChannels(e.target.value);
   if (e.target.dataset.toggle !== "enabled") return;

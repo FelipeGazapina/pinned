@@ -575,13 +575,26 @@ test("multi-trigger AND + OR editor flow edits 2nd trigger without clobbering 1s
   assert.equal(afterEdit2.graph.nodes[0].watch.to, " Ready to Review ", "1st trigger column untouched");
   assert.deepEqual(plain(afterEdit2.graph.nodes[t2Idx].watch.to), { kind: "user", id: "u-alice", name: "Alice" });
 
-  // Open Join inspector: all-Linear hides window & matchBy controls and explains same-issue evaluation
+  // Open Join inspector: all-Linear exposes Match by, hides Window while auto, and reveals Window on any-in-window
+  const linJoinIdx = afterEdit2.graph.nodes.findIndex((n) => n.id === joinNode.id);
   env.context.__actions["graph-open-node"]({ dataset: { node: joinNode.id } });
   const linearJoinPanel = env.html();
   assert.match(linearJoinPanel, /Connected triggers \(2\)/);
-  assert.match(linearJoinPanel, /All triggers are from Linear\. Runs when one issue matches every trigger\./);
-  assert.doesNotMatch(linearJoinPanel, /windowMinutes/, "all-Linear join hides irrelevant window control");
+  assert.match(linearJoinPanel, new RegExp(`data-bind="graph\\.nodes\\.${linJoinIdx}\\.matchBy\\.kind"`));
+  assert.match(linearJoinPanel, /Same Linear issue/);
+  assert.match(linearJoinPanel, /Any arrival within window/);
+  assert.match(linearJoinPanel, /Runs when one Linear issue matches every trigger\./);
+  assert.doesNotMatch(linearJoinPanel, /windowMinutes/, "all-Linear join hides window control while matchBy is auto");
   assert.equal(env.context.graphNodeSummary(joinNode, afterEdit2), "All match (same issue)");
+
+  env.fire("input", { dataset: { bind: `graph.nodes.${linJoinIdx}.matchBy.kind` }, type: "select-one", value: "any-in-window" });
+  const linearAnyPanel = env.html();
+  assert.match(linearAnyPanel, new RegExp(`data-bind="graph\\.nodes\\.${linJoinIdx}\\.windowMinutes"`), "switching all-Linear join to any-in-window reveals Window");
+  assert.equal(env.context.graphNodeSummary(env.state().view.draft.graph.nodes[linJoinIdx], env.state().view.draft), "All match · any · 60m");
+
+  env.fire("input", { dataset: { bind: `graph.nodes.${linJoinIdx}.matchBy.kind` }, type: "select-one", value: "auto" });
+  assert.doesNotMatch(env.html(), /windowMinutes/, "switching back to auto hides Window again");
+  assert.equal(env.context.graphNodeSummary(env.state().view.draft.graph.nodes[linJoinIdx], env.state().view.draft), "All match (same issue)");
 
   // Add a 3rd Slack trigger directly into the Join -> becomes cross-connector and shows Match by + Window
   env.context.__actions["add-trigger-to-join"]({ dataset: { node: joinNode.id } });
@@ -713,4 +726,77 @@ test("clicking + Also trigger on (OR) on a trigger feeding a Join produces (A AN
   assert.equal(edges.some((e) => e.from === triggerC && e.to === joinId), false);
   assert.equal(PinnedGraph.validate(finalDraft.graph, () => true), null);
   assert.match(env.context.cardHtml(finalDraft, 0), /\(Label “claude” AND “Ready”\) OR @mention in #incidents/);
+});
+
+test("Slack OR Linear into reply, page, file-issue, or take-issue is flagged by graphNodeIssues and blocked on save, while Join(Slack, Linear) succeeds", async () => {
+  const saved = [];
+  const env = load({
+    linear: LINEAR,
+    bots: [BOT],
+    reply: (call) => {
+      if (call.cmd !== "save_connector") return {};
+      saved.push(plain(call.connector));
+      return { ...call.connector, id: `c-cap-${saved.length}` };
+    },
+  });
+  env.context.showPage("connectors");
+  await flush();
+
+  const slk = { id: "t-slk", name: "Slack", position: [0, 0], type: "trigger", watch: { kind: "slack-mention", channel: "ops" } };
+  const lin = { id: "t-lin", name: "Linear", position: [0, 150], type: "trigger", watch: { kind: "linear-label", label: "bug" } };
+  const join = { id: "j1", name: "Join", position: [230, 75], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 };
+  const steps = [
+    { id: "s1", name: "Reply", position: [460, 0], type: "reply", text: "On it" },
+    { id: "s1", name: "Page", position: [460, 0], type: "page", group: "@oncall" },
+    { id: "s1", name: "File", position: [460, 0], type: "file-issue", team: "ENG", label: "", assignee: "", title: "Bug", description: "" },
+    { id: "s1", name: "Take", position: [460, 0], type: "take-issue", issue: "" },
+  ];
+
+  const makeDraft = (graph) => ({
+    ...env.context.blank("slack-mention"),
+    name: "Capability check",
+    folder: "/repo",
+    trigger: { kind: "slack-mention", channel: "ops" },
+    graph,
+  });
+
+  for (const step of steps) {
+    const orDraft = makeDraft({
+      nodes: [slk, lin, step],
+      edges: [
+        { from: slk.id, port: "out", to: step.id },
+        { from: lin.id, port: "out", to: step.id },
+      ],
+    });
+    const orIssues = [...env.context.graphNodeIssues(step, orDraft)];
+    assert.ok(
+      orIssues.some((msg) => /needs a Slack thread on every path into it/.test(msg)),
+      `OR ${step.type} issues: ${JSON.stringify(orIssues)}`,
+    );
+
+    saved.length = 0;
+    env.context.__setSettings({ ...env.context.__settings(), connectors: [orDraft] });
+    env.context.__actions["edit-connector"]({ closest: () => ({ dataset: { index: "0" } }) });
+    env.byId("editor-error").textContent = "";
+    await env.context.__actions["save-connector"]();
+    assert.equal(saved.length, 0, `OR ${step.type} must not save`);
+    assert.match(env.byId("editor-error").textContent, /needs a Slack thread on every path into it/, `OR ${step.type} error`);
+
+    const joinDraft = makeDraft({
+      nodes: [slk, lin, join, step],
+      edges: [
+        { from: slk.id, port: "out", to: join.id },
+        { from: lin.id, port: "out", to: join.id },
+        { from: join.id, port: "out", to: step.id },
+      ],
+    });
+    assert.deepEqual([...env.context.graphNodeIssues(step, joinDraft)], [], `Join ${step.type} has no issues`);
+
+    saved.length = 0;
+    env.context.__setSettings({ ...env.context.__settings(), connectors: [joinDraft] });
+    env.context.__actions["edit-connector"]({ closest: () => ({ dataset: { index: "0" } }) });
+    env.byId("editor-error").textContent = "";
+    await env.context.__actions["save-connector"]();
+    assert.equal(saved.length, 1, `Join ${step.type} saves cleanly: ${env.byId("editor-error").textContent}`);
+  }
 });

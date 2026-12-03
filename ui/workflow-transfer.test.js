@@ -964,10 +964,10 @@ test("personal Workflows UI supports manual triggers, export/import controls, an
   };
   assert.deepEqual(
     await saveImported({ kind: "linear-status", from: "Todo", to: "In Dev", scope: { team: "ENG", project: "Core" }, by: "anyone" }, [
-      ["trigger.from", "Backlog"],
-      ["trigger.to", "Doing"],
-      ["trigger.scope.team", "OPS"],
-      ["trigger.scope.project", ""],
+      ["graph.nodes.0.watch.from", "Backlog"],
+      ["graph.nodes.0.watch.to", "Doing"],
+      ["graph.nodes.0.watch.scope.team", "OPS"],
+      ["graph.nodes.0.watch.scope.project", ""],
     ]),
     [
       "Name the status the issue leaves.",
@@ -980,14 +980,14 @@ test("personal Workflows UI supports manual triggers, export/import controls, an
   const anyStatus = { kind: "linear-status", from: "", to: "", scope: { team: "", project: "" }, by: "anyone" };
   assert.deepEqual(await saveImported(anyStatus, []), [anyStatus]);
   assert.deepEqual(
-    await saveImported({ kind: "linear-assigned", to: { kind: "user", id: "u1", name: "Ada" }, scope: { team: "", project: "" }, by: "anyone" }, [["trigger.to.kind", "me"]]),
+    await saveImported({ kind: "linear-assigned", to: { kind: "user", id: "u1", name: "Ada" }, scope: { team: "", project: "" }, by: "anyone" }, [["graph.nodes.0.watch.to.kind", "me"]]),
     ["Name the person.", { kind: "linear-assigned", to: { kind: "me" }, scope: { team: "", project: "" }, by: "anyone" }],
   );
 
   const errors = (project) => ({ kind: "observability", source: { kind: "posthog", ...(project ? { project } : {}) } });
   const posthog_projects = ["11", "22"].map((project) => ({ project, project_name: `App ${project}`, host: "https://us.posthog.com" }));
   ctx.__setSettings({ linear: null, slack: null, slack_bots: [], posthog_projects, connectors: [], checked: null });
-  assert.deepEqual(await saveImported(errors("22"), [["trigger.source.project", "22"]]), ["Pick a PostHog project.", errors("22")]);
+  assert.deepEqual(await saveImported(errors("22"), [["graph.nodes.0.watch.source.project", "22"]]), ["Pick a PostHog project.", errors("22")]);
   assert.deepEqual(await saveImported(errors(), []), [errors("11")]);
   importOpts.onImport(parseWorkflowImport(formatWorkflowExport({ name: "Errors", trigger: errors("22") })));
   assert.match(ctx.__connectorsHtml(), /data-bind="graph\.nodes\.0\.watch\.source\.project"><option value="" disabled selected>Pick a project<\/option><option value="11">/);
