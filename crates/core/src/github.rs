@@ -869,7 +869,7 @@ fn is_newer_status(
 
 /// Evaluates GraphQL `statusCheckRollup.contexts` and `checkSuites` for a commit into a `CheckSummary`.
 ///
-/// Deduplicates `CheckRun`s using `gh pr checks` identity — `(workflow.name, workflowRun.event, name)` for
+/// Deduplicates `CheckRun`s by `(workflow.id, workflowRun.event, name)`, since two workflow files may share a name, for
 /// workflow runs and `(app, name)` for external apps — keeping only the newest run per key, deduplicates
 /// `StatusContext`s by `context` keeping the newest `createdAt`, and ignores empty queued `checkSuites`
 /// (`workflowRun == null && checkRuns.totalCount == 0`) that never spawn runs.
@@ -894,9 +894,10 @@ pub fn evaluate_commit_checks(contexts: &[Value], suites: &[Value]) -> CheckSumm
                 .or_else(|| node["startedAt"].as_str().filter(|s| !s.is_empty()))
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok());
             let key = if let Some(wf_run) = node.get("checkSuite").and_then(|s| s.get("workflowRun")).filter(|v| v.is_object()) {
-                let wf_name = wf_run["workflow"]["name"].as_str().unwrap_or_default().to_owned();
+                let workflow = &wf_run["workflow"];
+                let workflow = workflow["id"].as_str().or_else(|| workflow["name"].as_str()).unwrap_or_default().to_owned();
                 let wf_event = wf_run["event"].as_str().unwrap_or_default().to_owned();
-                CheckKey::Workflow(wf_name, wf_event, name)
+                CheckKey::Workflow(workflow, wf_event, name)
             } else {
                 let app = node.get("checkSuite").and_then(|s| s.get("app"));
                 let app_key = app
@@ -1091,7 +1092,7 @@ query($ids: [ID!]!) {
                     databaseId name status conclusion startedAt completedAt detailsUrl title summary
                     checkSuite {
                       app { databaseId slug }
-                      workflowRun { event workflow { name } }
+                      workflowRun { event workflow { id name } }
                     }
                   }
                   ... on StatusContext {
@@ -1129,7 +1130,7 @@ query($owner: String!, $name: String!, $oid: GitObjectID!, $after: String) {
                 databaseId name status conclusion startedAt completedAt detailsUrl title summary
                 checkSuite {
                   app { databaseId slug }
-                  workflowRun { event workflow { name } }
+                  workflowRun { event workflow { id name } }
                 }
               }
               ... on StatusContext {
@@ -3059,6 +3060,14 @@ mod tests {
         let resolved = evaluate_commit_checks(&with_pending_status, &[]);
         assert_eq!((resolved.total, resolved.passed, resolved.failed.len(), resolved.pending), (4, 4, 0, 0));
         assert_eq!(resolved.latest_at, "2026-10-19T10:07:00Z");
+
+        // Two workflow files that share a name, an event and a job name keep one result each.
+        let mut one = gql_workflow_check_run(500, "test", "CI", "pull_request", "COMPLETED", Some("FAILURE"), Some("2026-10-19T10:01:00Z"), None, None);
+        one["checkSuite"]["workflowRun"]["workflow"]["id"] = "W_backend".into();
+        let mut two = gql_workflow_check_run(501, "test", "CI", "pull_request", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:02:00Z"), None, None);
+        two["checkSuite"]["workflowRun"]["workflow"]["id"] = "W_frontend".into();
+        let both = evaluate_commit_checks(&[one, two], &[]);
+        assert_eq!((both.total, both.passed, both.failed.len()), (2, 1, 1));
 
         // Stale check run counts as stale (blocks ChecksPassed).
         let stale = evaluate_commit_checks(

@@ -2524,7 +2524,12 @@ function reshape(change) {
   const beforeName = defaultName(before);
   const afterName = defaultName(after);
   if (beforeName && afterName && before.name === beforeName) after.name = afterName;
-  if (before.instructions.trim() === defaultText(before).trim()) after.instructions = defaultText(after);
+  const text = defaultText(before).trim();
+  if (before.instructions.trim() === text) after.instructions = defaultText(after);
+  // `startingGraph` copies the default into the session step, and the step's own text wins at the run.
+  for (const node of after.graph?.nodes ?? []) {
+    if (text && graphNodeKind(node) === "session" && (node.instructions ?? "").trim() === text) node.instructions = defaultText(after);
+  }
   if (before.trigger.kind !== after.trigger.kind) view.open = after.graph?.nodes?.find((n) => graphNodeKind(n) === "trigger")?.id ?? view.open;
   if (after.graph) syncWatchFromTrigger(after);
   view.draft = after;

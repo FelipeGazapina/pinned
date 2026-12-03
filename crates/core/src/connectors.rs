@@ -3878,7 +3878,11 @@ impl Connectors {
                     if let Some((workflow, fire)) = fire {
                         self.fire_not_started(&workflow, &fire);
                     } else if is_github(&subject) {
-                        let _ = self.unclaim_subject(&connector_id, &subject);
+                        let _ = if is_github_pr(&subject) {
+                            self.unclaim_and_defer_github_subject(&connector_id, &subject)
+                        } else {
+                            self.unclaim_subject(&connector_id, &subject)
+                        };
                         if let Some(state) = self.scan_cursors.lock().unwrap().get_mut(&connector_id) {
                             state.deferred = true;
                         }
@@ -16301,6 +16305,7 @@ mod tests {
             //   so later checks make 0 retry requests.
             struct ReviewQueueAdmission {
                 busy: AtomicBool,
+                down: AtomicBool,
                 next_id: std::sync::atomic::AtomicI64,
                 granted: Mutex<Vec<(i64, Event)>>,
                 released: Mutex<Vec<(String, String)>>,
@@ -16308,6 +16313,9 @@ mod tests {
 
             impl Admission for ReviewQueueAdmission {
                 fn admit(&self, event: Event) -> Pending<Result<Admitted, String>> {
+                    if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Box::pin(async { Err("the database is down".to_owned()) });
+                    }
                     if self.busy.load(std::sync::atomic::Ordering::SeqCst) {
                         let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         self.granted.lock().unwrap().push((id, event));
@@ -16429,6 +16437,7 @@ mod tests {
             let (connectors, dir) = stored_with("gh-team-review-defer", vec![wf], true);
             let adm = Arc::new(ReviewQueueAdmission {
                 busy: AtomicBool::new(false),
+                down: AtomicBool::new(false),
                 next_id: std::sync::atomic::AtomicI64::new(1),
                 granted: Mutex::new(Vec::new()),
                 released: Mutex::new(Vec::new()),
@@ -16490,6 +16499,13 @@ mod tests {
             assert_eq!(block_on(connectors.check_once_at(t0 + chrono::Duration::minutes(12), &open)).error, None);
             assert_eq!(single_review_calls.load(std::sync::atomic::Ordering::SeqCst), 0, "cooled deferred review must cost 0 retry lookups");
             assert_eq!(started.lock().unwrap().len(), 1);
+
+            // An admission that fails after the cooldown keeps R2 for the next check.
+            adm.down.store(true, std::sync::atomic::Ordering::SeqCst);
+            let failed = block_on(connectors.check_once_at(t0 + chrono::Duration::seconds(15 * 60 + 30), &open));
+            assert_eq!(failed.error.as_deref(), Some("the database is down"));
+            assert_eq!(started.lock().unwrap().len(), 1);
+            adm.down.store(false, std::sync::atomic::Ordering::SeqCst);
 
             // At t0 + 16m (after cooldown): R2 starts ONCE and is removed from deferred_github_keys!
             assert_eq!(block_on(connectors.check_once_at(t0 + chrono::Duration::minutes(16), &open)).error, None);

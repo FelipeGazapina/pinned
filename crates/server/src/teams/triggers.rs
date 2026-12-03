@@ -198,7 +198,7 @@ impl Admission for TeamAdmission {
             let Some(hub) = hub else { return };
             let dropped = async { queue::drop_granted(&hub, &hub.account(team).await?, &connector, &subject).await };
             if let Err(e) = dropped.await {
-                eprintln!("pinned-server: team {team} workflow {connector}: a dropped waiting event's place was not freed: {e}");
+                eprintln!("pinned-server: team {team} workflow {connector}: a dropped waiting event was not freed or counted: {e}");
             }
         })
     }

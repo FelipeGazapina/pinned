@@ -630,16 +630,19 @@ test("the picker lists the GitHub pull request workflow, swaps untouched default
   assert.equal(env.state().view.draft.trigger.on, "checks-failed");
   assert.equal(env.state().view.draft.name, "Fix failing GitHub CI");
   assert.match(env.state().view.draft.instructions, /gh pr checks/);
+  assert.match(env.state().view.draft.graph.nodes[1].instructions, /^CI checks failed on the GitHub pull request below/);
   assert.equal(env.state().view.draft.graph.nodes[0].watch.on, "checks-failed");
   assert.equal(env.state().view.draft.graph.nodes[0].watch.forks, true);
 
-  // Custom name stays untouched across event changes; merged drops drafts and hides checkbox, while keeping forks visible.
+  // Custom name and step text stay untouched across event changes; merged drops drafts and hides checkbox, while keeping forks visible.
   env.state().view.draft.name = "My custom PR bot";
+  env.state().view.draft.graph.nodes[1].instructions = "Do it my way.";
   env.state().view.draft.trigger.drafts = true;
   for (const fn of env.context.document.getElementById("settings-page").listeners.change ?? []) {
     await fn({ target: { dataset: { bind: "trigger.on" }, value: "merged" } });
   }
   assert.equal(env.state().view.draft.name, "My custom PR bot");
+  assert.equal(env.state().view.draft.graph.nodes[1].instructions, "Do it my way.");
   assert.equal(env.state().view.draft.trigger.drafts, undefined);
   assert.equal(env.state().view.draft.trigger.forks, true);
   assert.doesNotMatch(step.fields(env.state().view.draft), /data-bind="trigger\.drafts"/);
