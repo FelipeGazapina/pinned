@@ -108,3 +108,84 @@ test("the app's tab row drags the window, and the panel's and the web app's do n
   assert.equal(web.tabs.dataset.tauriDragRegion, undefined);
   assert.equal(web.attrs.size, 0);
 });
+
+// On macOS ⌘W reaches the page as an event, before the menu bar's Close Window can take it. These run
+// the page's own listener and key handler together.
+const gui = read("gui.js");
+const panel = read("gui-panel.js");
+const between = (text, from, to) => text.slice(text.indexOf(from), text.indexOf(to, text.indexOf(from)));
+
+function pressCloseKey({ panelOpen = false, windowKind = "app", recording = false } = {}) {
+  const ran = [];
+  const keydown = [];
+  let onBrowser = null;
+  class KeyboardEvent {
+    constructor(type, init) {
+      Object.assign(this, { type, defaultPrevented: false }, init);
+    }
+    preventDefault() {
+      this.defaultPrevented = true;
+    }
+    stopPropagation() {}
+  }
+  const activeElement = {
+    closest: (selector) => recording && selector === "[data-keybinding-capture]",
+    dispatchEvent(event) {
+      event.target = activeElement;
+      if (recording) event.preventDefault();
+      for (const handler of keydown) handler(event);
+      return !event.defaultPrevented;
+    },
+  };
+  const context = {
+    KeyboardEvent,
+    IS_MAC: true,
+    TAURI: { event: { listen: (name, handler) => (onBrowser = handler) } },
+    document: { activeElement, body: { dataset: windowKind ? { window: windowKind } : {} }, getElementById: () => ({}) },
+    window: { addEventListener: (type, handler) => keydown.push(handler) },
+    ui: { panelOpen },
+    guiOn: () => true,
+    paletteOpen: () => false,
+    eventKeys: (e) => new Set([e.key]),
+    resolveGuiCommand: (e) => (e.metaKey && e.key === "w" ? "rightPanel.close" : null),
+    surfaceById: () => null,
+    closeSurface: () => ran.push("surface"),
+    invoke: (cmd) => ran.push(cmd),
+  };
+  vm.createContext(context);
+  vm.runInContext(between(gui, "const guiCommands = new Map();", 'onGuiKey(["[", "{"]'), context);
+  vm.runInContext(`${between(panel, 'TAURI.event.listen("browser"', "    if (!s) return;")}});`, context);
+  return {
+    ran,
+    byMenuKey: () => onBrowser({ payload: { kind: "close" } }),
+    typed: () => activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "w", metaKey: true })),
+  };
+}
+
+test("⌘W closes the open side panel's tab, and the window stays", () => {
+  const { ran, byMenuKey } = pressCloseKey({ panelOpen: true });
+  byMenuKey();
+  assert.deepEqual(ran, ["surface"]);
+});
+
+test("⌘W closes the window when the page has nothing to close", () => {
+  const { ran, byMenuKey } = pressCloseKey({ panelOpen: false });
+  byMenuKey();
+  assert.deepEqual(ran, ["close_window"]);
+});
+
+test("⌘W pressed while a shortcut is recorded is recorded, and the window stays", () => {
+  const { ran, byMenuKey } = pressCloseKey({ recording: true });
+  byMenuKey();
+  assert.deepEqual(ran, []);
+});
+
+test("in the panel and on the web the page keeps ⌘W to itself, open side panel or not", () => {
+  for (const windowKind of ["panel", null]) {
+    for (const panelOpen of [true, false]) {
+      const { ran, typed } = pressCloseKey({ panelOpen, windowKind });
+      assert.equal(typed(), false, `${windowKind} ${panelOpen}: the key is used`);
+      assert.deepEqual(ran, panelOpen ? ["surface"] : []);
+    }
+  }
+});

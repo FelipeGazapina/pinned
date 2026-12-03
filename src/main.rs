@@ -9,6 +9,8 @@ mod commands;
 mod dictation;
 mod fn_key;
 mod fonts;
+#[cfg(target_os = "macos")]
+mod menu;
 mod navigation;
 mod perf;
 mod ram;
@@ -125,6 +127,7 @@ fn make_main(app: &AppHandle, spot: Option<Spot>) -> tauri::Result<()> {
     })?;
     let window = navigation::install_main_window(app, app.state::<navigation::FramePermit>().0.clone(), mode, spot)?;
     window.set_min_size(Some(EXPANDED_MIN))?;
+    browser::watch_keys(app);
     match mode {
         // The panel it may replace took the keyboard without making the app the active one.
         Mode::App => window.set_focus()?,
@@ -340,6 +343,12 @@ fn close_tab(app: AppHandle, machine: State<Arc<Machine>>, account: State<accoun
     if machine.close_tab(&tab) && !account.is_signed_in() {
         quit(&app);
     }
+}
+
+/// ⌘W that the page had no use for.
+#[tauri::command]
+fn close_window(app: AppHandle) {
+    close_main(&app);
 }
 
 /// Ends the sessions, keeping them saved for the next launch, and the app.
@@ -630,7 +639,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build());
     #[cfg(target_os = "macos")]
-    let builder = builder.plugin(tauri_nspanel::init());
+    let builder = builder.plugin(tauri_nspanel::init()).menu(menu::bar);
     #[cfg(not(target_os = "macos"))]
     let builder = builder.plugin(tauri_plugin_notification::init());
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
@@ -651,6 +660,7 @@ fn main() {
             set_view,
             focus_panel,
             close_tab,
+            close_window,
             get_always_on_top,
             set_always_on_top,
             awake::get_keep_awake,

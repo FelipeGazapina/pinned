@@ -709,7 +709,8 @@ window.addEventListener("keydown", (e) => {
   e.stopPropagation();
 }, true);
 onGuiCommand("rightPanel.new", () => document.getElementById("panel-add").click());
-onGuiCommand("rightPanel.close", () => ui.panelOpen && closeSurface());
+// With nothing to close, the app's ⌘W is left for its window.
+onGuiCommand("rightPanel.close", () => ui.panelOpen && closeSurface(), IS_MAC && document.body.dataset.window === "app" ? { when: () => ui.panelOpen } : {});
 onGuiKey(["[", "{"], () => stepThread(-1), { shift: true });
 onGuiKey(["]", "}"], () => stepThread(1), { shift: true });
 

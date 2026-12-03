@@ -8,6 +8,8 @@ use std::time::Duration;
 use tauri::webview::{DownloadEvent, NewWindowFeatures, NewWindowResponse, PageLoadEvent, Webview, WebviewBuilder};
 use tauri::{AppHandle, Emitter, EventTarget, LogicalPosition, LogicalSize, Manager, Rect, Runtime, WebviewUrl, Window};
 
+pub use native::watch_keys;
+
 #[derive(Deserialize, Clone, Copy)]
 pub struct Bounds {
     x: f64,
@@ -60,6 +62,8 @@ enum Event {
     State { id: String, state: State },
     Popup { id: String, url: String },
     Key { key: String, code: String, shift: bool, alt: bool },
+    /// ⌘W in the app's window. It closes the window only when the app's own page has no use for it.
+    Close,
     /// The page at `url` didn't load: `description` is Chromium's name for why, as T3 shows it, or the
     /// system's own words when there is none.
     Failed { id: String, url: String, code: i64, description: String },
@@ -225,7 +229,7 @@ pub async fn browser_show(app: AppHandle, window: Window, id: String, url: Strin
     let webview = window
         .add_child(builder, LogicalPosition::new(at.x, at.y), LogicalSize::new(at.width.max(1.0), at.height.max(1.0)))
         .map_err(|e| e.to_string())?;
-    native::watch_keys(&app);
+    watch_keys(&app);
     let page_id = id.clone();
     webview.with_webview(move |pw| native::remember(&pw, &page_id)).map_err(|e| e.to_string())?;
     report(&app, &id);
@@ -442,7 +446,7 @@ mod native {
     use std::ptr::NonNull;
     use std::sync::{mpsc, OnceLock};
     use tauri::webview::PlatformWebview;
-    use tauri::AppHandle;
+    use tauri::{AppHandle, Manager};
 
     fn view(pw: &PlatformWebview) -> &WKWebView {
         unsafe { &*(pw.inner() as *const WKWebView) }
@@ -529,7 +533,8 @@ mod native {
 
     /// A key chord typed into a page goes to the page's webview, never to the panel's, so the
     /// app's own shortcuts would stop working there. This hands the panel every ⌘ chord the page
-    /// would otherwise get, except the editing ones a page needs.
+    /// would otherwise get, except the editing ones a page needs. A normal window also has the menu
+    /// bar, which would take ⌘W from its page: AppKit asks this monitor before it asks the menu.
     pub fn watch_keys(app: &AppHandle) {
         static MONITOR: OnceLock<usize> = OnceLock::new();
         let app = app.clone();
@@ -544,19 +549,58 @@ mod native {
         });
     }
 
+    #[derive(Debug, PartialEq)]
+    enum MenuChord {
+        Close,
+        /// Quit, Hide, Hide Others and Minimize, which no page has a say in.
+        MenuOnly,
+    }
+
+    /// The shortcut of the menu bar (`menu::bar`) that ⌘ with `key` is.
+    fn menu_chord(key: &str, shift: bool, alt: bool) -> Option<MenuChord> {
+        match (key, shift, alt) {
+            ("w", false, false) => Some(MenuChord::Close),
+            ("q" | "h" | "m", false, false) | ("h", false, true) => Some(MenuChord::MenuOnly),
+            _ => None,
+        }
+    }
+
+    /// Whether the chord went to the app's page, so nothing else may have it.
     fn forward(app: &AppHandle, event: &NSEvent) -> bool {
         let flags = event.modifierFlags();
-        if !flags.contains(NSEventModifierFlags::Command) || flags.contains(NSEventModifierFlags::Control) || !in_page(event) {
+        if !flags.contains(NSEventModifierFlags::Command) || flags.contains(NSEventModifierFlags::Control) {
+            return false;
+        }
+        let (shift, alt) = (flags.contains(NSEventModifierFlags::Shift), flags.contains(NSEventModifierFlags::Option));
+        if !crate::floats(app) {
+            // What the menu matches, which is a Latin letter on a keyboard that types others too.
+            let key = event.charactersByApplyingModifiers(NSEventModifierFlags::Command).map(|s| s.to_string()).unwrap_or_default();
+            match menu_chord(&key.to_lowercase(), shift, alt) {
+                Some(MenuChord::Close) if in_main(app, event) => {
+                    if !event.isARepeat() {
+                        super::emit(app, Event::Close);
+                    }
+                    return true;
+                }
+                Some(MenuChord::Close | MenuChord::MenuOnly) => return false,
+                None => {}
+            }
+        }
+        if !in_page(event) {
             return false;
         }
         let key = event.charactersIgnoringModifiers().map(|s| s.to_string()).unwrap_or_default().to_lowercase();
         if matches!(key.as_str(), "c" | "v" | "x" | "a" | "z") {
             return false;
         }
-        let shift = flags.contains(NSEventModifierFlags::Shift);
         let code = format!("Key{}", key.to_uppercase());
-        super::emit(app, Event::Key { key, code, shift, alt: flags.contains(NSEventModifierFlags::Option) });
+        super::emit(app, Event::Key { key, code, shift, alt });
         true
+    }
+
+    fn in_main(app: &AppHandle, event: &NSEvent) -> bool {
+        let Some(window) = MainThreadMarker::new().and_then(|mtm| event.window(mtm)) else { return false };
+        app.get_window("main").and_then(|main| main.ns_window().ok()).is_some_and(|main| main as usize == Retained::as_ptr(&window) as usize)
     }
 
     /// Whether the window's first responder sits inside one of the panel's page webviews.
@@ -654,6 +698,26 @@ mod native {
         let description = if domain == "NSURLErrorDomain" { super::error_name(code).map(String::from) } else { None }.unwrap_or_else(|| error.localizedDescription().to_string());
         super::emit(app, Event::Failed { id: id.clone(), url, code, description });
         super::report(app, &id);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_menu_has_close_quit_hide_and_minimize() {
+            assert_eq!(menu_chord("w", false, false), Some(MenuChord::Close));
+            for (key, alt) in [("q", false), ("h", false), ("m", false), ("h", true)] {
+                assert_eq!(menu_chord(key, false, alt), Some(MenuChord::MenuOnly), "{key} {alt}");
+            }
+        }
+
+        #[test]
+        fn the_apps_own_chords_are_not_the_menus() {
+            for (key, shift, alt) in [("w", true, false), ("h", true, false), ("m", true, false), ("w", false, true), ("b", false, false), ("t", false, false)] {
+                assert_eq!(menu_chord(key, shift, alt), None, "{key} {shift} {alt}");
+            }
+        }
     }
 }
 

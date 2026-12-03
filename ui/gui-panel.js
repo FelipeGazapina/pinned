@@ -2037,6 +2037,12 @@ if (NATIVE_PAGES) {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: e.shift && e.key.length === 1 ? e.key.toUpperCase() : e.key, code: e.code, metaKey: IS_MAC, ctrlKey: !IS_MAC, shiftKey: e.shift, altKey: e.alt, bubbles: true, cancelable: true }));
       return;
     }
+    if (e.kind === "close") {
+      // Where the user types, as the real key would go: a field that records shortcuts takes it.
+      const unused = (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent("keydown", { key: "w", code: "KeyW", metaKey: true, bubbles: true, cancelable: true }));
+      if (unused) invoke("close_window");
+      return;
+    }
     if (!s) return;
     const tab = browserTab(s);
     if (e.kind === "popup") {
