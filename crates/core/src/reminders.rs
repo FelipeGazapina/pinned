@@ -365,7 +365,7 @@ fn delegation_tools() -> Vec<Value> {
                         "properties": {
                             "machine": { "type": "string", "description": "Another machine of this pinned account, by the id or name projects() lists. The worker runs there, in that machine's checkout of this repo (cloned when it has none), as a thread nested under this one; task_status, task_cancel and the end notice work from here. An offline or unknown machine is an error, never this machine. \"here\" keeps the worker on this machine on purpose, and \"auto\" places it by the policy even when it is not heavy." },
                             "box": {
-                                "description": "Run the worker in a new Upstash Box that the hub opens with this account's Upstash connection, cloning this repo (or repo). providerInstanceId picks which Claude token, stored on the Upstash card in Connectors, the box signs in with; the stored default when omitted. The box is deleted when the task ends or is cancelled. The Workers box permission in Connectors decides whether a box may open.",
+                                "description": "Run the worker in a new Upstash Box that the hub opens with this account's Upstash connection, cloning this repo (or repo). providerInstanceId names the account whose Claude token the box signs in with, from the Upstash card in Connectors; when omitted, the calling tab's account, else the account the repo's project runs on. The box is deleted when the task ends or is cancelled. The Workers box permission in Connectors decides whether a box may open.",
                                 "oneOf": [
                                     { "type": "boolean" },
                                     {
