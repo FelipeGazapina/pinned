@@ -339,7 +339,6 @@ test("a connector change while the hub doesn't answer goes to this Mac's copy", 
 test("a call the copy will not answer keeps the plain sentence", async () => {
   const { context, byId, asked } = settingsApp({ up: false, sent: LAST_SENT });
   byId("upstash-key").value = "box-key";
-  byId("claude-token").value = "setup-token";
   await context.__actions["connect-upstash"]();
   assert.equal(byId("upstash-error").textContent, "Can't reach the hub, and this needs it.");
   assert.deepEqual(asked.filter((row) => row[0] === "hub"), []);

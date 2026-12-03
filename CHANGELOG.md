@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.18.17 (2026-12-03)
+
+### Fixed
+
+- Connecting Upstash Box asks for the Box key alone, also when an agent asks you to connect it. Once connected, the card lists the Claude accounts signed in on your machines, and Use for boxes picks the ones your boxes sign in with. You can still paste a token by hand there.
+- The Upstash Box card says when no Claude account has a token yet, so no box can open, instead of showing an empty Claude token.
+
 ## 0.18.16 (2026-12-03)
 
 ### Added

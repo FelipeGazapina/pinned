@@ -35,7 +35,7 @@ const AGENT_FORMS = {
   connect_github: { page: "integrations", focus: "github-token", entered: ["token"], noun: "token" },
   connect_vercel: { page: "integrations", focus: "vercel-key", entered: ["key"], noun: "key" },
   connect_posthog: { page: "integrations", focus: "posthog-key", entered: ["key"], noun: "key", same: ["project", "host"] },
-  connect_upstash: { page: "integrations", focus: "upstash-key", entered: ["key", "claude_token"], noun: "key and token" },
+  connect_upstash: { page: "integrations", focus: "upstash-key", entered: ["key"], noun: "key" },
   set_box_claude_token: { page: "integrations", focus: "box-token", entered: ["token"], noun: "token" },
   connect_convex: { page: "integrations", focus: "convex-key", entered: ["key"], noun: "deploy key" },
   connect_bunny: { page: "integrations", focus: "bunny-key", entered: ["key"], noun: "access key", same: ["zone", "region", "pull_url"] },
