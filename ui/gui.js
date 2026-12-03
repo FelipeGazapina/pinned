@@ -720,8 +720,8 @@ document.getElementById("gui-settings").onclick = () => toggleSettings();
 document.getElementById("gui-minimize").onclick = () => setView("pill");
 
 document.body.dataset.mode = load("mode") === "terminal" ? "terminal" : "gui";
-// The window always opens at the terminal's size.
-if (TAURI && guiOn()) fitWindowTo("gui").catch(console.warn);
+// The window opens at the terminal's size, unless it took the place and the size of another one.
+if (TAURI && guiOn() && !window.__PINNED_PLACED) fitWindowTo("gui").catch(console.warn);
 document.body.dataset.panel = "closed";
 document.body.dataset.drawer = "closed";
 document.body.dataset.sidebar = ui.sidebarOpen ? "open" : "closed";

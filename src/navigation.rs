@@ -88,7 +88,10 @@ pub fn install_main_window(app: &tauri::AppHandle, frames: Arc<Mutex<Option<Url>
         }
     }
     if let Some(Spot { position, size }) = spot {
-        builder = builder.position(position.x, position.y).inner_size(size.width, size.height);
+        builder = builder
+            .position(position.x, position.y)
+            .inner_size(size.width, size.height)
+            .initialization_script("window.__PINNED_PLACED = true;");
     }
     let built = builder
         .on_navigation(move |url| {

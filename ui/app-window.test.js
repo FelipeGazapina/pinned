@@ -189,3 +189,36 @@ test("in the panel and on the web the page keeps ⌘W to itself, open side panel
     }
   }
 });
+
+// Switching Always on top makes a new window where the old one was, and its page boots again.
+async function bootInWindow({ placed, size, sizes }) {
+  const stored = new Map([["mode", "gui"], ["view-sizes", JSON.stringify(sizes)]]);
+  const resized = [];
+  const context = {
+    window: placed ? { __PINNED_PLACED: true } : {},
+    TAURI: { dpi: { LogicalSize: class { constructor(width, height) { Object.assign(this, { width, height }); } } } },
+    win: { innerSize: async () => ({ toLogical: () => size }), scaleFactor: async () => 2, setSize: async (to) => resized.push(to) },
+    screen: { availWidth: 2560, availHeight: 1440 },
+    document: { body: { dataset: {} } },
+    load: (key) => stored.get(key) ?? null,
+    save: (key, value) => stored.set(key, value),
+    console,
+  };
+  vm.createContext(context);
+  vm.runInContext(`${between(gui, "const guiOn", "\n")}\n${between(gui, "async function fitWindowTo", "const ago =")}\n${between(gui, "document.body.dataset.mode = load", 'document.body.dataset.panel = "closed"')}`, context);
+  await settle();
+  return { resized: plain(resized), sizes: JSON.parse(stored.get("view-sizes")) };
+}
+
+test("a window that took another one's place keeps its size, and the sizes of both views stay stored", async () => {
+  const sizes = { gui: { width: 1180, height: 760 }, terminal: { width: 760, height: 460 } };
+  const booted = await bootInWindow({ placed: true, size: { width: 1500, height: 900 }, sizes });
+  assert.deepEqual(booted.resized, []);
+  assert.deepEqual(booted.sizes, sizes);
+});
+
+test("a window opened at a launch grows to the app view's stored size", async () => {
+  const booted = await bootInWindow({ placed: false, size: { width: 760, height: 460 }, sizes: { gui: { width: 1300, height: 800 } } });
+  assert.deepEqual(booted.resized, [{ width: 1300, height: 800 }]);
+  assert.deepEqual(booted.sizes, { gui: { width: 1300, height: 800 }, terminal: { width: 760, height: 460 } });
+});
