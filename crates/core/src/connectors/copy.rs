@@ -1,8 +1,8 @@
 //! A connectors store as a copy's items, progress and fixed part, and the store those make again.
 
 use super::{
-    mcp_key, named_claude_key, slack_bot_key, BoxAccess, BoxAsk, BoxGrant, ChangeCounts, Connector, Connectors, GITHUB_KEY, LINEAR_KEY, RepoInsight, SLACK_KEY, Storage, UPSTASH_KEY,
-    VERCEL_KEY,
+    join_signature, mcp_key, named_claude_key, slack_bot_key, BoxAccess, BoxAsk, BoxGrant, ChangeCounts, Connector, Connectors, GITHUB_KEY, LINEAR_KEY, RepoInsight, SLACK_KEY,
+    Storage, UPSTASH_KEY, VERCEL_KEY,
 };
 use crate::account_copy::{Author, Changes, Copy, Edit, Fire, Item, Note, Progress, Recorded, Version, WorkflowProgress};
 use crate::graph::runner;
@@ -46,10 +46,11 @@ impl Connectors {
     /// The fires are read and kept with no lock held, as a claim is given back: a hub's fires wait
     /// on its database, and every call on the store would wait behind them. On 2026-11-24 three
     /// machines mirrored at once, each tokio worker blocked on the store, and the hub stopped.
-    pub fn copy_parts(&self) -> (BTreeMap<Item, Version>, Progress, Value) {
+    pub fn copy_parts(&self) -> Result<(BTreeMap<Item, Version>, Progress, Value), String> {
+        self.ensure_store_readable()?;
         let fires = self.storage.fires();
         let store = self.store.lock().unwrap();
-        project(&store, self.storage.as_ref(), fires)
+        Ok(project(&store, self.storage.as_ref(), fires))
     }
 
     pub fn take_copy(&self, copy: &Copy) -> Result<(), String> {
@@ -63,12 +64,13 @@ impl Connectors {
             names.insert(named_claude_key(name));
         }
         write_keys(self.storage.as_ref(), &names, &keys)?;
-        self.save(&next)?;
+        self.save_repaired(&next)?;
         *store = next;
         Ok(())
     }
 
     pub fn take_back(&self, changes: &Changes, recorded: &mut BTreeMap<Item, Recorded>, from: &Author) -> Result<Vec<Note>, String> {
+        self.ensure_store_readable()?;
         self.adopt_runs(&changes.runs)?;
         let mut fires: BTreeSet<Fire> = self.storage.fires().into_iter().collect();
         fires.extend(changes.progress.fires.iter().cloned());
@@ -78,7 +80,10 @@ impl Connectors {
             let (mut current, mut progress, _) = project(&store, self.storage.as_ref(), fires.into_iter().collect());
             let edits: BTreeMap<Item, Edit> = changes.edits.iter().filter(|(item, _)| !item.is_taste()).map(|(item, edit)| (item.clone(), edit.clone())).collect();
             let notes = crate::account_copy::merge(&mut current, recorded, &edits, from, &Self::normalize);
-            progress.join(&changes.progress);
+            let mut incoming = changes.progress.clone();
+            filter_progress_watches(&current, &mut progress);
+            filter_progress_watches(&current, &mut incoming);
+            progress.join(&incoming);
             let names = item_key_names(&store);
             let (next, keys) = assemble(Some(&store), &current, &progress, None)?;
             write_keys(self.storage.as_ref(), &names, &keys)?;
@@ -314,20 +319,60 @@ fn project(store: &super::Store, storage: &dyn Storage, fires: Vec<Fire>) -> (BT
     (items, progress, fixed)
 }
 
+fn trigger_watch_fingerprints(connector: &Connector) -> BTreeMap<String, String> {
+    connector
+        .effective_triggers()
+        .into_iter()
+        .map(|(node_id, _, watch)| (node_id.0, serde_json::to_string(&watch).unwrap_or_default()))
+        .collect()
+}
+
+fn filter_progress_watches(items: &BTreeMap<Item, Version>, progress: &mut Progress) {
+    for (id, part) in &mut progress.workflows {
+        let Some(version) = items.get(&Item::workflow(id)) else { continue };
+        let Ok(connector) = parse::<Connector>(&Item::workflow(id), version) else { continue };
+        let current = trigger_watch_fingerprints(&connector);
+        part.trigger_since.retain(|node_id, _| {
+            part.trigger_watches
+                .get(node_id)
+                .is_none_or(|fp| !fp.is_empty() && current.get(node_id) == Some(fp))
+        });
+        part.trigger_watches.retain(|node_id, _| part.trigger_since.contains_key(node_id));
+    }
+}
+
 fn workflow_progress(connector: &Connector) -> Option<WorkflowProgress> {
+    let all_watches = trigger_watch_fingerprints(connector);
+    let trigger_watches: BTreeMap<String, String> = connector
+        .trigger_since
+        .keys()
+        .filter_map(|node_id| all_watches.get(node_id).map(|fp| (node_id.clone(), fp.clone())))
+        .collect();
     let progress = WorkflowProgress {
         since: connector.since.clone(),
+        trigger_since: connector.trigger_since.clone(),
+        trigger_watches,
+        pending_starts: connector.pending_starts.clone(),
         handled: connector.handled.iter().cloned().collect(),
         created: connector.created.clone(),
         followed: connector.followed.clone(),
         paged: connector.paged.clone(),
     };
-    let empty = progress.since.is_empty() && progress.handled.is_empty() && progress.created.is_empty() && progress.followed.is_empty() && progress.paged.is_empty();
+    let empty = progress.since.is_empty()
+        && progress.trigger_since.is_empty()
+        && progress.pending_starts.is_empty()
+        && progress.handled.is_empty()
+        && progress.created.is_empty()
+        && progress.followed.is_empty()
+        && progress.paged.is_empty();
     (!empty).then_some(progress)
 }
 
 fn clear_progress(connector: &mut Connector) {
     connector.since.clear();
+    connector.trigger_since.clear();
+    connector.pending_starts.clear();
+    connector.join_gen = 0;
     connector.handled.clear();
     connector.created.clear();
     connector.followed.clear();
@@ -426,8 +471,27 @@ fn apply_items(store: &mut super::Store, existing: Option<&super::Store>, items:
             let mut connector: Connector = parse(item, version)?;
             connector.id = id.to_owned();
             clear_progress(&mut connector);
+            if let Some(old) = existing.and_then(|s| s.connectors.iter().find(|c| c.id == id)) {
+                connector.join_gen = if join_signature(old) != join_signature(&connector) {
+                    old.join_gen.saturating_add(1)
+                } else {
+                    old.join_gen
+                };
+            }
             if let Some(part) = progress.workflows.get(id) {
+                let current_watches = trigger_watch_fingerprints(&connector);
                 connector.since = part.since.clone();
+                connector.trigger_since = part
+                    .trigger_since
+                    .iter()
+                    .filter(|(node_id, _)| {
+                        part.trigger_watches
+                            .get(*node_id)
+                            .is_none_or(|fp| !fp.is_empty() && current_watches.get(*node_id) == Some(fp))
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                connector.pending_starts = part.pending_starts.clone();
                 let mut handled: Vec<String> = part.handled.iter().cloned().collect();
                 handled.sort();
                 connector.handled = handled;
@@ -640,6 +704,9 @@ mod tests {
             instructions: String::new(),
             columns: Columns::default(),
             since: String::new(),
+            trigger_since: BTreeMap::new(),
+            pending_starts: vec![],
+            join_gen: 0,
             handled: vec![],
             team: String::new(),
             label: String::new(),
@@ -738,7 +805,7 @@ mod tests {
         refuse_real_home();
         let (connectors, dir) = seeded("round");
         let dest = scratch("round-back");
-        let (items, progress, fixed) = connectors.copy_parts();
+        let (items, progress, fixed) = connectors.copy_parts().unwrap();
         let copy = Copy { items, progress, fixed, runner: None };
         let back = Connectors::new(FileStorage::new(dest.clone()), "pinned".into());
         back.take_copy(&copy).unwrap();
@@ -751,8 +818,8 @@ mod tests {
         assert_eq!(after["mcp_servers"][0]["id"], "m2");
         assert_eq!(before, after);
         assert_eq!(before_keys, after_keys);
-        assert_eq!(connectors.copy_parts().1.fires, back.copy_parts().1.fires);
-        assert!(back.copy_parts().1.fires.iter().any(|fire| fire.workflow == "c2" && fire.key == "issue-1" && fire.at == 1_700_000_000));
+        assert_eq!(connectors.copy_parts().unwrap().1.fires, back.copy_parts().unwrap().1.fires);
+        assert!(back.copy_parts().unwrap().1.fires.iter().any(|fire| fire.workflow == "c2" && fire.key == "issue-1" && fire.at == 1_700_000_000));
         for name in ["linear-key", "github-key", "vercel-key", "slack-key", "slack-key%3AU2", "slack-key%3AU1", "convex-key-quick-lemur-789", "mcp%3Am2%3Aenv%3AAPI_KEY", "mcp%3Am1%3Aheaders%3AAuthorization"] {
             let path = dest.join(name);
             assert_eq!(mode(&path), 0o600, "{name}");
@@ -777,7 +844,7 @@ mod tests {
         write_key(&dir, "upstash-box-key", "box_drop-me-UUUU");
         write_key(&dir, "claude-oauth-token:work", "sk-ant-oat01-drop-me-CCCC");
         let connectors = Connectors::new(FileStorage::new(dir.clone()), "pinned".into());
-        let (mut items, progress, fixed) = connectors.copy_parts();
+        let (mut items, progress, fixed) = connectors.copy_parts().unwrap();
         items.remove(&Item::integration("linear"));
         connectors.take_copy(&Copy { items, progress, fixed, runner: None }).unwrap();
         let (store, keys) = connectors.export();
@@ -857,7 +924,7 @@ mod tests {
             store.posthog_projects = vec![web, mobile];
             store.bunny = vec![media];
         }
-        let (items, mut progress, _) = connectors.copy_parts();
+        let (items, mut progress, _) = connectors.copy_parts().unwrap();
         assert!(!items.keys().any(|item| item.as_str().contains("posthog")), "PostHog does not travel");
         assert!(!items.keys().any(|item| item.as_str().contains("bunny")), "Bunny Storage does not travel");
         let item = Item::workflow("c1");

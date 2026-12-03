@@ -46,6 +46,9 @@ pub const SORTS_AT_THE_CHECK: &str =
 /// PostHog key, and its poller reads no PostHog project.
 pub const OBSERVABILITY_NOT_YET: &str = "a team bot can't use an observability trigger yet";
 
+/// What a workflow whose Join includes a Linear status or assignee trigger is refused with as a bot.
+pub const JOIN_LINEAR_CHANGE_NOT_YET: &str = "a team bot can't join on Linear status or assignee triggers yet";
+
 /// Refuses a workflow whose trigger is not one a bot can have yet. Linear, Slack, GitHub issue,
 /// GitHub pull request, called, manual and schedule triggers are fine; an observability trigger
 /// is not (`OBSERVABILITY_NOT_YET`). The matches name every kind on purpose: a trigger added later
@@ -69,23 +72,32 @@ fn available(workflow: &Connector, workflows: &[Connector]) -> Result<(), String
     if workflow.sorts_messages_at_the_check() {
         return Err(SORTS_AT_THE_CHECK.into());
     }
-    let triggers = workflow.graph.iter().flat_map(|g| g.nodes.iter()).filter_map(|n| match &n.kind {
-        NodeKind::Trigger { watch } => Some(watch),
-        _ => None,
-    });
-    for watch in triggers {
-        match watch {
-            Watch::LinearLabel { .. }
-            | Watch::SlackMention { .. }
-            | Watch::SlackMessage { .. }
-            | Watch::Called
-            | Watch::Manual
-            | Watch::LinearStatus { .. }
-            | Watch::LinearAssigned { .. }
-            | Watch::Schedule { .. }
-            | Watch::GithubIssue { .. }
-            | Watch::GithubPr { .. } => {}
-            Watch::Observability { .. } => return Err(OBSERVABILITY_NOT_YET.into()),
+    if let Some(graph) = &workflow.graph {
+        for node in &graph.nodes {
+            match &node.kind {
+                NodeKind::Trigger { watch } => match watch {
+                    Watch::LinearLabel { .. }
+                    | Watch::SlackMention { .. }
+                    | Watch::SlackMessage { .. }
+                    | Watch::Called
+                    | Watch::Manual
+                    | Watch::LinearStatus { .. }
+                    | Watch::LinearAssigned { .. }
+                    | Watch::Schedule { .. }
+                    | Watch::GithubIssue { .. }
+                    | Watch::GithubPr { .. } => {}
+                    Watch::Observability { .. } => return Err(OBSERVABILITY_NOT_YET.into()),
+                },
+                NodeKind::Join(_) => {
+                    let has_change = graph.join_inputs(&node.id).iter().any(|input| {
+                        matches!(input.kind, NodeKind::Trigger { watch: Watch::LinearStatus { .. } | Watch::LinearAssigned { .. } })
+                    });
+                    if has_change {
+                        return Err(JOIN_LINEAR_CHANGE_NOT_YET.into());
+                    }
+                }
+                _ => {}
+            }
         }
     }
     let library: Library = workflows.iter().map(|c| (c.id.clone(), c.graph.clone().unwrap_or_else(|| migrate(c)))).collect();
@@ -174,10 +186,12 @@ fn works_in_project(workflow: &Connector, project_key: &str) -> bool {
     if crate::boxes::project_key(&workflow.repo).as_deref() == Some(project_key) {
         return true;
     }
-    workflow
-        .trigger
-        .github_repo()
-        .is_some_and(|repo| crate::boxes::project_key(&pinned_core::github::clone_url(repo)).as_deref() == Some(project_key))
+    workflow.effective_triggers().iter().any(|(_, _, watch)| match watch {
+        Watch::GithubIssue { repo, .. } | Watch::GithubPr { repo, .. } => {
+            crate::boxes::project_key(&pinned_core::github::clone_url(repo)).as_deref() == Some(project_key)
+        }
+        _ => false,
+    })
 }
 
 /// Project `project` was taken out of the team: every bot that is on and works in it (its
@@ -673,6 +687,40 @@ mod tests {
     }
 
     #[test]
+    fn a_bot_refuses_a_join_with_linear_change_triggers() {
+        use pinned_core::connectors::{By, LinearScope};
+        use pinned_core::graph::Join;
+        let node = |id: &str, kind: NodeKind| Node { id: NodeId(id.into()), name: id.into(), position: [0, 0], group_name: None, kind };
+        let edge = |from: &str, to: &str| Edge { from: NodeId(from.into()), port: PortId("out".into()), to: NodeId(to.into()) };
+
+        let mut joined_change = workflow(json!({ "kind": "linear-label", "label": "Bug" }));
+        joined_change.graph = Some(Graph {
+            nodes: vec![
+                node("t1", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+                node("t2", NodeKind::Trigger {
+                    watch: Watch::LinearStatus { from: String::new(), to: "Ready".into(), scope: LinearScope::default(), by: By::Anyone },
+                }),
+                node("j1", NodeKind::Join(Join::default())),
+                node("talk", NodeKind::Talk { prompt: String::new() }),
+            ],
+            edges: vec![edge("t1", "j1"), edge("t2", "j1"), edge("j1", "talk")],
+        });
+        assert_eq!(available(&joined_change, std::slice::from_ref(&joined_change)), Err(JOIN_LINEAR_CHANGE_NOT_YET.into()));
+
+        let mut joined_non_change = workflow(json!({ "kind": "linear-label", "label": "Bug" }));
+        joined_non_change.graph = Some(Graph {
+            nodes: vec![
+                node("t1", NodeKind::Trigger { watch: Watch::LinearLabel { label: "Bug".into() } }),
+                node("t2", NodeKind::Trigger { watch: Watch::SlackMention { channel: "#qa".into() } }),
+                node("j1", NodeKind::Join(Join::default())),
+                node("talk", NodeKind::Talk { prompt: String::new() }),
+            ],
+            edges: vec![edge("t1", "j1"), edge("t2", "j1"), edge("j1", "talk")],
+        });
+        assert_eq!(available(&joined_non_change, std::slice::from_ref(&joined_non_change)), Ok(()));
+    }
+
+    #[test]
     fn a_bot_allows_a_github_issue_trigger_and_still_caps_sessions() {
         let gh = workflow(json!({ "kind": "github-issue", "repo": "acme/app", "label": "bug" }));
         assert_eq!(available(&gh, std::slice::from_ref(&gh)), Ok(()));
@@ -770,6 +818,18 @@ mod tests {
             assert!(works_in_project(&gh_pr, "github.com/acme/other"), "workflow.repo still matches too");
             assert!(!works_in_project(&gh_pr, "github.com/acme/unrelated"));
         }
+
+        let node = |id: &str, watch: Watch| Node { id: NodeId(id.into()), name: id.into(), position: [0, 0], group_name: None, kind: NodeKind::Trigger { watch } };
+        let mut second = workflow(json!({ "kind": "linear-label", "label": "Bug" }));
+        second.graph = Some(Graph {
+            nodes: vec![
+                node("linear", Watch::LinearLabel { label: "Bug".into() }),
+                node("issue", Watch::GithubIssue { repo: "acme/app".into(), label: "bug".into() }),
+            ],
+            edges: vec![],
+        });
+        assert!(works_in_project(&second, "github.com/acme/app"), "a second trigger's repo matches too");
+        assert!(!works_in_project(&second, "github.com/acme/other"));
 
         let empty_issue = workflow(json!({ "kind": "github-issue", "repo": "", "label": "" }));
         assert!(!works_in_project(&empty_issue, "github.com/acme/app"));

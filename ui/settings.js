@@ -337,7 +337,7 @@ function settingsSection(section) {
 const settingsSectionOf = (name) => settingsSections.find((s) => s.page === name);
 let page = load("settings-page") || "general";
 /** Names from the connected Linear workspace and Slack channels, for the connector form's suggestions. */
-let suggestions = { labels: [], columns: [], teams: [], channels: [], folders: [], repos: [], models: [] };
+let suggestions = { labels: [], columns: [], teams: [], users: [], channels: [], folders: [], repos: [], models: [] };
 
 const settingsOpen = () => document.body.dataset.page === "settings";
 
@@ -432,12 +432,13 @@ function showPage(name) {
   if (name === "connectors") pendingWorkflow = null;
   delete settingsPage.dataset.view;
   renderSettingsNav();
-  if (name === "connectors" && settings.linear && !suggestions.labels.length) {
+  if (name === "connectors" && settings.linear && !suggestions.labels.length && !suggestions.users.length) {
     connectorCall("linear_suggestions").then((found) => {
-      Object.assign(suggestions, found);
-      fillList("linear-labels", found.labels);
-      fillList("linear-columns", found.columns);
-      fillList("linear-teams", found.teams);
+      Object.assign(suggestions, { labels: [], columns: [], teams: [], users: [], ...found });
+      fillList("linear-labels", suggestions.labels);
+      fillList("linear-columns", suggestions.columns);
+      fillList("linear-teams", suggestions.teams);
+      if (suggestions.users.length && view.name === "edit" && document.getElementById("save-connector")) redraw();
     }, console.warn);
   }
   if (name === "connectors" && hasSlack() && !suggestions.channels.length) loadSlackChannels("");
@@ -770,19 +771,29 @@ let posthogHost = "us";
 /** Whether the PostHog card shows its form beside connected projects, after Add a project. */
 let posthogAdding = false;
 
+const nodeTypeOf = (node) => node?.type ?? node?.kind;
+const graphTriggers = (c) => (c?.graph?.nodes ?? []).filter((n) => nodeTypeOf(n) === "trigger");
+const connectorWatches = (c) => {
+  const list = graphTriggers(c).map((n) => n.watch).filter(Boolean);
+  return list.length ? list : c?.trigger ? [c.trigger] : [];
+};
+const COMBINABLE_TRIGGERS = Object.keys(TRIGGERS).filter((k) => k !== "called" && k !== "manual");
+
 /** Every connected PostHog project, the default first. An older hub only answers the one `posthog`. */
 const posthogProjects = () => (settings.posthog_projects?.length ? settings.posthog_projects : settings.posthog ? [settings.posthog] : []);
-/** The project a workflow's PostHog trigger reads: the one it names, or the default when it names none.
+/** The project a PostHog watch reads: the one it names, or the default when it names none.
  * An imported file leaves the name out as null, which reads none until one is picked. */
-const posthogProjectOf = (c) => {
-  const id = c.trigger?.source?.project;
+const posthogProjectOfWatch = (watch) => {
+  const id = watch?.source?.project;
   if (id === null) return undefined;
   return id ? posthogProjects().find((p) => p.project === id) : posthogProjects()[0];
 };
 const posthogProjectName = (p) => p.project_name || `project ${p.project}`;
 /** The workflows that read a project; one that names none reads the default. */
 const posthogProjectUsers = (project) =>
-  (settings.connectors ?? []).filter((c) => c.trigger?.kind === "observability" && posthogProjectOf(c) === project).map((c) => c.name);
+  (settings.connectors ?? [])
+    .filter((c) => connectorWatches(c).some((w) => w?.kind === "observability" && posthogProjectOfWatch(w) === project))
+    .map((c) => c.name);
 
 function posthogProjectRow(project, isDefault) {
   const users = posthogProjectUsers(project);
@@ -977,10 +988,10 @@ function slackBotSelect(c) {
 /** With two projects or more, which one the workflow reads, saved by its id so that removing the
  * default never moves the workflow to another project. A workflow from before several projects
  * names none, and reads the default until it is saved here. */
-function posthogProjectSelect(c) {
+function posthogProjectSelect(watch, prefix = "trigger") {
   const projects = posthogProjects();
-  const unpicked = c.trigger.source?.project === null;
-  const named = c.trigger.source?.project ?? "";
+  const unpicked = watch?.source?.project === null;
+  const named = watch?.source?.project ?? "";
   if (projects.length < (unpicked ? 1 : 2) && !named) return "";
   const ids = projects.map((p) => p.project);
   if (named && !ids.includes(named)) ids.push(named);
@@ -990,10 +1001,14 @@ function posthogProjectSelect(c) {
     return `${posthogProjectName(p)} on ${posthogHostName(p.host)}${p === projects[0] ? " (default)" : ""}`;
   };
   const ask = unpicked ? `<option value="" disabled selected>Pick a project</option>` : "";
-  return `<label>Project <select data-bind="trigger.source.project">${ask}${options(ids, label, unpicked ? "" : named || projects[0].project)}</select></label>`;
+  return `<label>Project <select data-bind="${esc(prefix)}.source.project">${ask}${options(ids, label, unpicked ? "" : named || projects[0].project)}</select></label>`;
 }
 
-const kindHtml = (c) => `<label>Starts when ${select("trigger.kind", Object.keys(TRIGGERS), (t) => TRIGGERS[t].text, c.trigger.kind)}</label>`;
+const kindHtml = (watch, prefix = "trigger", multi = false) => {
+  const current = watch?.kind ?? "called";
+  const kinds = multi ? [...new Set([current, ...COMBINABLE_TRIGGERS])] : Object.keys(TRIGGERS);
+  return `<label>Starts when ${select(`${prefix}.kind`, kinds, (t) => TRIGGERS[t]?.text ?? t, current)}</label>`;
+};
 
 /** A column the session moves the Linear issue to, matching the backend's `Stage`. The session
  * defaults panel edits the name; a move-column step in the map moves it hub-side. */
@@ -1008,29 +1023,43 @@ const moveStep = (stage) => ({
     <p class="hint">Matched by name, ignoring case, within the issue's team.${subject(c) === "thread" ? " A thread has no issue until the session files one, so this applies from then on." : ""}</p>`,
 });
 
-const linearScopeIssues = ({ trigger }) => [trigger.scope?.team === null && "Name the Linear team.", trigger.scope?.project === null && "Name the Linear project."];
+const linearScopeIssues = (watch) => [watch?.scope?.team === null && "Name the Linear team.", watch?.scope?.project === null && "Name the Linear project."];
 
-const linearScopeFields = (c) => {
-  const scope = c.trigger.scope ?? LINEAR_SCOPE();
+const linearScopeFields = (watch, prefix = "trigger") => {
+  const scope = watch?.scope ?? LINEAR_SCOPE();
   return `<div class="grid">
-      <label>Team ${input("trigger.scope.team", scope.team ?? "", 'list="linear-teams" placeholder="Any team"')}</label>
-      <label>Project ${input("trigger.scope.project", scope.project ?? "", 'placeholder="Any project"')}</label>
+      <label>Team ${input(`${prefix}.scope.team`, scope.team ?? "", 'list="linear-teams" placeholder="Any team"')}</label>
+      <label>Project ${input(`${prefix}.scope.project`, scope.project ?? "", 'placeholder="Any project"')}</label>
     </div>
-    <label>Changed by ${select("trigger.by", Object.keys(CHANGED_BY), (k) => CHANGED_BY[k], c.trigger.by || "anyone")}</label>`;
+    <label>Changed by ${select(`${prefix}.by`, Object.keys(CHANGED_BY), (k) => CHANGED_BY[k], watch?.by || "anyone")}</label>`;
 };
 
-/** Anyone, you, or nobody. A person already saved on the workflow stays as its own choice. */
-function assignedToHtml(c) {
-  const to = c.trigger.to ?? { kind: "me" };
-  const labels = { anyone: "Anyone", me: "Me", nobody: "Nobody" };
-  const values = ["anyone", "me", "nobody"];
-  let selected = labels[to.kind] ? to.kind : "me";
+/** Anyone, you, nobody, or a Linear workspace user. A person already saved stays selectable before suggestions load. */
+function assignedToHtml(watch, prefix = "trigger") {
+  const to = watch?.to ?? { kind: "me" };
+  const builtIn = [
+    ["anyone", "Anyone"],
+    ["me", "Me"],
+    ["nobody", "Nobody"],
+  ];
+  let selected = builtIn.some(([k]) => k === to.kind) ? to.kind : "me";
+  const users = [...(suggestions.users ?? [])];
   if (to.kind === "user") {
     selected = `user:${to.id ?? ""}`;
-    values.push(selected);
-    labels[selected] = (to.name ?? "").trim() || "A saved person";
+    if (!users.some((u) => u.id === (to.id ?? ""))) {
+      users.push({ id: to.id ?? "", name: (to.name ?? "").trim() || "A saved person" });
+    }
   }
-  return `<label>Assigned to ${select("trigger.to.kind", values, (id) => labels[id], selected)}</label>`;
+  const builtInHtml = builtIn.map(([val, label]) => `<option value="${esc(val)}"${val === selected ? " selected" : ""}>${esc(label)}</option>`).join("");
+  const usersHtml = users.length
+    ? `<optgroup label="Linear users">${users
+        .map((u) => {
+          const val = `user:${u.id}`;
+          return `<option value="${esc(val)}"${val === selected ? " selected" : ""}>${esc(u.name || u.id || "A saved person")}</option>`;
+        })
+        .join("")}</optgroup>`
+    : "";
+  return `<label>Assigned to <select data-bind="${esc(prefix)}.to.kind">${builtInHtml}${usersHtml}</select></label>`;
 }
 
 /** Every step a connector can run. `flowOf` puts them in order; the backend runs them. */
@@ -1041,10 +1070,10 @@ const STEPS = {
     app: "Linear",
     title: "Issue gets a label",
     trigger: true,
-    summary: (c) => (c.trigger.label.trim() ? `Label “${c.trigger.label.trim()}”` : "Name a label"),
-    issues: (c) => [!settings.linear && "Connect Linear under Connectors.", !c.trigger.label.trim() && "Name the label that starts a session."].filter(Boolean),
-    fields: (c) => `${kindHtml(c)}${connectForHtml("linear-label")}
-      <label>Label ${input("trigger.label", c.trigger.label, 'list="linear-labels" placeholder="claude"')}</label>
+    summary: (c, watch = c.trigger) => ((watch?.label ?? "").trim() ? `Label “${watch.label.trim()}”` : "Name a label"),
+    issues: (c, watch = c.trigger) => [!settings.linear && "Connect Linear under Connectors.", !(watch?.label ?? "").trim() && "Name the label that starts a session."].filter(Boolean),
+    fields: (c, watch = c.trigger, prefix = "trigger", multi = false) => `${kindHtml(watch, prefix, multi)}${connectForHtml("linear-label")}
+      <label>Label ${input(`${prefix}.label`, watch?.label ?? "", 'list="linear-labels" placeholder="claude"')}</label>
       <p class="hint">pinned checks Linear every minute, only for issues created after the workflow is saved, and starts each issue once.</p>`,
   },
   "linear-status-trigger": {
@@ -1053,28 +1082,28 @@ const STEPS = {
     app: "Linear",
     title: "Issue changes status",
     trigger: true,
-    summary: (c) => {
-      if (c.trigger.from === null || c.trigger.to === null) return "Name a status";
-      const from = (c.trigger.from ?? "").trim();
-      const to = (c.trigger.to ?? "").trim();
+    summary: (c, watch = c.trigger) => {
+      if (watch?.from === null || watch?.to === null) return "Name a status";
+      const from = (watch?.from ?? "").trim();
+      const to = (watch?.to ?? "").trim();
       if (from && to) return `From “${from}” to “${to}”`;
       if (to) return `To “${to}”`;
       if (from) return `Leaves “${from}”`;
       return "Any status change";
     },
-    issues: (c) =>
+    issues: (c, watch = c.trigger) =>
       [
         !settings.linear && "Connect Linear under Connectors.",
-        c.trigger.from === null && "Name the status the issue leaves.",
-        c.trigger.to === null && "Name the status the issue moves to.",
-        ...linearScopeIssues(c),
+        watch?.from === null && "Name the status the issue leaves.",
+        watch?.to === null && "Name the status the issue moves to.",
+        ...linearScopeIssues(watch),
       ].filter(Boolean),
-    fields: (c) => `${kindHtml(c)}${connectForHtml("linear-status")}
+    fields: (c, watch = c.trigger, prefix = "trigger", multi = false) => `${kindHtml(watch, prefix, multi)}${connectForHtml("linear-status")}
       <div class="grid">
-        <label>From ${input("trigger.from", c.trigger.from ?? "", 'list="linear-columns" placeholder="Any column"')}</label>
-        <label>To ${input("trigger.to", c.trigger.to ?? "", 'list="linear-columns" placeholder="Any column"')}</label>
+        <label>From ${input(`${prefix}.from`, watch?.from ?? "", 'list="linear-columns" placeholder="Any column"')}</label>
+        <label>To ${input(`${prefix}.to`, watch?.to ?? "", 'list="linear-columns" placeholder="Any column"')}</label>
       </div>
-      ${linearScopeFields(c)}
+      ${linearScopeFields(watch, prefix)}
       <p class="hint">pinned checks Linear every minute. Empty From or To means any column. Each matching change after the workflow is saved starts one session. With both empty, a column this workflow moves the issue to starts it again.</p>`,
   },
   "linear-assigned-trigger": {
@@ -1083,17 +1112,18 @@ const STEPS = {
     app: "Linear",
     title: "Issue is assigned",
     trigger: true,
-    summary: (c) => {
-      const to = c.trigger.to ?? {};
+    summary: (c, watch = c.trigger) => {
+      const to = watch?.to ?? {};
       if (to.kind === "anyone") return "Assigned to anyone";
       if (to.kind === "nobody") return "Unassigned";
       if (to.kind === "user") return (to.name ?? "").trim() ? `Assigned to ${(to.name ?? "").trim()}` : "Assigned to a person";
       return "Assigned to me";
     },
-    issues: (c) => [!settings.linear && "Connect Linear under Connectors.", c.trigger.to?.kind === "user" && !(c.trigger.to.id ?? "").trim() && "Name the person.", ...linearScopeIssues(c)].filter(Boolean),
-    fields: (c) => `${kindHtml(c)}${connectForHtml("linear-assigned")}
-      ${assignedToHtml(c)}
-      ${linearScopeFields(c)}
+    issues: (c, watch = c.trigger) =>
+      [!settings.linear && "Connect Linear under Connectors.", watch?.to?.kind === "user" && !(watch.to.id ?? "").trim() && "Name the person.", ...linearScopeIssues(watch)].filter(Boolean),
+    fields: (c, watch = c.trigger, prefix = "trigger", multi = false) => `${kindHtml(watch, prefix, multi)}${connectForHtml("linear-assigned")}
+      ${assignedToHtml(watch, prefix)}
+      ${linearScopeFields(watch, prefix)}
       <p class="hint">pinned checks Linear every minute. Me is the Linear user of the connected key. Each matching assignment after the workflow is saved starts one session.</p>`,
   },
   "slack-trigger": {
@@ -1102,11 +1132,11 @@ const STEPS = {
     app: "Slack",
     title: "Bot is @mentioned",
     trigger: true,
-    summary: (c) => (c.trigger.channel.trim() ? `in #${c.trigger.channel.trim().replace(/^#/, "")}` : "Name a channel"),
-    issues: (c) => [!hasSlack() && "Connect Slack under Connectors.", !c.trigger.channel.trim() && "Name the channel to watch."].filter(Boolean),
-    fields: (c) => `${kindHtml(c)}${connectForHtml(c.trigger.kind)}
+    summary: (c, watch = c.trigger) => ((watch?.channel ?? "").trim() ? `in #${watch.channel.trim().replace(/^#/, "")}` : "Name a channel"),
+    issues: (c, watch = c.trigger) => [!hasSlack() && "Connect Slack under Connectors.", !(watch?.channel ?? "").trim() && "Name the channel to watch."].filter(Boolean),
+    fields: (c, watch = c.trigger, prefix = "trigger", multi = false) => `${kindHtml(watch, prefix, multi)}${connectForHtml(watch?.kind ?? "slack-mention")}
 ${slackBotSelect(c)}
-      <label>Channel ${input("trigger.channel", c.trigger.channel, 'list="slack-channels" placeholder="support"')}</label>
+      <label>Channel ${input(`${prefix}.channel`, watch?.channel ?? "", 'list="slack-channels" placeholder="support"')}</label>
       <p class="hint">Invite the bot with <code>/invite @your-bot</code>. Each new thread that mentions it starts one session, checked every minute.</p>`,
   },
   "message-trigger": {
@@ -1115,12 +1145,12 @@ ${slackBotSelect(c)}
     app: "Slack",
     title: "Message in channel",
     trigger: true,
-    summary: (c) => (c.trigger.channel.trim() ? `in #${c.trigger.channel.trim().replace(/^#/, "")}` : "Name a channel"),
-    issues: (c) => [!hasSlack() && "Connect Slack under Connectors.", !c.trigger.channel.trim() && "Name the channel to watch."].filter(Boolean),
-    fields: (c) => `${kindHtml(c)}${connectForHtml(c.trigger.kind)}
+    summary: (c, watch = c.trigger) => ((watch?.channel ?? "").trim() ? `in #${watch.channel.trim().replace(/^#/, "")}` : "Name a channel"),
+    issues: (c, watch = c.trigger) => [!hasSlack() && "Connect Slack under Connectors.", !(watch?.channel ?? "").trim() && "Name the channel to watch."].filter(Boolean),
+    fields: (c, watch = c.trigger, prefix = "trigger", multi = false) => `${kindHtml(watch, prefix, multi)}${connectForHtml(watch?.kind ?? "slack-message")}
 ${slackBotSelect(c)}
-      <label>Channel ${input("trigger.channel", c.trigger.channel, 'list="slack-channels" placeholder="support"')}</label>
-      ${check("trigger.apps", !!c.trigger.apps, "Also read posts from apps and integrations")}
+      <label>Channel ${input(`${prefix}.channel`, watch?.channel ?? "", 'list="slack-channels" placeholder="support"')}</label>
+      ${check(`${prefix}.apps`, !!watch?.apps, "Also read posts from apps and integrations")}
       <p class="hint">Invite the bot with <code>/invite @your-bot</code>. Every new message a person posts in the channel is sorted once, checked every minute. Thread replies are skipped, and so are apps and bots unless the box is ticked. Your own pinned bots are never read.</p>`,
   },
   "called-trigger": {
@@ -1131,9 +1161,9 @@ ${slackBotSelect(c)}
     trigger: true,
     summary: (c) => (routesTo(c).length ? `from ${[...new Set(routesTo(c).map((r) => r.router))].join(", ")}` : "No workflow routes here yet"),
     issues: () => [!hasSlack() && "Connect Slack under Connectors."].filter(Boolean),
-    fields: (c) => {
+    fields: (c, watch = c.trigger, prefix = "trigger", multi = false) => {
       const from = routesTo(c).map((r) => `“${esc(r.router)}” sorts a message into “${esc(r.category)}”`);
-      return `${kindHtml(c)}${connectForHtml("called")}
+      return `${kindHtml(watch, prefix, multi)}${connectForHtml("called")}
         <p class="hint">${
           from.length
             ? `Runs when ${orList(from)}. Claude answers in that message's thread as it does a mention.`
@@ -1149,7 +1179,7 @@ ${slackBotSelect(c)}
     trigger: true,
     summary: () => "Only when you click Run now",
     issues: () => [],
-    fields: (c) => `${kindHtml(c)}
+    fields: (c, watch = c.trigger, prefix = "trigger", multi = false) => `${kindHtml(watch, prefix, multi)}
       <p class="hint">This workflow does not watch any integration. Start it whenever you want with Run now.</p>`,
   },
   "observability-trigger": {
@@ -1158,19 +1188,19 @@ ${slackBotSelect(c)}
     app: "PostHog",
     title: "New error",
     trigger: true,
-    summary: (c) => {
-      const project = posthogProjectOf(c);
+    summary: (c, watch = c.trigger) => {
+      const project = posthogProjectOfWatch(watch);
       return project ? `in ${posthogProjectName(project)}` : posthogProjects().length ? "Pick a PostHog project" : "Connect PostHog";
     },
-    issues: (c) =>
+    issues: (c, watch = c.trigger) =>
       [
         !posthogProjects().length && "Connect PostHog under Connectors.",
-        posthogProjects().length && !posthogProjectOf(c) && (c.trigger.source.project === null ? "Pick a PostHog project." : `PostHog project ${c.trigger.source.project} is not connected: pick another one.`),
+        posthogProjects().length && !posthogProjectOfWatch(watch) && (watch?.source?.project === null ? "Pick a PostHog project." : `PostHog project ${watch?.source?.project} is not connected: pick another one.`),
       ].filter(Boolean),
-    fields: (c) => {
-      const project = posthogProjectOf(c);
-      return `${kindHtml(c)}${connectForHtml("observability")}
-      ${posthogProjectSelect(c)}
+    fields: (c, watch = c.trigger, prefix = "trigger", multi = false) => {
+      const project = posthogProjectOfWatch(watch);
+      return `${kindHtml(watch, prefix, multi)}${connectForHtml("observability")}
+      ${posthogProjectSelect(watch, prefix)}
       ${project ? `<p class="hint">Reads project <b>${esc(project.project_name || project.project)}</b> (${esc(project.project)}) on ${esc(posthogHostName(project.host))}.</p>` : ""}
       <p class="hint">pinned checks PostHog every minute, only for errors first seen after the workflow is saved, turned on or moved to another project, and starts each error once. Resolved and suppressed errors start nothing.</p>`;
     },
@@ -1181,23 +1211,23 @@ ${slackBotSelect(c)}
     app: "GitHub",
     title: "Issue gets a label",
     trigger: true,
-    summary: (c) => {
-      const repo = (c.trigger.repo ?? "").trim();
-      if (c.trigger.repo === null || !repo) return "Pick a repository";
-      if (c.trigger.label === null) return "Name a label";
-      const label = (c.trigger.label ?? "").trim();
+    summary: (c, watch = c.trigger) => {
+      const repo = (watch.repo ?? "").trim();
+      if (watch.repo === null || !repo) return "Pick a repository";
+      if (watch.label === null) return "Name a label";
+      const label = (watch.label ?? "").trim();
       return label ? `${repo} · “${label}”` : `${repo} · any new issue`;
     },
-    issues: (c) =>
+    issues: (c, watch = c.trigger) =>
       [
         !settings.github && "Connect GitHub under Connectors.",
-        (c.trigger.repo === null || !(c.trigger.repo ?? "").trim()) && "Pick a GitHub repository (owner/repo).",
-        c.trigger.label === null && "Name the GitHub label.",
+        (watch.repo === null || !(watch.repo ?? "").trim()) && "Pick a GitHub repository (owner/repo).",
+        watch.label === null && "Name the GitHub label.",
       ].filter(Boolean),
-    fields: (c) => `${kindHtml(c)}${connectForHtml("github-issue")}
-      <label>Repository ${input("trigger.repo", c.trigger.repo ?? "", 'list="github-repos" placeholder="owner/repo" autocomplete="off" spellcheck="false"')}</label>
-      <label>Label ${input("trigger.label", c.trigger.label ?? "", 'placeholder="claude (leave empty for any new issue)" autocomplete="off"')}</label>
-      <p class="hint" data-empty-label-hint${c.trigger.label !== null && !(c.trigger.label ?? "").trim() ? "" : " hidden"}>With no label on a public repository, anyone who opens an issue can start a session.</p>
+    fields: (c, watch = c.trigger, prefix = "trigger", multi = false) => `${kindHtml(watch, prefix, multi)}${connectForHtml("github-issue")}
+      <label>Repository ${input(`${prefix}.repo`, watch.repo ?? "", 'list="github-repos" placeholder="owner/repo" autocomplete="off" spellcheck="false"')}</label>
+      <label>Label ${input(`${prefix}.label`, watch.label ?? "", 'placeholder="claude (leave empty for any new issue)" autocomplete="off"')}</label>
+      <p class="hint" data-empty-label-hint${startsOnAnyIssue(watch) ? "" : " hidden"}>With no label on a public repository, anyone who opens an issue can start a session.</p>
       <p class="hint">pinned checks GitHub every minute, only for open issues created or labeled after the workflow is saved, and starts each issue once.</p>`,
   },
   "github-pr-trigger": {
@@ -1206,34 +1236,40 @@ ${slackBotSelect(c)}
     app: "GitHub",
     title: "Pull request event",
     trigger: true,
-    summary: (c) => {
-      const repo = (c.trigger.repo ?? "").trim();
-      if (c.trigger.repo === null || !repo) return "Pick a repository";
-      if (c.trigger.base === null) return "Name a base branch";
-      if (c.trigger.label === null) return "Name a label";
-      const parts = [repo, githubPrEvent(c.trigger).short];
-      const base = (c.trigger.base ?? "").trim();
-      const label = (c.trigger.label ?? "").trim();
+    summary: (c, watch = c.trigger) => {
+      const repo = (watch.repo ?? "").trim();
+      if (watch.repo === null || !repo) return "Pick a repository";
+      if (watch.base === null) return "Name a base branch";
+      if (watch.label === null) return "Name a label";
+      const parts = [repo, githubPrEvent(watch).short];
+      const base = (watch.base ?? "").trim();
+      const label = (watch.label ?? "").trim();
       if (base) parts.push(`base ${base}`);
       if (label) parts.push(`“${label}”`);
       return parts.join(" · ");
     },
-    issues: (c) =>
+    issues: (c, watch = c.trigger) =>
       [
         !settings.github && "Connect GitHub under Connectors.",
-        (c.trigger.repo === null || !(c.trigger.repo ?? "").trim()) && "Pick a GitHub repository (owner/repo).",
-        c.trigger.base === null && "Name the base branch.",
-        c.trigger.label === null && "Name the GitHub label.",
+        (watch.repo === null || !(watch.repo ?? "").trim()) && "Pick a GitHub repository (owner/repo).",
+        watch.base === null && "Name the base branch.",
+        watch.label === null && "Name the GitHub label.",
       ].filter(Boolean),
-    fields: (c) => `${kindHtml(c)}${connectForHtml("github-pr")}
-      <label>Event ${select("trigger.on", Object.keys(GITHUB_PR_EVENTS), (k) => GITHUB_PR_EVENTS[k].label, c.trigger.on || "opened")}</label>
-      <label>Repository ${input("trigger.repo", c.trigger.repo ?? "", 'list="github-repos" placeholder="owner/repo" autocomplete="off" spellcheck="false"')}</label>
-      <label>Base branch ${input("trigger.base", c.trigger.base ?? "", 'placeholder="Any branch (e.g. main)" autocomplete="off" spellcheck="false"')}</label>
-      <label>Label ${input("trigger.label", c.trigger.label ?? "", 'placeholder="Any label (optional)" autocomplete="off"')}</label>
-      ${c.trigger.on === "merged" ? "" : check("trigger.drafts", !!c.trigger.drafts, "Include draft pull requests")}
-      ${check("trigger.forks", !!c.trigger.forks, "Include pull requests from forks")}
+    fields: (c, watch = c.trigger, prefix = "trigger", multi = false) => `${kindHtml(watch, prefix, multi)}${connectForHtml("github-pr")}
+      <label>Event ${select(`${prefix}.on`, Object.keys(GITHUB_PR_EVENTS), (k) => GITHUB_PR_EVENTS[k].label, watch.on || "opened")}</label>
+      <label>Repository ${input(`${prefix}.repo`, watch.repo ?? "", 'list="github-repos" placeholder="owner/repo" autocomplete="off" spellcheck="false"')}</label>
+      <label>Base branch ${input(`${prefix}.base`, watch.base ?? "", 'placeholder="Any branch (e.g. main)" autocomplete="off" spellcheck="false"')}</label>
+      <label>Label ${input(`${prefix}.label`, watch.label ?? "", 'placeholder="Any label (optional)" autocomplete="off"')}</label>
+      ${watch.on === "merged" ? "" : check(`${prefix}.drafts`, !!watch.drafts, "Include draft pull requests")}
+      ${check(`${prefix}.forks`, !!watch.forks, "Include pull requests from forks")}
       <p class="hint">Off by default so pull requests from outside forks do not run untrusted code.</p>
       <p class="hint">pinned checks GitHub every minute and starts a session when a matching pull request event happens after the workflow is saved.</p>`,
+  },
+  join: {
+    tone: "join",
+    icon: "⋀",
+    app: "Workflow",
+    title: "Join triggers",
   },
   ticket: {
     tone: "linear",
@@ -1384,6 +1420,14 @@ ${slackBotSelect(c)}
 
 /** A connector's steps in run order, each with the event that leads into it. */
 const flowOf = (c) => {
+  const triggers = graphTriggers(c);
+  if (triggers.length > 1) {
+    const steps = triggers.map((t) => TRIGGERS[t.watch?.kind]?.step).filter(Boolean).map((step) => [step]);
+    if (!steps.length) return [];
+    if ((c.graph?.nodes ?? []).some((n) => nodeTypeOf(n) === "join")) steps.push(["join"]);
+    steps.push(["agent", ""]);
+    return steps;
+  }
   // One workflow with a trigger this app doesn't know must not blank the whole page.
   const known = TRIGGERS[c.trigger?.kind];
   if (!known) return [];
@@ -1619,8 +1663,18 @@ function cardHtml(c, i) {
  * with `state: "started"`, or `{ state: "refused", error }`. Kept while the app runs. */
 const runNow = new Map();
 
+const hasSessionStep = (c) => (c?.graph?.nodes ?? []).some((n) => nodeTypeOf(n) === "session" || nodeTypeOf(n) === "talk");
+
 /** Why a workflow has no session of its own to run now, or null when it has one. */
 function runNowBlocked(c) {
+  const triggers = graphTriggers(c);
+  if (triggers.length > 1) {
+    if (triggers.some((t) => !TRIGGERS[t.watch?.kind])) return "Repair its trigger first.";
+    if ((c.trigger?.kind ?? triggers[0]?.watch?.kind) === "slack-message" && !hasSessionStep(c)) {
+      return "It sorts Slack messages into other workflows and has no session of its own.";
+    }
+    return null;
+  }
   if (c.trigger?.kind === "slack-message") return "It sorts Slack messages into other workflows and has no session of its own.";
   if (c.trigger?.kind === "called") return "It answers only the Slack threads another workflow hands it.";
   if (!TRIGGERS[c.trigger?.kind]) return "Repair its trigger first.";
@@ -1648,13 +1702,65 @@ function who(c) {
   return c.ask ? `${c.ask.model.trim() || "a model"} classifies it, then ${agent}` : agent;
 }
 
+function shortWatchPhrase(watch) {
+  const kind = watch?.kind;
+  if (kind === "linear-label") return (watch.label ?? "").trim() ? `Label “${watch.label.trim()}”` : "Linear label";
+  if (kind === "linear-status") {
+    const from = (watch.from ?? "").trim();
+    const to = (watch.to ?? "").trim();
+    if (from && to) return `“${from}” → “${to}”`;
+    if (to) return `“${to}”`;
+    if (from) return `Leaves “${from}”`;
+    return "Status change";
+  }
+  if (kind === "linear-assigned") return watch.to?.kind === "nobody" ? "Unassigned" : `Assigned to ${assignedTo(watch.to)}`;
+  if (kind === "slack-mention") return (watch.channel ?? "").trim() ? `@mention in #${watch.channel.trim().replace(/^#/, "")}` : "Slack @mention";
+  if (kind === "slack-message") return (watch.channel ?? "").trim() ? `#${watch.channel.trim().replace(/^#/, "")}` : "Slack message";
+  if (kind === "observability") return "PostHog error";
+  if (kind === "called") return "Called";
+  if (kind === "manual") return "Manual";
+  return kind ?? "Trigger";
+}
+
+function multiTriggerPhrase(c) {
+  const triggers = graphTriggers(c);
+  const joins = (c.graph?.nodes ?? []).filter((n) => nodeTypeOf(n) === "join");
+  const edges = c.graph?.edges ?? [];
+  const joinedIds = new Set();
+  const clauses = [];
+  for (const j of joins) {
+    const members = [];
+    for (const e of edges) {
+      if (e.to !== j.id) continue;
+      const t = triggers.find((n) => n.id === e.from);
+      if (t && !members.includes(t)) {
+        members.push(t);
+        joinedIds.add(t.id);
+      }
+    }
+    if (members.length) clauses.push({ and: members.map((t) => shortWatchPhrase(t.watch)) });
+  }
+  for (const t of triggers) {
+    if (!joinedIds.has(t.id)) clauses.push({ single: shortWatchPhrase(t.watch) });
+  }
+  const wrap = clauses.length > 1;
+  return clauses
+    .map((item) => (item.and ? (wrap && item.and.length > 1 ? `(${item.and.join(" AND ")})` : item.and.join(" AND ")) : item.single))
+    .join(" OR ");
+}
+
 function sentence(c) {
-  // An unknown trigger still gets a card, so the workflow can be opened and fixed.
-  if (!TRIGGERS[c.trigger?.kind]) return "Open this workflow to repair its trigger.";
   const machine = (account || isBox(c)) && c.machine ? ` on ${isBox(c) ? "a fresh Upstash Box" : runOnName(c)}` : "";
   const as = connectorAccountName(c) ? ` with the ${connectorAccountName(c)} account` : "";
   const folder = isBox(c) ? folderName((c.repo ?? "").replace(/\.git$/, "")) : folderName(c.folder ?? "");
   const where = (folder ? ` in ${folder}${machine}` : machine) + as;
+  const triggers = graphTriggers(c);
+  if (triggers.length > 1) {
+    if (triggers.some((t) => !TRIGGERS[t.watch?.kind])) return "Open this workflow to repair its trigger.";
+    return `When ${multiTriggerPhrase(c)}, ${who(c)} runs${where}.`;
+  }
+  // An unknown trigger still gets a card, so the workflow can be opened and fixed.
+  if (!TRIGGERS[c.trigger?.kind]) return "Open this workflow to repair its trigger.";
   const then = c.fix === "off" ? "answers in the thread" : "answers in the thread and fixes bugs";
   return TRIGGERS[c.trigger.kind].sentence(c, where, then);
 }
@@ -1729,6 +1835,7 @@ const WATCH_STEP = {
 };
 const LINEAR_TRIGGER = new Set(["linear-label", "linear-status", "linear-assigned"]);
 const GITHUB_TRIGGER = new Set(["github-issue", "github-pr"]);
+const startsOnAnyIssue = (watch) => watch?.kind === "github-issue" && watch.label !== null && !(watch.label ?? "").trim();
 
 const graphNodeKind = (node) => node.type ?? node.kind;
 
@@ -1740,13 +1847,6 @@ function syncTriggerFromWatch(c, watch) {
   else c.trigger = next;
 }
 
-function syncWatchFromTrigger(c) {
-  const node = c.graph?.nodes?.find((n) => graphNodeKind(n) === "trigger");
-  const watch = graphApi()?.watchOf?.(c.trigger);
-  if (!node || !watch) return;
-  node.watch = watch;
-}
-
 const OLDER_HUB = "This workflow comes from an older hub; update the hub.";
 
 /** What each node does, in its own words on the canvas picker and at the top of its panel. */
@@ -1754,6 +1854,7 @@ function graphNodeUi(node, c) {
   const type = graphNodeKind(node);
   const agent = antigravityFor(c, node) ? { tone: "", icon: icon("antigravity"), app: "Antigravity" } : { tone: "claude", icon: "✳", app: "Claude Code" };
   if (type === "trigger") return { ...(STEPS[WATCH_STEP[node.watch?.kind ?? "called"]] ?? STEPS["called-trigger"]), about: "Starts the run when something happens." };
+  if (type === "join") return { tone: "join", icon: "⋀", app: "Workflow", title: "Join", about: "Waits for every connected trigger to match before continuing." };
   if (type === "classify") return { tone: "vercel", icon: "▲", app: "Vercel AI Gateway", title: "Classify", about: "Asks a model about the trigger, then continues down the matching answer." };
   if (type === "switch") return { tone: "switch", icon: "⇉", app: "Workflow", title: "Switch", about: "Continues down the first case matching an earlier answer. Asks nothing itself." };
   if (type === "talk") return { ...agent, title: "Talk to the session", about: "Types text into the run's session, opening it first." };
@@ -1776,7 +1877,17 @@ function graphNodeSummary(node, c) {
   const type = graphNodeKind(node);
   if (type === "trigger") {
     const step = WATCH_STEP[node.watch?.kind ?? "called"];
-    return STEPS[step]?.summary?.({ ...c, trigger: legacyTriggerFromWatch(node.watch) }) ?? node.name;
+    return STEPS[step]?.summary?.(c, node.watch) ?? node.name;
+  }
+  if (type === "join") {
+    const api = graphApi();
+    const inputs = api?.joinInputs?.(c.graph, node.id) ?? [];
+    if (inputs.length < 2) return "Connect 2+ triggers";
+    const matchBy = node.matchBy?.kind ?? "auto";
+    if (api?.isAllLinearJoin?.(c.graph, node.id) && matchBy === "auto") return "All match (same issue)";
+    const mode = matchBy === "any-in-window" ? "any" : "auto";
+    const mins = node.windowMinutes ?? 60;
+    return `All match · ${mode} · ${mins}m`;
   }
   if (type === "classify") {
     const model = (node.model ?? "").trim();
@@ -1819,21 +1930,41 @@ function graphNodeSummary(node, c) {
   return node.name ?? "";
 }
 
-/** Whether the draft's graph watches a Slack subject. A Linear trigger has an issue, not a thread.
- * A called workflow may be called with either subject. */
-function slackRun(c) {
-  const kind = runKind(c);
-  return !LINEAR_TRIGGER.has(kind) && kind !== "observability" && !GITHUB_TRIGGER.has(kind);
+function legacyThreadStepsFor(c) {
+  const api = graphApi();
+  if (!c?.id || !api?.legacyThreadSteps) return null;
+  const stored = (settings.connectors ?? []).find((k) => k.id === c.id);
+  return stored?.graph ? api.legacyThreadSteps(stored.graph) : null;
 }
-const runKind = (c) => c.graph?.nodes?.find((n) => graphNodeKind(n) === "trigger")?.watch?.kind ?? c.trigger?.kind ?? "called";
-/** What a step that acts on the run's thread or issue says under an observability or GitHub trigger, which gives it neither. */
-const noSubject = (c) => {
-  const kind = runKind(c);
-  if (kind === "observability") return "This step needs a Slack thread or a Linear issue, which an observability trigger does not give it.";
-  if (kind === "github-issue") return "This step needs a Slack thread or a Linear issue, which a GitHub issue trigger does not give it.";
-  if (kind === "github-pr") return "This step needs a Slack thread or a Linear issue, which a GitHub pull request trigger does not give it.";
+
+/** Whether every path into `node` (or the workflow's triggers) provides a Slack thread. */
+function slackRun(c, node) {
+  if (node && legacyThreadStepsFor(c)?.has(`${node.id}\0${graphNodeKind(node)}`)) {
+    return true;
+  }
+  const api = graphApi();
+  if (node && c?.graph && api?.nodeCapabilities) {
+    const caps = api.nodeCapabilities(c.graph, node.id);
+    return caps.hasThread && !caps.lacksThread;
+  }
+  const watches = connectorWatches(c);
+  return watches.length > 0 && watches.every((w) => !LINEAR_TRIGGER.has(w?.kind) && w?.kind !== "observability" && !GITHUB_TRIGGER.has(w?.kind));
+}
+/** What a step that acts on the run's thread or issue says under an unjoined observability or GitHub trigger. */
+function noSubject(c, node) {
+  const api = graphApi();
+  if (node && c?.graph && api?.nodeCapabilities) {
+    if (!api.nodeCapabilities(c.graph, node.id).lacksSubject) return false;
+    const source = api.missingSubjectSource?.(c.graph, node.id) ?? "an observability trigger";
+    return `This step needs a Slack thread or a Linear issue, which ${source} does not give it.`;
+  }
+  const watches = connectorWatches(c);
+  if (!watches.length) return false;
+  if (watches.every((w) => w?.kind === "observability")) return "This step needs a Slack thread or a Linear issue, which an observability trigger does not give it.";
+  if (watches.every((w) => w?.kind === "github-issue")) return "This step needs a Slack thread or a Linear issue, which a GitHub issue trigger does not give it.";
+  if (watches.every((w) => w?.kind === "github-pr")) return "This step needs a Slack thread or a Linear issue, which a GitHub pull request trigger does not give it.";
   return false;
-};
+}
 /** A session step's one-line summary: its prompt, or where and how it opens. Empty fields read
  * as the connector's own session settings, so the summary falls back to those. */
 function sessionNodeSummary(node, c) {
@@ -1850,15 +1981,20 @@ function sessionNodeIssues(node, c) {
   const repo = ((node.repo ?? "").trim() || c.repo.trim());
   return [!folder && !repo && "Choose the folder or the repository the session opens in."].filter(Boolean);
 }
-function legacyTriggerFromWatch(watch) {
-  const next = graphApi()?.triggerFromWatch?.(watch) ?? { kind: "called" };
-  if (next.kind === "slack-message") return { ...next, decide: { model: "", instructions: "", categories: [], fallback: null } };
-  return next;
-}
 
 function graphNodeIssues(node, c) {
   const type = graphNodeKind(node);
-  if (type === "trigger") return STEPS[WATCH_STEP[node.watch?.kind ?? "called"]]?.issues?.({ ...c, trigger: legacyTriggerFromWatch(node.watch) }) ?? [];
+  if (type === "trigger") {
+    const issues = [...(STEPS[WATCH_STEP[node.watch?.kind ?? "called"]]?.issues?.(c, node.watch) ?? [])];
+    if (graphTriggers(c).length > 1 && (node.watch?.kind === "called" || node.watch?.kind === "manual")) {
+      issues.push("Cannot be combined with other triggers.");
+    }
+    return issues;
+  }
+  if (type === "join") {
+    const problem = graphApi()?.joinProblem?.(c.graph, node);
+    return problem ? [problem] : [];
+  }
   if (type === "classify") {
     const pseudo = { ...c, ask: { model: node.model, instructions: node.instructions, questions: (node.questions ?? []).map((q) => ({ ...q, choices: (q.choices ?? []).map((ch) => ch.label ?? ch.id ?? ch) })) } };
     return STEPS.ask.issues(pseudo);
@@ -1869,12 +2005,12 @@ function graphNodeIssues(node, c) {
   }
   if (type === "talk") return [];
   if (type === "session") return sessionNodeIssues(node, c);
-  if (type === "page") return [noSubject(c), !node.group?.trim() && "Name the Slack user group to page."].filter(Boolean);
-  if (type === "reply") return [noSubject(c) || (!slackRun(c) && "A reply step needs a Slack trigger."), !(node.text ?? "").trim() && "Write the reply text."].filter(Boolean);
-  if (type === "file-issue") return [noSubject(c) || (!slackRun(c) && "A file-issue step needs a Slack trigger."), !(node.team ?? "").trim() && "Name the Linear team.", !(node.title ?? "").trim() && "Name the issue title."].filter(Boolean);
-  if (type === "take-issue") return [noSubject(c) || (!slackRun(c) && "A take-issue step needs a Slack trigger.")].filter(Boolean);
-  if (type === "move-column") return [noSubject(c), !(node.column ?? "").trim() && "Name the column."].filter(Boolean);
-  if (type === "stage-picked") return [noSubject(c)].filter(Boolean);
+  if (type === "page") return [noSubject(c, node) || (!slackRun(c, node) && "A page step needs a Slack thread on every path into it."), !node.group?.trim() && "Name the Slack user group to page."].filter(Boolean);
+  if (type === "reply") return [noSubject(c, node) || (!slackRun(c, node) && "A reply step needs a Slack thread on every path into it."), !(node.text ?? "").trim() && "Write the reply text."].filter(Boolean);
+  if (type === "file-issue") return [noSubject(c, node) || (!slackRun(c, node) && "A file-issue step needs a Slack thread on every path into it."), !(node.team ?? "").trim() && "Name the Linear team.", !(node.title ?? "").trim() && "Name the issue title."].filter(Boolean);
+  if (type === "take-issue") return [noSubject(c, node) || (!slackRun(c, node) && "A take-issue step needs a Slack thread on every path into it.")].filter(Boolean);
+  if (type === "move-column") return [noSubject(c, node), !(node.column ?? "").trim() && "Name the column."].filter(Boolean);
+  if (type === "stage-picked") return [noSubject(c, node)].filter(Boolean);
   if (type === "proof") return [];
   if (type === "convex-data") return convexStepIssues(node);
   if (type === "bunny-storage") return bunnyStepIssues(node);
@@ -2017,7 +2153,8 @@ function graphNodeHtml(c, n) {
   const ui = graphNodeUi(n.node, c);
   const issues = graphNodeIssues(n.node, c);
   const open = view.open === n.id;
-  const trigger = graphNodeKind(n.node) === "trigger";
+  const kind = graphNodeKind(n.node);
+  const nodeClass = kind === "trigger" ? " trigger" : kind === "join" ? " join" : "";
   const portHandles = n.portList
     .map((port, portIndex) => {
       const y = (n.h * (portIndex + 0.5)) / n.ports;
@@ -2027,7 +2164,7 @@ function graphNodeHtml(c, n) {
     .join("");
   return `<div class="step graph-node${open ? " open" : ""}" data-node="${esc(n.id)}" style="${nodeAt(n)}">
     ${portHandles}
-    <button class="node${trigger ? " trigger" : ""}" data-action="graph-open-node" data-node="${esc(n.id)}" aria-expanded="${open}" title="${esc(`${ui.app}: ${ui.title}`)}" style="height:${n.h}px">
+    <button class="node${nodeClass}" data-action="graph-open-node" data-node="${esc(n.id)}" aria-expanded="${open}" title="${esc(`${ui.app}: ${ui.title}`)}" style="height:${n.h}px">
       ${iconHtml(ui)}${issues.length ? `<span class="warn" title="${esc(issues.join(" "))}">!</span>` : ""}
     </button>
     <span class="text"><b>${esc(n.node.name || ui.title)}</b><span class="summary">${esc(graphNodeSummary(n.node, c))}</span></span>
@@ -2149,10 +2286,72 @@ function choiceEnders(node) {
   return buttons ? `<div class="actions start">${buttons}</div>` : "";
 }
 
+function triggerAddPickerHtml() {
+  const items = COMBINABLE_TRIGGERS.map((kind) => {
+    const info = TRIGGERS[kind];
+    const ready = triggerReady(kind);
+    const hint = ready ? "" : ` <span class="hint">(Connect ${esc(NEEDS[info.needs]?.name ?? "")})</span>`;
+    return `<button type="button" class="secondary trigger-pick-item" data-action="pick-add-trigger" data-kind="${esc(kind)}">${iconHtml(STEPS[info.step])}<span><b>${esc(info.text)}</b>${hint}</span></button>`;
+  }).join("");
+  return `<div class="trigger-add-picker">
+    <p class="hint">Pick the trigger to add:</p>
+    <div class="trigger-pick-list">${items}</div>
+    <div class="actions start"><button type="button" class="secondary" data-action="cancel-add-trigger">Cancel</button></div>
+  </div>`;
+}
+
+function combineTriggersHtml(node) {
+  const kind = node.watch?.kind;
+  if (kind === "called" || kind === "manual") return "";
+  const picking = view.triggerPick?.nodeId === node.id && (view.triggerPick.mode === "and" || view.triggerPick.mode === "or");
+  return `<div class="combine-triggers">
+    <h2 class="looks-title">Combine triggers</h2>
+    <div class="actions start">
+      <button type="button" class="secondary" data-action="add-trigger-and" data-node="${esc(node.id)}">+ Require another trigger (AND)</button>
+      <button type="button" class="secondary" data-action="add-trigger-or" data-node="${esc(node.id)}">+ Also trigger on (OR)</button>
+    </div>
+    ${picking ? triggerAddPickerHtml() : ""}
+  </div>`;
+}
+
+function joinFields(node, c) {
+  const api = graphApi();
+  const i = graphNodeIndex(node.id);
+  const base = `graph.nodes.${i}`;
+  const inputs = api?.joinInputs?.(c.graph, node.id) ?? [];
+  const allLinear = api?.isAllLinearJoin?.(c.graph, node.id) ?? false;
+  const matchBy = node.matchBy?.kind ?? "auto";
+  const autoLabel = allLinear ? "Same Linear issue" : "Same Linear issue key (when Linear is included)";
+  const list = inputs.length
+    ? `<ul class="join-trigger-list">${inputs
+        .map(
+          (t) =>
+            `<li><button type="button" class="link" data-action="graph-open-node" data-node="${esc(t.id)}">${esc(t.name || graphNodeUi(t, c).title)}</button> <span class="hint">${esc(graphNodeSummary(t, c))}</span></li>`,
+        )
+        .join("")}</ul>`
+    : `<p class="hint">Connect at least two triggers into this join.</p>`;
+  const picking = view.triggerPick?.mode === "join" && view.triggerPick?.nodeId === node.id;
+  const matchSelect = `<label>Match by ${select(`${base}.matchBy.kind`, ["auto", "any-in-window"], (k) => (k === "any-in-window" ? "Any arrival within window" : autoLabel), matchBy)}</label>`;
+  const windowHtml =
+    allLinear && matchBy === "auto"
+      ? `<p class="hint">Runs when one Linear issue matches every trigger.</p>`
+      : `<label>Window (minutes) ${input(`${base}.windowMinutes`, node.windowMinutes ?? 60, 'type="number" min="1" max="10080" step="1"')}</label>
+      <p class="hint">How long the join waits for every connected trigger to arrive (1 to 10080 minutes).</p>`;
+  return `<div class="join-inputs">
+      <h2 class="looks-title">Connected triggers (${inputs.length})</h2>
+      ${list}
+      <div class="actions start"><button type="button" class="secondary" data-action="add-trigger-to-join" data-node="${esc(node.id)}">+ Add trigger to join</button></div>
+      ${picking ? triggerAddPickerHtml() : ""}
+    </div>
+    ${matchSelect}
+    ${windowHtml}`;
+}
+
 function sessionFields(c) {
-  if (c.trigger?.kind === "observability") return `${STEPS.agent.fields(c)}
+  const watches = connectorWatches(c);
+  if (watches.length && watches.every((w) => w?.kind === "observability")) return `${STEPS.agent.fields(c)}
     <h2 class="looks-title">File a Linear ticket</h2>${STEPS.ticket.fields(c)}`;
-  if (GITHUB_TRIGGER.has(c.trigger?.kind)) return `${STEPS.agent.fields(c)}
+  if (watches.length && watches.every((w) => GITHUB_TRIGGER.has(w?.kind))) return `${STEPS.agent.fields(c)}
     <h2 class="looks-title">Proof video</h2>
     ${check("proof", c.proof !== false, "Require a proof video on the pull request")}
     <p class="meta">${esc(STEPS.proof.summary())}. The session does it through its tools; a proof step in the map requires it the same way.</p>`;
@@ -2167,6 +2366,10 @@ function sessionFields(c) {
 
 /** The values a step's text fields can fill from the run, n8n's expressions read plainly. */
 const TEMPLATE_HINT = `<p class="hint">Fill values from the run with {{trigger.text}}, {{trigger.title}}, {{trigger.url}}, {{answers.question}}, {{issue.identifier}} and {{issue.url}}. Unknown spans stay as written.</p>`;
+const templateHint = (c) =>
+  graphTriggers(c).length > 1
+    ? `<p class="hint">Fill values from the run with {{trigger.text}}, {{trigger.title}}, {{trigger.url}}, {{triggers.&lt;name&gt;.text}}, {{answers.question}}, {{issue.identifier}} and {{issue.url}}. Unknown spans stay as written.</p>`
+    : TEMPLATE_HINT;
 function graphNodePanel(c) {
   if (view.open === "session") {
     const ui = graphNodeUi({ type: "session" }, c);
@@ -2180,19 +2383,25 @@ function graphNodePanel(c) {
   if (!node) return "";
   const ui = graphNodeUi(node, c);
   const type = graphNodeKind(node);
+  const hint = templateHint(c);
   let body = "";
-  if (type === "trigger") body = (STEPS[WATCH_STEP[c.trigger?.kind] ?? WATCH_STEP[node.watch?.kind ?? "called"]] ?? STEPS["called-trigger"]).fields(c);
+  if (type === "trigger") {
+    const i = graphNodeIndex(node.id);
+    const multi = graphTriggers(c).length > 1;
+    const watch = node.watch ?? { kind: "called" };
+    body = `${(STEPS[WATCH_STEP[watch.kind]] ?? STEPS["called-trigger"]).fields(c, watch, `graph.nodes.${i}.watch`, multi)}${combineTriggersHtml(node)}`;
+  } else if (type === "join") body = joinFields(node, c);
   else if (type === "classify") body = classifyFields(node, c);
   else if (type === "switch") body = switchFields(node, c);
   else if (type === "talk") {
     const i = graphNodeIndex(node.id);
     body = `<label>Prompt<textarea data-bind="graph.nodes.${i}.prompt" rows="6">${esc(node.prompt ?? "")}</textarea></label>
-      ${TEMPLATE_HINT}
+      ${hint}
       <div class="actions start"><button class="secondary" data-action="graph-open-session">Session settings (folder, model, fix…)</button></div>`;
   } else if (type === "session") {
     const i = graphNodeIndex(node.id);
     const b = (field) => `graph.nodes.${i}.${field}`;
-    body = `<label>Prompt<textarea data-bind="${b("prompt")}" rows="4" placeholder="What this step tells the session">${esc(node.prompt ?? "")}</textarea></label>${TEMPLATE_HINT}
+    body = `<label>Prompt<textarea data-bind="${b("prompt")}" rows="4" placeholder="What this step tells the session">${esc(node.prompt ?? "")}</textarea></label>${hint}
       <p class="hint">The first session step opens the session with this setup; later ones type into it. Empty fields inherit the session defaults below.</p>
       <label>Folder <span class="row">${input(b("folder"), node.folder ?? "", `placeholder="${esc(c.folder)}" spellcheck="false"`)}</span></label>
       <label>Repository ${input(b("repo"), node.repo ?? "", `placeholder="${esc(c.repo)}" spellcheck="false"`)}</label>
@@ -2212,7 +2421,7 @@ function graphNodePanel(c) {
   } else if (type === "reply") {
     const i = graphNodeIndex(node.id);
     body = `<label>Text<textarea data-bind="graph.nodes.${i}.text" rows="4" placeholder="What the workflow posts in the thread">${esc(node.text ?? "")}</textarea></label>
-      ${TEMPLATE_HINT}
+      ${hint}
       <p class="hint">Posts in the run's Slack thread, hub-side. If the session posts the same text, the second post is skipped, whichever runs first.</p>`;
   } else if (type === "file-issue") {
     const i = graphNodeIndex(node.id);
@@ -2224,11 +2433,11 @@ function graphNodePanel(c) {
       <label>Assignee ${input(b("assignee"), node.assignee ?? "", 'placeholder="Nobody" spellcheck="false"')}</label>
       <label>Title ${input(b("title"), node.title ?? "", 'placeholder="What broke" spellcheck="false"')}</label>
       <label>Description<textarea data-bind="${b("description")}" rows="4" placeholder="Links back to the thread on its own">${esc(node.description ?? "")}</textarea></label>
-      <p class="hint">Files a Linear issue for the run's Slack thread. An issue the thread already filed is answered, never filed twice.</p>${TEMPLATE_HINT}`;
+      <p class="hint">Files a Linear issue for the run's Slack thread. An issue the thread already filed is answered, never filed twice.</p>${hint}`;
   } else if (type === "take-issue") {
     const i = graphNodeIndex(node.id);
     body = `<label>Issue ${input(`graph.nodes.${i}.issue`, node.issue ?? "", 'placeholder="Filed issue" spellcheck="false"')}</label>
-      <p class="hint">Works the thread on an existing issue. Empty takes the issue the thread already filed.</p>${TEMPLATE_HINT}`;
+      <p class="hint">Works the thread on an existing issue. Empty takes the issue the thread already filed.</p>${hint}`;
   } else if (type === "move-column") {
     const i = graphNodeIndex(node.id);
     body = `<label>Column ${input(`graph.nodes.${i}.column`, node.column ?? "", 'list="linear-columns" placeholder="In Dev"')}</label>
@@ -2244,7 +2453,7 @@ function graphNodePanel(c) {
     const targets = settings.connectors.filter((k) => k.id !== c.id);
     body = `<label>Workflow ${select(`graph.nodes.${i}.workflow`, ["", ...targets.map((k) => k.id)], (id) => targets.find((k) => k.id === id)?.name ?? id, node.workflow ?? "")}</label>`;
   } else if (type === "stage-picked") body = `<p class="hint">Moves the Linear issue to the connector's picked column when the session opens.</p>`;
-  const removable = type !== "trigger";
+  const removable = type !== "trigger" || graphTriggers(c).length > 1;
   const at = view.draft.graph?.nodes?.findIndex((n) => n.id === view.open) ?? -1;
   const groupRow = at < 0 ? "" : `<label>Group ${input(`graph.nodes.${at}.group_name`, view.draft.graph.nodes[at].group_name ?? "", `list="node-groups" placeholder="Triage" spellcheck="false"`)}<datalist id="node-groups">${options([...new Set(view.draft.graph.nodes.map((n) => (n.group_name ?? "").trim()).filter(Boolean))])}</datalist></label>
     <p class="meta">Draws a titled box around the steps in this group.</p>`;
@@ -2286,6 +2495,12 @@ function applyGraphPick(type) {
 function syncLegacyFromGraph(c) {
   const trigger = c.graph?.nodes?.find((n) => graphNodeKind(n) === "trigger");
   if (trigger?.watch) syncTriggerFromWatch(c, trigger.watch);
+}
+
+function syncWatchFromTrigger(c) {
+  const trigger = c.graph?.nodes?.find((n) => graphNodeKind(n) === "trigger");
+  const api = graphApi();
+  if (trigger && api?.watchOf) trigger.watch = api.watchOf(c.trigger);
 }
 
 const READABLE_ZOOM = 0.75;
@@ -2338,7 +2553,7 @@ function refresh() {
   const repo = document.getElementById("repo");
   if (repo) repo.innerHTML = repoHint(c);
   const emptyLabelHint = settingsPage.querySelector("[data-empty-label-hint]");
-  if (emptyLabelHint) emptyLabelHint.hidden = !(c.trigger.kind === "github-issue" && c.trigger.label !== null && !(c.trigger.label ?? "").trim());
+  if (emptyLabelHint) emptyLabelHint.hidden = !startsOnAnyIssue(graphTriggers(c).find((n) => n.id === view.open)?.watch ?? c.trigger);
 
   const save = document.getElementById("save-connector");
   save.disabled = !!c.id && !changed();
@@ -2355,7 +2570,7 @@ function edit(index, draft = clone(settings.connectors[index]), open = null) {
   const trigger = draft.graph?.nodes?.find((n) => graphNodeKind(n) === "trigger");
   if (trigger?.watch) syncTriggerFromWatch(draft, trigger.watch);
   const first = draft.graph?.nodes?.[0]?.id ?? null;
-  view = { name: "edit", index, draft, original: JSON.stringify(draft), open: open ?? first, zoom: null, pan: null, menu: false, graphPick: null, selectedEdge: null, connectFrom: null, drag: null };
+  view = { name: "edit", index, draft, original: JSON.stringify(draft), open: open ?? first, zoom: null, pan: null, menu: false, graphPick: null, triggerPick: null, selectedEdge: null, connectFrom: null, drag: null };
   if (slackBots().length > 1) loadSlackChannels(draft.slackBot ?? "");
   loadFolders(draft);
 }
@@ -2501,6 +2716,12 @@ function tidyTrigger(trigger) {
   return out;
 }
 
+function tidyWatch(watch) {
+  const out = tidyTrigger(watch);
+  if (out.kind === "slack-message") delete out.decide;
+  return out;
+}
+
 /** The draft with its typed names trimmed, as the backend matches them. */
 function tidy(c) {
   const t = trimmed;
@@ -2525,13 +2746,35 @@ function tidy(c) {
     };
   } else delete out.ask;
   if (c.graph) {
-    // The hub stores the graph watch and projects this trigger from it.
-    c.trigger = out.trigger;
-    syncWatchFromTrigger(c);
-    // A disabled Bunny step saves without the zone and folder an imported file left unset.
-    const tidyNode = (n) => (n.type === "bunny-storage" && n.mode === "off" ? { ...n, zone: n.zone ?? "", prefix: n.prefix ?? "" } : n);
-    out.graph = { ...c.graph, nodes: c.graph.nodes.map(tidyNode) };
-    out.trigger = c.trigger;
+    const graph = clone(c.graph);
+    const triggers = (graph.nodes ?? []).filter((n) => graphNodeKind(n) === "trigger");
+    const api = graphApi();
+    if (triggers.length === 1 && api?.watchOf) {
+      const legacyWatch = api.watchOf(c.trigger);
+      const nodeWatch = api.watchOf(triggers[0].watch);
+      if (JSON.stringify(legacyWatch) !== JSON.stringify(nodeWatch)) {
+        triggers[0].watch = api.watchOf(out.trigger);
+      }
+    }
+    for (const node of graph.nodes ?? []) {
+      const type = graphNodeKind(node);
+      if (type === "trigger" && node.watch) node.watch = tidyWatch(node.watch);
+      if (type === "join") {
+        node.matchBy = { kind: node.matchBy?.kind === "any-in-window" ? "any-in-window" : "auto" };
+        if (typeof node.windowMinutes === "string") {
+          node.windowMinutes = node.windowMinutes.trim() === "" ? Number.NaN : Number(node.windowMinutes);
+        }
+      }
+      if (type === "bunny-storage" && node.mode === "off") {
+        node.zone = node.zone ?? "";
+        node.prefix = node.prefix ?? "";
+      }
+    }
+    out.graph = graph;
+    if (triggers[0]?.watch) {
+      syncTriggerFromWatch(out, triggers[0].watch);
+      out.trigger = tidyTrigger(out.trigger);
+    }
   }
   return out;
 }
@@ -2539,30 +2782,92 @@ function tidy(c) {
 const defaultText = (c) => TRIGGERS[c.trigger?.kind]?.instructions?.(c) ?? "";
 const defaultName = (c) => (c.trigger?.kind === "github-pr" ? githubPrEvent(c.trigger).name : TRIGGERS[c.trigger?.kind]?.name);
 
+function resolveAssignee(prev, value) {
+  if (String(value).startsWith("user:")) {
+    const id = String(value).slice("user:".length);
+    const listed = (suggestions.users ?? []).find((u) => u.id === id);
+    const kept = prev?.kind === "user" && prev.id === id ? prev.name : "";
+    return { kind: "user", id, name: listed?.name ?? kept ?? "" };
+  }
+  return { kind: value };
+}
+
 /** Fields that change which steps the flow has, so the draft is reshaped and the editor redrawn. */
 const RESHAPES = {
-  "trigger.kind": (c, kind) => ({
-    ...c,
-    trigger: TRIGGERS[kind].trigger(c.trigger),
-    ...(GITHUB_TRIGGER.has(kind) ? { columns: { picked: "", coding: "", review: "" } } : {}),
-  }),
+  "trigger.kind": (c, kind) => {
+    const next = {
+      ...c,
+      trigger: TRIGGERS[kind].trigger(c.trigger),
+      ...(GITHUB_TRIGGER.has(kind) ? { columns: { picked: "", coding: "", review: "" } } : {}),
+    };
+    if (next.graph) syncWatchFromTrigger(next);
+    return next;
+  },
   "trigger.on": (c, on) => {
-    const next = { ...c.trigger, on };
-    if (on === "merged") delete next.drafts;
-    return { ...c, trigger: next };
+    const trigger = { ...c.trigger, on };
+    if (on === "merged") delete trigger.drafts;
+    const next = { ...c, trigger };
+    if (next.graph) syncWatchFromTrigger(next);
+    return next;
   },
   "trigger.to.kind": (c, value) => {
-    if (String(value).startsWith("user:")) {
-      const id = String(value).slice("user:".length);
-      const kept = c.trigger.to?.kind === "user" && c.trigger.to.id === id ? c.trigger.to.name : "";
-      return { ...c, trigger: { ...c.trigger, to: { kind: "user", id, name: kept ?? "" } } };
-    }
-    return { ...c, trigger: { ...c.trigger, to: { kind: value } } };
+    const next = { ...c, trigger: { ...c.trigger, to: resolveAssignee(c.trigger.to, value) } };
+    if (next.graph) syncWatchFromTrigger(next);
+    return next;
   },
   fix: (c, fix) => ({ ...c, fix }),
   account: (c, account) => fitModels({ ...c, account }),
   machine: (c, machine) => fitModels({ ...c, machine: machine === BOX ? { kind: BOX, size: "medium" } : machine }),
 };
+
+const NODE_WATCH_KIND_RE = /^graph\.nodes\.(\d+)\.watch\.kind$/;
+const NODE_WATCH_ON_RE = /^graph\.nodes\.(\d+)\.watch\.on$/;
+const NODE_WATCH_TO_KIND_RE = /^graph\.nodes\.(\d+)\.watch\.to\.kind$/;
+
+function reshapeFor(path) {
+  if (!path) return null;
+  if (path in RESHAPES) return RESHAPES[path];
+  const kindMatch = NODE_WATCH_KIND_RE.exec(path);
+  if (kindMatch) {
+    const idx = Number(kindMatch[1]);
+    return (c, kind) => {
+      const node = c.graph?.nodes?.[idx];
+      if (!node) return c;
+      const fresh = TRIGGERS[kind].trigger(node.watch);
+      node.watch = graphApi()?.watchOf?.(fresh) ?? fresh;
+      if (GITHUB_TRIGGER.has(kind) && graphTriggers(c).every((t) => GITHUB_TRIGGER.has(t.watch?.kind))) {
+        c.columns = { picked: "", coding: "", review: "" };
+      }
+      syncLegacyFromGraph(c);
+      return c;
+    };
+  }
+  const onMatch = NODE_WATCH_ON_RE.exec(path);
+  if (onMatch) {
+    const idx = Number(onMatch[1]);
+    return (c, on) => {
+      const node = c.graph?.nodes?.[idx];
+      if (!node?.watch) return c;
+      const next = { ...node.watch, on };
+      if (on === "merged") delete next.drafts;
+      node.watch = next;
+      syncLegacyFromGraph(c);
+      return c;
+    };
+  }
+  const toMatch = NODE_WATCH_TO_KIND_RE.exec(path);
+  if (toMatch) {
+    const idx = Number(toMatch[1]);
+    return (c, value) => {
+      const node = c.graph?.nodes?.[idx];
+      if (!node?.watch) return c;
+      node.watch = { ...node.watch, to: resolveAssignee(node.watch.to, value) };
+      syncLegacyFromGraph(c);
+      return c;
+    };
+  }
+  return null;
+}
 
 /** The fields of a step that decide which account runs its session. */
 const PLACES_STEP = /^graph\.nodes\.\d+\.(account|folder)$/;
@@ -2580,8 +2885,6 @@ function reshape(change) {
   for (const node of after.graph?.nodes ?? []) {
     if (text && graphNodeKind(node) === "session" && (node.instructions ?? "").trim() === text) node.instructions = defaultText(after);
   }
-  if (before.trigger.kind !== after.trigger.kind) view.open = after.graph?.nodes?.find((n) => graphNodeKind(n) === "trigger")?.id ?? view.open;
-  if (after.graph) syncWatchFromTrigger(after);
   view.draft = after;
   if (JSON.stringify(before.machine) !== JSON.stringify(after.machine)) {
     loadFolders(after);
@@ -2612,6 +2915,7 @@ function armed(button, text) {
 function showStep(id, focus) {
   view.open = id;
   view.graphPick = null;
+  view.triggerPick = null;
   redraw();
   settingsPage.querySelector(".flow .open")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   if (focus) settingsPage.querySelector(".node-panel .details [data-bind]")?.focus();
@@ -2646,7 +2950,7 @@ const actions = {
   async "disconnect-linear"() {
     await connectorCall("disconnect_linear");
     settings.linear = null;
-    suggestions = { ...suggestions, labels: [], columns: [] };
+    suggestions = { ...suggestions, labels: [], columns: [], teams: [], users: [] };
     showPage("integrations");
   },
   async "connect-slack"() {
@@ -2961,8 +3265,49 @@ const actions = {
   "graph-delete-node"() {
     const api = graphApi();
     if (!api || !view.open || view.open === "session") return;
+    const node = view.draft.graph?.nodes?.find((n) => n.id === view.open);
+    if (node && graphNodeKind(node) === "trigger" && graphTriggers(view.draft).length <= 1) return;
     view.draft.graph = api.remove(view.draft.graph, view.open);
+    syncLegacyFromGraph(view.draft);
     view.open = null;
+    view.triggerPick = null;
+    redraw();
+  },
+  "add-trigger-and"(button) {
+    view.triggerPick = { mode: "and", nodeId: button.dataset.node };
+    redraw();
+  },
+  "add-trigger-or"(button) {
+    view.triggerPick = { mode: "or", nodeId: button.dataset.node };
+    redraw();
+  },
+  "add-trigger-to-join"(button) {
+    view.triggerPick = { mode: "join", nodeId: button.dataset.node };
+    redraw();
+  },
+  "cancel-add-trigger"() {
+    view.triggerPick = null;
+    redraw();
+  },
+  "pick-add-trigger"(button) {
+    const api = graphApi();
+    const pick = view.triggerPick;
+    const kind = button.dataset.kind;
+    if (!api || !pick || !TRIGGERS[kind]) return;
+    const watch = api.watchOf(TRIGGERS[kind].trigger());
+    let res;
+    if (pick.mode === "and") {
+      res = api.addTrigger(view.draft.graph, watch, { mode: "and", withTriggerId: pick.nodeId });
+    } else if (pick.mode === "or") {
+      res = api.addTrigger(view.draft.graph, watch, { mode: "or", fromTriggerId: pick.nodeId });
+    } else if (pick.mode === "join") {
+      res = api.addTrigger(view.draft.graph, watch, { mode: "join", joinId: pick.nodeId });
+    }
+    if (!res) return;
+    view.draft.graph = res.graph;
+    view.triggerPick = null;
+    view.open = res.triggerId;
+    syncLegacyFromGraph(view.draft);
     redraw();
   },
   "graph-add-case"() {
@@ -3041,16 +3386,14 @@ const actions = {
       error.textContent = OLDER_HUB;
       return;
     }
-    syncWatchFromTrigger(view.draft);
 
     const c = tidy(view.draft);
-    syncWatchFromTrigger(c);
     if (!c.name) {
       error.textContent = "Name the workflow.";
       return settingsPage.querySelector(".editor-bar .title").focus();
     }
     const api = graphApi();
-    const graphErr = api?.validate(c.graph, (id) => settings.connectors.some((k) => k.id === id && k.trigger?.kind === "called"));
+    const graphErr = api?.validate(c.graph, (id) => settings.connectors.some((k) => k.id === id && k.trigger?.kind === "called"), legacyThreadStepsFor(c));
     if (graphErr) {
       document.getElementById("editor-error").textContent = graphErr;
       return;
@@ -3254,14 +3597,24 @@ settingsPage.addEventListener("change", (e) => {
 
 settingsPage.addEventListener("input", (e) => {
   const path = e.target.dataset.bind;
-  if (!path || path in RESHAPES) return;
+  if (!path || reshapeFor(path)) return;
 
   const listed = "list" in e.target.dataset;
   let value = e.target.type === "checkbox" ? e.target.checked : listed ? e.target.value.split(",").map((s) => s.trim()) : e.target.value;
   if (path.includes(".choices") && path.startsWith("graph.nodes")) {
     value = value.map((label) => ({ id: label, label, description: "" }));
   }
+  if (path.endsWith(".windowMinutes")) {
+    value = String(value).trim() === "" ? Number.NaN : Number(value);
+  }
   bind(path, value);
+  if (!value && (path === "trigger.forks" || path === "trigger.drafts")) {
+    delete view.draft.trigger[path.slice("trigger.".length)];
+  }
+  if (!value && /^graph\.nodes\.(\d+)\.watch\.(forks|drafts)$/.test(path)) {
+    const node = boundGraphNode(path);
+    if (node?.watch) delete node.watch[path.endsWith(".forks") ? "forks" : "drafts"];
+  }
   if (path.startsWith("graph.nodes.") && (path.endsWith(".classify") || path.endsWith(".question") || /\.cases\.\d+\.equals$/.test(path))) {
     const node = boundGraphNode(path);
     if (node && graphNodeKind(node) === "switch") {
@@ -3274,7 +3627,11 @@ settingsPage.addEventListener("input", (e) => {
       }
     }
   }
-  if (path.startsWith("trigger.")) syncWatchFromTrigger(view.draft);
+  if (path.startsWith("graph.nodes.") && path.endsWith(".matchBy.kind")) {
+    redraw();
+    return;
+  }
+  if (path.startsWith("trigger.") && view.draft.graph) syncWatchFromTrigger(view.draft);
   if (path.startsWith("graph.nodes") && path.includes(".watch.")) syncLegacyFromGraph(view.draft);
   if (PLACES_STEP.test(path)) fillList("step-models", sessionModels(view.draft, boundGraphNode(path)));
   refresh();
@@ -3307,7 +3664,8 @@ settingsPage.addEventListener("change", async (e) => {
     return;
   }
   const path = e.target.dataset.bind;
-  if (path in RESHAPES) return reshape((c) => RESHAPES[path](c, e.target.value));
+  const fn = reshapeFor(path);
+  if (fn) return reshape((c) => fn(c, e.target.value));
   if (path === "folder") return fillRepo();
   if (PLACES_STEP.test(path)) {
     const step = boundGraphNode(path);
@@ -3316,7 +3674,7 @@ settingsPage.addEventListener("change", async (e) => {
     if (step.model !== model) redraw();
     return;
   }
-  if (path === "trigger.repo" && !view.draft.folder.trim() && !view.draft.repo.trim()) {
+  if ((path === "trigger.repo" || /^graph\.nodes\.\d+\.watch\.repo$/.test(path)) && !view.draft.folder.trim() && !view.draft.repo.trim()) {
     view.draft.repo = e.target.value.trim();
     return refresh();
   }

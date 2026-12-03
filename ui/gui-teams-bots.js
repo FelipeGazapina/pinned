@@ -426,6 +426,20 @@ function tbTriggerHeading(trigger) {
   return "";
 }
 
+function tbLinearChangeNote(workflow) {
+  if (!workflow) return "";
+  const nodes = workflow.graph?.nodes ?? [];
+  const edges = workflow.graph?.edges ?? [];
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const isChange = (kind) => kind === "linear-status" || kind === "linear-assigned";
+  const hasJoin = nodes.some((n) => (n.type ?? n.kind) === "join" && edges.some((e) => e.to === n.id && isChange(byId.get(e.from)?.watch?.kind)));
+  if (hasJoin) return "A team bot can't join on Linear status or assignee triggers yet.";
+  const triggers = nodes.filter((n) => (n.type ?? n.kind) === "trigger");
+  const kinds = triggers.length ? triggers.map((t) => t.watch?.kind) : [workflow.trigger?.kind];
+  if (kinds.some(isChange)) return "Linear status and assignee triggers are not active on team workspaces yet.";
+  return "";
+}
+
 /** The numbered steps a bot's workflow is saved with. */
 const tbPromptOf = (steps) => steps.map((s, i) => `${i + 1}. ${s.trim()}`).join("\n");
 
@@ -748,6 +762,8 @@ function tbBotHtml(ui, team) {
     ? `<section class="tb-section" data-skipped><h2>${tbEsc(t.skipped)}</h2><div class="tb-card">${skippedRows.map((r) => `<div class="tb-row" data-skip="${tbEsc(r.reason)}"><span>${tbEsc(r.label)}</span><span class="tb-value">${tbEsc(r.count)}</span></div>`).join("")}</div><p class="tb-foot">${tbEsc(t.skippedAbout)}</p></section>`
     : "";
   const offNote = !bot.on && bot.off_note ? `<p class="tb-note" data-off-note>${tbEsc(bot.off_note)}</p>` : "";
+  const linearChangeNote = tbLinearChangeNote(workflow);
+  const linearChangeHtml = linearChangeNote ? `<p class="tb-note" data-linear-change-note>${tbEsc(linearChangeNote)}</p>` : "";
   const mine = team.role === "owner" || (!!bot.owner && tbMe(members)?.account === bot.owner);
   const del = bot.on || !mine
     ? ""
@@ -760,7 +776,7 @@ function tbBotHtml(ui, team) {
         <div class="tb-sub">${tbEsc(t.of(project, owner))}${bot.once ? ` <span class="tb-tag">${tbEsc(t.once)}</span>` : ""}</div></div></div>
       <div class="tb-actions">${runBtn}${toggle}${exportBtn}</div>
     </div>
-    ${tbError(ui.error && ui.state === "ready" ? ui.error : "")}${offNote}${notice}${needKeys ? tbNeedKeysHtml(team, members) : ""}
+    ${tbError(ui.error && ui.state === "ready" ? ui.error : "")}${offNote}${linearChangeHtml}${notice}${needKeys ? tbNeedKeysHtml(team, members) : ""}
     <section class="tb-section"><h2>${tbEsc(manual ? t.doesManual : firesOn ? t.doesOn(firesOn) : t.does)}</h2>${stepRows.length ? `<ol class="tb-steps">${stepRows.join("")}</ol>` : `<p class="tb-hint">${tbEsc(workflowFailed ? t.stepsFailed : t.noSteps)}</p>`}</section>
     <section class="tb-section"><h2>${tbEsc(t.calls)}</h2><div class="tb-card">${moments.map(moment).join("")}</div><p class="tb-foot">${tbEsc(t.callsNote)}</p></section>
     <section class="tb-section" data-limits><h2>${tbEsc(t.limits)}</h2><div class="tb-card"><div class="tb-row" data-limit="time"><span>${tbEsc(t.time)}</span><span class="tb-value">${tbEsc(t.timeValue(bot.limits?.minutes ?? TB_POLICY.minutes))}</span></div></div><p class="tb-foot">${tbEsc(t.maxLife)}</p></section>
@@ -1179,7 +1195,13 @@ function tbApplyImported(parsed) {
     isOwner: team?.role === "owner",
   });
   const notes = ["Imported basic workflow settings. Choose the trigger details, who to call, and project for this team."];
-  if (draft.triggerAdjusted) notes.push("Trigger switched to manual because team bots support manual, Linear label, Slack mention, and GitHub triggers.");
+  if (draft.hasLinearChangeJoin) {
+    notes.push("Trigger switched to manual: a team bot can't join on Linear status or assignee triggers yet (team bots support manual, Linear label, Slack mention, and GitHub triggers).");
+  } else if (draft.hasLinearChangeTrigger) {
+    notes.push("Trigger switched to manual because Linear status and assignee triggers are not active on team workspaces yet (team bots support manual, Linear label, Slack mention, and GitHub triggers).");
+  } else if (draft.triggerAdjusted) {
+    notes.push("Trigger switched to manual because team bots support manual, Linear label, Slack mention, and GitHub triggers.");
+  }
   if (draft.hasNonLinearGraph) notes.push("Only basic steps and portable settings were carried into this team bot. Check the steps and their order.");
   Object.assign(tbWiz, {
     step: 2,

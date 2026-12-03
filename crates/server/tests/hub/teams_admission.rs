@@ -279,7 +279,7 @@ impl Crew {
             url: format!("https://linear.example.test/acme/issue/ENG-{n}"),
             change: None,
         };
-        Event::Graph { connector: id.to_owned(), subject: super::issue(&format!("eng-{n}")), input, at: "2026-11-16T10:00:00Z".into() }
+        Event::Graph { connector: id.to_owned(), subject: super::issue(&format!("eng-{n}")), input, at: "2026-11-16T10:00:00Z".into(), entry: None, issue_seed: None }
     }
 
     /// The ids of the team's live runs of bot `id`.

@@ -17,6 +17,40 @@ pub struct Account {
     pub organization: String,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, schemars::JsonSchema)]
+pub struct LinearUser {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct StatusTransition {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub actor: Person,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct AssigneeTransition {
+    pub from: Option<Person>,
+    pub to: Option<Person>,
+    pub actor: Person,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct IssueSnapshot {
+    pub state: Option<String>,
+    pub assignee: Option<Person>,
+    pub labels: Vec<String>,
+    pub team_key: String,
+    pub team_name: String,
+    pub project: Option<String>,
+    #[serde(default)]
+    pub last_status: Option<StatusTransition>,
+    #[serde(default)]
+    pub last_assignee: Option<AssigneeTransition>,
+}
+
 #[derive(Deserialize, Debug, PartialEq)]
 pub struct Issue {
     pub id: String,
@@ -24,6 +58,8 @@ pub struct Issue {
     pub title: String,
     pub description: Option<String>,
     pub url: String,
+    #[serde(default)]
+    pub history_id: Option<String>,
 }
 
 /// One open issue's identity, for the decision model that decides whether a report already
@@ -151,6 +187,24 @@ pub async fn team_names(key: &str) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
+/// Active users in the Linear workspace, sorted case-insensitively by name and deduped by id.
+pub async fn users(key: &str) -> Result<Vec<LinearUser>, String> {
+    let data = query(key, "{ users(first: 250, filter: { active: { eq: true } }) { nodes { id name } } }", json!({})).await?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut users: Vec<LinearUser> = nodes(&data["users"])
+        .filter_map(|n| {
+            let id = n["id"].as_str()?.trim();
+            let name = n["name"].as_str()?.trim();
+            if id.is_empty() || !seen.insert(id.to_owned()) {
+                return None;
+            }
+            Some(LinearUser { id: id.to_owned(), name: name.to_owned() })
+        })
+        .collect();
+    users.sort_unstable_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.id.cmp(&b.id)));
+    Ok(users)
+}
+
 fn nodes(connection: &Value) -> impl Iterator<Item = &Value> {
     connection["nodes"].as_array().into_iter().flatten()
 }
@@ -240,28 +294,115 @@ pub async fn issue(key: &str, id: &str) -> Result<Issue, String> {
 /// The issues in `data` that were created after `since`, or had `label` added after it.
 fn labeled(data: &Value, label: &str, since: &str) -> Result<Vec<Issue>, String> {
     let since = DateTime::parse_from_rfc3339(since).map_err(|e| format!("bad time {since:?}: {e}"))?;
-    let after = |v: &Value| v.as_str().and_then(|t| DateTime::parse_from_rfc3339(t).ok()).is_some_and(|t| t > since);
+    let parse_time = |v: &Value| v.as_str().and_then(|t| DateTime::parse_from_rfc3339(t).ok());
+    let after = |v: &Value| parse_time(v).is_some_and(|t| t > since);
     let adds_label = |h: &Value| h["addedLabels"].as_array().into_iter().flatten().any(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(label)));
-    nodes(&data["issues"])
-        .filter(|i| after(&i["createdAt"]) || nodes(&i["history"]).any(|h| after(&h["createdAt"]) && adds_label(h)))
-        .map(|i| serde_json::from_value(i.clone()).map_err(|e| format!("Linear sent a bad issue: {e}")))
-        .collect()
+    let mut out = Vec::new();
+    for i in nodes(&data["issues"]) {
+        let added = nodes(&i["history"])
+            .filter(|h| after(&h["createdAt"]) && adds_label(h))
+            .max_by_key(|h| parse_time(&h["createdAt"]));
+        if !after(&i["createdAt"]) && added.is_none() {
+            continue;
+        }
+        let mut issue: Issue = serde_json::from_value(i.clone()).map_err(|e| format!("Linear sent a bad issue: {e}"))?;
+        issue.history_id = added.and_then(|h| h["id"].as_str()).filter(|id| !id.is_empty()).map(str::to_owned);
+        out.push(issue);
+    }
+    Ok(out)
+}
+
+fn labeled_issues_query() -> &'static str {
+    "query($label: String!, $since: DateTimeOrDuration!) {
+       issues(first: 50, orderBy: updatedAt, filter: { updatedAt: { gt: $since }, labels: { some: { name: { eqIgnoreCase: $label } } } }) {
+         nodes {
+           id identifier title description url createdAt
+           history(first: 50) { nodes { id createdAt addedLabels { name } } }
+         }
+       }
+     }"
 }
 
 /// Issues carrying `label` that were created after `since` (RFC 3339), or that had `label` added
 /// after it. Adding a label bumps `updatedAt`, so filtering on that finds both kinds.
 pub async fn labeled_issues(key: &str, label: &str, since: &str) -> Result<Vec<Issue>, String> {
-    let data = query(
-        key,
-        "query($label: String!, $since: DateTimeOrDuration!) {
-           issues(first: 50, orderBy: updatedAt, filter: { updatedAt: { gt: $since }, labels: { some: { name: { eqIgnoreCase: $label } } } }) {
-             nodes { id identifier title description url createdAt history(first: 50) { nodes { createdAt addedLabels { name } } } }
-           }
-         }",
-        json!({ "label": label, "since": since }),
-    )
-    .await?;
+    let data = query(key, labeled_issues_query(), json!({ "label": label, "since": since })).await?;
     labeled(&data, label, since)
+}
+
+const SNAPSHOT_HISTORY_PAGES: usize = 5;
+
+fn issue_snapshot_query() -> &'static str {
+    "query($id: String!) {
+       issue(id: $id) {
+         state { name }
+         assignee { id name }
+         team { key name }
+         project { name }
+         labels(first: 100) { nodes { name } pageInfo { hasNextPage endCursor } }
+         history(first: 50) { nodes { id createdAt actor { id name } fromState { name } toState { name } fromAssignee { id name } toAssignee { id name } } pageInfo { hasNextPage endCursor } }
+       }
+     }"
+}
+
+fn issue_labels_page_query() -> &'static str {
+    "query($id: String!, $after: String!) {
+       issue(id: $id) {
+         labels(first: 100, after: $after) { nodes { name } pageInfo { hasNextPage endCursor } }
+       }
+     }"
+}
+
+fn issue_history_page_query() -> &'static str {
+    "query($id: String!, $after: String!) {
+       issue(id: $id) {
+         history(first: 50, after: $after) { nodes { id createdAt actor { id name } fromState { name } toState { name } fromAssignee { id name } toAssignee { id name } } pageInfo { hasNextPage endCursor } }
+       }
+     }"
+}
+
+/// Reads the live state, assignee, team, project, full label list (paginating past 100 labels),
+/// and most recent status/assignee transitions (paginating up to 5 pages of 50 history entries)
+/// for a single Linear issue.
+pub async fn issue_snapshot(key: &str, issue_id: &str) -> Result<IssueSnapshot, String> {
+    let data = query(key, issue_snapshot_query(), json!({ "id": issue_id })).await?;
+    let issue = &data["issue"];
+    if issue.is_null() {
+        return Err(format!("Linear has no issue {issue_id}"));
+    }
+    let (mut snapshot, mut status_at, mut assignee_at) = snapshot_with_times(issue);
+    let mut label_page = issue["labels"]["pageInfo"].clone();
+    loop {
+        let Some(cursor) = (label_page["hasNextPage"].as_bool() == Some(true))
+            .then(|| label_page["endCursor"].as_str())
+            .flatten()
+            .filter(|c| !c.is_empty())
+        else {
+            break;
+        };
+        let next = query(key, issue_labels_page_query(), json!({ "id": issue_id, "after": cursor })).await?;
+        let labels = &next["issue"]["labels"];
+        snapshot.labels.extend(nodes(labels).filter_map(|l| l["name"].as_str().map(str::to_owned)));
+        label_page = labels["pageInfo"].clone();
+    }
+    let mut history_page = issue["history"]["pageInfo"].clone();
+    for _ in 1..SNAPSHOT_HISTORY_PAGES {
+        if snapshot.last_status.is_some() && snapshot.last_assignee.is_some() {
+            break;
+        }
+        let Some(cursor) = (history_page["hasNextPage"].as_bool() == Some(true))
+            .then(|| history_page["endCursor"].as_str())
+            .flatten()
+            .filter(|c| !c.is_empty())
+        else {
+            break;
+        };
+        let next = query(key, issue_history_page_query(), json!({ "id": issue_id, "after": cursor })).await?;
+        let history = &next["issue"]["history"];
+        merge_history_transitions(history, &mut snapshot.last_status, &mut status_at, &mut snapshot.last_assignee, &mut assignee_at);
+        history_page = history["pageInfo"].clone();
+    }
+    Ok(snapshot)
 }
 
 /// Every open issue in `team`, a team name or key: id, identifier, title and url. Reads every
@@ -300,7 +441,7 @@ pub async fn open_issues(key: &str, team: &str) -> Result<Vec<OpenIssue>, String
 }
 
 /// A person in Linear: who made a change, or who an issue is assigned to.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Person {
     pub id: String,
     pub name: String,
@@ -458,6 +599,82 @@ fn text(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().to_owned()
 }
 
+fn merge_history_transitions(
+    history: &Value,
+    last_status: &mut Option<StatusTransition>,
+    status_at: &mut Option<DateTime<FixedOffset>>,
+    last_assignee: &mut Option<AssigneeTransition>,
+    assignee_at: &mut Option<DateTime<FixedOffset>>,
+) {
+    let person = |v: &Value| (!v.is_null()).then(|| Person { id: text(v, "id"), name: text(v, "name") });
+    let name = |v: &Value| v["name"].as_str().map(str::to_owned);
+    let parse_time = |v: &Value| v.as_str().and_then(|t| DateTime::parse_from_rfc3339(t).ok());
+    for entry in nodes(history) {
+        let at = parse_time(&entry["createdAt"]);
+        if !entry["fromState"].is_null() || !entry["toState"].is_null() {
+            let take = match (&*last_status, *status_at, at) {
+                (None, _, _) => true,
+                (Some(_), Some(prev), Some(curr)) => curr > prev,
+                (Some(_), None, Some(_)) => true,
+                _ => false,
+            };
+            if take {
+                *status_at = at;
+                *last_status = Some(StatusTransition {
+                    from: name(&entry["fromState"]),
+                    to: name(&entry["toState"]),
+                    actor: person(&entry["actor"]).unwrap_or(Person { id: String::new(), name: String::new() }),
+                });
+            }
+        }
+        if !entry["fromAssignee"].is_null() || !entry["toAssignee"].is_null() {
+            let take = match (&*last_assignee, *assignee_at, at) {
+                (None, _, _) => true,
+                (Some(_), Some(prev), Some(curr)) => curr > prev,
+                (Some(_), None, Some(_)) => true,
+                _ => false,
+            };
+            if take {
+                *assignee_at = at;
+                *last_assignee = Some(AssigneeTransition {
+                    from: person(&entry["fromAssignee"]),
+                    to: person(&entry["toAssignee"]),
+                    actor: person(&entry["actor"]).unwrap_or(Person { id: String::new(), name: String::new() }),
+                });
+            }
+        }
+    }
+}
+
+fn snapshot_with_times(issue: &Value) -> (IssueSnapshot, Option<DateTime<FixedOffset>>, Option<DateTime<FixedOffset>>) {
+    let person = |v: &Value| (!v.is_null()).then(|| Person { id: text(v, "id"), name: text(v, "name") });
+    let name = |v: &Value| v["name"].as_str().map(str::to_owned);
+    let state = name(&issue["state"]);
+    let assignee = person(&issue["assignee"]);
+    let labels = nodes(&issue["labels"])
+        .filter_map(|l| l["name"].as_str().map(str::to_owned))
+        .collect();
+    let mut last_status = None;
+    let mut status_at = None;
+    let mut last_assignee = None;
+    let mut assignee_at = None;
+    merge_history_transitions(&issue["history"], &mut last_status, &mut status_at, &mut last_assignee, &mut assignee_at);
+    (
+        IssueSnapshot {
+            state,
+            assignee,
+            labels,
+            team_key: text(&issue["team"], "key"),
+            team_name: text(&issue["team"], "name"),
+            project: name(&issue["project"]),
+            last_status,
+            last_assignee,
+        },
+        status_at,
+        assignee_at,
+    )
+}
+
 /// The changes in the issues of `data` made after `since`: each history entry that moves the status or
 /// changes the assignee, an unassign included. An entry that does both gives a status change and an assignee change.
 fn changes_in(data: &Value, since: &str) -> Result<Vec<Change>, String> {
@@ -605,6 +822,7 @@ mod tests {
                 title: "Export 500s".into(),
                 description: Some("From Slack".into()),
                 url: "https://linear.app/x/issue/ENG-12".into(),
+                history_id: None,
             })
         );
         assert_eq!(created(&json!({ "issueCreate": { "success": false } })), Err("Linear refused to create the issue".into()));
@@ -640,7 +858,14 @@ mod tests {
         assert_eq!(found.iter().map(|i| i.identifier.as_str()).collect::<Vec<_>>(), ["NEW-1", "OLD-1"]);
         assert_eq!(
             found[1],
-            Issue { id: "OLD-1".into(), identifier: "OLD-1".into(), title: "t".into(), description: None, url: "u".into() }
+            Issue {
+                id: "OLD-1".into(),
+                identifier: "OLD-1".into(),
+                title: "t".into(),
+                description: None,
+                url: "u".into(),
+                history_id: None,
+            }
         );
     }
 
@@ -1223,5 +1448,381 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 1, "a second call with the same key is answered from memory");
         assert_eq!(block_on(viewer_id("lin-viewer-other")), Ok("u-viewer".into()));
         assert_eq!(seen.lock().unwrap().len(), 2, "a new key is read");
+    }
+
+    #[test]
+    fn users_returns_active_users_sorted_and_deduped() {
+        let _api = crate::slack::lock_api();
+        let _restore = RestoreLinear;
+        let (root, seen) = stand_in(|_| {
+            (
+                200,
+                json!({ "data": { "users": { "nodes": [
+                    { "id": "u-2", "name": "Carlos" },
+                    { "id": "u-1", "name": "ana" },
+                    { "id": "u-2", "name": "Carlos duplicate" },
+                    { "id": "u-3", "name": "Bruno" },
+                ] } } }).to_string(),
+            )
+        });
+        set_api(Some(root));
+        let found = block_on(users("lin-users")).unwrap();
+        assert_eq!(
+            found,
+            vec![
+                LinearUser { id: "u-1".into(), name: "ana".into() },
+                LinearUser { id: "u-3".into(), name: "Bruno".into() },
+                LinearUser { id: "u-2".into(), name: "Carlos".into() },
+            ]
+        );
+        let q = seen.lock().unwrap()[0]["query"].as_str().unwrap().to_owned();
+        assert!(q.contains("active: { eq: true }"), "{q}");
+    }
+
+    #[test]
+    fn labeled_populates_newest_history_id() {
+        let labeled_data = json!({ "issues": { "nodes": [{
+            "id": "i-1", "identifier": "ENG-42", "title": "Fix bug", "description": null, "url": "https://linear.app/x/issue/ENG-42",
+            "createdAt": "2026-10-08T10:00:00.000Z",
+            "history": { "nodes": [
+                { "id": "h-old", "createdAt": "2026-10-22T10:00:00.000Z", "addedLabels": [{ "name": "urgent" }] },
+                { "id": "h-new", "createdAt": "2026-10-22T12:00:00.000Z", "addedLabels": [{ "name": "URGENT" }] },
+            ] },
+        }] } });
+        let found = labeled(&labeled_data, "urgent", "2026-10-21T00:00:00Z").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].history_id.as_deref(), Some("h-new"));
+    }
+
+    fn graphql_complexity(query: &str) -> f64 {
+        let bytes = query.as_bytes();
+        let len = bytes.len();
+        let mut pos = 0;
+
+        fn skip_ws(b: &[u8], pos: &mut usize) {
+            while *pos < b.len() && (b[*pos].is_ascii_whitespace() || b[*pos] == b',') {
+                *pos += 1;
+            }
+        }
+
+        fn read_ident<'a>(b: &'a [u8], pos: &mut usize) -> &'a str {
+            let start = *pos;
+            while *pos < b.len() && (b[*pos].is_ascii_alphanumeric() || b[*pos] == b'_') {
+                *pos += 1;
+            }
+            std::str::from_utf8(&b[start..*pos]).unwrap_or("")
+        }
+
+        fn parse_args_limit(b: &[u8], pos: &mut usize) -> f64 {
+            let mut limit = 1.0_f64;
+            if *pos >= b.len() || b[*pos] != b'(' {
+                return limit;
+            }
+            *pos += 1;
+            let mut depth = 1usize;
+            while *pos < b.len() && depth > 0 {
+                skip_ws(b, pos);
+                if *pos >= b.len() {
+                    break;
+                }
+                match b[*pos] {
+                    b'(' | b'{' | b'[' => {
+                        depth += 1;
+                        *pos += 1;
+                    }
+                    b')' | b'}' | b']' => {
+                        depth -= 1;
+                        *pos += 1;
+                    }
+                    b'"' => {
+                        *pos += 1;
+                        while *pos < b.len() && b[*pos] != b'"' {
+                            if b[*pos] == b'\\' {
+                                *pos += 1;
+                            }
+                            *pos += 1;
+                        }
+                        if *pos < b.len() {
+                            *pos += 1;
+                        }
+                    }
+                    c if depth == 1 && (c.is_ascii_alphabetic() || c == b'_') => {
+                        let key = read_ident(b, pos);
+                        skip_ws(b, pos);
+                        if *pos < b.len() && b[*pos] == b':' {
+                            *pos += 1;
+                            skip_ws(b, pos);
+                            if key == "first" || key == "last" {
+                                let start = *pos;
+                                while *pos < b.len() && b[*pos].is_ascii_digit() {
+                                    *pos += 1;
+                                }
+                                if let Ok(n) = std::str::from_utf8(&b[start..*pos]).unwrap_or("").parse::<f64>() {
+                                    limit = n;
+                                }
+                            }
+                        }
+                    }
+                    _ => *pos += 1,
+                }
+            }
+            limit
+        }
+
+        fn parse_selection_set(b: &[u8], pos: &mut usize) -> f64 {
+            skip_ws(b, pos);
+            assert!(*pos < b.len() && b[*pos] == b'{', "expected selection set");
+            *pos += 1;
+            let mut total = 0.0_f64;
+            loop {
+                skip_ws(b, pos);
+                if *pos >= b.len() || b[*pos] == b'}' {
+                    if *pos < b.len() {
+                        *pos += 1;
+                    }
+                    break;
+                }
+                let _name = read_ident(b, pos);
+                skip_ws(b, pos);
+                let mult = if *pos < b.len() && b[*pos] == b'(' { parse_args_limit(b, pos) } else { 1.0 };
+                skip_ws(b, pos);
+                if *pos < b.len() && b[*pos] == b'{' {
+                    let children = parse_selection_set(b, pos);
+                    total += 1.0 + mult * children;
+                } else {
+                    total += 0.1;
+                }
+            }
+            total
+        }
+
+        while pos < len && bytes[pos] != b'{' {
+            if bytes[pos] == b'(' {
+                parse_args_limit(bytes, &mut pos);
+            } else {
+                pos += 1;
+            }
+        }
+        parse_selection_set(bytes, &mut pos)
+    }
+
+    #[test]
+    fn graphql_query_complexity_stays_below_linear_limit() {
+        let changes_cost = graphql_complexity(&changes_query(CHANGES_PAGE));
+        let labeled_cost = graphql_complexity(labeled_issues_query());
+        let snapshot_cost = graphql_complexity(issue_snapshot_query());
+        let labels_page_cost = graphql_complexity(issue_labels_page_query());
+        let history_page_cost = graphql_complexity(issue_history_page_query());
+
+        assert!(changes_cost < 8_000.0, "changes_query({CHANGES_PAGE}) complexity {changes_cost} must stay below 8000");
+        assert!(labeled_cost < 8_000.0, "labeled_issues_query complexity {labeled_cost} must stay below 8000");
+        assert!(snapshot_cost < 8_000.0, "issue_snapshot_query complexity {snapshot_cost} must stay below 8000");
+        assert!(labels_page_cost < 8_000.0, "issue_labels_page_query complexity {labels_page_cost} must stay below 8000");
+        assert!(history_page_cost < 8_000.0, "issue_history_page_query complexity {history_page_cost} must stay below 8000");
+
+        let bloated = "query($filter: IssueFilter, $before: String) {
+          issues(last: 50, before: $before, orderBy: updatedAt, filter: $filter) {
+            nodes { id identifier title description url updatedAt team { key name } project { name }
+              state { name } assignee { id name } labels(first: 50) { nodes { name } }
+              history(first: 20) { nodes { id createdAt actor { id name } fromState { name } toState { name }
+                fromAssignee { id name } toAssignee { id name } } } }
+            pageInfo { endCursor }
+          }
+        }";
+        assert!(graphql_complexity(bloated) > 10_000.0, "calculator must catch queries exceeding Linear's 10,000 limit");
+    }
+
+    #[test]
+    fn issue_snapshot_paginates_labels_and_extracts_latest_transitions() {
+        let _api = crate::slack::lock_api();
+        let _restore = RestoreLinear;
+        let (root, seen) = stand_in(|body| {
+            let after = body["variables"]["after"].as_str();
+            if after.is_none() {
+                (
+                    200,
+                    json!({ "data": { "issue": {
+                        "state": { "name": "In Progress" },
+                        "assignee": { "id": "u-ana", "name": "Ana Souza" },
+                        "team": { "key": "ENG", "name": "Engineering" },
+                        "project": { "name": "Core" },
+                        "labels": {
+                            "nodes": [{ "name": "Bug" }, { "name": "Backend" }],
+                            "pageInfo": { "hasNextPage": true, "endCursor": "lbl-p1" }
+                        },
+                        "history": { "nodes": [
+                            {
+                                "id": "h-old-state",
+                                "createdAt": "2026-11-10T09:00:00.000Z",
+                                "actor": { "id": "u-old", "name": "Old" },
+                                "fromState": { "name": "Backlog" },
+                                "toState": { "name": "Todo" },
+                                "fromAssignee": null,
+                                "toAssignee": null
+                            },
+                            {
+                                "id": "h-new-state",
+                                "createdAt": "2026-11-10T11:00:00.000Z",
+                                "actor": { "id": "u-bruno", "name": "Bruno" },
+                                "fromState": { "name": "Todo" },
+                                "toState": { "name": "In Progress" },
+                                "fromAssignee": null,
+                                "toAssignee": null
+                            },
+                            {
+                                "id": "h-assign",
+                                "createdAt": "2026-11-10T10:30:00.000Z",
+                                "actor": { "id": "u-me", "name": "Me" },
+                                "fromState": null,
+                                "toState": null,
+                                "fromAssignee": null,
+                                "toAssignee": { "id": "u-ana", "name": "Ana Souza" }
+                            }
+                        ] }
+                    } } }).to_string(),
+                )
+            } else if after == Some("lbl-p1") {
+                (
+                    200,
+                    json!({ "data": { "issue": {
+                        "labels": {
+                            "nodes": [{ "name": "Urgent" }, { "name": "Page2" }],
+                            "pageInfo": { "hasNextPage": true, "endCursor": "lbl-p2" }
+                        }
+                    } } }).to_string(),
+                )
+            } else {
+                (
+                    200,
+                    json!({ "data": { "issue": {
+                        "labels": {
+                            "nodes": [{ "name": "Page3" }],
+                            "pageInfo": { "hasNextPage": false, "endCursor": null }
+                        }
+                    } } }).to_string(),
+                )
+            }
+        });
+        set_api(Some(root));
+        let snap = block_on(issue_snapshot("lin-snap", "i-42")).unwrap();
+        assert_eq!(snap.labels, vec!["Bug", "Backend", "Urgent", "Page2", "Page3"]);
+        assert_eq!(snap.state.as_deref(), Some("In Progress"));
+        assert_eq!(snap.assignee, Some(person("u-ana", "Ana Souza")));
+        assert_eq!(snap.team_key, "ENG");
+        assert_eq!(snap.project.as_deref(), Some("Core"));
+        assert_eq!(
+            snap.last_status,
+            Some(StatusTransition {
+                from: Some("Todo".into()),
+                to: Some("In Progress".into()),
+                actor: person("u-bruno", "Bruno"),
+            })
+        );
+        assert_eq!(
+            snap.last_assignee,
+            Some(AssigneeTransition {
+                from: None,
+                to: Some(person("u-ana", "Ana Souza")),
+                actor: person("u-me", "Me"),
+            })
+        );
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3, "initial snapshot plus two label pages");
+        assert_eq!(requests[1]["variables"]["after"], "lbl-p1");
+        assert_eq!(requests[2]["variables"]["after"], "lbl-p2");
+    }
+
+    #[test]
+    fn issue_snapshot_paginates_history_past_label_only_pages_and_stops_early() {
+        let _api = crate::slack::lock_api();
+        let _restore = RestoreLinear;
+        let (root, seen) = stand_in(|body| {
+            let after = body["variables"]["after"].as_str();
+            if after.is_none() {
+                let page1: Vec<Value> = (0..50)
+                    .map(|i| json!({
+                        "id": format!("hl-{i}"),
+                        "createdAt": format!("2026-11-10T12:{:02}:00.000Z", i % 60),
+                        "actor": { "id": "u-ana", "name": "Ana" },
+                        "fromState": null, "toState": null, "fromAssignee": null, "toAssignee": null,
+                    }))
+                    .collect();
+                (
+                    200,
+                    json!({ "data": { "issue": {
+                        "state": { "name": "In Progress" },
+                        "assignee": { "id": "u-ana", "name": "Ana" },
+                        "team": { "key": "ENG", "name": "Engineering" },
+                        "project": null,
+                        "labels": { "nodes": [{ "name": "Bug" }], "pageInfo": { "hasNextPage": false, "endCursor": null } },
+                        "history": { "nodes": page1, "pageInfo": { "hasNextPage": true, "endCursor": "hist-p1" } }
+                    } } }).to_string(),
+                )
+            } else if after == Some("hist-p1") {
+                (
+                    200,
+                    json!({ "data": { "issue": {
+                        "history": {
+                            "nodes": [
+                                {
+                                    "id": "h-st",
+                                    "createdAt": "2026-11-10T09:00:00.000Z",
+                                    "actor": { "id": "u-bruno", "name": "Bruno" },
+                                    "fromState": { "name": "Todo" },
+                                    "toState": { "name": "In Progress" },
+                                    "fromAssignee": null,
+                                    "toAssignee": null
+                                }
+                            ],
+                            "pageInfo": { "hasNextPage": true, "endCursor": "hist-p2" }
+                        }
+                    } } }).to_string(),
+                )
+            } else if after == Some("hist-p2") {
+                (
+                    200,
+                    json!({ "data": { "issue": {
+                        "history": {
+                            "nodes": [
+                                {
+                                    "id": "h-asg",
+                                    "createdAt": "2026-11-10T08:00:00.000Z",
+                                    "actor": { "id": "u-me", "name": "Me" },
+                                    "fromState": null,
+                                    "toState": null,
+                                    "fromAssignee": null,
+                                    "toAssignee": { "id": "u-ana", "name": "Ana" }
+                                }
+                            ],
+                            "pageInfo": { "hasNextPage": true, "endCursor": "hist-p3" }
+                        }
+                    } } }).to_string(),
+                )
+            } else {
+                panic!("must stop paginating once both last_status and last_assignee are found; got after={after:?}");
+            }
+        });
+        set_api(Some(root));
+        let snap = block_on(issue_snapshot("lin-hist-page", "i-99")).unwrap();
+        assert_eq!(
+            snap.last_status,
+            Some(StatusTransition {
+                from: Some("Todo".into()),
+                to: Some("In Progress".into()),
+                actor: person("u-bruno", "Bruno"),
+            })
+        );
+        assert_eq!(
+            snap.last_assignee,
+            Some(AssigneeTransition {
+                from: None,
+                to: Some(person("u-ana", "Ana")),
+                actor: person("u-me", "Me"),
+            })
+        );
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3, "initial snapshot + 2 history pages, stopping before hist-p3");
+        assert_eq!(requests[1]["variables"]["after"], "hist-p1");
+        assert_eq!(requests[2]["variables"]["after"], "hist-p2");
     }
 }

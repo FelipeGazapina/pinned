@@ -36,7 +36,8 @@ impl PortId {
 }
 
 /// Invariants, checked by `Graph::validate` at save:
-/// - exactly one node is a trigger, and no edge enters it;
+/// - at least one node is a trigger, and no edge enters any trigger;
+/// - every `join` node has at least two distinct eligible triggers wired into it;
 /// - every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;
 /// - node ids are unique; names are labels, not keys;
 /// - `call` targets form no cycle across the connectors that hold graphs.
@@ -79,6 +80,8 @@ pub struct Edge {
 pub enum NodeKind {
     /// What starts a run. The walk begins at its outgoing edges.
     Trigger { watch: Watch },
+    /// Waits for every trigger wired into it to match before starting downstream steps.
+    Join(Join),
     /// One Vercel AI Gateway call that answers every question, and branches on one of them.
     Classify(Classify),
     /// Branches on an answer an earlier classify already gave. No model call.
@@ -248,6 +251,55 @@ pub enum Watch {
     },
 }
 
+impl Watch {
+    pub fn is_linear(&self) -> bool {
+        matches!(self, Watch::LinearLabel { .. } | Watch::LinearStatus { .. } | Watch::LinearAssigned { .. })
+    }
+
+    pub fn is_slack(&self) -> bool {
+        matches!(self, Watch::SlackMention { .. } | Watch::SlackMessage { .. } | Watch::Called)
+    }
+
+    pub fn provides_issue(&self) -> bool {
+        self.is_linear()
+    }
+
+    pub fn provides_thread(&self) -> bool {
+        self.is_slack()
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Join {
+    #[serde(default)]
+    pub match_by: JoinMatch,
+    #[serde(default = "default_join_window")]
+    pub window_minutes: u32,
+}
+
+impl Default for Join {
+    fn default() -> Self {
+        Self { match_by: JoinMatch::default(), window_minutes: default_join_window() }
+    }
+}
+
+fn default_join_window() -> u32 {
+    60
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, JsonSchema)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum JoinMatch {
+    /// All-Linear fan-in evaluates sibling Linear triggers against the issue's live snapshot;
+    /// mixed with Linear correlates by issue identifier within `window_minutes`;
+    /// mixed without Linear correlates any arrival per trigger within `window_minutes`.
+    #[default]
+    Auto,
+    /// Correlates any arrival per trigger within `window_minutes`, even when Linear is involved.
+    AnyInWindow,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Classify {
@@ -363,6 +415,7 @@ impl NodeKind {
     pub fn ports(&self) -> Vec<Port> {
         match self {
             NodeKind::Trigger { .. }
+            | NodeKind::Join(_)
             | NodeKind::Page { .. }
             | NodeKind::StagePicked
             | NodeKind::Reply { .. }
@@ -386,32 +439,46 @@ impl NodeKind {
 }
 
 impl NodeKind {
+    fn thread_step_kind(&self) -> Option<&'static str> {
+        match self {
+            NodeKind::Reply { .. } => Some("reply"),
+            NodeKind::Page { .. } => Some("page"),
+            NodeKind::FileIssue { .. } => Some("file-issue"),
+            NodeKind::TakeIssue { .. } => Some("take-issue"),
+            _ => None,
+        }
+    }
+
+    /// Whether the step acts directly on a Slack thread, which non-Slack triggers cannot provide.
+    fn needs_thread(&self) -> bool {
+        self.thread_step_kind().is_some()
+    }
+
     /// Whether the step acts on the run's Slack thread or Linear issue, which an observability run has neither of.
     fn needs_thread_or_issue(&self) -> bool {
-        matches!(
-            self,
-            NodeKind::Reply { .. } | NodeKind::Page { .. } | NodeKind::FileIssue { .. } | NodeKind::TakeIssue { .. } | NodeKind::MoveColumn { .. } | NodeKind::StagePicked
-        )
+        self.needs_thread() || matches!(self, NodeKind::MoveColumn { .. } | NodeKind::StagePicked)
     }
 }
 
 impl Graph {
     /// Checks the invariants on `Graph`. `called` says whether a connector id holds a graph whose
-    /// trigger is `Watch::Called`, for `call` targets. Errors name the node, for the editor.
+    /// trigger is `Watch::Called`, for `call` targets. `allow_legacy_thread_steps` lists `(id, kind)`
+    /// pairs already present in the stored graph under a Linear trigger so older workflows can still
+    /// be saved or imported. Errors name the node, for the editor.
     ///
     /// A cycle that runs through another connector's graph is rejected at save, which can see every
     /// connector. This callback only answers whether one id is a legal call target.
-    pub fn validate(&self, called: &dyn Fn(&str) -> bool) -> Result<(), String> {
+    pub fn validate(&self, called: &dyn Fn(&str) -> bool, allow_legacy_thread_steps: &BTreeSet<(NodeId, &'static str)>) -> Result<(), String> {
         let mut ids = BTreeSet::new();
-        let mut trigger = None;
+        let mut triggers = Vec::new();
         let mut convex = None;
         let mut bunny = None;
         for node in &self.nodes {
             if !ids.insert(node.id.0.clone()) {
                 return Err(format!("\"{}\" reuses the id \"{}\"", node.name, node.id.0));
             }
-            if matches!(node.kind, NodeKind::Trigger { .. }) && trigger.replace(node).is_some() {
-                return Err(format!("\"{}\" is a second trigger", node.name));
+            if matches!(node.kind, NodeKind::Trigger { .. }) {
+                triggers.push(node);
             }
             if let NodeKind::ConvexData { tables, .. } = &node.kind {
                 if convex.replace(node).is_some() {
@@ -431,27 +498,21 @@ impl Graph {
                 }
             }
         }
-        let Some(trigger) = trigger else {
+        if triggers.is_empty() {
             return Err("a workflow needs a trigger".into());
-        };
-        if matches!(trigger.kind, NodeKind::Trigger { watch: Watch::Observability { .. } }) {
-            if let Some(node) = self.nodes.iter().find(|node| node.kind.needs_thread_or_issue()) {
-                return Err(format!("\"{}\" needs a Slack thread or a Linear issue, which an observability trigger does not give it", node.name));
-            }
         }
-        if matches!(trigger.kind, NodeKind::Trigger { watch: Watch::GithubIssue { .. } }) {
-            if let Some(node) = self.nodes.iter().find(|node| node.kind.needs_thread_or_issue()) {
-                return Err(format!("\"{}\" needs a Slack thread or a Linear issue, which a GitHub issue trigger does not give it", node.name));
-            }
-        }
-        if matches!(trigger.kind, NodeKind::Trigger { watch: Watch::GithubPr { .. } }) {
-            if let Some(node) = self.nodes.iter().find(|node| node.kind.needs_thread_or_issue()) {
-                return Err(format!("\"{}\" needs a Slack thread or a Linear issue, which a GitHub pull request trigger does not give it", node.name));
+        if triggers.len() > 1 {
+            for node in &triggers {
+                if matches!(node.kind, NodeKind::Trigger { watch: Watch::Called | Watch::Manual }) {
+                    return Err(format!("\"{}\" cannot be combined with other triggers", node.name));
+                }
             }
         }
         for edge in &self.edges {
-            if edge.to == trigger.id {
-                return Err(format!("an edge enters the trigger \"{}\"", trigger.name));
+            if let Some(target) = self.node(&edge.to) {
+                if matches!(target.kind, NodeKind::Trigger { .. }) {
+                    return Err(format!("an edge enters the trigger \"{}\"", target.name));
+                }
             }
             let Some(from) = self.node(&edge.from) else {
                 return Err(format!("an edge leaves \"{}\", which is not a node", edge.from.0));
@@ -464,6 +525,9 @@ impl Graph {
             }
         }
         for node in &self.nodes {
+            if let NodeKind::Join(join) = &node.kind {
+                self.check_join(node, join)?;
+            }
             if let NodeKind::Call { workflow } = &node.kind {
                 if !called(workflow) {
                     return Err(format!("\"{name}\" calls \"{workflow}\", which is not a called workflow", name = node.name));
@@ -476,6 +540,148 @@ impl Graph {
                 crate::connectors::parse_permission(&setup.permission).map_err(|e| format!("\"{}\": {e}", node.name))?;
                 if setup.model.trim().starts_with('-') {
                     return Err(format!("\"{}\": its model may not start with -, which claude could read as an option", node.name));
+                }
+            }
+        }
+        self.check_capabilities(allow_legacy_thread_steps)?;
+        Ok(())
+    }
+
+    fn check_join(&self, node: &Node, join: &Join) -> Result<(), String> {
+        if !(1..=10_080).contains(&join.window_minutes) {
+            return Err(format!("\"{}\" window must be between 1 and 10080 minutes", node.name));
+        }
+        let mut seen = BTreeSet::new();
+        for edge in self.edges.iter().filter(|e| e.to == node.id) {
+            let from = self.node(&edge.from).expect("edge endpoints already checked");
+            let NodeKind::Trigger { watch } = &from.kind else {
+                return Err(format!("\"{}\" can only join triggers, not \"{}\"", node.name, from.name));
+            };
+            if matches!(watch, Watch::Called | Watch::Manual | Watch::Schedule { .. }) {
+                return Err(format!("\"{}\" cannot join trigger \"{}\"", node.name, from.name));
+            }
+            if !seen.insert(&edge.from) {
+                return Err(format!("\"{}\" has a duplicate edge from \"{}\"", node.name, from.name));
+            }
+        }
+        if seen.len() < 2 {
+            return Err(format!("\"{}\" needs at least two triggers wired into it", node.name));
+        }
+        Ok(())
+    }
+
+    /// Thread-only steps (`page`, `reply`, `file-issue`, `take-issue`) already reachable without a
+    /// Slack thread in a stored graph, keyed by `(id, kind)`, so older workflows (such as Linear +
+    /// Page) can still be saved, turned off, or imported without letting another step reuse the id.
+    pub fn legacy_thread_steps(&self) -> BTreeSet<(NodeId, &'static str)> {
+        let mut legacy = BTreeSet::new();
+        for (root, has_thread, has_issue, _) in self.capability_roots() {
+            let mut visited: BTreeSet<(NodeId, bool, bool)> = BTreeSet::new();
+            let mut stack: Vec<(NodeId, bool, bool)> = self
+                .edges
+                .iter()
+                .filter(|e| &e.from == root)
+                .map(|e| (e.to.clone(), has_thread, has_issue))
+                .collect();
+            while let Some((id, thread, issue)) = stack.pop() {
+                if !visited.insert((id.clone(), thread, issue)) {
+                    continue;
+                }
+                let Some(node) = self.node(&id) else { continue };
+                if matches!(node.kind, NodeKind::Join(_) | NodeKind::Trigger { .. }) {
+                    continue;
+                }
+                if !thread && issue {
+                    if let Some(kind) = node.kind.thread_step_kind() {
+                        legacy.insert((node.id.clone(), kind));
+                    }
+                }
+                let next_issue = issue || matches!(node.kind, NodeKind::FileIssue { .. } | NodeKind::TakeIssue { .. });
+                for edge in self.edges.iter().filter(|e| e.from == id) {
+                    stack.push((edge.to.clone(), thread, next_issue));
+                }
+            }
+        }
+        legacy
+    }
+
+    fn subjectless_source(watch: &Watch) -> &'static str {
+        match watch {
+            Watch::GithubIssue { .. } => "a GitHub issue trigger",
+            Watch::GithubPr { .. } => "a GitHub pull request trigger",
+            Watch::Observability { .. } => "an observability trigger",
+            _ => "a GitHub or observability trigger",
+        }
+    }
+
+    fn capability_roots(&self) -> Vec<(&NodeId, bool, bool, &'static str)> {
+        let mut roots: Vec<(&NodeId, bool, bool, &'static str)> = Vec::new();
+        for node in &self.nodes {
+            match &node.kind {
+                NodeKind::Trigger { watch } => {
+                    // Manual and Schedule stay exempt so legacy migrated graphs and manual runs keep validating.
+                    if matches!(watch, Watch::Manual | Watch::Schedule { .. }) {
+                        continue;
+                    }
+                    roots.push((&node.id, watch.provides_thread(), watch.provides_issue(), Self::subjectless_source(watch)));
+                }
+                NodeKind::Join(_) => {
+                    let inputs = self.join_inputs(&node.id);
+                    let has_thread = inputs.iter().any(|n| matches!(&n.kind, NodeKind::Trigger { watch } if watch.provides_thread()));
+                    let has_issue = inputs.iter().any(|n| matches!(&n.kind, NodeKind::Trigger { watch } if watch.provides_issue()));
+                    let mut sources = BTreeSet::new();
+                    for n in &inputs {
+                        if let NodeKind::Trigger { watch } = &n.kind {
+                            sources.insert(Self::subjectless_source(watch));
+                        }
+                    }
+                    let source = if sources.len() == 1 {
+                        sources.into_iter().next().unwrap()
+                    } else {
+                        "a GitHub or observability trigger"
+                    };
+                    roots.push((&node.id, has_thread, has_issue, source));
+                }
+                _ => {}
+            }
+        }
+        roots
+    }
+
+    fn check_capabilities(&self, allow_legacy_thread_steps: &BTreeSet<(NodeId, &'static str)>) -> Result<(), String> {
+        for (root, has_thread, has_issue, source) in self.capability_roots() {
+            let mut visited: BTreeSet<(NodeId, bool, bool)> = BTreeSet::new();
+            let mut stack: Vec<(NodeId, bool, bool)> = self
+                .edges
+                .iter()
+                .filter(|e| &e.from == root)
+                .map(|e| (e.to.clone(), has_thread, has_issue))
+                .collect();
+            while let Some((id, thread, issue)) = stack.pop() {
+                if !visited.insert((id.clone(), thread, issue)) {
+                    continue;
+                }
+                let Some(node) = self.node(&id) else { continue };
+                // A Join is evaluated as its own root with the union of its inputs.
+                if matches!(node.kind, NodeKind::Join(_) | NodeKind::Trigger { .. }) {
+                    continue;
+                }
+                if !thread {
+                    if let Some(kind) = node.kind.thread_step_kind() {
+                        if !issue {
+                            return Err(format!("\"{}\" needs a Slack thread or a Linear issue, which {source} does not give it", node.name));
+                        }
+                        if !allow_legacy_thread_steps.contains(&(node.id.clone(), kind)) {
+                            return Err(format!("\"{}\" needs a Slack thread on every path into it", node.name));
+                        }
+                    }
+                }
+                if !thread && !issue && node.kind.needs_thread_or_issue() {
+                    return Err(format!("\"{}\" needs a Slack thread or a Linear issue, which {source} does not give it", node.name));
+                }
+                let next_issue = issue || matches!(node.kind, NodeKind::FileIssue { .. } | NodeKind::TakeIssue { .. });
+                for edge in self.edges.iter().filter(|e| e.from == id) {
+                    stack.push((edge.to.clone(), thread, next_issue));
                 }
             }
         }
@@ -504,8 +710,32 @@ impl Graph {
         Ok(())
     }
 
+    pub fn triggers(&self) -> Vec<&Node> {
+        self.nodes.iter().filter(|node| matches!(node.kind, NodeKind::Trigger { .. })).collect()
+    }
+
     pub fn trigger(&self) -> &Node {
-        self.nodes.iter().find(|node| matches!(node.kind, NodeKind::Trigger { .. })).expect("a graph has one trigger")
+        self.nodes.iter().find(|node| matches!(node.kind, NodeKind::Trigger { .. })).expect("a graph has at least one trigger")
+    }
+
+    pub fn is_multi_trigger(&self) -> bool {
+        self.triggers().len() > 1 || self.nodes.iter().any(|n| matches!(n.kind, NodeKind::Join(_)))
+    }
+
+    pub fn join_inputs(&self, join_id: &NodeId) -> Vec<&Node> {
+        let mut seen = BTreeSet::new();
+        self.edges
+            .iter()
+            .filter(|e| &e.to == join_id && seen.insert(&e.from))
+            .filter_map(|e| self.node(&e.from))
+            .filter(|n| matches!(n.kind, NodeKind::Trigger { .. }))
+            .collect()
+    }
+
+    pub fn is_all_linear_join(&self, join_id: &NodeId) -> bool {
+        let inputs = self.join_inputs(join_id);
+        inputs.len() >= 2
+            && inputs.iter().all(|n| matches!(&n.kind, NodeKind::Trigger { watch } if watch.is_linear()))
     }
 
     pub fn node(&self, id: &NodeId) -> Option<&Node> {
@@ -574,6 +804,7 @@ mod tests {
         assert_eq!(NodeKind::Talk { prompt: String::new() }.ports(), vec![out(), error()], "a talk continues out, or error when its turn fails");
         assert_eq!(NodeKind::Session(SessionSetup::default()).ports(), vec![out(), error()]);
         assert_eq!(NodeKind::StagePicked.ports(), vec![out()]);
+        assert_eq!(NodeKind::Join(Join::default()).ports(), vec![out()]);
         assert_eq!(NodeKind::Stop.ports(), vec![]);
         assert_eq!(NodeKind::ConvexData { connection: String::new(), tables: None }.ports(), vec![out()], "reading Convex has one way on");
         assert_eq!(NodeKind::BunnyStorage { zone: String::new(), prefix: String::new(), mode: crate::bunny::AccessMode::ReadWrite }.ports(), vec![out()]);
@@ -613,86 +844,88 @@ mod tests {
             Graph { nodes: vec![trigger.clone(), step], edges: vec![edge("trigger", "out", "s")] }
         };
         for kept in ["", "manual", "acceptEdits", "auto", "dontAsk", "bypassPermissions", "plan"] {
-            assert_eq!(graph(kept).validate(&|_| true), Ok(()), "{kept:?}");
+            assert_eq!(graph(kept).validate(&|_| true, &BTreeSet::new()), Ok(()), "{kept:?}");
         }
         for refused in [" bypassPermissions ", "Plan", "nonsense"] {
-            let error = graph(refused).validate(&|_| true).unwrap_err();
+            let error = graph(refused).validate(&|_| true, &BTreeSet::new()).unwrap_err();
             assert!(error.starts_with("\"Fix\"") && error.contains("permission"), "{refused:?}: {error}");
         }
     }
 
     #[test]
     fn validate_names_the_node() {
+        let none = BTreeSet::new();
         let talk = node("talk", "Talk", NodeKind::Talk { prompt: String::new() });
         let trigger = node("trigger", "Start", NodeKind::Trigger { watch: Watch::Called });
         let ok = Graph { nodes: vec![trigger.clone(), talk.clone()], edges: vec![edge("trigger", "out", "talk")] };
-        assert_eq!(ok.validate(&|_| false), Ok(()));
+        assert_eq!(ok.validate(&|_| false, &none), Ok(()));
 
-        assert_eq!(Graph { nodes: vec![], edges: vec![] }.validate(&|_| true), Err("a workflow needs a trigger".into()));
+        assert_eq!(Graph { nodes: vec![], edges: vec![] }.validate(&|_| true, &none), Err("a workflow needs a trigger".into()));
         let second = node("again", "Extra", NodeKind::Trigger { watch: Watch::Called });
         assert_eq!(
-            Graph { nodes: vec![trigger.clone(), second], edges: vec![] }.validate(&|_| true),
-            Err("\"Extra\" is a second trigger".into())
+            Graph { nodes: vec![trigger.clone(), second], edges: vec![] }.validate(&|_| true, &none),
+            Err("\"Start\" cannot be combined with other triggers".into())
         );
         assert_eq!(
-            Graph { nodes: vec![trigger.clone(), talk.clone()], edges: vec![edge("talk", "out", "trigger")] }.validate(&|_| true),
+            Graph { nodes: vec![trigger.clone(), talk.clone()], edges: vec![edge("talk", "out", "trigger")] }.validate(&|_| true, &none),
             Err("an edge enters the trigger \"Start\"".into())
         );
         assert_eq!(
-            Graph { nodes: vec![trigger.clone(), talk.clone()], edges: vec![edge("missing", "out", "talk")] }.validate(&|_| true),
+            Graph { nodes: vec![trigger.clone(), talk.clone()], edges: vec![edge("missing", "out", "talk")] }.validate(&|_| true, &none),
             Err("an edge leaves \"missing\", which is not a node".into())
         );
         assert_eq!(
-            Graph { nodes: vec![trigger.clone()], edges: vec![edge("trigger", "out", "missing")] }.validate(&|_| true),
+            Graph { nodes: vec![trigger.clone()], edges: vec![edge("trigger", "out", "missing")] }.validate(&|_| true, &none),
             Err("\"Start\" connects to \"missing\", which is not a node".into())
         );
         assert_eq!(
-            Graph { nodes: vec![trigger.clone(), talk.clone()], edges: vec![edge("talk", "nope", "talk")] }.validate(&|_| true),
+            Graph { nodes: vec![trigger.clone(), talk.clone()], edges: vec![edge("talk", "nope", "talk")] }.validate(&|_| true, &none),
             Err("\"Talk\" has no port \"nope\"".into())
         );
         let reused = node("trigger", "Talk", NodeKind::Talk { prompt: String::new() });
         assert_eq!(
-            Graph { nodes: vec![trigger.clone(), reused], edges: vec![] }.validate(&|_| true),
+            Graph { nodes: vec![trigger.clone(), reused], edges: vec![] }.validate(&|_| true, &none),
             Err("\"Talk\" reuses the id \"trigger\"".into())
         );
         let convex = |id: &str, tables: Option<Vec<String>>| node(id, "Read Convex data", NodeKind::ConvexData { connection: "quick-lemur-789".into(), tables });
         let reads = Graph { nodes: vec![trigger.clone(), convex("c", None), talk.clone()], edges: vec![edge("trigger", "out", "c"), edge("c", "out", "talk")] };
-        assert_eq!(reads.validate(&|_| false), Ok(()));
+        assert_eq!(reads.validate(&|_| false, &none), Ok(()));
         assert_eq!(
-            Graph { nodes: vec![trigger.clone(), convex("c", Some(vec!["invoices".into()])), convex("d", None)], edges: vec![] }.validate(&|_| true),
+            Graph { nodes: vec![trigger.clone(), convex("c", Some(vec!["invoices".into()])), convex("d", None)], edges: vec![] }.validate(&|_| true, &none),
             Err("\"Read Convex data\" is a second Read Convex data step".into())
         );
         assert_eq!(
-            Graph { nodes: vec![trigger.clone(), convex("c", Some(vec![]))], edges: vec![] }.validate(&|_| true),
+            Graph { nodes: vec![trigger.clone(), convex("c", Some(vec![]))], edges: vec![] }.validate(&|_| true, &none),
             Err("\"Read Convex data\" limits Convex to no tables: pick some, or all tables".into())
         );
         let bunny_node = |id: &str, prefix: &str| {
             node(id, "Bunny Storage", NodeKind::BunnyStorage { zone: "media".into(), prefix: prefix.into(), mode: crate::bunny::AccessMode::ReadWrite })
         };
         assert_eq!(
-            Graph { nodes: vec![trigger.clone(), bunny_node("b", "reels/"), talk.clone()], edges: vec![edge("trigger", "out", "b"), edge("b", "out", "talk")] }.validate(&|_| false),
+            Graph { nodes: vec![trigger.clone(), bunny_node("b", "reels/"), talk.clone()], edges: vec![edge("trigger", "out", "b"), edge("b", "out", "talk")] }.validate(&|_| false, &none),
             Ok(())
         );
         assert_eq!(
-            Graph { nodes: vec![trigger.clone(), bunny_node("b1", "reels/"), bunny_node("b2", "")], edges: vec![] }.validate(&|_| true),
+            Graph { nodes: vec![trigger.clone(), bunny_node("b1", "reels/"), bunny_node("b2", "")], edges: vec![] }.validate(&|_| true, &none),
             Err("\"Bunny Storage\" is a second Bunny Storage step".into())
         );
         assert!(
-            Graph { nodes: vec![trigger.clone(), bunny_node("b", "../escape")], edges: vec![] }.validate(&|_| true).is_err()
+            Graph { nodes: vec![trigger.clone(), bunny_node("b", "../escape")], edges: vec![] }.validate(&|_| true, &none).is_err()
         );
         let call = node("route", "Route", NodeKind::Call { workflow: "gone".into() });
         assert_eq!(
-            Graph { nodes: vec![trigger, call], edges: vec![edge("trigger", "out", "route")] }.validate(&|id| id == "kept"),
+            Graph { nodes: vec![trigger, call], edges: vec![edge("trigger", "out", "route")] }.validate(&|id| id == "kept", &none),
             Err("\"Route\" calls \"gone\", which is not a called workflow".into())
         );
     }
 
     #[test]
     fn an_observability_trigger_refuses_steps_that_need_a_thread_or_an_issue() {
+        let none = BTreeSet::new();
         let trigger = node("trigger", "Start", NodeKind::Trigger { watch: Watch::Observability { source: ObservabilitySource::Posthog { project: String::new() } } });
         let talk = node("talk", "Talk", NodeKind::Talk { prompt: String::new() });
         let ok = Graph { nodes: vec![trigger.clone(), talk], edges: vec![edge("trigger", "out", "talk")] };
-        assert_eq!(ok.validate(&|_| false), Ok(()));
+        assert_eq!(ok.validate(&|_| false, &none), Ok(()));
         let steps = [
             ("Reply", NodeKind::Reply { text: String::new() }),
             ("Page", NodeKind::Page { group: "@oncall".into() }),
@@ -704,12 +937,12 @@ mod tests {
         for (name, kind) in steps {
             let graph = Graph { nodes: vec![trigger.clone(), node("step", name, kind.clone())], edges: vec![edge("trigger", "out", "step")] };
             assert_eq!(
-                graph.validate(&|_| false),
+                graph.validate(&|_| false, &none),
                 Err(format!("\"{name}\" needs a Slack thread or a Linear issue, which an observability trigger does not give it"))
             );
             let manual = node("trigger", "Start", NodeKind::Trigger { watch: Watch::Manual });
             let elsewhere = Graph { nodes: vec![manual, node("step", name, kind)], edges: vec![edge("trigger", "out", "step")] };
-            assert_eq!(elsewhere.validate(&|_| false), Ok(()), "{name} is fine under another trigger");
+            assert_eq!(elsewhere.validate(&|_| false, &none), Ok(()), "{name} is fine under another trigger");
         }
     }
 
@@ -724,7 +957,8 @@ mod tests {
             nodes: vec![trigger.clone(), ask, switch, stop, session],
             edges: vec![edge("trigger", "out", "ask"), edge("ask", "out", "sw"), edge("sw", "no", "stop"), edge("sw", "out", "session")],
         };
-        assert_eq!(ok.validate(&|_| false), Ok(()));
+        let none = BTreeSet::new();
+        assert_eq!(ok.validate(&|_| false, &none), Ok(()));
 
         let steps = [
             ("Reply", NodeKind::Reply { text: String::new() }),
@@ -737,7 +971,7 @@ mod tests {
         for (name, kind) in steps {
             let graph = Graph { nodes: vec![trigger.clone(), node("step", name, kind)], edges: vec![edge("trigger", "out", "step")] };
             assert_eq!(
-                graph.validate(&|_| false),
+                graph.validate(&|_| false, &none),
                 Err(format!("\"{name}\" needs a Slack thread or a Linear issue, which a GitHub issue trigger does not give it"))
             );
         }
@@ -745,6 +979,7 @@ mod tests {
 
     #[test]
     fn a_github_pr_trigger_refuses_linear_and_slack_steps_and_accepts_classify_switch_session() {
+        let none = BTreeSet::new();
         let trigger = node(
             "trigger",
             "Start",
@@ -760,7 +995,7 @@ mod tests {
             nodes: vec![trigger.clone(), ask, switch, stop, session],
             edges: vec![edge("trigger", "out", "ask"), edge("ask", "out", "sw"), edge("sw", "no", "stop"), edge("sw", "out", "session")],
         };
-        assert_eq!(ok.validate(&|_| false), Ok(()));
+        assert_eq!(ok.validate(&|_| false, &none), Ok(()));
 
         let steps = [
             ("Reply", NodeKind::Reply { text: String::new() }),
@@ -773,7 +1008,7 @@ mod tests {
         for (name, kind) in steps {
             let graph = Graph { nodes: vec![trigger.clone(), node("step", name, kind)], edges: vec![edge("trigger", "out", "step")] };
             assert_eq!(
-                graph.validate(&|_| false),
+                graph.validate(&|_| false, &none),
                 Err(format!("\"{name}\" needs a Slack thread or a Linear issue, which a GitHub pull request trigger does not give it"))
             );
         }
@@ -789,6 +1024,7 @@ mod tests {
 
     #[test]
     fn a_switch_must_name_a_question_on_a_classify() {
+        let none = BTreeSet::new();
         let trigger = node("trigger", "Start", NodeKind::Trigger { watch: Watch::Called });
         let ask = node("ask", "Ask", classify(None, &[("bug", "Bug")], Gate::Direct, Fallback::None));
         let stop = node("stop", "Stop", NodeKind::Stop);
@@ -797,33 +1033,219 @@ mod tests {
             nodes: vec![trigger.clone(), ask.clone(), switch.clone(), stop.clone()],
             edges: vec![edge("trigger", "out", "ask"), edge("ask", "out", "s"), edge("s", "bug", "stop")],
         };
-        assert_eq!(ok.validate(&|_| false), Ok(()));
+        assert_eq!(ok.validate(&|_| false, &none), Ok(()));
 
         let missing = node("s", "Stops", switch_kind("gone", "kind", &[("bug", "bug")]));
         assert_eq!(
-            Graph { nodes: vec![trigger.clone(), ask.clone(), missing], edges: vec![edge("trigger", "out", "ask")] }.validate(&|_| false),
+            Graph { nodes: vec![trigger.clone(), ask.clone(), missing], edges: vec![edge("trigger", "out", "ask")] }.validate(&|_| false, &none),
             Err("\"Stops\" switches on \"gone\", which is not a node".into())
         );
         let talk = node("talk", "Talk", NodeKind::Talk { prompt: String::new() });
         let on_talk = node("s", "Stops", switch_kind("talk", "kind", &[("bug", "bug")]));
         assert_eq!(
-            Graph { nodes: vec![trigger.clone(), talk, on_talk], edges: vec![edge("trigger", "out", "talk")] }.validate(&|_| false),
+            Graph { nodes: vec![trigger.clone(), talk, on_talk], edges: vec![edge("trigger", "out", "talk")] }.validate(&|_| false, &none),
             Err("\"Stops\" switches on \"Talk\", which is not a classify".into())
         );
         let wrong = node("s", "Stops", switch_kind("ask", "agent", &[("bug", "bug")]));
         assert_eq!(
-            Graph { nodes: vec![trigger.clone(), ask.clone(), wrong], edges: vec![edge("trigger", "out", "ask")] }.validate(&|_| false),
+            Graph { nodes: vec![trigger.clone(), ask.clone(), wrong], edges: vec![edge("trigger", "out", "ask")] }.validate(&|_| false, &none),
             Err("\"Stops\" switches on \"agent\", which \"Ask\" does not ask".into())
         );
         let repeated = node("s", "Stops", switch_kind("ask", "kind", &[("bug", "bug"), ("bug", "other")]));
         assert_eq!(
-            Graph { nodes: vec![trigger.clone(), ask.clone(), repeated], edges: vec![edge("trigger", "out", "ask")] }.validate(&|_| false),
+            Graph { nodes: vec![trigger.clone(), ask.clone(), repeated], edges: vec![edge("trigger", "out", "ask")] }.validate(&|_| false, &none),
             Err("\"Stops\" repeats the port \"bug\"".into())
         );
         let otherwise = node("s", "Stops", switch_kind("ask", "kind", &[("out", "bug")]));
         assert_eq!(
-            Graph { nodes: vec![trigger, ask, otherwise], edges: vec![] }.validate(&|_| false),
+            Graph { nodes: vec![trigger, ask, otherwise], edges: vec![] }.validate(&|_| false, &none),
             Err("\"Stops\" uses the port \"out\", which is the otherwise port".into())
         );
+    }
+
+    #[test]
+    fn join_defaults_and_watch_capabilities() {
+        let parsed: NodeKind = serde_json::from_str(r#"{"type":"join"}"#).unwrap();
+        assert_eq!(parsed, NodeKind::Join(Join { match_by: JoinMatch::Auto, window_minutes: 60 }));
+        assert_eq!(Join::default(), Join { match_by: JoinMatch::Auto, window_minutes: 60 });
+
+        let label = Watch::LinearLabel { label: "bug".into() };
+        assert!(label.is_linear() && label.provides_issue() && !label.is_slack() && !label.provides_thread());
+        let status = Watch::LinearStatus { from: String::new(), to: "Todo".into(), scope: LinearScope::default(), by: By::Anyone };
+        assert!(status.is_linear() && status.provides_issue());
+        let assigned = Watch::LinearAssigned { to: Assignee::Me, scope: LinearScope::default(), by: By::Anyone };
+        assert!(assigned.is_linear() && assigned.provides_issue());
+        let mention = Watch::SlackMention { channel: "#ops".into() };
+        assert!(mention.is_slack() && mention.provides_thread() && !mention.is_linear() && !mention.provides_issue());
+        let msg = Watch::SlackMessage { channel: "#ops".into(), apps: false };
+        assert!(msg.is_slack() && msg.provides_thread());
+        assert!(Watch::Called.is_slack() && Watch::Called.provides_thread());
+        assert!(!Watch::Manual.is_linear() && !Watch::Manual.is_slack());
+        let obs = Watch::Observability { source: ObservabilitySource::Posthog { project: String::new() } };
+        assert!(!obs.is_linear() && !obs.is_slack() && !obs.provides_issue() && !obs.provides_thread());
+    }
+
+    #[test]
+    fn multi_trigger_or_and_join_validation_and_helpers() {
+        let none = BTreeSet::new();
+        let t_label = node("t1", "Bug label", NodeKind::Trigger { watch: Watch::LinearLabel { label: "bug".into() } });
+        let t_status = node(
+            "t2",
+            "Ready",
+            NodeKind::Trigger { watch: Watch::LinearStatus { from: String::new(), to: "Ready".into(), scope: LinearScope::default(), by: By::Anyone } },
+        );
+        let t_slack = node("t3", "Slack", NodeKind::Trigger { watch: Watch::SlackMention { channel: "#ops".into() } });
+        let t_obs = node("t4", "PostHog", NodeKind::Trigger { watch: Watch::Observability { source: ObservabilitySource::Posthog { project: String::new() } } });
+        let talk = node("talk", "Talk", NodeKind::Talk { prompt: String::new() });
+        let mv = node("mv", "Move", NodeKind::MoveColumn { column: "Done".into() });
+        let join = node("j1", "Wait all", NodeKind::Join(Join::default()));
+
+        let or_graph = Graph {
+            nodes: vec![t_label.clone(), t_slack.clone(), talk.clone()],
+            edges: vec![edge("t1", "out", "talk"), edge("t3", "out", "talk")],
+        };
+        assert_eq!(or_graph.validate(&|_| false, &none), Ok(()));
+        assert_eq!(or_graph.triggers().len(), 2);
+        assert!(or_graph.is_multi_trigger());
+        assert_eq!(or_graph.trigger().id, NodeId("t1".into()));
+
+        // Edge entering second trigger is rejected.
+        let bad_edge = Graph {
+            nodes: vec![t_label.clone(), t_slack.clone(), talk.clone()],
+            edges: vec![edge("t1", "out", "talk"), edge("talk", "out", "t3")],
+        };
+        assert_eq!(bad_edge.validate(&|_| false, &none), Err("an edge enters the trigger \"Slack\"".into()));
+
+        // Manual alongside another trigger is rejected.
+        let manual = node("tm", "Manual", NodeKind::Trigger { watch: Watch::Manual });
+        assert!(
+            Graph { nodes: vec![t_label.clone(), manual], edges: vec![] }
+                .validate(&|_| false, &none)
+                .unwrap_err()
+                .contains("\"Manual\"")
+        );
+
+        // Valid all-Linear join.
+        let linear_join = Graph {
+            nodes: vec![t_label.clone(), t_status.clone(), join.clone(), mv.clone()],
+            edges: vec![edge("t1", "out", "j1"), edge("t2", "out", "j1"), edge("j1", "out", "mv")],
+        };
+        assert_eq!(linear_join.validate(&|_| false, &none), Ok(()));
+        assert!(linear_join.is_multi_trigger());
+        assert_eq!(linear_join.join_inputs(&NodeId("j1".into())).len(), 2);
+        assert!(linear_join.is_all_linear_join(&NodeId("j1".into())));
+
+        // Mixed join (Observability + Linear -> MoveColumn) is valid and not all-linear.
+        let mixed_join = Graph {
+            nodes: vec![t_obs.clone(), t_label.clone(), join.clone(), mv.clone()],
+            edges: vec![edge("t4", "out", "j1"), edge("t1", "out", "j1"), edge("j1", "out", "mv")],
+        };
+        assert_eq!(mixed_join.validate(&|_| false, &none), Ok(()));
+        assert!(!mixed_join.is_all_linear_join(&NodeId("j1".into())));
+
+        // Join of two Observability triggers reaching MoveColumn is rejected.
+        let t_obs2 = node("t5", "PostHog 2", NodeKind::Trigger { watch: Watch::Observability { source: ObservabilitySource::Posthog { project: "2".into() } } });
+        let obs_join = Graph {
+            nodes: vec![t_obs.clone(), t_obs2, join.clone(), mv.clone()],
+            edges: vec![edge("t4", "out", "j1"), edge("t5", "out", "j1"), edge("j1", "out", "mv")],
+        };
+        assert_eq!(
+            obs_join.validate(&|_| false, &none),
+            Err("\"Move\" needs a Slack thread or a Linear issue, which an observability trigger does not give it".into())
+        );
+
+        // OR branch from Observability reaching MoveColumn is rejected, while Linear -> MoveColumn + Observability -> Talk is valid.
+        let mixed_or_ok = Graph {
+            nodes: vec![t_obs.clone(), t_label.clone(), talk.clone(), mv.clone()],
+            edges: vec![edge("t4", "out", "talk"), edge("t1", "out", "mv")],
+        };
+        assert_eq!(mixed_or_ok.validate(&|_| false, &none), Ok(()));
+        let mixed_or_bad = Graph {
+            nodes: vec![t_obs.clone(), t_label.clone(), talk.clone(), mv.clone()],
+            edges: vec![edge("t4", "out", "mv"), edge("t1", "out", "talk")],
+        };
+        assert!(mixed_or_bad.validate(&|_| false, &none).unwrap_err().contains("\"Move\""));
+
+        // Join window bounds.
+        for bad_window in [0, 10_081] {
+            let bad_join = node("j1", "Wait", NodeKind::Join(Join { match_by: JoinMatch::Auto, window_minutes: bad_window }));
+            let g = Graph {
+                nodes: vec![t_label.clone(), t_status.clone(), bad_join],
+                edges: vec![edge("t1", "out", "j1"), edge("t2", "out", "j1")],
+            };
+            assert!(g.validate(&|_| false, &none).unwrap_err().contains("\"Wait\""));
+        }
+
+        // Join with fewer than 2 inputs, duplicate input, non-trigger input, or Schedule input.
+        assert!(
+            Graph { nodes: vec![t_label.clone(), join.clone()], edges: vec![edge("t1", "out", "j1")] }
+                .validate(&|_| false, &none)
+                .unwrap_err()
+                .contains("\"Wait all\"")
+        );
+        assert!(
+            Graph { nodes: vec![t_label.clone(), join.clone()], edges: vec![edge("t1", "out", "j1"), edge("t1", "out", "j1")] }
+                .validate(&|_| false, &none)
+                .unwrap_err()
+                .contains("duplicate")
+        );
+        assert!(
+            Graph {
+                nodes: vec![t_label.clone(), t_status.clone(), talk.clone(), join.clone()],
+                edges: vec![edge("t1", "out", "talk"), edge("talk", "out", "j1"), edge("t2", "out", "j1")],
+            }
+            .validate(&|_| false, &none)
+            .unwrap_err()
+            .contains("can only join triggers")
+        );
+        let t_sched = node(
+            "ts",
+            "Cron",
+            NodeKind::Trigger {
+                watch: Watch::Schedule { schedule: crate::schedule::Schedule::Cron { expr: "0 9 * * *".into() }, tz: "UTC".into() },
+            },
+        );
+        assert!(
+            Graph { nodes: vec![t_label.clone(), t_sched, join.clone()], edges: vec![edge("t1", "out", "j1"), edge("ts", "out", "j1")] }
+                .validate(&|_| false, &none)
+                .unwrap_err()
+                .contains("cannot join trigger")
+        );
+
+        // Slack OR Linear reaching thread-only steps (Reply, Page, FileIssue, TakeIssue) is rejected,
+        // while Join(Slack, Linear) -> Reply is accepted.
+        let reply = node("rep", "Reply", NodeKind::Reply { text: "ok".into() });
+        let file = node("fi", "File", NodeKind::FileIssue { team: "ENG".into(), label: String::new(), assignee: String::new(), title: String::new(), description: String::new() });
+        let take = node("tk", "Take", NodeKind::TakeIssue { issue: String::new() });
+        let page = node("pg", "Page", NodeKind::Page { group: "@oncall".into() });
+        for (step, label) in [(reply.clone(), "\"Reply\""), (file, "\"File\""), (take, "\"Take\""), (page.clone(), "\"Page\"")] {
+            let sid = step.id.0.clone();
+            let or_graph = Graph {
+                nodes: vec![t_slack.clone(), t_label.clone(), step],
+                edges: vec![edge("t3", "out", &sid), edge("t1", "out", &sid)],
+            };
+            let err = or_graph.validate(&|_| false, &none).unwrap_err();
+            assert!(err.contains(label) && err.contains("Slack thread"), "expected Slack thread refusal for {label}, got {err}");
+        }
+        let join_slack_linear = Graph {
+            nodes: vec![t_slack, t_label.clone(), join, reply.clone()],
+            edges: vec![edge("t3", "out", "j1"), edge("t1", "out", "j1"), edge("j1", "out", "rep")],
+        };
+        assert_eq!(join_slack_linear.validate(&|_| false, &none), Ok(()));
+
+        // S5: legacy allowance checks both node id and kind, so replacing a legacy Page with a Reply
+        // under the same id is still rejected.
+        let legacy_linear_page = Graph {
+            nodes: vec![t_label.clone(), page],
+            edges: vec![edge("t1", "out", "pg")],
+        };
+        let legacy_set = legacy_linear_page.legacy_thread_steps();
+        assert_eq!(legacy_linear_page.validate(&|_| false, &legacy_set), Ok(()));
+        let swapped_kind = Graph {
+            nodes: vec![t_label, node("pg", "Reply", NodeKind::Reply { text: "hi".into() })],
+            edges: vec![edge("t1", "out", "pg")],
+        };
+        let err = swapped_kind.validate(&|_| false, &legacy_set).unwrap_err();
+        assert!(err.contains("\"Reply\"") && err.contains("Slack thread"), "expected kind mismatch refusal, got {err}");
     }
 }

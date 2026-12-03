@@ -86,7 +86,7 @@ pub fn migrate(connector: &Connector) -> Graph {
     built.finish()
 }
 
-fn watch_of(trigger: &Trigger) -> Watch {
+pub(crate) fn watch_of(trigger: &Trigger) -> Watch {
     match trigger {
         Trigger::LinearLabel { label } => Watch::LinearLabel { label: label.clone() },
         Trigger::SlackMention { channel } => Watch::SlackMention { channel: channel.clone() },
@@ -272,6 +272,9 @@ mod tests {
             instructions: String::new(),
             columns: Columns { picked: picked.into(), coding: String::new(), review: String::new() },
             since: String::new(),
+            trigger_since: BTreeMap::new(),
+            pending_starts: vec![],
+            join_gen: 0,
             handled: vec![],
             team: String::new(),
             label: String::new(),

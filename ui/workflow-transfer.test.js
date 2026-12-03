@@ -381,7 +381,7 @@ test("parseWorkflowImport rejects malformed payloads and strips injected non-por
           edges: [],
         },
       }),
-    /only one trigger/,
+    /cannot be combined with other triggers/,
   );
   assert.throws(
     () =>
@@ -964,10 +964,10 @@ test("personal Workflows UI supports manual triggers, export/import controls, an
   };
   assert.deepEqual(
     await saveImported({ kind: "linear-status", from: "Todo", to: "In Dev", scope: { team: "ENG", project: "Core" }, by: "anyone" }, [
-      ["trigger.from", "Backlog"],
-      ["trigger.to", "Doing"],
-      ["trigger.scope.team", "OPS"],
-      ["trigger.scope.project", ""],
+      ["graph.nodes.0.watch.from", "Backlog"],
+      ["graph.nodes.0.watch.to", "Doing"],
+      ["graph.nodes.0.watch.scope.team", "OPS"],
+      ["graph.nodes.0.watch.scope.project", ""],
     ]),
     [
       "Name the status the issue leaves.",
@@ -980,23 +980,23 @@ test("personal Workflows UI supports manual triggers, export/import controls, an
   const anyStatus = { kind: "linear-status", from: "", to: "", scope: { team: "", project: "" }, by: "anyone" };
   assert.deepEqual(await saveImported(anyStatus, []), [anyStatus]);
   assert.deepEqual(
-    await saveImported({ kind: "linear-assigned", to: { kind: "user", id: "u1", name: "Ada" }, scope: { team: "", project: "" }, by: "anyone" }, [["trigger.to.kind", "me"]]),
+    await saveImported({ kind: "linear-assigned", to: { kind: "user", id: "u1", name: "Ada" }, scope: { team: "", project: "" }, by: "anyone" }, [["graph.nodes.0.watch.to.kind", "me"]]),
     ["Name the person.", { kind: "linear-assigned", to: { kind: "me" }, scope: { team: "", project: "" }, by: "anyone" }],
   );
 
   const errors = (project) => ({ kind: "observability", source: { kind: "posthog", ...(project ? { project } : {}) } });
   const posthog_projects = ["11", "22"].map((project) => ({ project, project_name: `App ${project}`, host: "https://us.posthog.com" }));
   ctx.__setSettings({ linear: null, slack: null, slack_bots: [], posthog_projects, connectors: [], checked: null });
-  assert.deepEqual(await saveImported(errors("22"), [["trigger.source.project", "22"]]), ["Pick a PostHog project.", errors("22")]);
+  assert.deepEqual(await saveImported(errors("22"), [["graph.nodes.0.watch.source.project", "22"]]), ["Pick a PostHog project.", errors("22")]);
   assert.deepEqual(await saveImported(errors(), []), [errors("11")]);
   importOpts.onImport(parseWorkflowImport(formatWorkflowExport({ name: "Errors", trigger: errors("22") })));
-  assert.match(ctx.__connectorsHtml(), /data-bind="trigger\.source\.project"><option value="" disabled selected>Pick a project<\/option><option value="11">/);
+  assert.match(ctx.__connectorsHtml(), /data-bind="graph\.nodes\.0\.watch\.source\.project"><option value="" disabled selected>Pick a project<\/option><option value="11">/);
 
   ctx.__setSettings({ linear: null, slack: null, slack_bots: [], github: { login: "octocat" }, connectors: [], checked: null });
   assert.deepEqual(
     await saveImported({ kind: "github-issue", repo: "acme/site", label: "claude" }, [
-      ["trigger.repo", "acme/new"],
-      ["trigger.label", "triage"],
+      ["graph.nodes.0.watch.repo", "acme/new"],
+      ["graph.nodes.0.watch.label", "triage"],
     ]),
     [
       "Pick a GitHub repository (owner/repo).",
@@ -1005,14 +1005,14 @@ test("personal Workflows UI supports manual triggers, export/import controls, an
     ],
   );
   assert.deepEqual(
-    await saveImported({ kind: "github-issue", repo: "acme/site", label: "" }, [["trigger.repo", "acme/new"]]),
+    await saveImported({ kind: "github-issue", repo: "acme/site", label: "" }, [["graph.nodes.0.watch.repo", "acme/new"]]),
     ["Pick a GitHub repository (owner/repo).", { kind: "github-issue", repo: "acme/new", label: "" }],
   );
   assert.deepEqual(
     await saveImported({ kind: "github-pr", repo: "acme/site", on: "checks-failed", base: "main", label: "ci", drafts: true }, [
-      ["trigger.repo", "acme/new"],
-      ["trigger.base", "develop"],
-      ["trigger.label", ""],
+      ["graph.nodes.0.watch.repo", "acme/new"],
+      ["graph.nodes.0.watch.base", "develop"],
+      ["graph.nodes.0.watch.label", ""],
     ]),
     [
       "Pick a GitHub repository (owner/repo).",
@@ -1422,6 +1422,208 @@ test("a team import takes its steps in the order they run and keeps a session's 
   const noPrompt = draft([session("s", "", "Check the changelog")], [["t", "s"]]);
   assert.deepEqual(noPrompt.steps, ["Check the changelog"]);
   assert.equal(noPrompt.connectorConfig.instructions, "");
+});
+
+test("multi-trigger AND workflows (Linear+Linear and Linear+Slack) scrub secrets on export, validate joins, and round-trip into drafts", () => {
+  const linearAndLinear = {
+    name: "Review Alice's ready issues",
+    model: "opus",
+    effort: "high",
+    permissionMode: "auto",
+    instructions: "Review carefully.",
+    trigger: { kind: "linear-status", from: "In Dev", to: "Ready to Review", scope: { team: "ENG", project: "Core" }, by: "not-me" },
+    graph: {
+      nodes: [
+        { id: "t1", name: "Ready to review", position: [0, 0], type: "trigger", watch: { kind: "linear-status", from: "In Dev", to: "Ready to Review", scope: { team: "ENG", project: "Core" }, by: "not-me" } },
+        { id: "t2", name: "Assigned to Alice", position: [0, 150], type: "trigger", watch: { kind: "linear-assigned", to: { kind: "user", id: "u-alice-secret", name: "Alice Secret" }, scope: { team: "ENG", project: "" }, by: "anyone" } },
+        { id: "j1", name: "Join", position: [230, 75], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 },
+        { id: "s1", name: "Run", position: [460, 0], type: "session", prompt: "Review it", folder: "/secret/path", repo: "github.com/acme/priv" },
+      ],
+      edges: [
+        { from: "t1", port: "out", to: "j1" },
+        { from: "t2", port: "out", to: "j1" },
+        { from: "j1", port: "out", to: "s1" },
+      ],
+    },
+  };
+
+  const json = formatWorkflowExport(linearAndLinear);
+  for (const secret of ["In Dev", "Ready to Review", "ENG", "Core", "u-alice-secret", "Alice Secret", "/secret/path", "github.com/acme/priv"]) {
+    assert.ok(!json.includes(secret), `exported multi-trigger JSON must not leak ${secret}`);
+  }
+  const parsed = parseWorkflowImport(json);
+  assert.deepEqual(parsed.graph.nodes[0].watch, { kind: "linear-status", from: null, to: null, scope: { team: null, project: null }, by: "not-me" });
+  assert.deepEqual(parsed.graph.nodes[1].watch, { kind: "linear-assigned", to: { kind: "user" }, scope: { team: null, project: "" }, by: "anyone" });
+  assert.deepEqual(parsed.graph.nodes[2], { id: "j1", name: "Join", position: [230, 75], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 });
+
+  const personal = toPersonalDraft(parsed);
+  assert.equal(personal.graph.nodes.length, 4);
+  assert.deepEqual(personal.graph.nodes[0].watch, { kind: "linear-status", from: null, to: null, scope: { team: null, project: null }, by: "not-me" });
+  assert.deepEqual(personal.graph.nodes[1].watch, { kind: "linear-assigned", to: { kind: "user", id: "", name: "" }, scope: { team: null, project: "" }, by: "anyone" });
+  assert.deepEqual(personal.graph.nodes[2], { id: "j1", name: "Join", position: [230, 75], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 });
+  assert.equal(PinnedGraph.validate(personal.graph, () => true), null);
+
+  const crossConnector = {
+    name: "Linear + Slack QA",
+    trigger: { kind: "linear-label", label: "qa-secret" },
+    graph: {
+      nodes: [
+        { id: "t1", name: "QA label", position: [0, 0], type: "trigger", watch: { kind: "linear-label", label: "qa-secret" } },
+        { id: "t2", name: "QA ping", position: [0, 150], type: "trigger", watch: { kind: "slack-mention", channel: "qa-private" } },
+        { id: "j1", name: "Join", position: [230, 75], type: "join", matchBy: { kind: "any-in-window" }, windowMinutes: 120 },
+        { id: "s1", name: "Run", position: [460, 0], type: "session", prompt: "Verify" },
+      ],
+      edges: [
+        { from: "t1", port: "out", to: "j1" },
+        { from: "t2", port: "out", to: "j1" },
+        { from: "j1", port: "out", to: "s1" },
+      ],
+    },
+  };
+  const crossJson = formatWorkflowExport(crossConnector);
+  assert.ok(!crossJson.includes("qa-secret") && !crossJson.includes("qa-private"));
+  const crossDraft = toPersonalDraft(parseWorkflowImport(crossJson));
+  assert.deepEqual(crossDraft.graph.nodes[0].watch, { kind: "linear-label", label: "" });
+  assert.deepEqual(crossDraft.graph.nodes[1].watch, { kind: "slack-mention", channel: "" });
+  assert.deepEqual(crossDraft.graph.nodes[2].matchBy, { kind: "any-in-window" });
+  assert.equal(crossDraft.graph.nodes[2].windowMinutes, 120);
+
+  const teamDraft = toTeamWizardDraft(parseWorkflowImport(crossJson));
+  assert.equal(teamDraft.triggerAdjusted, true);
+  assert.equal(teamDraft.trigger, "manual");
+  assert.equal(teamDraft.hasNonLinearGraph, true);
+
+  // Invalid joins are rejected on both export and import.
+  const badJoin = (nodes, edges) => ({
+    kind: WORKFLOW_EXPORT_KIND,
+    version: WORKFLOW_EXPORT_VERSION,
+    name: "Bad join",
+    trigger: { kind: "linear-label" },
+    graph: { nodes, edges },
+  });
+  const t1 = { id: "t1", name: "T1", position: [0, 0], type: "trigger", watch: { kind: "linear-label" } };
+  const t2 = { id: "t2", name: "T2", position: [0, 150], type: "trigger", watch: { kind: "slack-mention" } };
+  const j = (extra = {}) => ({ id: "j1", name: "Join", position: [230, 0], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60, ...extra });
+
+  assert.throws(() => parseWorkflowImport(badJoin([t1, t2, j({ matchBy: { kind: "fuzzy" } })], [{ from: "t1", port: "out", to: "j1" }, { from: "t2", port: "out", to: "j1" }])), /Unsupported join match mode/);
+  assert.throws(() => parseWorkflowImport(badJoin([t1, t2, j({ windowMinutes: 0 })], [{ from: "t1", port: "out", to: "j1" }, { from: "t2", port: "out", to: "j1" }])), /between 1 and 10080/);
+  assert.throws(() => parseWorkflowImport(badJoin([t1, t2, j({ windowMinutes: 20000 })], [{ from: "t1", port: "out", to: "j1" }, { from: "t2", port: "out", to: "j1" }])), /between 1 and 10080/);
+  assert.throws(() => parseWorkflowImport(badJoin([t1, j()], [{ from: "t1", port: "out", to: "j1" }])), /at least two triggers/);
+  assert.throws(() => parseWorkflowImport(badJoin([t1, t2, j()], [{ from: "t1", port: "out", to: "j1" }, { from: "t1", port: "out", to: "j1" }])), /duplicate edge/);
+  assert.throws(() => parseWorkflowImport(badJoin([t1, { id: "s1", name: "S", position: [0, 150], type: "stop" }, j()], [{ from: "t1", port: "out", to: "j1" }, { from: "s1", port: "out", to: "j1" }])), /can only join triggers/);
+  assert.throws(
+    () =>
+      parseWorkflowImport(
+        badJoin(
+          [t1, { id: "t2", name: "Cron", position: [0, 150], type: "trigger", watch: { kind: "schedule", schedule: { kind: "cron", expr: "0 9 * * *" }, tz: "UTC" } }, j()],
+          [{ from: "t1", port: "out", to: "j1" }, { from: "t2", port: "out", to: "j1" }],
+        ),
+      ),
+    /cannot join trigger/,
+  );
+});
+
+test("team workspace import flags Linear status/assignee triggers and joins with clear notices in preview and wizard", async () => {
+  const joinedLinear = exportWorkflow({
+    name: "Ready + Assigned",
+    trigger: { kind: "linear-status", from: "", to: "Ready", by: "anyone" },
+    graph: {
+      nodes: [
+        { id: "t1", name: "Status", position: [0, 0], type: "trigger", watch: { kind: "linear-status", from: "", to: "Ready", by: "anyone" } },
+        { id: "t2", name: "Assigned", position: [0, 150], type: "trigger", watch: { kind: "linear-assigned", to: { kind: "me" }, by: "anyone" } },
+        { id: "j1", name: "Join", position: [230, 75], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 },
+        { id: "s1", name: "Run", position: [460, 0], type: "session", prompt: "Review PR" },
+      ],
+      edges: [
+        { from: "t1", port: "out", to: "j1" },
+        { from: "t2", port: "out", to: "j1" },
+        { from: "j1", port: "out", to: "s1" },
+      ],
+    },
+  });
+  const joinDraft = toTeamWizardDraft(joinedLinear);
+  assert.equal(joinDraft.trigger, "manual");
+  assert.equal(joinDraft.triggerAdjusted, true);
+  assert.equal(joinDraft.hasLinearChangeTrigger, true);
+  assert.equal(joinDraft.hasLinearChangeJoin, true);
+
+  const singleStatus = exportWorkflow({
+    name: "Status Watcher",
+    trigger: { kind: "linear-status", from: "", to: "Ready", by: "anyone" },
+    instructions: "Check status",
+  });
+  const singleDraft = toTeamWizardDraft(singleStatus);
+  assert.equal(singleDraft.hasLinearChangeTrigger, true);
+  assert.equal(singleDraft.hasLinearChangeJoin, false);
+
+  const body = createFakeElement("div");
+  const foot = createFakeElement("div");
+  const area = createFakeElement("textarea");
+  area.id = "wf-import-json";
+  const previewSlot = createFakeElement("div");
+  const errEl = createFakeElement("div");
+  const importBtn = createFakeElement("button");
+  importBtn.attrs["data-wf-import"] = "";
+  body.querySelector = (sel) => ({ "#wf-import-json": area, ".wf-import-preview-slot": previewSlot, ".wf-import-error": errEl })[sel] ?? null;
+  const dialog = {
+    querySelector: (sel) => ({ ".wf-import": body, ".dialog-foot": foot, "[data-wf-import]": importBtn, ".close": createFakeElement(), ".backdrop": createFakeElement() })[sel] ?? null,
+  };
+  const previewCtx = {
+    console,
+    PinnedWorkflowTransfer: transfer,
+    shellDialog: dialog,
+    showDialog() {},
+    closeDialog() {},
+    PERMISSIONS: { auto: "Auto", plan: "Plan only", bypassPermissions: "Bypass all checks" },
+  };
+  previewCtx.globalThis = previewCtx;
+  vm.runInNewContext(guiTransferSrc, previewCtx);
+
+  previewCtx.openWorkflowImportDialog({ target: "team", onImport() {} });
+  area.value = JSON.stringify(joinedLinear);
+  body.emit("input", { target: area });
+  assert.match(previewSlot.innerHTML, /A team bot can&#39;t join on Linear status or assignee triggers yet/);
+
+  area.value = JSON.stringify(singleStatus);
+  body.emit("input", { target: area });
+  assert.match(previewSlot.innerHTML, /Linear status and assignee triggers are not active on team workspaces yet/);
+
+  let pageHtml = "";
+  let currentPage = "";
+  const pageView = { addEventListener() {}, querySelector: () => null };
+  const teamCtx = {
+    console,
+    Date,
+    crypto: globalThis.crypto,
+    PinnedWorkflowTransfer: transfer,
+    document: { body: { dataset: { page: "" } }, addEventListener() {}, getElementById: () => null, querySelectorAll: () => [] },
+    pageView,
+    SHELL_PAGES: {},
+    headHtml: (t) => `<head>${t}</head>`,
+    setPage: (html) => {
+      pageHtml = html;
+    },
+    shellPage: () => currentPage,
+    openPage: (name) => {
+      currentPage = name;
+      teamCtx.SHELL_PAGES[name]?.show?.();
+    },
+    teamsCurrent: () => ({ id: "t1", name: "Acme", role: "owner", me: "a1", credential: { upstash: true, claude: true, linear: true, slack: true } }),
+    teamCall: async (op) => (op.op === "members" ? [{ account: "a1", email: "ana@acme.dev", role: "owner", groups: [] }] : []),
+  };
+  teamCtx.globalThis = teamCtx;
+  vm.createContext(teamCtx);
+  vm.runInContext(teamsBotsSrc, teamCtx);
+
+  teamCtx.openTeamBotNew();
+  await flush();
+  teamCtx.tbApplyImported(joinedLinear);
+  assert.match(pageHtml, /a team bot can&#39;t join on Linear status or assignee triggers yet/);
+  assert.match(pageHtml, /Trigger switched to manual/);
+
+  teamCtx.tbApplyImported(singleStatus);
+  assert.match(pageHtml, /Linear status and assignee triggers are not active on team workspaces yet/);
+  assert.match(pageHtml, /Trigger switched to manual/);
 });
 
 test("exportWorkflow and parseWorkflowImport sanitize github-issue and github-pr triggers without leaking repo, base, or label", () => {

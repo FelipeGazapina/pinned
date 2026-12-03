@@ -1,22 +1,30 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  addTrigger,
   append,
   collisions,
   connect,
   disconnect,
   ERROR,
   groups,
+  isAllLinearJoin,
+  joinInputs,
+  joinProblem,
   layout,
+  legacyThreadSteps,
   move,
   newNode,
   nextCaseId,
+  nodeCapabilities,
+  orTargets,
   PICKER_TYPES,
   ports,
   remove,
   resetIds,
   splice,
   startingGraph,
+  triggersOf,
   watchOf,
   triggerFromWatch,
   validate,
@@ -80,6 +88,10 @@ test("append and connect", () => {
   graph = append(graph, "trigger-11", OUT, stop);
   assert.equal(graph.edges.length, 1);
   graph = connect(graph, "trigger-11", OUT, stop.id);
+  assert.equal(graph.edges.length, 1);
+  const stop2 = newNode("stop", graph);
+  graph = { ...graph, nodes: [...graph.nodes, stop2] };
+  graph = connect(graph, "trigger-11", OUT, stop2.id);
   assert.equal(graph.edges.length, 2);
   graph = disconnect(graph, graph.edges[1]);
   assert.equal(graph.edges.length, 1);
@@ -513,4 +525,451 @@ test("groups box the named steps", () => {
   assert.equal(box.name, "Triage");
   assert.ok(box.left <= COL - 99 && box.right > COL * 2 && box.top < 0, JSON.stringify(box));
   assert.deepEqual(groups({ nodes: [], edges: [] }), []);
+});
+
+test("join node defaults, ports, picker inclusion, and helpers", () => {
+  resetIds(0);
+  const graph = startingGraph({ trigger: { kind: "linear-status", from: "", to: "Ready", scope: { team: "", project: "" }, by: "anyone" } });
+  const join = newNode("join", graph);
+  assert.deepEqual(join, { id: "join-3", name: "Join", position: [0, 0], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 });
+  assert.deepEqual(ports(join), [{ id: OUT, label: "" }]);
+  assert.ok(PICKER_TYPES.includes("join"));
+  assert.equal(triggersOf(graph).length, 1);
+});
+
+test("addTrigger AND creates a join, shifts downstream right, rewires edges, and adds a 3rd trigger to the same join", () => {
+  resetIds(0);
+  let graph = startingGraph({
+    trigger: { kind: "linear-status", from: "", to: "Ready to Review", scope: { team: "", project: "" }, by: "anyone" },
+  });
+  const firstId = graph.nodes[0].id;
+  const sessionId = graph.nodes[1].id;
+
+  const second = addTrigger(
+    graph,
+    { kind: "linear-assigned", to: { kind: "user", id: "u-1", name: "Alice" }, scope: { team: "", project: "" }, by: "anyone" },
+    { mode: "and", withTriggerId: firstId },
+  );
+  graph = second.graph;
+  assert.ok(second.joinId, "creates a join node");
+  assert.equal(triggersOf(graph).length, 2);
+  assert.deepEqual(
+    joinInputs(graph, second.joinId).map((n) => n.id),
+    [firstId, second.triggerId],
+  );
+  assert.equal(isAllLinearJoin(graph, second.joinId), true);
+  assert.equal(graph.nodes.find((n) => n.id === sessionId).position[0], COL * 2, "downstream shifts right by COL");
+  assert.deepEqual(graph.edges, [
+    { from: firstId, port: OUT, to: second.joinId },
+    { from: second.triggerId, port: OUT, to: second.joinId },
+    { from: second.joinId, port: OUT, to: sessionId },
+  ]);
+  assert.equal(validate(graph, () => true), null);
+  assert.deepEqual(collisions(layout(graph)), []);
+
+  const third = addTrigger(
+    graph,
+    { kind: "slack-mention", channel: "qa" },
+    { mode: "and", withTriggerId: firstId },
+  );
+  graph = third.graph;
+  assert.equal(third.joinId, second.joinId, "reuses the existing join node");
+  assert.equal(triggersOf(graph).length, 3);
+  assert.equal(joinInputs(graph, third.joinId).length, 3);
+  assert.equal(isAllLinearJoin(graph, third.joinId), false, "mixed Linear + Slack is no longer all-Linear");
+  assert.equal(validate(graph, () => true), null);
+  assert.deepEqual(collisions(layout(graph)), []);
+});
+
+test("addTrigger OR wires directly into target and hybrid (A AND B) OR C validates cleanly", () => {
+  resetIds(0);
+  let graph = startingGraph({ trigger: { kind: "linear-status", from: "", to: "Ready", scope: { team: "", project: "" }, by: "anyone" } });
+  const t1 = graph.nodes[0].id;
+  const session = graph.nodes[1].id;
+
+  const andRes = addTrigger(graph, { kind: "linear-label", label: "urgent" }, { mode: "and", withTriggerId: t1 });
+  graph = andRes.graph;
+
+  const orRes = addTrigger(graph, { kind: "slack-mention", channel: "incidents" }, { mode: "or", connectTo: session });
+  graph = orRes.graph;
+  assert.equal(orRes.joinId, null);
+  assert.equal(triggersOf(graph).length, 3);
+  assert.ok(graph.edges.some((e) => e.from === orRes.triggerId && e.to === session));
+  assert.equal(validate(graph, () => true), null);
+  assert.deepEqual(collisions(layout(graph)), []);
+});
+
+test("validate catches all multi-trigger and join invalid graphs", () => {
+  const baseLinear = (id, label = "bug") => ({ id, name: id, position: [0, 0], type: "trigger", watch: { kind: "linear-label", label } });
+  const join = (id, extra = {}) => ({ id, name: id, position: [COL, 0], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60, ...extra });
+  const stop = (id) => ({ id, name: id, position: [COL * 2, 0], type: "stop" });
+
+  assert.equal(validate({ nodes: [stop("s")], edges: [] }, () => true), "Add a trigger node.");
+
+  assert.match(
+    validate(
+      {
+        nodes: [baseLinear("t1"), baseLinear("t2"), stop("s")],
+        edges: [
+          { from: "t1", port: OUT, to: "s" },
+          { from: "s", port: OUT, to: "t2" },
+        ],
+      },
+      () => true,
+    ),
+    /Nothing may connect into a trigger/,
+  );
+
+  assert.match(
+    validate(
+      {
+        nodes: [baseLinear("t1"), { id: "t2", name: "Manual", position: [0, ROW], type: "trigger", watch: { kind: "manual" } }],
+        edges: [],
+      },
+      () => true,
+    ),
+    /cannot be combined with other triggers/,
+  );
+
+  assert.match(
+    validate(
+      {
+        nodes: [baseLinear("t1"), { id: "t2", name: "Called", position: [0, ROW], type: "trigger", watch: { kind: "called" } }],
+        edges: [],
+      },
+      () => true,
+    ),
+    /cannot be combined with other triggers/,
+  );
+
+  assert.match(
+    validate({ nodes: [baseLinear("t1"), join("j1")], edges: [{ from: "t1", port: OUT, to: "j1" }] }, () => true),
+    /at least two triggers/,
+  );
+
+  assert.match(
+    validate(
+      {
+        nodes: [baseLinear("t1"), { id: "k", name: "Talk", position: [COL, 0], type: "talk", prompt: "" }, join("j1")],
+        edges: [
+          { from: "t1", port: OUT, to: "j1" },
+          { from: "k", port: OUT, to: "j1" },
+        ],
+      },
+      () => true,
+    ),
+    /can only join triggers/,
+  );
+
+  assert.match(
+    validate(
+      {
+        nodes: [baseLinear("t1"), join("j1")],
+        edges: [
+          { from: "t1", port: OUT, to: "j1" },
+          { from: "t1", port: OUT, to: "j1" },
+        ],
+      },
+      () => true,
+    ),
+    /duplicate edge/,
+  );
+
+  assert.match(
+    validate(
+      {
+        nodes: [
+          baseLinear("t1"),
+          { id: "t2", name: "Cron", position: [0, ROW], type: "trigger", watch: { kind: "schedule", schedule: { kind: "cron", expr: "0 9 * * *" }, tz: "UTC" } },
+          join("j1"),
+        ],
+        edges: [
+          { from: "t1", port: OUT, to: "j1" },
+          { from: "t2", port: OUT, to: "j1" },
+        ],
+      },
+      () => true,
+    ),
+    /cannot join trigger/,
+  );
+
+  for (const badWindow of [0, -5, 10081, 1.5, Number.NaN]) {
+    const g = {
+      nodes: [baseLinear("t1"), baseLinear("t2"), join("j1", { windowMinutes: badWindow })],
+      edges: [
+        { from: "t1", port: OUT, to: "j1" },
+        { from: "t2", port: OUT, to: "j1" },
+      ],
+    };
+    assert.match(validate(g, () => true), /between 1 and 10080/, `window=${badWindow}`);
+    assert.match(joinProblem(g, g.nodes[2]), /between 1 and 10080/, `joinProblem window=${badWindow}`);
+  }
+
+  assert.match(
+    validate(
+      {
+        nodes: [
+          baseLinear("t1"),
+          baseLinear("t2"),
+          { id: "a", name: "A", position: [COL, 0], type: "talk", prompt: "" },
+          { id: "b", name: "B", position: [COL * 2, 0], type: "talk", prompt: "" },
+        ],
+        edges: [
+          { from: "t1", port: OUT, to: "a" },
+          { from: "t2", port: OUT, to: "b" },
+          { from: "b", port: OUT, to: "a" },
+          { from: "a", port: OUT, to: "b" },
+        ],
+      },
+      () => true,
+    ),
+    /cycle/,
+  );
+});
+
+test("validate and nodeCapabilities compute union of capabilities through a join", () => {
+  const obs = { id: "t-obs", name: "PostHog", position: [0, 0], type: "trigger", watch: { kind: "observability", source: { kind: "posthog" } } };
+  const lin = { id: "t-lin", name: "Linear", position: [0, ROW], type: "trigger", watch: { kind: "linear-label", label: "bug" } };
+  const slk = { id: "t-slk", name: "Slack", position: [0, ROW * 2], type: "trigger", watch: { kind: "slack-mention", channel: "ops" } };
+  const j = { id: "j1", name: "Join", position: [COL, 0], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 };
+  const moveCol = { id: "m1", name: "Move", position: [COL * 2, 0], type: "move-column", column: "In Dev" };
+  const reply = { id: "r1", name: "Reply", position: [COL * 2, 0], type: "reply", text: "On it" };
+
+  const obsOnly = { nodes: [obs, moveCol], edges: [{ from: "t-obs", port: OUT, to: "m1" }] };
+  assert.match(validate(obsOnly, () => true), /observability trigger does not give it/);
+  assert.equal(nodeCapabilities(obsOnly, "m1").lacksSubject, true);
+
+  const obsPlusLinear = {
+    nodes: [obs, lin, j, moveCol],
+    edges: [
+      { from: "t-obs", port: OUT, to: "j1" },
+      { from: "t-lin", port: OUT, to: "j1" },
+      { from: "j1", port: OUT, to: "m1" },
+    ],
+  };
+  assert.equal(validate(obsPlusLinear, () => true), null);
+  assert.deepEqual(nodeCapabilities(obsPlusLinear, "m1"), { hasThread: false, hasIssue: true, lacksSubject: false, lacksThread: true });
+
+  const obsPlusSlack = {
+    nodes: [obs, slk, j, reply],
+    edges: [
+      { from: "t-obs", port: OUT, to: "j1" },
+      { from: "t-slk", port: OUT, to: "j1" },
+      { from: "j1", port: OUT, to: "r1" },
+    ],
+  };
+  assert.equal(validate(obsPlusSlack, () => true), null);
+  assert.deepEqual(nodeCapabilities(obsPlusSlack, "r1"), { hasThread: true, hasIssue: false, lacksSubject: false, lacksThread: false });
+});
+
+test("addTrigger OR from a trigger feeding a Join wires to the Join's downstream target instead of the Join", () => {
+  resetIds(0);
+  let graph = startingGraph({ trigger: { kind: "linear-status", from: "", to: "Ready", scope: { team: "", project: "" }, by: "anyone" } });
+  const a = graph.nodes[0].id;
+  const session = graph.nodes[1].id;
+
+  const andRes = addTrigger(graph, { kind: "linear-label", label: "urgent" }, { mode: "and", withTriggerId: a });
+  graph = andRes.graph;
+  const joinId = andRes.joinId;
+
+  assert.deepEqual(orTargets(graph, a), [session]);
+
+  const orRes = addTrigger(graph, { kind: "slack-mention", channel: "incidents" }, { mode: "or", fromTriggerId: a });
+  graph = orRes.graph;
+  const c = orRes.triggerId;
+
+  assert.equal(orRes.joinId, null);
+  assert.ok(graph.edges.some((e) => e.from === c && e.port === OUT && e.to === session));
+  assert.equal(graph.edges.some((e) => e.from === c && e.to === joinId), false);
+  assert.equal(validate(graph, () => true), null);
+  assert.deepEqual(collisions(layout(graph)), []);
+
+  const multiOr = addTrigger(graph, { kind: "linear-label", label: "sev0" }, { mode: "or", connectTo: [session, session] });
+  assert.equal(multiOr.graph.edges.filter((e) => e.from === multiOr.triggerId && e.to === session).length, 1);
+});
+
+test("remove deduplicates bridged edges when deleting a Join whose trigger also feeds the step, and connect skips duplicates", () => {
+  const a = { id: "t1", name: "A", position: [0, 0], type: "trigger", watch: { kind: "linear-label", label: "bug" } };
+  const b = { id: "t2", name: "B", position: [0, ROW], type: "trigger", watch: { kind: "slack-mention", channel: "ops" } };
+  const join = { id: "j1", name: "Join", position: [COL, 0], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 };
+  const step = { id: "s1", name: "Run", position: [COL * 2, 0], type: "session", prompt: "" };
+  let graph = {
+    nodes: [a, b, join, step],
+    edges: [
+      { from: a.id, port: OUT, to: join.id },
+      { from: b.id, port: OUT, to: join.id },
+      { from: join.id, port: OUT, to: step.id },
+      { from: a.id, port: OUT, to: step.id },
+    ],
+  };
+
+  const reconnected = connect(graph, a.id, OUT, step.id);
+  assert.equal(reconnected.edges.filter((e) => e.from === a.id && e.to === step.id).length, 1);
+
+  const after = remove(graph, join.id);
+  assert.equal(after.edges.filter((e) => e.from === a.id && e.port === OUT && e.to === step.id).length, 1);
+  assert.equal(after.edges.filter((e) => e.from === b.id && e.port === OUT && e.to === step.id).length, 1);
+  assert.equal(after.edges.length, 2);
+});
+
+test("validate and nodeCapabilities require a Slack thread on every path into reply, page, file-issue, and take-issue", () => {
+  const slk = { id: "t-slk", name: "Slack", position: [0, 0], type: "trigger", watch: { kind: "slack-mention", channel: "ops" } };
+  const lin = { id: "t-lin", name: "Linear", position: [0, ROW], type: "trigger", watch: { kind: "linear-label", label: "bug" } };
+  const manual = { id: "t-man", name: "Manual", position: [0, 0], type: "trigger", watch: { kind: "manual" } };
+  const sched = { id: "t-sch", name: "Cron", position: [0, 0], type: "trigger", watch: { kind: "schedule", schedule: { kind: "cron", expr: "0 9 * * *" }, tz: "UTC" } };
+  const j = { id: "j1", name: "Join", position: [COL, 0], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 };
+
+  const threadSteps = [
+    { id: "n1", name: "Reply", position: [COL * 2, 0], type: "reply", text: "On it" },
+    { id: "n1", name: "Page", position: [COL * 2, 0], type: "page", group: "@oncall" },
+    { id: "n1", name: "File", position: [COL * 2, 0], type: "file-issue", team: "ENG", label: "", assignee: "", title: "Bug", description: "" },
+    { id: "n1", name: "Take", position: [COL * 2, 0], type: "take-issue", issue: "" },
+  ];
+
+  for (const step of threadSteps) {
+    const slackOrLinear = {
+      nodes: [slk, lin, step],
+      edges: [
+        { from: slk.id, port: OUT, to: step.id },
+        { from: lin.id, port: OUT, to: step.id },
+      ],
+    };
+    assert.deepEqual(nodeCapabilities(slackOrLinear, step.id), { hasThread: true, hasIssue: true, lacksSubject: false, lacksThread: true }, step.type);
+    assert.match(validate(slackOrLinear, () => true), /needs a Slack thread on every path into it/, step.type);
+
+    const joined = {
+      nodes: [slk, lin, j, step],
+      edges: [
+        { from: slk.id, port: OUT, to: j.id },
+        { from: lin.id, port: OUT, to: j.id },
+        { from: j.id, port: OUT, to: step.id },
+      ],
+    };
+    assert.deepEqual(nodeCapabilities(joined, step.id), { hasThread: true, hasIssue: true, lacksSubject: false, lacksThread: false }, `join ${step.type}`);
+    assert.equal(validate(joined, () => true), null, `join ${step.type}`);
+
+    for (const exempt of [manual, sched]) {
+      const g = { nodes: [exempt, step], edges: [{ from: exempt.id, port: OUT, to: step.id }] };
+      assert.equal(validate(g, () => true), null, `${exempt.watch.kind} -> ${step.type}`);
+      assert.equal(nodeCapabilities(g, step.id).lacksThread, false, `${exempt.watch.kind} -> ${step.type}`);
+    }
+  }
+});
+
+test("orTargets and addTrigger OR on a trigger feeding both a direct step and a Join connect to both targets", () => {
+  resetIds(0);
+  const a = { id: "t1", name: "A", position: [0, 0], type: "trigger", watch: { kind: "linear-label", label: "bug" } };
+  const b = { id: "t2", name: "B", position: [0, ROW], type: "trigger", watch: { kind: "linear-status", from: "", to: "Ready", scope: { team: "", project: "" }, by: "anyone" } };
+  const join = { id: "j1", name: "Join", position: [COL, ROW], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 };
+  const review = { id: "s-review", name: "Review", position: [COL, 0], type: "session", prompt: "Review" };
+  const deploy = { id: "s-deploy", name: "Deploy", position: [COL * 2, ROW], type: "session", prompt: "Deploy" };
+  const graph = {
+    nodes: [a, b, join, review, deploy],
+    edges: [
+      { from: a.id, port: OUT, to: review.id },
+      { from: a.id, port: OUT, to: join.id },
+      { from: b.id, port: OUT, to: join.id },
+      { from: join.id, port: OUT, to: deploy.id },
+    ],
+  };
+
+  assert.deepEqual(orTargets(graph, a.id), [review.id, deploy.id]);
+
+  const withDup = { ...graph, edges: [...graph.edges, { from: join.id, port: OUT, to: review.id }] };
+  assert.deepEqual(orTargets(withDup, a.id), [review.id, deploy.id]);
+
+  const res = addTrigger(graph, { kind: "slack-mention", channel: "incidents" }, { mode: "or", fromTriggerId: a.id });
+  assert.equal(res.joinId, null);
+  assert.ok(res.graph.edges.some((e) => e.from === res.triggerId && e.to === review.id));
+  assert.ok(res.graph.edges.some((e) => e.from === res.triggerId && e.to === deploy.id));
+  assert.equal(res.graph.edges.some((e) => e.from === res.triggerId && e.to === join.id), false);
+  assert.equal(validate(res.graph, () => true), null);
+  assert.deepEqual(collisions(layout(res.graph)), []);
+});
+
+test("addTrigger AND on a trigger feeding both a direct step and a Join guards both paths", () => {
+  resetIds(0);
+  const a = { id: "t1", name: "A", position: [0, 0], type: "trigger", watch: { kind: "linear-label", label: "bug" } };
+  const b = { id: "t2", name: "B", position: [0, ROW], type: "trigger", watch: { kind: "linear-status", from: "", to: "Ready", scope: { team: "", project: "" }, by: "anyone" } };
+  const join = { id: "j1", name: "Join", position: [COL, ROW], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 };
+  const review = { id: "s-review", name: "Review", position: [COL, 0], type: "session", prompt: "Review" };
+  const deploy = { id: "s-deploy", name: "Deploy", position: [COL * 2, ROW], type: "session", prompt: "Deploy" };
+  const graph = {
+    nodes: [a, b, join, review, deploy],
+    edges: [
+      { from: a.id, port: OUT, to: review.id },
+      { from: a.id, port: OUT, to: join.id },
+      { from: b.id, port: OUT, to: join.id },
+      { from: join.id, port: OUT, to: deploy.id },
+    ],
+  };
+
+  const res = addTrigger(graph, { kind: "slack-mention", channel: "qa" }, { mode: "and", withTriggerId: a.id });
+  const cId = res.triggerId;
+  const newJoinId = res.joinId;
+
+  assert.ok(newJoinId && newJoinId !== join.id, "creates a new Join for the direct path");
+  assert.equal(res.graph.edges.some((e) => e.from === a.id && e.to === review.id), false, "no unguarded direct edge from A to Review");
+  assert.deepEqual(
+    joinInputs(res.graph, join.id).map((n) => n.id),
+    [a.id, b.id, cId],
+    "existing Deploy Join now requires the new trigger too",
+  );
+  assert.deepEqual(
+    joinInputs(res.graph, newJoinId).map((n) => n.id),
+    [a.id, cId],
+    "new Review Join requires both A and the new trigger",
+  );
+  assert.ok(res.graph.edges.some((e) => e.from === newJoinId && e.to === review.id));
+  assert.ok(res.graph.edges.some((e) => e.from === join.id && e.to === deploy.id));
+  assert.equal(validate(res.graph, () => true), null);
+  assert.deepEqual(collisions(layout(res.graph)), []);
+});
+
+test("legacyThreadSteps and validate allow stored Linear + Page by (id, kind) while rejecting kind swaps and observability", () => {
+  const lin = { id: "t1", name: "Bug", position: [0, 0], type: "trigger", watch: { kind: "linear-label", label: "bug" } };
+  const obs = { id: "t1", name: "PostHog", position: [0, 0], type: "trigger", watch: { kind: "observability", source: { kind: "posthog" } } };
+  const page = { id: "p1", name: "Page team", position: [COL, 0], type: "page", group: "@oncall" };
+  const stored = { nodes: [lin, page], edges: [{ from: "t1", port: OUT, to: "p1" }] };
+
+  const legacy = legacyThreadSteps(stored);
+  assert.deepEqual([...legacy], ["p1\0page"]);
+  assert.equal(validate(stored, () => true, legacy), null, "stored Linear + Page validates with legacy set");
+  assert.match(validate(stored, () => true), /needs a Slack thread on every path into it/, "new Linear + Page still fails");
+
+  const swappedKind = {
+    nodes: [lin, { id: "p1", name: "Reply", position: [COL, 0], type: "reply", text: "hi" }],
+    edges: [{ from: "t1", port: OUT, to: "p1" }],
+  };
+  assert.match(validate(swappedKind, () => true, legacy), /needs a Slack thread on every path into it/, "changing step kind under same id is rejected");
+
+  const switchedToObs = { nodes: [obs, page], edges: [{ from: "t1", port: OUT, to: "p1" }] };
+  assert.match(validate(switchedToObs, () => true, legacy), /observability trigger does not give it/, "observability + Page is still rejected");
+});
+
+test("validate allows Join(github-pr, linear) -> move-column and Join(github-issue, slack) -> reply while rejecting unjoined OR paths", () => {
+  const pr = { id: "t-pr", name: "PR", position: [0, 0], type: "trigger", watch: { kind: "github-pr", repo: "acme/app", on: "approved", base: "", label: "" } };
+  const iss = { id: "t-iss", name: "Issue", position: [0, 0], type: "trigger", watch: { kind: "github-issue", repo: "acme/app", label: "bug" } };
+  const lin = { id: "t-lin", name: "Linear", position: [0, ROW], type: "trigger", watch: { kind: "linear-label", label: "bug" } };
+  const slk = { id: "t-slk", name: "Slack", position: [0, ROW], type: "trigger", watch: { kind: "slack-mention", channel: "ops" } };
+  const j = { id: "j1", name: "Join", position: [COL, 0], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 };
+  const mv = { id: "m1", name: "Move", position: [COL * 2, 0], type: "move-column", column: "Done" };
+  const rep = { id: "r1", name: "Reply", position: [COL * 2, 0], type: "reply", text: "Done" };
+
+  assert.equal(
+    validate({ nodes: [pr, lin, j, mv], edges: [{ from: pr.id, port: OUT, to: j.id }, { from: lin.id, port: OUT, to: j.id }, { from: j.id, port: OUT, to: mv.id }] }, () => true),
+    null,
+  );
+  assert.match(
+    validate({ nodes: [pr, lin, mv], edges: [{ from: pr.id, port: OUT, to: mv.id }, { from: lin.id, port: OUT, to: mv.id }] }, () => true),
+    /which a GitHub pull request trigger does not give it/,
+  );
+  assert.equal(
+    validate({ nodes: [iss, slk, j, rep], edges: [{ from: iss.id, port: OUT, to: j.id }, { from: slk.id, port: OUT, to: j.id }, { from: j.id, port: OUT, to: rep.id }] }, () => true),
+    null,
+  );
+  assert.match(
+    validate({ nodes: [iss, slk, rep], edges: [{ from: iss.id, port: OUT, to: rep.id }, { from: slk.id, port: OUT, to: rep.id }] }, () => true),
+    /which a GitHub issue trigger does not give it/,
+  );
 });

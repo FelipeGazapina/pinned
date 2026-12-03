@@ -101,6 +101,7 @@ body[data-mode="gui"] #settings-page[data-view="edit"] .editor-bar { margin: 0; 
 body[data-mode="gui"] #settings .editor { --line: rgb(var(--g-ink-rgb) / 0.24); --dot: rgb(var(--g-ink-rgb) / 0.11); --tile: var(--g-overlay); --ground: var(--g-canvas); }
 body[data-mode="gui"] #settings .flow .node { border-color: var(--g-input); border-radius: 16px; box-shadow: 0 1px 3px rgb(var(--g-shadow-rgb) / 0.08); }
 body[data-mode="gui"] #settings .flow .node.trigger { border-radius: 42px 16px 16px 42px; }
+body[data-mode="gui"] #settings .flow .node.join { border-radius: 16px 42px 42px 16px; border-color: color-mix(in srgb, #7c3aed 45%, var(--g-input)); }
 body[data-mode="gui"] #settings .flow .node:hover { border-color: rgb(var(--g-ink-rgb) / 0.24); }
 body[data-mode="gui"] #settings .flow .open .node { border-color: rgb(var(--g-primary-rgb) / 0.9); box-shadow: 0 0 0 3px rgb(var(--g-primary-rgb) / 0.22); }
 body[data-mode="gui"] #settings .category { border-color: var(--g-border); border-radius: 12px; background: rgb(var(--g-ink-rgb) / 0.02); }

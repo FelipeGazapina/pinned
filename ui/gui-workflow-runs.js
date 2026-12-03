@@ -25,9 +25,8 @@ const GITHUB_PR_RUN_EVENTS = {
   merged: "Merged",
 };
 
-/** What the run works on, read from its trigger: the issue, the pull request, the error or the channel. */
-function workflowRunSubject(run) {
-  const trigger = run.trigger ?? {};
+function workflowRunTriggerSubject(trigger) {
+  if (!trigger) return "";
   if (trigger.kind === "issue") return [trigger.identifier, trigger.title].filter(Boolean).join(" ");
   if (trigger.kind === "github-issue") return [trigger.repo && trigger.number ? `${trigger.repo}#${trigger.number}` : "", trigger.title].filter(Boolean).join(" ");
   if (trigger.kind === "github-pr") {
@@ -38,7 +37,41 @@ function workflowRunSubject(run) {
   }
   if (trigger.kind === "observed") return trigger.title ?? "";
   if (trigger.kind === "slack") return `#${trigger.channelName ?? ""}`;
+  return "";
+}
+
+/** What the run works on, read from its trigger: the issue, the error, the channel, or each joined part. */
+function workflowRunSubject(run) {
+  const trigger = run.trigger ?? {};
+  if (trigger.kind === "joined") {
+    const parts = [];
+    for (const part of trigger.triggers ?? []) {
+      const text = workflowRunTriggerSubject(part?.input);
+      if (text && !parts.includes(text)) parts.push(text);
+    }
+    if (parts.length) return parts.join(" · ");
+    const primary = workflowRunTriggerSubject(trigger.primary);
+    const count = (trigger.triggers ?? []).length;
+    if (primary) return count > 1 ? `${primary} (${count} triggers)` : primary;
+  }
+  const single = workflowRunTriggerSubject(trigger);
+  if (single) return single;
   return run.subject?.issue ?? [run.subject?.channel, run.subject?.thread].filter(Boolean).join(" · ");
+}
+
+function workflowRunTriggerHtml(run) {
+  const trigger = run.trigger;
+  if (trigger?.kind === "joined") {
+    const items = (trigger.triggers ?? [])
+      .map((part) => {
+        const label = part.node_name || part.node_id || "Trigger";
+        const summary = workflowRunTriggerSubject(part.input);
+        return `<li><b>${esc(label)}</b>${summary ? ` <span>${esc(summary)}</span>` : ""}<pre>${esc(JSON.stringify(part.input, null, 2))}</pre></li>`;
+      })
+      .join("");
+    return `<ul class="workflow-run-triggers">${items}</ul>`;
+  }
+  return `<pre>${esc(JSON.stringify(trigger, null, 2))}</pre>`;
 }
 
 function workflowRunOutcomeHtml(run) {
@@ -86,7 +119,7 @@ function workflowRunHtml(run) {
         <span class="workflow-run-status">${esc(WORKFLOW_RUN_STATUS[run.status] ?? run.status)}</span>
         <span class="hint">Started ${esc(workflowRunAgo(run.started_at))} · last step ${esc(workflowRunAgo(run.last_step_at))}</span></summary>
       ${workflowRunOutcomeHtml(run)}
-      <h3>Trigger</h3><pre>${esc(JSON.stringify(run.trigger, null, 2))}</pre>
+      <h3>${run.trigger?.kind === "joined" ? "Triggers" : "Trigger"}</h3>${workflowRunTriggerHtml(run)}
       <h3>Classification</h3>${workflowRunClassifiedHtml(run)}
       <h3>Session</h3>${workflowRunSessionHtml(run)}
       <h3>Steps</h3>${workflowRunStepsHtml(run)}

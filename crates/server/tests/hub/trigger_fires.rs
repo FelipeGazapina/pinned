@@ -136,3 +136,121 @@ fn a_claim_stored_by_a_timed_out_insert_is_won_by_its_claimers_retry_only() {
     assert_eq!(retry(&hub.runtime, &here, true), Ok(true), "its claimer's retry wins");
     assert_eq!(retry(&hub.runtime, &here, false), Ok(false), "a claim that is not a retry loses");
 }
+
+#[test]
+fn join_arrivals_isolate_accounts_serialize_concurrent_hubs_and_expire() {
+    use pinned_core::connectors::TriggerInput;
+    use pinned_core::trigger_join::JoinArrival;
+
+    let hub = TestHub::start("join_arrivals_pg");
+    let id = |email: &str| {
+        let (_, view) = account::signup(&hub.url, email, "correct horse").unwrap();
+        uuid::Uuid::parse_str(&view.id).unwrap()
+    };
+    let (ana, bob) = (id("ana-join@acme.dev"), id("bob-join@acme.dev"));
+    let (twin, running) = hub.twin();
+    let expected = vec!["t1".to_owned(), "t2".to_owned()];
+
+    let mk_arrival = |node: &str, ev: &str, ident: &str| -> (JoinArrival, Value) {
+        let arrival = JoinArrival {
+            trigger_node: node.into(),
+            trigger_name: node.into(),
+            event_key: ev.into(),
+            subject: Subject::LinearIssue { issue: ident.into() },
+            input: TriggerInput::Issue {
+                id: ident.into(),
+                identifier: ident.into(),
+                title: format!("Title {ident}"),
+                description: None,
+                url: format!("https://linear.example/{ident}"),
+                change: None,
+            },
+            at: "2026-11-16T10:00:00Z".into(),
+        };
+        let payload = serde_json::to_value(&arrival).unwrap();
+        (arrival, payload)
+    };
+
+    let (ana_t1, ana_t1_val) = mk_arrival("t1", "ev-ana-1", "ENG-42");
+    let (_, bob_t2_val) = mk_arrival("t2", "ev-bob-2", "ENG-42");
+    let (ana_t2, ana_t2_val) = mk_arrival("t2", "ev-ana-2", "ENG-42");
+
+    let r1 = hub.runtime.block_on(hub.hub().db.record_join_arrival(
+        ana, "wf-1", "j1", "ENG-42", &expected, "t1", &ana_t1_val, 3600, "hub-a",
+    )).unwrap();
+    assert!(r1.is_none());
+
+    let r2 = hub.runtime.block_on(hub.hub().db.record_join_arrival(
+        bob, "wf-1", "j1", "ENG-42", &expected, "t2", &bob_t2_val, 3600, "hub-a",
+    )).unwrap();
+    assert!(r2.is_none(), "Bob's arrival must not complete with Ana's arrival");
+
+    let r3 = hub.runtime.block_on(hub.hub().db.record_join_arrival(
+        ana, "wf-1", "j1", "ENG-42", &expected, "t2", &ana_t2_val, 3600, "hub-a",
+    )).unwrap();
+    let completed = r3.expect("Ana completes with her own t1 and t2");
+    assert!(completed.fire_key.starts_with("join:j1:ENG-42:"));
+    assert_eq!(completed.join_node, "j1");
+    assert_eq!(completed.correlation_key, "ENG-42");
+    assert_eq!(completed.arrivals, vec![ana_t1, ana_t2]);
+
+    let listed = hub.runtime.block_on(hub.hub().db.list_completed_joins(ana, "wf-1")).unwrap();
+    assert_eq!(listed, vec![completed.clone()], "completed join is durably persisted for readback");
+    assert!(
+        hub.runtime.block_on(hub.hub().db.list_completed_joins(bob, "wf-1")).unwrap().is_empty(),
+        "completed joins are isolated by account"
+    );
+    hub.runtime.block_on(hub.hub().db.ack_completed_join(ana, "wf-1", &completed.fire_key)).unwrap();
+    assert!(
+        hub.runtime.block_on(hub.hub().db.list_completed_joins(ana, "wf-1")).unwrap().is_empty(),
+        "acknowledged completed join is removed"
+    );
+
+    let (_, race_t1_val) = mk_arrival("t1", "ev-race-1", "ENG-99");
+    let (_, race_t2_val) = mk_arrival("t2", "ev-race-2", "ENG-99");
+    assert!(hub.runtime.block_on(hub.hub().db.record_join_arrival(
+        ana, "wf-race", "j1", "ENG-99", &expected, "t1", &race_t1_val, 3600, "hub-a",
+    )).unwrap().is_none());
+
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    let spawn_race = |runtime: &tokio::runtime::Runtime, db: pinned_server::db::Db, claimer: &'static str| {
+        let (gate, expected, payload) = (gate.clone(), expected.clone(), race_t2_val.clone());
+        runtime.spawn(async move {
+            gate.wait().await;
+            db.record_join_arrival(ana, "wf-race", "j1", "ENG-99", &expected, "t2", &payload, 3600, claimer).await
+        })
+    };
+    let h1 = spawn_race(&hub.runtime, hub.hub().db.clone(), "hub-a");
+    let h2 = spawn_race(&twin, running.hub.db.clone(), "hub-b");
+    let res1 = hub.runtime.block_on(h1).unwrap().unwrap();
+    let res2 = twin.block_on(h2).unwrap().unwrap();
+    let winners = usize::from(res1.is_some()) + usize::from(res2.is_some());
+    assert_eq!(winners, 1, "strictly one concurrent hub may claim and complete the join");
+
+    let (_, exp_t1_val) = mk_arrival("t1", "ev-exp-1", "ENG-50");
+    let (_, exp_t2_val) = mk_arrival("t2", "ev-exp-2", "ENG-50");
+    assert!(hub.runtime.block_on(hub.hub().db.record_join_arrival(
+        ana, "wf-exp", "j1", "ENG-50", &expected, "t1", &exp_t1_val, 60, "hub-a",
+    )).unwrap().is_none());
+    admin_on(&hub.database, &format!(
+        "update join_arrivals set expires_at = now() - interval '5 minutes' where account = '{ana}' and workflow = 'wf-exp';"
+    ));
+    let expired = hub.runtime.block_on(hub.hub().db.expire_join_arrivals()).unwrap();
+    assert_eq!(expired, 1);
+    let after_exp = hub.runtime.block_on(hub.hub().db.record_join_arrival(
+        ana, "wf-exp", "j1", "ENG-50", &expected, "t2", &exp_t2_val, 3600, "hub-a",
+    )).unwrap();
+    assert!(after_exp.is_none(), "t2 must not complete after t1 expired");
+
+    let (_, keep_t1_val) = mk_arrival("t1", "ev-keep-1", "ENG-77");
+    let (_, keep_t2_val) = mk_arrival("t2", "ev-keep-2", "ENG-77");
+    assert!(hub.runtime.block_on(hub.hub().db.record_join_arrival(
+        ana, "wf-keep", "j1", "ENG-77", &expected, "t1", &keep_t1_val, 3600, "hub-a",
+    )).unwrap().is_none());
+    let cleared = hub.runtime.block_on(hub.hub().db.clear_join_arrivals(ana, "wf-exp")).unwrap();
+    assert_eq!(cleared, 1, "clear removes wf-exp's arrivals");
+    let keep_done = hub.runtime.block_on(hub.hub().db.record_join_arrival(
+        ana, "wf-keep", "j1", "ENG-77", &expected, "t2", &keep_t2_val, 3600, "hub-a",
+    )).unwrap();
+    assert!(keep_done.is_some(), "clear_join_arrivals must not touch another workflow's arrivals");
+}
