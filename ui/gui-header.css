@@ -88,3 +88,21 @@
 @media (max-width: 768px) {
   #drawer-tabs :is(.dot, .act, .spacer) { display: none; }
 }
+
+/* The app window (body[data-window="app"]): the system draws its close, minimise and maximise buttons,
+   so the window has no border or rounded corners of its own and never shrinks to a pill. */
+:root { --window-buttons: 78px; }
+body[data-window="app"] #expanded { border: 0; border-radius: 0; }
+body[data-window="app"] :is(#grip, #minimize, #gui-minimize) { display: none; }
+/* On macOS the buttons sit at x 14, y 24, centred in the 49px top row, so every top row is 49px high and
+   starts after the buttons' width. Full screen has no buttons, so nothing moves there. */
+body[data-window="app"][data-os="mac"] { --topbar: 49px; }
+body[data-window="app"][data-os="mac"] :is(#chat-head, #expanded > header) { height: 49px; box-sizing: border-box; }
+body[data-window="app"][data-os="mac"]:not([data-fullscreen]) #sidebar .brand { padding-left: calc(var(--window-buttons) + 12px); }
+body[data-window="app"][data-os="mac"]:not([data-fullscreen]) #settings-nav .head { padding-left: calc(var(--window-buttons) + 12px); }
+body[data-window="app"][data-os="mac"]:not([data-fullscreen]) #expanded > header { padding-left: calc(var(--window-buttons) + 12px); }
+body[data-window="app"][data-os="mac"]:not([data-fullscreen])[data-panel-max="true"] #panel-tabs { padding-left: calc(var(--window-buttons) + 10px); }
+/* With the sidebar closed, the chat head and a page's head are the top left row; a phone-width thread has its own head. */
+body[data-window="app"][data-os="mac"]:not([data-fullscreen]):not([data-phone-screen])[data-sidebar="closed"] #chat-head { padding-left: calc(var(--window-buttons) + 18px); }
+body[data-window="app"][data-os="mac"]:not([data-fullscreen]):not([data-phone-screen])[data-sidebar="closed"] #page-view .page-head { padding-left: calc(var(--window-buttons) + 16px); }
+body[data-window="app"][data-os="mac"]:not([data-fullscreen])[data-phone-screen] #chat-head { padding-left: calc(var(--window-buttons) + 6px); }

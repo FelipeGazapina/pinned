@@ -1373,6 +1373,8 @@ visibleInterval(renderUsage, 60 * 1000);
 // after it grows, so it is never laid out in a window too small for it: the terminals would fit
 // to a few cells and claude would redraw at that size.
 async function setView(view) {
+  // The app window has no pill: the system's buttons close, minimise and maximise it instead.
+  if (view === "pill" && document.body.dataset.window === "app") return;
   document.body.classList.remove("alert");
   const previous = document.body.dataset.view;
   if (view === "pill") document.body.dataset.view = view;
@@ -1385,6 +1387,14 @@ async function setView(view) {
   document.body.dataset.view = view;
 }
 document.getElementById("new-tab").onclick = () => toggleProjects();
+// The system's buttons sit over the top left corner only while the window is not full screen.
+if (win) {
+  const syncFullscreen = () => win.isFullscreen().then((on) => document.body.toggleAttribute("data-fullscreen", on));
+  syncFullscreen();
+  win.onResized(syncFullscreen);
+}
+// The tab row drags the app window from its empty parts, like the other top rows; the panel window keeps its tab row still.
+if (document.body.dataset.window === "app") document.getElementById("panel-tabs").dataset.tauriDragRegion = "";
 document.getElementById("minimize").onclick = () => setView("pill");
 // The row scrolls sideways: a trackpad swipes it, a mouse wheel turns into a sideways scroll, and a
 // drag pulls it along without opening the thread it started on.
