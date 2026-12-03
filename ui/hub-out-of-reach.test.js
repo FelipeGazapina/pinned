@@ -233,6 +233,7 @@ function settingsApp({ up, sent, copy = null, tauri = {} }) {
     agentConsentHtml: () => "",
     externalAgentsCardHtml: () => "",
     convexCardHtml: () => "",
+    bunnyCardHtml: () => "",
     loadConvexProjects() {},
     loadExternalAgents() {},
     icon: (name) => `<svg data-icon="${name}"></svg>`,

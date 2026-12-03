@@ -22,7 +22,7 @@ pub async fn local_call(app: AppHandle, call: HubCall) -> Result<Value, String> 
         .await
         .map_err(|e| e.to_string())?;
     }
-    let connectors = app.state::<Connectors>();
+    let connectors = app.state::<Arc<Connectors>>();
     let machine = app.state::<Arc<Machine>>();
     let hub = LocalHub { connectors: connectors.inner(), machine: machine.inner(), place_as: "local", taste_dir: None, account: None };
     match hub.answer(call).await {

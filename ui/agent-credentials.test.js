@@ -98,6 +98,7 @@ function app({ answer, machines = [] } = {}) {
     externalAgentsCardHtml: () => "",
     loadExternalAgents() {},
     convexCardHtml: () => "",
+    bunnyCardHtml: () => "",
     loadConvexProjects() {},
     document: { body: { dataset: { page: "settings" } }, getElementById: byId, querySelector: () => element(), createElement: () => element() },
   };

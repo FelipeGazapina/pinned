@@ -38,9 +38,11 @@ const NODE_TYPES = new Set([
   "move-column",
   "proof",
   "convex-data",
+  "bunny-storage",
   "call",
   "stop",
 ]);
+const BUNNY_MODES = new Set(["read_write", "full", "read_only", "off"]);
 
 const isRecord = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 const str = (v) => (typeof v === "string" ? v : "");
@@ -271,6 +273,14 @@ function sanitizeNode(raw) {
     case "convex-data":
       // An empty list keeps a step that was limited to some tables from reading them all.
       return { ...base, type: "convex-data", tables: Array.isArray(raw.tables) ? [] : null };
+    case "bunny-storage":
+      return {
+        ...base,
+        type: "bunny-storage",
+        zone: linearName(raw.zone),
+        prefix: linearName(raw.prefix),
+        mode: oneOf(BUNNY_MODES, raw.mode, "read_write", "Bunny Storage mode"),
+      };
     case "call":
       return { ...base, type: "call" };
     case "stop":
@@ -543,6 +553,8 @@ function expandNode(node, triggerWatch) {
       return { ...base, type: "proof" };
     case "convex-data":
       return { ...base, type: "convex-data", connection: "", tables: node.tables };
+    case "bunny-storage":
+      return { ...base, type: "bunny-storage", zone: node.zone, prefix: node.prefix, mode: node.mode };
     case "call":
       return { ...base, type: "call", workflow: "" };
     case "stop":

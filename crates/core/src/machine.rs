@@ -21,7 +21,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 // The agent team's machine side, one module per area, so each unit edits its own file.
 mod board;
+mod bunny;
 mod chain;
+pub use bunny::{ConnectorsBunny, DownloadInline, DownloadSaved, LocalBunny};
 mod delegate_started;
 mod feature_map;
 mod profiles;
@@ -1338,6 +1340,8 @@ pub struct Machine {
     sync_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[allow(clippy::type_complexity)]
     hub: Mutex<Option<Arc<dyn Fn(HubCall) -> Result<Value, String> + Send + Sync>>>,
+    hub_http: Mutex<Option<crate::link::HubHttp>>,
+    local_bunny: Mutex<Option<Arc<dyn LocalBunny>>>,
     /// This machine's id on the hub, from the hub's hello. Empty until the first sign-in.
     hub_id: Mutex<crate::wire::MachineId>,
     /// This machine's name on the hub, which the user may have changed from its hostname.
@@ -1545,6 +1549,8 @@ impl Machine {
             gate: Mutex::new(Gate::default()),
             sync_waker: Mutex::new(None),
             hub: Mutex::new(None),
+            hub_http: Mutex::new(None),
+            local_bunny: Mutex::new(None),
             hub_id: Mutex::default(),
             hub_name: Mutex::default(),
             window: std::sync::OnceLock::new(),
@@ -5248,6 +5254,14 @@ impl Machine {
         }
     }
 
+    pub fn set_hub_http(&self, http: Option<crate::link::HubHttp>) {
+        *self.hub_http.lock().unwrap() = http;
+    }
+
+    pub fn set_local_bunny(&self, bunny: Option<Arc<dyn LocalBunny>>) {
+        *self.local_bunny.lock().unwrap() = bunny;
+    }
+
     /// The account's enabled MCP servers: the hub's answer within `MCP_WAIT`, else the ones it
     /// last handed this machine. The first session that finds none kept waits that long for the
     /// link to come up, as sessions restored at launch start before it does; later ones don't, so
@@ -5762,6 +5776,7 @@ impl Machine {
                 Message::DelegationStats { days } => machine.delegation_stats(days),
                 Message::Project { tab, tool } => machine.project_tool(&tab, tool),
                 Message::Team { tab, task, tool } => machine.team_tool(tab.as_deref(), task.as_deref(), tool),
+                Message::Bunny { tab, task, call } => machine.bunny(tab.as_deref(), task.as_deref(), call),
                 Message::Guard { tab, tool, input } => machine.guard(&tab, &tool, &input),
                 message => other(message),
             };

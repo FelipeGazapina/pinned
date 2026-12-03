@@ -44,7 +44,12 @@ impl Account {
     pub fn start(app: &AppHandle, dir: PathBuf, machine: Arc<Machine>, exe: String) -> Account {
         let store = login_store::system();
         let signed_in = Credentials::load_app(&dir, store.as_deref()).map(|creds| begin(app, &dir, &exe, creds, machine.clone()));
-        let watcher = signed_in.is_none().then(|| watch_connectors(app.clone(), machine));
+        let watcher = if signed_in.is_none() {
+            install_local_bunny(app, &machine);
+            Some(watch_connectors(app.clone(), machine))
+        } else {
+            None
+        };
         Account { dir, exe, store, signed_in: RwLock::new(signed_in), watcher: Mutex::new(watcher) }
     }
 
@@ -102,7 +107,13 @@ fn owes_handback(standby: &Standby, anyway: bool) -> bool {
     standby.holds_changes() && !anyway
 }
 
+fn install_local_bunny(app: &AppHandle, machine: &Arc<Machine>) {
+    let connectors = app.state::<Arc<Connectors>>().inner().clone();
+    machine.set_local_bunny(Some(Arc::new(pinned_core::machine::ConnectorsBunny::new(connectors, machine.clone()))));
+}
+
 fn begin(app: &AppHandle, dir: &Path, exe: &str, creds: Credentials, machine: Arc<Machine>) -> SignedIn {
+    machine.set_local_bunny(None);
     let standby = Arc::new(Standby::open(
         copy_dir(dir, &creds.machine_id),
         pinned_core::standby::Signer { machine: creds.machine_id.clone(), name: computer_name(), login: creds.user_token.clone() },
@@ -121,7 +132,7 @@ fn watch_connectors(app: AppHandle, machine: Arc<Machine>) -> JoinHandle<()> {
         let id = machine.subscribe(local_tabs(app.clone(), machine.clone()));
         let _stop = StopListening { machine: machine.clone(), id };
         let initial = machine.tabs();
-        let connectors = app.state::<Connectors>();
+        let connectors = app.state::<Arc<Connectors>>();
         if let Err(error) = connectors.on_tabs("local", connectors::unix_millis(), &initial, local_open(machine.clone())).await {
             eprintln!("pinned: could not wake a workflow run: {error}");
         }
@@ -150,7 +161,7 @@ fn local_tabs(app: AppHandle, machine: Arc<Machine>) -> Listener {
         let machine = machine.clone();
         // The listener can run on the thread that holds a run, so the wake waits on its own task.
         tauri::async_runtime::spawn(async move {
-            if let Err(error) = app.state::<Connectors>().on_tabs("local", observed, &tabs, local_open(machine)).await {
+            if let Err(error) = app.state::<Arc<Connectors>>().on_tabs("local", observed, &tabs, local_open(machine)).await {
                 eprintln!("pinned: could not wake a workflow run: {error}");
             }
         });
@@ -283,6 +294,7 @@ pub async fn sign_out(app: AppHandle, anyway: Option<bool>) -> Result<(), String
         }
         state.forget(signed_in);
         let machine = app.state::<Arc<Machine>>().inner().clone();
+        install_local_bunny(&app, &machine);
         *state.watcher.lock().unwrap() = Some(watch_connectors(app.clone(), machine));
         app.state::<crate::background::Background>().save(false)
     })
@@ -322,7 +334,7 @@ fn import_when_empty(app: AppHandle) {
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        let (mut store, keys) = app.state::<Connectors>().export();
+        let (mut store, keys) = app.state::<Arc<Connectors>>().export();
         let has_local = keys != Keys::default() || store["connectors"].as_array().is_some_and(|c| !c.is_empty());
         if !has_local {
             return;

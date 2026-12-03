@@ -75,7 +75,8 @@ pub fn box_may_send(call: &HubCall) -> Result<(), String> {
         | HubCall::ListIdeas { .. }
         | HubCall::LoadMcpServers
         | HubCall::ConvexTables { .. }
-        | HubCall::Convex { .. } => return Ok(()),
+        | HubCall::Convex { .. }
+        | HubCall::Bunny { .. } => return Ok(()),
         // The box's own run: its workflow session's callbacks, which the hub holds to the run it
         // works on, its delegated task's status, end and question back to the tab that delegated
         // it, its own task records and tabs, and a team's box asking the team's people.
@@ -149,6 +150,9 @@ pub fn box_may_send(call: &HubCall) -> Result<(), String> {
         | HubCall::ConnectConvex { .. }
         | HubCall::SetConvexRepos { .. }
         | HubCall::DisconnectConvex { .. }
+        | HubCall::ConnectBunny { .. }
+        | HubCall::UpdateBunny { .. }
+        | HubCall::DisconnectBunny { .. }
         | HubCall::SetBoxAccess { .. }
         | HubCall::SetRepoInsight { .. }
         | HubCall::AnswerBox { .. }
@@ -337,5 +341,20 @@ mod tests {
         assert_eq!(box_may_act(BOX, &node, true, false), Ok(()), "on the box itself");
         assert_eq!(box_may_act(BOX, &node, false, true), Ok(()));
         assert_eq!(box_may_act(BOX, &node, false, false), Err("a box may not change the account's machines".to_owned()));
+    }
+
+    #[test]
+    fn a_box_may_use_bunny_tools_but_not_change_bunny_zones() {
+        let bunny = call(serde_json::json!({ "cmd": "bunny", "tab": "tab-1", "ask": { "op": "offer" } }));
+        assert_eq!(box_may_send(&bunny), Ok(()));
+        let settings = Err("a box may not change the account's settings".to_owned());
+        let connect = call(serde_json::json!({ "cmd": "connect_bunny", "zone": "media", "region": "ny", "key": "secret" }));
+        let update = call(serde_json::json!({ "cmd": "update_bunny", "zone": "media", "make_default": true }));
+        let disconnect = call(serde_json::json!({ "cmd": "disconnect_bunny", "zone": "media" }));
+        for blocked in [&connect, &update, &disconnect] {
+            assert_eq!(box_may_send(blocked), settings);
+        }
+        assert_eq!(box_may_act(BOX, &acted("update_bunny", serde_json::json!({ "zone": "media", "make_default": true })), true, false), settings);
+        assert_eq!(box_may_act(BOX, &acted("disconnect_bunny", serde_json::json!({ "zone": "media" })), true, false), settings);
     }
 }

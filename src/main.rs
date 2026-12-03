@@ -652,7 +652,7 @@ fn main() {
             app.manage(reminders::Reminders::load(config));
             watch_reminders(app.handle().clone());
             let storage = connectors::FileStorage::new(app.path().app_config_dir()?);
-            app.manage(connectors::Connectors::new(storage, exe.display().to_string()));
+            app.manage(Arc::new(connectors::Connectors::new(storage, exe.display().to_string())));
             app.manage(account::Account::start(app.handle(), app.path().app_config_dir()?, machine.clone(), exe.display().to_string()));
             app.manage(std::sync::Arc::new(dictation::Dictation::new(app.handle().clone())));
             fn_key::watch(app.handle());
@@ -673,21 +673,21 @@ fn main() {
                 | agent::Message::Project { .. } => Err("the machine answers this itself".into()),
                 callback => match handle.state::<account::Account>().forward(callback) {
                     Ok(answer) => answer,
-                    Err(message) => match pinned_core::local_hub::signed_out(&handle.state::<connectors::Connectors>(), message) {
+                    Err(message) => match pinned_core::local_hub::signed_out(handle.state::<Arc<connectors::Connectors>>().inner(), message) {
                         pinned_core::local_hub::SignedOut::Done(answer) => answer,
                         pinned_core::local_hub::SignedOut::Stage { connector, subject, stage } => tauri::async_runtime::block_on(
-                            handle.state::<connectors::Connectors>().stage(&connector, &subject, stage),
+                            handle.state::<Arc<connectors::Connectors>>().stage(&connector, &subject, stage),
                         ),
                         pinned_core::local_hub::SignedOut::SlackReply { connector, channel, thread, text } => tauri::async_runtime::block_on(
-                            handle.state::<connectors::Connectors>().slack_reply(&connector, &channel, &thread, &text),
+                            handle.state::<Arc<connectors::Connectors>>().slack_reply(&connector, &channel, &thread, &text),
                         ),
                         pinned_core::local_hub::SignedOut::LinearCreate { connector, channel, thread, title, description, assignee, subject } => {
-                            tauri::async_runtime::block_on(handle.state::<connectors::Connectors>().linear_create(
+                            tauri::async_runtime::block_on(handle.state::<Arc<connectors::Connectors>>().linear_create(
                                 &connector, &channel, &thread, subject.as_deref(), &title, &description, &assignee,
                             ))
                         }
                         pinned_core::local_hub::SignedOut::LinearTake { connector, channel, thread, issue } => tauri::async_runtime::block_on(
-                            handle.state::<connectors::Connectors>().linear_take(&connector, &channel, &thread, &issue),
+                            handle.state::<Arc<connectors::Connectors>>().linear_take(&connector, &channel, &thread, &issue),
                         ),
                     },
                 },
