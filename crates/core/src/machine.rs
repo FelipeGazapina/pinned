@@ -1697,7 +1697,7 @@ impl Machine {
             Call::StartClaude { tab, cols, rows } => json(self.start_claude(&tab, cols, rows)?),
             Call::Wake { tab, cols, rows } => json(self.wake(&tab, cols, rows)?),
             Call::SetBypass { tab, on, cols, rows } => json(self.set_bypass(&tab, on, cols, rows)?),
-            Call::SetModel { tab, model, cols, rows, account } => json(self.set_model(&tab, &model, cols, rows, account.as_deref())?),
+            Call::SetModel { tab, model, cols, rows, account, new_conversation } => json(self.set_model(&tab, &model, cols, rows, account.as_deref(), new_conversation)?),
             Call::RestartClaude { tab, cols, rows } => json(self.restart_claude(&tab, cols, rows)?),
             Call::WriteInput { tab, data } => json(self.write_input(&tab, data.as_bytes())?),
             Call::ResizePty { tab, cols, rows } => json(self.resize_pty(&tab, cols, rows)?),
@@ -2553,16 +2553,25 @@ impl Machine {
     /// the run's folder can't be found or cloned here, or its account can't run it here.
     pub fn open_run(&self, run: &RunSpec) -> Result<TabId, String> {
         let cwd = self.find_folder(&run.folder, run.repo.as_deref(), run.token.as_deref())?;
-        let account = self.account_for(run.account.as_deref(), &cwd)?;
+        let flag = |name: &str| run.args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone());
+        // The built-in Claude Code login ran every run before accounts existed, so it alone is not asked.
+        let signed_in = |account: &Account| account.id == accounts::DEFAULT || self.status(account).signed_in;
+        let mut account = self.account_for(run.account.as_deref(), &cwd)?;
+        // A conversation brought back from the archive names no account, and may have run on another
+        // than the project's: the signed-in account that keeps its transcript resumes it.
+        if let Some(session) = flag("--resume").filter(|_| run.account.as_deref().is_none_or(str::is_empty)) {
+            if self.find_transcript(&account, &session).is_none() {
+                let holds = |a: &Account| a.provider.spec().harness && self.find_transcript(a, &session).is_some() && signed_in(a);
+                account = self.accounts.list().into_iter().find(holds).unwrap_or(account);
+            }
+        }
         // The prompt reports through pinned's hooks and commands, which reach no Codex or Cursor session.
         if !account.provider.spec().harness {
             return Err(format!("account {} runs {}, which can't run a connector's session", account.id, account.provider.spec().name));
         }
-        // The built-in Claude Code login ran every run before accounts existed, so it alone is not asked.
-        if account.id != accounts::DEFAULT && !self.status(&account).signed_in {
+        if !signed_in(&account) {
             return Err(format!("account {} is not signed in on this machine", account.id));
         }
-        let flag = |name: &str| run.args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone());
         self.require_listed(&account, flag("--model").as_deref())?;
         let exe = self.launch.exe.display().to_string();
         let args = run.args.iter().map(|a| a.replace(EXE_PLACEHOLDER, &exe)).collect();
@@ -3049,19 +3058,24 @@ impl Machine {
     /// stopped, as on a usage limit, continues at once instead of waiting for the old account.
     pub fn switch_account(&self, tab: &str, account: &str, cols: u16, rows: u16) -> Result<String, String> {
         let to = self.accounts.get(account).ok_or_else(|| format!("no account {account} on this machine"))?;
-        self.move_to_account(tab, to, None, cols, rows)
+        self.move_to_account(tab, to, None, false, cols, rows)
     }
 
     /// Moves the tab to `to`, keeping its conversation. `model` replaces the picked model, or when
     /// absent, a model from another auth is dropped instead of carried into the new account.
-    fn move_to_account(&self, tab: &str, to: Account, model: Option<&str>, cols: u16, rows: u16) -> Result<String, String> {
+    /// `new_conversation` lets a move to another provider leave the conversation for a new one, which
+    /// the old account keeps as it was.
+    fn move_to_account(&self, tab: &str, to: Account, model: Option<&str>, new_conversation: bool, cols: u16, rows: u16) -> Result<String, String> {
         let works = |t: &Tab| t.status == Some(AgentStatus::Working) || (t.status == Some(AgentStatus::NeedsInput) && t.interrupted);
         let (from, program, session, working, global) = self.tab(tab, |t| (t.account.clone(), t.program, t.claude_session.clone(), works(t), global::is_global(&t.env)))?;
         if program != Program::Agent {
             return Err("a sign-in tab has no conversation to move".into());
         }
-        let fresh = session.is_none() && !global && from.provider.spec().harness && to.provider.spec().harness;
-        if to.provider != from.provider && !fresh {
+        let harness = from.provider.spec().harness && to.provider.spec().harness;
+        let fresh = session.is_none() && !global && harness;
+        // The global orchestrator's locks are proven on Claude Code alone.
+        let leaves = new_conversation && session.is_some() && !global && harness && to.provider != from.provider;
+        if to.provider != from.provider && !fresh && !leaves {
             return Err(format!("account {} runs {}, which can't resume a conversation of {}", to.id, to.provider.spec().name, from.provider.spec().name));
         }
         if to.id == from.id {
@@ -3070,19 +3084,39 @@ impl Machine {
         if working {
             return Err(format!("{} is working in this tab. Switch accounts when the turn ends.", self.tab(tab, |t| t.agent())?));
         }
+        if leaves && self.thread_task(tab, false).is_some() {
+            return Err("this thread's task still runs, and its brief is in the conversation a new one would leave. Pick the model once the task ends.".into());
+        }
         if !self.status(&to).signed_in {
             return Err(format!("account {} is not signed in on this machine", to.id));
         }
-        if let Some(session) = &session {
+        self.require_listed(&to, model)?;
+        if let Some(session) = session.as_ref().filter(|_| !leaves) {
             let file = self.find_transcript(&from, session).ok_or_else(|| format!("could not find the transcript of {session} under account {}", from.id))?;
             let project = file.parent().and_then(Path::file_name).ok_or("the transcript has no project folder")?;
             let into = self.accounts.home(&to).join("projects").join(project);
             std::fs::create_dir_all(&into).and_then(|_| copy_tree(file.parent().unwrap(), &into, session)).map_err(|e| format!("could not copy the conversation to {}: {e}", to.id))?;
         }
-        self.tab(tab, |t| {
+        let left = self.tab(tab, |t| {
             // The sign-in check and the copy can take seconds, in which the session may go on.
             if t.account.id != from.id || t.claude_session != session || works(t) {
                 return Err(format!("{} went on in this tab while pinned looked at account {}. Switch accounts when the turn ends.", t.agent(), to.id));
+            }
+            if leaves {
+                // A fresh start moves the session to `left_session` for the next one to take its plans
+                // over. Nothing of the old turn goes with it; a read-only worker stays read-only.
+                let mode = t.permission_mode.clone().filter(|_| t.read_only);
+                let left = (
+                    std::mem::replace(&mut t.account, to),
+                    std::mem::replace(&mut t.model, model.map(str::to_owned)),
+                    t.claude_session.clone(),
+                    t.left_session.clone(),
+                    std::mem::replace(&mut t.permission_mode, mode),
+                    (t.title.take(), t.message.take(), t.question.take(), t.ask_detail.take(), t.status.take(), t.stopped.take(), t.stopped_on_error.take()),
+                    (t.resume_at.take(), std::mem::take(&mut t.held_at_limit), std::mem::take(&mut t.interrupted), t.cut_by_sleep.take(), std::mem::take(&mut t.api_error), t.background_wait.take(), std::mem::take(&mut t.asleep)),
+                );
+                t.launch.clear();
+                return Ok(Some(left));
             }
             match model {
                 Some(model) => t.model = Some(model.to_owned()),
@@ -3094,9 +3128,18 @@ impl Machine {
             t.account = to;
             t.resume_at = None;
             t.reopen(model);
-            Ok(())
+            Ok(None)
         })??;
-        self.relaunch(tab, cols, rows)
+        let Some(left) = left else { return self.relaunch(tab, cols, rows) };
+        self.relaunch(tab, cols, rows).inspect_err(|_| {
+            // The old conversation stays the tab's, and its next start resumes it.
+            let _ = self.tab(tab, |t| {
+                (t.account, t.model, t.claude_session, t.left_session, t.permission_mode, (t.title, t.message, t.question, t.ask_detail, t.status, t.stopped, t.stopped_on_error), (t.resume_at, t.held_at_limit, t.interrupted, t.cut_by_sleep, t.api_error, t.background_wait, t.asleep)) = left;
+                t.reopen(None);
+            });
+            self.save_sessions();
+            self.emit_tabs();
+        })
     }
 
     /// Turns the tab's permission skipping on or off and returns its folder. Claude reads the flag
@@ -3176,12 +3219,14 @@ impl Machine {
     /// returns its folder. Claude's own /model saves its pick as the default for every session.
     /// With `account`, a model from another account moves the conversation there first. A running
     /// Antigravity session changes its model in place, for its `/model` is for that session alone.
-    pub fn set_model(&self, tab: &str, model: &str, cols: u16, rows: u16, account: Option<&str>) -> Result<String, String> {
+    /// `new_conversation` lets the move leave the conversation for a new one when `account` runs
+    /// another provider.
+    pub fn set_model(&self, tab: &str, model: &str, cols: u16, rows: u16, account: Option<&str>, new_conversation: bool) -> Result<String, String> {
         taste::check_model_name(model)?;
         if let Some(id) = account.filter(|id| !id.is_empty()) {
             let to = self.accounts.get(id).ok_or_else(|| format!("no account {id} on this machine"))?;
             if self.tab(tab, |t| t.account.id != to.id)? {
-                return self.move_to_account(tab, to, Some(model), cols, rows);
+                return self.move_to_account(tab, to, Some(model), new_conversation, cols, rows);
             }
         }
         if self.tab(tab, |t| t.account.provider == Provider::Antigravity && t.session.is_some())? {
@@ -4477,6 +4522,9 @@ impl Machine {
         let call: Call = serde_json::from_value(call).map_err(|e| format!("act_for: {e}"))?;
         if let Call::StartClaude { tab, cols, rows } = call {
             return json(self.start_for(caller, &tab, cols, rows)?);
+        }
+        if let Call::SetModel { new_conversation: true, .. } = &call {
+            return Err("set_model with new_conversation leaves the session's conversation for a new one, which is the user's choice to make in the app".into());
         }
         if let Call::SetModel { tab, model, account, .. } = &call {
             // An agent moves a session only to a model its own project allows, as it starts a worker.
@@ -10571,8 +10619,8 @@ pub(crate) mod tests {
         let (seen, sink) = viewer();
         m.attach(&tab, "test".into(), sink).unwrap();
 
-        assert_eq!(m.call(Call::SetModel { tab: tab.clone(), model: "--evil".into(), cols: 80, rows: 24, account: None }), Err("\"--evil\" is not a model name".into()));
-        assert_eq!(m.call(Call::SetModel { tab: tab.clone(), model: "claude-opus-4-8".into(), cols: 80, rows: 24, account: None }), Ok(json!(dir.display().to_string())));
+        assert_eq!(m.call(Call::SetModel { tab: tab.clone(), model: "--evil".into(), cols: 80, rows: 24, account: None, new_conversation: false }), Err("\"--evil\" is not a model name".into()));
+        assert_eq!(m.call(Call::SetModel { tab: tab.clone(), model: "claude-opus-4-8".into(), cols: 80, rows: 24, account: None, new_conversation: false }), Ok(json!(dir.display().to_string())));
         wait_for("claude's arguments", || text(&seen).ends_with("\r\n"));
         assert_eq!(text(&seen), "--settings|s|--plugin-dir|p|--resume|s1|--model|claude-opus-4-8|\r\n");
         assert_eq!(sessions::load(&dir.join("sessions.json"))[0].model.as_deref(), Some("claude-opus-4-8"), "a relaunch keeps the model");
@@ -12187,7 +12235,7 @@ pub(crate) mod tests {
         m.open_project(app.clone());
         let tab = m.add_tab(app, Account::builtin(Provider::Claude), vec![], vec![], false, None);
         m.tab(&tab, |t| t.model = Some("claude-opus-5-5".into())).unwrap();
-        m.call(Call::SetModel { tab: tab.clone(), model: "kimi-k3".into(), cols: 80, rows: 24, account: Some("go".into()) }).unwrap();
+        m.call(Call::SetModel { tab: tab.clone(), model: "kimi-k3".into(), cols: 80, rows: 24, account: Some("go".into()), new_conversation: false }).unwrap();
         assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.model.clone())).unwrap(), ("go".into(), Some("kimi-k3".into())));
         let _ = std::fs::remove_dir_all(root);
     }
@@ -12212,22 +12260,26 @@ pub(crate) mod tests {
     }
 
     /// A machine with the project `app` on the Antigravity account `google`, which is signed in and
-    /// was offered two models; the built-in account is signed out. Returns the machine, its folder and
-    /// the pinned its sessions run through.
+    /// was offered two models; the built-in account is signed out. The Claude Code account `work` is
+    /// signed in, and its sessions write their home and arguments to `claude.<tab>`. Returns the
+    /// machine, its folder and the pinned its sessions run through.
     #[cfg(unix)]
     fn antigravity_machine(name: &str) -> (Arc<Machine>, PathBuf, PathBuf) {
         let dir = temp(name);
-        let (app, agy, pinned) = (dir.join("app"), dir.join("agy"), dir.join("pinned"));
+        let (app, agy, pinned, claude) = (dir.join("app"), dir.join("agy"), dir.join("pinned"), dir.join("claude"));
         std::fs::create_dir_all(&app).unwrap();
         std::fs::write(&agy, "").unwrap();
+        std::fs::write(&claude, "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && { echo '{\"loggedIn\":true,\"email\":\"ana@acme.dev\"}'; exit; }\nprintf '%s\\0' \"$CLAUDE_CONFIG_DIR\" \"$@\" > \"$0.tmp.$PINNED_TAB\" && mv \"$0.tmp.$PINNED_TAB\" \"$0.$PINNED_TAB\"\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         std::fs::write(
             &pinned,
             "#!/bin/sh\n[ \"$1\" = antigravity ] || exit 9\ncase \"$3 $PINNED_ANTIGRAVITY_HOME\" in\n--status*/google) echo '{\"loggedIn\":true}'; exit;;\n--status*) exit 1;;\n-p*) echo \"{\\\"title\\\":\\\"as $PINNED_ACCOUNT\\\"}\"; exit;;\nesac\nprintf '%s\\0' \"$PINNED_ANTIGRAVITY_HOME\" \"$@\" > \"$0.tmp.$PINNED_TAB\" && mv \"$0.tmp.$PINNED_TAB\" \"$0.$PINNED_TAB\"\nexec sleep 30\n",
         )
         .unwrap();
         std::fs::set_permissions(&pinned, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        let m = Machine::new(Launch { exe: pinned.clone(), bins: BTreeMap::from([(Provider::Antigravity, agy)]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let m = Machine::new(Launch { exe: pinned.clone(), bins: BTreeMap::from([(Provider::Antigravity, agy), (Provider::Claude, claude)]), ..launch() }, Some(dir.join("config")), None, |_| {});
         m.call(Call::AddAccount { provider: Provider::Antigravity, name: "Google".into(), auth: None, key: None }).unwrap();
+        m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
         let model = |slug: &str, efforts: &[&str]| json!({ "slug": slug, "name": slug, "efforts": efforts, "context": 1_048_576, "cost": crate::delegate::cost_of(slug) });
         let models = json!([model("gemini-3.1-pro", &["low", "high"]), model("gemini-3.8-flash", &["low", "medium", "high"])]);
         std::fs::write(dir.join("config/accounts/google/models.json"), models.to_string()).unwrap();
@@ -12284,7 +12336,7 @@ pub(crate) mod tests {
     fn a_new_thread_moves_to_antigravity_and_its_running_session_changes_models_in_place() {
         let (m, dir, pinned) = antigravity_machine("antigravity-models");
         let tab = m.add_tab(dir.join("app"), Account::builtin(Provider::Claude), vec![], vec![], false, None);
-        let set = |model: &str| m.call(Call::SetModel { tab: tab.clone(), model: model.into(), cols: 80, rows: 24, account: Some("google".into()) });
+        let set = |model: &str| m.call(Call::SetModel { tab: tab.clone(), model: model.into(), cols: 80, rows: 24, account: Some("google".into()), new_conversation: false });
         let chosen = || m.tab(&tab, |t| (t.account.id.clone(), t.model.clone(), t.held.clone())).unwrap();
         set("gemini-3.8-flash").unwrap();
         assert!(started(&pinned, &tab).windows(2).any(|w| w == ["--model", "gemini-3.8-flash"]));
@@ -12300,6 +12352,51 @@ pub(crate) mod tests {
         m.tab(&tab, |t| t.status = Some(AgentStatus::Working)).unwrap();
         let away = m.call(Call::SwitchAccount { tab: tab.clone(), account: "antigravity".into(), cols: 80, rows: 24 });
         assert_eq!(away, Err("Antigravity is working in this tab. Switch accounts when the turn ends.".into()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Sets `tab`'s model on `account`, leaving its conversation for a new one when `new_conversation`.
+    #[cfg(unix)]
+    fn switch_model(m: &Machine, tab: &str, model: &str, account: &str, new_conversation: bool) -> Result<Value, String> {
+        m.call(Call::SetModel { tab: tab.into(), model: model.into(), cols: 80, rows: 24, account: Some(account.into()), new_conversation })
+    }
+
+    /// Gives `tab` the conversation `session`, whose transcript `home` keeps under the project `app`.
+    #[cfg(unix)]
+    fn hold_conversation(m: &Machine, tab: &str, home: &Path, session: &str) -> PathBuf {
+        let file = home.join("projects/app").join(format!("{session}.jsonl"));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, format!("{{\"sessionId\":\"{session}\"}}\n")).unwrap();
+        m.record_session(tab, session.into(), None);
+        file
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_model_of_another_provider_starts_a_new_conversation_in_the_same_tab_and_leaves_the_old_one_whole() {
+        let (m, dir, pinned) = antigravity_machine("provider-new-conversation");
+        let (claude, work, google) = (dir.join("claude"), dir.join("config/accounts/work"), dir.join("config/accounts/google"));
+        let tab = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), vec![], vec![], false, None);
+        m.start_claude(&tab, 80, 24).unwrap();
+        started(&claude, &tab);
+        let old = hold_conversation(&m, &tab, &work, "c1");
+        m.tab(&tab, |t| (t.title, t.status, t.message) = (Some("Fix the form".into()), Some(AgentStatus::Done), Some("Fixed.".into()))).unwrap();
+
+        switch_model(&m, &tab, "gemini-3.1-pro", "google", true).unwrap();
+        let args = started(&pinned, &tab);
+        assert_eq!(args[0], google.display().to_string(), "it runs on the Antigravity account: {args:?}");
+        assert!(!args.iter().any(|a| a == "--resume") && args.windows(2).any(|w| w == ["--model", "gemini-3.1-pro"]), "{args:?}");
+        assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.model.clone(), t.claude_session.clone(), t.title.clone(), t.status, t.message.clone())).unwrap(), ("google".into(), Some("gemini-3.1-pro".into()), None, None, None, None));
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "{\"sessionId\":\"c1\"}\n", "the old conversation stays where it was");
+
+        let gone = hold_conversation(&m, &tab, &google, "g1");
+        switch_model(&m, &tab, "claude-opus-5-5", "work", true).unwrap();
+        let args = started(&claude, &tab);
+        assert_eq!(args[0], work.display().to_string(), "it runs on the Claude Code account: {args:?}");
+        assert!(!args.iter().any(|a| a == "--resume") && args.windows(2).any(|w| w == ["--model", "claude-opus-5-5"]), "{args:?}");
+        assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.claude_session.clone())).unwrap(), ("work".into(), None));
+        assert_eq!(std::fs::read_to_string(&gone).unwrap(), "{\"sessionId\":\"g1\"}\n");
+        assert!(old.is_file());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -12375,7 +12472,7 @@ pub(crate) mod tests {
         assert_eq!(picked(), on(Some("s1"), None, None), "restarted");
 
         sleeps();
-        m.set_model(&tab, "gemini-3.1-pro", 80, 24, None).unwrap();
+        m.set_model(&tab, "gemini-3.1-pro", 80, 24, None, false).unwrap();
         assert_eq!(picked(), on(Some("s1"), Some("gemini-3.1-pro"), None), "picked while it slept");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -16503,7 +16600,7 @@ Have another model review a risky change before it goes ahead.";
         started(&claude, &tab);
         let set = act(json!({ "cmd": "set_model", "tab": tab, "model": "", "cols": 80, "rows": 24 }));
         assert!(set.unwrap_err().starts_with("name a model:"), "the cap treats an empty model as none");
-        let direct = m.call(Call::SetModel { tab: tab.clone(), model: String::new(), cols: 80, rows: 24, account: None });
+        let direct = m.call(Call::SetModel { tab: tab.clone(), model: String::new(), cols: 80, rows: 24, account: None, new_conversation: false });
         assert_eq!(direct, Err("\"\" is not a model name".into()));
         assert_eq!(m.tab(&tab, |t| t.model.clone()).unwrap().as_deref(), Some("claude-haiku-5-5"), "a refused model changes nothing");
         let _ = std::fs::remove_dir_all(dir);
@@ -16716,7 +16813,7 @@ Have another model review a risky change before it goes ahead.";
         let args = started(&claude, &fresh);
         assert!(has(&args, ["--model", "claude-sonnet-5-5"]) && has(&args, ["--effort", "low"]), "{args:?}");
         assert_eq!(m.tab(&fresh, |t| (t.model.clone(), t.effort.clone())).unwrap(), (Some("claude-sonnet-5-5".into()), Some("low".into())), "the tab keeps them for its restarts");
-        m.set_model(&fresh, "claude-haiku-5-5", 80, 24, None).unwrap();
+        m.set_model(&fresh, "claude-haiku-5-5", 80, 24, None, false).unwrap();
         let args = started(&claude, &fresh);
         assert!(has(&args, ["--model", "claude-haiku-5-5"]) && !has(&args, ["--model", "claude-sonnet-5-5"]), "a model picked later wins: {args:?}");
 
