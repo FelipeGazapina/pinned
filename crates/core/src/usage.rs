@@ -518,7 +518,9 @@ fn tier_rates(entry: &Value, suffix: &str, standard: Option<Rates>) -> Option<Ra
 }
 
 /// LiteLLM's price list as a table, with each `provider/model` also under its bare name when no
-/// other entry claims that name at another price.
+/// other entry claims that name at another price. A bare Gemini name (`gemini-…`) that Google lists
+/// as `gemini/<name>` counts only Google's own entries, `gemini/` and `vertex_ai/`, so resellers'
+/// prices can't price it, and it stays unpriced when those two differ.
 pub fn parse_rates(document: &Value) -> RateTable {
     let mut table = RateTable::new();
     let Some(entries) = document.as_object() else { return table };
@@ -538,7 +540,9 @@ pub fn parse_rates(document: &Value) -> RateTable {
     let mut aliases: HashMap<String, Option<ModelRate>> = HashMap::new();
     for (key, rate) in &table {
         let bare = key.rsplit('/').next().unwrap_or_default();
-        if bare.is_empty() || bare == key || table.contains_key(bare) {
+        let google = bare.starts_with("gemini-") && table.contains_key(&format!("gemini/{bare}"));
+        let google_entry = key == &format!("gemini/{bare}") || key == &format!("vertex_ai/{bare}");
+        if bare.is_empty() || bare == key || table.contains_key(bare) || (google && !google_entry) {
             continue;
         }
         aliases.entry(bare.to_owned()).and_modify(|held| if held.is_some_and(|h| h != *rate) { *held = None }).or_insert(Some(*rate));
@@ -806,6 +810,80 @@ mod tests {
         assert_eq!((twice.tokens_in, twice.tokens_out, twice.cost_usd), (22_000, 4000, None), "a model with no price leaves the cost unknown");
         let priced = PriceBook { prices: HashMap::from([("glm-5.3".to_owned(), Price { input: 1.0, output: 2.0, cache_read: Some(0.1), cache_write: None })]), ..PriceBook::default() };
         assert!((meter.usage(&table(), &priced).cost_usd.unwrap() - 0.066).abs() < 1e-9, "the user's own price counts");
+    }
+
+    /// What a meter answers for one transcript line of `model`: 1000 input, 10000 cached and 2000 output tokens.
+    fn cost_of(model: &str, rates: &RateTable, book: &PriceBook) -> Option<f64> {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("s.jsonl");
+        let usage = json!({ "input_tokens": 1000, "cache_read_input_tokens": 10_000, "cache_creation_input_tokens": 0, "output_tokens": 2000 });
+        std::fs::write(&file, format!("{}\n", assistant("m1", "r1", "s", "2026-11-09T10:00:00Z", model, usage))).unwrap();
+        let mut meter = Meter::default();
+        meter.advance(&file).unwrap();
+        meter.usage(rates, book).cost_usd
+    }
+
+    #[test]
+    fn a_bare_gemini_name_takes_the_price_googles_own_entries_list() {
+        // Neon: the resellers list Google's rates, and only Google's two entries also list the priority tier.
+        let neon = parse_rates(&json!({
+            "gemini/gemini-4-neon": { "input_cost_per_token": 3e-6, "output_cost_per_token": 1.5e-5, "cache_read_input_token_cost": 1.5e-7,
+                "input_cost_per_token_priority": 5.4e-6, "output_cost_per_token_priority": 2.7e-5 },
+            "vertex_ai/gemini-4-neon": { "input_cost_per_token": 3e-6, "output_cost_per_token": 1.5e-5, "cache_read_input_token_cost": 1.5e-7,
+                "input_cost_per_token_priority": 5.4e-6, "output_cost_per_token_priority": 2.7e-5 },
+            "perplexity/google/gemini-4-neon": { "input_cost_per_token": 3e-6, "output_cost_per_token": 1.5e-5, "cache_read_input_token_cost": 1.5e-7 },
+            "perplexity_orchestrator/google/gemini-4-neon": { "input_cost_per_token": 3e-6, "output_cost_per_token": 1.5e-5, "cache_read_input_token_cost": 1.5e-7 },
+            "github_copilot/gemini-4-neon": { "input_cost_per_token": 3e-6, "output_cost_per_token": 1.5e-5, "cache_read_input_token_cost": 1.5e-7 },
+        }));
+        // Carbon: the resellers list cheaper rates than Google, so Google's price is the one that counts.
+        let carbon = parse_rates(&json!({
+            "gemini/gemini-4-carbon": { "input_cost_per_token": 4e-6, "output_cost_per_token": 2e-5, "cache_read_input_token_cost": 2e-7,
+                "input_cost_per_token_priority": 7.2e-6, "output_cost_per_token_priority": 3.6e-5 },
+            "vertex_ai/gemini-4-carbon": { "input_cost_per_token": 4e-6, "output_cost_per_token": 2e-5, "cache_read_input_token_cost": 2e-7,
+                "input_cost_per_token_priority": 7.2e-6, "output_cost_per_token_priority": 3.6e-5 },
+            "perplexity/google/gemini-4-carbon": { "input_cost_per_token": 2e-6, "output_cost_per_token": 1e-5, "cache_read_input_token_cost": 1e-7 },
+            "gmi/google/gemini-4-carbon": { "input_cost_per_token": 2e-6, "output_cost_per_token": 1e-5, "cache_read_input_token_cost": 1e-7 },
+        }));
+        // Neon: 1000 x $3/M + 10000 x $0.15/M + 2000 x $15/M = 0.0345. Carbon: 1000 x $4/M + 10000 x $0.2/M + 2000 x $20/M = 0.046.
+        let mut misses = Vec::new();
+        for (name, rates, expected) in [("neon", &neon, 0.0345), ("carbon", &carbon, 0.046)] {
+            let model = format!("gemini-4-{name}");
+            let cost = cost_of(&model, rates, &PriceBook::default());
+            if !priced(&model, &PriceBook::default(), rates) || !cost.is_some_and(|c| (c - expected).abs() < 1e-9) {
+                misses.push(format!("{model}: expected ${expected}, got {cost:?}"));
+            }
+        }
+        assert!(misses.is_empty(), "a bare Gemini name takes Google's listed price: {misses:#?}");
+
+        let mut book = PriceBook::default();
+        book.prices.insert("gemini-4-carbon".to_owned(), Price { input: 1.0, output: 2.0, cache_read: Some(0.1), cache_write: None });
+        // The user's $1/M + 10000 x $0.1/M + 2000 x $2/M = 0.006.
+        assert!(cost_of("gemini-4-carbon", &carbon, &book).is_some_and(|c| (c - 0.006).abs() < 1e-9), "the user's own price for the bare name wins over the list's");
+    }
+
+    #[test]
+    fn a_name_stays_unpriced_when_the_entries_that_name_it_disagree() {
+        // Google's own two entries differ, and the reseller that agrees with one of them does not settle it.
+        let argon = parse_rates(&json!({
+            "gemini/gemini-4-argon": { "input_cost_per_token": 4e-6, "output_cost_per_token": 2e-5 },
+            "vertex_ai/gemini-4-argon": { "input_cost_per_token": 5e-6, "output_cost_per_token": 2.5e-5 },
+            "github_copilot/gemini-4-argon": { "input_cost_per_token": 4e-6, "output_cost_per_token": 2e-5 },
+        }));
+        // Only resellers list it, and they disagree.
+        let hydrogen = parse_rates(&json!({
+            "perplexity/google/gemini-4-hydrogen": { "input_cost_per_token": 2e-6, "output_cost_per_token": 1e-5 },
+            "github_copilot/gemini-4-hydrogen": { "input_cost_per_token": 3e-6, "output_cost_per_token": 1.5e-5 },
+        }));
+        // Not Gemini: two providers at different prices.
+        let acme = parse_rates(&json!({
+            "zai/acme-model": { "input_cost_per_token": 1e-6, "output_cost_per_token": 5e-6 },
+            "openrouter/acme-model": { "input_cost_per_token": 2e-6, "output_cost_per_token": 1e-5 },
+        }));
+        let book = PriceBook::default();
+        for (model, rates) in [("gemini-4-argon", &argon), ("gemini-4-hydrogen", &hydrogen), ("acme-model", &acme)] {
+            assert!(!priced(model, &book, rates), "{model} has no price the list agrees on");
+            assert_eq!(cost_of(model, rates, &book), None, "{model} costs nothing it cannot price");
+        }
     }
 
     #[test]
