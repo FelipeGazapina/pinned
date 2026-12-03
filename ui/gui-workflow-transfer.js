@@ -10,6 +10,16 @@ const WF_TRIGGER_LABELS = {
   "slack-mention": "Slack @mention",
   "slack-message": "Slack message",
   observability: "PostHog errors",
+  "github-issue": "GitHub issue",
+  "github-pr": "GitHub pull request",
+};
+const WF_GITHUB_PR_EVENT_LABELS = {
+  opened: "PR opened",
+  "checks-passed": "all checks passed",
+  "checks-failed": "checks failed",
+  "changes-requested": "changes requested",
+  approved: "approved",
+  merged: "merged",
 };
 
 const wfTransferApi = () => globalThis.PinnedWorkflowTransfer;
@@ -70,6 +80,9 @@ function wfTransferTriggerSummary(trigger) {
   const base = WF_TRIGGER_LABELS[kind] ?? kind;
   if (kind === "schedule" && trigger?.schedule?.expr) {
     return `${base}: ${trigger.schedule.expr}${trigger.tz ? ` (${trigger.tz})` : ""}`;
+  }
+  if (kind === "github-pr" && trigger?.on) {
+    return `${base}: ${WF_GITHUB_PR_EVENT_LABELS[trigger.on] ?? trigger.on}`;
   }
   return base;
 }

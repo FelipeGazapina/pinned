@@ -46,12 +46,12 @@ pub const SORTS_AT_THE_CHECK: &str =
 /// PostHog key, and its poller reads no PostHog project.
 pub const OBSERVABILITY_NOT_YET: &str = "a team bot can't use an observability trigger yet";
 
-/// Refuses a workflow whose trigger is not one a bot can have yet ("GitHub-event bots are not
-/// available yet"). Linear, Slack, called, manual and schedule triggers are fine; an
-/// observability trigger is not (`OBSERVABILITY_NOT_YET`). The matches name every kind on
-/// purpose: a GitHub-event trigger added later does not compile until it is refused here or
-/// let through. Refuses a graph that holds more than one session or talk step, with those of the
-/// team's `workflows` it calls (`MORE_THAN_ONE_SESSION`).
+/// Refuses a workflow whose trigger is not one a bot can have yet. Linear, Slack, GitHub issue,
+/// GitHub pull request, called, manual and schedule triggers are fine; an observability trigger
+/// is not (`OBSERVABILITY_NOT_YET`). The matches name every kind on purpose: a trigger added later
+/// does not compile until it is refused here or let through. Refuses a graph that holds more than
+/// one session or talk step, with those of the team's `workflows` it calls
+/// (`MORE_THAN_ONE_SESSION`).
 fn available(workflow: &Connector, workflows: &[Connector]) -> Result<(), String> {
     match &workflow.trigger {
         Trigger::LinearLabel { .. }
@@ -61,7 +61,9 @@ fn available(workflow: &Connector, workflows: &[Connector]) -> Result<(), String
         | Trigger::Manual
         | Trigger::LinearStatus { .. }
         | Trigger::LinearAssigned { .. }
-        | Trigger::Schedule { .. } => {}
+        | Trigger::Schedule { .. }
+        | Trigger::GithubIssue { .. }
+        | Trigger::GithubPr { .. } => {}
         Trigger::Observability { .. } => return Err(OBSERVABILITY_NOT_YET.into()),
     }
     if workflow.sorts_messages_at_the_check() {
@@ -80,7 +82,9 @@ fn available(workflow: &Connector, workflows: &[Connector]) -> Result<(), String
             | Watch::Manual
             | Watch::LinearStatus { .. }
             | Watch::LinearAssigned { .. }
-            | Watch::Schedule { .. } => {}
+            | Watch::Schedule { .. }
+            | Watch::GithubIssue { .. }
+            | Watch::GithubPr { .. } => {}
             Watch::Observability { .. } => return Err(OBSERVABILITY_NOT_YET.into()),
         }
     }
@@ -164,17 +168,30 @@ pub async fn bots(hub: &Arc<Hub>, scope: &Scope) -> Result<Vec<Bot>, String> {
     Ok(bots)
 }
 
+/// Whether `workflow` works in or watches `project_key`: its own `repo` or a GitHub trigger's
+/// `repo` normalizes to `project_key` via `boxes::project_key`.
+fn works_in_project(workflow: &Connector, project_key: &str) -> bool {
+    if crate::boxes::project_key(&workflow.repo).as_deref() == Some(project_key) {
+        return true;
+    }
+    workflow
+        .trigger
+        .github_repo()
+        .is_some_and(|repo| crate::boxes::project_key(&pinned_core::github::clone_url(repo)).as_deref() == Some(project_key))
+}
+
 /// Project `project` was taken out of the team: every bot that is on and works in it (its
-/// workflow's `repo` is the project's, by `boxes::project_key`) goes back to a draft, with a note
-/// that says why, and every live run of a bot that works in it ends as `Stopped`, its box with it
-/// (`calls::stop_live_runs`). Answers the workflows it turned off.
+/// workflow's `repo` or a GitHub trigger's `repo` is the project's, by `boxes::project_key`)
+/// goes back to a draft, with a note that says why, and every live run of a bot that works in it
+/// ends as `Stopped`, its box with it (`calls::stop_live_runs`). Answers the workflows it turned
+/// off.
 pub async fn project_detached(hub: &Hub, team: &Arc<Account>, project: &TeamProject) -> Result<Vec<String>, String> {
     let note = format!("Turned off: project {} was taken out of the team.", project.name);
     let stopped = format!("Stopped: project {} was taken out of the team.", project.name);
     let mut off = Vec::new();
     let connectors = hub.connectors(team).await?;
     for workflow in connectors.get_settings().connectors {
-        if crate::boxes::project_key(&workflow.repo).as_deref() != Some(project.key.as_str()) {
+        if !works_in_project(&workflow, &project.key) {
             continue;
         }
         let id = workflow.id.clone();
@@ -653,5 +670,111 @@ mod tests {
         assert_eq!(available(&drawn, std::slice::from_ref(&drawn)), Err(OBSERVABILITY_NOT_YET.into()), "a graph's observability watch too");
         let manual = workflow(json!({ "kind": "manual" }));
         assert_eq!(available(&manual, std::slice::from_ref(&manual)), Ok(()));
+    }
+
+    #[test]
+    fn a_bot_allows_a_github_issue_trigger_and_still_caps_sessions() {
+        let gh = workflow(json!({ "kind": "github-issue", "repo": "acme/app", "label": "bug" }));
+        assert_eq!(available(&gh, std::slice::from_ref(&gh)), Ok(()));
+
+        let mut drawn = workflow(json!({ "kind": "github-issue", "repo": "acme/app", "label": "" }));
+        drawn.graph = Some(graph(Watch::GithubIssue { repo: "acme/app".into(), label: String::new() }));
+        assert_eq!(available(&drawn, std::slice::from_ref(&drawn)), Ok(()));
+
+        let node = |id: &str, kind: NodeKind| Node { id: NodeId(id.into()), name: id.into(), position: [0, 0], group_name: None, kind };
+        let mut two_sessions = workflow(json!({ "kind": "github-issue", "repo": "acme/app", "label": "triage" }));
+        two_sessions.graph = Some(Graph {
+            nodes: vec![
+                node("trigger", NodeKind::Trigger { watch: Watch::GithubIssue { repo: "acme/app".into(), label: "triage".into() } }),
+                node("first", NodeKind::Talk { prompt: String::new() }),
+                node("second", NodeKind::Talk { prompt: String::new() }),
+            ],
+            edges: vec![
+                Edge { from: NodeId("trigger".into()), port: PortId("out".into()), to: NodeId("first".into()) },
+                Edge { from: NodeId("first".into()), port: PortId("out".into()), to: NodeId("second".into()) },
+            ],
+        });
+        assert_eq!(available(&two_sessions, std::slice::from_ref(&two_sessions)), Err(MORE_THAN_ONE_SESSION.into()));
+    }
+
+    #[test]
+    fn a_bot_allows_a_github_pr_trigger_and_still_caps_sessions() {
+        for on in ["opened", "checks-passed", "checks-failed", "changes-requested", "approved", "merged"] {
+            let gh = workflow(json!({ "kind": "github-pr", "repo": "acme/app", "on": on }));
+            assert_eq!(available(&gh, std::slice::from_ref(&gh)), Ok(()), "trigger event {on} is allowed");
+        }
+
+        let mut drawn = workflow(json!({ "kind": "github-pr", "repo": "acme/app", "on": "checks-failed" }));
+        drawn.graph = Some(graph(Watch::GithubPr {
+            repo: "acme/app".into(),
+            on: pinned_core::github::PrEvent::ChecksFailed,
+            base: "main".into(),
+            label: String::new(),
+            drafts: false,
+            forks: false,
+        }));
+        assert_eq!(available(&drawn, std::slice::from_ref(&drawn)), Ok(()));
+
+        let node = |id: &str, kind: NodeKind| Node { id: NodeId(id.into()), name: id.into(), position: [0, 0], group_name: None, kind };
+        let mut two_sessions = workflow(json!({ "kind": "github-pr", "repo": "acme/app", "on": "opened" }));
+        two_sessions.graph = Some(Graph {
+            nodes: vec![
+                node(
+                    "trigger",
+                    NodeKind::Trigger {
+                        watch: Watch::GithubPr {
+                            repo: "acme/app".into(),
+                            on: pinned_core::github::PrEvent::Opened,
+                            base: String::new(),
+                            label: String::new(),
+                            drafts: false,
+                            forks: false,
+                        },
+                    },
+                ),
+                node("first", NodeKind::Talk { prompt: String::new() }),
+                node("second", NodeKind::Talk { prompt: String::new() }),
+            ],
+            edges: vec![
+                Edge { from: NodeId("trigger".into()), port: PortId("out".into()), to: NodeId("first".into()) },
+                Edge { from: NodeId("first".into()), port: PortId("out".into()), to: NodeId("second".into()) },
+            ],
+        });
+        assert_eq!(available(&two_sessions, std::slice::from_ref(&two_sessions)), Err(MORE_THAN_ONE_SESSION.into()));
+    }
+
+    #[test]
+    fn works_in_project_matches_workflow_repo_and_github_trigger_repos() {
+        let mut by_repo = workflow(json!({ "kind": "manual" }));
+        by_repo.repo = "acme/app".into();
+        assert!(works_in_project(&by_repo, "github.com/acme/app"));
+        assert!(!works_in_project(&by_repo, "github.com/acme/other"));
+
+        for trigger_repo in [
+            "acme/app",
+            "Acme/App",
+            "https://github.com/acme/app",
+            "https://github.com/acme/app.git",
+            "git@github.com:acme/app.git",
+            "github.com/acme/app",
+        ] {
+            let mut gh_issue = workflow(json!({ "kind": "github-issue", "repo": trigger_repo, "label": "bug" }));
+            gh_issue.repo = "acme/other".into();
+            assert!(works_in_project(&gh_issue, "github.com/acme/app"), "issue trigger repo {trigger_repo} matches project");
+            assert!(works_in_project(&gh_issue, "github.com/acme/other"), "workflow.repo still matches too");
+            assert!(!works_in_project(&gh_issue, "github.com/acme/unrelated"));
+
+            let mut gh_pr = workflow(json!({ "kind": "github-pr", "repo": trigger_repo, "on": "checks-failed" }));
+            gh_pr.repo = "acme/other".into();
+            assert!(works_in_project(&gh_pr, "github.com/acme/app"), "PR trigger repo {trigger_repo} matches project");
+            assert!(works_in_project(&gh_pr, "github.com/acme/other"), "workflow.repo still matches too");
+            assert!(!works_in_project(&gh_pr, "github.com/acme/unrelated"));
+        }
+
+        let empty_issue = workflow(json!({ "kind": "github-issue", "repo": "", "label": "" }));
+        assert!(!works_in_project(&empty_issue, "github.com/acme/app"));
+
+        let empty_pr = workflow(json!({ "kind": "github-pr", "repo": "", "on": "opened" }));
+        assert!(!works_in_project(&empty_pr, "github.com/acme/app"));
     }
 }

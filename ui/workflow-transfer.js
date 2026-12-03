@@ -23,7 +23,10 @@ const TRIGGER_KINDS = new Set([
   "slack-mention",
   "slack-message",
   "observability",
+  "github-issue",
+  "github-pr",
 ]);
+const GITHUB_PR_EVENTS = new Set(["opened", "checks-passed", "checks-failed", "changes-requested", "approved", "merged"]);
 const NODE_TYPES = new Set([
   "trigger",
   "classify",
@@ -74,9 +77,9 @@ function oneOf(known, raw, unset, what) {
   return raw;
 }
 
-/** A Linear name never goes in a file. Null says the workflow had one, so an import asks for it, and "" is any. */
-const linearName = (v) => (v === null || str(v).trim() ? null : "");
-const linearScope = (scope) => ({ team: linearName(scope?.team), project: linearName(scope?.project) });
+/** A workspace-specific Linear or GitHub name never goes in a file. Null says the workflow had one, so an import asks for it, and "" is any. */
+const privateName = (v) => (v === null || str(v).trim() ? null : "");
+const linearScope = (scope) => ({ team: privateName(scope?.team), project: privateName(scope?.project) });
 
 function sanitizeDecide(raw) {
   if (!isRecord(raw)) return null;
@@ -133,7 +136,7 @@ function sanitizeTrigger(raw) {
     case "linear-label":
       return { kind: "linear-label" };
     case "linear-status":
-      return { kind: "linear-status", from: linearName(raw.from), to: linearName(raw.to), scope: linearScope(raw.scope), by: oneOf(BY_VALUES, raw.by, "anyone", "trigger author") };
+      return { kind: "linear-status", from: privateName(raw.from), to: privateName(raw.to), scope: linearScope(raw.scope), by: oneOf(BY_VALUES, raw.by, "anyone", "trigger author") };
     case "linear-assigned": {
       return { kind: "linear-assigned", to: { kind: oneOf(ASSIGNEE_KINDS, raw.to?.kind, "me", "assignee") }, scope: linearScope(raw.scope), by: oneOf(BY_VALUES, raw.by, "anyone", "trigger author") };
     }
@@ -146,6 +149,18 @@ function sanitizeTrigger(raw) {
     case "observability":
       // Null says the workflow named its PostHog project, so an import asks for one.
       return { kind: "observability", source: { kind: oneOf(SOURCES, raw.source?.kind, "posthog", "error source"), ...(raw.source?.project === null || str(raw.source?.project).trim() ? { project: null } : {}) } };
+    case "github-issue":
+      return { kind: "github-issue", repo: privateName(raw.repo), label: privateName(raw.label) };
+    case "github-pr":
+      return {
+        kind: "github-pr",
+        on: oneOf(GITHUB_PR_EVENTS, raw.on, "opened", "GitHub PR event"),
+        repo: privateName(raw.repo),
+        base: privateName(raw.base),
+        label: privateName(raw.label),
+        ...(raw.drafts ? { drafts: true } : {}),
+        ...(raw.forks ? { forks: true } : {}),
+      };
   }
 }
 
@@ -277,8 +292,8 @@ function sanitizeNode(raw) {
       return {
         ...base,
         type: "bunny-storage",
-        zone: linearName(raw.zone),
-        prefix: linearName(raw.prefix),
+        zone: privateName(raw.zone),
+        prefix: privateName(raw.prefix),
         mode: oneOf(BUNNY_MODES, raw.mode, "read_write", "Bunny Storage mode"),
       };
     case "call":
@@ -475,6 +490,18 @@ function expandTrigger(trigger) {
       };
     case "observability":
       return { kind: "observability", source: { ...clean.source } };
+    case "github-issue":
+      return { kind: "github-issue", repo: clean.repo, label: clean.label };
+    case "github-pr":
+      return {
+        kind: "github-pr",
+        on: clean.on,
+        repo: clean.repo,
+        base: clean.base,
+        label: clean.label,
+        ...(clean.drafts ? { drafts: true } : {}),
+        ...(clean.forks ? { forks: true } : {}),
+      };
     default:
       return { kind: "manual" };
   }
@@ -625,7 +652,7 @@ export function toPersonalDraft(portable, { startingGraph } = {}) {
   return draft;
 }
 
-const TEAM_TRIGGERS = new Set(["manual", "linear-label", "slack-mention"]);
+const TEAM_TRIGGERS = new Set(["manual", "linear-label", "slack-mention", "github-issue", "github-pr"]);
 const LINEAR_NODE_TYPES = new Set(["trigger", "session", "talk"]);
 
 function extractSteps(promptText) {
@@ -712,8 +739,16 @@ export function toTeamWizardDraft(portable, { policy = { usd: 5, minutes: 30 }, 
     steps,
     trigger,
     triggerAdjusted,
-    label: "",
+    label: trigger === "github-issue" || trigger === "github-pr" ? clean.trigger.label : "",
     channel: "",
+    ...(trigger === "github-pr"
+      ? {
+          prEvent: clean.trigger.on || "opened",
+          base: clean.trigger.base,
+          drafts: Boolean(clean.trigger.drafts),
+          forks: Boolean(clean.trigger.forks),
+        }
+      : {}),
     once,
     limits,
     connectorConfig,

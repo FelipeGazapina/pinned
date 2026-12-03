@@ -227,6 +227,25 @@ pub enum Watch {
     Schedule { schedule: crate::schedule::Schedule, tz: String },
     /// `Trigger::Observability`: each new error `source` reports.
     Observability { source: ObservabilitySource },
+    /// `Trigger::GithubIssue`: an open GitHub issue in `repo` (`owner/name`) created with or given `label` (empty matches any new issue).
+    GithubIssue {
+        repo: String,
+        #[serde(default)]
+        label: String,
+    },
+    /// `Trigger::GithubPr`: a GitHub pull request event (`on`) in `repo` (`owner/name`).
+    GithubPr {
+        repo: String,
+        on: crate::github::PrEvent,
+        #[serde(default)]
+        base: String,
+        #[serde(default)]
+        label: String,
+        #[serde(default)]
+        drafts: bool,
+        #[serde(default)]
+        forks: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema)]
@@ -418,6 +437,16 @@ impl Graph {
         if matches!(trigger.kind, NodeKind::Trigger { watch: Watch::Observability { .. } }) {
             if let Some(node) = self.nodes.iter().find(|node| node.kind.needs_thread_or_issue()) {
                 return Err(format!("\"{}\" needs a Slack thread or a Linear issue, which an observability trigger does not give it", node.name));
+            }
+        }
+        if matches!(trigger.kind, NodeKind::Trigger { watch: Watch::GithubIssue { .. } }) {
+            if let Some(node) = self.nodes.iter().find(|node| node.kind.needs_thread_or_issue()) {
+                return Err(format!("\"{}\" needs a Slack thread or a Linear issue, which a GitHub issue trigger does not give it", node.name));
+            }
+        }
+        if matches!(trigger.kind, NodeKind::Trigger { watch: Watch::GithubPr { .. } }) {
+            if let Some(node) = self.nodes.iter().find(|node| node.kind.needs_thread_or_issue()) {
+                return Err(format!("\"{}\" needs a Slack thread or a Linear issue, which a GitHub pull request trigger does not give it", node.name));
             }
         }
         for edge in &self.edges {
@@ -681,6 +710,72 @@ mod tests {
             let manual = node("trigger", "Start", NodeKind::Trigger { watch: Watch::Manual });
             let elsewhere = Graph { nodes: vec![manual, node("step", name, kind)], edges: vec![edge("trigger", "out", "step")] };
             assert_eq!(elsewhere.validate(&|_| false), Ok(()), "{name} is fine under another trigger");
+        }
+    }
+
+    #[test]
+    fn a_github_issue_trigger_refuses_linear_and_slack_steps_and_accepts_classify_switch_session() {
+        let trigger = node("trigger", "Start", NodeKind::Trigger { watch: Watch::GithubIssue { repo: "acme/app".into(), label: "bug".into() } });
+        let ask = node("ask", "Ask", classify(None, &[("yes", "Yes"), ("no", "No")], Gate::Direct, Fallback::None));
+        let switch = node("sw", "Switch", switch_kind("ask", "kind", &[("no", "no")]));
+        let stop = node("stop", "Stop", NodeKind::Stop);
+        let session = node("session", "Session", NodeKind::Session(SessionSetup::default()));
+        let ok = Graph {
+            nodes: vec![trigger.clone(), ask, switch, stop, session],
+            edges: vec![edge("trigger", "out", "ask"), edge("ask", "out", "sw"), edge("sw", "no", "stop"), edge("sw", "out", "session")],
+        };
+        assert_eq!(ok.validate(&|_| false), Ok(()));
+
+        let steps = [
+            ("Reply", NodeKind::Reply { text: String::new() }),
+            ("Page", NodeKind::Page { group: "@oncall".into() }),
+            ("File", NodeKind::FileIssue { team: String::new(), label: String::new(), assignee: String::new(), title: String::new(), description: String::new() }),
+            ("Take", NodeKind::TakeIssue { issue: String::new() }),
+            ("Move", NodeKind::MoveColumn { column: "Done".into() }),
+            ("Picked", NodeKind::StagePicked),
+        ];
+        for (name, kind) in steps {
+            let graph = Graph { nodes: vec![trigger.clone(), node("step", name, kind)], edges: vec![edge("trigger", "out", "step")] };
+            assert_eq!(
+                graph.validate(&|_| false),
+                Err(format!("\"{name}\" needs a Slack thread or a Linear issue, which a GitHub issue trigger does not give it"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_github_pr_trigger_refuses_linear_and_slack_steps_and_accepts_classify_switch_session() {
+        let trigger = node(
+            "trigger",
+            "Start",
+            NodeKind::Trigger {
+                watch: Watch::GithubPr { repo: "acme/app".into(), on: crate::github::PrEvent::ChecksFailed, base: "main".into(), label: String::new(), drafts: false, forks: false },
+            },
+        );
+        let ask = node("ask", "Ask", classify(None, &[("yes", "Yes"), ("no", "No")], Gate::Direct, Fallback::None));
+        let switch = node("sw", "Switch", switch_kind("ask", "kind", &[("no", "no")]));
+        let stop = node("stop", "Stop", NodeKind::Stop);
+        let session = node("session", "Session", NodeKind::Session(SessionSetup::default()));
+        let ok = Graph {
+            nodes: vec![trigger.clone(), ask, switch, stop, session],
+            edges: vec![edge("trigger", "out", "ask"), edge("ask", "out", "sw"), edge("sw", "no", "stop"), edge("sw", "out", "session")],
+        };
+        assert_eq!(ok.validate(&|_| false), Ok(()));
+
+        let steps = [
+            ("Reply", NodeKind::Reply { text: String::new() }),
+            ("Page", NodeKind::Page { group: "@oncall".into() }),
+            ("File", NodeKind::FileIssue { team: String::new(), label: String::new(), assignee: String::new(), title: String::new(), description: String::new() }),
+            ("Take", NodeKind::TakeIssue { issue: String::new() }),
+            ("Move", NodeKind::MoveColumn { column: "Done".into() }),
+            ("Picked", NodeKind::StagePicked),
+        ];
+        for (name, kind) in steps {
+            let graph = Graph { nodes: vec![trigger.clone(), node("step", name, kind)], edges: vec![edge("trigger", "out", "step")] };
+            assert_eq!(
+                graph.validate(&|_| false),
+                Err(format!("\"{name}\" needs a Slack thread or a Linear issue, which a GitHub pull request trigger does not give it"))
+            );
         }
     }
 

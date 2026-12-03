@@ -444,12 +444,12 @@ test("Connect on the PostHog card names the first empty field and sends nothing"
 
 test("with PostHog as the only connector, Workflows offers a new workflow, and with none connected it names PostHog", () => {
   const env = load({});
-  assert.match(env.context.connectorsHtml(), /Connect Linear, Slack or PostHog first\./);
+  assert.match(env.context.connectorsHtml(), /Connect Linear, Slack, GitHub or PostHog first\./);
   assert.doesNotMatch(env.context.connectorsHtml(), /data-action="new-connector"/);
   env.context.__setSettings({ ...env.context.__settings(), posthog: POSTHOG });
   const list = env.context.connectorsHtml();
   assert.match(list, /data-action="new-connector">＋ New workflow/);
-  assert.doesNotMatch(list, /Connect Linear, Slack or PostHog first/);
+  assert.doesNotMatch(list, /Connect Linear, Slack, GitHub or PostHog first/);
 });
 
 test("the detour to connect PostHog brings its card into view; a Linear detour leaves the page at the top", async () => {
@@ -491,4 +491,199 @@ test("Settings search finds Workflows by posthog, error and observability", () =
   const env = load({});
   const workflows = env.context.__sections.find((s) => s.page === "connectors").search.find((item) => item.title === "Workflows");
   for (const word of ["posthog", "error", "observability"]) assert.ok(workflows.terms.join(" ").split(" ").includes(word), word);
+});
+
+const GITHUB = { login: "octocat", name: "The Octocat" };
+
+test("with GitHub as the only connector, Workflows offers a new workflow", () => {
+  const env = load({});
+  env.context.__setSettings({ ...env.context.__settings(), github: GITHUB });
+  const list = env.context.connectorsHtml();
+  assert.match(list, /data-action="new-connector">＋ New workflow/);
+  assert.doesNotMatch(list, /Connect Linear, Slack, GitHub or PostHog first/);
+});
+
+test("the picker lists the GitHub issue workflow, and without GitHub its detour scrolls to GitHub and returns once connected", async () => {
+  let github = null;
+  const env = load({
+    linear: LINEAR,
+    reply: (call) => {
+      if (call.cmd === "connect_github") return (github = GITHUB);
+      if (call.cmd === "get_settings") return { linear: LINEAR, slack: null, slack_bots: [], github, connectors: [], checked: null };
+      return {};
+    },
+  });
+  const scrolled = [];
+  env.context.document.getElementById("github-card").scrollIntoView = (how) => scrolled.push({ ...how });
+  await openPicker(env);
+  assert.match(env.option("github-issue").text, /A GitHub issue gets a label/);
+  assert.equal(env.option("github-issue").action, "connect-for-trigger");
+  assert.match(env.option("github-issue").text, /Connect GitHub under Connectors first/);
+  await env.click("github-issue");
+  assert.equal(env.state().page, "integrations");
+  assert.match(env.html(), /<div class="card" id="github-card">/);
+  assert.match(env.html(), /Connect GitHub below/);
+  assert.deepEqual(scrolled, [{ block: "center" }]);
+  env.context.document.getElementById("github-token").value = "ghp_fake";
+  for (const fn of env.context.document.getElementById("settings-page").listeners.keydown ?? []) {
+    fn({ key: "Enter", target: { id: "github-token" } });
+  }
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const sent = env.calls.find((call) => call.cmd === "connect_github");
+  assert.deepEqual({ ...sent }, { cmd: "connect_github", token: "ghp_fake" });
+  assert.equal(env.state().page, "connectors");
+  assert.equal(env.state().view.name, "edit");
+  assert.equal(env.state().view.draft.trigger.kind, "github-issue");
+});
+
+test("with GitHub connected, a github-issue workflow keeps repo and label through tidy and syncs the graph watch", async () => {
+  const env = load({});
+  env.context.__setSettings({ ...env.context.__settings(), github: GITHUB });
+  await openPicker(env);
+  assert.equal(env.option("github-issue").action, "pick-trigger");
+  await env.click("github-issue");
+  const draft = env.state().view.draft;
+  const plain = (value) => JSON.parse(JSON.stringify(value));
+  assert.equal(draft.trigger.kind, "github-issue");
+  assert.deepEqual(plain(draft.columns), { picked: "", coding: "", review: "" });
+  const step = env.context.__steps["github-trigger"];
+  assert.deepEqual([...step.issues(draft)], ["Pick a GitHub repository (owner/repo)."]);
+  draft.trigger.repo = "  acme/app  ";
+  draft.trigger.label = "  bug  ";
+  assert.deepEqual([...step.issues(draft)], []);
+  assert.equal(step.summary(draft), "acme/app · “bug”");
+  const saved = env.context.__tidy(draft);
+  assert.deepEqual(plain(saved.trigger), { kind: "github-issue", repo: "acme/app", label: "bug" });
+  assert.deepEqual(plain(saved.graph.nodes[0].watch), { kind: "github-issue", repo: "acme/app", label: "bug" });
+  draft.trigger.label = "";
+  assert.equal(step.summary(draft), "acme/app · any new issue");
+  Object.assign(env.context, { machineName: () => "this Mac", accountOf: () => null, onlineMachines: () => [] });
+  const session = env.context.sessionFields(draft);
+  assert.match(session, /Proof video/);
+  assert.doesNotMatch(session, /If it reports a bug|Issue columns/);
+
+  // Switching an existing Linear workflow to github-issue clears stale Linear columns and syncs the watch.
+  env.context.__setSettings({ ...env.context.__settings(), linear: LINEAR, github: GITHUB });
+  await openPicker(env);
+  await env.click("linear-label");
+  assert.equal(env.state().view.draft.columns.picked, "Analyzing");
+  for (const fn of env.context.document.getElementById("settings-page").listeners.change ?? []) {
+    await fn({ target: { dataset: { bind: "trigger.kind" }, value: "github-issue" } });
+  }
+  assert.equal(env.state().view.draft.trigger.kind, "github-issue");
+  assert.deepEqual(plain(env.state().view.draft.columns), { picked: "", coding: "", review: "" });
+  assert.equal(env.state().view.draft.graph.nodes[0].watch.kind, "github-issue");
+});
+
+test("under a github-issue trigger, steps that need a thread or a Linear issue say so", () => {
+  const env = load({});
+  const draft = env.context.blank("github-issue");
+  draft.graph = env.context.PinnedGraph.startingGraph(draft);
+  for (const type of ["reply", "page", "file-issue", "take-issue", "move-column", "stage-picked"]) {
+    const issues = env.context.graphNodeIssues({ id: "n", type }, draft);
+    assert.ok(issues.includes("This step needs a Slack thread or a Linear issue, which a GitHub issue trigger does not give it."), `${type}: ${issues}`);
+  }
+});
+
+test("Settings search finds Workflows by github, issue, pr, checks, review and merge", () => {
+  const env = load({});
+  const workflows = env.context.__sections.find((s) => s.page === "connectors").search.find((item) => item.title === "Workflows");
+  for (const word of ["github", "issue", "pr", "checks", "review", "merge"]) assert.ok(workflows.terms.join(" ").split(" ").includes(word), word);
+});
+
+test("the picker lists the GitHub pull request workflow, swaps untouched defaults on trigger.on change, preserves fields and null placeholders through tidy, and hides Linear/Slack session fields", async () => {
+  const env = load({});
+  env.context.__setSettings({ ...env.context.__settings(), github: GITHUB });
+  await openPicker(env);
+  assert.match(env.option("github-pr").text, /A GitHub pull request event/);
+  assert.equal(env.option("github-pr").action, "pick-trigger");
+  await env.click("github-pr");
+
+  const plain = (value) => JSON.parse(JSON.stringify(value));
+  assert.equal(env.state().view.draft.trigger.kind, "github-pr");
+  assert.equal(env.state().view.draft.trigger.on, "opened");
+  assert.equal(env.state().view.draft.name, "Review GitHub pull requests");
+  assert.match(env.state().view.draft.instructions, /gh pr review/);
+  assert.deepEqual(plain(env.state().view.draft.columns), { picked: "", coding: "", review: "" });
+
+  const step = env.context.__steps["github-pr-trigger"];
+  const openedFields = step.fields(env.state().view.draft);
+  assert.match(openedFields, /data-bind="trigger\.on"/);
+  assert.match(openedFields, /data-bind="trigger\.drafts"/);
+  assert.match(openedFields, /<input type="checkbox" data-bind="trigger\.forks"> Include pull requests from forks/);
+  assert.match(openedFields, /Off by default so pull requests from outside forks do not run untrusted code\./);
+  assert.equal(env.state().view.draft.trigger.forks, undefined);
+
+  // Toggling trigger.forks syncs to tidy() and graph watch, and toggling off omits it.
+  for (const fn of env.context.document.getElementById("settings-page").listeners.input ?? []) {
+    fn({ target: { dataset: { bind: "trigger.forks" }, type: "checkbox", checked: true } });
+  }
+  assert.equal(env.state().view.draft.trigger.forks, true);
+  assert.equal(env.state().view.draft.graph.nodes[0].watch.forks, true);
+  assert.equal(env.context.__tidy(env.state().view.draft).trigger.forks, true);
+  assert.match(step.fields(env.state().view.draft), /<input type="checkbox" data-bind="trigger\.forks" checked>/);
+
+  // Switching trigger.on updates untouched name & instructions and syncs the watch.
+  for (const fn of env.context.document.getElementById("settings-page").listeners.change ?? []) {
+    await fn({ target: { dataset: { bind: "trigger.on" }, value: "checks-failed" } });
+  }
+  assert.equal(env.state().view.draft.trigger.on, "checks-failed");
+  assert.equal(env.state().view.draft.name, "Fix failing GitHub CI");
+  assert.match(env.state().view.draft.instructions, /gh pr checks/);
+  assert.match(env.state().view.draft.graph.nodes[1].instructions, /^CI checks failed on the GitHub pull request below/);
+  assert.equal(env.state().view.draft.graph.nodes[0].watch.on, "checks-failed");
+  assert.equal(env.state().view.draft.graph.nodes[0].watch.forks, true);
+
+  // Custom name and step text stay untouched across event changes; merged drops drafts and hides checkbox, while keeping forks visible.
+  env.state().view.draft.name = "My custom PR bot";
+  env.state().view.draft.graph.nodes[1].instructions = "Do it my way.";
+  env.state().view.draft.trigger.drafts = true;
+  for (const fn of env.context.document.getElementById("settings-page").listeners.change ?? []) {
+    await fn({ target: { dataset: { bind: "trigger.on" }, value: "merged" } });
+  }
+  assert.equal(env.state().view.draft.name, "My custom PR bot");
+  assert.equal(env.state().view.draft.graph.nodes[1].instructions, "Do it my way.");
+  assert.equal(env.state().view.draft.trigger.drafts, undefined);
+  assert.equal(env.state().view.draft.trigger.forks, true);
+  assert.doesNotMatch(step.fields(env.state().view.draft), /data-bind="trigger\.drafts"/);
+  assert.match(step.fields(env.state().view.draft), /<input type="checkbox" data-bind="trigger\.forks" checked>/);
+
+  for (const fn of env.context.document.getElementById("settings-page").listeners.input ?? []) {
+    fn({ target: { dataset: { bind: "trigger.forks" }, type: "checkbox", checked: false } });
+  }
+  assert.equal("forks" in env.context.__tidy(env.state().view.draft).trigger, false);
+  assert.equal("forks" in env.state().view.draft.graph.nodes[0].watch, false);
+
+  // Tidy trims strings, keeps drafts and forks on non-merged events, and preserves null placeholders.
+  const draft = env.state().view.draft;
+  draft.trigger = { kind: "github-pr", repo: "  acme/app  ", on: "checks-passed", base: "  main  ", label: "  ship  ", drafts: true, forks: true };
+  assert.equal(step.summary(draft), "acme/app · CI passed · base main · “ship”");
+  assert.deepEqual([...step.issues(draft)], []);
+  const saved = env.context.__tidy(draft);
+  assert.deepEqual(plain(saved.trigger), { kind: "github-pr", on: "checks-passed", repo: "acme/app", base: "main", label: "ship", drafts: true, forks: true });
+  assert.deepEqual(plain(saved.graph.nodes[0].watch), { kind: "github-pr", repo: "acme/app", on: "checks-passed", base: "main", label: "ship", drafts: true, forks: true });
+
+  const importedPr = { ...draft, trigger: { kind: "github-pr", on: "approved", repo: null, base: null, label: null } };
+  assert.deepEqual(plain(env.context.__tidy(importedPr).trigger), { kind: "github-pr", on: "approved", repo: null, base: null, label: null });
+  assert.deepEqual([...step.issues(importedPr)], ["Pick a GitHub repository (owner/repo).", "Name the base branch.", "Name the GitHub label."]);
+
+  const importedIssue = { ...env.context.blank("github-issue"), trigger: { kind: "github-issue", repo: null, label: null } };
+  assert.deepEqual(plain(env.context.__tidy(importedIssue).trigger), { kind: "github-issue", repo: null, label: null });
+  assert.deepEqual([...env.context.__steps["github-trigger"].issues(importedIssue)], ["Pick a GitHub repository (owner/repo).", "Name the GitHub label."]);
+
+  Object.assign(env.context, { machineName: () => "this Mac", accountOf: () => null, onlineMachines: () => [] });
+  const session = env.context.sessionFields(draft);
+  assert.match(session, /Separate git worktree per pull request/);
+  assert.match(session, /Proof video/);
+  assert.doesNotMatch(session, /If it reports a bug|Issue columns/);
+});
+
+test("under a github-pr trigger, steps that need a thread or a Linear issue say so", () => {
+  const env = load({});
+  const draft = env.context.blank("github-pr");
+  draft.graph = env.context.PinnedGraph.startingGraph(draft);
+  for (const type of ["reply", "page", "file-issue", "take-issue", "move-column", "stage-picked"]) {
+    const issues = env.context.graphNodeIssues({ id: "n", type }, draft);
+    assert.ok(issues.includes("This step needs a Slack thread or a Linear issue, which a GitHub pull request trigger does not give it."), `${type}: ${issues}`);
+  }
 });
