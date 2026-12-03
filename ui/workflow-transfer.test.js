@@ -1470,3 +1470,106 @@ test("multi-trigger AND workflows (Linear+Linear and Linear+Slack) scrub secrets
     /cannot join trigger/,
   );
 });
+
+test("team workspace import flags Linear status/assignee triggers and joins with clear notices in preview and wizard", async () => {
+  const joinedLinear = exportWorkflow({
+    name: "Ready + Assigned",
+    trigger: { kind: "linear-status", from: "", to: "Ready", by: "anyone" },
+    graph: {
+      nodes: [
+        { id: "t1", name: "Status", position: [0, 0], type: "trigger", watch: { kind: "linear-status", from: "", to: "Ready", by: "anyone" } },
+        { id: "t2", name: "Assigned", position: [0, 150], type: "trigger", watch: { kind: "linear-assigned", to: { kind: "me" }, by: "anyone" } },
+        { id: "j1", name: "Join", position: [230, 75], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 },
+        { id: "s1", name: "Run", position: [460, 0], type: "session", prompt: "Review PR" },
+      ],
+      edges: [
+        { from: "t1", port: "out", to: "j1" },
+        { from: "t2", port: "out", to: "j1" },
+        { from: "j1", port: "out", to: "s1" },
+      ],
+    },
+  });
+  const joinDraft = toTeamWizardDraft(joinedLinear);
+  assert.equal(joinDraft.trigger, "manual");
+  assert.equal(joinDraft.triggerAdjusted, true);
+  assert.equal(joinDraft.hasLinearChangeTrigger, true);
+  assert.equal(joinDraft.hasLinearChangeJoin, true);
+
+  const singleStatus = exportWorkflow({
+    name: "Status Watcher",
+    trigger: { kind: "linear-status", from: "", to: "Ready", by: "anyone" },
+    instructions: "Check status",
+  });
+  const singleDraft = toTeamWizardDraft(singleStatus);
+  assert.equal(singleDraft.hasLinearChangeTrigger, true);
+  assert.equal(singleDraft.hasLinearChangeJoin, false);
+
+  const body = createFakeElement("div");
+  const foot = createFakeElement("div");
+  const area = createFakeElement("textarea");
+  area.id = "wf-import-json";
+  const previewSlot = createFakeElement("div");
+  const errEl = createFakeElement("div");
+  const importBtn = createFakeElement("button");
+  importBtn.attrs["data-wf-import"] = "";
+  body.querySelector = (sel) => ({ "#wf-import-json": area, ".wf-import-preview-slot": previewSlot, ".wf-import-error": errEl })[sel] ?? null;
+  const dialog = {
+    querySelector: (sel) => ({ ".wf-import": body, ".dialog-foot": foot, "[data-wf-import]": importBtn, ".close": createFakeElement(), ".backdrop": createFakeElement() })[sel] ?? null,
+  };
+  const previewCtx = {
+    console,
+    PinnedWorkflowTransfer: transfer,
+    shellDialog: dialog,
+    showDialog() {},
+    closeDialog() {},
+    PERMISSIONS: { auto: "Auto", plan: "Plan only", bypassPermissions: "Bypass all checks" },
+  };
+  previewCtx.globalThis = previewCtx;
+  vm.runInNewContext(guiTransferSrc, previewCtx);
+
+  previewCtx.openWorkflowImportDialog({ target: "team", onImport() {} });
+  area.value = JSON.stringify(joinedLinear);
+  body.emit("input", { target: area });
+  assert.match(previewSlot.innerHTML, /A team bot can&#39;t join on Linear status or assignee triggers yet/);
+
+  area.value = JSON.stringify(singleStatus);
+  body.emit("input", { target: area });
+  assert.match(previewSlot.innerHTML, /Linear status and assignee triggers are not active on team workspaces yet/);
+
+  let pageHtml = "";
+  let currentPage = "";
+  const pageView = { addEventListener() {}, querySelector: () => null };
+  const teamCtx = {
+    console,
+    Date,
+    crypto: globalThis.crypto,
+    PinnedWorkflowTransfer: transfer,
+    document: { body: { dataset: { page: "" } }, addEventListener() {}, getElementById: () => null, querySelectorAll: () => [] },
+    pageView,
+    SHELL_PAGES: {},
+    headHtml: (t) => `<head>${t}</head>`,
+    setPage: (html) => {
+      pageHtml = html;
+    },
+    shellPage: () => currentPage,
+    openPage: (name) => {
+      currentPage = name;
+      teamCtx.SHELL_PAGES[name]?.show?.();
+    },
+    teamsCurrent: () => ({ id: "t1", name: "Acme", role: "owner", me: "a1", credential: { upstash: true, claude: true, linear: true, slack: true } }),
+    teamCall: async (op) => (op.op === "members" ? [{ account: "a1", email: "ana@acme.dev", role: "owner", groups: [] }] : []),
+  };
+  teamCtx.globalThis = teamCtx;
+  vm.createContext(teamCtx);
+  vm.runInContext(teamsBotsSrc, teamCtx);
+
+  teamCtx.openTeamBotNew();
+  await flush();
+  teamCtx.tbApplyImported(joinedLinear);
+  assert.match(pageHtml, /a team bot can&#39;t join on Linear status or assignee triggers yet/);
+  assert.match(pageHtml, /Trigger switched to manual/);
+
+  teamCtx.tbApplyImported(singleStatus);
+  assert.match(pageHtml, /Linear status and assignee triggers are not active on team workspaces yet/);
+  assert.match(pageHtml, /Trigger switched to manual/);
+});

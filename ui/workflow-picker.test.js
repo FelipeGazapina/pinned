@@ -676,3 +676,41 @@ test("multi-trigger OR and joined capabilities validate properly in graphNodeIss
   orDraft.graph.nodes.find((n) => n.id === t2Id).watch.channel = "incidents";
   assert.match(env.context.cardHtml(orDraft, 0), /Label “claude” OR #incidents/);
 });
+
+test("clicking + Also trigger on (OR) on a trigger feeding a Join produces (A AND B) OR C", async () => {
+  const env = load({ linear: LINEAR, bots: [BOT] });
+  env.context.showPage("connectors");
+  await flush();
+
+  await openPicker(env);
+  await env.click("linear-label");
+  const triggerA = env.state().view.draft.graph.nodes[0].id;
+  const sessionId = env.state().view.draft.graph.nodes[1].id;
+
+  env.context.__actions["add-trigger-and"]({ dataset: { node: triggerA } });
+  env.context.__actions["pick-add-trigger"]({ dataset: { kind: "linear-status" } });
+
+  const afterAnd = env.state().view.draft;
+  const triggerB = PinnedGraph.triggersOf(afterAnd.graph)[1].id;
+  const joinId = afterAnd.graph.nodes.find((n) => n.type === "join").id;
+  afterAnd.graph.nodes.find((n) => n.id === triggerB).watch.to = "Ready";
+
+  env.context.__actions["graph-open-node"]({ dataset: { node: triggerA } });
+  env.context.__actions["add-trigger-or"]({ dataset: { node: triggerA } });
+  env.context.__actions["pick-add-trigger"]({ dataset: { kind: "slack-mention" } });
+
+  const finalDraft = env.state().view.draft;
+  const triggers = PinnedGraph.triggersOf(finalDraft.graph);
+  assert.equal(triggers.length, 3);
+  const triggerC = triggers[2].id;
+  finalDraft.graph.nodes.find((n) => n.id === triggerC).watch.channel = "incidents";
+
+  const edges = plain(finalDraft.graph.edges);
+  assert.ok(edges.some((e) => e.from === triggerA && e.to === joinId));
+  assert.ok(edges.some((e) => e.from === triggerB && e.to === joinId));
+  assert.ok(edges.some((e) => e.from === joinId && e.to === sessionId));
+  assert.ok(edges.some((e) => e.from === triggerC && e.to === sessionId));
+  assert.equal(edges.some((e) => e.from === triggerC && e.to === joinId), false);
+  assert.equal(PinnedGraph.validate(finalDraft.graph, () => true), null);
+  assert.match(env.context.cardHtml(finalDraft, 0), /\(Label “claude” AND “Ready”\) OR @mention in #incidents/);
+});

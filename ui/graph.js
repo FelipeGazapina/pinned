@@ -338,7 +338,9 @@ export function append(graph, fromNode, port, newNode) {
 export function connect(graph, from, port, to) {
   if (!nodeById(graph, from) || !nodeById(graph, to)) throw new Error("unknown node");
   if (!ports(nodeById(graph, from)).some((p) => p.id === port)) throw new Error("invalid port");
-  return { ...graph, edges: [...graph.edges, { from, port, to }] };
+  const edge = { from, port, to };
+  if (findEdgeIndex(graph, edge) >= 0) return graph;
+  return { ...graph, edges: [...graph.edges, edge] };
 }
 
 export function disconnect(graph, edge) {
@@ -362,13 +364,21 @@ export function remove(graph, nodeId) {
   const outPorts = ports(node);
   const incoming = graph.edges.filter((e) => e.to === nodeId);
   const outgoing = graph.edges.filter((e) => e.from === nodeId);
-  let edges = graph.edges.filter((e) => e.from !== nodeId && e.to !== nodeId);
+  const edges = graph.edges.filter((e) => e.from !== nodeId && e.to !== nodeId);
 
   // Deleting a node bridges its out chain; error edges end with it.
   const outTargets = outPorts.some((p) => p.id === OUT) ? outgoing.filter((e) => e.port === OUT) : [];
   if (outTargets.length) {
+    const seen = new Set(edges.map(edgeKey));
     for (const inn of incoming) {
-      for (const out of outTargets) edges.push({ from: inn.from, port: inn.port, to: out.to });
+      for (const out of outTargets) {
+        const bridged = { from: inn.from, port: inn.port, to: out.to };
+        const key = edgeKey(bridged);
+        if (!seen.has(key)) {
+          seen.add(key);
+          edges.push(bridged);
+        }
+      }
     }
   }
 
@@ -398,14 +408,64 @@ export function isAllLinearJoin(graph, joinId) {
   return inputs.length >= 2 && inputs.every((n) => LINEAR_WATCH_KINDS.has(n.watch?.kind));
 }
 
+export function orTargets(graph, triggerId) {
+  const edges = graph?.edges ?? [];
+  const direct = [];
+  const directSeen = new Set();
+  const joins = [];
+  const joinSeen = new Set();
+  for (const e of edges) {
+    if (e.from !== triggerId) continue;
+    const target = nodeById(graph, e.to);
+    if (!target) continue;
+    if (nodeKind(target) === "join") {
+      if (!joinSeen.has(target.id)) {
+        joinSeen.add(target.id);
+        joins.push(target.id);
+      }
+    } else if (!directSeen.has(target.id)) {
+      directSeen.add(target.id);
+      direct.push(target.id);
+    }
+  }
+  if (direct.length) return direct;
+  const through = [];
+  const throughSeen = new Set();
+  for (const joinId of joins) {
+    for (const e of edges) {
+      if (e.from !== joinId) continue;
+      const target = nodeById(graph, e.to);
+      if (!target || nodeKind(target) === "join" || throughSeen.has(target.id)) continue;
+      throughSeen.add(target.id);
+      through.push(target.id);
+    }
+  }
+  return through;
+}
+
 export function addTrigger(graph, watch, options = {}) {
   const trigger = newNode("trigger", graph, undefined, watch);
   const mode = options?.mode;
 
   if (mode === "or") {
+    const rawTargets =
+      options.connectTo !== undefined && options.connectTo !== null
+        ? Array.isArray(options.connectTo)
+          ? options.connectTo
+          : [options.connectTo]
+        : options.fromTriggerId
+          ? orTargets(graph, options.fromTriggerId)
+          : [];
     const edges = graph.edges.slice();
-    if (options.connectTo && nodeById(graph, options.connectTo)) {
-      edges.push({ from: trigger.id, port: OUT, to: options.connectTo });
+    const seen = new Set(edges.map(edgeKey));
+    for (const to of rawTargets) {
+      if (!to || !nodeById(graph, to)) continue;
+      const edge = { from: trigger.id, port: OUT, to };
+      const key = edgeKey(edge);
+      if (!seen.has(key)) {
+        seen.add(key);
+        edges.push(edge);
+      }
     }
     return { graph: { nodes: [...graph.nodes, trigger], edges }, triggerId: trigger.id, joinId: null };
   }

@@ -1441,11 +1441,16 @@ function cardHtml(c, i) {
  * with `state: "started"`, or `{ state: "refused", error }`. Kept while the app runs. */
 const runNow = new Map();
 
+const hasSessionStep = (c) => (c?.graph?.nodes ?? []).some((n) => nodeTypeOf(n) === "session" || nodeTypeOf(n) === "talk");
+
 /** Why a workflow has no session of its own to run now, or null when it has one. */
 function runNowBlocked(c) {
   const triggers = graphTriggers(c);
   if (triggers.length > 1) {
     if (triggers.some((t) => !TRIGGERS[t.watch?.kind])) return "Repair its trigger first.";
+    if ((c.trigger?.kind ?? triggers[0]?.watch?.kind) === "slack-message" && !hasSessionStep(c)) {
+      return "It sorts Slack messages into other workflows and has no session of its own.";
+    }
     return null;
   }
   if (c.trigger?.kind === "slack-message") return "It sorts Slack messages into other workflows and has no session of its own.";
@@ -2979,8 +2984,7 @@ const actions = {
     if (pick.mode === "and") {
       res = api.addTrigger(view.draft.graph, watch, { mode: "and", withTriggerId: pick.nodeId });
     } else if (pick.mode === "or") {
-      const firstOut = view.draft.graph.edges.find((e) => e.from === pick.nodeId)?.to ?? null;
-      res = api.addTrigger(view.draft.graph, watch, { mode: "or", connectTo: firstOut });
+      res = api.addTrigger(view.draft.graph, watch, { mode: "or", fromTriggerId: pick.nodeId });
     } else if (pick.mode === "join") {
       res = api.addTrigger(view.draft.graph, watch, { mode: "join", joinId: pick.nodeId });
     }

@@ -140,3 +140,45 @@ test("a workflow with no session of its own shows Run now disabled with the reas
   const called = listWorld([]).runNowHtml({ ...mention(), trigger: { kind: "called" } });
   assert.equal(called.button, '<button class="secondary run-now" disabled title="It answers only the Slack threads another workflow hands it.">Run now</button>');
 });
+
+test("a multi-trigger workflow whose first trigger is slack-message allows Run now when it has a session step, while routers stay blocked", () => {
+  const multiWithSession = {
+    ...mention(),
+    id: "c-multi-slack",
+    name: "Slack + Linear session",
+    trigger: { kind: "slack-message", channel: "incidents" },
+    graph: {
+      nodes: [
+        { id: "t1", name: "Slack", position: [0, 0], type: "trigger", watch: { kind: "slack-message", channel: "incidents" } },
+        { id: "t2", name: "Linear", position: [0, 150], type: "trigger", watch: { kind: "linear-label", label: "bug" } },
+        { id: "j1", name: "Join", position: [230, 75], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 },
+        { id: "s1", name: "Run session", position: [460, 0], type: "session", prompt: "Fix it" },
+      ],
+      edges: [
+        { from: "t1", port: "out", to: "j1" },
+        { from: "t2", port: "out", to: "j1" },
+        { from: "j1", port: "out", to: "s1" },
+      ],
+    },
+  };
+  const enabledHtml = runNowCard(multiWithSession);
+  assert.match(enabledHtml, /<button class="secondary run-now" data-action="run-now"[^>]*>Run now<\/button>/);
+
+  const multiRouter = {
+    ...multiWithSession,
+    id: "c-multi-router",
+    graph: {
+      nodes: [
+        { id: "t1", name: "Slack", position: [0, 0], type: "trigger", watch: { kind: "slack-message", channel: "incidents" } },
+        { id: "t2", name: "Mention", position: [0, 150], type: "trigger", watch: { kind: "slack-mention", channel: "incidents" } },
+        { id: "c1", name: "Classify", position: [230, 0], type: "classify", model: "typesafe-ai/jev", questions: [] },
+      ],
+      edges: [
+        { from: "t1", port: "out", to: "c1" },
+        { from: "t2", port: "out", to: "c1" },
+      ],
+    },
+  };
+  const blockedHtml = runNowCard(multiRouter);
+  assert.match(blockedHtml, /<button class="secondary run-now" disabled title="It sorts Slack messages into other workflows and has no session of its own\.">Run now<\/button>/);
+});

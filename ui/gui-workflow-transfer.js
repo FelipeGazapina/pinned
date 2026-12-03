@@ -100,6 +100,18 @@ function wfTransferPreviewHtml(parsed, target) {
     if (target === "team") rows.push(["Bot settings", parts.length ? parts.join(" · ") : "Repeatable"]);
     else if (parts.length) rows.push(["Not imported", `${parts.join(" · ")} (only bots have this)`]);
   }
+  if (target === "team") {
+    const isLinearChange = (kind) => kind === "linear-status" || kind === "linear-assigned";
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    const edges = parsed.graph?.edges ?? [];
+    const hasLinearChangeJoin = nodes.some((n) => n.type === "join" && edges.some((e) => e.to === n.id && isLinearChange(byId.get(e.from)?.watch?.kind)));
+    const triggerKinds = triggers.length ? triggers.map((t) => t.watch.kind) : [parsed.trigger?.kind];
+    if (hasLinearChangeJoin) {
+      rows.push(["Notice", "A team bot can't join on Linear status or assignee triggers yet; trigger will switch to manual."]);
+    } else if (triggerKinds.some(isLinearChange)) {
+      rows.push(["Notice", "Linear status and assignee triggers are not active on team workspaces yet; trigger will switch to manual."]);
+    }
+  }
   return `<div class="wf-import-preview" role="status">${rows
     .map(([k, v]) => `<div class="wf-import-row"><span class="wf-import-k">${wfTransferEsc(k)}</span><span class="wf-import-v">${wfTransferEsc(v)}</span></div>`)
     .join("")}</div>`;

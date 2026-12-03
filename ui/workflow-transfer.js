@@ -690,6 +690,7 @@ export function toPersonalDraft(portable, { startingGraph } = {}) {
 }
 
 const TEAM_TRIGGERS = new Set(["manual", "linear-label", "slack-mention"]);
+const LINEAR_CHANGE_TRIGGERS = new Set(["linear-status", "linear-assigned"]);
 const LINEAR_NODE_TYPES = new Set(["trigger", "session", "talk"]);
 
 function extractSteps(promptText) {
@@ -738,6 +739,12 @@ export function toTeamWizardDraft(portable, { policy = { usd: 5, minutes: 30 }, 
   const triggerKind = clean.trigger.kind;
   const triggerAdjusted = triggerNodes.length > 1 || !TEAM_TRIGGERS.has(triggerKind);
   const trigger = triggerAdjusted ? "manual" : triggerKind;
+  const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+  const triggerKinds = triggerNodes.length ? triggerNodes.map((n) => n.watch?.kind) : [triggerKind];
+  const hasLinearChangeTrigger = triggerKinds.some((kind) => LINEAR_CHANGE_TRIGGERS.has(kind));
+  const hasLinearChangeJoin = graph.nodes.some(
+    (n) => n.type === "join" && graph.edges.some((e) => e.to === n.id && LINEAR_CHANGE_TRIGGERS.has(nodeById.get(e.from)?.watch?.kind)),
+  );
 
   const once = Boolean(clean.bot?.once);
   const factor = isOwner ? ceilingTimes : 1;
@@ -777,6 +784,8 @@ export function toTeamWizardDraft(portable, { policy = { usd: 5, minutes: 30 }, 
     steps,
     trigger,
     triggerAdjusted,
+    hasLinearChangeTrigger,
+    hasLinearChangeJoin,
     label: "",
     channel: "",
     once,

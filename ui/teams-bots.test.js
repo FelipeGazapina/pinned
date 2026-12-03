@@ -1200,6 +1200,46 @@ test("a bot page still draws the bot when its workflow and its runs fail to load
   assert.deepEqual(a.control("run-now"), { disabled: true }, "Run now is not offered while the runs are unknown");
 });
 
+test("the bot page shows a notice when a team bot workflow uses a Linear status/assignee trigger or join", async () => {
+  const joinedWf = {
+    id: "c1",
+    name: "Joined Linear",
+    trigger: { kind: "linear-status", from: "", to: "Ready", by: "anyone" },
+    graph: {
+      nodes: [
+        { id: "t1", name: "Status", position: [0, 0], type: "trigger", watch: { kind: "linear-status", from: "", to: "Ready", by: "anyone" } },
+        { id: "t2", name: "Assigned", position: [0, 150], type: "trigger", watch: { kind: "linear-assigned", to: { kind: "me" }, by: "anyone" } },
+        { id: "j1", name: "Join", position: [230, 75], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 },
+        { id: "s1", name: "Run", position: [460, 0], type: "session", prompt: "1. Check PR", repo: "github.com/acme/site" },
+      ],
+      edges: [
+        { from: "t1", port: "out", to: "j1" },
+        { from: "t2", port: "out", to: "j1" },
+        { from: "j1", port: "out", to: "s1" },
+      ],
+    },
+  };
+  let a = app({ answers: botAnswers({ bot_workflow: joinedWf }) });
+  await openBot(a);
+  assert.ok(text(a.page()).includes("A team bot can't join on Linear status or assignee triggers yet."), text(a.page()));
+
+  const singleWf = {
+    id: "c1",
+    name: "Status Bot",
+    trigger: { kind: "linear-assigned", to: { kind: "me" }, by: "anyone" },
+    graph: {
+      nodes: [
+        { id: "t1", name: "Assigned", position: [0, 0], type: "trigger", watch: { kind: "linear-assigned", to: { kind: "me" }, by: "anyone" } },
+        { id: "s1", name: "Run", position: [230, 0], type: "session", prompt: "1. Check PR", repo: "github.com/acme/site" },
+      ],
+      edges: [{ from: "t1", port: "out", to: "s1" }],
+    },
+  };
+  a = app({ answers: botAnswers({ bot_workflow: singleWf }) });
+  await openBot(a);
+  assert.ok(text(a.page()).includes("Linear status and assignee triggers are not active on team workspaces yet."), text(a.page()));
+});
+
 test("a member whose team list fails to load sees the load error and Try again, not a note about who can turn the bot on", async () => {
   const a = app({ team: MEMBER_TEAM, email: "bruno@acme.dev", answers: botAnswers({ bots: [bot({ on: false, on_by: null })], members: new Error("The hub did not answer.") }) });
   await openBot(a);

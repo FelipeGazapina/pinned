@@ -16,6 +16,7 @@ import {
   newNode,
   nextCaseId,
   nodeCapabilities,
+  orTargets,
   PICKER_TYPES,
   ports,
   remove,
@@ -86,6 +87,10 @@ test("append and connect", () => {
   graph = append(graph, "trigger-11", OUT, stop);
   assert.equal(graph.edges.length, 1);
   graph = connect(graph, "trigger-11", OUT, stop.id);
+  assert.equal(graph.edges.length, 1);
+  const stop2 = newNode("stop", graph);
+  graph = { ...graph, nodes: [...graph.nodes, stop2] };
+  graph = connect(graph, "trigger-11", OUT, stop2.id);
   assert.equal(graph.edges.length, 2);
   graph = disconnect(graph, graph.edges[1]);
   assert.equal(graph.edges.length, 1);
@@ -719,4 +724,54 @@ test("validate and nodeCapabilities compute union of capabilities through a join
   };
   assert.equal(validate(obsPlusSlack, () => true), null);
   assert.deepEqual(nodeCapabilities(obsPlusSlack, "r1"), { hasThread: true, hasIssue: false, lacksSubject: false });
+});
+
+test("addTrigger OR from a trigger feeding a Join wires to the Join's downstream target instead of the Join", () => {
+  resetIds(0);
+  let graph = startingGraph({ trigger: { kind: "linear-status", from: "", to: "Ready", scope: { team: "", project: "" }, by: "anyone" } });
+  const a = graph.nodes[0].id;
+  const session = graph.nodes[1].id;
+
+  const andRes = addTrigger(graph, { kind: "linear-label", label: "urgent" }, { mode: "and", withTriggerId: a });
+  graph = andRes.graph;
+  const joinId = andRes.joinId;
+
+  assert.deepEqual(orTargets(graph, a), [session]);
+
+  const orRes = addTrigger(graph, { kind: "slack-mention", channel: "incidents" }, { mode: "or", fromTriggerId: a });
+  graph = orRes.graph;
+  const c = orRes.triggerId;
+
+  assert.equal(orRes.joinId, null);
+  assert.ok(graph.edges.some((e) => e.from === c && e.port === OUT && e.to === session));
+  assert.equal(graph.edges.some((e) => e.from === c && e.to === joinId), false);
+  assert.equal(validate(graph, () => true), null);
+  assert.deepEqual(collisions(layout(graph)), []);
+
+  const multiOr = addTrigger(graph, { kind: "linear-label", label: "sev0" }, { mode: "or", connectTo: [session, session] });
+  assert.equal(multiOr.graph.edges.filter((e) => e.from === multiOr.triggerId && e.to === session).length, 1);
+});
+
+test("remove deduplicates bridged edges when deleting a Join whose trigger also feeds the step, and connect skips duplicates", () => {
+  const a = { id: "t1", name: "A", position: [0, 0], type: "trigger", watch: { kind: "linear-label", label: "bug" } };
+  const b = { id: "t2", name: "B", position: [0, ROW], type: "trigger", watch: { kind: "slack-mention", channel: "ops" } };
+  const join = { id: "j1", name: "Join", position: [COL, 0], type: "join", matchBy: { kind: "auto" }, windowMinutes: 60 };
+  const step = { id: "s1", name: "Run", position: [COL * 2, 0], type: "session", prompt: "" };
+  let graph = {
+    nodes: [a, b, join, step],
+    edges: [
+      { from: a.id, port: OUT, to: join.id },
+      { from: b.id, port: OUT, to: join.id },
+      { from: join.id, port: OUT, to: step.id },
+      { from: a.id, port: OUT, to: step.id },
+    ],
+  };
+
+  const reconnected = connect(graph, a.id, OUT, step.id);
+  assert.equal(reconnected.edges.filter((e) => e.from === a.id && e.to === step.id).length, 1);
+
+  const after = remove(graph, join.id);
+  assert.equal(after.edges.filter((e) => e.from === a.id && e.port === OUT && e.to === step.id).length, 1);
+  assert.equal(after.edges.filter((e) => e.from === b.id && e.port === OUT && e.to === step.id).length, 1);
+  assert.equal(after.edges.length, 2);
 });
