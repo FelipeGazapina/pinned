@@ -67,7 +67,7 @@ fn a_mirror_waiting_on_the_fires_leaves_the_store_and_the_hub_answering() {
     for _ in 0..2 {
         let (connectors, done) = (connectors.clone(), done.clone());
         hub.runtime.spawn(async move {
-            connectors.copy_parts();
+            let _ = connectors.copy_parts();
             let _ = done.send("copy_parts");
         });
     }

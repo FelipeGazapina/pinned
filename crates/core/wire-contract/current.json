@@ -8611,6 +8611,26 @@
                 "type": "string",
                 "default": ""
               },
+              "triggerSince": {
+                "description": "Per-trigger watermarks for multi-trigger graphs, keyed by trigger `NodeId`.",
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "pendingStarts": {
+                "description": "Durable outbox of matched multi-trigger events waiting to become runs in `runs.json`.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
+                }
+              },
+              "joinGen": {
+                "description": "Incremented whenever a Join or joined trigger changes so stale arrivals never match.",
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -9287,6 +9307,125 @@
               "review"
             ]
           },
+          "PendingStart": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "input": true,
+              "entry": {
+                "type": "string"
+              },
+              "issueSeed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FiledIssueSeed"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fire": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PendingFire"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "queuedAt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "subject",
+              "input",
+              "entry",
+              "queuedAt"
+            ]
+          },
+          "Subject": {
+            "description": "What a connector's session works on, which its callbacks into pinned report against.\nUntagged, so a stage message from a Linear session reads `\"issue\": \"<id>\"` as it always has.",
+            "anyOf": [
+              {
+                "title": "LinearIssue",
+                "description": "Linear's id for the issue, which `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "issue": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "issue"
+                ]
+              },
+              {
+                "title": "SlackThread",
+                "description": "The Slack thread `pinned slack reply` answers in, and whose filed issue `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "channel": {
+                    "type": "string"
+                  },
+                  "thread": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "channel",
+                  "thread"
+                ]
+              }
+            ]
+          },
+          "FiledIssueSeed": {
+            "description": "Linear issue identity extracted from a joined run whose primary subject is a Slack thread, so\ndownstream Linear steps can operate on the issue without re-filing it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "identifier": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "identifier",
+              "url"
+            ]
+          },
+          "PendingFire": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "issue",
+              "at"
+            ]
+          },
           "Fix": {
             "description": "How far a Slack connector's session goes with a bug it finds.",
             "oneOf": [
@@ -9464,7 +9603,7 @@
             ]
           },
           "Graph": {
-            "description": "Invariants, checked by `Graph::validate` at save:\n- exactly one node is a trigger, and no edge enters it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
+            "description": "Invariants, checked by `Graph::validate` at save:\n- at least one node is a trigger, and no edge enters any trigger;\n- every `join` node has at least two distinct eligible triggers wired into it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
             "type": "object",
             "properties": {
               "nodes": {
@@ -9537,6 +9676,20 @@
                 "required": [
                   "type",
                   "watch"
+                ]
+              },
+              {
+                "description": "Waits for every trigger wired into it to match before starting downstream steps.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "join"
+                  }
+                },
+                "$ref": "#/$defs/Join",
+                "required": [
+                  "type"
                 ]
               },
               {
@@ -10070,6 +10223,57 @@
                   "forks"
                 ]
               }
+            ]
+          },
+          "JoinMatch": {
+            "oneOf": [
+              {
+                "description": "All-Linear fan-in evaluates sibling Linear triggers against the issue's live snapshot;\nmixed with Linear correlates by issue identifier within `window_minutes`;\nmixed without Linear correlates any arrival per trigger within `window_minutes`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "auto"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Correlates any arrival per trigger within `window_minutes`, even when Linear is involved.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "any-in-window"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
+          "Join": {
+            "type": "object",
+            "properties": {
+              "matchBy": {
+                "$ref": "#/$defs/JoinMatch",
+                "default": {
+                  "kind": "auto"
+                }
+              },
+              "windowMinutes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 60
+              }
+            },
+            "required": [
+              "matchBy",
+              "windowMinutes"
             ]
           },
           "Question2": {
@@ -14463,41 +14667,6 @@
               "on_failure"
             ]
           },
-          "Subject": {
-            "description": "What a connector's session works on, which its callbacks into pinned report against.\nUntagged, so a stage message from a Linear session reads `\"issue\": \"<id>\"` as it always has.",
-            "anyOf": [
-              {
-                "title": "LinearIssue",
-                "description": "Linear's id for the issue, which `pinned stage` moves.",
-                "type": "object",
-                "properties": {
-                  "issue": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "issue"
-                ]
-              },
-              {
-                "title": "SlackThread",
-                "description": "The Slack thread `pinned slack reply` answers in, and whose filed issue `pinned stage` moves.",
-                "type": "object",
-                "properties": {
-                  "channel": {
-                    "type": "string"
-                  },
-                  "thread": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "channel",
-                  "thread"
-                ]
-              }
-            ]
-          },
           "CardAct": {
             "description": "What a person does to a card.\n\n`{\"act\":\"queue\"}`, `{\"act\":\"send_back\",\"request\":\"Handle an empty list\"}`",
             "oneOf": [
@@ -14934,6 +15103,24 @@
             "properties": {
               "since": {
                 "type": "string"
+              },
+              "trigger_since": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "trigger_watches": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "pending_starts": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
+                }
               },
               "handled": {
                 "type": "array",
@@ -23541,6 +23728,26 @@
                 "type": "string",
                 "default": ""
               },
+              "triggerSince": {
+                "description": "Per-trigger watermarks for multi-trigger graphs, keyed by trigger `NodeId`.",
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "pendingStarts": {
+                "description": "Durable outbox of matched multi-trigger events waiting to become runs in `runs.json`.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
+                }
+              },
+              "joinGen": {
+                "description": "Incremented whenever a Join or joined trigger changes so stale arrivals never match.",
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -24183,6 +24390,125 @@
               "review"
             ]
           },
+          "PendingStart": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "input": true,
+              "entry": {
+                "type": "string"
+              },
+              "issueSeed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FiledIssueSeed"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fire": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PendingFire"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "queuedAt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "subject",
+              "input",
+              "entry",
+              "queuedAt"
+            ]
+          },
+          "Subject": {
+            "description": "What a connector's session works on, which its callbacks into pinned report against.\nUntagged, so a stage message from a Linear session reads `\"issue\": \"<id>\"` as it always has.",
+            "anyOf": [
+              {
+                "title": "LinearIssue",
+                "description": "Linear's id for the issue, which `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "issue": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "issue"
+                ]
+              },
+              {
+                "title": "SlackThread",
+                "description": "The Slack thread `pinned slack reply` answers in, and whose filed issue `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "channel": {
+                    "type": "string"
+                  },
+                  "thread": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "channel",
+                  "thread"
+                ]
+              }
+            ]
+          },
+          "FiledIssueSeed": {
+            "description": "Linear issue identity extracted from a joined run whose primary subject is a Slack thread, so\ndownstream Linear steps can operate on the issue without re-filing it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "identifier": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "identifier",
+              "url"
+            ]
+          },
+          "PendingFire": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "issue",
+              "at"
+            ]
+          },
           "Fix": {
             "description": "How far a Slack connector's session goes with a bug it finds.",
             "oneOf": [
@@ -24357,7 +24683,7 @@
             ]
           },
           "Graph": {
-            "description": "Invariants, checked by `Graph::validate` at save:\n- exactly one node is a trigger, and no edge enters it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
+            "description": "Invariants, checked by `Graph::validate` at save:\n- at least one node is a trigger, and no edge enters any trigger;\n- every `join` node has at least two distinct eligible triggers wired into it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
             "type": "object",
             "properties": {
               "nodes": {
@@ -24429,6 +24755,20 @@
                 "required": [
                   "type",
                   "watch"
+                ]
+              },
+              {
+                "description": "Waits for every trigger wired into it to match before starting downstream steps.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "join"
+                  }
+                },
+                "$ref": "#/$defs/Join",
+                "required": [
+                  "type"
                 ]
               },
               {
@@ -24939,6 +25279,53 @@
                 ]
               }
             ]
+          },
+          "JoinMatch": {
+            "oneOf": [
+              {
+                "description": "All-Linear fan-in evaluates sibling Linear triggers against the issue's live snapshot;\nmixed with Linear correlates by issue identifier within `window_minutes`;\nmixed without Linear correlates any arrival per trigger within `window_minutes`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "auto"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Correlates any arrival per trigger within `window_minutes`, even when Linear is involved.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "any-in-window"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
+          "Join": {
+            "type": "object",
+            "properties": {
+              "matchBy": {
+                "$ref": "#/$defs/JoinMatch",
+                "default": {
+                  "kind": "auto"
+                }
+              },
+              "windowMinutes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 60
+              }
+            }
           },
           "Question2": {
             "type": "object",
@@ -29148,41 +29535,6 @@
               "on_failure"
             ]
           },
-          "Subject": {
-            "description": "What a connector's session works on, which its callbacks into pinned report against.\nUntagged, so a stage message from a Linear session reads `\"issue\": \"<id>\"` as it always has.",
-            "anyOf": [
-              {
-                "title": "LinearIssue",
-                "description": "Linear's id for the issue, which `pinned stage` moves.",
-                "type": "object",
-                "properties": {
-                  "issue": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "issue"
-                ]
-              },
-              {
-                "title": "SlackThread",
-                "description": "The Slack thread `pinned slack reply` answers in, and whose filed issue `pinned stage` moves.",
-                "type": "object",
-                "properties": {
-                  "channel": {
-                    "type": "string"
-                  },
-                  "thread": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "channel",
-                  "thread"
-                ]
-              }
-            ]
-          },
           "CardAct": {
             "description": "What a person does to a card.\n\n`{\"act\":\"queue\"}`, `{\"act\":\"send_back\",\"request\":\"Handle an empty list\"}`",
             "oneOf": [
@@ -29595,6 +29947,24 @@
             "properties": {
               "since": {
                 "type": "string"
+              },
+              "trigger_since": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "trigger_watches": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "pending_starts": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
+                }
               },
               "handled": {
                 "type": "array",
@@ -34519,6 +34889,26 @@
                 "type": "string",
                 "default": ""
               },
+              "triggerSince": {
+                "description": "Per-trigger watermarks for multi-trigger graphs, keyed by trigger `NodeId`.",
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "pendingStarts": {
+                "description": "Durable outbox of matched multi-trigger events waiting to become runs in `runs.json`.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
+                }
+              },
+              "joinGen": {
+                "description": "Incremented whenever a Join or joined trigger changes so stale arrivals never match.",
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -35195,6 +35585,90 @@
               "review"
             ]
           },
+          "PendingStart": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "input": true,
+              "entry": {
+                "type": "string"
+              },
+              "issueSeed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FiledIssueSeed"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fire": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PendingFire"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "queuedAt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "subject",
+              "input",
+              "entry",
+              "queuedAt"
+            ]
+          },
+          "FiledIssueSeed": {
+            "description": "Linear issue identity extracted from a joined run whose primary subject is a Slack thread, so\ndownstream Linear steps can operate on the issue without re-filing it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "identifier": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "identifier",
+              "url"
+            ]
+          },
+          "PendingFire": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "issue",
+              "at"
+            ]
+          },
           "Fix": {
             "description": "How far a Slack connector's session goes with a bug it finds.",
             "oneOf": [
@@ -35381,7 +35855,7 @@
             ]
           },
           "Graph": {
-            "description": "Invariants, checked by `Graph::validate` at save:\n- exactly one node is a trigger, and no edge enters it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
+            "description": "Invariants, checked by `Graph::validate` at save:\n- at least one node is a trigger, and no edge enters any trigger;\n- every `join` node has at least two distinct eligible triggers wired into it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
             "type": "object",
             "properties": {
               "nodes": {
@@ -35454,6 +35928,20 @@
                 "required": [
                   "type",
                   "watch"
+                ]
+              },
+              {
+                "description": "Waits for every trigger wired into it to match before starting downstream steps.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "join"
+                  }
+                },
+                "$ref": "#/$defs/Join",
+                "required": [
+                  "type"
                 ]
               },
               {
@@ -35987,6 +36475,57 @@
                   "forks"
                 ]
               }
+            ]
+          },
+          "JoinMatch": {
+            "oneOf": [
+              {
+                "description": "All-Linear fan-in evaluates sibling Linear triggers against the issue's live snapshot;\nmixed with Linear correlates by issue identifier within `window_minutes`;\nmixed without Linear correlates any arrival per trigger within `window_minutes`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "auto"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Correlates any arrival per trigger within `window_minutes`, even when Linear is involved.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "any-in-window"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
+          "Join": {
+            "type": "object",
+            "properties": {
+              "matchBy": {
+                "$ref": "#/$defs/JoinMatch",
+                "default": {
+                  "kind": "auto"
+                }
+              },
+              "windowMinutes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 60
+              }
+            },
+            "required": [
+              "matchBy",
+              "windowMinutes"
             ]
           },
           "Question2": {
@@ -41532,6 +42071,24 @@
               "since": {
                 "type": "string"
               },
+              "trigger_since": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "trigger_watches": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "pending_starts": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
+                }
+              },
               "handled": {
                 "type": "array",
                 "uniqueItems": true,
@@ -46301,6 +46858,26 @@
                 "type": "string",
                 "default": ""
               },
+              "triggerSince": {
+                "description": "Per-trigger watermarks for multi-trigger graphs, keyed by trigger `NodeId`.",
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "pendingStarts": {
+                "description": "Durable outbox of matched multi-trigger events waiting to become runs in `runs.json`.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
+                }
+              },
+              "joinGen": {
+                "description": "Incremented whenever a Join or joined trigger changes so stale arrivals never match.",
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -46943,6 +47520,90 @@
               "review"
             ]
           },
+          "PendingStart": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "input": true,
+              "entry": {
+                "type": "string"
+              },
+              "issueSeed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FiledIssueSeed"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fire": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PendingFire"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "queuedAt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "subject",
+              "input",
+              "entry",
+              "queuedAt"
+            ]
+          },
+          "FiledIssueSeed": {
+            "description": "Linear issue identity extracted from a joined run whose primary subject is a Slack thread, so\ndownstream Linear steps can operate on the issue without re-filing it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "identifier": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "identifier",
+              "url"
+            ]
+          },
+          "PendingFire": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "issue",
+              "at"
+            ]
+          },
           "Fix": {
             "description": "How far a Slack connector's session goes with a bug it finds.",
             "oneOf": [
@@ -47126,7 +47787,7 @@
             ]
           },
           "Graph": {
-            "description": "Invariants, checked by `Graph::validate` at save:\n- exactly one node is a trigger, and no edge enters it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
+            "description": "Invariants, checked by `Graph::validate` at save:\n- at least one node is a trigger, and no edge enters any trigger;\n- every `join` node has at least two distinct eligible triggers wired into it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
             "type": "object",
             "properties": {
               "nodes": {
@@ -47198,6 +47859,20 @@
                 "required": [
                   "type",
                   "watch"
+                ]
+              },
+              {
+                "description": "Waits for every trigger wired into it to match before starting downstream steps.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "join"
+                  }
+                },
+                "$ref": "#/$defs/Join",
+                "required": [
+                  "type"
                 ]
               },
               {
@@ -47708,6 +48383,53 @@
                 ]
               }
             ]
+          },
+          "JoinMatch": {
+            "oneOf": [
+              {
+                "description": "All-Linear fan-in evaluates sibling Linear triggers against the issue's live snapshot;\nmixed with Linear correlates by issue identifier within `window_minutes`;\nmixed without Linear correlates any arrival per trigger within `window_minutes`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "auto"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Correlates any arrival per trigger within `window_minutes`, even when Linear is involved.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "any-in-window"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
+          "Join": {
+            "type": "object",
+            "properties": {
+              "matchBy": {
+                "$ref": "#/$defs/JoinMatch",
+                "default": {
+                  "kind": "auto"
+                }
+              },
+              "windowMinutes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 60
+              }
+            }
           },
           "Question2": {
             "type": "object",
@@ -53033,6 +53755,24 @@
               "since": {
                 "type": "string"
               },
+              "trigger_since": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "trigger_watches": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "pending_starts": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
+                }
+              },
               "handled": {
                 "type": "array",
                 "uniqueItems": true,
@@ -55067,6 +55807,26 @@
             "type": "string",
             "default": ""
           },
+          "triggerSince": {
+            "description": "Per-trigger watermarks for multi-trigger graphs, keyed by trigger `NodeId`.",
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "pendingStarts": {
+            "description": "Durable outbox of matched multi-trigger events waiting to become runs in `runs.json`.",
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/PendingStart"
+            }
+          },
+          "joinGen": {
+            "description": "Incremented whenever a Join or joined trigger changes so stale arrivals never match.",
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
           "handled": {
             "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
             "type": "array",
@@ -55743,6 +56503,125 @@
               "review"
             ]
           },
+          "PendingStart": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "input": true,
+              "entry": {
+                "type": "string"
+              },
+              "issueSeed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FiledIssueSeed"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fire": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PendingFire"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "queuedAt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "subject",
+              "input",
+              "entry",
+              "queuedAt"
+            ]
+          },
+          "Subject": {
+            "description": "What a connector's session works on, which its callbacks into pinned report against.\nUntagged, so a stage message from a Linear session reads `\"issue\": \"<id>\"` as it always has.",
+            "anyOf": [
+              {
+                "title": "LinearIssue",
+                "description": "Linear's id for the issue, which `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "issue": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "issue"
+                ]
+              },
+              {
+                "title": "SlackThread",
+                "description": "The Slack thread `pinned slack reply` answers in, and whose filed issue `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "channel": {
+                    "type": "string"
+                  },
+                  "thread": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "channel",
+                  "thread"
+                ]
+              }
+            ]
+          },
+          "FiledIssueSeed": {
+            "description": "Linear issue identity extracted from a joined run whose primary subject is a Slack thread, so\ndownstream Linear steps can operate on the issue without re-filing it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "identifier": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "identifier",
+              "url"
+            ]
+          },
+          "PendingFire": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "issue",
+              "at"
+            ]
+          },
           "Fix": {
             "description": "How far a Slack connector's session goes with a bug it finds.",
             "oneOf": [
@@ -55929,7 +56808,7 @@
             ]
           },
           "Graph": {
-            "description": "Invariants, checked by `Graph::validate` at save:\n- exactly one node is a trigger, and no edge enters it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
+            "description": "Invariants, checked by `Graph::validate` at save:\n- at least one node is a trigger, and no edge enters any trigger;\n- every `join` node has at least two distinct eligible triggers wired into it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
             "type": "object",
             "properties": {
               "nodes": {
@@ -56002,6 +56881,20 @@
                 "required": [
                   "type",
                   "watch"
+                ]
+              },
+              {
+                "description": "Waits for every trigger wired into it to match before starting downstream steps.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "join"
+                  }
+                },
+                "$ref": "#/$defs/Join",
+                "required": [
+                  "type"
                 ]
               },
               {
@@ -56537,6 +57430,57 @@
               }
             ]
           },
+          "JoinMatch": {
+            "oneOf": [
+              {
+                "description": "All-Linear fan-in evaluates sibling Linear triggers against the issue's live snapshot;\nmixed with Linear correlates by issue identifier within `window_minutes`;\nmixed without Linear correlates any arrival per trigger within `window_minutes`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "auto"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Correlates any arrival per trigger within `window_minutes`, even when Linear is involved.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "any-in-window"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
+          "Join": {
+            "type": "object",
+            "properties": {
+              "matchBy": {
+                "$ref": "#/$defs/JoinMatch",
+                "default": {
+                  "kind": "auto"
+                }
+              },
+              "windowMinutes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 60
+              }
+            },
+            "required": [
+              "matchBy",
+              "windowMinutes"
+            ]
+          },
           "Question2": {
             "type": "object",
             "properties": {
@@ -56902,6 +57846,26 @@
             "description": "Only issues created after this instant (RFC 3339) trigger, so saving a connector\ndoesn't start sessions for the backlog. Slack connectors move it forward on every check.",
             "type": "string",
             "default": ""
+          },
+          "triggerSince": {
+            "description": "Per-trigger watermarks for multi-trigger graphs, keyed by trigger `NodeId`.",
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "pendingStarts": {
+            "description": "Durable outbox of matched multi-trigger events waiting to become runs in `runs.json`.",
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/PendingStart"
+            }
+          },
+          "joinGen": {
+            "description": "Incremented whenever a Join or joined trigger changes so stale arrivals never match.",
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
           },
           "handled": {
             "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
@@ -57545,6 +58509,125 @@
               "review"
             ]
           },
+          "PendingStart": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "input": true,
+              "entry": {
+                "type": "string"
+              },
+              "issueSeed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FiledIssueSeed"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fire": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PendingFire"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "queuedAt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "subject",
+              "input",
+              "entry",
+              "queuedAt"
+            ]
+          },
+          "Subject": {
+            "description": "What a connector's session works on, which its callbacks into pinned report against.\nUntagged, so a stage message from a Linear session reads `\"issue\": \"<id>\"` as it always has.",
+            "anyOf": [
+              {
+                "title": "LinearIssue",
+                "description": "Linear's id for the issue, which `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "issue": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "issue"
+                ]
+              },
+              {
+                "title": "SlackThread",
+                "description": "The Slack thread `pinned slack reply` answers in, and whose filed issue `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "channel": {
+                    "type": "string"
+                  },
+                  "thread": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "channel",
+                  "thread"
+                ]
+              }
+            ]
+          },
+          "FiledIssueSeed": {
+            "description": "Linear issue identity extracted from a joined run whose primary subject is a Slack thread, so\ndownstream Linear steps can operate on the issue without re-filing it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "identifier": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "identifier",
+              "url"
+            ]
+          },
+          "PendingFire": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "issue",
+              "at"
+            ]
+          },
           "Fix": {
             "description": "How far a Slack connector's session goes with a bug it finds.",
             "oneOf": [
@@ -57728,7 +58811,7 @@
             ]
           },
           "Graph": {
-            "description": "Invariants, checked by `Graph::validate` at save:\n- exactly one node is a trigger, and no edge enters it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
+            "description": "Invariants, checked by `Graph::validate` at save:\n- at least one node is a trigger, and no edge enters any trigger;\n- every `join` node has at least two distinct eligible triggers wired into it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
             "type": "object",
             "properties": {
               "nodes": {
@@ -57800,6 +58883,20 @@
                 "required": [
                   "type",
                   "watch"
+                ]
+              },
+              {
+                "description": "Waits for every trigger wired into it to match before starting downstream steps.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "join"
+                  }
+                },
+                "$ref": "#/$defs/Join",
+                "required": [
+                  "type"
                 ]
               },
               {
@@ -58310,6 +59407,53 @@
                 ]
               }
             ]
+          },
+          "JoinMatch": {
+            "oneOf": [
+              {
+                "description": "All-Linear fan-in evaluates sibling Linear triggers against the issue's live snapshot;\nmixed with Linear correlates by issue identifier within `window_minutes`;\nmixed without Linear correlates any arrival per trigger within `window_minutes`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "auto"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Correlates any arrival per trigger within `window_minutes`, even when Linear is involved.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "any-in-window"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
+          "Join": {
+            "type": "object",
+            "properties": {
+              "matchBy": {
+                "$ref": "#/$defs/JoinMatch",
+                "default": {
+                  "kind": "auto"
+                }
+              },
+              "windowMinutes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 60
+              }
+            }
           },
           "Question2": {
             "type": "object",
@@ -65777,6 +66921,26 @@
                 "type": "string",
                 "default": ""
               },
+              "triggerSince": {
+                "description": "Per-trigger watermarks for multi-trigger graphs, keyed by trigger `NodeId`.",
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "pendingStarts": {
+                "description": "Durable outbox of matched multi-trigger events waiting to become runs in `runs.json`.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
+                }
+              },
+              "joinGen": {
+                "description": "Incremented whenever a Join or joined trigger changes so stale arrivals never match.",
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -66453,6 +67617,125 @@
               "review"
             ]
           },
+          "PendingStart": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "input": true,
+              "entry": {
+                "type": "string"
+              },
+              "issueSeed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FiledIssueSeed"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fire": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PendingFire"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "queuedAt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "subject",
+              "input",
+              "entry",
+              "queuedAt"
+            ]
+          },
+          "Subject": {
+            "description": "What a connector's session works on, which its callbacks into pinned report against.\nUntagged, so a stage message from a Linear session reads `\"issue\": \"<id>\"` as it always has.",
+            "anyOf": [
+              {
+                "title": "LinearIssue",
+                "description": "Linear's id for the issue, which `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "issue": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "issue"
+                ]
+              },
+              {
+                "title": "SlackThread",
+                "description": "The Slack thread `pinned slack reply` answers in, and whose filed issue `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "channel": {
+                    "type": "string"
+                  },
+                  "thread": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "channel",
+                  "thread"
+                ]
+              }
+            ]
+          },
+          "FiledIssueSeed": {
+            "description": "Linear issue identity extracted from a joined run whose primary subject is a Slack thread, so\ndownstream Linear steps can operate on the issue without re-filing it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "identifier": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "identifier",
+              "url"
+            ]
+          },
+          "PendingFire": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "issue",
+              "at"
+            ]
+          },
           "Fix": {
             "description": "How far a Slack connector's session goes with a bug it finds.",
             "oneOf": [
@@ -66639,7 +67922,7 @@
             ]
           },
           "Graph": {
-            "description": "Invariants, checked by `Graph::validate` at save:\n- exactly one node is a trigger, and no edge enters it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
+            "description": "Invariants, checked by `Graph::validate` at save:\n- at least one node is a trigger, and no edge enters any trigger;\n- every `join` node has at least two distinct eligible triggers wired into it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
             "type": "object",
             "properties": {
               "nodes": {
@@ -66712,6 +67995,20 @@
                 "required": [
                   "type",
                   "watch"
+                ]
+              },
+              {
+                "description": "Waits for every trigger wired into it to match before starting downstream steps.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "join"
+                  }
+                },
+                "$ref": "#/$defs/Join",
+                "required": [
+                  "type"
                 ]
               },
               {
@@ -67247,6 +68544,57 @@
               }
             ]
           },
+          "JoinMatch": {
+            "oneOf": [
+              {
+                "description": "All-Linear fan-in evaluates sibling Linear triggers against the issue's live snapshot;\nmixed with Linear correlates by issue identifier within `window_minutes`;\nmixed without Linear correlates any arrival per trigger within `window_minutes`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "auto"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Correlates any arrival per trigger within `window_minutes`, even when Linear is involved.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "any-in-window"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
+          "Join": {
+            "type": "object",
+            "properties": {
+              "matchBy": {
+                "$ref": "#/$defs/JoinMatch",
+                "default": {
+                  "kind": "auto"
+                }
+              },
+              "windowMinutes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 60
+              }
+            },
+            "required": [
+              "matchBy",
+              "windowMinutes"
+            ]
+          },
           "Question2": {
             "type": "object",
             "properties": {
@@ -67692,41 +69040,6 @@
               "id",
               "connector",
               "subject"
-            ]
-          },
-          "Subject": {
-            "description": "What a connector's session works on, which its callbacks into pinned report against.\nUntagged, so a stage message from a Linear session reads `\"issue\": \"<id>\"` as it always has.",
-            "anyOf": [
-              {
-                "title": "LinearIssue",
-                "description": "Linear's id for the issue, which `pinned stage` moves.",
-                "type": "object",
-                "properties": {
-                  "issue": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "issue"
-                ]
-              },
-              {
-                "title": "SlackThread",
-                "description": "The Slack thread `pinned slack reply` answers in, and whose filed issue `pinned stage` moves.",
-                "type": "object",
-                "properties": {
-                  "channel": {
-                    "type": "string"
-                  },
-                  "thread": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "channel",
-                  "thread"
-                ]
-              }
             ]
           },
           "ConvexConnection": {
@@ -68762,6 +70075,26 @@
                 "type": "string",
                 "default": ""
               },
+              "triggerSince": {
+                "description": "Per-trigger watermarks for multi-trigger graphs, keyed by trigger `NodeId`.",
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "pendingStarts": {
+                "description": "Durable outbox of matched multi-trigger events waiting to become runs in `runs.json`.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
+                }
+              },
+              "joinGen": {
+                "description": "Incremented whenever a Join or joined trigger changes so stale arrivals never match.",
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -69404,6 +70737,125 @@
               "review"
             ]
           },
+          "PendingStart": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "input": true,
+              "entry": {
+                "type": "string"
+              },
+              "issueSeed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FiledIssueSeed"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fire": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PendingFire"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "queuedAt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "subject",
+              "input",
+              "entry",
+              "queuedAt"
+            ]
+          },
+          "Subject": {
+            "description": "What a connector's session works on, which its callbacks into pinned report against.\nUntagged, so a stage message from a Linear session reads `\"issue\": \"<id>\"` as it always has.",
+            "anyOf": [
+              {
+                "title": "LinearIssue",
+                "description": "Linear's id for the issue, which `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "issue": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "issue"
+                ]
+              },
+              {
+                "title": "SlackThread",
+                "description": "The Slack thread `pinned slack reply` answers in, and whose filed issue `pinned stage` moves.",
+                "type": "object",
+                "properties": {
+                  "channel": {
+                    "type": "string"
+                  },
+                  "thread": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "channel",
+                  "thread"
+                ]
+              }
+            ]
+          },
+          "FiledIssueSeed": {
+            "description": "Linear issue identity extracted from a joined run whose primary subject is a Slack thread, so\ndownstream Linear steps can operate on the issue without re-filing it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "identifier": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "identifier",
+              "url"
+            ]
+          },
+          "PendingFire": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "issue",
+              "at"
+            ]
+          },
           "Fix": {
             "description": "How far a Slack connector's session goes with a bug it finds.",
             "oneOf": [
@@ -69587,7 +71039,7 @@
             ]
           },
           "Graph": {
-            "description": "Invariants, checked by `Graph::validate` at save:\n- exactly one node is a trigger, and no edge enters it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
+            "description": "Invariants, checked by `Graph::validate` at save:\n- at least one node is a trigger, and no edge enters any trigger;\n- every `join` node has at least two distinct eligible triggers wired into it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
             "type": "object",
             "properties": {
               "nodes": {
@@ -69659,6 +71111,20 @@
                 "required": [
                   "type",
                   "watch"
+                ]
+              },
+              {
+                "description": "Waits for every trigger wired into it to match before starting downstream steps.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "join"
+                  }
+                },
+                "$ref": "#/$defs/Join",
+                "required": [
+                  "type"
                 ]
               },
               {
@@ -70170,6 +71636,53 @@
               }
             ]
           },
+          "JoinMatch": {
+            "oneOf": [
+              {
+                "description": "All-Linear fan-in evaluates sibling Linear triggers against the issue's live snapshot;\nmixed with Linear correlates by issue identifier within `window_minutes`;\nmixed without Linear correlates any arrival per trigger within `window_minutes`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "auto"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Correlates any arrival per trigger within `window_minutes`, even when Linear is involved.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "any-in-window"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
+          "Join": {
+            "type": "object",
+            "properties": {
+              "matchBy": {
+                "$ref": "#/$defs/JoinMatch",
+                "default": {
+                  "kind": "auto"
+                }
+              },
+              "windowMinutes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 60
+              }
+            }
+          },
           "Question2": {
             "type": "object",
             "properties": {
@@ -70592,41 +72105,6 @@
               "id",
               "connector",
               "subject"
-            ]
-          },
-          "Subject": {
-            "description": "What a connector's session works on, which its callbacks into pinned report against.\nUntagged, so a stage message from a Linear session reads `\"issue\": \"<id>\"` as it always has.",
-            "anyOf": [
-              {
-                "title": "LinearIssue",
-                "description": "Linear's id for the issue, which `pinned stage` moves.",
-                "type": "object",
-                "properties": {
-                  "issue": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "issue"
-                ]
-              },
-              {
-                "title": "SlackThread",
-                "description": "The Slack thread `pinned slack reply` answers in, and whose filed issue `pinned stage` moves.",
-                "type": "object",
-                "properties": {
-                  "channel": {
-                    "type": "string"
-                  },
-                  "thread": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "channel",
-                  "thread"
-                ]
-              }
             ]
           },
           "ConvexConnection": {
@@ -71702,13 +73180,38 @@
             "items": {
               "type": "string"
             }
+          },
+          "users": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/LinearUser"
+            },
+            "default": []
           }
         },
         "required": [
           "labels",
           "columns",
-          "teams"
-        ]
+          "teams",
+          "users"
+        ],
+        "$defs": {
+          "LinearUser": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "name"
+            ]
+          }
+        }
       },
       "accept": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -71732,13 +73235,37 @@
             "items": {
               "type": "string"
             }
+          },
+          "users": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/LinearUser"
+            },
+            "default": []
           }
         },
         "required": [
           "labels",
           "columns",
           "teams"
-        ]
+        ],
+        "$defs": {
+          "LinearUser": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "name"
+            ]
+          }
+        }
       }
     },
     "SyncChanges": {
@@ -79159,6 +80686,26 @@
                 "type": "string",
                 "default": ""
               },
+              "triggerSince": {
+                "description": "Per-trigger watermarks for multi-trigger graphs, keyed by trigger `NodeId`.",
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "pendingStarts": {
+                "description": "Durable outbox of matched multi-trigger events waiting to become runs in `runs.json`.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
+                }
+              },
+              "joinGen": {
+                "description": "Incremented whenever a Join or joined trigger changes so stale arrivals never match.",
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -79835,6 +81382,90 @@
               "review"
             ]
           },
+          "PendingStart": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "input": true,
+              "entry": {
+                "type": "string"
+              },
+              "issueSeed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FiledIssueSeed"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fire": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PendingFire"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "queuedAt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "subject",
+              "input",
+              "entry",
+              "queuedAt"
+            ]
+          },
+          "FiledIssueSeed": {
+            "description": "Linear issue identity extracted from a joined run whose primary subject is a Slack thread, so\ndownstream Linear steps can operate on the issue without re-filing it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "identifier": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "identifier",
+              "url"
+            ]
+          },
+          "PendingFire": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "issue",
+              "at"
+            ]
+          },
           "Fix": {
             "description": "How far a Slack connector's session goes with a bug it finds.",
             "oneOf": [
@@ -80021,7 +81652,7 @@
             ]
           },
           "Graph": {
-            "description": "Invariants, checked by `Graph::validate` at save:\n- exactly one node is a trigger, and no edge enters it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
+            "description": "Invariants, checked by `Graph::validate` at save:\n- at least one node is a trigger, and no edge enters any trigger;\n- every `join` node has at least two distinct eligible triggers wired into it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
             "type": "object",
             "properties": {
               "nodes": {
@@ -80094,6 +81725,20 @@
                 "required": [
                   "type",
                   "watch"
+                ]
+              },
+              {
+                "description": "Waits for every trigger wired into it to match before starting downstream steps.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "join"
+                  }
+                },
+                "$ref": "#/$defs/Join",
+                "required": [
+                  "type"
                 ]
               },
               {
@@ -80627,6 +82272,57 @@
                   "forks"
                 ]
               }
+            ]
+          },
+          "JoinMatch": {
+            "oneOf": [
+              {
+                "description": "All-Linear fan-in evaluates sibling Linear triggers against the issue's live snapshot;\nmixed with Linear correlates by issue identifier within `window_minutes`;\nmixed without Linear correlates any arrival per trigger within `window_minutes`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "auto"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Correlates any arrival per trigger within `window_minutes`, even when Linear is involved.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "any-in-window"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
+          "Join": {
+            "type": "object",
+            "properties": {
+              "matchBy": {
+                "$ref": "#/$defs/JoinMatch",
+                "default": {
+                  "kind": "auto"
+                }
+              },
+              "windowMinutes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 60
+              }
+            },
+            "required": [
+              "matchBy",
+              "windowMinutes"
             ]
           },
           "Question2": {
@@ -84711,6 +86407,26 @@
                 "type": "string",
                 "default": ""
               },
+              "triggerSince": {
+                "description": "Per-trigger watermarks for multi-trigger graphs, keyed by trigger `NodeId`.",
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "pendingStarts": {
+                "description": "Durable outbox of matched multi-trigger events waiting to become runs in `runs.json`.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/PendingStart"
+                }
+              },
+              "joinGen": {
+                "description": "Incremented whenever a Join or joined trigger changes so stale arrivals never match.",
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
               "handled": {
                 "description": "Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.",
                 "type": "array",
@@ -85353,6 +87069,90 @@
               "review"
             ]
           },
+          "PendingStart": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "input": true,
+              "entry": {
+                "type": "string"
+              },
+              "issueSeed": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FiledIssueSeed"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "fire": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/PendingFire"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "queuedAt": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "subject",
+              "input",
+              "entry",
+              "queuedAt"
+            ]
+          },
+          "FiledIssueSeed": {
+            "description": "Linear issue identity extracted from a joined run whose primary subject is a Slack thread, so\ndownstream Linear steps can operate on the issue without re-filing it.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "identifier": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "identifier",
+              "url"
+            ]
+          },
+          "PendingFire": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "issue": {
+                "type": "string"
+              },
+              "at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "issue",
+              "at"
+            ]
+          },
           "Fix": {
             "description": "How far a Slack connector's session goes with a bug it finds.",
             "oneOf": [
@@ -85536,7 +87336,7 @@
             ]
           },
           "Graph": {
-            "description": "Invariants, checked by `Graph::validate` at save:\n- exactly one node is a trigger, and no edge enters it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
+            "description": "Invariants, checked by `Graph::validate` at save:\n- at least one node is a trigger, and no edge enters any trigger;\n- every `join` node has at least two distinct eligible triggers wired into it;\n- every edge's `from` and `to` exist, and its `port` is one of `ports(from)`;\n- node ids are unique; names are labels, not keys;\n- `call` targets form no cycle across the connectors that hold graphs.",
             "type": "object",
             "properties": {
               "nodes": {
@@ -85608,6 +87408,20 @@
                 "required": [
                   "type",
                   "watch"
+                ]
+              },
+              {
+                "description": "Waits for every trigger wired into it to match before starting downstream steps.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "join"
+                  }
+                },
+                "$ref": "#/$defs/Join",
+                "required": [
+                  "type"
                 ]
               },
               {
@@ -86118,6 +87932,53 @@
                 ]
               }
             ]
+          },
+          "JoinMatch": {
+            "oneOf": [
+              {
+                "description": "All-Linear fan-in evaluates sibling Linear triggers against the issue's live snapshot;\nmixed with Linear correlates by issue identifier within `window_minutes`;\nmixed without Linear correlates any arrival per trigger within `window_minutes`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "auto"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Correlates any arrival per trigger within `window_minutes`, even when Linear is involved.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "any-in-window"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
+          "Join": {
+            "type": "object",
+            "properties": {
+              "matchBy": {
+                "$ref": "#/$defs/JoinMatch",
+                "default": {
+                  "kind": "auto"
+                }
+              },
+              "windowMinutes": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 60
+              }
+            }
           },
           "Question2": {
             "type": "object",

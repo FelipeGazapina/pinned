@@ -215,7 +215,7 @@ async fn admit(hub: &Hub, account: &Account, machine: &str, login: &str, boxed: 
 
 async fn snapshot(hub: &Hub, account: &Account) -> Result<Copy, String> {
     let connectors = hub.connectors(account).await?;
-    let (mut items, progress, fixed) = connectors.copy_parts();
+    let (mut items, progress, fixed) = connectors.copy_parts()?;
     if let Some(tastes) = hub.db.tastes(account.id).await? {
         items.extend(tastes.copy_items());
     }

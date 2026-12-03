@@ -230,7 +230,7 @@ const alerts = (apps) => {
   const graph = { nodes: [{ id: "trigger-1", name: "Trigger", position: [0, 0], type: "trigger", watch }, { id: "session-2", name: "Session", position: [1, 0], type: "session" }], edges: [{ from: "trigger-1", port: "out", to: "session-2" }] };
   return workflow("Alerts", { id: "w1", trigger, graph, repo: "", model: "", account: "", team: "", label: "", instructions: "", columns: { picked: "", coding: "", review: "" } });
 };
-const checkbox = (on) => `<label class="toggle"><input type="checkbox" data-bind="trigger.apps"${on ? " checked" : ""}> ${APPS_LABEL}</label>`;
+const checkbox = (on, path = "trigger.apps") => `<label class="toggle"><input type="checkbox" data-bind="${path}"${on ? " checked" : ""}> ${APPS_LABEL}</label>`;
 
 test("the message trigger offers the apps option, off unless the workflow has it on", () => {
   const { context } = load();
@@ -254,8 +254,8 @@ test("a workflow saved with the apps option on comes back with it on", async () 
   const draft = alerts();
   context.__setSettings({ linear: null, slack: SUPPORT, slack_bots: [SUPPORT], connectors: [draft], checked: null });
   context.__actions["edit-connector"]({ closest: () => ({ dataset: { index: "0" } }) });
-  assert.ok(byId("settings-page").innerHTML.includes(checkbox(false)), "the editor opens with it off");
-  fire("input", { dataset: { bind: "trigger.apps" }, type: "checkbox", checked: true });
+  assert.ok(byId("settings-page").innerHTML.includes(checkbox(false, "graph.nodes.0.watch.apps")), "the editor opens with it off");
+  fire("input", { dataset: { bind: "graph.nodes.0.watch.apps" }, type: "checkbox", checked: true });
   await context.__actions["save-connector"]();
   const sent = saved.at(-1);
   assert.equal(calls.at(-1).cmd, "save_connector");
@@ -263,7 +263,7 @@ test("a workflow saved with the apps option on comes back with it on", async () 
   assert.equal(sent.graph.nodes[0].watch.apps, true, "and so does the graph's trigger node");
   context.__setSettings({ linear: null, slack: SUPPORT, slack_bots: [SUPPORT], connectors: [sent], checked: null });
   context.__actions["edit-connector"]({ closest: () => ({ dataset: { index: "0" } }) });
-  assert.ok(byId("settings-page").innerHTML.includes(checkbox(true)), "reopened, it shows on");
+  assert.ok(byId("settings-page").innerHTML.includes(checkbox(true, "graph.nodes.0.watch.apps")), "reopened, it shows on");
 });
 
 test("a workflow saved with the apps option off stores no apps field, in its trigger or its graph", async () => {
@@ -278,8 +278,8 @@ test("a workflow saved with the apps option off stores no apps field, in its tri
   });
   context.__setSettings({ linear: null, slack: SUPPORT, slack_bots: [SUPPORT], connectors: [alerts()], checked: null });
   context.__actions["edit-connector"]({ closest: () => ({ dataset: { index: "0" } }) });
-  fire("input", { dataset: { bind: "trigger.apps" }, type: "checkbox", checked: true });
-  fire("input", { dataset: { bind: "trigger.apps" }, type: "checkbox", checked: false });
+  fire("input", { dataset: { bind: "graph.nodes.0.watch.apps" }, type: "checkbox", checked: true });
+  fire("input", { dataset: { bind: "graph.nodes.0.watch.apps" }, type: "checkbox", checked: false });
   await context.__actions["save-connector"]();
   const sent = saved.at(-1);
   assert.ok(!("apps" in sent.trigger), JSON.stringify(sent.trigger));

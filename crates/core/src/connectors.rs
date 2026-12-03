@@ -52,6 +52,8 @@ const _: () = assert!(ECHO_WINDOW.as_secs() < OWN_WRITES_KEPT.as_secs() && COOLD
 const LINEAR_KEY: &str = "linear-key";
 /// Where a node without hub keeps its claimed fires (`FileStorage::claim_fire`).
 const FIRES_FILE: &str = "fires.json";
+/// Where a node without hub keeps pending multi-trigger join arrivals (`FileStorage::record_join_arrival`).
+const JOINS_FILE: &str = "joins.json";
 const SLACK_KEY: &str = "slack-key";
 const SLACK_NOT_CONNECTED: &str = "Slack is not connected: connect it in pinned's Connectors settings";
 const BOT_GONE: &str = "the Slack bot this workflow uses is not connected: connect it again, or pick another bot in the workflow's settings";
@@ -287,18 +289,10 @@ impl Trigger {
             | Trigger::GithubPr { .. } => false,
         }
     }
-
-    /// The GitHub repository configured on this trigger, if it watches GitHub.
-    pub fn github_repo(&self) -> Option<&str> {
-        match self {
-            Trigger::GithubIssue { repo, .. } | Trigger::GithubPr { repo, .. } => Some(repo.as_str()),
-            _ => None,
-        }
-    }
 }
 
 /// A name with its accents and case dropped, so `Concluído`, `concluido` and `CONCLUÍDO` compare equal.
-fn fold(s: &str) -> String {
+pub(crate) fn fold(s: &str) -> String {
     s.trim().nfd().filter(|c| !is_combining_mark(*c)).collect::<String>().to_lowercase()
 }
 
@@ -335,6 +329,51 @@ pub fn matches(trigger: &Trigger, change: &linear::Change, viewer: Option<&str>)
         }
         _ => false,
     }
+}
+
+fn matches_watch(watch: &Watch, change: &linear::Change, viewer: Option<&str>) -> bool {
+    match watch {
+        Watch::LinearStatus { from, to, scope, by } => matches(
+            &Trigger::LinearStatus { from: from.clone(), to: to.clone(), scope: scope.clone(), by: by.clone() },
+            change,
+            viewer,
+        ),
+        Watch::LinearAssigned { to, scope, by } => matches(
+            &Trigger::LinearAssigned { to: to.clone(), scope: scope.clone(), by: by.clone() },
+            change,
+            viewer,
+        ),
+        _ => false,
+    }
+}
+
+fn watch_integration(watch: &Watch) -> &'static str {
+    match watch {
+        Watch::LinearLabel { .. } | Watch::LinearStatus { .. } | Watch::LinearAssigned { .. } => "Linear",
+        Watch::SlackMention { .. } | Watch::SlackMessage { .. } | Watch::Called => "Slack",
+        Watch::Manual | Watch::Schedule { .. } => "pinned",
+        Watch::Observability { source: ObservabilitySource::Posthog { .. } } => "PostHog",
+        Watch::GithubIssue { .. } | Watch::GithubPr { .. } => "GitHub",
+    }
+}
+
+fn advances_watch(watch: &Watch) -> bool {
+    matches!(
+        watch,
+        Watch::SlackMention { .. }
+            | Watch::SlackMessage { .. }
+            | Watch::LinearStatus { .. }
+            | Watch::LinearAssigned { .. }
+            | Watch::GithubIssue { .. }
+            | Watch::GithubPr {
+                on: github::PrEvent::Opened | github::PrEvent::ChangesRequested | github::PrEvent::Approved | github::PrEvent::Merged,
+                ..
+            }
+    )
+}
+
+fn is_change_watch(watch: &Watch) -> bool {
+    matches!(watch, Watch::LinearStatus { .. } | Watch::LinearAssigned { .. })
 }
 
 /// Refuses a schedule that runs once, and a cron or zone `schedule` can't read.
@@ -523,6 +562,15 @@ pub struct Connector {
     /// doesn't start sessions for the backlog. Slack connectors move it forward on every check.
     #[serde(default)]
     pub since: String,
+    /// Per-trigger watermarks for multi-trigger graphs, keyed by trigger `NodeId`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trigger_since: BTreeMap<String, String>,
+    /// Durable outbox of matched multi-trigger events waiting to become runs in `runs.json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_starts: Vec<PendingStart>,
+    /// Incremented whenever a Join or joined trigger changes so stale arrivals never match.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub join_gen: u64,
     /// Issues, or Slack threads as `<channel id>:<thread ts>`, that already started a session.
     #[serde(default)]
     pub handled: Vec<String>,
@@ -566,6 +614,54 @@ pub struct Connector {
     pub graph: Option<crate::graph::Graph>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingStart {
+    pub id: String,
+    pub subject: Subject,
+    pub input: serde_json::Value,
+    pub entry: crate::graph::NodeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_seed: Option<crate::trigger_join::FiledIssueSeed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fire: Option<PendingFire>,
+    pub queued_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingFire {
+    pub key: String,
+    pub issue: String,
+    pub at: String,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// Canonical sorted key of direct (non-Join) target node ids reached from a trigger `entry`.
+/// Returns `None` for `NodeKind::Join` entries, whose starts keep one key per event.
+fn direct_targets_key(graph: &Graph, entry: &crate::graph::NodeId) -> Option<String> {
+    let node = graph.node(entry)?;
+    if !matches!(node.kind, NodeKind::Trigger { .. }) {
+        return None;
+    }
+    let out = crate::graph::PortId(crate::graph::PortId::OUT.into());
+    let mut targets: Vec<&str> = graph
+        .next(entry, &out)
+        .into_iter()
+        .filter(|tid| graph.node(tid).is_some_and(|n| !matches!(n.kind, NodeKind::Join(_))))
+        .map(|tid| tid.0.as_str())
+        .collect();
+    if targets.is_empty() {
+        return None;
+    }
+    targets.sort_unstable();
+    targets.dedup();
+    Some(targets.join(","))
+}
+
 fn on() -> bool {
     true
 }
@@ -576,13 +672,61 @@ pub fn is_uuid(id: &str) -> bool {
     id.len() == 36 && id.char_indices().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == '-' } else { matches!(c, '0'..='9' | 'a'..='f') })
 }
 
+const MAX_SEEN_HANDLED: usize = 500;
+
+fn push_seen(handled: &mut Vec<String>, key: String, cap_prefix: Option<&str>) -> bool {
+    if handled.iter().any(|k| k == &key) {
+        return false;
+    }
+    handled.push(key);
+    if let Some(prefix) = cap_prefix {
+        let seen_count = handled.iter().filter(|k| k.starts_with(prefix)).count();
+        if seen_count > MAX_SEEN_HANDLED {
+            let mut drop_n = seen_count - MAX_SEEN_HANDLED;
+            handled.retain(|k| {
+                if drop_n > 0 && k.starts_with(prefix) {
+                    drop_n -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+    true
+}
+
 /// What an app reads. A connector that has no stored graph still sends the graph `migrate` builds,
 /// so a new app always sees one. The store keeps `None` until someone edits the graph.
 fn presented(mut connector: Connector) -> Connector {
     if connector.graph.is_none() {
         connector.graph = Some(migrate(&connector));
     }
+    connector.handled.retain(|k| !k.starts_with("seen:"));
+    connector.pending_starts.clear();
     connector
+}
+
+pub(super) fn join_signature(connector: &Connector) -> BTreeMap<String, (crate::graph::Join, Vec<(String, Watch)>)> {
+    let mut sig = BTreeMap::new();
+    let Some(graph) = &connector.graph else { return sig };
+    if !connector.is_multi_trigger() {
+        return sig;
+    }
+    for node in &graph.nodes {
+        let NodeKind::Join(join) = &node.kind else { continue };
+        let mut inputs: Vec<(String, Watch)> = graph
+            .join_inputs(&node.id)
+            .into_iter()
+            .filter_map(|n| match &n.kind {
+                NodeKind::Trigger { watch } => Some((n.id.0.clone(), watch.clone())),
+                _ => None,
+            })
+            .collect();
+        inputs.sort_by(|a, b| a.0.cmp(&b.0));
+        sig.insert(node.id.0.clone(), (join.clone(), inputs));
+    }
+    sig
 }
 
 fn refresh_legacy(connector: &mut Connector, graph: &Graph) {
@@ -634,10 +778,10 @@ fn run_graph(connector: &Connector) -> Graph {
 fn settle_graph(store: &Store, connector: &mut Connector, graph: Option<Graph>) {
     if let Some(graph) = graph {
         refresh_legacy(connector, &graph);
-        connector.graph = (graph != migrate(connector)).then_some(graph);
+        connector.graph = (graph.is_multi_trigger() || graph != migrate(connector)).then_some(graph);
     } else if let Some(existing) = store.connectors.iter().find(|existing| existing.id == connector.id && !connector.id.is_empty()) {
         if let Some(stored) = existing.graph.clone() {
-            if stored == migrate(existing) {
+            if !stored.is_multi_trigger() && stored == migrate(existing) {
                 connector.graph = None;
             } else {
                 refresh_legacy(connector, &stored);
@@ -988,6 +1132,79 @@ impl Connector {
         Some(github::clone_url(&self.repo)).filter(|r| !r.is_empty())
     }
 
+    /// Whether this connector's graph uses more than one trigger or any `Join` node.
+    pub fn is_multi_trigger(&self) -> bool {
+        self.graph.as_ref().is_some_and(Graph::is_multi_trigger)
+    }
+
+    fn enqueue_pending(&mut self, item: PendingStart) -> bool {
+        if self.pending_starts.iter().any(|p| p.id == item.id) {
+            return false;
+        }
+        let graph = run_graph(self);
+        if let Some(targets) = direct_targets_key(&graph, &item.entry) {
+            if self
+                .pending_starts
+                .iter()
+                .any(|p| p.subject == item.subject && direct_targets_key(&graph, &p.entry).as_deref() == Some(targets.as_str()))
+            {
+                return false;
+            }
+        }
+        self.pending_starts.push(item);
+        true
+    }
+
+    /// Every trigger this connector watches, as `(node_id, node_name, watch)`.
+    pub fn effective_triggers(&self) -> Vec<(crate::graph::NodeId, String, Watch)> {
+        if let Some(graph) = &self.graph {
+            graph
+                .nodes
+                .iter()
+                .filter_map(|node| match &node.kind {
+                    NodeKind::Trigger { watch } => Some((node.id.clone(), node.name.clone(), watch.clone())),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            vec![(crate::graph::NodeId("trigger".into()), "Trigger".into(), crate::graph::migrate::watch_of(&self.trigger))]
+        }
+    }
+
+    /// The watermark for `trigger_id`, falling back to `self.since`.
+    pub fn since_for(&self, trigger_id: &str) -> &str {
+        self.trigger_since
+            .get(trigger_id)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.since)
+    }
+
+    /// Updates `trigger_id`'s watermark: per-node in `trigger_since` for multi-trigger graphs, or
+    /// `self.since` for single-trigger workflows.
+    pub fn set_since_for(&mut self, trigger_id: &str, value: String) {
+        if self.is_multi_trigger() {
+            self.trigger_since.insert(trigger_id.to_owned(), value.clone());
+            if self.since.is_empty() {
+                self.since = value;
+            }
+        } else {
+            self.since = value;
+        }
+    }
+
+    fn advance_trigger(&mut self, trigger_id: &str, watch: &Watch, watermark: DateTime<Utc>, opening: bool) -> bool {
+        if !advances_watch(watch) || opening {
+            return false;
+        }
+        let behind = DateTime::parse_from_rfc3339(self.since_for(trigger_id)).map_or(true, |since| since < watermark);
+        if !behind {
+            return false;
+        }
+        self.set_since_for(trigger_id, watermark.to_rfc3339());
+        true
+    }
+
     fn advance(&mut self, watermark: DateTime<Utc>, opening: bool) -> bool {
         let watched = match self.trigger {
             // A change kind's check moves it (`Store::apply_changes`) only after its read and its
@@ -1052,7 +1269,9 @@ impl Connector {
             Subject::LinearIssue { issue } => issue.clone(),
             Subject::SlackThread { channel, thread } => thread_key(channel, thread),
         };
-        self.handled.retain(|k| *k != key);
+        let seen_suffix = format!(":{key}");
+        let unclaim_seen = is_github(subject);
+        self.handled.retain(|k| *k != key && !(unclaim_seen && k.starts_with("seen:") && k.ends_with(&seen_suffix)));
         self.followed.remove(&key);
     }
 
@@ -1095,7 +1314,7 @@ impl Columns {
     }
 }
 
-#[derive(Serialize, Deserialize, Default, schemars::JsonSchema)]
+#[derive(Serialize, Deserialize, Clone, Default, schemars::JsonSchema)]
 struct Store {
     linear: Option<linear::Account>,
     /// The default Slack bot as older apps and hubs read it: always `slack_bots[0]`, and None when
@@ -1238,7 +1457,12 @@ impl Store {
             }));
             to
         };
-        let mut reached: Vec<String> = self.connectors.iter().filter(|c| matches!(c.trigger, Trigger::SlackMessage { apps: true, .. })).map(|c| c.id.clone()).collect();
+        let mut reached: Vec<String> = self
+            .connectors
+            .iter()
+            .filter(|c| c.effective_triggers().iter().any(|(_, _, w)| matches!(w, Watch::SlackMessage { apps: true, .. })))
+            .map(|c| c.id.clone())
+            .collect();
         let mut at = 0;
         while let Some(id) = reached.get(at).cloned() {
             at += 1;
@@ -1283,6 +1507,20 @@ impl Store {
         let Trigger::Observability { source: ObservabilitySource::Posthog { project: named } } = &c.trigger else { return false };
         let reads = self.posthog_project(named).is_some_and(|a| a.project == project);
         let after = match (DateTime::parse_from_rfc3339(&issue.first_seen), DateTime::parse_from_rfc3339(&c.since)) {
+            (Ok(first_seen), Ok(since)) => first_seen > since,
+            _ => true,
+        };
+        reads && after
+    }
+
+    fn still_observes_trigger(&self, id: &str, trigger_id: &str, project: &str, issue: &posthog::Issue) -> bool {
+        let Some(c) = self.connectors.iter().find(|c| c.id == id && c.enabled) else { return false };
+        let found = c.effective_triggers().into_iter().find(|(tid, _, _)| tid.0 == trigger_id);
+        let Some((_, _, Watch::Observability { source: ObservabilitySource::Posthog { project: named } })) = found else {
+            return false;
+        };
+        let reads = self.posthog_project(&named).is_some_and(|a| a.project == project);
+        let after = match (DateTime::parse_from_rfc3339(&issue.first_seen), DateTime::parse_from_rfc3339(c.since_for(trigger_id))) {
             (Ok(first_seen), Ok(since)) => first_seen > since,
             _ => true,
         };
@@ -1415,7 +1653,7 @@ impl Store {
     fn workflows_on_bot(&self, id: &str) -> Vec<String> {
         self.connectors
             .iter()
-            .filter(|c| matches!(c.trigger, Trigger::SlackMention { .. } | Trigger::SlackMessage { .. }))
+            .filter(|c| c.effective_triggers().iter().any(|(_, _, w)| matches!(w, Watch::SlackMention { .. } | Watch::SlackMessage { .. })))
             .filter(|c| self.workflow_bot(c).ok().flatten().is_some_and(|b| b.id == id))
             .map(|c| c.name.clone())
             .collect()
@@ -1580,7 +1818,7 @@ impl Store {
                         pending_pr_guards.push((id.clone(), pr_key));
                     }
                     settled.needs_save = true;
-                    settled.starts.push(GraphStart { connector: id, subject, input, fire: None });
+                    settled.starts.push(GraphStart { connector: id, subject, input, fire: None, entry: None, issue_seed: None });
                 }
                 continue;
             }
@@ -1608,7 +1846,14 @@ impl Store {
                     if github_issue {
                         *github_starts.entry(id.clone()).or_default() += 1;
                     }
-                    settled.starts.push(GraphStart { connector: id, subject, input, fire: None });
+                    settled.starts.push(GraphStart {
+                        connector: id,
+                        subject,
+                        input,
+                        fire: None,
+                        entry: None,
+                        issue_seed: None,
+                    });
                 }
                 continue;
             }
@@ -1665,6 +1910,8 @@ impl Store {
                                     request: None,
                                 },
                                 fire: None,
+                                entry: None,
+                                issue_seed: None,
                             });
                         }
                         settled.pages.extend(self.page(&id, channel, thread, page, now, false));
@@ -1726,16 +1973,10 @@ impl Store {
         settled
     }
 
-    /// Moves the watermarks and the cursor a changes read covered, and adds its counts. Answers
-    /// what to put back when the store cannot save; None when the read covered nothing and no retry
-    /// expired, so nothing changed to save or put back.
-    fn apply_changes(&mut self, pass: &ChangePass) -> Option<ChangeUndo> {
-        let undo = ChangeUndo {
-            since: self.connectors.iter().filter(|c| pass.read.contains(&c.id)).map(|c| (c.id.clone(), c.since.clone())).collect(),
-            from: self.linear_changes_from.clone(),
-            counts: self.change_counts.clone(),
-            retries: self.change_retries.clone(),
-        };
+    /// Moves the watermarks and the cursor a changes read covered, and adds its counts. Returns
+    /// whether anything changed and needs to be saved.
+    fn apply_changes(&mut self, pass: &ChangePass) -> bool {
+        let prev_retries = self.change_retries.clone();
         // A retry past the floor is never fired, its workflow's or not (one turned off, deleted).
         // This runs on every check, one that read nothing too.
         if let Some(floor) = pass.floor {
@@ -1744,9 +1985,14 @@ impl Store {
                 !keys.is_empty()
             });
         }
-        if pass.read.is_empty() && pass.skipped.is_empty() && pass.claim_errors.is_empty() {
-            // Only the expired retries can have changed, and they are saved when one went.
-            return (self.change_retries != undo.retries).then_some(undo);
+        if pass.read.is_empty()
+            && pass.read_triggers.is_empty()
+            && pass.skipped.is_empty()
+            && pass.claim_errors.is_empty()
+            && pass.retried.is_empty()
+            && pass.deferred.is_empty()
+        {
+            return self.change_retries != prev_retries;
         }
         for c in self.connectors.iter_mut().filter(|c| pass.read.contains(&c.id)) {
             // What came before the floor was skipped: the next read starts there at the oldest.
@@ -1757,6 +2003,20 @@ impl Store {
             }
             if let Some(watermark) = pass.watermark {
                 c.advance(watermark, false);
+            }
+        }
+        for (wf_id, trig_id) in &pass.read_triggers {
+            if let Some(c) = self.connectors.iter_mut().find(|c| &c.id == wf_id) {
+                if let Some(floor) = pass.floor {
+                    if DateTime::parse_from_rfc3339(c.since_for(trig_id)).is_ok_and(|since| since < floor) {
+                        c.set_since_for(trig_id, floor.to_rfc3339());
+                    }
+                }
+                if let Some(watermark) = pass.watermark {
+                    if DateTime::parse_from_rfc3339(c.since_for(trig_id)).map_or(true, |since| since < watermark) {
+                        c.set_since_for(trig_id, watermark.to_rfc3339());
+                    }
+                }
             }
         }
         if let Some(from) = &pass.from {
@@ -1776,18 +2036,7 @@ impl Store {
         for (workflow, key, at) in &pass.deferred {
             self.change_retries.entry(workflow.clone()).or_default().insert(key.clone(), at.clone());
         }
-        Some(undo)
-    }
-
-    fn undo_changes(&mut self, undo: ChangeUndo) {
-        for (id, since) in undo.since {
-            if let Some(c) = self.connectors.iter_mut().find(|c| c.id == id) {
-                c.since = since;
-            }
-        }
-        self.linear_changes_from = undo.from;
-        self.change_counts = undo.counts;
-        self.change_retries = undo.retries;
+        true
     }
 
     /// The runs the won `fires` start: a graph run for a workflow drawn as a graph, else today's
@@ -1806,17 +2055,54 @@ impl Store {
                 let key = subject_key(&subject);
                 let taken = subject_taken(runs, &key) || starts.iter().any(|start| start.connector == c.id && subject_key(&start.subject) == key);
                 match found.trigger(now) {
-                    Some(input) if !taken => starts.push(GraphStart { connector: c.id.clone(), subject, input, fire: Some(fire.carried()) }),
+                    Some(input) if !taken => starts.push(GraphStart {
+                        connector: c.id.clone(),
+                        subject,
+                        input,
+                        fire: Some(fire.carried()),
+                        entry: None,
+                        issue_seed: None,
+                    }),
                     _ => unstarted.push(fire),
                 }
                 continue;
             }
             let change = &fire.change;
-            let issue = linear::Issue { id: change.issue_id.clone(), identifier: change.identifier.clone(), title: change.title.clone(), description: change.description.clone(), url: change.url.clone() };
+            let issue = linear::Issue {
+                id: change.issue_id.clone(),
+                identifier: change.identifier.clone(),
+                title: change.title.clone(),
+                description: change.description.clone(),
+                url: change.url.clone(),
+                history_id: Some(change.history_id.clone()),
+            };
             work.push((issue_run_for(c, &issue, Some(&issue_change(change)), exe, false), fire.carried()));
         }
         (starts, work, unstarted)
     }
+}
+
+enum StartOutcome {
+    Started,
+    AlreadyOpen,
+    PermanentRefusal(String),
+}
+
+fn watch_needs_viewer(watch: &Watch) -> bool {
+    match watch {
+        Watch::LinearStatus { by, .. } => *by != By::Anyone,
+        Watch::LinearAssigned { to, by, .. } => matches!(to, Assignee::Me) || *by != By::Anyone,
+        _ => false,
+    }
+}
+
+fn run_issue_id(run: &runner::Run) -> Option<String> {
+    run.context
+        .get("issue")
+        .and_then(|v| v.get("id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
 }
 
 /// A subject whose edited graph starts a run instead of today's session.
@@ -1826,6 +2112,11 @@ struct GraphStart {
     input: TriggerInput,
     /// The won fire that starts it, given back when it does not start.
     fire: Option<ChangeFire>,
+    /// The trigger or join node to enter; `None` enters the graph's first trigger.
+    entry: Option<crate::graph::NodeId>,
+    /// Linear issue identity seeded into `run.context["issue"]` and `connector.created` for a
+    /// Linear+Slack join.
+    issue_seed: Option<crate::trigger_join::FiledIssueSeed>,
 }
 
 /// Replies for a graph run's thread, typed into its session rather than today's delivery.
@@ -2037,7 +2328,16 @@ pub enum Event {
     /// A workflow without a graph: the session to open.
     Run(Run),
     /// A graph workflow's start.
-    Graph { connector: String, subject: Subject, input: TriggerInput, at: String },
+    Graph {
+        connector: String,
+        subject: Subject,
+        input: TriggerInput,
+        at: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry: Option<crate::graph::NodeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issue_seed: Option<crate::trigger_join::FiledIssueSeed>,
+    },
 }
 
 impl Event {
@@ -2182,6 +2482,11 @@ pub enum TriggerInput {
         last_seen: String,
         url: String,
     },
+    /// Several triggers joined together by a `NodeKind::Join` node.
+    Joined {
+        primary: Box<TriggerInput>,
+        triggers: Vec<JoinedTrigger>,
+    },
     /// A GitHub issue that started the run. Title, body, author and labels come from outside pinned.
     GithubIssue {
         repo: String,
@@ -2225,6 +2530,14 @@ pub enum TriggerInput {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         merged_at: Option<String>,
     },
+}
+
+/// One trigger arrival that participated in a `TriggerInput::Joined` run.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct JoinedTrigger {
+    pub node_id: String,
+    pub node_name: String,
+    pub input: TriggerInput,
 }
 
 /// What a Linear change trigger saw happen to its issue. Every name in it is written in Linear.
@@ -2619,7 +2932,20 @@ fn pr_guard_of_input(input: &TriggerInput) -> Option<String> {
             event: github::PrEvent::ChecksPassed | github::PrEvent::ChecksFailed | github::PrEvent::ChangesRequested,
             ..
         } => Some(pr_guard_key(repo, *number)),
+        TriggerInput::Joined { primary, triggers } => {
+            pr_guard_of_input(primary).or_else(|| triggers.iter().find_map(|t| pr_guard_of_input(&t.input)))
+        }
         _ => None,
+    }
+}
+
+fn input_has_checks_passed(input: &TriggerInput) -> bool {
+    match input {
+        TriggerInput::GithubPr { event: github::PrEvent::ChecksPassed, .. } => true,
+        TriggerInput::Joined { primary, triggers } => {
+            input_has_checks_passed(primary) || triggers.iter().any(|t| input_has_checks_passed(&t.input))
+        }
+        _ => false,
     }
 }
 
@@ -2687,12 +3013,67 @@ impl Fire {
     }
 }
 
+/// One trigger hit from a multi-trigger workflow, ready to route through direct OR edges and Join nodes.
+struct TriggerHit {
+    workflow_id: String,
+    trigger_id: crate::graph::NodeId,
+    trigger_name: String,
+    watch: Watch,
+    event_key: String,
+    subject: Subject,
+    input: TriggerInput,
+    history_id: Option<String>,
+    at: String,
+    is_linear_change: bool,
+    change_at: Option<DateTime<Utc>>,
+    change: Option<linear::Change>,
+    bot: String,
+    observed_check: Option<(String, posthog::Issue)>,
+}
+
+#[derive(Default)]
+struct RoutedHits {
+    pending: Vec<(String, PendingStart)>,
+    completed_joins: Vec<(String, crate::trigger_join::CompletedJoin)>,
+    /// `(workflow_id, key, optional per-trigger cap prefix)` for `c.handled`.
+    seen_to_mark: Vec<(String, String, Option<String>)>,
+    thread_bots: Vec<(String, String)>,
+    won_claims: Vec<(String, String)>,
+    failed_triggers: BTreeSet<(String, String)>,
+    deferred_triggers: BTreeSet<(String, String)>,
+    deferred_github_keys: Vec<(String, String)>,
+    consumed_github_keys: Vec<(String, String)>,
+    errors: Vec<String>,
+}
+
+struct ScanTriggerOutcome {
+    hits: Vec<TriggerHit>,
+    extra: Vec<Found>,
+    advance_from: Option<DateTime<Utc>>,
+    deferred: bool,
+    error: Option<String>,
+}
+
+/// One change-trigger node inside a multi-trigger workflow, polled together with single-trigger change workflows.
+struct MultiChangeBinding {
+    connector: Connector,
+    trigger_id: crate::graph::NodeId,
+    trigger_name: String,
+    watch: Watch,
+}
+
 /// What one check's read of the account's Linear changes did.
 #[derive(Default)]
 struct ChangePass {
     fires: Vec<Fire>,
-    /// The workflows the read covered; none when the read failed, so nothing moves.
+    /// Multi-trigger change hits matching their binding's watch, routed after scanning.
+    multi_hits: Vec<TriggerHit>,
+    /// Linear viewer id fetched during `read_changes`, reused by all-Linear joins.
+    viewer: Option<String>,
+    /// The single-trigger workflows the read covered; none when the read failed, so nothing moves.
     read: Vec<String>,
+    /// The multi-trigger `(workflow_id, trigger_id)` bindings the read covered.
+    read_triggers: Vec<(String, String)>,
     /// `now - CATCH_UP`: a change at or before it is skipped, and a `since` before it moves to it.
     floor: Option<DateTime<Utc>>,
     /// Where each covered workflow's `since` may move: `now - SLACK_OVERLAP`, or just before the
@@ -2710,14 +3091,6 @@ struct ChangePass {
     /// left here is not counted as not started, not even when its next start fails.
     deferred: Vec<(String, String, String)>,
     errors: Vec<String>,
-}
-
-/// What `Store::apply_changes` changed, to put back when the store cannot save.
-struct ChangeUndo {
-    since: Vec<(String, String)>,
-    from: Option<String>,
-    counts: BTreeMap<String, ChangeCounts>,
-    retries: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 fn stamp(at: DateTime<Utc>) -> String {
@@ -2799,6 +3172,8 @@ pub struct Suggestions {
     labels: Vec<String>,
     columns: Vec<String>,
     teams: Vec<String>,
+    #[serde(default)]
+    pub users: Vec<linear::LinearUser>,
 }
 
 pub trait Storage: Send + Sync {
@@ -2844,6 +3219,39 @@ pub trait Storage: Send + Sync {
     fn save_lines(&self, _bytes: &[u8]) -> Result<(), String> {
         Ok(())
     }
+    /// Records `arrival` for `(workflow, join_node, correlation_key, arrival.trigger_node)` with
+    /// expiry `now + window_secs`, pruning expired rows for that join key. When every trigger id
+    /// in `expected_triggers` has a live arrival for that key, atomically claims the join's fire
+    /// key under `claimer`, persists a durable `CompletedJoin` record, deletes the consumed
+    /// arrivals, and returns `Ok(Some(completed))`; otherwise returns `Ok(None)`.
+    #[allow(clippy::too_many_arguments)]
+    fn record_join_arrival(
+        &self,
+        _workflow: &str,
+        _join_node: &str,
+        _correlation_key: &str,
+        _expected_triggers: &[String],
+        _arrival: &crate::trigger_join::JoinArrival,
+        _window_secs: u64,
+        _claimer: &str,
+    ) -> Result<Option<crate::trigger_join::CompletedJoin>, String> {
+        Ok(None)
+    }
+
+    /// Reads unacknowledged completed cross-source joins for `workflow`.
+    fn list_completed_joins(&self, _workflow: &str) -> Result<Vec<crate::trigger_join::CompletedJoin>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Deletes one completed cross-source join after it has been saved into `Connector.pending_starts`.
+    fn ack_completed_join(&self, _workflow: &str, _fire_key: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Removes all pending join arrivals and unacknowledged completed joins for `workflow`.
+    fn clear_join_arrivals(&self, _workflow: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub struct FileStorage {
@@ -2852,6 +3260,8 @@ pub struct FileStorage {
     /// first claim. No other process reads the folder's store, but a restart does: a check reads
     /// changes again from its saved watermark, which overlaps the last check.
     fired: Mutex<Option<Vec<FileFire>>>,
+    /// Pending and unacknowledged completed multi-trigger joins kept in `joins.json`.
+    joins: Mutex<Option<FileJoins>>,
 }
 
 /// One claimed fire in `fires.json`, with the unix seconds it was claimed at.
@@ -2863,9 +3273,87 @@ struct FileFire {
     at: i64,
 }
 
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct FileJoins {
+    #[serde(default)]
+    arrivals: Vec<FileJoinArrival>,
+    #[serde(default)]
+    completed: Vec<FileCompletedJoin>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct FileCompletedJoin {
+    workflow: String,
+    join: crate::trigger_join::CompletedJoin,
+    at: i64,
+}
+
+fn load_file_joins(dir: &Path) -> FileJoins {
+    let Ok(bytes) = std::fs::read(dir.join(JOINS_FILE)) else { return FileJoins::default() };
+    serde_json::from_slice::<FileJoins>(&bytes).unwrap_or_else(|_| {
+        let arrivals = serde_json::from_slice::<Vec<FileJoinArrival>>(&bytes).unwrap_or_default();
+        FileJoins { arrivals, completed: Vec::new() }
+    })
+}
+
+/// One pending join arrival in `joins.json`, with the unix seconds it expires at.
+#[derive(Serialize, Deserialize, Clone)]
+struct FileJoinArrival {
+    workflow: String,
+    join_node: String,
+    correlation_key: String,
+    trigger_node: String,
+    arrival: crate::trigger_join::JoinArrival,
+    expires_at: i64,
+}
+
+fn record_join_in_vec(
+    entries: &mut Vec<FileJoinArrival>,
+    workflow: &str,
+    join_node: &str,
+    correlation_key: &str,
+    expected_triggers: &[String],
+    arrival: &crate::trigger_join::JoinArrival,
+    window_secs: u64,
+    now: i64,
+) -> Option<Vec<crate::trigger_join::JoinArrival>> {
+    if expected_triggers.is_empty() {
+        return None;
+    }
+    entries.retain(|e| e.expires_at > now);
+    entries.retain(|e| {
+        !(e.workflow == workflow
+            && e.join_node == join_node
+            && e.correlation_key == correlation_key
+            && e.trigger_node == arrival.trigger_node)
+    });
+    let expires_at = now.saturating_add(i64::try_from(window_secs).unwrap_or(i64::MAX));
+    entries.push(FileJoinArrival {
+        workflow: workflow.to_owned(),
+        join_node: join_node.to_owned(),
+        correlation_key: correlation_key.to_owned(),
+        trigger_node: arrival.trigger_node.clone(),
+        arrival: arrival.clone(),
+        expires_at,
+    });
+    let mut ordered = Vec::with_capacity(expected_triggers.len());
+    for trigger_id in expected_triggers {
+        let found = entries.iter().find(|e| {
+            e.workflow == workflow
+                && e.join_node == join_node
+                && e.correlation_key == correlation_key
+                && e.trigger_node == *trigger_id
+                && e.expires_at > now
+        })?;
+        ordered.push(found.arrival.clone());
+    }
+    entries.retain(|e| !(e.workflow == workflow && e.join_node == join_node && e.correlation_key == correlation_key));
+    Some(ordered)
+}
+
 impl FileStorage {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, fired: Mutex::default() }
+        Self { dir, fired: Mutex::default(), joins: Mutex::default() }
     }
 }
 
@@ -2976,6 +3464,118 @@ impl Storage for FileStorage {
         replace_file(&self.dir, FIRES_FILE, &serde_json::to_vec(&stored).map_err(|e| e.to_string())?)?;
         *self.fired.lock().unwrap() = Some(stored);
         Ok(())
+    }
+
+    fn record_join_arrival(
+        &self,
+        workflow: &str,
+        join_node: &str,
+        correlation_key: &str,
+        expected_triggers: &[String],
+        arrival: &crate::trigger_join::JoinArrival,
+        window_secs: u64,
+        claimer: &str,
+    ) -> Result<Option<crate::trigger_join::CompletedJoin>, String> {
+        let mut guard = self.joins.lock().unwrap();
+        let state = guard.get_or_insert_with(|| load_file_joins(&self.dir));
+        let mut next = state.clone();
+        let now = Utc::now().timestamp();
+        next.completed.retain(|c| now - c.at < FIRES_KEPT.as_secs() as i64);
+        let completed = record_join_in_vec(&mut next.arrivals, workflow, join_node, correlation_key, expected_triggers, arrival, window_secs, now);
+        let claimed = match completed {
+            Some(arrivals) => {
+                let fire_key = crate::trigger_join::cross_join_fire_key(&crate::graph::NodeId(join_node.into()), correlation_key, &arrivals);
+                let won = self.claim_fire(workflow, &fire_key, claimer, false)?;
+                if won {
+                    let item = crate::trigger_join::CompletedJoin {
+                        fire_key: fire_key.clone(),
+                        join_node: crate::trigger_join::base_join_node(join_node).to_owned(),
+                        correlation_key: correlation_key.to_owned(),
+                        arrivals,
+                    };
+                    if !next.completed.iter().any(|c| c.workflow == workflow && c.join.fire_key == fire_key) {
+                        next.completed.push(FileCompletedJoin { workflow: workflow.to_owned(), join: item.clone(), at: now });
+                    }
+                    Some(item)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let saved = serde_json::to_vec(&next)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| replace_file(&self.dir, JOINS_FILE, &bytes));
+        if let Err(e) = saved {
+            if let Some(item) = &claimed {
+                let _ = self.release_fire(workflow, &item.fire_key, claimer);
+            }
+            return Err(format!("could not keep the join arrival: {e}"));
+        }
+        *state = next;
+        Ok(claimed)
+    }
+
+    fn list_completed_joins(&self, workflow: &str) -> Result<Vec<crate::trigger_join::CompletedJoin>, String> {
+        let mut guard = self.joins.lock().unwrap();
+        let state = guard.get_or_insert_with(|| load_file_joins(&self.dir));
+        let now = Utc::now().timestamp();
+        Ok(state
+            .completed
+            .iter()
+            .filter(|c| c.workflow == workflow && now - c.at < FIRES_KEPT.as_secs() as i64)
+            .map(|c| c.join.clone())
+            .collect())
+    }
+
+    fn ack_completed_join(&self, workflow: &str, fire_key: &str) -> Result<(), String> {
+        let mut guard = self.joins.lock().unwrap();
+        let state = guard.get_or_insert_with(|| load_file_joins(&self.dir));
+        let before = state.completed.len();
+        let mut next = state.clone();
+        next.completed.retain(|c| !(c.workflow == workflow && c.join.fire_key == fire_key));
+        if next.completed.len() == before {
+            return Ok(());
+        }
+        let saved = serde_json::to_vec(&next)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| replace_file(&self.dir, JOINS_FILE, &bytes));
+        if let Err(e) = saved {
+            return Err(format!("could not acknowledge completed join: {e}"));
+        }
+        *state = next;
+        Ok(())
+    }
+
+    fn clear_join_arrivals(&self, workflow: &str) -> Result<(), String> {
+        let mut guard = self.joins.lock().unwrap();
+        let state = guard.get_or_insert_with(|| load_file_joins(&self.dir));
+        let before = (state.arrivals.len(), state.completed.len());
+        let mut next = state.clone();
+        next.arrivals.retain(|e| e.workflow != workflow);
+        next.completed.retain(|e| e.workflow != workflow);
+        if (next.arrivals.len(), next.completed.len()) == before {
+            return Ok(());
+        }
+        let saved = serde_json::to_vec(&next)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| replace_file(&self.dir, JOINS_FILE, &bytes));
+        if let Err(e) = saved {
+            return Err(format!("could not clear join arrivals: {e}"));
+        }
+        *state = next;
+        Ok(())
+    }
+}
+
+fn read_store(bytes: Option<Vec<u8>>) -> (Store, Option<String>) {
+    let Some(bytes) = bytes else { return (Store::default(), None) };
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return (Store::default(), None);
+    }
+    match serde_json::from_slice(&bytes) {
+        Ok(store) => (store, None),
+        Err(e) => (Store::default(), Some(format!("could not read connectors store: {e}"))),
     }
 }
 
@@ -3092,6 +3692,8 @@ pub struct Connectors {
     tab_drives_coalesced: AtomicU64,
     /// How many calls wait for `driving`, for the hub's census.
     drive_waiters: AtomicUsize,
+    /// `connectors.json` did not parse. Saves stay off so a later write does not wipe workflows or keys.
+    store_broken: Mutex<Option<String>>,
     /// `runs.json` did not parse. Saves stay off so a later write does not replace the file with nothing.
     runs_broken: Mutex<Option<String>>,
     /// The latest tab list each machine has sent, with the unix millis it was observed.
@@ -3277,8 +3879,8 @@ struct SlackBot {
 
 impl Connectors {
     pub fn new(storage: impl Storage + 'static, exe: String) -> Self {
-        let mut store: Store = storage.load().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        if migrate_slack(&storage, &mut store) {
+        let (mut store, store_broken) = read_store(storage.load());
+        if store_broken.is_none() && migrate_slack(&storage, &mut store) {
             if let Ok(bytes) = serde_json::to_vec_pretty(&store) {
                 let _ = storage.save(&bytes);
             }
@@ -3287,7 +3889,8 @@ impl Connectors {
         let now = Utc::now();
         let mut guards = Guards::default();
         guards.rebuild_pr_guards(&runs, now);
-        let checked = runs_broken.as_ref().map(|why| Check { at: now.to_rfc3339(), error: Some(why.clone()) });
+        let init_error = merge_error(store_broken.clone(), runs_broken.clone());
+        let checked = init_error.map(|why| Check { at: now.to_rfc3339(), error: Some(why) });
         Self {
             storage: Box::new(storage),
             exe,
@@ -3303,6 +3906,7 @@ impl Connectors {
             tab_drive_queued: AtomicBool::new(false),
             tab_drives_coalesced: AtomicU64::new(0),
             drive_waiters: AtomicUsize::new(0),
+            store_broken: Mutex::new(store_broken),
             runs_broken: Mutex::new(runs_broken),
             known_tabs: Mutex::new(HashMap::new()),
             tab_facts: Mutex::new(HashMap::new()),
@@ -3354,7 +3958,7 @@ impl Connectors {
         let live_on_pr = self.runs.lock().unwrap().iter().any(|run| {
             run.connector == workflow
                 && !matches!(run.status, Status::Done | Status::Failed { .. })
-                && subject_key(&run.subject).starts_with(&pr_prefix)
+                && (subject_key(&run.subject).starts_with(&pr_prefix) || guarded_pr_key(run).as_deref() == Some(pr_key))
         });
         live_on_pr || self.guards.lock().unwrap().pr_refusal(workflow, pr_key, now, &[]).is_some()
     }
@@ -3426,15 +4030,48 @@ impl Connectors {
             let ran = match admission.claim(id).await {
                 Ok(Some((Event::Run(run), reservation))) => self.hand_over_run(Run { reservation, ..run }, open, true, None).await,
                 Ok(Some((graph @ Event::Graph { .. }, reservation))) => {
-                    if let Event::Graph { connector, subject, input, .. } = &graph {
+                    if let Event::Graph { connector, subject, input, entry, issue_seed, .. } = &graph {
                         let guard_blocked = pr_guard_of_input(input).is_some_and(|pr_key| self.pr_guard_blocks(connector, &pr_key, now));
                         if guard_blocked {
-                            let _ = self.unclaim_and_defer_github_subject(connector, subject);
+                            let is_join_entry = entry.as_ref().is_some_and(|e| {
+                                self.store
+                                    .lock()
+                                    .unwrap()
+                                    .connectors
+                                    .iter()
+                                    .find(|c| &c.id == connector)
+                                    .is_some_and(|c| run_graph(c).node(e).is_some_and(|n| matches!(n.kind, NodeKind::Join(_))))
+                            });
+                            if is_join_entry {
+                                if let (Some(e), Ok(input_val)) = (entry.clone(), serde_json::to_value(input)) {
+                                    let mut store = self.store.lock().unwrap();
+                                    if let Some(c) = store.connectors.iter_mut().find(|c| &c.id == connector) {
+                                        let pending = PendingStart {
+                                            id: format!("granted:{}:{}", e.0, subject_key(subject)),
+                                            subject: subject.clone(),
+                                            input: input_val,
+                                            entry: e,
+                                            issue_seed: issue_seed.clone(),
+                                            fire: None,
+                                            queued_at: now.to_rfc3339(),
+                                        };
+                                        if c.enqueue_pending(pending) {
+                                            let _ = self.save(&store);
+                                        }
+                                    }
+                                }
+                            } else {
+                                let _ = self.unclaim_and_defer_github_subject(connector, subject);
+                            }
                             self.release_place(connector, subject).await;
                             continue;
                         }
                     }
-                    self.begin_admitted(graph, reservation).await
+                    match self.begin_admitted(graph, reservation).await {
+                        Ok(StartOutcome::Started | StartOutcome::AlreadyOpen) => Ok(()),
+                        Ok(StartOutcome::PermanentRefusal(why)) => Err(why),
+                        Err(e) => Err(e),
+                    }
                 }
                 Ok(None) => Ok(()),
                 Err(e) => Err(e),
@@ -3464,8 +4101,23 @@ impl Connectors {
         }
     }
 
+    fn ensure_store_readable(&self) -> Result<(), String> {
+        match self.store_broken.lock().unwrap().clone() {
+            Some(why) => Err(why),
+            None => Ok(()),
+        }
+    }
+
     fn save(&self, store: &Store) -> Result<(), String> {
+        self.ensure_store_readable()?;
         self.storage.save(&serde_json::to_vec_pretty(store).map_err(|e| e.to_string())?)
+    }
+
+    fn save_repaired(&self, store: &Store) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(store).map_err(|e| e.to_string())?;
+        self.storage.save(&bytes)?;
+        *self.store_broken.lock().unwrap() = None;
+        Ok(())
     }
 
     fn key(&self, name: &str) -> Option<String> {
@@ -3526,21 +4178,26 @@ impl Connectors {
     /// nothing. The first claim that answers an error ends the claims of this check: the
     /// watermark stays before that change, so the next check tries it again, and the check stays
     /// within its call timeout however many changes wait.
-    async fn read_changes(&self, workflows: &[Connector], now: DateTime<Utc>) -> ChangePass {
+    async fn read_changes(&self, workflows: &[Connector], multi_bindings: &[MultiChangeBinding], now: DateTime<Utc>) -> ChangePass {
         let floor = now - chrono::Duration::from_std(CATCH_UP).expect("CATCH_UP fits");
         let mut pass = ChangePass { floor: Some(floor), ..ChangePass::default() };
         self.won.lock().unwrap().retain(|_, at| *at > floor);
+        if workflows.is_empty() && multi_bindings.is_empty() {
+            return pass;
+        }
         let Some(key) = self.key(LINEAR_KEY) else { return pass };
         let retries = self.store.lock().unwrap().change_retries.clone();
         let retrying = |workflow: &str, key: &str| retries.get(workflow).is_some_and(|keys| keys.contains_key(key));
         // A retry's change is read again, however far its workflow's `since` moved.
         let retry_from = workflows
             .iter()
-            .filter_map(|c| retries.get(&c.id))
+            .map(|c| c.id.as_str())
+            .filter_map(|id| retries.get(id))
             .flat_map(|keys| keys.values())
             .filter_map(|at| DateTime::parse_from_rfc3339(at).ok())
             .map(|at| at.with_timezone(&Utc) - chrono::Duration::milliseconds(1));
-        let Some(oldest) = workflows.iter().map(|c| since_or(&c.since, now)).chain(retry_from).min() else { return pass };
+        let multi_sinces = multi_bindings.iter().map(|b| since_or(b.connector.since_for(&b.trigger_id.0), now));
+        let Some(oldest) = workflows.iter().map(|c| since_or(&c.since, now)).chain(multi_sinces).chain(retry_from).min() else { return pass };
         // The history floor reaches back to the oldest `since` (FIRES_KEPT at most), so what
         // happened while pinned was away is counted; only the issues updated since the catch-up
         // floor are read.
@@ -3550,14 +4207,18 @@ impl Connectors {
             true => Some(cursor.filter(|from| DateTime::parse_from_rfc3339(from).is_ok_and(|from| from > floor)).unwrap_or_else(|| stamp(floor))),
             false => cursor,
         };
-        let scopes: Vec<&LinearScope> = workflows
+        let mut scopes: Vec<&LinearScope> = workflows
             .iter()
             .filter_map(|c| match &c.trigger {
                 Trigger::LinearStatus { scope, .. } | Trigger::LinearAssigned { scope, .. } => Some(scope),
                 _ => None,
             })
             .collect();
-        let scope = match scopes.windows(2).all(|pair| pair[0] == pair[1]) {
+        scopes.extend(multi_bindings.iter().filter_map(|b| match &b.watch {
+            Watch::LinearStatus { scope, .. } | Watch::LinearAssigned { scope, .. } => Some(scope),
+            _ => None,
+        }));
+        let scope = match !scopes.is_empty() && scopes.windows(2).all(|pair| pair[0] == pair[1]) {
             true => linear::Scope { team: scopes[0].team.clone(), project: scopes[0].project.clone() },
             false => linear::Scope::default(),
         };
@@ -3568,6 +4229,7 @@ impl Connectors {
                 return pass;
             }
         };
+        pass.viewer = Some(viewer.clone());
         let read = match linear::changes(&key, &stamp(since), from.as_deref(), &scope).await {
             Ok(read) => read,
             Err(e) => {
@@ -3576,6 +4238,7 @@ impl Connectors {
             }
         };
         pass.read = workflows.iter().map(|c| c.id.clone()).collect();
+        pass.read_triggers = multi_bindings.iter().map(|b| (b.connector.id.clone(), b.trigger_id.0.clone())).collect();
         let capped = read.read_to.is_some();
         let mut changes: Vec<(DateTime<Utc>, linear::Change)> =
             read.changes.into_iter().filter_map(|change| Some((DateTime::parse_from_rfc3339(&change.at).ok()?.with_timezone(&Utc), change))).collect();
@@ -3641,6 +4304,44 @@ impl Connectors {
                         break 'changes;
                     }
                 }
+            }
+            for b in multi_bindings {
+                if !matches_watch(&b.watch, &change, Some(&viewer)) || at <= since_or(b.connector.since_for(&b.trigger_id.0), now) {
+                    continue;
+                }
+                if at <= floor {
+                    eprintln!("pinned: workflow {} skipped a Linear change on issue {}, {} minutes old: pinned was away", b.connector.id, change.issue_id, (now - at).num_minutes());
+                    *pass.skipped.entry(b.connector.id.clone()).or_default() += 1;
+                    continue;
+                }
+                if self.guards.lock().unwrap().echo(&change, at) {
+                    self.refuse(&b.connector.id, &key, &change.issue_id, Refusal::Echo, now);
+                    continue;
+                }
+                let input = TriggerInput::Issue {
+                    id: change.issue_id.clone(),
+                    identifier: change.identifier.clone(),
+                    title: change.title.clone(),
+                    description: change.description.clone(),
+                    url: change.url.clone(),
+                    change: Some(issue_change(&change)),
+                };
+                pass.multi_hits.push(TriggerHit {
+                    workflow_id: b.connector.id.clone(),
+                    trigger_id: b.trigger_id.clone(),
+                    trigger_name: b.trigger_name.clone(),
+                    watch: b.watch.clone(),
+                    event_key: key.clone(),
+                    subject: Subject::LinearIssue { issue: change.issue_id.clone() },
+                    input,
+                    history_id: Some(change.history_id.clone()),
+                    at: change.at.clone(),
+                    is_linear_change: true,
+                    change_at: Some(at),
+                    change: Some(change.clone()),
+                    bot: String::new(),
+                    observed_check: None,
+                });
             }
         }
         let overlap = now - SLACK_OVERLAP;
@@ -3774,13 +4475,46 @@ impl Connectors {
             .filter(|c| c.enabled && !matches!(c.trigger, Trigger::Manual) && !(team && c.sorts_messages_at_the_check()) && admits.map_or(true, |admit| admit(c)))
             .cloned()
             .collect();
+        let (multi_workflows, single_workflows): (Vec<Connector>, Vec<Connector>) = watching.into_iter().partition(Connector::is_multi_trigger);
         // The Linear change triggers read the account's changes once, below. A hub's team keeps
         // them inert: nothing of them reaches Linear, and their watermark stays.
-        let (changing, watching): (Vec<Connector>, Vec<Connector>) = watching.into_iter().partition(|c| is_change(&c.trigger));
+        let (changing, watching): (Vec<Connector>, Vec<Connector>) = single_workflows.into_iter().partition(|c| is_change(&c.trigger));
         let changing = if team { vec![] } else { changing };
-        let (mut found, mut checked, mut limited, mut errors) = (vec![], vec![], vec![], vec![]);
-        let pass = self.read_changes(&changing, now).await;
+        let multi_workflow_ids: Vec<String> = multi_workflows.iter().map(|c| c.id.clone()).collect();
+        let mut multi_change_bindings: Vec<MultiChangeBinding> = vec![];
+        let mut multi_scan_bindings: Vec<(Connector, crate::graph::NodeId, String, Watch)> = vec![];
+        for c in multi_workflows {
+            for (trigger_id, trigger_name, watch) in c.effective_triggers() {
+                if is_change_watch(&watch) {
+                    if !team {
+                        multi_change_bindings.push(MultiChangeBinding {
+                            connector: c.clone(),
+                            trigger_id,
+                            trigger_name,
+                            watch,
+                        });
+                    }
+                } else if !matches!(watch, Watch::Manual | Watch::Called | Watch::Schedule { .. }) {
+                    multi_scan_bindings.push((c.clone(), trigger_id, trigger_name, watch));
+                }
+            }
+        }
+        let (mut found, mut checked, mut checked_triggers, mut limited, mut errors) = (vec![], vec![], vec![], vec![], vec![]);
+        let mut completed_joins: Vec<(String, crate::trigger_join::CompletedJoin)> = vec![];
+        for wf_id in &multi_workflow_ids {
+            match self.storage.list_completed_joins(wf_id) {
+                Ok(list) => {
+                    for item in list {
+                        completed_joins.push((wf_id.clone(), item));
+                    }
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        let mut pass = self.read_changes(&changing, &multi_change_bindings, now).await;
         errors.extend(pass.errors.iter().cloned());
+        let mut multi_hits = std::mem::take(&mut pass.multi_hits);
+        let viewer = pass.viewer.take();
         for connector in watching {
             // Each Slack bot is its own app with its own rate limit.
             let integration = match connector.trigger.integration() {
@@ -3812,38 +4546,182 @@ impl Connectors {
                 }
             }
         }
+        for (connector, trigger_id, trigger_name, watch) in multi_scan_bindings {
+            let integration = match watch_integration(&watch) {
+                "Slack" => format!("Slack:{}", self.store.lock().unwrap().workflow_bot_id(&connector.id)),
+                other => other.to_owned(),
+            };
+            if limited.contains(&integration) {
+                continue;
+            }
+            match self.scan_trigger(&connector, &trigger_id, &trigger_name, &watch, now).await {
+                Ok(None) => {}
+                Ok(Some(outcome)) => {
+                    multi_hits.extend(outcome.hits);
+                    found.extend(outcome.extra.into_iter().map(|f| (connector.id.clone(), f)));
+                    if let Some(advance_from) = outcome.advance_from {
+                        checked_triggers.push((connector.id.clone(), trigger_id.0, watch, advance_from, outcome.deferred));
+                    }
+                    if let Some(e) = outcome.error {
+                        if e == slack::RATE_LIMITED || github::is_rate_limited(&e) {
+                            limited.push(integration);
+                        }
+                        errors.push(e);
+                    }
+                }
+                Err(e) => {
+                    if e == slack::RATE_LIMITED || github::is_rate_limited(&e) {
+                        limited.push(integration);
+                    }
+                    errors.push(e);
+                }
+            }
+        }
+        let routed = self.route_trigger_hits(multi_hits, viewer, now).await;
+        errors.extend(routed.errors);
+        for (wf_id, item) in routed.completed_joins {
+            if !completed_joins.iter().any(|(w, c)| w == &wf_id && c.fire_key == item.fire_key) {
+                completed_joins.push((wf_id, item));
+            }
+        }
+        let any_multi_change_failed = pass.read_triggers.iter().any(|pair| routed.failed_triggers.contains(pair));
+        pass.read_triggers.retain(|pair| !routed.failed_triggers.contains(pair));
+        if any_multi_change_failed && matches!(pass.from, Some(Some(_))) {
+            pass.from = None;
+        }
+        let won_claims = routed.won_claims;
+        let deferred_triggers = routed.deferred_triggers;
 
         let mut unsaved: Vec<(String, ChangeFire)> = vec![];
+        let mut release_claims: Vec<(String, String)> = vec![];
+        let mut joins_to_ack: Vec<(String, String)> = vec![];
         let (mut settled, fired, unstarted) = {
             let runs = self.runs.lock().unwrap().clone();
             let _filing = self.filing.lock().await;
             let mut store = self.store.lock().unwrap();
-            let undo = store.apply_changes(&pass);
+            let prev_store = store.clone();
+            let changes_applied = store.apply_changes(&pass);
             let (starts, work, unstarted) = store.fire_changes(pass.fires, now, &self.exe, &runs);
             let guards = self.guards.lock().unwrap();
             let mut settled = store.settle_checked(&checked, found, now, &self.exe, &runs, team, &guards);
             drop(guards);
-            settled.needs_save |= undo.is_some() || !starts.is_empty() || !work.is_empty();
+            for (wf_id, trig_id, watch, advance_from, deferred) in &checked_triggers {
+                let pair = (wf_id.clone(), trig_id.clone());
+                if *deferred || routed.failed_triggers.contains(&pair) || deferred_triggers.contains(&pair) {
+                    continue;
+                }
+                if let Some(c) = store.connectors.iter_mut().find(|c| &c.id == wf_id) {
+                    let watermark = *advance_from - SLACK_OVERLAP;
+                    settled.needs_save |= c.advance_trigger(trig_id, watch, watermark, false);
+                }
+            }
+            for (wf_id, key, cap_prefix) in &routed.seen_to_mark {
+                if let Some(c) = store.connectors.iter_mut().find(|c| &c.id == wf_id) {
+                    if push_seen(&mut c.handled, key.clone(), cap_prefix.as_deref()) {
+                        settled.needs_save = true;
+                    }
+                }
+            }
+            for (wf_id, key) in &routed.consumed_github_keys {
+                if let Some(keys) = store.deferred_github_keys.get_mut(wf_id) {
+                    if keys.remove(key) {
+                        settled.needs_save = true;
+                        if keys.is_empty() {
+                            store.deferred_github_keys.remove(wf_id);
+                        }
+                    }
+                }
+            }
+            for (wf_id, key) in &routed.deferred_github_keys {
+                if store.deferred_github_keys.entry(wf_id.clone()).or_default().insert(key.clone()) {
+                    settled.needs_save = true;
+                }
+            }
+            for (wf_id, item) in routed.pending {
+                if let Some(c) = store.connectors.iter_mut().find(|c| c.id == wf_id) {
+                    if c.enqueue_pending(item) {
+                        settled.needs_save = true;
+                    }
+                }
+            }
+            for (wf_id, completed) in completed_joins {
+                let Some(idx) = store.connectors.iter().position(|c| c.id == wf_id) else { continue };
+                let bot = store.workflow_bot_id(&wf_id);
+                let c = &mut store.connectors[idx];
+                let ack_key = format!("seen:join:{}", completed.fire_key);
+                let already_queued = c.handled.iter().any(|k| k == &ack_key);
+                let graph = run_graph(c);
+                let join_id = crate::graph::NodeId(completed.join_node.clone());
+                let gen_ok = crate::trigger_join::fire_key_join_gen(&completed.fire_key).is_none_or(|g| g == c.join_gen);
+                let join_exists = graph.node(&join_id).is_some_and(|n| matches!(n.kind, NodeKind::Join(_)));
+                let mut thread_to_record: Option<String> = None;
+                if !already_queued && c.enabled && gen_ok && join_exists && !completed.arrivals.is_empty() {
+                    let (subject, joined_input, issue_seed) = crate::trigger_join::combine_inputs(completed.arrivals);
+                    if matches!(subject, Subject::SlackThread { .. }) && !bot.is_empty() {
+                        thread_to_record = Some(subject_key(&subject));
+                    }
+                    if let Ok(input_val) = serde_json::to_value(&joined_input) {
+                        let pending = PendingStart {
+                            id: completed.fire_key.clone(),
+                            subject,
+                            input: input_val,
+                            entry: join_id,
+                            issue_seed,
+                            fire: None,
+                            queued_at: now.to_rfc3339(),
+                        };
+                        if c.enqueue_pending(pending) {
+                            settled.needs_save = true;
+                        }
+                    }
+                    if push_seen(&mut c.handled, ack_key, Some("seen:join:")) {
+                        settled.needs_save = true;
+                    }
+                }
+                if let Some(tk) = thread_to_record {
+                    store.record_thread_bot(&tk, &bot);
+                    settled.needs_save = true;
+                }
+                joins_to_ack.push((wf_id, completed.fire_key));
+            }
+            for (key, bot) in &routed.thread_bots {
+                if !bot.is_empty() {
+                    store.record_thread_bot(key, bot);
+                    settled.needs_save = true;
+                }
+            }
+            settled.needs_save |= changes_applied || !starts.is_empty() || !work.is_empty();
             let mut fired = (starts, work);
             if settled.needs_save {
                 if let Err(e) = self.save(&store) {
                     errors.push(e);
-                    // The watermark did not save: nothing it passed starts, and the next check
-                    // reads those changes again.
-                    if let Some(undo) = undo {
-                        store.undo_changes(undo);
-                    }
+                    *store = prev_store;
                     let (starts, work) = std::mem::take(&mut fired);
+                    settled.starts.clear();
+                    settled.work.clear();
+                    settled.pages.clear();
+                    settled.inbox.clear();
+                    joins_to_ack.clear();
                     unsaved.extend(starts.into_iter().filter_map(|start| Some((start.connector, start.fire?))));
                     unsaved.extend(work.into_iter().map(|(run, fire)| (run.connector, fire)));
+                    for (wf, key) in won_claims {
+                        if !unsaved.iter().any(|(uwf, ufire)| uwf == &wf && ufire.key == key) {
+                            release_claims.push((wf, key));
+                        }
+                    }
                 }
             }
             (settled, fired, unstarted)
         };
-        if !settled.deferred_github.is_empty() {
+        if !settled.deferred_github.is_empty() || !deferred_triggers.is_empty() {
             let mut cursors = self.scan_cursors.lock().unwrap();
             for id in &settled.deferred_github {
                 if let Some(state) = cursors.get_mut(id) {
+                    state.deferred = true;
+                }
+            }
+            for (wf_id, trig_id) in &deferred_triggers {
+                if let Some(state) = cursors.get_mut(&format!("{wf_id}\0{trig_id}")) {
                     state.deferred = true;
                 }
             }
@@ -3853,43 +4731,65 @@ impl Connectors {
         for (workflow, fire) in unsaved {
             self.fire_not_started(&workflow, &fire);
         }
+        for (workflow, key) in release_claims {
+            let _ = self.storage.release_fire(&workflow, &key, &self.claimer);
+            self.won.lock().unwrap().remove(&format!("{workflow}\n{key}"));
+        }
+        for (workflow, fire_key) in joins_to_ack {
+            if let Err(e) = self.storage.ack_completed_join(&workflow, &fire_key) {
+                errors.push(e);
+            }
+        }
         let (fire_starts, fire_work) = fired;
         settled.starts.extend(fire_starts);
         let mut work: Vec<(Work, Option<ChangeFire>)> = std::mem::take(&mut settled.work).into_iter().map(|work| (work, None)).collect();
         // Each change's run carries its own won fire to its hand-over.
         work.extend(fire_work.into_iter().map(|(run, fire)| (Work::Run(run), Some(fire))));
         for start in settled.starts {
-            let fire = start.fire.map(|fire| (start.connector.clone(), fire));
-            let connector_id = start.connector.clone();
+            let workflow = start.connector.clone();
             let subject = start.subject.clone();
-            let is_checks_passed = matches!(start.input, TriggerInput::GithubPr { event: github::PrEvent::ChecksPassed, .. });
-            let event = Event::Graph { connector: start.connector, subject: start.subject, input: start.input, at: now.to_rfc3339() };
-            match (self.start_graph(event).await, fire) {
+            let fire = start.fire.clone();
+            let is_checks_passed = input_has_checks_passed(&start.input);
+            let event = Event::Graph {
+                connector: start.connector,
+                subject: start.subject,
+                input: start.input,
+                at: now.to_rfc3339(),
+                entry: start.entry,
+                issue_seed: start.issue_seed,
+            };
+            let started = match self.start_graph(event).await {
+                Ok(StartOutcome::Started | StartOutcome::AlreadyOpen) => Ok(()),
+                Ok(StartOutcome::PermanentRefusal(why)) => Err(why),
+                Err(e) => Err(e),
+            };
+            match (started, fire) {
                 // A team's Held or Waiting answer would count as a start here too; change triggers
                 // are inert on a team, so none gets here today.
-                (Ok(()), Some((workflow, fire))) => self.fire_started(&workflow, &fire),
+                (Ok(()), Some(fire)) => self.fire_started(&workflow, &fire),
                 (Ok(()), None) => {
                     if is_checks_passed {
-                        self.green_confirmed.lock().unwrap().remove(&(connector_id, subject_key(&subject)));
+                        self.green_confirmed.lock().unwrap().remove(&(workflow, subject_key(&subject)));
                     }
                 }
                 (Err(e), fire) => {
                     errors.push(e);
-                    if let Some((workflow, fire)) = fire {
+                    if let Some(fire) = fire {
                         self.fire_not_started(&workflow, &fire);
                     } else if is_github(&subject) {
                         let _ = if is_github_pr(&subject) {
-                            self.unclaim_and_defer_github_subject(&connector_id, &subject)
+                            self.unclaim_and_defer_github_subject(&workflow, &subject)
                         } else {
-                            self.unclaim_subject(&connector_id, &subject)
+                            self.unclaim_subject(&workflow, &subject)
                         };
-                        if let Some(state) = self.scan_cursors.lock().unwrap().get_mut(&connector_id) {
+                        if let Some(state) = self.scan_cursors.lock().unwrap().get_mut(&workflow) {
                             state.deferred = true;
                         }
                     }
                 }
             }
         }
+        self.drain_pending_starts(now, admits, &mut errors).await;
         // A run of this check that no tab opened yet has not started.
         let opening: Vec<String> = work.iter().filter_map(|(work, _)| match work { Work::Run(run) => Some(subject_key(&run.subject)), _ => None }).collect();
         if let Err(e) = self.settle_apps(&opening) {
@@ -3905,6 +4805,143 @@ impl Connectors {
             }
         }
         (work, (!errors.is_empty()).then(|| errors.join("; ")))
+    }
+
+    async fn drain_pending_starts(&self, now: DateTime<Utc>, admits: Option<fn(&Connector) -> bool>, errors: &mut Vec<String>) {
+        let queued: Vec<(String, bool, Graph, Vec<PendingStart>)> = {
+            let store = self.store.lock().unwrap();
+            store
+                .connectors
+                .iter()
+                .filter(|c| !c.pending_starts.is_empty() && admits.map_or(true, |admit| admit(c)))
+                .map(|c| (c.id.clone(), c.enabled, run_graph(c), c.pending_starts.clone()))
+                .collect()
+        };
+        for (wf_id, enabled, graph, items) in queued {
+            if !enabled {
+                let mut store = self.store.lock().unwrap();
+                if let Some(c) = store.connectors.iter_mut().find(|c| c.id == wf_id) {
+                    c.pending_starts.clear();
+                    if let Err(e) = self.save(&store) {
+                        errors.push(e);
+                    }
+                }
+                continue;
+            }
+            for item in items {
+                let input: TriggerInput = match serde_json::from_value(item.input.clone()) {
+                    Ok(input) => input,
+                    Err(e) => {
+                        errors.push(format!("could not read queued trigger input: {e}"));
+                        self.remove_pending_start(&wf_id, &item.id, errors);
+                        continue;
+                    }
+                };
+                let pr_key = pr_guard_of_input(&input);
+                let is_checks_passed = input_has_checks_passed(&input);
+                let item_targets = direct_targets_key(&graph, &item.entry);
+                let (already_ran_same_direct, subject_busy) = {
+                    let runs = self.runs.lock().unwrap();
+                    let queued_at = DateTime::parse_from_rfc3339(&item.queued_at).ok();
+                    let same_direct = item_targets.as_deref().is_some_and(|targets| {
+                        runs.iter().any(|r| {
+                            if r.connector != wf_id || r.subject != item.subject {
+                                return false;
+                            }
+                            let Some(first) = r.log.first() else { return false };
+                            if direct_targets_key(&graph, &first.node).as_deref() != Some(targets) {
+                                return false;
+                            }
+                            let live = matches!(r.status, Status::Running | Status::Waiting);
+                            let since_queued = match (DateTime::parse_from_rfc3339(&first.at).ok(), queued_at) {
+                                (Some(started), Some(queued)) => started >= queued,
+                                _ => false,
+                            };
+                            if item.fire.is_some() || pr_key.is_some() {
+                                since_queued
+                            } else {
+                                live || since_queued
+                            }
+                        })
+                    });
+                    (same_direct, run_open(&runs, &wf_id, &item.subject))
+                };
+                if already_ran_same_direct {
+                    self.remove_pending_start(&wf_id, &item.id, errors);
+                    continue;
+                }
+                if subject_busy {
+                    continue;
+                }
+                if pr_key.as_deref().is_some_and(|pk| self.pr_guard_blocks(&wf_id, pk, now)) {
+                    continue;
+                }
+                let event = Event::Graph {
+                    connector: wf_id.clone(),
+                    subject: item.subject.clone(),
+                    input,
+                    at: now.to_rfc3339(),
+                    entry: Some(item.entry.clone()),
+                    issue_seed: item.issue_seed.clone(),
+                };
+                match self.start_graph(event).await {
+                    Ok(StartOutcome::Started) => {
+                        self.remove_pending_start(&wf_id, &item.id, errors);
+                        if is_checks_passed {
+                            let subj_key = subject_key(&item.subject);
+                            let wf_prefix = format!("{wf_id}\0");
+                            let mut confirmed = self.green_confirmed.lock().unwrap();
+                            confirmed.retain(|(wf, k), _| {
+                                !((wf == &wf_id || wf.starts_with(&wf_prefix))
+                                    && (k == &subj_key || pr_key.as_deref().is_some_and(|pk| k.starts_with(&format!("{pk}:")))))
+                            });
+                        }
+                        if let Some(fire) = &item.fire {
+                            let at = DateTime::parse_from_rfc3339(&fire.at).map_or(now, |t| t.with_timezone(&Utc));
+                            self.fire_started(&wf_id, &ChangeFire { key: fire.key.clone(), issue: fire.issue.clone(), at, retry: false });
+                        }
+                    }
+                    Ok(StartOutcome::AlreadyOpen) => {}
+                    Ok(StartOutcome::PermanentRefusal(why)) => {
+                        errors.push(why);
+                        self.remove_pending_start(&wf_id, &item.id, errors);
+                    }
+                    Err(e) => {
+                        errors.push(e);
+                        if item_targets.is_some() && is_github_pr(&item.subject) {
+                            let mut deferred_ok = false;
+                            {
+                                let mut store = self.store.lock().unwrap();
+                                if let Some(c) = store.connectors.iter_mut().find(|c| c.id == wf_id) {
+                                    c.unclaim(&item.subject);
+                                    c.pending_starts.retain(|p| p.id != item.id);
+                                    store.deferred_github_keys.entry(wf_id.clone()).or_default().insert(subject_key(&item.subject));
+                                    deferred_ok = self.save(&store).is_ok();
+                                }
+                            }
+                            if deferred_ok {
+                                if let Some(state) = self.scan_cursors.lock().unwrap().get_mut(&format!("{wf_id}\0{}", item.entry.0)) {
+                                    state.deferred = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn remove_pending_start(&self, wf_id: &str, id: &str, errors: &mut Vec<String>) {
+        let mut store = self.store.lock().unwrap();
+        if let Some(c) = store.connectors.iter_mut().find(|c| c.id == wf_id) {
+            let before = c.pending_starts.len();
+            c.pending_starts.retain(|p| p.id != id);
+            if c.pending_starts.len() != before {
+                if let Err(e) = self.save(&store) {
+                    errors.push(e);
+                }
+            }
+        }
     }
 
     /// Posts the page with the bot of the thread: the one that claimed it, which `settle` records,
@@ -4196,8 +5233,9 @@ impl Connectors {
                 Err(e) => format!("{error}; {e}"),
             };
         }
-        let Some(c) = store.connectors.iter_mut().find(|c| c.id == connector) else { return error };
-        c.unclaim(subject);
+        if let Some(c) = store.connectors.iter_mut().find(|c| c.id == connector) {
+            c.unclaim(subject);
+        }
         store.slack_threads.remove(&subject_key(subject));
         match self.save(&store) {
             Ok(()) => error,
@@ -4543,6 +5581,846 @@ impl Connectors {
         Ok(Some(found))
     }
 
+    /// Scans one trigger node of a multi-trigger workflow using its own watermark (`since_for`),
+    /// returning trigger hits to route plus any Slack thread replies for live runs.
+    async fn scan_trigger(
+        &self,
+        c: &Connector,
+        trigger_id: &crate::graph::NodeId,
+        trigger_name: &str,
+        watch: &Watch,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ScanTriggerOutcome>, String> {
+        let plain = |hits: Vec<TriggerHit>, extra: Vec<Found>| ScanTriggerOutcome {
+            hits,
+            extra,
+            advance_from: Some(now),
+            deferred: false,
+            error: None,
+        };
+        let since_str = c.since_for(&trigger_id.0);
+        match watch {
+            Watch::LinearLabel { label } => {
+                let Some(key) = self.key(LINEAR_KEY) else { return Ok(None) };
+                let issues = linear::labeled_issues(&key, label, since_str).await?;
+                let hits = issues
+                    .into_iter()
+                    .map(|issue| {
+                        let event_key = match &issue.history_id {
+                            Some(h) if !h.is_empty() => format!("{}#{h}", issue.id),
+                            _ => issue.id.clone(),
+                        };
+                        let input = TriggerInput::Issue {
+                            id: issue.id.clone(),
+                            identifier: issue.identifier.clone(),
+                            title: issue.title.clone(),
+                            description: issue.description.clone(),
+                            url: issue.url.clone(),
+                            change: None,
+                        };
+                        TriggerHit {
+                            workflow_id: c.id.clone(),
+                            trigger_id: trigger_id.clone(),
+                            trigger_name: trigger_name.to_owned(),
+                            watch: watch.clone(),
+                            event_key,
+                            subject: Subject::LinearIssue { issue: issue.id },
+                            input,
+                            history_id: issue.history_id,
+                            at: now.to_rfc3339(),
+                            is_linear_change: false,
+                            change_at: None,
+                            change: None,
+                            bot: String::new(),
+                            observed_check: None,
+                        }
+                    })
+                    .collect();
+                Ok(Some(plain(hits, vec![])))
+            }
+            Watch::SlackMention { channel: name } => {
+                let Some(bot) = self.scan_bot(c)? else { return Ok(None) };
+                let token = bot.token.clone();
+                let channel = self.channel_id(&bot, name).await?;
+                let since = DateTime::parse_from_rfc3339(since_str).map_or(now, Into::into);
+                let own = self.followed_by(c, &bot.id).remove(&bot.id).unwrap_or_default();
+                let activity = slack::activity(&token, &channel, &bot.user_id, since, &cursors(&own, &channel)).await?;
+                let mut hits = vec![];
+                let mut seen_mentions = BTreeSet::new();
+                for mention in activity.mentions {
+                    let key = thread_key(&channel, &mention.thread);
+                    let event_key = format!("{key}#{}", mention.ts);
+                    if self.busy(&key) || !seen_mentions.insert(event_key.clone()) {
+                        continue;
+                    }
+                    let posts = slack::thread(&token, &channel, &mention.thread).await?;
+                    let ch_name = channel_name(name).to_owned();
+                    let input = TriggerInput::Slack {
+                        channel: channel.clone(),
+                        channel_name: ch_name,
+                        thread: mention.thread.clone(),
+                        posts: trigger_posts(&posts),
+                        note: mention_note(&mention, now).map(str::to_owned),
+                        mentioned: vec![mention.ts.clone()],
+                        request: (mention.ts != mention.thread).then(|| mention.ts.clone()),
+                    };
+                    hits.push(TriggerHit {
+                        workflow_id: c.id.clone(),
+                        trigger_id: trigger_id.clone(),
+                        trigger_name: trigger_name.to_owned(),
+                        watch: watch.clone(),
+                        event_key,
+                        subject: Subject::SlackThread { channel: channel.clone(), thread: mention.thread },
+                        input,
+                        history_id: None,
+                        at: now.to_rfc3339(),
+                        is_linear_change: false,
+                        change_at: None,
+                        change: None,
+                        bot: bot.id.clone(),
+                        observed_check: None,
+                    });
+                }
+                let mut extra: Vec<Found> = activity.replies.into_iter().map(|replies| Found::Replies { channel: channel.clone(), replies }).collect();
+                extra.extend(self.follow_ups(&bot, c, Some(&channel), now).await?);
+                Ok(Some(plain(hits, extra)))
+            }
+            Watch::SlackMessage { channel: name, apps } => {
+                let Some(bot) = self.scan_bot(c)? else { return Ok(None) };
+                let token = bot.token.clone();
+                let channel = self.channel_id(&bot, name).await?;
+                let since = DateTime::parse_from_rfc3339(since_str).map_or(now, Into::into);
+                let own = self.own_bots_for(*apps).await?;
+                let busy = |ts: &str| self.busy(&thread_key(&channel, ts));
+                let back = |ts: &str| self.came_back(&thread_key(&channel, ts));
+                let seen = self.apps_seen(&c.id, &channel);
+                let apps_cfg = own.as_ref().map(|own| slack::Apps { workflow: &c.id, own, busy: &busy, seen: seen.as_deref(), back: &back });
+                let (mut messages, read) = slack::messages(&token, &channel, &bot.user_id, since, apps_cfg.as_ref()).await?;
+                self.read_apps(&c.id, &channel, read);
+                messages.retain(|m| !busy(&m.ts));
+                let ch_name = channel_name(name).to_owned();
+                let mut hits = vec![];
+                let mut seen_events = BTreeSet::new();
+                for message in messages {
+                    let key = thread_key(&channel, &message.ts);
+                    seen_events.insert(key.clone());
+                    let posts = opened_by(slack::thread(&token, &channel, &message.ts).await?, &message, apps_cfg.is_some());
+                    let input = TriggerInput::Slack {
+                        channel: channel.clone(),
+                        channel_name: ch_name.clone(),
+                        thread: message.ts.clone(),
+                        posts: trigger_posts(&posts),
+                        note: None,
+                        mentioned: vec![message.ts.clone()],
+                        request: None,
+                    };
+                    hits.push(TriggerHit {
+                        workflow_id: c.id.clone(),
+                        trigger_id: trigger_id.clone(),
+                        trigger_name: trigger_name.to_owned(),
+                        watch: watch.clone(),
+                        event_key: key,
+                        subject: Subject::SlackThread { channel: channel.clone(), thread: message.ts },
+                        input,
+                        history_id: None,
+                        at: now.to_rfc3339(),
+                        is_linear_change: false,
+                        change_at: None,
+                        change: None,
+                        bot: bot.id.clone(),
+                        observed_check: None,
+                    });
+                }
+                let own_followed = self.followed_by(c, &bot.id).remove(&bot.id).unwrap_or_default();
+                let activity = slack::activity(&token, &channel, &bot.user_id, since, &cursors(&own_followed, &channel)).await?;
+                for mention in activity.mentions.into_iter().filter(|m| m.ts != m.thread) {
+                    let key = thread_key(&channel, &mention.thread);
+                    let event_key = format!("{key}#{}", mention.ts);
+                    if self.busy(&key) || !seen_events.insert(event_key.clone()) {
+                        continue;
+                    }
+                    let posts = slack::thread(&token, &channel, &mention.thread).await?;
+                    let input = TriggerInput::Slack {
+                        channel: channel.clone(),
+                        channel_name: ch_name.clone(),
+                        thread: mention.thread.clone(),
+                        posts: trigger_posts(&posts),
+                        note: mention_note(&mention, now).map(str::to_owned),
+                        mentioned: vec![mention.ts.clone()],
+                        request: Some(mention.ts.clone()),
+                    };
+                    hits.push(TriggerHit {
+                        workflow_id: c.id.clone(),
+                        trigger_id: trigger_id.clone(),
+                        trigger_name: trigger_name.to_owned(),
+                        watch: watch.clone(),
+                        event_key,
+                        subject: Subject::SlackThread { channel: channel.clone(), thread: mention.thread },
+                        input,
+                        history_id: None,
+                        at: now.to_rfc3339(),
+                        is_linear_change: false,
+                        change_at: None,
+                        change: None,
+                        bot: bot.id.clone(),
+                        observed_check: None,
+                    });
+                }
+                let mut extra: Vec<Found> = activity.replies.into_iter().map(|replies| Found::Replies { channel: channel.clone(), replies }).collect();
+                extra.extend(self.follow_ups(&bot, c, Some(&channel), now).await?);
+                Ok(Some(plain(hits, extra)))
+            }
+            Watch::Observability { source: ObservabilitySource::Posthog { project } } => {
+                let (account, any) = {
+                    let store = self.store.lock().unwrap();
+                    (store.posthog_project(project), !store.posthog_projects().is_empty())
+                };
+                let Some(account) = account else {
+                    return match project.is_empty() || !any {
+                        true => Ok(None),
+                        false => Err(POSTHOG_PROJECT_GONE.into()),
+                    };
+                };
+                let Some(key) = self.posthog_token(&account.project) else { return Ok(None) };
+                let since = DateTime::parse_from_rfc3339(since_str).map_or(now, Into::into);
+                let issues = posthog::new_issues(&key, &account, since).await?;
+                let hits = issues
+                    .into_iter()
+                    .map(|issue| {
+                        let url = posthog::issue_url(&account.host, &account.project, &issue.id);
+                        let event_key = observed_key(&account.project, &issue.id);
+                        let input = TriggerInput::Observed {
+                            source: ObservabilitySource::Posthog { project: account.project.clone() },
+                            project: account.project.clone(),
+                            id: issue.id.clone(),
+                            title: issue.title.clone(),
+                            description: issue.description.clone(),
+                            occurrences: issue.occurrences,
+                            first_seen: issue.first_seen.clone(),
+                            last_seen: issue.last_seen.clone(),
+                            url,
+                        };
+                        TriggerHit {
+                            workflow_id: c.id.clone(),
+                            trigger_id: trigger_id.clone(),
+                            trigger_name: trigger_name.to_owned(),
+                            watch: watch.clone(),
+                            event_key: event_key.clone(),
+                            subject: Subject::LinearIssue { issue: event_key },
+                            input,
+                            history_id: None,
+                            at: now.to_rfc3339(),
+                            is_linear_change: false,
+                            change_at: None,
+                            change: None,
+                            bot: String::new(),
+                            observed_check: Some((account.project.clone(), issue)),
+                        }
+                    })
+                    .collect();
+                Ok(Some(plain(hits, vec![])))
+            }
+            Watch::GithubIssue { repo, label } => {
+                let Some(token) = self.key(GITHUB_KEY) else { return Ok(None) };
+                if repo.trim().is_empty() {
+                    return Ok(Some(plain(vec![], vec![])));
+                }
+                let slug = github::parse_repo(repo)?;
+                let cursor_key = format!("{}\0{}", c.id, trigger_id.0);
+                let seen_prefix = format!("seen:{}:", trigger_id.0);
+                let skip = |number: u64| {
+                    let key = github_issue_key(&slug, number);
+                    let seen_key = format!("{seen_prefix}{key}");
+                    self.busy(&key)
+                        || c.handled.contains(&seen_key)
+                        || c.pending_starts.iter().any(|p| p.entry == *trigger_id && subject_key(&p.subject) == key)
+                        || self.in_retry_backoff(&c.id, &key, now)
+                };
+                let existing = self.scan_cursors.lock().unwrap().get(&cursor_key).cloned();
+                let started_at = existing.as_ref().map_or(now, |s| s.started_at);
+                let prev_deferred = existing.as_ref().is_some_and(|s| s.deferred);
+                let after = existing.as_ref().map(|s| s.cursor.clone());
+                let scan = github::labeled_issues(&token, &slug, label, since_str, after.as_deref(), &skip).await?;
+                let mut issues = scan.issues;
+                let prefix = format!("{GITHUB_ISSUE_PREFIX}{}#", slug.to_ascii_lowercase());
+                let mut seen: std::collections::HashSet<u64> = issues.iter().map(|i| i.number).collect();
+                for key in self.released_github_keys(&c.id, now) {
+                    let Some(num_str) = key.strip_prefix(&prefix) else { continue };
+                    let Ok(number) = num_str.parse::<u64>() else { continue };
+                    if !seen.insert(number) || skip(number) {
+                        continue;
+                    }
+                    if let Some(issue) = github::issue_if_matching(&token, &slug, number, label).await? {
+                        issues.push(issue);
+                    }
+                }
+                let advance_from = {
+                    let mut cursors = self.scan_cursors.lock().unwrap();
+                    if let Some(next) = scan.next_cursor.filter(|_| scan.truncated) {
+                        cursors.insert(cursor_key, GithubScanState { cursor: next, started_at, deferred: prev_deferred });
+                        None
+                    } else {
+                        cursors.remove(&cursor_key);
+                        Some(started_at)
+                    }
+                };
+                let hits = issues
+                    .into_iter()
+                    .map(|issue| {
+                        let event_key = github_issue_key(&issue.repo, issue.number);
+                        let input = TriggerInput::GithubIssue {
+                            repo: issue.repo,
+                            number: issue.number,
+                            id: issue.id,
+                            title: issue.title,
+                            body: issue.body,
+                            url: issue.url,
+                            author: issue.author,
+                            labels: issue.labels,
+                        };
+                        TriggerHit {
+                            workflow_id: c.id.clone(),
+                            trigger_id: trigger_id.clone(),
+                            trigger_name: trigger_name.to_owned(),
+                            watch: watch.clone(),
+                            event_key: event_key.clone(),
+                            subject: Subject::LinearIssue { issue: event_key },
+                            input,
+                            history_id: None,
+                            at: now.to_rfc3339(),
+                            is_linear_change: false,
+                            change_at: None,
+                            change: None,
+                            bot: String::new(),
+                            observed_check: None,
+                        }
+                    })
+                    .collect();
+                Ok(Some(ScanTriggerOutcome { hits, extra: vec![], advance_from, deferred: prev_deferred, error: None }))
+            }
+            Watch::GithubPr { repo, on, base, label, drafts, forks } => {
+                let Some(token) = self.key(GITHUB_KEY) else { return Ok(None) };
+                if repo.trim().is_empty() {
+                    return Ok(Some(plain(vec![], vec![])));
+                }
+                let slug = github::parse_repo(repo)?;
+                let cursor_key = format!("{}\0{}", c.id, trigger_id.0);
+                let seen_prefix = format!("seen:{}:", trigger_id.0);
+                let skip = |key: &str| {
+                    let seen_key = format!("{seen_prefix}{key}");
+                    self.busy_for(&c.id, key)
+                        || c.handled.contains(&seen_key)
+                        || c.pending_starts.iter().any(|p| p.entry == *trigger_id && subject_key(&p.subject) == key)
+                        || self.in_retry_backoff(&c.id, key, now)
+                };
+                let retry_keys = self.released_github_keys(&c.id, now);
+                let query = github::PrQuery { repo: &slug, event: *on, base, label, drafts: *drafts, forks: *forks, since: since_str };
+                let to_hit = |m: github::PrMatch| {
+                    let event_key = github::pr_match_key(&m.pr.repo, m.pr.number, m.event, &m.pr.head_sha, m.review.as_ref().map(|r| r.id));
+                    let input = TriggerInput::GithubPr {
+                        event: m.event,
+                        repo: m.pr.repo,
+                        number: m.pr.number,
+                        id: m.pr.id,
+                        title: m.pr.title,
+                        body: m.pr.body,
+                        url: m.pr.url,
+                        author: m.pr.author,
+                        draft: m.pr.draft,
+                        head_ref: m.pr.head_ref,
+                        head_sha: m.pr.head_sha,
+                        base_ref: m.pr.base_ref,
+                        labels: m.pr.labels,
+                        checks: m.checks,
+                        review: m.review,
+                        merged_at: m.pr.merged_at,
+                    };
+                    TriggerHit {
+                        workflow_id: c.id.clone(),
+                        trigger_id: trigger_id.clone(),
+                        trigger_name: trigger_name.to_owned(),
+                        watch: watch.clone(),
+                        event_key: event_key.clone(),
+                        subject: Subject::LinearIssue { issue: event_key },
+                        input,
+                        history_id: None,
+                        at: now.to_rfc3339(),
+                        is_linear_change: false,
+                        change_at: None,
+                        change: None,
+                        bot: String::new(),
+                        observed_check: None,
+                    }
+                };
+                if matches!(on, github::PrEvent::ChecksPassed | github::PrEvent::ChecksFailed) {
+                    let checks_skip = |key: &str| {
+                        skip(key)
+                            || pr_guard_of_key(key).is_some_and(|pr_key| self.pr_guard_blocks(&c.id, pr_key, now))
+                    };
+                    let confirming: std::collections::HashSet<String> = if *on == github::PrEvent::ChecksPassed {
+                        self.green_confirmed
+                            .lock()
+                            .unwrap()
+                            .keys()
+                            .filter(|(wf, _)| wf == &cursor_key)
+                            .map(|(_, key)| key.clone())
+                            .collect()
+                    } else {
+                        std::collections::HashSet::new()
+                    };
+                    let mut state = self.checks_state.lock().unwrap().get(&cursor_key).cloned().unwrap_or_default();
+                    let result = github::poll_pr_checks(&token, &query, &mut state, &confirming, now, &checks_skip, &retry_keys).await;
+                    self.checks_state.lock().unwrap().insert(cursor_key.clone(), state);
+                    let scan = result?;
+                    if let Some(cycle_open_keys) = &scan.cycle_open_keys {
+                        let repo_prefix = format!("{}{}#", github::PR_KEY_PREFIX, slug.to_ascii_lowercase());
+                        let ev_tag = if *on == github::PrEvent::ChecksPassed { ":ci-pass:" } else { ":ci-fail:" };
+                        let mut store = self.store.lock().unwrap();
+                        if let Some(set) = store.deferred_github_keys.get_mut(&c.id) {
+                            let before = set.len();
+                            set.retain(|key| !(key.starts_with(&repo_prefix) && key.contains(ev_tag)) || cycle_open_keys.contains(key));
+                            if set.len() != before {
+                                if set.is_empty() {
+                                    store.deferred_github_keys.remove(&c.id);
+                                }
+                                let _ = self.save(&store);
+                            }
+                        }
+                    }
+                    let matches = if *on == github::PrEvent::ChecksPassed {
+                        let mut confirmed = self.green_confirmed.lock().unwrap();
+                        for key in &scan.evaluated_non_matches {
+                            confirmed.remove(&(cursor_key.clone(), key.clone()));
+                        }
+                        let mut ready = Vec::new();
+                        for m in scan.matches {
+                            let key = github::pr_match_key(&m.pr.repo, m.pr.number, m.event, &m.pr.head_sha, None);
+                            let fingerprint = m
+                                .checks
+                                .as_ref()
+                                .map(|checks| format!("{}:{}:{}", checks.total, checks.passed, checks.latest_at))
+                                .unwrap_or_default();
+                            let entry_key = (cursor_key.clone(), key);
+                            if confirmed.get(&entry_key).is_some_and(|prev| prev == &fingerprint) {
+                                ready.push(m);
+                            } else {
+                                confirmed.insert(entry_key, fingerprint);
+                            }
+                        }
+                        if let Some(cycle_open_keys) = scan.cycle_open_keys {
+                            confirmed.retain(|(wf, key), _| wf != &cursor_key || cycle_open_keys.contains(key));
+                        }
+                        ready
+                    } else {
+                        scan.matches
+                    };
+                    return Ok(Some(ScanTriggerOutcome {
+                        hits: matches.into_iter().map(to_hit).collect(),
+                        extra: vec![],
+                        advance_from: None,
+                        deferred: false,
+                        error: scan.error,
+                    }));
+                }
+                let existing = self.scan_cursors.lock().unwrap().get(&cursor_key).cloned();
+                let started_at = existing.as_ref().map_or(now, |s| s.started_at);
+                let prev_deferred = existing.as_ref().is_some_and(|s| s.deferred);
+                let after = existing.as_ref().map(|s| s.cursor.clone());
+                let scan = github::poll_prs(&token, &query, after.as_deref(), &skip, &retry_keys).await?;
+                if !scan.stale_retry_keys.is_empty() {
+                    self.drop_deferred_github_keys(&c.id, &scan.stale_retry_keys);
+                }
+                let advance_from = {
+                    let mut cursors = self.scan_cursors.lock().unwrap();
+                    if let Some(next) = scan.next_cursor.filter(|_| scan.truncated) {
+                        cursors.insert(cursor_key, GithubScanState { cursor: next, started_at, deferred: prev_deferred });
+                        None
+                    } else {
+                        cursors.remove(&cursor_key);
+                        Some(started_at)
+                    }
+                };
+                Ok(Some(ScanTriggerOutcome {
+                    hits: scan.matches.into_iter().map(to_hit).collect(),
+                    extra: vec![],
+                    advance_from,
+                    deferred: prev_deferred,
+                    error: None,
+                }))
+            }
+            Watch::Manual | Watch::Called | Watch::Schedule { .. } | Watch::LinearStatus { .. } | Watch::LinearAssigned { .. } => {
+                Ok(Some(plain(vec![], vec![])))
+            }
+        }
+    }
+
+    /// Routes every trigger hit from multi-trigger workflows through direct non-Join edges (OR)
+    /// and every `Join` node the trigger feeds into (AND). Holds no `store` mutex across any
+    /// `Storage` or network call.
+    async fn route_trigger_hits(
+        &self,
+        hits: Vec<TriggerHit>,
+        mut viewer: Option<String>,
+        now: DateTime<Utc>,
+    ) -> RoutedHits {
+        let mut out_hits = RoutedHits::default();
+        let mut seen_this_poll: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut direct_targets_this_poll: BTreeSet<(String, String, String)> = BTreeSet::new();
+        let mut linear_joined_this_poll: BTreeSet<(String, String, String)> = BTreeSet::new();
+        let mut pending_guard: Vec<(String, String, DateTime<Utc>)> = vec![];
+        let mut github_starts: HashMap<String, usize> = HashMap::new();
+        let mut pending_pr_guards: Vec<(String, String)> = vec![];
+        let mut issue_snapshots: HashMap<String, linear::IssueSnapshot> = HashMap::new();
+        let out = crate::graph::PortId(crate::graph::PortId::OUT.into());
+
+        for hit in hits {
+            let raw_key = subject_key(&hit.subject);
+            let is_github_pr_hit = matches!(hit.watch, Watch::GithubPr { .. });
+            let is_github_hit = matches!(hit.watch, Watch::GithubIssue { .. } | Watch::GithubPr { .. });
+            let snapshot_state = {
+                let store = self.store.lock().unwrap();
+                let Some(c) = store.connectors.iter().find(|c| c.id == hit.workflow_id && c.enabled) else { continue };
+                let graph = run_graph(c);
+                let still_same_watch = matches!(
+                    graph.node(&hit.trigger_id).map(|n| &n.kind),
+                    Some(NodeKind::Trigger { watch }) if watch == &hit.watch
+                );
+                if !still_same_watch {
+                    continue;
+                }
+                if let Some((project, issue)) = &hit.observed_check {
+                    if !store.still_observes_trigger(&hit.workflow_id, &hit.trigger_id.0, project, issue) {
+                        continue;
+                    }
+                }
+                let seen_key = format!("seen:{}:{}", hit.trigger_id.0, hit.event_key);
+                let seen_migrated = format!("seen:{}:{raw_key}", hit.trigger_id.0);
+                let label_prefix = format!("{seen_migrated}#");
+                let already_seen = c.handled.contains(&seen_key)
+                    || (matches!(hit.watch, Watch::LinearLabel { .. })
+                        && (c.handled.contains(&seen_migrated)
+                            || (hit.history_id.as_deref().is_none_or(str::is_empty)
+                                && c.handled.iter().any(|k| k.starts_with(&label_prefix)))));
+                if !hit.is_linear_change && already_seen {
+                    continue;
+                }
+                let issue_owned = match &hit.subject {
+                    Subject::LinearIssue { issue } if !hit.is_linear_change && hit.observed_check.is_none() && !is_github_hit => {
+                        store.working_on(issue).is_some_and(|(owner, thread)| owner.id != c.id || thread.is_some())
+                    }
+                    _ => false,
+                };
+                let other_handles_subject = !is_github_pr_hit
+                    && store.connectors.iter().any(|other| other.id != c.id && other.handled.iter().any(|h| h == &raw_key));
+                (graph, seen_key, store.workflow_bot_id(&c.id), c.join_gen, issue_owned, other_handles_subject)
+            };
+            let (graph, seen_key, workflow_bot, join_gen, issue_owned, other_handles_subject) = snapshot_state;
+            if !hit.is_linear_change && !seen_this_poll.insert((hit.workflow_id.clone(), seen_key.clone())) {
+                continue;
+            }
+
+            let outgoing = graph.next(&hit.trigger_id, &out);
+            let mut had_storage_error = false;
+            let mut deferred_direct = false;
+            let trig_pair = (hit.workflow_id.clone(), hit.trigger_id.0.clone());
+
+            let direct_targets = direct_targets_key(&graph, &hit.trigger_id);
+            if let Some(targets_key) = direct_targets {
+                let subj_key = subject_key(&hit.subject);
+                let direct_dedup = (hit.workflow_id.clone(), subj_key.clone(), targets_key);
+                let already_queued_this_poll = direct_targets_this_poll.contains(&direct_dedup);
+                if hit.is_linear_change {
+                    if let (Some(change), Some(change_at)) = (&hit.change, hit.change_at) {
+                        let direct_key = format!("{}:{}", hit.event_key, hit.trigger_id.0);
+                        let refused = self.guards.lock().unwrap().refusal(&hit.workflow_id, change, change_at, &pending_guard);
+                        match self.claim_change(&hit.workflow_id, &direct_key, change_at) {
+                            Ok(true) => match refused {
+                                Some(refusal) => self.refuse(&hit.workflow_id, &direct_key, &change.issue_id, refusal, now),
+                                None if already_queued_this_poll => {}
+                                None => {
+                                    direct_targets_this_poll.insert(direct_dedup);
+                                    out_hits.won_claims.push((hit.workflow_id.clone(), direct_key.clone()));
+                                    pending_guard.push((hit.workflow_id.clone(), change.issue_id.clone(), change_at));
+                                    if let Ok(input_val) = serde_json::to_value(&hit.input) {
+                                        out_hits.pending.push((
+                                            hit.workflow_id.clone(),
+                                            PendingStart {
+                                                id: direct_key.clone(),
+                                                subject: hit.subject.clone(),
+                                                input: input_val,
+                                                entry: hit.trigger_id.clone(),
+                                                issue_seed: None,
+                                                fire: Some(PendingFire {
+                                                    key: direct_key,
+                                                    issue: change.issue_id.clone(),
+                                                    at: stamp(change_at),
+                                                }),
+                                                queued_at: now.to_rfc3339(),
+                                            },
+                                        ));
+                                    }
+                                }
+                            },
+                            Ok(false) => {}
+                            Err(e) => {
+                                out_hits.errors.push(e);
+                                had_storage_error = true;
+                                out_hits.failed_triggers.insert(trig_pair.clone());
+                            }
+                        }
+                    }
+                } else if !already_queued_this_poll && !issue_owned && !other_handles_subject {
+                    let capped_github = is_github_hit && github_starts.get(&hit.workflow_id).copied().unwrap_or(0) >= GITHUB_STARTS_PER_CHECK;
+                    let pr_key = pr_guard_of_input(&hit.input);
+                    let pr_blocked = pr_key.as_deref().is_some_and(|pk| {
+                        self.pr_guard_blocks(&hit.workflow_id, pk, now)
+                            || self.guards.lock().unwrap().pr_refusal(&hit.workflow_id, pk, now, &pending_pr_guards).is_some()
+                    });
+                    if capped_github || pr_blocked {
+                        deferred_direct = true;
+                        out_hits.deferred_triggers.insert(trig_pair.clone());
+                        if pr_blocked && is_github_pr_hit {
+                            out_hits.deferred_github_keys.push((hit.workflow_id.clone(), raw_key.clone()));
+                        }
+                    } else {
+                        direct_targets_this_poll.insert(direct_dedup);
+                        if is_github_hit {
+                            *github_starts.entry(hit.workflow_id.clone()).or_default() += 1;
+                            out_hits.consumed_github_keys.push((hit.workflow_id.clone(), raw_key.clone()));
+                        }
+                        if let Some(pk) = pr_key {
+                            pending_pr_guards.push((hit.workflow_id.clone(), pk));
+                        }
+                        if matches!(hit.subject, Subject::SlackThread { .. }) {
+                            let bot = if !hit.bot.is_empty() { hit.bot.clone() } else { workflow_bot.clone() };
+                            out_hits.thread_bots.push((subj_key.clone(), bot));
+                        }
+                        if let Ok(input_val) = serde_json::to_value(&hit.input) {
+                            out_hits.pending.push((
+                                hit.workflow_id.clone(),
+                                PendingStart {
+                                    id: format!("{}:{}", hit.trigger_id.0, hit.event_key),
+                                    subject: hit.subject.clone(),
+                                    input: input_val,
+                                    entry: hit.trigger_id.clone(),
+                                    issue_seed: None,
+                                    fire: None,
+                                    queued_at: now.to_rfc3339(),
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let mut visited_joins = BTreeSet::new();
+            for target_id in outgoing {
+                let Some(target) = graph.node(target_id) else { continue };
+                let NodeKind::Join(join) = &target.kind else { continue };
+                if !visited_joins.insert(target.id.clone()) {
+                    continue;
+                }
+                let join_id = target.id.clone();
+                let inputs = graph.join_inputs(&join_id);
+                if inputs.len() < 2 {
+                    continue;
+                }
+                if graph.is_all_linear_join(&join_id) && matches!(join.match_by, crate::graph::JoinMatch::Auto) {
+                    let Subject::LinearIssue { issue: issue_id } = &hit.subject else { continue };
+                    let snapshot = match issue_snapshots.get(issue_id) {
+                        Some(snap) => snap.clone(),
+                        None => {
+                            let Some(key) = self.key(LINEAR_KEY) else { continue };
+                            match linear::issue_snapshot(&key, issue_id).await {
+                                Ok(snap) => {
+                                    issue_snapshots.insert(issue_id.clone(), snap.clone());
+                                    snap
+                                }
+                                Err(e) => {
+                                    out_hits.errors.push(e);
+                                    had_storage_error = true;
+                                    out_hits.failed_triggers.insert(trig_pair.clone());
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+                    let needs_viewer = inputs.iter().filter(|n| n.id != hit.trigger_id).any(|sibling| {
+                        matches!(&sibling.kind, NodeKind::Trigger { watch } if watch_needs_viewer(watch))
+                    });
+                    if viewer.is_none() && needs_viewer {
+                        let Some(key) = self.key(LINEAR_KEY) else { continue };
+                        match linear::viewer_id(&key).await {
+                            Ok(id) => viewer = Some(id),
+                            Err(e) => {
+                                out_hits.errors.push(e);
+                                had_storage_error = true;
+                                out_hits.failed_triggers.insert(trig_pair.clone());
+                                continue;
+                            }
+                        }
+                    }
+                    let all_siblings_match = inputs.iter().filter(|n| n.id != hit.trigger_id).all(|sibling| {
+                        matches!(&sibling.kind, NodeKind::Trigger { watch } if crate::trigger_join::matches_snapshot(watch, &snapshot, viewer.as_deref()))
+                    });
+                    if !all_siblings_match {
+                        continue;
+                    }
+                    let poll_dedup = (hit.workflow_id.clone(), join_id.0.clone(), issue_id.clone());
+                    let fire_key = crate::trigger_join::linear_join_fire_key(issue_id, hit.history_id.as_deref(), &hit.event_key, &join_id);
+                    if linear_joined_this_poll.contains(&poll_dedup) {
+                        match self.storage.claim_fire(&hit.workflow_id, &fire_key, &self.claimer, false) {
+                            Ok(true) => out_hits.won_claims.push((hit.workflow_id.clone(), fire_key)),
+                            Ok(false) => {}
+                            Err(e) => {
+                                out_hits.errors.push(e);
+                                had_storage_error = true;
+                                out_hits.failed_triggers.insert(trig_pair.clone());
+                            }
+                        }
+                        continue;
+                    }
+                    let refused = match (&hit.change, hit.change_at) {
+                        (Some(change), Some(change_at)) if hit.is_linear_change => {
+                            self.guards.lock().unwrap().refusal(&hit.workflow_id, change, change_at, &pending_guard)
+                        }
+                        _ => None,
+                    };
+                    let claim = if hit.is_linear_change {
+                        self.claim_change(&hit.workflow_id, &fire_key, hit.change_at.unwrap_or(now))
+                    } else {
+                        self.storage.claim_fire(&hit.workflow_id, &fire_key, &self.claimer, false)
+                    };
+                    match claim {
+                        Ok(true) => {
+                            if let Some(refusal) = refused {
+                                self.refuse(&hit.workflow_id, &fire_key, issue_id, refusal, now);
+                                continue;
+                            }
+                            out_hits.won_claims.push((hit.workflow_id.clone(), fire_key.clone()));
+                            linear_joined_this_poll.insert(poll_dedup);
+                            let sibling_input = match &hit.input {
+                                TriggerInput::Issue { id, identifier, title, description, url, .. } => TriggerInput::Issue {
+                                    id: id.clone(),
+                                    identifier: identifier.clone(),
+                                    title: title.clone(),
+                                    description: description.clone(),
+                                    url: url.clone(),
+                                    change: None,
+                                },
+                                other => other.clone(),
+                            };
+                            let triggers = inputs
+                                .iter()
+                                .map(|n| JoinedTrigger {
+                                    node_id: n.id.0.clone(),
+                                    node_name: n.name.clone(),
+                                    input: if n.id == hit.trigger_id { hit.input.clone() } else { sibling_input.clone() },
+                                })
+                                .collect();
+                            let joined_input = TriggerInput::Joined { primary: Box::new(hit.input.clone()), triggers };
+                            let fire = if hit.is_linear_change {
+                                let at = hit.change_at.unwrap_or(now);
+                                pending_guard.push((hit.workflow_id.clone(), issue_id.clone(), at));
+                                Some(PendingFire { key: fire_key.clone(), issue: issue_id.clone(), at: stamp(at) })
+                            } else {
+                                None
+                            };
+                            if let Ok(input_val) = serde_json::to_value(&joined_input) {
+                                out_hits.pending.push((
+                                    hit.workflow_id.clone(),
+                                    PendingStart {
+                                        id: fire_key,
+                                        subject: hit.subject.clone(),
+                                        input: input_val,
+                                        entry: join_id,
+                                        issue_seed: None,
+                                        fire,
+                                        queued_at: now.to_rfc3339(),
+                                    },
+                                ));
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            out_hits.errors.push(e);
+                            had_storage_error = true;
+                            out_hits.failed_triggers.insert(trig_pair.clone());
+                        }
+                    }
+                } else {
+                    let has_linear = inputs.iter().any(|n| matches!(&n.kind, NodeKind::Trigger { watch } if watch.is_linear()));
+                    let all_github_pr = !inputs.is_empty()
+                        && inputs.iter().all(|n| matches!(&n.kind, NodeKind::Trigger { watch: Watch::GithubPr { .. } }));
+                    let corr_keys = crate::trigger_join::correlation_keys(&join.match_by, has_linear, all_github_pr, &hit.input);
+                    if corr_keys.is_empty() {
+                        continue;
+                    }
+                    let storage_join = crate::trigger_join::namespaced_join_node(&join_id.0, join_gen);
+                    let mut arrival_claim: Option<String> = None;
+                    if hit.is_linear_change {
+                        let arrival_key = format!("arrival:{}:{}:{}", storage_join, hit.trigger_id.0, hit.event_key);
+                        match self.claim_change(&hit.workflow_id, &arrival_key, hit.change_at.unwrap_or(now)) {
+                            Ok(true) => {
+                                arrival_claim = Some(arrival_key.clone());
+                                out_hits.won_claims.push((hit.workflow_id.clone(), arrival_key));
+                            }
+                            Ok(false) => continue,
+                            Err(e) => {
+                                out_hits.errors.push(e);
+                                had_storage_error = true;
+                                out_hits.failed_triggers.insert(trig_pair.clone());
+                                continue;
+                            }
+                        }
+                    }
+                    let expected: Vec<String> = inputs.iter().map(|n| n.id.0.clone()).collect();
+                    let window_secs = u64::from(join.window_minutes) * 60;
+                    let arrival = crate::trigger_join::JoinArrival {
+                        trigger_node: hit.trigger_id.0.clone(),
+                        trigger_name: hit.trigger_name.clone(),
+                        event_key: hit.event_key.clone(),
+                        subject: hit.subject.clone(),
+                        input: hit.input.clone(),
+                        at: hit.at.clone(),
+                    };
+                    let mut join_storage_error = false;
+                    for corr_key in corr_keys {
+                        match self.storage.record_join_arrival(&hit.workflow_id, &storage_join, &corr_key, &expected, &arrival, window_secs, &self.claimer) {
+                            Ok(None) => {}
+                            Ok(Some(completed)) => {
+                                out_hits.completed_joins.push((hit.workflow_id.clone(), completed));
+                            }
+                            Err(e) => {
+                                out_hits.errors.push(e);
+                                had_storage_error = true;
+                                join_storage_error = true;
+                                out_hits.failed_triggers.insert(trig_pair.clone());
+                            }
+                        }
+                    }
+                    if join_storage_error {
+                        if let Some(ak) = arrival_claim.take() {
+                            let _ = self.storage.release_fire(&hit.workflow_id, &ak, &self.claimer);
+                            self.won.lock().unwrap().remove(&format!("{}\n{ak}", hit.workflow_id));
+                            out_hits.won_claims.retain(|(wf, k)| !(wf == &hit.workflow_id && k == &ak));
+                        }
+                    }
+                }
+            }
+
+            if !hit.is_linear_change && !had_storage_error && !deferred_direct {
+                let cap_prefix = match &hit.watch {
+                    Watch::LinearLabel { .. } | Watch::Observability { .. } | Watch::GithubIssue { .. } | Watch::GithubPr { .. } => None,
+                    _ => Some(format!("seen:{}:", hit.trigger_id.0)),
+                };
+                out_hits.seen_to_mark.push((hit.workflow_id, seen_key, cap_prefix));
+            }
+        }
+
+        out_hits
+    }
+
     /// Handled by any connector, or already inside a run that has not failed.
     fn busy(&self, key: &str) -> bool {
         if self.store.lock().unwrap().handled(key) {
@@ -4749,6 +6627,10 @@ impl Connectors {
 
     /// Moves the session's issue to the column the connector maps `stage` to.
     pub async fn stage(&self, connector: &str, subject: &Subject, stage: Stage) -> Result<String, String> {
+        self.stage_issue(connector, subject, None, stage).await
+    }
+
+    async fn stage_issue(&self, connector: &str, subject: &Subject, run_issue: Option<String>, stage: Stage) -> Result<String, String> {
         if is_run_now(subject) {
             return Ok("Run now started this session, which has no Linear issue to move".into());
         }
@@ -4764,7 +6646,11 @@ impl Connectors {
         let (issue, column) = {
             let store = self.store.lock().unwrap();
             let c = store.connector(connector)?;
-            (c.issue(subject)?, c.columns.get(stage).to_owned())
+            let issue = match run_issue {
+                Some(id) => id,
+                None => c.issue(subject)?,
+            };
+            (issue, c.columns.get(stage).to_owned())
         };
         if column.is_empty() {
             return Ok("this workflow has no column for that stage, so the issue stays where it is".into());
@@ -4876,7 +6762,8 @@ impl Connectors {
                 return Err(format!("workflow {:?} has no Linear team to file issues in: set one in its settings", c.name));
             }
             // Only an error this workflow's check found and started a run for, so the id is PostHog's.
-            if !matches!(c.trigger, Trigger::Observability { .. }) || !c.handled.iter().any(|handled| handled == key) {
+            let observes = c.effective_triggers().iter().any(|(_, _, w)| matches!(w, Watch::Observability { .. }));
+            if !observes || !c.handled.iter().any(|handled| handled == key) {
                 return Err(format!("workflow {:?} started no run for that PostHog error", c.name));
             }
             (c.team.trim().to_owned(), c.label.trim().to_owned(), store.observed_url(key)?)
@@ -5577,6 +7464,7 @@ fn trigger_source(input: &TriggerInput) -> &'static str {
         TriggerInput::Observed { .. } => crate::untrusted::POSTHOG_ERROR,
         TriggerInput::GithubIssue { .. } => crate::untrusted::GITHUB_ISSUE,
         TriggerInput::GithubPr { .. } => crate::untrusted::GITHUB_PR,
+        TriggerInput::Joined { primary, .. } => trigger_source(primary),
     }
 }
 
@@ -5584,7 +7472,12 @@ fn trigger_source(input: &TriggerInput) -> &'static str {
 /// where `framed` (`Connectors::framed`), and for a Linear change trigger, an observed error and
 /// GitHub items on a person's account too.
 fn frames(framed: bool, input: &TriggerInput) -> bool {
-    framed || matches!(input, TriggerInput::Issue { change: Some(_), .. } | TriggerInput::Observed { .. } | TriggerInput::GithubIssue { .. } | TriggerInput::GithubPr { .. })
+    match input {
+        TriggerInput::Joined { primary, triggers } => {
+            frames(framed, primary) || triggers.iter().any(|t| frames(framed, &t.input))
+        }
+        _ => framed || matches!(input, TriggerInput::Issue { change: Some(_), .. } | TriggerInput::Observed { .. } | TriggerInput::GithubIssue { .. } | TriggerInput::GithubPr { .. }),
+    }
 }
 
 /// The line that says what a change trigger saw: `Moved from Backlog to Ready to Dev by Ana.`,
@@ -5626,6 +7519,20 @@ fn trigger_text(input: &TriggerInput) -> String {
             "{title}\n\n{}\n\nSeen {occurrences} times, first {first_seen}, last {last_seen}.\n{url}",
             description.as_deref().unwrap_or("(no description)")
         ),
+        TriggerInput::Joined { primary, triggers } => {
+            if triggers.is_empty() {
+                trigger_text(primary)
+            } else {
+                triggers
+                    .iter()
+                    .map(|t| {
+                        let heading = if t.node_name.trim().is_empty() { t.node_id.as_str() } else { t.node_name.as_str() };
+                        format!("## {heading}\n{}", trigger_text(&t.input))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            }
+        }
         TriggerInput::GithubIssue { repo, number, title, body, url, author, labels, .. } => {
             let title = pinned_lines::flat(title, pinned_lines::FIELD_CHARS);
             let author = pinned_lines::flat(author, pinned_lines::FIELD_CHARS);
@@ -5730,9 +7637,20 @@ fn format_review_comments(comments: &[github::ReviewComment]) -> String {
 /// The text of the message that started a Slack run: the mention inside a thread that was
 /// already there, else the top-level message. Empty for an issue trigger.
 fn trigger_mention(input: &TriggerInput) -> String {
-    let TriggerInput::Slack { posts, thread, request, .. } = input else { return String::new() };
-    let ts = request.as_deref().unwrap_or(thread);
-    posts.iter().find(|post| post.ts == ts).or_else(|| posts.first()).map(|post| post.text.clone()).unwrap_or_default()
+    match input {
+        TriggerInput::Slack { posts, thread, request, .. } => {
+            let ts = request.as_deref().unwrap_or(thread);
+            posts.iter().find(|post| post.ts == ts).or_else(|| posts.first()).map(|post| post.text.clone()).unwrap_or_default()
+        }
+        TriggerInput::Joined { primary, triggers } => {
+            let found = trigger_mention(primary);
+            if !found.is_empty() {
+                return found;
+            }
+            triggers.iter().map(|t| trigger_mention(&t.input)).find(|m| !m.is_empty()).unwrap_or_default()
+        }
+        _ => String::new(),
+    }
 }
 
 /// Whether a machine refused a run only because Keep memory free holds its memory back.
@@ -5789,14 +7707,23 @@ fn split_at_request<'a>(posts: &'a [TriggerPost], request: Option<&str>) -> (&'a
 
 /// The thread a classify reads as context only, for a run a mention started inside it.
 fn thread_context(trigger: &TriggerInput) -> Option<String> {
-    let TriggerInput::Slack { posts, request, .. } = trigger else { return None };
-    let (earlier, _) = split_at_request(posts, request.as_deref());
-    (!earlier.is_empty()).then(|| post_lines(earlier))
+    match trigger {
+        TriggerInput::Slack { posts, request, .. } => {
+            let (earlier, _) = split_at_request(posts, request.as_deref());
+            (!earlier.is_empty()).then(|| post_lines(earlier))
+        }
+        TriggerInput::Joined { primary, triggers } => {
+            thread_context(primary).or_else(|| triggers.iter().find_map(|t| thread_context(&t.input)))
+        }
+        _ => None,
+    }
 }
 
 fn set_note(trigger: &mut TriggerInput, note: String) {
-    if let TriggerInput::Slack { note: slot, .. } = trigger {
-        *slot = Some(note);
+    match trigger {
+        TriggerInput::Slack { note: slot, .. } => *slot = Some(note),
+        TriggerInput::Joined { primary, .. } => set_note(primary, note),
+        _ => {}
     }
 }
 
@@ -5816,6 +7743,123 @@ pub(crate) fn render_template(text: &str, run: &runner::Run) -> String {
     render_for(text, run, false)
 }
 
+fn trigger_slug(name: &str) -> String {
+    let mut out = String::new();
+    let mut sep = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            if sep && !out.is_empty() {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+            sep = false;
+        } else {
+            sep = true;
+        }
+    }
+    out
+}
+
+fn trigger_fields(input: &TriggerInput, framed: bool) -> serde_json::Map<String, Value> {
+    let mut map = serde_json::Map::new();
+    let framed = frames(framed, input);
+    let source = trigger_source(input);
+    let outside = |value: String| match framed && !value.trim().is_empty() {
+        true => crate::untrusted::frame(source, &value),
+        false => value,
+    };
+    map.insert("text".into(), outside(trigger_text(input)).into());
+    map.insert("mention".into(), outside(trigger_mention(input)).into());
+    match input {
+        TriggerInput::Issue { identifier, title, url, change, .. } => {
+            map.insert("identifier".into(), identifier.clone().into());
+            map.insert("title".into(), outside(title.clone()).into());
+            map.insert("url".into(), url.clone().into());
+            if let Some(change) = change {
+                let named = |name: &Option<String>| outside(name.clone().unwrap_or_default());
+                let change = json!({
+                    "kind": change.kind,
+                    "from": named(&change.from),
+                    "to": named(&change.to),
+                    "by": outside(change.by.clone()),
+                    "at": change.at,
+                });
+                map.insert("change".into(), change);
+            }
+        }
+        TriggerInput::Slack { channel, channel_name, thread, .. } => {
+            map.insert("channel".into(), channel.clone().into());
+            map.insert("channel_name".into(), outside(channel_name.clone()).into());
+            map.insert("thread".into(), thread.clone().into());
+        }
+        TriggerInput::Observed { title, url, .. } => {
+            map.insert("title".into(), outside(title.clone()).into());
+            map.insert("url".into(), outside(url.clone()).into());
+        }
+        TriggerInput::GithubIssue { repo, number, id, title, body, url, author, labels } => {
+            map.insert("repo".into(), repo.clone().into());
+            map.insert("number".into(), (*number).into());
+            map.insert("identifier".into(), format!("{repo}#{number}").into());
+            map.insert("id".into(), (*id).into());
+            map.insert("title".into(), outside(title.clone()).into());
+            map.insert("body".into(), outside(body.clone().unwrap_or_default()).into());
+            map.insert("author".into(), outside(author.clone()).into());
+            map.insert("labels".into(), outside(labels.join(", ")).into());
+            map.insert("url".into(), outside(url.clone()).into());
+        }
+        TriggerInput::GithubPr { event, repo, number, id, title, body, url, author, draft, head_ref, head_sha, base_ref, labels, checks, review, merged_at } => {
+            map.insert("repo".into(), repo.clone().into());
+            map.insert("number".into(), (*number).into());
+            map.insert("identifier".into(), format!("{repo}#{number}").into());
+            map.insert("id".into(), (*id).into());
+            map.insert("event".into(), event.as_str().into());
+            map.insert("title".into(), outside(title.clone()).into());
+            map.insert("body".into(), outside(body.clone().unwrap_or_default()).into());
+            map.insert("author".into(), outside(author.clone()).into());
+            map.insert("draft".into(), (*draft).into());
+            map.insert("head".into(), outside(head_ref.clone()).into());
+            map.insert("head_sha".into(), head_sha.clone().into());
+            map.insert("base".into(), outside(base_ref.clone()).into());
+            map.insert("labels".into(), outside(labels.join(", ")).into());
+            map.insert("url".into(), outside(url.clone()).into());
+            let (total, passed, failed_count, failed_text) = match checks {
+                Some(c) => (c.total as u64, c.passed as u64, c.failed.len() as u64, format_failed_checks(&c.failed)),
+                None => (0, 0, 0, String::new()),
+            };
+            map.insert("checks_total".into(), total.into());
+            map.insert("checks_passed".into(), passed.into());
+            map.insert("checks_failed".into(), failed_count.into());
+            map.insert("failed_checks".into(), outside(failed_text).into());
+            let (rev_id, rev_state, reviewer, rev_body, rev_url, rev_comments) = match review {
+                Some(r) => (r.id, r.state.clone(), r.author.clone(), r.body.clone().unwrap_or_default(), r.url.clone(), format_review_comments(&r.comments)),
+                None => (0, String::new(), String::new(), String::new(), String::new(), String::new()),
+            };
+            map.insert("review_id".into(), rev_id.into());
+            map.insert("review_state".into(), rev_state.into());
+            map.insert("reviewer".into(), outside(reviewer).into());
+            map.insert("review_body".into(), outside(rev_body).into());
+            map.insert("review_url".into(), outside(rev_url).into());
+            map.insert("review_comments".into(), outside(rev_comments).into());
+            map.insert("merged_at".into(), merged_at.clone().unwrap_or_default().into());
+        }
+        TriggerInput::Joined { primary, triggers } => {
+            for (k, v) in trigger_fields(primary, framed) {
+                if k != "text" && k != "mention" {
+                    map.insert(k, v);
+                }
+            }
+            for joined in triggers {
+                for (k, v) in trigger_fields(&joined.input, framed) {
+                    if k != "text" && k != "mention" {
+                        map.entry(k).or_insert(v);
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
 /// `render_template` for text that goes to a session. Where `framed` each trigger value
 /// written outside pinned (the issue's or thread's text, the mention, the title, the channel's
 /// name) is filled in framed as data from outside pinned; the template's own text is not.
@@ -5824,79 +7868,24 @@ fn render_for(text: &str, run: &runner::Run, framed: bool) -> String {
         return text.to_owned();
     }
     let mut trigger = serde_json::Map::new();
+    let mut triggers = serde_json::Map::new();
     if let Ok(input) = trigger_of(run) {
-        let framed = frames(framed, &input);
-        let outside = |value: String| match framed && !value.trim().is_empty() {
-            true => crate::untrusted::frame(trigger_source(&input), &value),
-            false => value,
-        };
-        trigger.insert("text".into(), outside(trigger_text(&input)).into());
-        trigger.insert("mention".into(), outside(trigger_mention(&input)).into());
-        match input.clone() {
-            TriggerInput::Issue { identifier, title, url, change, .. } => {
-                trigger.insert("identifier".into(), identifier.into());
-                trigger.insert("title".into(), outside(title).into());
-                trigger.insert("url".into(), url.into());
-                if let Some(change) = change {
-                    let named = |name: Option<String>| outside(name.unwrap_or_default());
-                    let change = json!({ "kind": change.kind, "from": named(change.from), "to": named(change.to), "by": outside(change.by), "at": change.at });
-                    trigger.insert("change".into(), change);
+        trigger = trigger_fields(&input, framed);
+        if let TriggerInput::Joined { triggers: joined_list, .. } = &input {
+            let joined_framed = frames(framed, &input);
+            for joined in joined_list {
+                let value = Value::Object(trigger_fields(&joined.input, joined_framed));
+                if !joined.node_id.is_empty() {
+                    triggers.insert(joined.node_id.clone(), value.clone());
                 }
-            }
-            TriggerInput::Slack { channel, channel_name, thread, .. } => {
-                trigger.insert("channel".into(), channel.into());
-                trigger.insert("channel_name".into(), outside(channel_name).into());
-                trigger.insert("thread".into(), thread.into());
-            }
-            TriggerInput::Observed { title, url, .. } => {
-                trigger.insert("title".into(), outside(title).into());
-                trigger.insert("url".into(), outside(url).into());
-            }
-            TriggerInput::GithubIssue { repo, number, id, title, body, url, author, labels } => {
-                trigger.insert("repo".into(), repo.clone().into());
-                trigger.insert("number".into(), number.into());
-                trigger.insert("identifier".into(), format!("{repo}#{number}").into());
-                trigger.insert("id".into(), id.into());
-                trigger.insert("title".into(), outside(title).into());
-                trigger.insert("body".into(), outside(body.unwrap_or_default()).into());
-                trigger.insert("author".into(), outside(author).into());
-                trigger.insert("labels".into(), outside(labels.join(", ")).into());
-                trigger.insert("url".into(), outside(url).into());
-            }
-            TriggerInput::GithubPr { event, repo, number, id, title, body, url, author, draft, head_ref, head_sha, base_ref, labels, checks, review, merged_at } => {
-                trigger.insert("repo".into(), repo.clone().into());
-                trigger.insert("number".into(), number.into());
-                trigger.insert("identifier".into(), format!("{repo}#{number}").into());
-                trigger.insert("id".into(), id.into());
-                trigger.insert("event".into(), event.as_str().into());
-                trigger.insert("title".into(), outside(title).into());
-                trigger.insert("body".into(), outside(body.unwrap_or_default()).into());
-                trigger.insert("author".into(), outside(author).into());
-                trigger.insert("draft".into(), draft.into());
-                trigger.insert("head".into(), outside(head_ref).into());
-                trigger.insert("head_sha".into(), head_sha.into());
-                trigger.insert("base".into(), outside(base_ref).into());
-                trigger.insert("labels".into(), outside(labels.join(", ")).into());
-                trigger.insert("url".into(), outside(url).into());
-                let (total, passed, failed_count, failed_text) = match checks {
-                    Some(c) => (c.total as u64, c.passed as u64, c.failed.len() as u64, format_failed_checks(&c.failed)),
-                    None => (0, 0, 0, String::new()),
-                };
-                trigger.insert("checks_total".into(), total.into());
-                trigger.insert("checks_passed".into(), passed.into());
-                trigger.insert("checks_failed".into(), failed_count.into());
-                trigger.insert("failed_checks".into(), outside(failed_text).into());
-                let (rev_id, rev_state, reviewer, rev_body, rev_url, rev_comments) = match review {
-                    Some(r) => (r.id, r.state, r.author, r.body.unwrap_or_default(), r.url, format_review_comments(&r.comments)),
-                    None => (0, String::new(), String::new(), String::new(), String::new(), String::new()),
-                };
-                trigger.insert("review_id".into(), rev_id.into());
-                trigger.insert("review_state".into(), rev_state.into());
-                trigger.insert("reviewer".into(), outside(reviewer).into());
-                trigger.insert("review_body".into(), outside(rev_body).into());
-                trigger.insert("review_url".into(), outside(rev_url).into());
-                trigger.insert("review_comments".into(), outside(rev_comments).into());
-                trigger.insert("merged_at".into(), merged_at.unwrap_or_default().into());
+                let name = joined.node_name.trim();
+                if !name.is_empty() {
+                    triggers.entry(name.to_owned()).or_insert_with(|| value.clone());
+                    let slug = trigger_slug(name);
+                    if !slug.is_empty() {
+                        triggers.entry(slug).or_insert_with(|| value.clone());
+                    }
+                }
             }
         }
     }
@@ -5906,6 +7895,7 @@ fn render_for(text: &str, run: &runner::Run, framed: bool) -> String {
     }
     let data = serde_json::json!({
         "trigger": trigger,
+        "triggers": triggers,
         "answers": answers,
         "issue": run.context.get("issue").cloned().unwrap_or(Value::Null),
         "vars": run.context.get("vars").cloned().unwrap_or(Value::Null),
@@ -5991,7 +7981,11 @@ fn decide_state(trigger: &TriggerInput, framed: bool) -> Value {
             let message = posts.first().map(|post| post.text.as_str()).unwrap_or("");
             json!({ "channel": format!("#{}", outside(channel_name)), "author": outside(author), "message": outside(message) })
         }
-        TriggerInput::Issue { .. } | TriggerInput::Observed { .. } | TriggerInput::GithubIssue { .. } | TriggerInput::GithubPr { .. } => {
+        TriggerInput::Issue { .. }
+        | TriggerInput::Observed { .. }
+        | TriggerInput::GithubIssue { .. }
+        | TriggerInput::GithubPr { .. }
+        | TriggerInput::Joined { .. } => {
             json!({ "message": outside(&trigger_text(trigger)) })
         }
     }
@@ -6187,7 +8181,9 @@ fn run_opening(run: &runner::Run, owner: &Connector, prompt: &str, seeded: bool,
     let history = seeded.then(|| runner::history(run));
     let mut opened = graph_opening(owner, &trigger, &direct_answers(run, library), &talk, history.as_deref(), exe, framed)?;
     let names = library.get(&run.connector).map(issue_vars).unwrap_or_default();
-    if matches!(trigger, TriggerInput::Slack { .. }) && !names.is_empty() {
+    let is_slack = matches!(trigger, TriggerInput::Slack { .. })
+        || matches!(&trigger, TriggerInput::Joined { primary, .. } if matches!(primary.as_ref(), TriggerInput::Slack { .. }));
+    if is_slack && !names.is_empty() {
         if let Some(prompt) = opened.args.last_mut() {
             prompt.push_str(&run_set_line(&names, exe));
         }
@@ -6225,14 +8221,17 @@ fn run_set_line(names: &[String], exe: &str) -> String {
     )
 }
 
-/// The session today's builders would open for `owner`, plus the run's direct answers, the talk, and,
-/// when restarting a lost conversation, the history first. A migrated connector passes an empty talk
-/// and no history, and the result equals `run` or `slack_run` plus `append_answers`.
-pub fn graph_opening(owner: &Connector, trigger: &TriggerInput, answers: &[ClassifyAnswers], talk: &str, history: Option<&str>, exe: &str, framed: bool) -> Result<Run, String> {
-    let framed = frames(framed, trigger);
-    let mut opened = match trigger {
+fn open_single_trigger(owner: &Connector, trigger: &TriggerInput, exe: &str, framed: bool) -> Run {
+    match trigger {
         TriggerInput::Issue { id, identifier, title, description, url, change } => {
-            let issue = linear::Issue { id: id.clone(), identifier: identifier.clone(), title: title.clone(), description: description.clone(), url: url.clone() };
+            let issue = linear::Issue {
+                id: id.clone(),
+                identifier: identifier.clone(),
+                title: title.clone(),
+                description: description.clone(),
+                url: url.clone(),
+                history_id: None,
+            };
             issue_run_for(owner, &issue, change.as_ref(), exe, framed)
         }
         TriggerInput::Slack { channel, channel_name, thread, posts, note, mentioned, .. } => {
@@ -6253,6 +8252,40 @@ pub fn graph_opening(owner: &Connector, trigger: &TriggerInput, answers: &[Class
             &pinned_lines::guard(&trigger_text(trigger)),
             exe,
         ),
+        TriggerInput::Joined { .. } => observed_opening(owner, "", "", &pinned_lines::guard(&trigger_text(trigger)), exe),
+    }
+}
+
+/// The session today's builders would open for `owner`, plus the run's direct answers, the talk, and,
+/// when restarting a lost conversation, the history first. A migrated connector passes an empty talk
+/// and no history, and the result equals `run` or `slack_run` plus `append_answers`.
+pub fn graph_opening(owner: &Connector, trigger: &TriggerInput, answers: &[ClassifyAnswers], talk: &str, history: Option<&str>, exe: &str, framed: bool) -> Result<Run, String> {
+    let framed = frames(framed, trigger);
+    let mut opened = match trigger {
+        TriggerInput::Joined { primary, triggers } => {
+            let mut opened = open_single_trigger(owner, primary, exe, framed);
+            let extras: Vec<String> = triggers
+                .iter()
+                .filter(|t| &t.input != primary.as_ref())
+                .map(|t| {
+                    let heading = if t.node_name.trim().is_empty() { t.node_id.as_str() } else { t.node_name.as_str() };
+                    let body = pinned_lines::guard(&trigger_text(&t.input));
+                    let shown = match framed && !body.trim().is_empty() {
+                        true => crate::untrusted::frame(trigger_source(&t.input), &body),
+                        false => body,
+                    };
+                    format!("Additional trigger ({heading}):\n{shown}")
+                })
+                .collect();
+            if !extras.is_empty() {
+                if let Some(prompt) = opened.args.last_mut() {
+                    prompt.push_str("\n\n");
+                    prompt.push_str(&extras.join("\n\n"));
+                }
+            }
+            opened
+        }
+        other => open_single_trigger(owner, other, exe, framed),
     };
     for group in answers {
         if group.answers.is_empty() {
@@ -6286,13 +8319,19 @@ pub fn graph_opening(owner: &Connector, trigger: &TriggerInput, answers: &[Class
 }
 
 fn note_followed(store: &mut Store, connector: &str, run: &runner::Run) {
-    let Ok(TriggerInput::Slack { channel, thread, posts, .. }) = trigger_of(run) else { return };
+    let Ok(trigger) = trigger_of(run) else { return };
+    let slack = match &trigger {
+        TriggerInput::Slack { .. } => Some(&trigger),
+        TriggerInput::Joined { primary, .. } if matches!(primary.as_ref(), TriggerInput::Slack { .. }) => Some(primary.as_ref()),
+        _ => None,
+    };
+    let Some(TriggerInput::Slack { channel, thread, posts, .. }) = slack else { return };
     let Some(connector) = store.connectors.iter_mut().find(|c| c.id == connector) else { return };
-    let key = thread_key(&channel, &thread);
+    let key = thread_key(channel, thread);
     if connector.followed.contains_key(&key) {
         return;
     }
-    let cursor = posts.last().map(|post| post.ts.clone()).unwrap_or(thread);
+    let cursor = posts.last().map(|post| post.ts.clone()).unwrap_or_else(|| thread.clone());
     connector.followed.insert(key, Followed { cursor, seen: None, replied: false });
 }
 
@@ -6464,6 +8503,7 @@ impl Connectors {
         }
         drop(_guard);
         let error = self.unreadable().into_iter().fold(error, |error, why| merge_error(error, Some(why)));
+        let error = merge_error(error, self.store_broken.lock().unwrap().clone());
         let error = merge_error(error, self.runs_broken.lock().unwrap().clone());
         let check = Check { at: chrono::Utc::now().to_rfc3339(), error };
         *self.checked.lock().unwrap() = Some(check.clone());
@@ -6654,28 +8694,84 @@ impl Connectors {
     /// because it has no Linear or Slack network.
     #[doc(hidden)]
     pub fn begin(&self, connector: String, subject: Subject, input: TriggerInput, at: &str) -> Result<(), String> {
-        if let Some(why) = unreadable_step(&self.library(), &self.names(), &connector) {
-            return Err(why);
+        match self.begin_at(connector, subject, input, at, None, None)? {
+            StartOutcome::Started | StartOutcome::AlreadyOpen => Ok(()),
+            StartOutcome::PermanentRefusal(why) => Err(why),
+        }
+    }
+
+    fn begin_at(
+        &self,
+        connector: String,
+        subject: Subject,
+        input: TriggerInput,
+        at: &str,
+        entry: Option<crate::graph::NodeId>,
+        issue_seed: Option<crate::trigger_join::FiledIssueSeed>,
+    ) -> Result<StartOutcome, String> {
+        let library = self.library();
+        if let Some(why) = unreadable_step(&library, &self.names(), &connector) {
+            return Ok(StartOutcome::PermanentRefusal(why));
         }
         if run_open(&self.runs.lock().unwrap(), &connector, &subject) {
-            return Ok(());
+            return Ok(StartOutcome::AlreadyOpen);
         }
         let value = serde_json::to_value(&input).map_err(|e| e.to_string())?;
-        let run = runner::start(&self.library(), &connector, subject, value, at);
+        let mut run = match entry {
+            Some(node) => runner::start_at(&library, &connector, node, subject.clone(), value, at),
+            None => runner::start(&library, &connector, subject.clone(), value, at),
+        };
         if let Status::Failed { why } = &run.status {
-            return Err(why.clone());
+            return Ok(StartOutcome::PermanentRefusal(why.clone()));
         }
+        if library.get(&connector).is_some_and(Graph::is_multi_trigger) {
+            run.context["_multi_trigger"] = json!(true);
+        }
+        if let Some(seed) = issue_seed {
+            run.context["issue"] = json!({
+                "id": seed.id,
+                "identifier": seed.identifier,
+                "url": seed.url,
+            });
+            if let Subject::SlackThread { channel, thread } = &subject {
+                let mut store = self.store.lock().unwrap();
+                let key = thread_key(channel, thread);
+                if let Some(idx) = store.connectors.iter().position(|c| c.id == connector) {
+                    let prev = store.connectors[idx].created.insert(
+                        key.clone(),
+                        Filed {
+                            id: seed.id,
+                            identifier: seed.identifier,
+                            url: seed.url,
+                        },
+                    );
+                    if let Err(e) = self.save(&store) {
+                        if let Some(old) = prev {
+                            store.connectors[idx].created.insert(key, old);
+                        } else {
+                            store.connectors[idx].created.remove(&key);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        let run_id = run.id.clone();
         self.runs.lock().unwrap().push(run);
-        self.save_runs()
+        if let Err(e) = self.save_runs() {
+            self.runs.lock().unwrap().retain(|r| r.id != run_id);
+            return Err(e);
+        }
+        Ok(StartOutcome::Started)
     }
 
     /// A graph's start: a hub's team decides before its first step, which may move an issue,
     /// classify with a model or post to Slack.
-    async fn start_graph(&self, event: Event) -> Result<(), String> {
+    async fn start_graph(&self, event: Event) -> Result<StartOutcome, String> {
         match self.admit(&event).await? {
             Admitted::Go => self.begin_admitted(event, None).await,
             Admitted::Reserved(id) => self.begin_admitted(event, Some(id)).await,
-            Admitted::Held | Admitted::Waiting => Ok(()),
+            Admitted::Held | Admitted::Waiting => Ok(StartOutcome::Started),
         }
     }
 
@@ -6692,7 +8788,10 @@ impl Connectors {
         match event {
             Event::Run(run) => self.hand_over_run(run, open, false, None).await,
             graph @ Event::Graph { .. } => {
-                self.start_graph(graph).await?;
+                match self.start_graph(graph).await? {
+                    StartOutcome::Started | StartOutcome::AlreadyOpen => {}
+                    StartOutcome::PermanentRefusal(why) => return Err(why),
+                }
                 self.drive_locked(open).await
             }
         }
@@ -6714,11 +8813,10 @@ impl Connectors {
     /// does not start, or ends before a session (`drive_locked`), releases it. The run keeps the
     /// reserved run whose place it holds (`runner::Run::reservation`), stored with the runs, so
     /// each of its sessions opens only in that place, after a restart too.
-    async fn begin_admitted(&self, event: Event, reservation: Option<String>) -> Result<(), String> {
-        let Event::Graph { connector, subject, input, at } = event else { return Err("not a graph event".into()) };
-        let fresh = !run_open(&self.runs.lock().unwrap(), &connector, &subject);
-        let begun = self.begin(connector.clone(), subject.clone(), input, &at);
-        let started = begun.is_ok() && fresh && run_open(&self.runs.lock().unwrap(), &connector, &subject);
+    async fn begin_admitted(&self, event: Event, reservation: Option<String>) -> Result<StartOutcome, String> {
+        let Event::Graph { connector, subject, input, at, entry, issue_seed } = event else { return Err("not a graph event".into()) };
+        let begun = self.begin_at(connector.clone(), subject.clone(), input, &at, entry, issue_seed);
+        let started = matches!(&begun, Ok(StartOutcome::Started));
         match started && self.admission.get().is_some() {
             true => {
                 if reservation.is_some() {
@@ -7215,7 +9313,8 @@ impl Connectors {
                 Ok(Supplied::Done)
             }
             Effect::StagePicked { connector } => {
-                self.stage(&connector, &run.subject, Stage::Picked).await?;
+                let run_issue = run_issue_id(run);
+                self.stage_issue(&connector, &run.subject, run_issue, Stage::Picked).await?;
                 Ok(Supplied::Done)
             }
             Effect::Open { owner, prompt, seeded, session } => self.perform_open(run, &owner, &prompt, seeded, &session, library, open).await,
@@ -7480,9 +9579,10 @@ impl Connectors {
                 self.restore_inbox(inbox);
                 Err(format!("{TRY_OPEN_AGAIN}{}", open_again(&folder, &why)))
             }
-            // A reply or a page already reached the thread. Dropping the claim here makes the next
-            // check treat the same message as new and post that reply again.
-            Err(why) if Self::posted_in_thread(run) => {
+            // A reply or a page already reached the thread, or this is a multi-trigger run
+            // (already committed through `pending_starts`): retry the open in place without
+            // releasing claims or re-walking from the trigger.
+            Err(why) if Self::posted_in_thread(run) || run.context.get("_multi_trigger").and_then(Value::as_bool) == Some(true) => {
                 self.restore_inbox(inbox);
                 Err(self.posted_open_failed(owner, &run.subject, &folder, &why))
             }
@@ -7616,14 +9716,22 @@ impl Connectors {
         };
         let issue = render_template(issue, run);
         let issue = if issue.trim().is_empty() {
-            self.store
-                .lock()
-                .unwrap()
-                .connectors
-                .iter()
-                .find(|c| c.id == connector)
-                .and_then(|c| c.created.get(&thread_key(channel, thread)))
-                .map(|filed| filed.identifier.clone())
+            run.context
+                .get("issue")
+                .and_then(|v| v.get("identifier"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    self.store
+                        .lock()
+                        .unwrap()
+                        .connectors
+                        .iter()
+                        .find(|c| c.id == connector)
+                        .and_then(|c| c.created.get(&thread_key(channel, thread)))
+                        .map(|filed| filed.identifier.clone())
+                })
                 .ok_or_else(|| "no issue filed for this thread yet: file one or name an issue".to_owned())?
         } else {
             issue.trim().to_owned()
@@ -7637,17 +9745,19 @@ impl Connectors {
         if column.trim().is_empty() {
             return Err("a move step needs a column".into());
         }
-        if is_run_now(&run.subject) || is_observed(&run.subject) || is_github(&run.subject) {
-            return Err("this run has no Linear issue to move".into());
-        }
-        let issue = {
-            let store = self.store.lock().unwrap();
-            store.connector(connector)?.issue(&run.subject)?
+        let issue = match run_issue_id(run) {
+            Some(id) => id,
+            None => {
+                if is_run_now(&run.subject) || is_observed(&run.subject) || is_github(&run.subject) {
+                    return Err("this run has no Linear issue to move".into());
+                }
+                let store = self.store.lock().unwrap();
+                store.connector(connector)?.issue(&run.subject)?
+            }
         };
         let key = self.key(LINEAR_KEY).ok_or("Linear is not connected")?;
         self.wrote(&issue, Field::State, Some(column.trim()));
         linear::move_issue(&key, &issue, column.trim()).await?;
-        let _ = run;
         Ok(Supplied::Done)
     }
 
@@ -7722,6 +9832,7 @@ impl Connectors {
 
     /// Checks the key against Linear before keeping it.
     pub async fn connect_linear(&self, key: &str) -> Result<linear::Account, String> {
+        self.ensure_store_readable()?;
         let key = key.trim();
         let account = linear::account(key).await?;
         self.storage.write_key(LINEAR_KEY, key)?;
@@ -7733,6 +9844,7 @@ impl Connectors {
     }
 
     pub fn disconnect_linear(&self) -> Result<(), String> {
+        self.ensure_store_readable()?;
         self.storage.remove_key(LINEAR_KEY);
         let mut store = self.store.lock().unwrap();
         store.linear = None;
@@ -7745,6 +9857,7 @@ impl Connectors {
             labels: linear::label_names(&key).await?,
             columns: linear::state_names(&key).await?,
             teams: linear::team_names(&key).await?,
+            users: linear::users(&key).await?,
         })
     }
 
@@ -7752,6 +9865,7 @@ impl Connectors {
     /// same user in the same workspace, replaces that bot's token in place; any other adds a bot,
     /// and the first one becomes the default.
     pub async fn connect_slack(&self, token: &str) -> Result<slack::Connected, String> {
+        self.ensure_store_readable()?;
         let token = token.trim();
         let mut bot = slack::bot(token).await?;
         bot.key_hint = upstash::hint(token);
@@ -7783,6 +9897,7 @@ impl Connectors {
     /// Refused while a workflow, paused ones too, watches Slack with the bot: by naming it, or by
     /// naming none while it is the default.
     pub fn disconnect_slack(&self, bot: &str) -> Result<(), String> {
+        self.ensure_store_readable()?;
         let mut store = self.store.lock().unwrap();
         let at = match bot {
             "" => (!store.slack_bots.is_empty()).then_some(0),
@@ -7950,6 +10065,7 @@ impl Connectors {
 
     /// Checks the token against GitHub before keeping it.
     pub async fn connect_github(&self, token: &str) -> Result<github::Account, String> {
+        self.ensure_store_readable()?;
         let token = token.trim();
         let account = github::account(token).await?;
         self.storage.write_key(GITHUB_KEY, token)?;
@@ -7959,6 +10075,13 @@ impl Connectors {
         for connector in &mut store.connectors {
             if matches!(connector.trigger, Trigger::GithubIssue { .. } | Trigger::GithubPr { .. }) {
                 connector.since = now.clone();
+            }
+            if connector.is_multi_trigger() {
+                for (tid, _, watch) in connector.effective_triggers() {
+                    if matches!(watch, Watch::GithubIssue { .. } | Watch::GithubPr { .. }) {
+                        connector.trigger_since.insert(tid.0, now.clone());
+                    }
+                }
             }
         }
         store.deferred_github_keys.clear();
@@ -7971,6 +10094,7 @@ impl Connectors {
     }
 
     pub fn disconnect_github(&self) -> Result<(), String> {
+        self.ensure_store_readable()?;
         self.storage.remove_key(GITHUB_KEY);
         let mut store = self.store.lock().unwrap();
         store.github = None;
@@ -7979,6 +10103,7 @@ impl Connectors {
 
     /// Checks the key against the gateway before keeping it.
     pub async fn connect_vercel(&self, key: &str) -> Result<vercel::Account, String> {
+        self.ensure_store_readable()?;
         let key = key.trim();
         let account = vercel::account(key).await?;
         self.storage.write_key(VERCEL_KEY, key)?;
@@ -7990,6 +10115,7 @@ impl Connectors {
     }
 
     pub fn disconnect_vercel(&self) -> Result<(), String> {
+        self.ensure_store_readable()?;
         self.storage.remove_key(VERCEL_KEY);
         let mut store = self.store.lock().unwrap();
         store.vercel = None;
@@ -7998,6 +10124,7 @@ impl Connectors {
 
     /// Checks that the key reads the project on `host` before keeping it. Nothing is kept on a refusal.
     pub async fn connect_posthog(&self, key: &str, project: &str, host: &str) -> Result<posthog::Account, String> {
+        self.ensure_store_readable()?;
         let key = key.trim();
         let account = posthog::account(key, project, host).await?;
         self.keep_posthog(account, key)
@@ -8006,6 +10133,7 @@ impl Connectors {
     /// Keeps a checked PostHog project and its key. A project already kept, by its id, takes the
     /// new host, name and key in place; any other is added, and the first one becomes the default.
     fn keep_posthog(&self, account: posthog::Account, key: &str) -> Result<posthog::Account, String> {
+        self.ensure_store_readable()?;
         let mut store = self.store.lock().unwrap();
         // Read before the new key is written: a store from before several projects keeps its
         // default project's key under `POSTHOG_KEY` only.
@@ -8025,6 +10153,13 @@ impl Connectors {
                 if matches!(&c.trigger, Trigger::Observability { source: ObservabilitySource::Posthog { project } } if project.is_empty()) {
                     c.since = now.clone();
                 }
+                if c.is_multi_trigger() {
+                    for (tid, _, watch) in c.effective_triggers() {
+                        if matches!(watch, Watch::Observability { source: ObservabilitySource::Posthog { project } } if project.is_empty()) {
+                            c.set_since_for(&tid.0, now.clone());
+                        }
+                    }
+                }
             }
         }
         self.save(&store)?;
@@ -8037,6 +10172,7 @@ impl Connectors {
     /// the default. A workflow that reads the removed project, the default by naming none too
     /// while another project remains, names it from then on, and its check reports it gone.
     pub fn disconnect_posthog(&self, project: &str) -> Result<(), String> {
+        self.ensure_store_readable()?;
         let mut store = self.store.lock().unwrap();
         let mut projects = self.posthog_keys_moved(&store)?;
         let at = match project {
@@ -8098,6 +10234,7 @@ impl Connectors {
 
     /// Checks the key with ElevenLabs before keeping it. Nothing is kept on a refusal.
     pub async fn connect_elevenlabs(&self, key: &str) -> Result<elevenlabs::Account, String> {
+        self.ensure_store_readable()?;
         let key = key.trim();
         let account = elevenlabs::account(key).await?;
         self.storage.write_key(ELEVENLABS_KEY, key)?;
@@ -8108,6 +10245,7 @@ impl Connectors {
     }
 
     pub fn disconnect_elevenlabs(&self) -> Result<(), String> {
+        self.ensure_store_readable()?;
         self.storage.remove_key(ELEVENLABS_KEY);
         let mut store = self.store.lock().unwrap();
         store.elevenlabs = None;
@@ -8180,6 +10318,7 @@ impl Connectors {
     /// boxes sign in with the token kept for its default account. The tokens kept for named
     /// accounts stay.
     pub fn connect_upstash(&self, keys: &upstash::Keys) -> Result<upstash::Account, String> {
+        self.ensure_store_readable()?;
         self.storage.write_key(UPSTASH_KEY, &keys.api_key)?;
         if let Some(token) = &keys.claude_token {
             self.storage.write_key(CLAUDE_TOKEN, token)?;
@@ -8192,6 +10331,7 @@ impl Connectors {
     }
 
     pub fn disconnect_upstash(&self) -> Result<(), String> {
+        self.ensure_store_readable()?;
         self.storage.remove_key(UPSTASH_KEY);
         self.storage.remove_key(CLAUDE_TOKEN);
         let mut store = self.store.lock().unwrap();
@@ -8211,6 +10351,7 @@ impl Connectors {
     /// Keeps a Claude token for boxes that run as the pinned account `name`. Answers every name
     /// with its token's last characters.
     pub fn set_box_claude_token(&self, name: &str, token: &str) -> Result<BTreeMap<String, String>, String> {
+        self.ensure_store_readable()?;
         let name = name.trim();
         let named = !name.is_empty() && name.len() <= 40 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b));
         if !named {
@@ -8236,6 +10377,7 @@ impl Connectors {
     /// blank keeps its stored value, a new name needs one, and a name the server no longer has
     /// loses its value.
     pub fn save_mcp_server(&self, id: Option<&str>, server: crate::mcp::Spec, secrets: &crate::mcp::Secrets) -> Result<crate::mcp::Entry, String> {
+        self.ensure_store_readable()?;
         use crate::mcp::Entry;
         server.check()?;
         let mut store = self.store.lock().unwrap();
@@ -8283,6 +10425,7 @@ impl Connectors {
     }
 
     pub fn enable_mcp_server(&self, id: &str, enabled: bool) -> Result<crate::mcp::Entry, String> {
+        self.ensure_store_readable()?;
         let mut store = self.store.lock().unwrap();
         let entry = store.mcp_servers.iter_mut().find(|e| e.id == id).ok_or_else(|| format!("the account has no MCP server {id}"))?;
         entry.enabled = enabled;
@@ -8292,6 +10435,7 @@ impl Connectors {
     }
 
     pub fn remove_mcp_server(&self, id: &str) -> Result<(), String> {
+        self.ensure_store_readable()?;
         let mut store = self.store.lock().unwrap();
         let at = store.mcp_servers.iter().position(|e| e.id == id).ok_or_else(|| format!("the account has no MCP server {id}"))?;
         let entry = store.mcp_servers.remove(at);
@@ -8319,6 +10463,7 @@ impl Connectors {
     }
 
     pub fn remove_box_claude_token(&self, name: &str) -> Result<BTreeMap<String, String>, String> {
+        self.ensure_store_readable()?;
         let mut store = self.store.lock().unwrap();
         if store.box_claude_tokens.remove(name).is_none() {
             return Err(format!("no Claude token is kept for {name}"));
@@ -8478,6 +10623,7 @@ impl Connectors {
     /// A graph equal to `migrate` of the connector being stored is stored as `None`, so the
     /// untouched case stays derivable. What this returns still carries a graph, as `get_settings` does.
     pub fn save_connector(&self, mut connector: Connector) -> Result<Connector, String> {
+        self.ensure_store_readable()?;
         let mut store = self.store.lock().unwrap();
         // An app from before several projects saves a workflow's PostHog source without its
         // project. This app always sends the project a workflow names, so an empty one over a
@@ -8493,6 +10639,7 @@ impl Connectors {
         let existing = store.connectors.iter().find(|c| !connector.id.is_empty() && c.id == connector.id);
         let had = existing.and_then(convex_step);
         let had_bunny = existing.and_then(bunny_step);
+        let legacy_thread = existing.map(|c| run_graph(c).legacy_thread_steps()).unwrap_or_default();
         save_checks(
             &store,
             &connector,
@@ -8501,56 +10648,175 @@ impl Connectors {
             had.as_ref().map(|step| step.connection.as_str()),
             &store.bunny,
             had_bunny.as_ref().map(|step| step.zone.as_str()).filter(|z| !z.is_empty()),
+            &legacy_thread,
         )
         .map_err(|refused| refused.error)?;
         settle_graph(&store, &mut connector, graph);
         // Not a `save_checks` check: an import keeps such a workflow, whose key did not come along.
         let observes = matches!(connector.trigger, Trigger::Observability { .. });
-        if let (Trigger::Observability { source: ObservabilitySource::Posthog { project } }, true) = (&connector.trigger, connector.enabled) {
-            let read = store.posthog_project(project);
-            if !read.as_ref().is_some_and(|a| self.posthog_token_in(&store, &a.project).is_some()) {
-                return Err(match (read, store.posthog_projects().is_empty()) {
-                    (None, false) => format!("PostHog project {project} is not connected: connect it in pinned's Connectors settings, or pick a connected one"),
-                    _ => POSTHOG_NOT_CONNECTED.into(),
-                });
+        if connector.enabled {
+            for (_, _, watch) in connector.effective_triggers() {
+                if let Watch::Observability { source: ObservabilitySource::Posthog { project } } = watch {
+                    let read = store.posthog_project(&project);
+                    if !read.as_ref().is_some_and(|a| self.posthog_token_in(&store, &a.project).is_some()) {
+                        return Err(match (read, store.posthog_projects().is_empty()) {
+                            (None, false) => format!("PostHog project {project} is not connected: connect it in pinned's Connectors settings, or pick a connected one"),
+                            _ => POSTHOG_NOT_CONNECTED.into(),
+                        });
+                    }
+                }
+            }
+        }
+        if connector.enabled {
+            for (_, _, watch) in connector.effective_triggers() {
+                match &watch {
+                    Watch::GithubIssue { repo, .. } | Watch::GithubPr { repo, .. } => {
+                        if repo.trim().is_empty() {
+                            let kind = match watch {
+                                Watch::GithubPr { .. } => "a GitHub pull request workflow",
+                                _ => "a GitHub issue workflow",
+                            };
+                            return Err(format!("{kind} needs a repository (owner/name)"));
+                        }
+                        github::parse_repo(repo)?;
+                        if self.key(GITHUB_KEY).is_none() {
+                            return Err(GITHUB_NOT_CONNECTED.into());
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         let github_watch = matches!(connector.trigger, Trigger::GithubIssue { .. } | Trigger::GithubPr { .. });
-        if let (Some(repo), true) = (connector.trigger.github_repo(), connector.enabled) {
-            if repo.trim().is_empty() {
-                let kind = match connector.trigger {
-                    Trigger::GithubPr { .. } => "a GitHub pull request workflow",
-                    _ => "a GitHub issue workflow",
-                };
-                return Err(format!("{kind} needs a repository (owner/name)"));
-            }
-            github::parse_repo(repo)?;
-            if self.key(GITHUB_KEY).is_none() {
-                return Err(GITHUB_NOT_CONNECTED.into());
-            }
-        }
-        let (reset, since_reset) = match store.connectors.iter_mut().find(|c| c.id == connector.id && !c.id.is_empty()) {
+        let (reset, since_reset, joins_changed, saved_id) = match store.connectors.iter_mut().find(|c| c.id == connector.id && !c.id.is_empty()) {
             Some(existing) => {
+                let joins_changed = join_signature(existing) != join_signature(&connector);
+                let was_multi = existing.is_multi_trigger();
+                let existing_watches: BTreeMap<String, Watch> = existing
+                    .effective_triggers()
+                    .into_iter()
+                    .map(|(id, _, watch)| (id.0, watch))
+                    .collect();
                 connector.since = existing.since.clone();
-                // A Linear change workflow turned on, or turned into one, drops what changed
-                // before: only what changes from now fires it. An observability or GitHub
-                // workflow does too, so only what happens from now starts it.
                 let turned_on = connector.enabled && !existing.enabled;
-                // Another PostHog project or another GitHub watch filter is a new watch too.
-                let new_kind = std::mem::discriminant(&connector.trigger) != std::mem::discriminant(&existing.trigger)
-                    || (observes && connector.trigger != existing.trigger)
-                    || (github_watch && !same_github_watch(&connector.trigger, &existing.trigger));
-                let reset = is_change(&connector.trigger) && (turned_on || new_kind);
-                let since_reset = reset || ((observes || github_watch) && (turned_on || new_kind));
-                if since_reset {
-                    connector.since = chrono::Utc::now().to_rfc3339();
-                }
+                let (reset, since_reset) = if connector.is_multi_trigger() {
+                    let now_str = chrono::Utc::now().to_rfc3339();
+                    let mut next_since = BTreeMap::new();
+                    let mut any_change_reset = false;
+                    let mut any_github_reset = false;
+                    for (node_id, _, watch) in connector.effective_triggers() {
+                        let old_watch = existing_watches.get(&node_id.0);
+                        let is_gh = matches!(watch, Watch::GithubIssue { .. } | Watch::GithubPr { .. });
+                        let same_kind = old_watch.is_some_and(|old| {
+                            std::mem::discriminant(old) == std::mem::discriminant(&watch)
+                                && !(matches!(watch, Watch::Observability { .. } | Watch::LinearLabel { .. }) && old != &watch)
+                                && !(is_gh && !same_github_watch_node(old, &watch))
+                        });
+                        let is_lin_change = is_change_watch(&watch);
+                        let is_obs = matches!(watch, Watch::Observability { .. });
+                        let is_label = matches!(watch, Watch::LinearLabel { .. });
+                        let reset_node = old_watch.is_none()
+                            || (turned_on && (is_lin_change || is_obs || is_gh))
+                            || (!same_kind && (is_lin_change || is_obs || is_label || is_gh));
+                        if reset_node {
+                            next_since.insert(node_id.0, now_str.clone());
+                            if is_lin_change {
+                                any_change_reset = true;
+                            }
+                            if is_gh {
+                                any_github_reset = true;
+                            }
+                        } else {
+                            let kept = existing.since_for(&node_id.0);
+                            next_since.insert(node_id.0, if kept.is_empty() { now_str.clone() } else { kept.to_owned() });
+                        }
+                    }
+                    let removed_github = existing_watches
+                        .iter()
+                        .any(|(id, w)| matches!(w, Watch::GithubIssue { .. } | Watch::GithubPr { .. }) && !next_since.contains_key(id));
+                    connector.trigger_since = next_since;
+                    (any_change_reset, any_change_reset || any_github_reset || removed_github)
+                } else if was_multi {
+                    connector.trigger_since.clear();
+                    let now_str = chrono::Utc::now().to_rfc3339();
+                    let remaining = connector.effective_triggers().into_iter().next();
+                    let (next_since, reset, gh_reset) = match remaining {
+                        Some((_, _, watch)) if is_change_watch(&watch) => (now_str, true, false),
+                        Some((rem_id, _, watch @ (Watch::SlackMention { .. } | Watch::SlackMessage { .. }))) => {
+                            let same_kind = existing_watches
+                                .get(&rem_id.0)
+                                .is_some_and(|old| std::mem::discriminant(old) == std::mem::discriminant(&watch));
+                            if same_kind {
+                                let kept = existing.since_for(&rem_id.0);
+                                (if kept.is_empty() { now_str } else { kept.to_owned() }, false, false)
+                            } else {
+                                (now_str, false, false)
+                            }
+                        }
+                        _ => (now_str, false, true),
+                    };
+                    connector.since = next_since;
+                    (reset, reset || gh_reset || github_watch)
+                } else {
+                    connector.trigger_since.clear();
+                    // A Linear change workflow turned on, or turned into one, drops what changed
+                    // before: only what changes from now fires it. An observability or GitHub
+                    // workflow does too, so only what happens from now starts it.
+                    let new_kind = std::mem::discriminant(&connector.trigger) != std::mem::discriminant(&existing.trigger)
+                        || (observes && connector.trigger != existing.trigger)
+                        || (github_watch && !same_github_watch(&connector.trigger, &existing.trigger));
+                    let reset = is_change(&connector.trigger) && (turned_on || new_kind);
+                    let since_reset = reset || ((observes || github_watch) && (turned_on || new_kind));
+                    if since_reset {
+                        connector.since = chrono::Utc::now().to_rfc3339();
+                    }
+                    (reset, since_reset)
+                };
+                connector.join_gen = if joins_changed { existing.join_gen.saturating_add(1) } else { existing.join_gen };
+                connector.pending_starts = if connector.is_multi_trigger() {
+                    let g = run_graph(&connector);
+                    std::mem::take(&mut existing.pending_starts)
+                        .into_iter()
+                        .filter(|p| g.node(&p.entry).is_some_and(|n| matches!(n.kind, NodeKind::Trigger { .. } | NodeKind::Join(_))))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 connector.handled = std::mem::take(&mut existing.handled);
+                if !was_multi && connector.is_multi_trigger() {
+                    if let Some((old_id, old_watch)) = existing_watches.iter().next() {
+                        let new_triggers = connector.effective_triggers();
+                        let target_id = new_triggers
+                            .iter()
+                            .find(|(nid, _, w)| nid.0 == *old_id && std::mem::discriminant(w) == std::mem::discriminant(old_watch))
+                            .or_else(|| new_triggers.iter().find(|(_, _, w)| w == old_watch))
+                            .or_else(|| new_triggers.iter().find(|(_, _, w)| std::mem::discriminant(w) == std::mem::discriminant(old_watch)))
+                            .map(|(nid, _, _)| nid.0.clone());
+                        if let Some(tid) = target_id {
+                            let is_slack_mention = matches!(old_watch, Watch::SlackMention { .. });
+                            let raw_keys: Vec<String> = connector.handled.iter().filter(|k| !k.starts_with("seen:")).cloned().collect();
+                            for raw in raw_keys {
+                                let key = format!("seen:{tid}:{raw}");
+                                if !connector.handled.contains(&key) {
+                                    connector.handled.push(key);
+                                }
+                                if is_slack_mention {
+                                    if let Some((_, thread)) = raw.split_once(':') {
+                                        let mention_key = format!("seen:{tid}:{raw}#{thread}");
+                                        if !connector.handled.contains(&mention_key) {
+                                            connector.handled.push(mention_key);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 connector.created = std::mem::take(&mut existing.created);
                 connector.followed = std::mem::take(&mut existing.followed);
                 connector.paged = std::mem::take(&mut existing.paged);
                 *existing = connector.clone();
-                (reset, since_reset)
+                (reset, since_reset, joins_changed, connector.id.clone())
             }
             None => {
                 // A new connector the app named itself (`is_uuid`) keeps its id, so the same save
@@ -8566,13 +10832,22 @@ impl Connectors {
                         bump += 1;
                     };
                 }
-                connector.since = chrono::Utc::now().to_rfc3339();
+                let now_str = chrono::Utc::now().to_rfc3339();
+                connector.since = now_str.clone();
+                connector.trigger_since.clear();
+                connector.pending_starts.clear();
+                connector.join_gen = 0;
+                if connector.is_multi_trigger() {
+                    for (node_id, _, _) in connector.effective_triggers() {
+                        connector.trigger_since.insert(node_id.0, now_str.clone());
+                    }
+                }
                 connector.handled.clear();
                 connector.created.clear();
                 connector.followed.clear();
                 connector.paged.clear();
                 store.connectors.push(connector.clone());
-                (true, true)
+                (true, true, false, connector.id.clone())
             }
         };
         // A reset `since` drops the workflow's change retries too: only what changes from now fires it.
@@ -8580,33 +10855,49 @@ impl Connectors {
             store.change_retries.remove(&connector.id);
         }
         if since_reset {
+            let prefix = format!("{}\0", connector.id);
             store.deferred_github_keys.remove(&connector.id);
-            self.scan_cursors.lock().unwrap().remove(&connector.id);
-            self.checks_state.lock().unwrap().remove(&connector.id);
+            self.scan_cursors.lock().unwrap().retain(|k, _| k != &connector.id && !k.starts_with(&prefix));
+            self.checks_state.lock().unwrap().retain(|k, _| k != &connector.id && !k.starts_with(&prefix));
             self.pre_session_retry_after.lock().unwrap().retain(|(wf, _), _| wf != &connector.id);
-            self.green_confirmed.lock().unwrap().retain(|(wf, _), _| wf != &connector.id);
+            self.green_confirmed.lock().unwrap().retain(|(wf, _), _| wf != &connector.id && !wf.starts_with(&prefix));
         }
         self.save(&store)?;
+        drop(store);
+        if joins_changed {
+            if let Err(e) = self.storage.clear_join_arrivals(&saved_id) {
+                eprintln!("pinned: workflow {saved_id}: could not clear stale join arrivals: {e}");
+            }
+        }
         self.wake.notify_one();
         Ok(presented(connector))
     }
 
     pub fn delete_connector(&self, id: &str) -> Result<(), String> {
-        let mut store = self.store.lock().unwrap();
-        store.connectors.retain(|c| c.id != id);
-        store.change_retries.remove(id);
-        store.deferred_github_keys.remove(id);
-        self.scan_cursors.lock().unwrap().remove(id);
-        self.checks_state.lock().unwrap().remove(id);
-        self.pre_session_retry_after.lock().unwrap().retain(|(wf, _), _| wf != id);
-        self.green_confirmed.lock().unwrap().retain(|(wf, _), _| wf != id);
-        self.save(&store)
+        self.ensure_store_readable()?;
+        {
+            let mut store = self.store.lock().unwrap();
+            let prefix = format!("{id}\0");
+            store.connectors.retain(|c| c.id != id);
+            store.change_retries.remove(id);
+            store.deferred_github_keys.remove(id);
+            self.scan_cursors.lock().unwrap().retain(|k, _| k != id && !k.starts_with(&prefix));
+            self.checks_state.lock().unwrap().retain(|k, _| k != id && !k.starts_with(&prefix));
+            self.pre_session_retry_after.lock().unwrap().retain(|(wf, _), _| wf != id);
+            self.green_confirmed.lock().unwrap().retain(|(wf, _), _| wf != id && !wf.starts_with(&prefix));
+            self.save(&store)?;
+        }
+        if let Err(e) = self.storage.clear_join_arrivals(id) {
+            eprintln!("pinned: workflow {id}: could not clear join arrivals on delete: {e}");
+        }
+        Ok(())
     }
 
     /// Takes exported connectors and keys, as when a signed-out app's connectors move to its account,
     /// and false when there are some already, so a later machine can't replace them. An integration
     /// whose key didn't come along counts as not connected.
     pub fn import(&self, store: serde_json::Value, keys: Keys) -> Result<bool, String> {
+        self.ensure_store_readable()?;
         let mut imported: Store = serde_json::from_value(store).map_err(|e| format!("not a connectors store: {e}"))?;
         let mut current = self.store.lock().unwrap();
         let integrated = current.linear.is_some() || current.slack.is_some() || !current.slack_bots.is_empty() || current.github.is_some() || current.vercel.is_some();
@@ -8614,7 +10905,8 @@ impl Connectors {
             return Ok(false);
         }
         for connector in &imported.connectors {
-            save_checks(&imported, connector, connector.graph.as_ref(), &current.convex, None, &current.bunny, None)
+            let legacy_thread = run_graph(connector).legacy_thread_steps();
+            save_checks(&imported, connector, connector.graph.as_ref(), &current.convex, None, &current.bunny, None, &legacy_thread)
                 .map_err(|_| import_refusal(&imported, connector, &current.convex, &current.bunny))?;
         }
         let present = |key: Option<String>| key.map(|k| k.trim().to_owned()).filter(|k| !k.is_empty());
@@ -8770,6 +11062,20 @@ fn same_github_watch(a: &Trigger, b: &Trigger) -> bool {
     }
 }
 
+fn same_github_watch_node(a: &Watch, b: &Watch) -> bool {
+    let norm = |r: &str| github::parse_repo(r).unwrap_or_else(|_| r.trim().to_owned()).to_ascii_lowercase();
+    match (a, b) {
+        (Watch::GithubIssue { repo: ra, label: la }, Watch::GithubIssue { repo: rb, label: lb }) => {
+            norm(ra) == norm(rb) && la.trim().eq_ignore_ascii_case(lb.trim())
+        }
+        (
+            Watch::GithubPr { repo: ra, on: oa, base: ba, label: la, drafts: da, forks: fa },
+            Watch::GithubPr { repo: rb, on: ob, base: bb, label: lb, drafts: db, forks: fb },
+        ) => norm(ra) == norm(rb) && oa == ob && ba.trim() == bb.trim() && la.trim().eq_ignore_ascii_case(lb.trim()) && da == db && fa == fb,
+        _ => false,
+    }
+}
+
 /// The tab title a Run now's session starts under, which its task keeps too.
 pub fn run_now_title(spec: &RunSpec) -> String {
     spec.args.windows(2).find(|pair| pair[0] == "--name").map_or_else(|| "Run now".to_owned(), |pair| pair[1].clone())
@@ -8860,22 +11166,24 @@ impl Connectors {
             return Err(copy::held_error(&machine));
         }
         let workflow = self.store.lock().unwrap().connectors.iter().find(|c| c.id == id).cloned().ok_or_else(|| format!("this account has no workflow {id}"))?;
-        match &workflow.trigger {
-            Trigger::SlackMessage { .. } => {
-                return Err(format!("workflow {:?} sorts new Slack messages into other workflows and has no session of its own, so Run now has nothing to start", workflow.name))
+        if !workflow.is_multi_trigger() {
+            match &workflow.trigger {
+                Trigger::SlackMessage { .. } => {
+                    return Err(format!("workflow {:?} sorts new Slack messages into other workflows and has no session of its own, so Run now has nothing to start", workflow.name))
+                }
+                Trigger::Called => {
+                    return Err(format!("workflow {:?} answers only the Slack threads another workflow hands it, so Run now has no thread to give it", workflow.name))
+                }
+                Trigger::LinearLabel { .. }
+                | Trigger::Observability { .. }
+                | Trigger::GithubIssue { .. }
+                | Trigger::GithubPr { .. }
+                | Trigger::SlackMention { .. }
+                | Trigger::Manual
+                | Trigger::LinearStatus { .. }
+                | Trigger::LinearAssigned { .. }
+                | Trigger::Schedule { .. } => {}
             }
-            Trigger::Called => {
-                return Err(format!("workflow {:?} answers only the Slack threads another workflow hands it, so Run now has no thread to give it", workflow.name))
-            }
-            Trigger::LinearLabel { .. }
-            | Trigger::Observability { .. }
-            | Trigger::GithubIssue { .. }
-            | Trigger::GithubPr { .. }
-            | Trigger::SlackMention { .. }
-            | Trigger::Manual
-            | Trigger::LinearStatus { .. }
-            | Trigger::LinearAssigned { .. }
-            | Trigger::Schedule { .. } => {}
         }
         let (owner, setup, proof) = manual_start(&self.library(), &self.names(), id)?;
         let mut owner = merge_session(&self.store.lock().unwrap().connector(&owner).cloned()?, &setup).map_err(|e| format!("the workflow's session step can't run: {e}"))?;
@@ -8922,7 +11230,8 @@ fn import_refusal(imported: &Store, connector: &Connector, connected: &[convex::
     };
     let shown = Store { connectors: imported.connectors.iter().map(named).collect(), ..Store::default() };
     let workflow = named(connector);
-    let (check, why) = match save_checks(&shown, &workflow, workflow.graph.as_ref(), connected, None, bunny_zones, None) {
+    let legacy_thread = run_graph(&workflow).legacy_thread_steps();
+    let (check, why) = match save_checks(&shown, &workflow, workflow.graph.as_ref(), connected, None, bunny_zones, None, &legacy_thread) {
         Err(refused) => (refused.check, refused.error),
         Ok(()) => ("save", "it fails a check a save runs".into()),
     };
@@ -8941,6 +11250,7 @@ fn save_checks(
     had: Option<&str>,
     bunny_zones: &[bunny::Zone],
     had_bunny: Option<&str>,
+    legacy_thread: &BTreeSet<(crate::graph::NodeId, &'static str)>,
 ) -> Result<(), Refused> {
     let refused = |check| move |error| Refused { check, error };
     if connector.model.trim().starts_with('-') {
@@ -8949,7 +11259,7 @@ fn save_checks(
     check_triggers(connector, graph).map_err(refused("trigger"))?;
     let Some(graph) = graph else { return Ok(()) };
     let called = |id: &str| call_target(store, connector.id.as_str(), graph, id);
-    graph.validate(&called).map_err(refused("graph"))?;
+    graph.validate(&called, legacy_thread).map_err(refused("graph"))?;
     reject_call_cycle(connector.id.as_str(), graph, store).map_err(refused("call cycle"))?;
     check_convex_step(graph, connected, had).map_err(refused("Convex step"))?;
     check_bunny_step(graph, bunny_zones, had_bunny).map_err(refused("Bunny Storage step"))
@@ -9063,6 +11373,7 @@ impl Connectors {
     /// Parses and resolves the key, keeps it under `convex::key_name`, and upserts the connection
     /// by deployment: its repos join the ones it had, and each moves off any other connection.
     pub async fn connect_convex(&self, http: &dyn convex::client::Http, key: &str, repos: Vec<String>) -> Result<convex::Connection, String> {
+        self.ensure_store_readable()?;
         let key = convex::DeployKey::parse(key)?;
         let repos = repo_keys(repos)?;
         let mut connection = convex::client::resolve(http, &key).await?;
@@ -9086,6 +11397,7 @@ impl Connectors {
 
     /// Sets the whole repo list of the connection `id`, moving each repo off any other connection.
     pub fn set_convex_repos(&self, id: &str, repos: Vec<String>) -> Result<convex::Connection, String> {
+        self.ensure_store_readable()?;
         let repos = repo_keys(repos)?;
         let mut store = self.store.lock().unwrap();
         let connection = store.convex.iter_mut().find(|c| c.id == id).ok_or_else(|| format!("No Convex deployment {id} is connected."))?;
@@ -9098,6 +11410,7 @@ impl Connectors {
 
     /// Forgets the key, then the connection. A second call succeeds.
     pub fn disconnect_convex(&self, id: &str) -> Result<(), String> {
+        self.ensure_store_readable()?;
         self.storage.remove_key(&convex::key_name(id));
         let mut store = self.store.lock().unwrap();
         store.convex.retain(|c| c.id != id);
@@ -9201,6 +11514,7 @@ impl Connectors {
     }
 
     async fn connect_bunny_at(&self, base_url: Option<&str>, zone: &str, region: bunny::Region, key: &str, pull_url: Option<&str>) -> Result<bunny::Zone, String> {
+        self.ensure_store_readable()?;
         let access_key = bunny::AccessKey::parse(zone, key)?;
         let pull_url = bunny::validate_pull_url(pull_url)?;
         match base_url {
@@ -9226,6 +11540,7 @@ impl Connectors {
     /// Updates a connected Bunny Storage zone's Pull Zone URL (when `pull_url` is `Some`; `Some("")`
     /// clears it) and/or promotes it to index 0 (default).
     pub fn update_bunny(&self, zone: &str, pull_url: Option<&str>, make_default: bool) -> Result<Vec<bunny::Zone>, String> {
+        self.ensure_store_readable()?;
         let mut store = self.store.lock().unwrap();
         let pos = store
             .bunny
@@ -9245,6 +11560,7 @@ impl Connectors {
 
     /// Forgets the access key and removes the Bunny Storage zone. Succeeds when already gone.
     pub fn disconnect_bunny(&self, zone: &str) -> Result<(), String> {
+        self.ensure_store_readable()?;
         self.storage.remove_key(&bunny::key_name(zone));
         let mut store = self.store.lock().unwrap();
         store.bunny.retain(|z| z.id != zone);
@@ -9404,6 +11720,7 @@ mod tests {
     struct MemStorage {
         store: std::sync::Arc<Mutex<Option<Vec<u8>>>>,
         keys: std::sync::Arc<Mutex<BTreeMap<String, String>>>,
+        joins: std::sync::Arc<Mutex<FileJoins>>,
     }
 
     impl Storage for MemStorage {
@@ -9428,6 +11745,57 @@ mod tests {
             None
         }
         fn save_runs(&self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn record_join_arrival(
+            &self,
+            workflow: &str,
+            join_node: &str,
+            correlation_key: &str,
+            expected_triggers: &[String],
+            arrival: &crate::trigger_join::JoinArrival,
+            window_secs: u64,
+            claimer: &str,
+        ) -> Result<Option<crate::trigger_join::CompletedJoin>, String> {
+            let mut state = self.joins.lock().unwrap();
+            let mut next = state.clone();
+            let now = Utc::now().timestamp();
+            let completed = record_join_in_vec(&mut next.arrivals, workflow, join_node, correlation_key, expected_triggers, arrival, window_secs, now);
+            let claimed = match completed {
+                Some(arrivals) => {
+                    let fire_key = crate::trigger_join::cross_join_fire_key(&crate::graph::NodeId(join_node.into()), correlation_key, &arrivals);
+                    let won = self.claim_fire(workflow, &fire_key, claimer, false)?;
+                    if won {
+                        let item = crate::trigger_join::CompletedJoin {
+                            fire_key: fire_key.clone(),
+                            join_node: crate::trigger_join::base_join_node(join_node).to_owned(),
+                            correlation_key: correlation_key.to_owned(),
+                            arrivals,
+                        };
+                        if !next.completed.iter().any(|c| c.workflow == workflow && c.join.fire_key == fire_key) {
+                            next.completed.push(FileCompletedJoin { workflow: workflow.to_owned(), join: item.clone(), at: now });
+                        }
+                        Some(item)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            *state = next;
+            Ok(claimed)
+        }
+        fn list_completed_joins(&self, workflow: &str) -> Result<Vec<crate::trigger_join::CompletedJoin>, String> {
+            Ok(self.joins.lock().unwrap().completed.iter().filter(|c| c.workflow == workflow).map(|c| c.join.clone()).collect())
+        }
+        fn ack_completed_join(&self, workflow: &str, fire_key: &str) -> Result<(), String> {
+            self.joins.lock().unwrap().completed.retain(|c| !(c.workflow == workflow && c.join.fire_key == fire_key));
+            Ok(())
+        }
+        fn clear_join_arrivals(&self, workflow: &str) -> Result<(), String> {
+            let mut state = self.joins.lock().unwrap();
+            state.arrivals.retain(|e| e.workflow != workflow);
+            state.completed.retain(|e| e.workflow != workflow);
             Ok(())
         }
     }
@@ -10830,6 +13198,9 @@ mod tests {
             instructions: "Fix it.\n".into(),
             columns: Columns { picked: "Analyzing".into(), coding: "In Dev".into(), review: String::new() },
             since: String::new(),
+            trigger_since: BTreeMap::new(),
+            pending_starts: vec![],
+            join_gen: 0,
             handled: vec![],
             team: String::new(),
             label: String::new(),
@@ -10927,6 +13298,7 @@ mod tests {
             title: "Broken button".into(),
             description: None,
             url: "https://linear.app/x/issue/ENG-7".into(),
+            history_id: None,
         }
     }
 
@@ -10967,6 +13339,9 @@ mod tests {
             instructions: "Triage the thread.".into(),
             columns: Columns::default(),
             since: String::new(),
+            trigger_since: BTreeMap::new(),
+            pending_starts: vec![],
+            join_gen: 0,
             handled: vec![],
             team: String::new(),
             label: String::new(),
@@ -12810,7 +15185,7 @@ mod tests {
             assert_eq!(serde_json::to_value(watch).unwrap(), json);
             assert!(!connector.columns.picked.is_empty());
             assert!(!graph.nodes.iter().any(|n| matches!(n.kind, NodeKind::StagePicked)), "no stage-picked step, though the picked column is set");
-            assert_eq!(graph.validate(&|_| false), Ok(()));
+            assert_eq!(graph.validate(&|_| false, &BTreeSet::new()), Ok(()));
             assert_eq!(want.integration(), "PostHog");
             assert!(!want.answers_threads());
         }
@@ -13285,7 +15660,7 @@ mod tests {
             let NodeKind::Trigger { watch } = &graph.trigger().kind else { unreachable!() };
             assert_eq!(*watch, Watch::GithubIssue { repo: "acme/app".into(), label: "bug".into() });
             assert!(!graph.nodes.iter().any(|n| matches!(n.kind, NodeKind::StagePicked)));
-            assert_eq!(graph.validate(&|_| false), Ok(()));
+            assert_eq!(graph.validate(&|_| false, &BTreeSet::new()), Ok(()));
             assert_eq!(want.integration(), "GitHub");
             assert!(!want.answers_threads());
         }
@@ -13919,12 +16294,11 @@ mod tests {
                 let connector = connector_with(json.clone());
                 round_trips(&connector, &want);
                 assert_eq!(serde_json::to_value(&want).unwrap(), json);
-                assert_eq!(want.github_repo(), Some("acme/app"));
                 assert_eq!(want.integration(), "GitHub");
                 assert!(!want.answers_threads());
                 let graph = migrate(&connector);
                 assert!(!graph.nodes.iter().any(|n| matches!(n.kind, NodeKind::StagePicked)));
-                assert_eq!(graph.validate(&|_| false), Ok(()));
+                assert_eq!(graph.validate(&|_| false, &BTreeSet::new()), Ok(()));
             }
         }
 
@@ -16070,6 +18444,8 @@ mod tests {
                     subject: Found::GithubPr(m.clone()).subject(),
                     input: Found::GithubPr(m).trigger(at).unwrap(),
                     at: at.to_rfc3339(),
+                    entry: None,
+                    issue_seed: None,
                 }
             };
             adm.granted.lock().unwrap().push((10, make_ev(github::PrEvent::ChecksFailed, "sha3", None, t0 + chrono::Duration::seconds(40))));
@@ -16428,6 +18804,8 @@ mod tests {
                     subject: Found::GithubPr(m.clone()).subject(),
                     input: Found::GithubPr(m).trigger(at).unwrap(),
                     at: at.to_rfc3339(),
+                    entry: None,
+                    issue_seed: None,
                 }
             };
 
@@ -21131,4 +23509,5 @@ mod tests {
     }
 
     mod change_tests;
+    mod multi_trigger_tests;
 }

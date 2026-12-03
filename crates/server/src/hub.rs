@@ -664,6 +664,7 @@ impl Hub {
             *last = Some(Instant::now());
         }
         self.expire_trigger_fires().await;
+        self.expire_join_arrivals().await;
         match self.db.expire_all_held_ends(crate::db::HELD_EXPIRY_BATCH).await {
             Ok(0) => 0,
             Ok(n) => {
@@ -688,6 +689,14 @@ impl Hub {
             Ok(0) => {}
             Ok(n) => eprintln!("pinned-server: {n} trigger fires older than 7 days expired"),
             Err(e) => eprintln!("pinned-server: could not expire the trigger fires older than 7 days: {e}"),
+        }
+    }
+
+    async fn expire_join_arrivals(&self) {
+        match self.db.expire_join_arrivals().await {
+            Ok(0) => {}
+            Ok(n) => eprintln!("pinned-server: {n} expired join arrivals deleted"),
+            Err(e) => eprintln!("pinned-server: could not expire join arrivals: {e}"),
         }
     }
 
@@ -2507,6 +2516,70 @@ impl Storage for PgStorage {
             tokio::time::timeout(CLAIM_WAIT, keep).await.map_err(|_| "could not keep the fires: the database did not answer".to_owned())?
         };
         wait_on_fires(fires, write)
+    }
+
+    fn record_join_arrival(
+        &self,
+        workflow: &str,
+        join_node: &str,
+        correlation_key: &str,
+        expected_triggers: &[String],
+        arrival: &pinned_core::trigger_join::JoinArrival,
+        window_secs: u64,
+        claimer: &str,
+    ) -> Result<Option<pinned_core::trigger_join::CompletedJoin>, String> {
+        let Some(fires) = &self.0.fires else { return Err("no database to record join arrival in".into()) };
+        let payload = serde_json::to_value(arrival).map_err(|e| e.to_string())?;
+        let record = async {
+            tokio::time::timeout(
+                CLAIM_WAIT,
+                fires.db.record_join_arrival(
+                    fires.account,
+                    workflow,
+                    join_node,
+                    correlation_key,
+                    expected_triggers,
+                    &arrival.trigger_node,
+                    &payload,
+                    window_secs,
+                    claimer,
+                ),
+            )
+            .await
+            .map_err(|_| "could not record join arrival: the database did not answer".to_owned())?
+        };
+        wait_on_fires(fires, record)
+    }
+
+    fn list_completed_joins(&self, workflow: &str) -> Result<Vec<pinned_core::trigger_join::CompletedJoin>, String> {
+        let Some(fires) = &self.0.fires else { return Ok(Vec::new()) };
+        let list = async {
+            tokio::time::timeout(CLAIM_WAIT, fires.db.list_completed_joins(fires.account, workflow))
+                .await
+                .map_err(|_| "could not list completed joins: the database did not answer".to_owned())?
+        };
+        wait_on_fires(fires, list)
+    }
+
+    fn ack_completed_join(&self, workflow: &str, fire_key: &str) -> Result<(), String> {
+        let Some(fires) = &self.0.fires else { return Ok(()) };
+        let ack = async {
+            tokio::time::timeout(CLAIM_WAIT, fires.db.ack_completed_join(fires.account, workflow, fire_key))
+                .await
+                .map_err(|_| "could not acknowledge completed join: the database did not answer".to_owned())?
+        };
+        wait_on_fires(fires, ack)
+    }
+
+    fn clear_join_arrivals(&self, workflow: &str) -> Result<(), String> {
+        let Some(fires) = &self.0.fires else { return Ok(()) };
+        let clear = async {
+            tokio::time::timeout(CLAIM_WAIT, fires.db.clear_join_arrivals(fires.account, workflow))
+                .await
+                .map_err(|_| "could not clear join arrivals: the database did not answer".to_owned())?
+                .map(drop)
+        };
+        wait_on_fires(fires, clear)
     }
 }
 

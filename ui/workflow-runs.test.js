@@ -417,3 +417,64 @@ test("an empty answer, a hub out of reach and a hub too old each say so", async 
   await old.open();
   assert.match(old.html(), /<p class="error">Update pinned on the hub to see workflow runs\.<\/p>/);
 });
+
+test("joined Linear+Linear and Linear+Slack runs show combined subjects and each participating trigger", async () => {
+  const issue = { kind: "issue", id: "uuid-42", identifier: "ENG-42", title: "Fix auth", description: null, url: "https://linear.app/x/issue/ENG-42" };
+  const qaSlack = { kind: "slack", channel: "C9", channelName: "qa", thread: "9.1", posts: [{ user: "bob", text: "ENG-42 verified" }] };
+  const linearJoin = {
+    id: "c6:join:1",
+    workflow: "c6",
+    workflow_name: "Review Alice's issues",
+    subject: { issue: "uuid-42" },
+    status: "done",
+    started_at: AT,
+    last_step_at: LATER,
+    trigger: {
+      kind: "joined",
+      primary: issue,
+      triggers: [
+        { node_id: "t1", node_name: "Ready to review", input: issue },
+        { node_id: "t2", node_name: "Assigned to Alice", input: issue },
+      ],
+    },
+    classified: [],
+    session: { state: "none" },
+    steps: [],
+  };
+  const crossJoin = {
+    id: "c7:join:2",
+    workflow: "c7",
+    workflow_name: "QA handoff",
+    subject: { issue: "uuid-42" },
+    status: "running",
+    started_at: AT,
+    last_step_at: LATER,
+    trigger: {
+      kind: "joined",
+      primary: issue,
+      triggers: [
+        { node_id: "t1", node_name: "Issue <ready>", input: issue },
+        { node_id: "t2", node_name: "QA ping", input: qaSlack },
+      ],
+    },
+    classified: [],
+    session: { state: "none" },
+    steps: [],
+  };
+
+  const { html, open } = app({ answer: async () => [linearJoin, crossJoin] });
+  await open();
+  const [first, second] = rows(html());
+  const summary = (row) => row.slice(0, row.indexOf("</summary>"));
+
+  assert.match(summary(first), /<b>Review Alice&#39;s issues<\/b> <span>ENG-42 Fix auth<\/span>/, "duplicate Linear+Linear subjects collapse cleanly");
+  assert.match(first, /<h3>Triggers<\/h3><ul class="workflow-run-triggers">/);
+  assert.match(first, /<b>Ready to review<\/b> <span>ENG-42 Fix auth<\/span>/);
+  assert.match(first, /<b>Assigned to Alice<\/b> <span>ENG-42 Fix auth<\/span>/);
+
+  assert.match(summary(second), /<b>QA handoff<\/b> <span>ENG-42 Fix auth · #qa<\/span>/, "cross-connector join shows both subjects");
+  assert.ok(!second.includes("<ready>"), "joined trigger names are escaped");
+  assert.match(second, /<b>Issue &#60;ready&#62;<\/b> <span>ENG-42 Fix auth<\/span>/);
+  assert.match(second, /<b>QA ping<\/b> <span>#qa<\/span>/);
+  assert.ok(second.includes(`<pre>${esc(JSON.stringify(qaSlack, null, 2))}</pre>`));
+});

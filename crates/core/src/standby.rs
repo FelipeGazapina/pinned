@@ -129,9 +129,10 @@ impl Standby {
         let _ = std::fs::create_dir_all(&dir);
         let mut state = read_state(&dir);
         let connectors = Arc::new(Connectors::new(FileStorage::new(dir.clone()), exe));
-        let current = items_of(&connectors, &dir);
-        stamp_diff(&mut state.edited, &state.base, &current, connectors::unix_millis());
-        write_state(&dir, &state);
+        if let Ok(current) = items_of(&connectors, &dir) {
+            stamp_diff(&mut state.edited, &state.base, &current, connectors::unix_millis());
+            write_state(&dir, &state);
+        }
         let (authority_tx, _) = watch::channel(state.authority);
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("standby runtime");
         Standby {
@@ -337,7 +338,16 @@ impl Standby {
         if was_here {
             self.stop_watcher().await;
         }
-        let result = pipe.call(HubCall::Handback { changes: self.changes(), login: self.signer.login.clone() });
+        let changes = match self.changes() {
+            Ok(changes) => changes,
+            Err(error) => {
+                if was_here && !matches!(self.authority_now(), Authority::Hub) {
+                    self.start_watcher();
+                }
+                return Err(error);
+            }
+        };
+        let result = pipe.call(HubCall::Handback { changes, login: self.signer.login.clone() });
         let classified = self.classify_handback(result);
         if classified.is_err() && was_here && !matches!(self.authority_now(), Authority::Hub) {
             self.start_watcher();
@@ -433,7 +443,7 @@ impl Standby {
             taste::save(&tastes, Some(&self.dir))?;
         }
         let mut state = self.state.lock().unwrap();
-        state.base = items_of(&self.connectors, &self.dir);
+        state.base = items_of(&self.connectors, &self.dir)?;
         state.copy = Some(CopyMeta { tag: copy.tag(), runner: copy.runner.clone(), at: connectors::unix_millis() });
         state.heard_at = Some(connectors::unix_millis());
         state.stopping_seen = stopping;
@@ -442,9 +452,9 @@ impl Standby {
         Ok(())
     }
 
-    fn changes(&self) -> Changes {
-        let current = self.current_items();
-        let progress = self.connectors.copy_parts().1;
+    fn changes(&self) -> Result<Changes, String> {
+        let current = self.current_items()?;
+        let progress = self.connectors.copy_parts()?.1;
         let runs = self.connectors.own_runs();
         let mut state = self.state.lock().unwrap();
         if holding(&state) && state.changes_id.is_nil() {
@@ -460,10 +470,10 @@ impl Standby {
             Authority::Here { at } => Some(at),
             Authority::Hub => None,
         };
-        Changes { id: state.changes_id, edits, progress, runs, run_sets: state.run_sets.clone(), took_over_at }
+        Ok(Changes { id: state.changes_id, edits, progress, runs, run_sets: state.run_sets.clone(), took_over_at })
     }
 
-    fn current_items(&self) -> BTreeMap<Item, Version> {
+    fn current_items(&self) -> Result<BTreeMap<Item, Version>, String> {
         items_of(&self.connectors, &self.dir)
     }
 
@@ -527,7 +537,7 @@ impl Standby {
         }
         let keeping = matches!(&call, HubCall::RunSet { connector, subject, .. } if !self.connectors.has_run(connector, subject));
         let callback = is_callback(&call);
-        let before = self.current_items();
+        let before = self.current_items().ok();
         let place = self.signer.machine.clone();
         let hub = LocalHub {
             connectors: &self.connectors,
@@ -537,7 +547,9 @@ impl Standby {
             account: Some(self),
         };
         let answered = hub.answer(call).await;
-        self.stamp_after(&before);
+        if let Some(before) = before {
+            self.stamp_after(&before);
+        }
         let result = match answered {
             local_hub::Answer::HubOnly => return None,
             local_hub::Answer::Done(result) => result,
@@ -551,7 +563,7 @@ impl Standby {
     }
 
     fn stamp_after(&self, before: &BTreeMap<Item, Version>) {
-        let after = self.current_items();
+        let Ok(after) = self.current_items() else { return };
         let mut state = self.state.lock().unwrap();
         let before_len = state.edited.len();
         stamp_diff(&mut state.edited, before, &after, connectors::unix_millis());
@@ -603,12 +615,12 @@ fn holding(state: &State) -> bool {
     matches!(state.authority, Authority::Here { .. }) || !state.edited.is_empty() || !state.run_sets.is_empty() || state.progressed
 }
 
-fn items_of(connectors: &Connectors, dir: &Path) -> BTreeMap<Item, Version> {
-    let (mut items, _, _) = connectors.copy_parts();
+fn items_of(connectors: &Connectors, dir: &Path) -> Result<BTreeMap<Item, Version>, String> {
+    let (mut items, _, _) = connectors.copy_parts()?;
     if let Some(tastes) = taste::load(Some(dir)) {
         items.extend(tastes.copy_items());
     }
-    items
+    Ok(items)
 }
 
 /// Stamps every item whose version differs from `base`. A stamp already recorded keeps its time.
@@ -788,7 +800,7 @@ mod tests {
         std::fs::create_dir_all(&copy).unwrap();
         let connectors = Connectors::new(FileStorage::new(copy.clone()), home.join("pinned").display().to_string());
         let saved = connectors.save_connector(workflow("one")).unwrap();
-        let (items, _, _) = connectors.copy_parts();
+        let (items, _, _) = connectors.copy_parts().unwrap();
         let item = Item::workflow(&saved.id);
         write_state(
             &copy,
@@ -810,12 +822,12 @@ mod tests {
             machine,
             home.join("pinned").display().to_string(),
         );
-        let changes = standby.changes();
+        let changes = standby.changes().unwrap();
         let edit = changes.edits.get(&item).expect("the unstamped edit");
         assert_eq!(edit.base.as_ref().unwrap().value["instructions"], json!("one"));
         assert_eq!(edit.ours.as_ref().unwrap().value["instructions"], json!("two"));
         assert_eq!(standby.state.lock().unwrap().edited.get(&Item::taste("placement")), Some(&10));
-        assert_eq!(standby.changes().id, changes.id);
+        assert_eq!(standby.changes().unwrap().id, changes.id);
         assert!(!changes.id.is_nil());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -830,14 +842,14 @@ mod tests {
         {
             let mut state = standby.state.lock().unwrap();
             state.copy = Some(CopyMeta { tag: "base".into(), runner: Some(standby.signer.machine.clone()), at: 1 });
-            state.base = standby.current_items();
+            state.base = standby.current_items().unwrap();
             state.edited.insert(item.clone(), 10);
             write_state(&standby.dir, &state);
         }
         let mut again = saved;
         again.instructions = "two".into();
         standby.connectors.save_connector(again).unwrap();
-        let current = standby.current_items();
+        let current = standby.current_items().unwrap();
         let mut state = standby.state.lock().unwrap();
         let base = state.base.clone();
         stamp_diff(&mut state.edited, &base, &current, 99);
@@ -855,24 +867,24 @@ mod tests {
         {
             let mut state = standby.state.lock().unwrap();
             state.copy = Some(CopyMeta { tag: "base".into(), runner: Some(standby.signer.machine.clone()), at: 1 });
-            state.base = standby.current_items();
+            state.base = standby.current_items().unwrap();
             state.edited.insert(item.clone(), 10);
             write_state(&standby.dir, &state);
         }
-        let first = standby.changes().id;
+        let first = standby.changes().unwrap().id;
         assert!(standby.classify_handback(Err(link::OFFLINE.into())).is_err());
         assert_eq!(standby.state.lock().unwrap().edited.get(&item), Some(&10));
-        assert_eq!(standby.changes().id, first);
+        assert_eq!(standby.changes().unwrap().id, first);
 
         let copy = Copy {
-            items: standby.current_items(),
+            items: standby.current_items().unwrap(),
             progress: account_copy::Progress::default(),
             fixed: json!({}),
             runner: Some(standby.signer.machine.clone()),
         };
         standby.classify_handback(Ok(serde_json::to_value(Taken { notes: vec![], copy }).unwrap())).unwrap();
         assert!(standby.state.lock().unwrap().edited.is_empty());
-        assert!(standby.changes().id.is_nil());
+        assert!(standby.changes().unwrap().id.is_nil());
         assert_eq!(standby.authority_now(), Authority::Hub);
 
         standby.state.lock().unwrap().edited.insert(item.clone(), 11);
@@ -927,7 +939,7 @@ mod tests {
             state.edited.insert(Item::workflow(&saved.id), 10);
         }
         let copy = Copy {
-            items: standby.current_items(),
+            items: standby.current_items().unwrap(),
             progress: account_copy::Progress::default(),
             fixed: json!({}),
             runner: Some(standby.signer.machine.clone()),

@@ -503,6 +503,7 @@ fn node_of(schema: &Value, root: &Value, expanding: &mut Vec<String>) -> Node {
     let flat = concrete(schema, root, &mut Vec::new());
     if let Some(branches) = union_branches(&flat) {
         let parent = flat.get("properties").is_some().then(|| strip_union(&flat));
+        let nullable_option = branches.len() == 2 && branches.iter().filter(|b| is_null_branch(b)).count() == 1;
         let mut items = Vec::new();
         for branch in branches {
             let resolved = concrete(&branch, root, &mut Vec::new());
@@ -513,7 +514,13 @@ fn node_of(schema: &Value, root: &Value, expanding: &mut Vec<String>) -> Node {
                 }
                 continue;
             }
-            let name = branch_name(&resolved, root);
+            // A nullable `Option<T>` union (`[T, null]`) names its non-null arm `"some"` so adding
+            // a `#[serde(default)]` field to `T` does not look like a removed union variant.
+            let name = if nullable_option && !is_null_branch(&branch) {
+                "some".to_owned()
+            } else {
+                branch_name(&resolved, root)
+            };
             let merged = match &parent {
                 Some(parent) => merge_objects(parent, &resolved),
                 None => resolved,
@@ -638,6 +645,15 @@ fn string_enum(schema: &Value) -> Option<Vec<String>> {
         .iter()
         .map(|v| v.as_str().map(str::to_owned))
         .collect()
+}
+
+fn is_null_branch(branch: &Value) -> bool {
+    branch.get("type").and_then(|t| t.as_str()) == Some("null")
+        && branch.get("properties").is_none()
+        && branch.get("oneOf").is_none()
+        && branch.get("anyOf").is_none()
+        && branch.get("enum").is_none()
+        && branch.get("$ref").is_none()
 }
 
 fn branch_name(branch: &Value, root: &Value) -> String {
@@ -1552,5 +1568,60 @@ A\tcrates/core/wire-contract/0.14.0.json
         );
         assert_eq!(require_fresh(&generated, None).unwrap_err(), STALE);
         assert!(require_fresh(&generated, Some(&generated)).is_ok());
+    }
+
+    #[test]
+    fn adding_an_optional_field_to_a_nullable_ref_struct_is_not_a_break() {
+        #[derive(Serialize, Deserialize, JsonSchema)]
+        struct OldInner {
+            kept: String,
+        }
+        #[derive(Serialize, Deserialize, JsonSchema)]
+        struct NewInner {
+            kept: String,
+            #[serde(default)]
+            extra: String,
+        }
+        #[derive(Serialize, Deserialize, JsonSchema)]
+        struct NewInnerRequired {
+            kept: String,
+            extra: String,
+        }
+        #[derive(Serialize, Deserialize, JsonSchema)]
+        struct OldOuter {
+            inner: Option<OldInner>,
+        }
+        #[derive(Serialize, Deserialize, JsonSchema)]
+        struct NewOuter {
+            inner: Option<NewInner>,
+        }
+        #[derive(Serialize, Deserialize, JsonSchema)]
+        struct NewOuterRequired {
+            inner: Option<NewInnerRequired>,
+        }
+        // Normalize the $defs name to "Inner" just like a real struct evolving in place.
+        let rename = |mut s: Value, from: &str| {
+            let text = serde_json::to_string(&s).unwrap().replace(from, "Inner");
+            s = serde_json::from_str(&text).unwrap();
+            s
+        };
+        let old = rename(schema_de::<OldOuter>(), "OldInner");
+        let new_opt = rename(schema_de::<NewOuter>(), "NewInner");
+        let new_req = rename(schema_de::<NewOuterRequired>(), "NewInnerRequired");
+
+        assert_eq!(
+            diff(
+                &contract("0.18.15", vec![("Outer", old.clone())], vec![]),
+                &contract("0.18.16", vec![("Outer", new_opt)], vec![]),
+            ),
+            vec![]
+        );
+        let breaks = diff(
+            &contract("0.18.15", vec![("Outer", old)], vec![]),
+            &contract("0.18.16", vec![("Outer", new_req)], vec![]),
+        );
+        assert_eq!(breaks.len(), 1);
+        assert_eq!(breaks[0].kind, "required_field");
+        assert_eq!(breaks[0].path, "Outer.inner.some.extra");
     }
 }

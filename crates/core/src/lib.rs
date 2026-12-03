@@ -92,6 +92,7 @@ pub mod team_tools;
 pub mod teams;
 pub mod thread;
 pub mod titles;
+pub mod trigger_join;
 pub mod uploads;
 pub mod untrusted;
 pub mod upstash;

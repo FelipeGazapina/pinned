@@ -1,7 +1,7 @@
 //! The account's own-machine state as a machine keeps a copy of it, and how what changed on the
 //! copy while the hub was away goes back. Pure: no files, no sockets, no clocks.
 
-use crate::connectors::{Filed, Followed, Paged};
+use crate::connectors::{Filed, Followed, Paged, PendingStart};
 use crate::wire::MachineId;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -210,6 +210,12 @@ pub struct Progress {
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct WorkflowProgress {
     pub since: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trigger_since: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trigger_watches: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_starts: Vec<PendingStart>,
     pub handled: BTreeSet<String>,
     pub created: BTreeMap<String, Filed>,
     pub followed: BTreeMap<String, Followed>,
@@ -263,6 +269,36 @@ impl Progress {
 impl WorkflowProgress {
     fn join(&mut self, other: &WorkflowProgress) {
         self.since = later_since(&self.since, &other.since);
+        for (node, fp) in &other.trigger_watches {
+            self.trigger_watches
+                .entry(node.clone())
+                .and_modify(|ours| {
+                    if ours != fp {
+                        ours.clear();
+                    }
+                })
+                .or_insert_with(|| fp.clone());
+        }
+        for (node, since) in &other.trigger_since {
+            self.trigger_since
+                .entry(node.clone())
+                .and_modify(|ours| *ours = later_since(ours, since))
+                .or_insert_with(|| since.clone());
+        }
+        let mut by_id: BTreeMap<String, PendingStart> = BTreeMap::new();
+        for item in self.pending_starts.drain(..).chain(other.pending_starts.iter().cloned()) {
+            by_id
+                .entry(item.id.clone())
+                .and_modify(|ours| {
+                    if pending_key(&item) < pending_key(ours) {
+                        *ours = item.clone();
+                    }
+                })
+                .or_insert(item);
+        }
+        let mut merged: Vec<PendingStart> = by_id.into_values().collect();
+        merged.sort_by(|a, b| a.queued_at.cmp(&b.queued_at).then_with(|| a.id.cmp(&b.id)));
+        self.pending_starts = merged;
         self.handled.extend(other.handled.iter().cloned());
         for (key, filed) in &other.created {
             self.created.entry(key.clone()).and_modify(|ours| *ours = earlier_filed(ours, filed)).or_insert_with(|| filed.clone());
@@ -274,6 +310,11 @@ impl WorkflowProgress {
             self.paged.entry(key.clone()).and_modify(|ours| *ours = later_paged(ours, paged)).or_insert_with(|| paged.clone());
         }
     }
+}
+
+fn pending_key(item: &PendingStart) -> (&str, &str, String) {
+    let body = serde_json::to_string(&canonical(&serde_json::to_value(item).expect("pending start"))).unwrap_or_default();
+    (item.queued_at.as_str(), item.id.as_str(), body)
 }
 
 fn later_since(a: &str, b: &str) -> String {
@@ -589,6 +630,23 @@ mod tests {
             let id = format!("w{i}");
             let mut workflow = WorkflowProgress::default();
             workflow.since = if rng.below(3) == 0 { String::new() } else { format!("2026-11-19T00:0{}:00Z", rng.below(6)) };
+            if rng.below(2) == 0 {
+                let tid = format!("t{}", rng.below(2));
+                workflow.trigger_since.insert(tid.clone(), format!("2026-11-19T00:0{}:00Z", rng.below(6)));
+                workflow.trigger_watches.insert(tid, format!("fp-{}", rng.below(3)));
+            }
+            if rng.below(2) == 0 {
+                let pid = format!("p{}", rng.below(2));
+                workflow.pending_starts.push(PendingStart {
+                    id: pid,
+                    subject: crate::agent::Subject::LinearIssue { issue: format!("i-{}", rng.below(2)) },
+                    input: json!({ "n": rng.below(2) }),
+                    entry: crate::graph::NodeId(format!("t{}", rng.below(2))),
+                    issue_seed: None,
+                    fire: None,
+                    queued_at: format!("2026-11-19T00:0{}:00Z", rng.below(4)),
+                });
+            }
             for k in 0..rng.below(3) {
                 workflow.handled.insert(format!("h{k}-{}", rng.below(2)));
             }
