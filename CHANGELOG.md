@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.18.16 (2026-12-03)
+
+### Added
+
+- Antigravity is a fourth kind of account. Sign in with Google in Settings › Accounts, and its threads, workers and workflows run through Google's own `agy`, which pinned offers to download. Permissions, questions, plans, skills, MCP servers, project memory, resume, fork and rewind work as they do in a Claude thread. The global orchestrator, usage limits and boxes stay Claude only. It does not run on Windows.
+- Workflows can start from GitHub. An issue that is opened or gets a label, and a pull request that is opened, passes or fails its CI checks, gets changes requested, is approved or is merged. pinned checks GitHub every minute. Pull requests from forks start nothing unless you turn them on.
+- A workflow can have several triggers. Any one of them starts it, or a Join step waits for all of them, on the same Linear issue or pull request, or within a time window across Linear, Slack, PostHog and GitHub.
+- Connectors has Bunny Storage. Agents and workflows upload, download, list and delete files in your Bunny.net storage zones. The zone's password stays on the hub and never reaches an agent or a box. Outside full access, a session reads and writes only its own folder, and no hidden file.
+- Workflows can be exported to a file and imported into another account or a team, from the workflow's card, its editor, a bot's page and Create a bot. The fields for accounts, folders, repositories, channels and Linear names, and the run history, stay out of the file. Instructions and prompts go as you wrote them, so read them before you share it. Every import starts turned off.
+- Connectors takes several PostHog projects, each with its own key, and each workflow picks the project it reads.
+- Settings has Performance. It measures clicks, freezes and page changes in your workspaces, and keeps the last slow moments with what led to them. The app sends a slow moment to the hub with no prompts, file paths or emails. On a hub set up for it, one that a model reads as a bug opens a GitHub issue in pinned's repository.
+
+### Changed
+
+- The team board is five stages in one row: Backlog, Build, Review, Approve and Done. Each stage names its agent once, with its queue over the cards being worked on.
+- The Linear trigger for an assigned issue lists the people in your workspace.
+
+### Known gaps
+
+- A version before 0.18.16 reads a store with one of the new steps or triggers as empty. Take them out of your workflows before you go back to an older app or hub.
+- The personal workflow editor has no form for a scheduled trigger, so an imported one keeps its schedule but shows other fields.
+
 ## 0.18.15 (2026-11-30)
 
 ### Added

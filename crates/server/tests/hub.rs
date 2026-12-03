@@ -7506,6 +7506,7 @@ fn a_session_that_skips_prompts_in_plan_mode_is_refused_a_workflow_that_skips_th
     assert_eq!(act(&owner.dir, &wide, "save_connector", workflow(Some(&id), "plan", true, None)), Err(keeps.to_owned()), "no graph, so the stored one is kept");
     assert_eq!(labels(&mut owner.client), ["false:idle:bypassPermissions"], "nothing is saved");
 
+    owner.client.frames.clear();
     report_mode(&owner.dir, &wide, "bypassPermissions");
     owner.client.wait("bypass mode at the hub", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == wide.as_str() && t["bypass"] == true && t["read_only"].is_null()));
     assert_eq!(act(&owner.dir, &wide, "save_connector", workflow(None, "new", false, Some("bypassPermissions"))).unwrap()["outcome"], "done", "a graph that skips prompts");
@@ -10916,6 +10917,9 @@ fn a_locked_app_still_needs_the_password_for_every_confirm_action_and_never_for_
         ("disconnect_vercel", json!({})),
         ("connect_posthog", json!({ "project": "12345", "host": "us" })),
         ("disconnect_posthog", json!({})),
+        ("connect_bunny", json!({ "zone": "media-zone", "region": "ny" })),
+        ("update_bunny", json!({ "zone": "media-zone", "make_default": true })),
+        ("disconnect_bunny", json!({ "zone": "media-zone" })),
         ("connect_upstash", json!({})),
         ("disconnect_upstash", json!({})),
         ("set_box_access", json!({ "access": { "worker": { "mode": "fresh" } } })),
