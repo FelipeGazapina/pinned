@@ -39,6 +39,7 @@ const reserved = [
   [`${MAC}:not([data-phone-screen])[data-sidebar="closed"] #chat-head`, 18],
   [`${MAC}:not([data-phone-screen])[data-sidebar="closed"] #page-view .page-head`, 16],
   [`${MAC}[data-phone-screen] #chat-head`, 6],
+  [`${MAC}[data-phone-screen="more"]:not([data-page="more"]) #page-view .page-head`, 16],
 ];
 
 test("every top row on macOS starts after the buttons, at its own inset", () => {

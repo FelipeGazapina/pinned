@@ -106,3 +106,5 @@ body[data-window="app"][data-os="mac"]:not([data-fullscreen])[data-panel-max="tr
 body[data-window="app"][data-os="mac"]:not([data-fullscreen]):not([data-phone-screen])[data-sidebar="closed"] #chat-head { padding-left: calc(var(--window-buttons) + 18px); }
 body[data-window="app"][data-os="mac"]:not([data-fullscreen]):not([data-phone-screen])[data-sidebar="closed"] #page-view .page-head { padding-left: calc(var(--window-buttons) + 16px); }
 body[data-window="app"][data-os="mac"]:not([data-fullscreen])[data-phone-screen] #chat-head { padding-left: calc(var(--window-buttons) + 6px); }
+/* A page opened from the phone-width More page has the way back to it there. */
+body[data-window="app"][data-os="mac"]:not([data-fullscreen])[data-phone-screen="more"]:not([data-page="more"]) #page-view .page-head { padding-left: calc(var(--window-buttons) + 16px); }
