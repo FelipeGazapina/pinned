@@ -9,6 +9,7 @@ const gui = read("gui.css");
 const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
 const main = read("main.js");
 const guiJs = read("gui.js");
+const windowCss = read("gui-header.css");
 
 // A narrow window must keep the shrink-to-pill buttons reachable instead of clipping them:
 // the titles yield while the action buttons hold their size, and past a point the header
@@ -53,9 +54,44 @@ test("the app header keeps its control cluster from shrinking", () => {
   assert.ok(html.includes('id="gui-minimize"'), "gui-minimize is in the chat head");
 });
 
-test("both minimize buttons still shrink to the pill", () => {
+/** setView runs in the page: the panel's minimise buttons shrink the window, the app window has no pill. */
+function loadSetView(windowKind) {
+  const calls = [];
+  const body = { dataset: { view: "expanded", ...(windowKind && { window: windowKind }) }, classList: { remove() {} } };
+  const context = { document: { body }, invoke: async (cmd, args) => calls.push([cmd, args]) };
+  vm.createContext(context);
+  vm.runInContext(main.slice(main.indexOf("async function setView"), main.indexOf('document.getElementById("new-tab")')), context);
+  return { setView: context.setView, body, calls };
+}
+const plain = (value) => JSON.parse(JSON.stringify(value));
+
+test("the panel's minimise buttons still shrink the window to the pill", async () => {
   assert.match(main, /getElementById\("minimize"\)\.onclick = \(\) => setView\("pill"\)/);
   assert.match(guiJs, /getElementById\("gui-minimize"\)\.onclick = \(\) => setView\("pill"\)/);
+  const panel = loadSetView(undefined);
+  await panel.setView("pill");
+  assert.deepEqual(plain(panel.calls), [["set_view", { view: "pill" }]]);
+  assert.equal(panel.body.dataset.view, "pill");
+});
+
+test("in the app window setView pill does nothing, whoever calls it", async () => {
+  const app = loadSetView("app");
+  await app.setView("pill");
+  assert.deepEqual(app.calls, []);
+  assert.equal(app.body.dataset.view, "expanded");
+});
+
+test("the app window still goes back to the expanded view", async () => {
+  const app = loadSetView("app");
+  await app.setView("expanded");
+  assert.deepEqual(plain(app.calls), [["set_view", { view: "expanded" }]]);
+});
+
+test("the app window hides the minimise buttons, and the panel keeps them", () => {
+  const hidden = /body\[data-window="app"\] :is\(([^)]*)\) \{ display: none; \}/.exec(windowCss)?.[1] ?? "";
+  assert.deepEqual(hidden.split(", "), ["#grip", "#minimize", "#gui-minimize"]);
+  assert.doesNotMatch(style, /(^|\n)#minimize \{[^}]*display:\s*none/, "no rule hides the panel's minimise");
+  assert.ok(html.includes('id="minimize"') && html.includes('id="gui-minimize"'), "both buttons are in the page");
 });
 
 // The diff toolbar at a panel width: its controls need `need` pixels with labels and `icons`

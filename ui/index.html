@@ -62,6 +62,11 @@
 <!-- workflow-transfer: end -->
 </head>
 <body data-view="expanded" data-tabs="top">
+<script>
+  // Before the first paint, so no top row lays out without the room for the system's buttons.
+  if (window.__PINNED_WINDOW) document.body.dataset.window = window.__PINNED_WINDOW;
+  if (/Mac/.test(navigator.platform)) document.body.dataset.os = "mac";
+</script>
   <main id="expanded">
     <div id="reconnect-bar" role="status"><span class="spin"></span>Reconnecting… showing the last state</div>
     <header data-tauri-drag-region data-status="idle">
