@@ -1664,6 +1664,8 @@ async function pickModel(tab, model, account) {
     if (tab === active) renderComposer(tab);
   };
   const leaving = startsOver(tab, account);
+  // The conversation and account the user is picking on, read before any dialog: a change while it is open counts.
+  const confirmed = { session: tab.view.session, account: tab.view.account };
   if (leaving) {
     const from = accountOf(tab.machine, tab.view.account)?.provider_name ?? "Claude Code";
     const captain = tab.view.role === "orchestrator" ? " The Captain keeps its role, its plan and its workers." : "";
@@ -1674,11 +1676,12 @@ async function pickModel(tab, model, account) {
     );
     if (!ok) return focusInput();
   }
+  // The latest pick of the thread, made once confirmed: a queued switch that a later pick superseded does nothing.
+  const pick = (threadOf(tab).lastPick = {});
   if (!same || !model.menu) {
     refit(tab);
-    // The conversation and account confirmed above, which a turn that runs meanwhile may change.
-    const confirmed = { session: tab.view.session, account: tab.view.account };
     return whenIdle(tab, async () => {
+      if (leaving && threadOf(tab).lastPick !== pick) return;
       if (leaving && (tab.view.session !== confirmed.session || tab.view.account !== confirmed.account))
         return showComposerNote(`The thread changed before ${model.name} was set. Pick the model again.`, true);
       // Built from the conversation being left, before the machine starts the new one.

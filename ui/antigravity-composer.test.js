@@ -309,3 +309,45 @@ test("while a turn runs, the confirmed pick waits for its end, and is not sent w
   assert.equal(moved.state.items, ITEMS);
   assert.equal(moved.notes.at(-1), "The thread changed before Gemini 3.8 Flash was set. Pick the model again.");
 });
+
+test("the thread's conversation changed while the confirmation is open: the pick is not sent, and the note says so", async () => {
+  const { run, sent, archived, notes, context, settled } = thread({ account: "claude", session: "s1" });
+  context.confirmAction = async () => {
+    run(`tab.view.session = "s9"`);
+    return true;
+  };
+  run(`pickModel(tab, accountOf("mac", "antigravity").models[1], accountOf("mac", "antigravity"))`);
+  await settled();
+  assert.deepEqual(sent, []);
+  assert.deepEqual(archived, []);
+  assert.deepEqual(notes, ["The thread changed before Gemini 3.8 Flash was set. Pick the model again."]);
+});
+
+test("during a turn, a confirmed switch to Antigravity then a Claude pick sends only the Claude pick", async () => {
+  const { run, sent, archived, counts, options, settled } = thread({ account: "claude", session: "s1" }, ITEMS, { turn: "working" });
+  run(`pickModel(tab, accountOf("mac", "antigravity").models[1], accountOf("mac", "antigravity"))`);
+  await settled();
+  run(`pickModel(tab, accountOf("mac", "claude").models[1], accountOf("mac", "claude"))`);
+  await settled();
+  options.turn = "idle";
+  run("drainIdle(tab)");
+  await settled();
+  assert.deepEqual(sent, [{ cmd: "set_model", tab: "t1", model: "claude-opus-4", cols: 80, rows: 24, account: "claude" }]);
+  assert.deepEqual(archived, []);
+  assert.equal(counts.saves, 0);
+});
+
+test("during a turn, a switch the user cancels after a confirmed one leaves the confirmed one to run", async () => {
+  const { run, sent, archived, counts, options, settled } = thread({ account: "claude", session: "s1" }, ITEMS, { turn: "working", after: { session: null, account: "antigravity" } });
+  run(`pickModel(tab, accountOf("mac", "antigravity").models[1], accountOf("mac", "antigravity"))`);
+  await settled();
+  options.answer = null;
+  run(`pickModel(tab, accountOf("mac", "antigravity").models[0], accountOf("mac", "antigravity"))`);
+  await settled();
+  options.turn = "idle";
+  run("drainIdle(tab)");
+  await settled();
+  assert.deepEqual(sent, [{ cmd: "set_model", tab: "t1", model: "gemini-3.8-flash", cols: 80, rows: 24, account: "antigravity", new_conversation: true }]);
+  assert.equal(archived.length, 1);
+  assert.equal(counts.saves, 1);
+});
