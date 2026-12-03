@@ -1197,6 +1197,7 @@ ${slackBotSelect(c)}
     fields: (c) => `${kindHtml(c)}${connectForHtml("github-issue")}
       <label>Repository ${input("trigger.repo", c.trigger.repo ?? "", 'list="github-repos" placeholder="owner/repo" autocomplete="off" spellcheck="false"')}</label>
       <label>Label ${input("trigger.label", c.trigger.label ?? "", 'placeholder="claude (leave empty for any new issue)" autocomplete="off"')}</label>
+      <p class="hint" data-empty-label-hint${c.trigger.label !== null && !(c.trigger.label ?? "").trim() ? "" : " hidden"}>With no label on a public repository, anyone who opens an issue can start a session.</p>
       <p class="hint">pinned checks GitHub every minute, only for open issues created or labeled after the workflow is saved, and starts each issue once.</p>`,
   },
   "github-pr-trigger": {
@@ -2291,6 +2292,8 @@ function refresh() {
   if (command) command.textContent = commandPreview(c);
   const repo = document.getElementById("repo");
   if (repo) repo.innerHTML = repoHint(c);
+  const emptyLabelHint = settingsPage.querySelector("[data-empty-label-hint]");
+  if (emptyLabelHint) emptyLabelHint.hidden = !(c.trigger.kind === "github-issue" && c.trigger.label !== null && !(c.trigger.label ?? "").trim());
 
   const save = document.getElementById("save-connector");
   save.disabled = !!c.id && !changed();

@@ -1,7 +1,7 @@
 //! GitHub, whose token lets any machine of the account clone its private repositories.
 
 use base64::Engine;
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -22,6 +22,7 @@ const ISSUES_PAGES: usize = 3;
 const PR_PAGES: usize = 3;
 const DETAIL_BATCH_SIZE: usize = 3;
 const DETAIL_POINT_BUDGET: usize = 4;
+const SETTLED_REREAD_SECS: i64 = 30 * 60;
 const CONTEXT_PAGES_MAX: usize = 15;
 const CHECK_SUMMARY_MAX_CHARS: usize = 500;
 const REVIEW_COMMENTS_MAX: usize = 20;
@@ -70,6 +71,9 @@ pub struct PullRequest {
     pub head_ref: String,
     pub head_sha: String,
     pub head_repo: Option<String>,
+    /// `isCrossRepository` from GitHub GraphQL (or comparison against `repository.nameWithOwner`),
+    /// so renamed repositories do not treat same-repo PRs as forks.
+    pub is_cross_repo: Option<bool>,
     pub base_ref: String,
     pub labels: Vec<String>,
     pub created_at: String,
@@ -310,8 +314,23 @@ impl Client {
 
     /// Executes a GitHub GraphQL query and fails closed on any top-level `errors` entry or empty `data`.
     pub async fn graphql(&self, query: &str, variables: Value) -> Result<Value, Error> {
+        self.graphql_inner(query, variables, false).await
+    }
+
+    /// Executes a `nodes(ids: ...)` query, tolerating top-level `NOT_FOUND` errors when `data.nodes`
+    /// is still present so one missing node does not discard the valid nodes beside it.
+    async fn graphql_nodes(&self, query: &str, variables: Value) -> Result<Value, Error> {
+        self.graphql_inner(query, variables, true).await
+    }
+
+    async fn graphql_inner(&self, query: &str, variables: Value, allow_partial_not_found: bool) -> Result<Value, Error> {
         let body = self.post("/graphql", &serde_json::json!({ "query": query, "variables": variables })).await?;
+        let data = body.get("data").cloned().unwrap_or(Value::Null);
         if let Some(errors) = body.get("errors").and_then(Value::as_array).filter(|e| !e.is_empty()) {
+            let all_not_found = errors.iter().all(|e| e["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("NOT_FOUND")));
+            if allow_partial_not_found && all_not_found && data.get("nodes").and_then(Value::as_array).is_some() {
+                return Ok(data);
+            }
             let messages: Vec<&str> = errors.iter().filter_map(|e| e["message"].as_str().filter(|s| !s.is_empty())).collect();
             let msg = if messages.is_empty() { "unknown GraphQL error".to_owned() } else { messages.join("; ") };
             let is_rate_limit = errors.iter().any(|e| {
@@ -341,7 +360,6 @@ impl Client {
             }
             return Err(Error::Failed(format!("GitHub GraphQL error: {msg}")));
         }
-        let data = body.get("data").cloned().unwrap_or(Value::Null);
         if data.is_null() {
             return Err(Error::Failed("GitHub GraphQL returned empty data".into()));
         }
@@ -709,7 +727,7 @@ fn truncate_chars(text: &str, max: usize) -> String {
     }
 }
 
-fn parse_gql_pr(slug: &str, node: &Value) -> Option<PullRequest> {
+fn parse_gql_pr(slug: &str, repo_nwo: Option<&str>, node: &Value) -> Option<PullRequest> {
     let id = node["databaseId"].as_u64()?;
     let number = node["number"].as_u64()?;
     let title = node["title"].as_str()?.to_owned();
@@ -717,6 +735,11 @@ fn parse_gql_pr(slug: &str, node: &Value) -> Option<PullRequest> {
     let head_ref = node["headRefName"].as_str()?.to_owned();
     let head_sha = node["headRefOid"].as_str().unwrap_or_default().to_owned();
     let head_repo = node["headRepository"]["nameWithOwner"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let is_cross_repo = node["isCrossRepository"].as_bool().or_else(|| {
+        let canonical = repo_nwo.filter(|s| !s.is_empty())?;
+        let head = head_repo.as_deref()?;
+        Some(!head.eq_ignore_ascii_case(canonical))
+    });
     let base_ref = node["baseRefName"].as_str()?.to_owned();
     let created_at = node["createdAt"].as_str()?.to_owned();
     let updated_at = node["updatedAt"].as_str()?.to_owned();
@@ -740,6 +763,7 @@ fn parse_gql_pr(slug: &str, node: &Value) -> Option<PullRequest> {
         head_ref,
         head_sha,
         head_repo,
+        is_cross_repo,
         base_ref,
         labels,
         created_at,
@@ -750,8 +774,17 @@ fn parse_gql_pr(slug: &str, node: &Value) -> Option<PullRequest> {
 
 /// Whether `pr` satisfies a GitHub PR workflow's `base`, `label`, `drafts`, and `forks` filters.
 pub fn pr_matches_filters(pr: &PullRequest, base: &str, label: &str, drafts: bool, forks: bool, check_drafts: bool) -> bool {
-    if !forks && !pr.head_repo.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(&pr.repo)) {
-        return false;
+    if !forks {
+        let Some(head_repo) = pr.head_repo.as_deref() else {
+            return false;
+        };
+        let is_fork = match pr.is_cross_repo {
+            Some(cross) => cross,
+            None => !head_repo.eq_ignore_ascii_case(&pr.repo),
+        };
+        if is_fork {
+            return false;
+        }
     }
     if check_drafts && !drafts && pr.draft {
         return false;
@@ -978,10 +1011,11 @@ pub fn evaluate_commit_checks(contexts: &[Value], suites: &[Value]) -> CheckSumm
 const PR_OPENED_QUERY: &str = r#"
 query($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
+    nameWithOwner
     pullRequests(first: 50, after: $after, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        databaseId number title body url isDraft headRefName headRefOid
+        databaseId number title body url isDraft isCrossRepository headRefName headRefOid
         headRepository { nameWithOwner }
         baseRefName createdAt updatedAt mergedAt
         author { login }
@@ -1002,10 +1036,11 @@ query($owner: String!, $name: String!, $after: String) {
 const PR_CHECKS_LIST_QUERY: &str = r#"
 query($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
+    nameWithOwner
     pullRequests(first: 50, after: $after, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        id databaseId number title body url isDraft headRefName headRefOid
+        id databaseId number title body url isDraft isCrossRepository headRefName headRefOid
         headRepository { nameWithOwner }
         baseRefName createdAt updatedAt mergedAt
         author { login }
@@ -1014,7 +1049,15 @@ query($owner: String!, $name: String!, $after: String) {
           nodes {
             commit {
               oid
-              statusCheckRollup { state }
+              statusCheckRollup {
+                state
+                contexts {
+                  checkRunCount
+                  checkRunCountsByState { state count }
+                  statusContextCount
+                  statusContextCountsByState { state count }
+                }
+              }
             }
           }
         }
@@ -1101,10 +1144,11 @@ query($owner: String!, $name: String!, $oid: GitObjectID!, $after: String) {
 const PR_REVIEWS_QUERY: &str = r#"
 query($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
+    nameWithOwner
     pullRequests(first: 50, after: $after, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        databaseId number title body url isDraft headRefName headRefOid
+        databaseId number title body url isDraft isCrossRepository headRefName headRefOid
         headRepository { nameWithOwner }
         baseRefName createdAt updatedAt mergedAt
         author { login }
@@ -1124,10 +1168,11 @@ query($owner: String!, $name: String!, $after: String) {
 const PR_MERGED_QUERY: &str = r#"
 query($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
+    nameWithOwner
     pullRequests(first: 50, after: $after, states: [MERGED], orderBy: { field: UPDATED_AT, direction: DESC }) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        databaseId number title body url isDraft headRefName headRefOid
+        databaseId number title body url isDraft isCrossRepository headRefName headRefOid
         headRepository { nameWithOwner }
         baseRefName createdAt updatedAt mergedAt
         author { login }
@@ -1141,8 +1186,9 @@ query($owner: String!, $name: String!, $after: String) {
 const PR_SINGLE_QUERY: &str = r#"
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
+    nameWithOwner
     pullRequest(number: $number) {
-      state databaseId number title body url isDraft headRefName headRefOid
+      state databaseId number title body url isDraft isCrossRepository headRefName headRefOid
       headRepository { nameWithOwner }
       baseRefName createdAt updatedAt mergedAt
       author { login }
@@ -1155,8 +1201,9 @@ query($owner: String!, $name: String!, $number: Int!) {
 const PR_SINGLE_REVIEWS_QUERY: &str = r#"
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
+    nameWithOwner
     pullRequest(number: $number) {
-      state databaseId number title body url isDraft headRefName headRefOid
+      state databaseId number title body url isDraft isCrossRepository headRefName headRefOid
       headRepository { nameWithOwner }
       baseRefName createdAt updatedAt mergedAt
       author { login }
@@ -1288,22 +1335,126 @@ async fn fetch_pr_graphql(
     if pr_node.is_null() || !pr_node.is_object() {
         return Ok(None);
     }
+    let repo_nwo = repo_obj["nameWithOwner"].as_str();
     let state = pr_node["state"].as_str().unwrap_or_default().to_ascii_uppercase();
     let reviews = if include_reviews { parse_gql_reviews(pr_node) } else { vec![] };
-    Ok(parse_gql_pr(slug, pr_node).map(|pr| (pr, state, reviews)))
+    Ok(parse_gql_pr(slug, repo_nwo, pr_node).map(|pr| (pr, state, reviews)))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RollupSnapshot {
+    state: String,
+    pending: u64,
+    counts_sig: Vec<(String, u64)>,
+}
+
+fn parse_rollup_snapshot(commit: Option<&Value>) -> Option<RollupSnapshot> {
+    let rollup = commit?.get("statusCheckRollup").filter(|v| v.is_object())?;
+    let state = rollup["state"].as_str().filter(|s| !s.is_empty())?.to_ascii_uppercase();
+    let mut pending = 0u64;
+    let mut counts_sig: Vec<(String, u64)> = Vec::new();
+    if let Some(ctxs) = rollup.get("contexts").filter(|v| v.is_object()) {
+        if let Some(n) = ctxs["checkRunCount"].as_u64() {
+            counts_sig.push(("cr_total".to_owned(), n));
+        }
+        if let Some(n) = ctxs["statusContextCount"].as_u64() {
+            counts_sig.push(("sc_total".to_owned(), n));
+        }
+        if let Some(arr) = ctxs["checkRunCountsByState"].as_array() {
+            for item in arr {
+                let st = item["state"].as_str().unwrap_or_default().to_ascii_uppercase();
+                let count = item["count"].as_u64().unwrap_or(0);
+                if count == 0 || st.is_empty() {
+                    continue;
+                }
+                if matches!(st.as_str(), "QUEUED" | "IN_PROGRESS" | "WAITING" | "PENDING" | "REQUESTED") {
+                    pending = pending.saturating_add(count);
+                }
+                counts_sig.push((format!("cr:{st}"), count));
+            }
+        }
+        if let Some(arr) = ctxs["statusContextCountsByState"].as_array() {
+            for item in arr {
+                let st = item["state"].as_str().unwrap_or_default().to_ascii_uppercase();
+                let count = item["count"].as_u64().unwrap_or(0);
+                if count == 0 || st.is_empty() {
+                    continue;
+                }
+                if matches!(st.as_str(), "PENDING" | "EXPECTED") {
+                    pending = pending.saturating_add(count);
+                }
+                counts_sig.push((format!("sc:{st}"), count));
+            }
+        }
+    }
+    counts_sig.sort();
+    Some(RollupSnapshot { state, pending, counts_sig })
+}
+
+fn suites_have_pending(suites: &[Value]) -> bool {
+    suites.iter().any(|suite| {
+        if suite.is_null() || !suite.is_object() {
+            return false;
+        }
+        let has_workflow_run = suite.get("workflowRun").is_some_and(|v| !v.is_null());
+        let runs_count = suite["checkRuns"]["totalCount"].as_u64().unwrap_or(0);
+        let status = suite["status"].as_str().unwrap_or_default().to_ascii_lowercase();
+        let conclusion = suite["conclusion"].as_str().unwrap_or_default().to_ascii_lowercase();
+        let incomplete = (has_workflow_run || runs_count > 0) && !status.is_empty() && status != "completed";
+        let awaiting_approval = has_workflow_run && runs_count == 0 && conclusion == "action_required";
+        incomplete || awaiting_approval
+    })
+}
+
+fn contexts_have_pending(nodes: &[Value]) -> bool {
+    nodes.iter().any(|node| {
+        if node.is_null() || !node.is_object() {
+            return false;
+        }
+        let typename = node["__typename"].as_str().unwrap_or_default();
+        let is_status = typename == "StatusContext" || (typename.is_empty() && node.get("context").is_some());
+        let is_check_run = typename == "CheckRun" || (typename.is_empty() && !is_status && node.get("name").is_some());
+        if is_check_run {
+            let status = node["status"].as_str().unwrap_or_default().to_ascii_lowercase();
+            let conclusion = node["conclusion"].as_str().unwrap_or_default().to_ascii_lowercase();
+            status != "completed" || conclusion.is_empty()
+        } else if is_status {
+            let state = node["state"].as_str().unwrap_or_default().to_ascii_lowercase();
+            matches!(state.as_str(), "pending" | "expected")
+        } else {
+            false
+        }
+    })
+}
+
+#[derive(Clone, Debug)]
+struct PendingContexts {
+    head_sha: String,
+    contexts: Vec<Value>,
+    suites: Vec<Value>,
+    cursor: String,
+    pages_fetched: usize,
 }
 
 #[derive(Clone, Debug)]
 struct ChecksCandidate {
     node_id: String,
     pr: PullRequest,
-    rollup_state: Option<String>,
-    /// 0 means never checked or head_sha/rollup_state changed since the last detail read.
+    rollup: Option<RollupSnapshot>,
+    /// 0 means never checked or head_sha/rollup/counts changed since the last detail read.
     last_checked: u64,
+    /// Set once a settled non-matching reading (`pending == 0`) finished; unchanged PRs skip normal
+    /// rotation until `SETTLED_REREAD_SECS` (30 minutes) passes as a safety net.
+    settled_at: Option<DateTime<Utc>>,
+    /// Consecutive completed list cycles where this PR was not seen; prunes at 2 so a PR moving
+    /// between list pages mid-cycle keeps its candidate entry and green fingerprint.
+    missed_cycles: u8,
+    /// Unfinished extra context pages carried over when `DETAIL_POINT_BUDGET` ran out mid-PR.
+    pending_contexts: Option<PendingContexts>,
 }
 
 /// Persistent two-step check polling state for one workflow: list pagination cursor, full-cycle
-/// open keys, rotating candidate pool, and single-PR fallback queue after a batch 502/504/limit.
+/// open keys, rotating candidate pool, carried context pagination, and single-PR overload retries.
 #[derive(Default, Clone, Debug)]
 pub struct ChecksState {
     list_cursor: Option<String>,
@@ -1323,8 +1474,11 @@ pub struct ChecksScan {
     /// confirmation can clear immediately without waiting for the list cycle to finish).
     pub evaluated_non_matches: Vec<String>,
     /// Present when a full list cycle across all open PRs completed on this check. Holds every
-    /// open PR match key seen across the entire cycle.
+    /// open PR match key still active across the cycle (including PRs that moved pages mid-cycle).
     pub cycle_open_keys: Option<HashSet<String>>,
+    /// Non-overload error encountered on a later detail/context call after earlier PRs already ran;
+    /// already-read matches are still returned alongside it.
+    pub error: Option<String>,
 }
 
 fn rollup_priority(event: PrEvent, rollup_state: Option<&str>) -> u8 {
@@ -1345,16 +1499,18 @@ fn rollup_priority(event: PrEvent, rollup_state: Option<&str>) -> u8 {
 }
 
 /// Two-step GraphQL poller for `ChecksPassed` and `ChecksFailed`:
-/// 1. One cheap list page (`first: 50`, 1 pt) collects open PRs and rollup states, applying draft,
-///    fork, base, label, and rollup filters before any detail query.
-/// 2. Detail reads (`nodes(ids: $ids)`) run in batches of at most 3 PRs within a fixed point budget
-///    (`DETAIL_POINT_BUDGET = 4`), rotating fairly across candidates and prioritizing PRs whose
-///    rollup state matches the event. A batch hitting 502/504/`RESOURCE_LIMITS_EXCEEDED`/timeout is
-///    queued for 1-PR-at-a-time retry on the next check without failing the whole poll.
+/// 1. One cheap list page (`first: 50`, 1 pt) collects open PRs, rollup states, and state counts,
+///    applying draft, fork, base, label, and rollup filters before any detail query.
+/// 2. Detail and extra context page reads share a fixed budget (`DETAIL_POINT_BUDGET = 4`):
+///    confirming-green PRs and carried context pages run first, unchanged settled PRs wait 30m
+///    before a safety-net re-read, paging stops as soon as a page has a pending check, overloaded
+///    batches shrink to 1-PR retries next check, and partial detail errors keep already-read matches.
 pub async fn poll_pr_checks(
     token: &str,
     query: &PrQuery<'_>,
     state: &mut ChecksState,
+    confirming: &HashSet<String>,
+    now: DateTime<Utc>,
     skip: &(dyn Fn(&str) -> bool + Sync),
     retry_keys: &[String],
 ) -> Result<ChecksScan, String> {
@@ -1369,6 +1525,7 @@ pub async fn poll_pr_checks(
     let retry_set: HashSet<&str> = retry_keys.iter().map(String::as_str).collect();
     state.scan_tick = state.scan_tick.saturating_add(1);
     let tick = state.scan_tick;
+    let reread_cutoff = now - chrono::Duration::seconds(SETTLED_REREAD_SECS);
 
     // Step 1: one cheap list page (1 GraphQL point).
     let list_data = client
@@ -1376,15 +1533,17 @@ pub async fn poll_pr_checks(
         .await
         .map_err(&map_err)?;
     let repo_obj = require_repository(&list_data, &slug).map_err(&map_err)?;
+    let repo_nwo = repo_obj["nameWithOwner"].as_str();
     let conn = &repo_obj["pullRequests"];
     let Some(list_nodes) = conn["nodes"].as_array() else {
         return Err("GitHub sent a bad pull requests response".to_owned());
     };
+    let mut evaluated_non_matches = Vec::new();
     for node in list_nodes {
         if node.is_null() {
             continue;
         }
-        let Some(mut pr) = parse_gql_pr(&slug, node) else { continue };
+        let Some(mut pr) = parse_gql_pr(&slug, repo_nwo, node) else { continue };
         let commit = node["commits"]["nodes"]
             .as_array()
             .and_then(|arr| arr.last())
@@ -1400,30 +1559,48 @@ pub async fn poll_pr_checks(
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| format!("PR_{}", pr.number));
-        let rollup_state = commit
-            .and_then(|c| c.get("statusCheckRollup"))
-            .and_then(|r| r.get("state"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let rollup = parse_rollup_snapshot(commit);
         state.cycle_node_ids.insert(node_id.clone());
         if !pr.head_sha.is_empty() {
             state.cycle_open_keys.insert(pr_match_key(&slug, pr.number, query.event, &pr.head_sha, None));
         }
         let passes = pr_matches_filters(&pr, query.base, query.label, query.drafts, query.forks, true)
             && !pr.head_sha.is_empty()
-            && rollup_state.is_some();
+            && rollup.is_some();
         if passes {
             match state.candidates.get_mut(&node_id) {
-                Some(existing) if existing.pr.head_sha == pr.head_sha && existing.rollup_state == rollup_state => {
+                Some(existing) if existing.pr.head_sha == pr.head_sha && existing.rollup == rollup => {
                     existing.pr = pr;
+                    existing.missed_cycles = 0;
                 }
-                _ => {
-                    state.candidates.insert(node_id.clone(), ChecksCandidate { node_id, pr, rollup_state, last_checked: 0 });
+                Some(existing) => {
+                    if existing.pr.head_sha != pr.head_sha {
+                        evaluated_non_matches.push(pr_match_key(&slug, existing.pr.number, query.event, &existing.pr.head_sha, None));
+                    }
+                    existing.pr = pr;
+                    existing.rollup = rollup;
+                    existing.last_checked = 0;
+                    existing.settled_at = None;
+                    existing.missed_cycles = 0;
+                    existing.pending_contexts = None;
+                }
+                None => {
+                    state.candidates.insert(
+                        node_id.clone(),
+                        ChecksCandidate {
+                            node_id,
+                            pr,
+                            rollup,
+                            last_checked: 0,
+                            settled_at: None,
+                            missed_cycles: 0,
+                            pending_contexts: None,
+                        },
+                    );
                 }
             }
-        } else {
-            state.candidates.remove(&node_id);
+        } else if let Some(removed) = state.candidates.remove(&node_id) {
+            evaluated_non_matches.push(pr_match_key(&slug, removed.pr.number, query.event, &removed.pr.head_sha, None));
         }
     }
     let has_next = conn["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
@@ -1433,69 +1610,241 @@ pub async fn poll_pr_checks(
         None
     } else {
         state.list_cursor = None;
-        state.candidates.retain(|id, _| state.cycle_node_ids.contains(id));
+        for (id, cand) in state.candidates.iter_mut() {
+            if state.cycle_node_ids.contains(id) {
+                cand.missed_cycles = 0;
+            } else {
+                cand.missed_cycles = cand.missed_cycles.saturating_add(1);
+            }
+        }
+        state.candidates.retain(|_, cand| cand.missed_cycles < 2);
         state.retry_singles.retain(|id| state.candidates.contains_key(id));
+        let mut live_keys = std::mem::take(&mut state.cycle_open_keys);
+        for cand in state.candidates.values() {
+            if !cand.pr.head_sha.is_empty() {
+                live_keys.insert(pr_match_key(&slug, cand.pr.number, query.event, &cand.pr.head_sha, None));
+            }
+        }
         state.cycle_node_ids.clear();
-        Some(std::mem::take(&mut state.cycle_open_keys))
+        Some(live_keys)
     };
 
-    // Step 2: detail reads within DETAIL_POINT_BUDGET, starting with 1-by-1 retries of overloaded batches.
+    // Step 2: detail + extra context reads sharing DETAIL_POINT_BUDGET.
     let mut matched = Vec::new();
-    let mut evaluated_non_matches = Vec::new();
+    let mut partial_error: Option<String> = None;
     let mut budget_left = DETAIL_POINT_BUDGET;
+    let mut checked_this_tick: HashSet<String> = HashSet::new();
+
     let is_eligible = |cand: &ChecksCandidate| -> bool {
         pr_matches_filters(&cand.pr, query.base, query.label, query.drafts, query.forks, true)
             && !cand.pr.head_sha.is_empty()
-            && cand.rollup_state.is_some()
+            && cand.rollup.is_some()
             && !skip(&pr_match_key(&slug, cand.pr.number, query.event, &cand.pr.head_sha, None))
     };
 
-    let mut batches: Vec<(Vec<String>, bool)> = Vec::new();
-    let mut checked_this_tick: HashSet<String> = HashSet::new();
-    while budget_left >= 1 {
-        let Some(id) = state.retry_singles.pop_front() else { break };
-        if checked_this_tick.contains(&id) {
-            continue;
+    let finish_candidate = |cand_id: &str,
+                            cand_pr: PullRequest,
+                            key: String,
+                            contexts: &[Value],
+                            suites: &[Value],
+                            state: &mut ChecksState,
+                            matched: &mut Vec<PrMatch>,
+                            evaluated_non_matches: &mut Vec<String>| {
+        let summary = evaluate_commit_checks(contexts, suites);
+        if summary.total == 0 || summary.pending > 0 {
+            if let Some(slot) = state.candidates.get_mut(cand_id) {
+                slot.settled_at = None;
+                slot.pending_contexts = None;
+            }
+            evaluated_non_matches.push(key);
+            return;
         }
-        let eligible = state.candidates.get(&id).is_some_and(&is_eligible);
-        if !eligible {
-            continue;
+        let is_retry = retry_set.contains(key.as_str());
+        let after_since = DateTime::parse_from_rfc3339(&summary.latest_at).is_ok_and(|dt| dt > since_dt);
+        let ok = match query.event {
+            PrEvent::ChecksPassed => summary.failed.is_empty() && summary.stale == 0 && (after_since || is_retry),
+            PrEvent::ChecksFailed => !summary.failed.is_empty() && (after_since || is_retry),
+            _ => false,
+        };
+        if ok {
+            if let Some(slot) = state.candidates.get_mut(cand_id) {
+                slot.settled_at = None;
+                slot.pending_contexts = None;
+            }
+            let matched_at = if summary.latest_at.is_empty() { cand_pr.updated_at.clone() } else { summary.latest_at.clone() };
+            matched.push(PrMatch { event: query.event, pr: cand_pr, checks: Some(summary), review: None, matched_at });
+        } else {
+            if let Some(slot) = state.candidates.get_mut(cand_id) {
+                slot.settled_at = Some(now);
+                slot.pending_contexts = None;
+            }
+            evaluated_non_matches.push(key);
         }
-        if let Some(cand) = state.candidates.get_mut(&id) {
-            cand.last_checked = tick;
-        }
-        checked_this_tick.insert(id.clone());
-        budget_left -= 1;
-        batches.push((vec![id], true));
-    }
+    };
 
-    if budget_left >= 1 {
-        let queued_singles: HashSet<&str> = state.retry_singles.iter().map(String::as_str).collect();
-        let mut eligible_ids: Vec<(u64, u8, u64, String)> = state
-            .candidates
-            .values()
-            .filter(|cand| !checked_this_tick.contains(&cand.node_id) && !queued_singles.contains(cand.node_id.as_str()) && is_eligible(cand))
-            .map(|cand| (cand.last_checked, rollup_priority(query.event, cand.rollup_state.as_deref()), cand.pr.number, cand.node_id.clone()))
-            .collect();
-        eligible_ids.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
-        let mut cursor_idx = 0usize;
-        while budget_left >= 1 && cursor_idx < eligible_ids.len() {
-            let take = if budget_left == 1 { 1 } else { DETAIL_BATCH_SIZE }.min(eligible_ids.len() - cursor_idx);
-            let cost = if take <= 1 { 1 } else { 2 };
-            budget_left -= cost;
-            let batch: Vec<String> = eligible_ids[cursor_idx..cursor_idx + take].iter().map(|(_, _, _, id)| id.clone()).collect();
-            for id in &batch {
-                if let Some(cand) = state.candidates.get_mut(id) {
-                    cand.last_checked = tick;
+    // Step 2a: Resume unfinished multi-page commit contexts carried from the previous check.
+    let mut carried_ids: Vec<(bool, u64, String)> = state
+        .candidates
+        .values()
+        .filter(|cand| cand.pending_contexts.is_some() && is_eligible(cand))
+        .map(|cand| {
+            let key = pr_match_key(&slug, cand.pr.number, query.event, &cand.pr.head_sha, None);
+            (!confirming.contains(&key), cand.pr.number, cand.node_id.clone())
+        })
+        .collect();
+    carried_ids.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    for (_, _, node_id) in carried_ids {
+        if budget_left == 0 || partial_error.is_some() {
+            break;
+        }
+        let Some(mut cand) = state.candidates.get(&node_id).cloned() else { continue };
+        let Some(mut pending_ctx) = cand.pending_contexts.take() else { continue };
+        if pending_ctx.head_sha != cand.pr.head_sha {
+            if let Some(slot) = state.candidates.get_mut(&node_id) {
+                slot.pending_contexts = None;
+            }
+            continue;
+        }
+        checked_this_tick.insert(node_id.clone());
+        if let Some(slot) = state.candidates.get_mut(&node_id) {
+            slot.last_checked = tick;
+        }
+        let key = pr_match_key(&slug, cand.pr.number, query.event, &cand.pr.head_sha, None);
+        let mut saw_pending = false;
+        let mut overloaded = false;
+        let mut done = false;
+        while pending_ctx.pages_fetched < CONTEXT_PAGES_MAX {
+            if budget_left == 0 {
+                break;
+            }
+            budget_left -= 1;
+            match client
+                .graphql(
+                    COMMIT_CONTEXTS_QUERY,
+                    serde_json::json!({ "owner": owner, "name": name, "oid": pending_ctx.head_sha, "after": pending_ctx.cursor }),
+                )
+                .await
+            {
+                Ok(more_data) => {
+                    let more_repo = match require_repository(&more_data, &slug) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            partial_error = Some(map_err(err));
+                            break;
+                        }
+                    };
+                    let more_conn = &more_repo["object"]["statusCheckRollup"]["contexts"];
+                    let more_nodes = more_conn["nodes"].as_array().cloned().unwrap_or_default();
+                    if contexts_have_pending(&more_nodes) {
+                        saw_pending = true;
+                        break;
+                    }
+                    pending_ctx.contexts.extend(more_nodes);
+                    pending_ctx.pages_fetched += 1;
+                    let has_more = more_conn["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
+                    let next_cur = more_conn["pageInfo"]["endCursor"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+                    if !has_more || next_cur.is_none() || pending_ctx.pages_fetched >= CONTEXT_PAGES_MAX {
+                        done = true;
+                        break;
+                    }
+                    pending_ctx.cursor = next_cur.unwrap();
+                }
+                Err(err) if is_detail_overload(&err) => {
+                    overloaded = true;
+                    break;
+                }
+                Err(err) => {
+                    partial_error = Some(map_err(err));
+                    break;
                 }
             }
-            cursor_idx += take;
-            batches.push((batch, false));
+        }
+        if saw_pending {
+            if let Some(slot) = state.candidates.get_mut(&node_id) {
+                slot.settled_at = None;
+                slot.pending_contexts = None;
+            }
+            evaluated_non_matches.push(key);
+        } else if done {
+            finish_candidate(&node_id, cand.pr, key, &pending_ctx.contexts, &pending_ctx.suites, state, &mut matched, &mut evaluated_non_matches);
+        } else if !overloaded {
+            if let Some(slot) = state.candidates.get_mut(&node_id) {
+                slot.pending_contexts = Some(pending_ctx);
+            }
+        } else if let Some(slot) = state.candidates.get_mut(&node_id) {
+            slot.pending_contexts = None;
         }
     }
 
-    for (batch_ids, is_single_retry) in batches {
-        let detail_res = client.graphql(PR_CHECKS_DETAIL_QUERY, serde_json::json!({ "ids": batch_ids })).await;
+    // Step 2b: Detail batches (starting with 1-by-1 retries of overloaded batches, then prioritized rotation).
+    while budget_left >= 1 && partial_error.is_none() {
+        let (batch_ids, is_single_retry) = {
+            let mut single: Option<String> = None;
+            let mut idx = 0usize;
+            while idx < state.retry_singles.len() {
+                let id = &state.retry_singles[idx];
+                if checked_this_tick.contains(id) {
+                    idx += 1;
+                    continue;
+                }
+                let id = state.retry_singles.remove(idx).unwrap();
+                if state.candidates.get(&id).is_some_and(&is_eligible) {
+                    single = Some(id);
+                    break;
+                }
+            }
+            if let Some(id) = single {
+                budget_left -= 1;
+                checked_this_tick.insert(id.clone());
+                if let Some(cand) = state.candidates.get_mut(&id) {
+                    cand.last_checked = tick;
+                }
+                (vec![id], true)
+            } else {
+                let queued_singles: HashSet<&str> = state.retry_singles.iter().map(String::as_str).collect();
+                let mut eligible_ids: Vec<(u8, bool, u64, u8, u64, String)> = state
+                    .candidates
+                    .values()
+                    .filter(|cand| !checked_this_tick.contains(&cand.node_id) && !queued_singles.contains(cand.node_id.as_str()) && is_eligible(cand))
+                    .filter_map(|cand| {
+                        let key = pr_match_key(&slug, cand.pr.number, query.event, &cand.pr.head_sha, None);
+                        let is_confirming = confirming.contains(&key);
+                        let (tier, order_key) = if is_confirming {
+                            (0u8, 0u64)
+                        } else if cand.last_checked == 0 {
+                            (1u8, 0u64)
+                        } else if let Some(settled_at) = cand.settled_at {
+                            if settled_at > reread_cutoff {
+                                return None;
+                            }
+                            (3u8, settled_at.timestamp().max(0) as u64)
+                        } else {
+                            (2u8, cand.last_checked)
+                        };
+                        let pending_nonzero = cand.rollup.as_ref().is_some_and(|r| r.pending > 0);
+                        let prio = rollup_priority(query.event, cand.rollup.as_ref().map(|r| r.state.as_str()));
+                        Some((tier, pending_nonzero, order_key, prio, cand.pr.number, cand.node_id.clone()))
+                    })
+                    .collect();
+                if eligible_ids.is_empty() {
+                    break;
+                }
+                eligible_ids.sort_by(|a, b| (a.0, a.1, a.2, a.3, a.4).cmp(&(b.0, b.1, b.2, b.3, b.4)));
+                let take = if budget_left == 1 { 1 } else { DETAIL_BATCH_SIZE }.min(eligible_ids.len());
+                let cost = if take <= 1 { 1 } else { 2 };
+                budget_left -= cost;
+                let batch: Vec<String> = eligible_ids.into_iter().take(take).map(|(_, _, _, _, _, id)| id).collect();
+                for id in &batch {
+                    checked_this_tick.insert(id.clone());
+                    if let Some(cand) = state.candidates.get_mut(id) {
+                        cand.last_checked = tick;
+                    }
+                }
+                (batch, false)
+            }
+        };
+
+        let detail_res = client.graphql_nodes(PR_CHECKS_DETAIL_QUERY, serde_json::json!({ "ids": batch_ids })).await;
         let data = match detail_res {
             Ok(data) => data,
             Err(err) if is_detail_overload(&err) => {
@@ -1508,13 +1857,22 @@ pub async fn poll_pr_checks(
                 }
                 continue;
             }
-            Err(err) => return Err(map_err(err)),
+            Err(err) => {
+                partial_error = Some(map_err(err));
+                break;
+            }
         };
         let Some(nodes) = data["nodes"].as_array() else {
-            return Err("GitHub sent a bad pull request detail response".to_owned());
+            partial_error = Some("GitHub sent a bad pull request detail response".to_owned());
+            break;
         };
         for (idx, node) in nodes.iter().enumerate() {
             if node.is_null() || !node.is_object() {
+                if let Some(missing_id) = batch_ids.get(idx) {
+                    if let Some(removed) = state.candidates.remove(missing_id) {
+                        evaluated_non_matches.push(pr_match_key(&slug, removed.pr.number, query.event, &removed.pr.head_sha, None));
+                    }
+                }
                 continue;
             }
             let node_id = node["id"]
@@ -1531,6 +1889,11 @@ pub async fn poll_pr_checks(
                 evaluated_non_matches.push(old_key);
                 state.candidates.remove(&node_id);
                 continue;
+            }
+            // Refresh open presence so a PR that moved between list pages mid-cycle stays live.
+            state.cycle_node_ids.insert(node_id.clone());
+            if let Some(slot) = state.candidates.get_mut(&node_id) {
+                slot.missed_cycles = 0;
             }
             let commit = node["commits"]["nodes"]
                 .as_array()
@@ -1556,12 +1919,19 @@ pub async fn poll_pr_checks(
                 }
                 if let Some(slot) = state.candidates.get_mut(&node_id) {
                     slot.pr.head_sha = cand.pr.head_sha.clone();
+                    slot.pending_contexts = None;
+                    slot.settled_at = None;
                 }
                 if skip(&new_key) {
                     continue;
                 }
             }
             let key = pr_match_key(&slug, cand.pr.number, query.event, &cand.pr.head_sha, None);
+            if let Some(keys) = cycle_open_keys.as_mut() {
+                keys.insert(key.clone());
+            } else {
+                state.cycle_open_keys.insert(key.clone());
+            }
             let ctx_conn = &commit["statusCheckRollup"]["contexts"];
             let mut contexts: Vec<Value> = ctx_conn["nodes"].as_array().cloned().unwrap_or_default();
             let suites: Vec<Value> = commit["checkSuites"]["nodes"].as_array().cloned().unwrap_or_default();
@@ -1569,10 +1939,37 @@ pub async fn poll_pr_checks(
             let mut ctx_has_next = ctx_conn["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
             let mut ctx_cursor = ctx_conn["pageInfo"]["endCursor"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
             let mut ctx_pages = 1usize;
-            let commit_oid = commit["oid"].as_str().filter(|s| !s.is_empty()).unwrap_or(&cand.pr.head_sha);
+            let commit_oid = commit["oid"].as_str().filter(|s| !s.is_empty()).unwrap_or(&cand.pr.head_sha).to_owned();
+
+            // Stop paging immediately if page 1 or suites already show a pending check.
+            if ctx_has_next && (suites_have_pending(&suites) || contexts_have_pending(&contexts)) {
+                if let Some(slot) = state.candidates.get_mut(&node_id) {
+                    slot.settled_at = None;
+                    slot.pending_contexts = None;
+                }
+                evaluated_non_matches.push(key);
+                continue;
+            }
+
+            let mut saw_pending = false;
             let mut ctx_overloaded = false;
+            let mut carried = false;
             while ctx_has_next && ctx_pages < CONTEXT_PAGES_MAX {
                 let Some(next_after) = ctx_cursor.take() else { break };
+                if budget_left == 0 {
+                    if let Some(slot) = state.candidates.get_mut(&node_id) {
+                        slot.pending_contexts = Some(PendingContexts {
+                            head_sha: cand.pr.head_sha.clone(),
+                            contexts: std::mem::take(&mut contexts),
+                            suites: suites.clone(),
+                            cursor: next_after,
+                            pages_fetched: ctx_pages,
+                        });
+                    }
+                    carried = true;
+                    break;
+                }
+                budget_left -= 1;
                 match client
                     .graphql(
                         COMMIT_CONTEXTS_QUERY,
@@ -1581,11 +1978,20 @@ pub async fn poll_pr_checks(
                     .await
                 {
                     Ok(more_data) => {
-                        let more_repo = require_repository(&more_data, &slug).map_err(&map_err)?;
+                        let more_repo = match require_repository(&more_data, &slug) {
+                            Ok(r) => r,
+                            Err(err) => {
+                                partial_error = Some(map_err(err));
+                                break;
+                            }
+                        };
                         let more_conn = &more_repo["object"]["statusCheckRollup"]["contexts"];
-                        if let Some(more_nodes) = more_conn["nodes"].as_array() {
-                            contexts.extend(more_nodes.iter().cloned());
+                        let more_nodes = more_conn["nodes"].as_array().cloned().unwrap_or_default();
+                        if contexts_have_pending(&more_nodes) {
+                            saw_pending = true;
+                            break;
                         }
+                        contexts.extend(more_nodes);
                         ctx_has_next = more_conn["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
                         ctx_cursor = more_conn["pageInfo"]["endCursor"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
                         ctx_pages += 1;
@@ -1594,31 +2000,28 @@ pub async fn poll_pr_checks(
                         ctx_overloaded = true;
                         break;
                     }
-                    Err(err) => return Err(map_err(err)),
+                    Err(err) => {
+                        partial_error = Some(map_err(err));
+                        break;
+                    }
                 }
             }
-            if ctx_overloaded {
+            if carried || ctx_overloaded || partial_error.is_some() {
+                if partial_error.is_some() {
+                    break;
+                }
+                continue;
+            }
+            if saw_pending {
+                if let Some(slot) = state.candidates.get_mut(&node_id) {
+                    slot.settled_at = None;
+                    slot.pending_contexts = None;
+                }
+                evaluated_non_matches.push(key);
                 continue;
             }
 
-            let summary = evaluate_commit_checks(&contexts, &suites);
-            if summary.total == 0 || summary.pending > 0 {
-                evaluated_non_matches.push(key);
-                continue;
-            }
-            let is_retry = retry_set.contains(key.as_str());
-            let after_since = DateTime::parse_from_rfc3339(&summary.latest_at).is_ok_and(|dt| dt > since_dt);
-            let ok = match query.event {
-                PrEvent::ChecksPassed => summary.failed.is_empty() && summary.stale == 0 && (after_since || is_retry),
-                PrEvent::ChecksFailed => !summary.failed.is_empty() && (after_since || is_retry),
-                _ => false,
-            };
-            if ok {
-                let matched_at = if summary.latest_at.is_empty() { cand.pr.updated_at.clone() } else { summary.latest_at.clone() };
-                matched.push(PrMatch { event: query.event, pr: cand.pr, checks: Some(summary), review: None, matched_at });
-            } else {
-                evaluated_non_matches.push(key);
-            }
+            finish_candidate(&node_id, cand.pr, key, &contexts, &suites, state, &mut matched, &mut evaluated_non_matches);
         }
     }
 
@@ -1627,7 +2030,7 @@ pub async fn poll_pr_checks(
         let tb = DateTime::parse_from_rfc3339(&b.matched_at).ok();
         ta.cmp(&tb).then_with(|| a.pr.number.cmp(&b.pr.number))
     });
-    Ok(ChecksScan { matches: matched, evaluated_non_matches, cycle_open_keys })
+    Ok(ChecksScan { matches: matched, evaluated_non_matches, cycle_open_keys, error: partial_error })
 }
 
 /// Polls pull requests in `query.repo` for `query.event` over GitHub GraphQL, applying `base`, `label`,
@@ -1662,6 +2065,7 @@ pub async fn poll_prs(
                     .await
                     .map_err(&map_err)?;
                 let repo_obj = require_repository(&data, &slug).map_err(&map_err)?;
+                let repo_nwo = repo_obj["nameWithOwner"].as_str();
                 let conn = &repo_obj["pullRequests"];
                 let Some(nodes) = conn["nodes"].as_array() else {
                     return Err("GitHub sent a bad pull requests response".to_owned());
@@ -1671,7 +2075,7 @@ pub async fn poll_prs(
                     if node.is_null() {
                         continue;
                     }
-                    let Some(pr) = parse_gql_pr(&slug, node) else { continue };
+                    let Some(pr) = parse_gql_pr(&slug, repo_nwo, node) else { continue };
                     let Ok(updated_dt) = DateTime::parse_from_rfc3339(&pr.updated_at) else { continue };
                     if updated_dt <= since_dt {
                         reached_since = true;
@@ -1729,13 +2133,7 @@ pub async fn poll_prs(
             }
         }
         PrEvent::ChecksPassed | PrEvent::ChecksFailed => {
-            let mut state = ChecksState { list_cursor: cursor, ..ChecksState::default() };
-            let scan = poll_pr_checks(token, query, &mut state, skip, retry_keys).await?;
-            return Ok(PrScan {
-                matches: scan.matches,
-                truncated: state.list_cursor.is_some(),
-                next_cursor: state.list_cursor,
-            });
+            return Err("poll_prs does not handle check events; use poll_pr_checks".to_owned());
         }
         PrEvent::ChangesRequested | PrEvent::Approved => {
             let target_state = if query.event == PrEvent::ChangesRequested { "CHANGES_REQUESTED" } else { "APPROVED" };
@@ -1747,6 +2145,7 @@ pub async fn poll_prs(
                     .await
                     .map_err(&map_err)?;
                 let repo_obj = require_repository(&data, &slug).map_err(&map_err)?;
+                let repo_nwo = repo_obj["nameWithOwner"].as_str();
                 let conn = &repo_obj["pullRequests"];
                 let Some(nodes) = conn["nodes"].as_array() else {
                     return Err("GitHub sent a bad pull requests response".to_owned());
@@ -1756,7 +2155,7 @@ pub async fn poll_prs(
                     if node.is_null() {
                         continue;
                     }
-                    let Some(pr) = parse_gql_pr(&slug, node) else { continue };
+                    let Some(pr) = parse_gql_pr(&slug, repo_nwo, node) else { continue };
                     let Ok(updated_dt) = DateTime::parse_from_rfc3339(&pr.updated_at) else { continue };
                     if updated_dt <= since_dt {
                         reached_since = true;
@@ -1843,6 +2242,7 @@ pub async fn poll_prs(
                     .await
                     .map_err(&map_err)?;
                 let repo_obj = require_repository(&data, &slug).map_err(&map_err)?;
+                let repo_nwo = repo_obj["nameWithOwner"].as_str();
                 let conn = &repo_obj["pullRequests"];
                 let Some(nodes) = conn["nodes"].as_array() else {
                     return Err("GitHub sent a bad pull requests response".to_owned());
@@ -1852,7 +2252,7 @@ pub async fn poll_prs(
                     if node.is_null() {
                         continue;
                     }
-                    let Some(pr) = parse_gql_pr(&slug, node) else { continue };
+                    let Some(pr) = parse_gql_pr(&slug, repo_nwo, node) else { continue };
                     let Ok(updated_dt) = DateTime::parse_from_rfc3339(&pr.updated_at) else { continue };
                     if updated_dt <= since_dt {
                         reached_since = true;
@@ -2694,12 +3094,14 @@ mod tests {
         });
         let _guard = TestApiGuard::set(addr);
 
+        let now = Utc::now();
+        let empty = HashSet::new();
         let q_pass = PrQuery { repo: "acme/app", event: PrEvent::ChecksPassed, base: "", label: "", drafts: false, forks: false, since };
-        let passed = run_async(poll_prs("t", &q_pass, None, &|_| false, &[])).unwrap();
+        let passed = run_async(poll_pr_checks("t", &q_pass, &mut ChecksState::default(), &empty, now, &|_| false, &[])).unwrap();
         assert!(passed.matches.is_empty(), "failure on page 4 (>300 check runs) must prevent ChecksPassed");
 
         let q_fail = PrQuery { repo: "acme/app", event: PrEvent::ChecksFailed, base: "", label: "", drafts: false, forks: false, since };
-        let failed = run_async(poll_prs("t", &q_fail, None, &|_| false, &[])).unwrap();
+        let failed = run_async(poll_pr_checks("t", &q_fail, &mut ChecksState::default(), &empty, now, &|_| false, &[])).unwrap();
         assert_eq!(failed.matches.len(), 1);
         let checks = failed.matches[0].checks.as_ref().unwrap();
         assert_eq!((checks.total, checks.passed, checks.failed.len()), (351, 350, 1));
@@ -2896,23 +3298,33 @@ mod tests {
         });
         let _guard = TestApiGuard::set(addr);
 
+        let now = Utc::now();
+        let empty = HashSet::new();
         for event in [PrEvent::Opened, PrEvent::ChecksPassed, PrEvent::Merged] {
             let q_default = PrQuery { repo: "acme/app", event, base: "", label: "", drafts: false, forks: false, since };
-            let default_nums: Vec<u64> = run_async(poll_prs("t", &q_default, None, &|_| false, &[]))
-                .unwrap()
-                .matches
-                .iter()
-                .map(|m| m.pr.number)
-                .collect();
+            let default_nums: Vec<u64> = if event == PrEvent::ChecksPassed {
+                run_async(poll_pr_checks("t", &q_default, &mut ChecksState::default(), &empty, now, &|_| false, &[]))
+                    .unwrap()
+                    .matches
+            } else {
+                run_async(poll_prs("t", &q_default, None, &|_| false, &[])).unwrap().matches
+            }
+            .iter()
+            .map(|m| m.pr.number)
+            .collect();
             assert_eq!(default_nums, vec![80], "event {event:?}: forks=false must skip fork and deleted-fork PRs");
 
             let q_forks = PrQuery { repo: "acme/app", event, base: "", label: "", drafts: false, forks: true, since };
-            let all_nums: Vec<u64> = run_async(poll_prs("t", &q_forks, None, &|_| false, &[]))
-                .unwrap()
-                .matches
-                .iter()
-                .map(|m| m.pr.number)
-                .collect();
+            let all_nums: Vec<u64> = if event == PrEvent::ChecksPassed {
+                run_async(poll_pr_checks("t", &q_forks, &mut ChecksState::default(), &empty, now, &|_| false, &[]))
+                    .unwrap()
+                    .matches
+            } else {
+                run_async(poll_prs("t", &q_forks, None, &|_| false, &[])).unwrap().matches
+            }
+            .iter()
+            .map(|m| m.pr.number)
+            .collect();
             assert_eq!(all_nums, vec![80, 81, 82], "event {event:?}: forks=true must include fork and deleted-fork PRs");
         }
     }
@@ -3099,11 +3511,13 @@ mod tests {
         let skip = |k: &str| k == busy_key;
         let query = PrQuery { repo: "acme/app", event: PrEvent::ChecksPassed, base: "", label: "", drafts: false, forks: false, since };
         let mut state = ChecksState::default();
+        let empty = HashSet::new();
+        let now = Utc::now();
 
         // Check 1: SUCCESS-rollup PRs #1..#6 prioritized first in 2 batches of 3.
         // Batch 1 ([PR_1, PR_2, PR_3]) hits 502 -> queued for 1-by-1 retry next check, does NOT fail poll!
         // Batch 2 ([PR_4, PR_5, PR_6]) still runs and matches!
-        let scan1 = run_async(poll_pr_checks("t", &query, &mut state, &skip, &[])).unwrap();
+        let scan1 = run_async(poll_pr_checks("t", &query, &mut state, &empty, now, &skip, &[])).unwrap();
         assert!(saw_last_50.load(std::sync::atomic::Ordering::SeqCst), "detail query must use checkSuites(last: 50)");
         let nums1: Vec<u64> = scan1.matches.iter().map(|m| m.pr.number).collect();
         assert_eq!(nums1, vec![4, 5, 6], "batch 2 must still succeed when batch 1 hits 502");
@@ -3119,7 +3533,7 @@ mod tests {
         // Check 2: shrinks failed batch to 1-by-1 retries ([PR_1], [PR_2]->502 skipped, [PR_3]) = 3 pts,
         // leaving 1 pt for 1 unchecked PR ([PR_7])! PR_1 and PR_3 recover cleanly!
         detail_batches.lock().unwrap().clear();
-        let scan2 = run_async(poll_pr_checks("t", &query, &mut state, &skip, &[])).unwrap();
+        let scan2 = run_async(poll_pr_checks("t", &query, &mut state, &empty, now, &skip, &[])).unwrap();
         let nums2: Vec<u64> = scan2.matches.iter().map(|m| m.pr.number).collect();
         assert_eq!(nums2, vec![1, 3], "1-by-1 retry must recover PR_1 and PR_3 while isolating bad PR_2");
         assert_eq!(
@@ -3135,7 +3549,7 @@ mod tests {
         // Check 3: rotates to remaining unchecked FAILURE-rollup PRs [PR_8, PR_9] (plus PR_4 to fill batch of 3 ->
         // hits RESOURCE_LIMITS_EXCEEDED on PR_9!), then next batch checks [PR_5, PR_6, PR_1].
         detail_batches.lock().unwrap().clear();
-        let scan3 = run_async(poll_pr_checks("t", &query, &mut state, &skip, &[])).unwrap();
+        let scan3 = run_async(poll_pr_checks("t", &query, &mut state, &empty, now, &skip, &[])).unwrap();
         let nums3: Vec<u64> = scan3.matches.iter().map(|m| m.pr.number).collect();
         assert_eq!(nums3, vec![1, 5, 6]);
         assert_eq!(
@@ -3148,7 +3562,7 @@ mod tests {
 
         // Check 4: retries [PR_8], [PR_9], [PR_4] 1-by-1 -> PR_8 (FAILURE rollup but green rerun!) matches ChecksPassed!
         detail_batches.lock().unwrap().clear();
-        let scan4 = run_async(poll_pr_checks("t", &query, &mut state, &skip, &[])).unwrap();
+        let scan4 = run_async(poll_pr_checks("t", &query, &mut state, &empty, now, &skip, &[])).unwrap();
         let nums4: Vec<u64> = scan4.matches.iter().map(|m| m.pr.number).collect();
         assert!(nums4.contains(&8), "PR_8 (FAILURE rollup, green rerun) must be reached via rotation and judged green: {nums4:?}");
         assert!(nums4.contains(&9), "PR_9 must succeed when shrunk to a 1-PR retry: {nums4:?}");
@@ -3213,5 +3627,328 @@ mod tests {
             .map(|m| m.review.unwrap().id)
             .collect();
         assert_eq!(approved, vec![4, 6], "COLLABORATOR bot (#4) and enterprise human with push (#6) accepted; [bot] (#3) rejected");
+    }
+
+    #[test]
+    fn poll_prs_and_checks_handle_renamed_repos_while_still_refusing_deleted_forks() {
+        // M-C: Querying an old slug ("facebook/jest") returns repository.nameWithOwner = "jestjs/jest"
+        // and headRepository.nameWithOwner = "jestjs/jest" with isCrossRepository = false.
+        // Same-repo PRs must NOT be treated as forks, while real forks and deleted forks stay refused.
+        let since = "2026-10-19T10:00:00Z";
+        let (addr, _) = spawn_mock_github(|target, body| {
+            assert_eq!(target, "/graphql");
+            let q = body["query"].as_str().unwrap_or_default();
+            if q.contains("nodes(ids:") {
+                let ids: Vec<String> = body["variables"]["ids"].as_array().unwrap().iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+                let nodes: Vec<Value> = ids
+                    .iter()
+                    .map(|id| {
+                        let n: u64 = id.strip_prefix("PR_").unwrap().parse().unwrap();
+                        serde_json::json!({
+                            "id": id, "state": "OPEN", "number": n, "headRefOid": format!("sha{n}"),
+                            "commits": {
+                                "nodes": [{
+                                    "commit": {
+                                        "oid": format!("sha{n}"),
+                                        "statusCheckRollup": {
+                                            "contexts": {
+                                                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                                "nodes": [gql_workflow_check_run(n, "ci", "CI", "pull_request", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:05:00Z"), None, None)]
+                                            }
+                                        },
+                                        "checkSuites": { "nodes": [] }
+                                    }
+                                }]
+                            }
+                        })
+                    })
+                    .collect();
+                return MockResponse::ok(serde_json::json!({ "data": { "nodes": nodes } }));
+            }
+            // PR #1: same-repo PR after rename (isCrossRepository=false, headRepository=jestjs/jest) -> ACCEPTED
+            let mut same = gql_pr_node(1, "Renamed same-repo", "OPEN", false, "feat/1", "sha1", "main", &[], "2026-10-19T10:05:00Z", "2026-10-19T10:05:00Z", None);
+            same["headRepository"] = serde_json::json!({ "nameWithOwner": "jestjs/jest" });
+            same["isCrossRepository"] = serde_json::json!(false);
+            same["commits"] = serde_json::json!({ "nodes": [{ "commit": { "oid": "sha1", "statusCheckRollup": { "state": "SUCCESS" } } }] });
+            // PR #2: real fork (isCrossRepository=true) -> REFUSED
+            let mut fork = gql_pr_node(2, "Real fork", "OPEN", false, "feat/2", "sha2", "main", &[], "2026-10-19T10:05:00Z", "2026-10-19T10:05:00Z", None);
+            fork["headRepository"] = serde_json::json!({ "nameWithOwner": "stranger/jest" });
+            fork["isCrossRepository"] = serde_json::json!(true);
+            fork["commits"] = serde_json::json!({ "nodes": [{ "commit": { "oid": "sha2", "statusCheckRollup": { "state": "SUCCESS" } } }] });
+            // PR #3: deleted fork (headRepository=null, even if isCrossRepository=false) -> REFUSED
+            let mut deleted = gql_pr_node(3, "Deleted fork", "OPEN", false, "feat/3", "sha3", "main", &[], "2026-10-19T10:05:00Z", "2026-10-19T10:05:00Z", None);
+            deleted["headRepository"] = Value::Null;
+            deleted["isCrossRepository"] = serde_json::json!(false);
+            deleted["commits"] = serde_json::json!({ "nodes": [{ "commit": { "oid": "sha3", "statusCheckRollup": { "state": "SUCCESS" } } }] });
+            MockResponse::ok(serde_json::json!({
+                "data": {
+                    "repository": {
+                        "nameWithOwner": "jestjs/jest",
+                        "pullRequests": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [same, fork, deleted] }
+                    }
+                }
+            }))
+        });
+        let _guard = TestApiGuard::set(addr);
+
+        let q_open = PrQuery { repo: "facebook/jest", event: PrEvent::Opened, base: "", label: "", drafts: false, forks: false, since };
+        let opened: Vec<u64> = run_async(poll_prs("t", &q_open, None, &|_| false, &[])).unwrap().matches.into_iter().map(|m| m.pr.number).collect();
+        assert_eq!(opened, vec![1], "renamed repo same-repo PR must match while real & deleted forks stay refused");
+
+        let q_pass = PrQuery { repo: "facebook/jest", event: PrEvent::ChecksPassed, base: "", label: "", drafts: false, forks: false, since };
+        let passed: Vec<u64> = run_async(poll_pr_checks("t", &q_pass, &mut ChecksState::default(), &HashSet::new(), Utc::now(), &|_| false, &[]))
+            .unwrap()
+            .matches
+            .into_iter()
+            .map(|m| m.pr.number)
+            .collect();
+        assert_eq!(passed, vec![1]);
+    }
+
+    #[test]
+    fn poll_pr_checks_budgets_context_pages_stops_early_on_pending_and_carries_remainder() {
+        // M-D:
+        // 1. A PR with >100 contexts whose page 1 shows a pending check stops paging immediately (0 extra calls).
+        // 2. A batched PR with 351 completed contexts charges extra pages against DETAIL_POINT_BUDGET (4),
+        //    carries unfinished pages to the next check, and finishes evaluating on check 2.
+        let since = "2026-10-19T10:00:00Z";
+        let ctx_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let ctx_bg = ctx_calls.clone();
+
+        let (addr, _) = spawn_mock_github(move |target, body| {
+            assert_eq!(target, "/graphql");
+            let q = body["query"].as_str().unwrap_or_default();
+            if q.contains("pullRequests(") {
+                let mut pr1 = gql_pr_node(1, "Pending huge PR", "OPEN", false, "feat/1", "sha1", "main", &[], since, "2026-10-19T10:05:00Z", None);
+                pr1["commits"] = serde_json::json!({ "nodes": [{ "commit": { "oid": "sha1", "statusCheckRollup": { "state": "FAILURE" } } }] });
+                let mut pr2 = gql_pr_node(2, "Settled huge PR", "OPEN", false, "feat/2", "sha2", "main", &[], since, "2026-10-19T10:05:00Z", None);
+                pr2["commits"] = serde_json::json!({ "nodes": [{ "commit": { "oid": "sha2", "statusCheckRollup": { "state": "FAILURE" } } }] });
+                MockResponse::ok(serde_json::json!({
+                    "data": { "repository": { "nameWithOwner": "acme/app", "pullRequests": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [pr1, pr2] } } }
+                }))
+            } else if q.contains("nodes(ids:") {
+                let ids: Vec<String> = body["variables"]["ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                let page1_pending = vec![
+                    gql_workflow_check_run(1, "fail-1", "CI", "pull_request", "COMPLETED", Some("FAILURE"), Some("2026-10-19T10:02:00Z"), None, None),
+                    gql_workflow_check_run(2, "still-running", "CI", "pull_request", "IN_PROGRESS", None, None, Some("2026-10-19T10:02:00Z"), None),
+                ];
+                let page1_done: Vec<Value> = (1..=100)
+                    .map(|i| gql_workflow_check_run(i, &format!("job-{i}"), "CI", "pull_request", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:02:00Z"), None, None))
+                    .collect();
+                let nodes: Vec<Value> = ids
+                    .iter()
+                    .map(|id| match id.as_str() {
+                        "PR_1" => serde_json::json!({
+                            "id": "PR_1", "state": "OPEN", "number": 1, "headRefOid": "sha1",
+                            "commits": { "nodes": [{ "commit": { "oid": "sha1", "statusCheckRollup": { "contexts": { "pageInfo": { "hasNextPage": true, "endCursor": "p1-should-never-fetch" }, "nodes": page1_pending } }, "checkSuites": { "nodes": [] } } }] }
+                        }),
+                        "PR_2" => serde_json::json!({
+                            "id": "PR_2", "state": "OPEN", "number": 2, "headRefOid": "sha2",
+                            "commits": { "nodes": [{ "commit": { "oid": "sha2", "statusCheckRollup": { "contexts": { "pageInfo": { "hasNextPage": true, "endCursor": "ctx-p1" }, "nodes": page1_done } }, "checkSuites": { "nodes": [] } } }] }
+                        }),
+                        _ => Value::Null,
+                    })
+                    .collect();
+                MockResponse::ok(serde_json::json!({ "data": { "nodes": nodes } }))
+            } else if q.contains("object(oid:") {
+                let oid = body["variables"]["oid"].as_str().unwrap_or_default().to_owned();
+                let after = body["variables"]["after"].as_str().unwrap_or_default().to_owned();
+                ctx_bg.lock().unwrap().push((oid.clone(), after.clone()));
+                assert_ne!(oid, "sha1", "PR_1 had a pending check on page 1 and must NOT fetch extra pages");
+                let (range, next_cursor, fail_last) = match after.as_str() {
+                    "ctx-p1" => (101u64..=200, Some("ctx-p2"), false),
+                    "ctx-p2" => (201u64..=300, Some("ctx-p3"), false),
+                    "ctx-p3" => (301u64..=350, None, true),
+                    other => return MockResponse::err(500, &format!("unexpected ctx cursor {other}")),
+                };
+                let mut nodes: Vec<Value> = range
+                    .map(|i| gql_workflow_check_run(i, &format!("job-{i}"), "CI", "pull_request", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:03:00Z"), None, None))
+                    .collect();
+                if fail_last {
+                    nodes.push(gql_workflow_check_run(351, "late-fail", "CI", "pull_request", "COMPLETED", Some("FAILURE"), Some("2026-10-19T10:05:00Z"), None, None));
+                }
+                MockResponse::ok(serde_json::json!({
+                    "data": { "repository": { "object": { "statusCheckRollup": { "contexts": { "pageInfo": { "hasNextPage": next_cursor.is_some(), "endCursor": next_cursor }, "nodes": nodes } } } } }
+                }))
+            } else {
+                MockResponse::err(500, &format!("unexpected query {q}"))
+            }
+        });
+        let _guard = TestApiGuard::set(addr);
+
+        let query = PrQuery { repo: "acme/app", event: PrEvent::ChecksFailed, base: "", label: "", drafts: false, forks: false, since };
+        let mut state = ChecksState::default();
+        let empty = HashSet::new();
+        let now = Utc::now();
+
+        // Check 1: batch [PR_1, PR_2] costs 2 pts -> budget_left = 2.
+        // PR_1 stops at page 1 (0 context calls). PR_2 spends 2 pts on ctx-p1 and ctx-p2, then carries ctx-p3 to Check 2!
+        let scan1 = run_async(poll_pr_checks("t", &query, &mut state, &empty, now, &|_| false, &[])).unwrap();
+        assert!(scan1.matches.is_empty(), "PR_2 must carry unfinished page 4 instead of evaluating partial checks");
+        assert_eq!(
+            *ctx_calls.lock().unwrap(),
+            vec![("sha2".into(), "ctx-p1".into()), ("sha2".into(), "ctx-p2".into())],
+            "check 1 must respect DETAIL_POINT_BUDGET=4 (2 batch + 2 context pages) and skip PR_1 extra pages"
+        );
+
+        // Check 2: resumes PR_2 from ctx-p3 (1 pt), finds late-fail, and returns ChecksFailed match!
+        ctx_calls.lock().unwrap().clear();
+        let scan2 = run_async(poll_pr_checks("t", &query, &mut state, &empty, now, &|_| false, &[])).unwrap();
+        assert_eq!(scan2.matches.len(), 1);
+        assert_eq!(scan2.matches[0].pr.number, 2);
+        assert_eq!(scan2.matches[0].checks.as_ref().unwrap().total, 351);
+        assert_eq!(*ctx_calls.lock().unwrap(), vec![("sha2".into(), "ctx-p3".into())]);
+    }
+
+    #[test]
+    fn poll_pr_checks_preserves_matches_on_partial_error_and_tolerates_not_found_beside_good_node() {
+        // Small #2:
+        // - Batch 1 ([PR_1, PR_2, PR_3]) has PR_2 missing (NOT_FOUND beside valid nodes) -> PR_1 & PR_3 still match!
+        // - Batch 2 ([PR_4, PR_5]) hits 429 rate limit -> poll returns Ok with PR_1 & PR_3 preserved AND error set!
+        let since = "2026-10-19T10:00:00Z";
+        let (addr, _) = spawn_mock_github(move |target, body| {
+            assert_eq!(target, "/graphql");
+            let q = body["query"].as_str().unwrap_or_default();
+            if q.contains("pullRequests(") {
+                let nodes: Vec<Value> = (1u64..=5)
+                    .map(|n| {
+                        let mut pr = gql_pr_node(n, &format!("PR #{n}"), "OPEN", false, &format!("feat/{n}"), &format!("sha{n}"), "main", &[], since, "2026-10-19T10:05:00Z", None);
+                        pr["commits"] = serde_json::json!({ "nodes": [{ "commit": { "oid": format!("sha{n}"), "statusCheckRollup": { "state": "SUCCESS" } } }] });
+                        pr
+                    })
+                    .collect();
+                MockResponse::ok(serde_json::json!({
+                    "data": { "repository": { "nameWithOwner": "acme/app", "pullRequests": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": nodes } } }
+                }))
+            } else if q.contains("nodes(ids:") {
+                let ids: Vec<String> = body["variables"]["ids"].as_array().unwrap().iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+                if ids.iter().any(|id| id == "PR_4") {
+                    return MockResponse::err(429, "Too Many Requests");
+                }
+                let make_ok = |n: u64| serde_json::json!({
+                    "id": format!("PR_{n}"), "state": "OPEN", "number": n, "headRefOid": format!("sha{n}"),
+                    "commits": { "nodes": [{ "commit": { "oid": format!("sha{n}"), "statusCheckRollup": { "contexts": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [gql_workflow_check_run(n, "ci", "CI", "pull_request", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:05:00Z"), None, None)] } }, "checkSuites": { "nodes": [] } } }] }
+                });
+                MockResponse::ok(serde_json::json!({
+                    "data": { "nodes": [make_ok(1), Value::Null, make_ok(3)] },
+                    "errors": [{ "type": "NOT_FOUND", "path": ["nodes", 1], "message": "Could not resolve to a node with the global id of 'PR_2'." }]
+                }))
+            } else {
+                MockResponse::err(500, &format!("unexpected query {q}"))
+            }
+        });
+        let _guard = TestApiGuard::set(addr);
+
+        let query = PrQuery { repo: "acme/app", event: PrEvent::ChecksPassed, base: "", label: "", drafts: false, forks: false, since };
+        let scan = run_async(poll_pr_checks("t", &query, &mut ChecksState::default(), &HashSet::new(), Utc::now(), &|_| false, &[])).unwrap();
+        let nums: Vec<u64> = scan.matches.iter().map(|m| m.pr.number).collect();
+        assert_eq!(nums, vec![1, 3], "NOT_FOUND beside valid nodes and later batch 429 must keep PR_1 and PR_3");
+        assert!(scan.error.as_deref().is_some_and(is_rate_limited), "later 429 error must still be reported: {:?}", scan.error);
+    }
+
+    #[test]
+    fn poll_pr_checks_prioritizes_confirming_skips_unchanged_settled_and_resets_on_count_change() {
+        // M-A unit proof:
+        // - Confirming-green PR is always read FIRST (tier 0).
+        // - Settled unchanged non-matching PRs are NOT re-read until 30m pass, then ARE re-read as safety net.
+        // - A FAILURE-rollup PR whose pending count drops from 2 -> 0 (while rollup.state stays FAILURE) resets
+        //   immediately and is read on that very check.
+        let since = "2026-10-19T10:00:00Z";
+        let phase = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let phase_bg = phase.clone();
+        let read_ids = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let read_bg = read_ids.clone();
+
+        let (addr, _) = spawn_mock_github(move |target, body| {
+            assert_eq!(target, "/graphql");
+            let q = body["query"].as_str().unwrap_or_default();
+            let ph = phase_bg.load(std::sync::atomic::Ordering::SeqCst);
+            if q.contains("pullRequests(") {
+                // PR #1: settled old failed PR (never changes).
+                let mut pr1 = gql_pr_node(1, "Old red", "OPEN", false, "feat/1", "sha1", "main", &[], since, "2026-10-19T10:05:00Z", None);
+                pr1["commits"] = serde_json::json!({
+                    "nodes": [{ "commit": { "oid": "sha1", "statusCheckRollup": {
+                        "state": "FAILURE",
+                        "contexts": { "checkRunCount": 1, "checkRunCountsByState": [{ "state": "FAILURE", "count": 1 }], "statusContextCount": 0, "statusContextCountsByState": [] }
+                    } } }]
+                });
+                // PR #2: FAILURE rollup with 2 IN_PROGRESS in phase 1, then drops to 0 pending (all completed) in phase 2!
+                let mut pr2 = gql_pr_node(2, "Finishing red", "OPEN", false, "feat/2", "sha2", "main", &[], since, "2026-10-19T10:05:00Z", None);
+                let pr2_counts = if ph == 1 {
+                    serde_json::json!([{ "state": "FAILURE", "count": 1 }, { "state": "IN_PROGRESS", "count": 2 }])
+                } else {
+                    serde_json::json!([{ "state": "FAILURE", "count": 1 }, { "state": "SUCCESS", "count": 2 }])
+                };
+                pr2["commits"] = serde_json::json!({
+                    "nodes": [{ "commit": { "oid": "sha2", "statusCheckRollup": {
+                        "state": "FAILURE",
+                        "contexts": { "checkRunCount": 3, "checkRunCountsByState": pr2_counts, "statusContextCount": 0, "statusContextCountsByState": [] }
+                    } } }]
+                });
+                MockResponse::ok(serde_json::json!({
+                    "data": { "repository": { "nameWithOwner": "acme/app", "pullRequests": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [pr1, pr2] } } }
+                }))
+            } else if q.contains("nodes(ids:") {
+                let ids: Vec<String> = body["variables"]["ids"].as_array().unwrap().iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+                read_bg.lock().unwrap().push(ids.clone());
+                let nodes: Vec<Value> = ids
+                    .iter()
+                    .map(|id| {
+                        let n: u64 = id.strip_prefix("PR_").unwrap().parse().unwrap();
+                        let ctxs = if n == 1 {
+                            // Old failure BEFORE since -> settled non-match!
+                            vec![gql_workflow_check_run(1, "ci", "CI", "pull_request", "COMPLETED", Some("FAILURE"), Some("2026-10-19T09:00:00Z"), None, None)]
+                        } else if ph == 1 {
+                            vec![
+                                gql_workflow_check_run(20, "lint", "CI", "pull_request", "COMPLETED", Some("FAILURE"), Some("2026-10-19T10:05:00Z"), None, None),
+                                gql_workflow_check_run(21, "test", "CI", "pull_request", "IN_PROGRESS", None, None, Some("2026-10-19T10:05:00Z"), None),
+                            ]
+                        } else {
+                            vec![
+                                gql_workflow_check_run(20, "lint", "CI", "pull_request", "COMPLETED", Some("FAILURE"), Some("2026-10-19T10:05:00Z"), None, None),
+                                gql_workflow_check_run(21, "test", "CI", "pull_request", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:06:00Z"), None, None),
+                            ]
+                        };
+                        serde_json::json!({
+                            "id": id, "state": "OPEN", "number": n, "headRefOid": format!("sha{n}"),
+                            "commits": { "nodes": [{ "commit": { "oid": format!("sha{n}"), "statusCheckRollup": { "contexts": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": ctxs } }, "checkSuites": { "nodes": [] } } }] }
+                        })
+                    })
+                    .collect();
+                MockResponse::ok(serde_json::json!({ "data": { "nodes": nodes } }))
+            } else {
+                MockResponse::err(500, &format!("unexpected query {q}"))
+            }
+        });
+        let _guard = TestApiGuard::set(addr);
+
+        let query = PrQuery { repo: "acme/app", event: PrEvent::ChecksFailed, base: "", label: "", drafts: false, forks: false, since };
+        let mut state = ChecksState::default();
+        let empty = HashSet::new();
+        let t0 = DateTime::parse_from_rfc3339("2026-10-19T10:10:00Z").unwrap().with_timezone(&Utc);
+
+        // Poll 1: PR #1 is settled (old failure <= since), PR #2 is still pending.
+        let s1 = run_async(poll_pr_checks("t", &query, &mut state, &empty, t0, &|_| false, &[])).unwrap();
+        assert!(s1.matches.is_empty());
+        assert_eq!(*read_ids.lock().unwrap(), vec![vec!["PR_1".to_owned(), "PR_2".to_owned()]]);
+
+        // Poll 2 (+1m, phase 2): PR #2 pending drops 2 -> 0 (rollup.state is STILL FAILURE!).
+        // PR #1 is settled and unchanged -> SKIPPED! Only PR #2 is read and matches ChecksFailed!
+        phase.store(2, std::sync::atomic::Ordering::SeqCst);
+        read_ids.lock().unwrap().clear();
+        let s2 = run_async(poll_pr_checks("t", &query, &mut state, &empty, t0 + chrono::Duration::minutes(1), &|_| false, &[])).unwrap();
+        assert_eq!(s2.matches.iter().map(|m| m.pr.number).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(*read_ids.lock().unwrap(), vec![vec!["PR_2".to_owned()]], "settled PR_1 must be skipped while changed PR_2 is read immediately");
+
+        // Poll 3 (+31m): safety-net re-read kicks in for settled PR_1!
+        read_ids.lock().unwrap().clear();
+        let skip_pr2 = |k: &str| k.contains("#2:");
+        let _ = run_async(poll_pr_checks("t", &query, &mut state, &empty, t0 + chrono::Duration::minutes(31), &skip_pr2, &[])).unwrap();
+        assert_eq!(*read_ids.lock().unwrap(), vec![vec!["PR_1".to_owned()]], "settled PR_1 must re-read after 30m safety net");
     }
 }

@@ -181,6 +181,7 @@ const TB_TEXT = {
     labelPlaceholder: "E.g. bot-review",
     githubLabelField: "GitHub label",
     githubLabelPlaceholder: "E.g. claude (leave empty for any new issue)",
+    githubEmptyLabelHint: "With no label on a public repository, anyone who opens an issue can start a session.",
     githubPrLabelPlaceholder: "Any label (optional)",
     channelField: "Slack channel",
     channelPlaceholder: "E.g. #releases",
@@ -1112,7 +1113,7 @@ function tbWizHtml(team) {
       <div class="tb-field"><div class="tb-label" id="tb-when">${tbEsc(w.when)}</div><div class="tb-pills" role="radiogroup" aria-labelledby="tb-when">
         ${w.triggers.map((x) => `<button type="button" class="tb-pill" role="radio" data-tb="trigger" data-kind="${x.kind}" aria-checked="${s.trigger === x.kind}">${tbEsc(x.label)}</button>`).join("")}</div>
         ${s.trigger === "linear-label" ? `<label class="tb-sub-field" for="tb-label-in"><span>${tbEsc(w.labelField)}</span><input id="tb-label-in" type="text" data-tb-input="label" value="${tbEsc(s.label ?? "")}" placeholder="${tbEsc(w.labelPlaceholder)}" autocomplete="off"></label>` : ""}
-        ${s.trigger === "github-issue" ? `<label class="tb-sub-field" for="tb-label-in"><span>${tbEsc(w.githubLabelField)}</span><input id="tb-label-in" type="text" data-tb-input="label" value="${tbEsc(s.label ?? "")}" placeholder="${tbEsc(w.githubLabelPlaceholder)}" autocomplete="off"></label>${s.label === null ? `<div class="tb-note" data-imported-filter="label"><span>${tbEsc(w.importedLabelNote)}</span> ${tbButton('data-tb="clear-label"', w.clearLabelBtn, "quiet")}</div>` : ""}` : ""}
+        ${s.trigger === "github-issue" ? `<label class="tb-sub-field" for="tb-label-in"><span>${tbEsc(w.githubLabelField)}</span><input id="tb-label-in" type="text" data-tb-input="label" value="${tbEsc(s.label ?? "")}" placeholder="${tbEsc(w.githubLabelPlaceholder)}" autocomplete="off"></label>${s.label === null ? `<div class="tb-note" data-imported-filter="label"><span>${tbEsc(w.importedLabelNote)}</span> ${tbButton('data-tb="clear-label"', w.clearLabelBtn, "quiet")}</div>` : ""}<p class="tb-foot" data-empty-label-hint${s.label === null || s.label.trim() ? " hidden" : ""}>${s.label === null || s.label.trim() ? "" : tbEsc(w.githubEmptyLabelHint)}</p>` : ""}
         ${s.trigger === "github-pr" ? `<label class="tb-sub-field" for="tb-pr-event"><span>${tbEsc(w.prEventField)}</span><select id="tb-pr-event" data-tb-input="prEvent">${w.prEvents.map((e) => `<option value="${e.value}"${s.prEvent === e.value ? " selected" : ""}>${tbEsc(e.label)}</option>`).join("")}</select></label>
         <label class="tb-sub-field" for="tb-base-in"><span>${tbEsc(w.githubBaseField)}</span><input id="tb-base-in" type="text" data-tb-input="base" value="${tbEsc(s.base ?? "")}" placeholder="${tbEsc(w.githubBasePlaceholder)}" autocomplete="off"></label>${s.base === null ? `<div class="tb-note" data-imported-filter="base"><span>${tbEsc(w.importedBaseNote)}</span> ${tbButton('data-tb="clear-base"', w.clearBaseBtn, "quiet")}</div>` : ""}
         <label class="tb-sub-field" for="tb-label-in"><span>${tbEsc(w.githubLabelField)}</span><input id="tb-label-in" type="text" data-tb-input="label" value="${tbEsc(s.label ?? "")}" placeholder="${tbEsc(w.githubPrLabelPlaceholder)}" autocomplete="off"></label>${s.label === null ? `<div class="tb-note" data-imported-filter="label"><span>${tbEsc(w.importedLabelNote)}</span> ${tbButton('data-tb="clear-label"', w.clearLabelBtn, "quiet")}</div>` : ""}
@@ -1405,6 +1406,14 @@ if (typeof pageView !== "undefined" && pageView?.addEventListener) {
       pageView.querySelector?.(`[data-imported-filter="${field}"]`)?.remove?.();
       const line = pageView.querySelector?.("[data-fires]");
       if (line) line.textContent = tbFires(tbWiz);
+      if (field === "label") {
+        const hint = pageView.querySelector?.("[data-empty-label-hint]");
+        if (hint) {
+          const show = tbWiz.trigger === "github-issue" && tbWiz.label !== null && !tbWiz.label.trim();
+          hint.hidden = !show;
+          hint.textContent = show ? TB_TEXT.wiz.githubEmptyLabelHint : "";
+        }
+      }
       tbWizSyncNext();
     } else if (field === "name") {
       tbWiz.name = value;

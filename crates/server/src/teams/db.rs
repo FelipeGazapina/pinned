@@ -1445,6 +1445,17 @@ pub async fn waiting_count(db: &Db, team: Uuid, workflow: &str) -> Result<i64, S
     Ok(row.get(0))
 }
 
+/// Drops ungranted waiting GitHub PR check events of bot `workflow` whose subject starts with
+/// `prefix` (same repo, PR number, and check event) so a newer commit replaces older waiting ones.
+pub async fn drop_superseded_pr_waiting(held: &Client, team: Uuid, workflow: &str, prefix: &str) -> Result<u64, String> {
+    held.execute(
+        "delete from team_run_queue where team = $1 and workflow = $2 and granted_at is null and start->>'by' = 'event' and left(coalesce(start->'event'->'subject'->>'issue', ''), length($3)) = $3",
+        &[&team, &workflow, &prefix],
+    )
+    .await
+    .map_err(err)
+}
+
 /// Puts `start` at the end of the line of bot `workflow`, and drops its oldest beyond `most`.
 /// Answers how many it dropped. Written on `held`, in the team's turn, so a turn that fails
 /// leaves the line as it was and a retry cannot add the event twice.

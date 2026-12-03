@@ -1471,3 +1471,32 @@ test("fresh github-pr bot defaults drafts and forks off, toggles both, and clear
   const saved = a.frames.find((f) => f.op === "save_bot");
   assert.deepEqual(saved.connector.trigger, { kind: "github-pr", repo: "acme/site", on: "merged", base: "", label: "", forks: true });
 });
+
+test("github-issue bot shows public-repo warning hint when label is empty and hides it once a label is entered", async () => {
+  const a = app({ answers: wizardAnswers(saving("c-issue-hint")) });
+  const hintEl = { hidden: false, textContent: "" };
+  a.context.pageView.querySelector = (sel) => (sel === "[data-empty-label-hint]" ? hintEl : null);
+  await a.open("team-bot-new");
+  await a.click("idea", { idea: "review" });
+  await a.click("next");
+  await a.click("trigger", { kind: "github-issue" });
+  assert.ok(
+    text(a.page()).includes("With no label on a public repository, anyone who opens an issue can start a session."),
+    "empty github-issue label must show public-repo hint",
+  );
+  await a.input("label", "claude");
+  assert.equal(hintEl.hidden, true, "typing a label must hide the live hint immediately");
+  assert.equal(hintEl.textContent, "", "typing a label must clear the live hint text");
+  await a.click("next");
+  await a.click("back");
+  assert.ok(
+    !text(a.page()).includes("With no label on a public repository, anyone who opens an issue can start a session."),
+    "non-empty github-issue label must stay hidden on redraw",
+  );
+  await a.input("label", "");
+  assert.equal(hintEl.hidden, false, "clearing the label must reveal the live hint again");
+  assert.equal(
+    hintEl.textContent,
+    "With no label on a public repository, anyone who opens an issue can start a session.",
+  );
+});
