@@ -4,7 +4,7 @@ use base64::Engine;
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// The real GitHub, the default base of a `Client`.
 pub const API: &str = "https://api.github.com";
@@ -20,6 +20,8 @@ pub const TRUSTED_ASSOCIATIONS: [&str; 3] = ["OWNER", "MEMBER", "COLLABORATOR"];
 const REPOS_LIMIT: usize = 500;
 const ISSUES_PAGES: usize = 3;
 const PR_PAGES: usize = 3;
+const DETAIL_BATCH_SIZE: usize = 3;
+const DETAIL_POINT_BUDGET: usize = 4;
 const CONTEXT_PAGES_MAX: usize = 15;
 const CHECK_SUMMARY_MAX_CHARS: usize = 500;
 const REVIEW_COMMENTS_MAX: usize = 20;
@@ -323,6 +325,17 @@ impl Client {
                     text: format!("GitHub rate limit reached, try again later: {msg}"),
                 });
             }
+            let is_resource_limit = errors.iter().any(|e| {
+                e["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("RESOURCE_LIMITS_EXCEEDED"))
+                    || e["message"].as_str().is_some_and(|m| m.to_ascii_lowercase().contains("resource limit"))
+            });
+            if is_resource_limit {
+                return Err(Error::Answered {
+                    status: 503,
+                    busy: true,
+                    text: format!("GitHub GraphQL RESOURCE_LIMITS_EXCEEDED: {msg}"),
+                });
+            }
             if errors.iter().any(|e| e["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("NOT_FOUND"))) {
                 return Err(Error::Answered { status: 404, busy: false, text: msg });
             }
@@ -527,6 +540,21 @@ fn require_repository<'a>(data: &'a Value, slug: &str) -> Result<&'a Value, Erro
 
 fn is_trusted_association(association: &str) -> bool {
     TRUSTED_ASSOCIATIONS.iter().any(|allowed| allowed.eq_ignore_ascii_case(association))
+}
+
+fn is_trusted_reviewer(association: &str, author_can_push: bool, author_is_human: bool) -> bool {
+    is_trusted_association(association) || (author_can_push && author_is_human)
+}
+
+fn is_detail_overload(err: &Error) -> bool {
+    match err {
+        Error::Answered { status: 502 | 503 | 504, .. } | Error::TimedOut(_) => true,
+        Error::Failed(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("resource_limits_exceeded") || lower.contains("resource limit")
+        }
+        _ => false,
+    }
 }
 
 const ISSUES_QUERY: &str = r#"
@@ -894,7 +922,9 @@ pub fn evaluate_commit_checks(contexts: &[Value], suites: &[Value]) -> CheckSumm
         let runs_count = suite["checkRuns"]["totalCount"].as_u64().unwrap_or(0);
         let status = suite["status"].as_str().unwrap_or_default().to_ascii_lowercase();
         let conclusion = suite["conclusion"].as_str().unwrap_or_default().to_ascii_lowercase();
-        if (has_workflow_run || runs_count > 0) && ((!status.is_empty() && status != "completed") || conclusion == "action_required") {
+        let incomplete = (has_workflow_run || runs_count > 0) && !status.is_empty() && status != "completed";
+        let awaiting_approval = has_workflow_run && runs_count == 0 && conclusion == "action_required";
+        if incomplete || awaiting_approval {
             pending += 1;
         }
     }
@@ -969,13 +999,13 @@ query($owner: String!, $name: String!, $after: String) {
 }
 "#;
 
-const PR_CHECKS_QUERY: &str = r#"
+const PR_CHECKS_LIST_QUERY: &str = r#"
 query($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
     pullRequests(first: 50, after: $after, states: [OPEN], orderBy: { field: UPDATED_AT, direction: DESC }) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        databaseId number title body url isDraft headRefName headRefOid
+        id databaseId number title body url isDraft headRefName headRefOid
         headRepository { nameWithOwner }
         baseRefName createdAt updatedAt mergedAt
         author { login }
@@ -984,30 +1014,51 @@ query($owner: String!, $name: String!, $after: String) {
           nodes {
             commit {
               oid
-              statusCheckRollup {
-                contexts(first: 100) {
-                  pageInfo { hasNextPage endCursor }
-                  nodes {
-                    __typename
-                    ... on CheckRun {
-                      databaseId name status conclusion startedAt completedAt detailsUrl title summary
-                      checkSuite {
-                        app { databaseId slug }
-                        workflowRun { event workflow { name } }
-                      }
+              statusCheckRollup { state }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"#;
+
+const PR_CHECKS_DETAIL_QUERY: &str = r#"
+query($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on PullRequest {
+      id
+      state
+      number
+      headRefOid
+      commits(last: 1) {
+        nodes {
+          commit {
+            oid
+            statusCheckRollup {
+              contexts(first: 100) {
+                pageInfo { hasNextPage endCursor }
+                nodes {
+                  __typename
+                  ... on CheckRun {
+                    databaseId name status conclusion startedAt completedAt detailsUrl title summary
+                    checkSuite {
+                      app { databaseId slug }
+                      workflowRun { event workflow { name } }
                     }
-                    ... on StatusContext {
-                      id context state description targetUrl createdAt
-                    }
+                  }
+                  ... on StatusContext {
+                    id context state description targetUrl createdAt
                   }
                 }
               }
-              checkSuites(first: 50) {
-                nodes {
-                  status conclusion
-                  workflowRun { databaseId }
-                  checkRuns(first: 0) { totalCount }
-                }
+            }
+            checkSuites(last: 50) {
+              nodes {
+                status conclusion
+                workflowRun { databaseId }
+                checkRuns(first: 0) { totalCount }
               }
             }
           }
@@ -1060,8 +1111,8 @@ query($owner: String!, $name: String!, $after: String) {
         labels(first: 50) { nodes { name } }
         reviews(last: 50) {
           nodes {
-            databaseId state body url submittedAt authorAssociation
-            author { login }
+            databaseId state body url submittedAt authorAssociation authorCanPushToRepository
+            author { __typename login }
           }
         }
       }
@@ -1112,8 +1163,8 @@ query($owner: String!, $name: String!, $number: Int!) {
       labels(first: 50) { nodes { name } }
       reviews(last: 50) {
         nodes {
-          databaseId state body url submittedAt authorAssociation
-          author { login }
+          databaseId state body url submittedAt authorAssociation authorCanPushToRepository
+          author { __typename login }
         }
       }
     }
@@ -1121,18 +1172,44 @@ query($owner: String!, $name: String!, $number: Int!) {
 }
 "#;
 
-fn parse_gql_review(item: &Value) -> Option<(Review, String)> {
+struct ParsedReview {
+    review: Review,
+    association: String,
+    author_can_push: bool,
+    author_is_human: bool,
+}
+
+impl ParsedReview {
+    fn is_trusted(&self) -> bool {
+        is_trusted_reviewer(&self.association, self.author_can_push, self.author_is_human)
+    }
+}
+
+fn parse_gql_review(item: &Value) -> Option<ParsedReview> {
     let id = item["databaseId"].as_u64()?;
     let state = item["state"].as_str()?.to_ascii_uppercase();
     let submitted_at = item["submittedAt"].as_str()?.to_owned();
     let author = item["author"]["login"].as_str().unwrap_or_default().to_owned();
+    let author_typename = item["author"]["__typename"].as_str().unwrap_or_default();
+    let author_is_human = if author_typename.is_empty() {
+        !author.to_ascii_lowercase().ends_with("[bot]")
+    } else {
+        (author_typename.eq_ignore_ascii_case("User") || author_typename.eq_ignore_ascii_case("EnterpriseUserAccount"))
+            && !author.to_ascii_lowercase().ends_with("[bot]")
+    };
+    let author_can_push = item["authorCanPushToRepository"].as_bool().unwrap_or(false);
     let body = item["body"].as_str().filter(|b| !b.is_empty()).map(str::to_owned);
     let url = item["url"].as_str().unwrap_or_default().to_owned();
-    let assoc = item["authorAssociation"].as_str().unwrap_or_default().to_ascii_uppercase();
-    Some((Review { id, author, state, body, url, submitted_at, comments: vec![] }, assoc))
+    let association = item["authorAssociation"].as_str().unwrap_or_default().to_ascii_uppercase();
+    Some(ParsedReview {
+        review: Review { id, author, state, body, url, submitted_at, comments: vec![] },
+        association,
+        author_can_push,
+        author_is_human,
+    })
 }
 
-fn parse_gql_reviews(node: &Value) -> Vec<(Review, String)> {
+fn parse_gql_reviews(node: &Value) -> Vec<ParsedReview> {
     node["reviews"]["nodes"]
         .as_array()
         .map(|list| list.iter().filter(|v| !v.is_null()).filter_map(parse_gql_review).collect())
@@ -1141,12 +1218,13 @@ fn parse_gql_reviews(node: &Value) -> Vec<(Review, String)> {
 
 /// Computes each trusted reviewer's latest decisive review state (`CHANGES_REQUESTED` or `APPROVED`)
 /// ordered by `(submittedAt, databaseId)`.
-fn latest_reviewer_states(reviews: &[(Review, String)]) -> HashMap<String, (&'static str, DateTime<FixedOffset>, u64)> {
+fn latest_reviewer_states(reviews: &[ParsedReview]) -> HashMap<String, (&'static str, DateTime<FixedOffset>, u64)> {
     let mut latest: HashMap<String, (&'static str, DateTime<FixedOffset>, u64)> = HashMap::new();
-    for (review, assoc) in reviews {
-        if !is_trusted_association(assoc) {
+    for item in reviews {
+        if !item.is_trusted() {
             continue;
         }
+        let review = &item.review;
         let state = match review.state.as_str() {
             "CHANGES_REQUESTED" => "CHANGES_REQUESTED",
             "APPROVED" => "APPROVED",
@@ -1193,7 +1271,7 @@ async fn fetch_pr_graphql(
     slug: &str,
     number: u64,
     include_reviews: bool,
-) -> Result<Option<(PullRequest, String, Vec<(Review, String)>)>, Error> {
+) -> Result<Option<(PullRequest, String, Vec<ParsedReview>)>, Error> {
     let (owner, name) = split_slug(slug);
     let query = if include_reviews { PR_SINGLE_REVIEWS_QUERY } else { PR_SINGLE_QUERY };
     let data = match client.graphql(query, serde_json::json!({ "owner": owner, "name": name, "number": number })).await {
@@ -1215,6 +1293,343 @@ async fn fetch_pr_graphql(
     Ok(parse_gql_pr(slug, pr_node).map(|pr| (pr, state, reviews)))
 }
 
+#[derive(Clone, Debug)]
+struct ChecksCandidate {
+    node_id: String,
+    pr: PullRequest,
+    rollup_state: Option<String>,
+    /// 0 means never checked or head_sha/rollup_state changed since the last detail read.
+    last_checked: u64,
+}
+
+/// Persistent two-step check polling state for one workflow: list pagination cursor, full-cycle
+/// open keys, rotating candidate pool, and single-PR fallback queue after a batch 502/504/limit.
+#[derive(Default, Clone, Debug)]
+pub struct ChecksState {
+    list_cursor: Option<String>,
+    cycle_open_keys: HashSet<String>,
+    cycle_node_ids: HashSet<String>,
+    candidates: HashMap<String, ChecksCandidate>,
+    retry_singles: VecDeque<String>,
+    scan_tick: u64,
+}
+
+/// Result of one two-step `poll_pr_checks` pass.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChecksScan {
+    /// PRs whose detail was read in this check and matched `ChecksPassed` or `ChecksFailed`.
+    pub matches: Vec<PrMatch>,
+    /// Match keys of PRs whose detail was read in this check and did NOT match (so cached green
+    /// confirmation can clear immediately without waiting for the list cycle to finish).
+    pub evaluated_non_matches: Vec<String>,
+    /// Present when a full list cycle across all open PRs completed on this check. Holds every
+    /// open PR match key seen across the entire cycle.
+    pub cycle_open_keys: Option<HashSet<String>>,
+}
+
+fn rollup_priority(event: PrEvent, rollup_state: Option<&str>) -> u8 {
+    let state = rollup_state.unwrap_or_default().to_ascii_uppercase();
+    match event {
+        PrEvent::ChecksPassed => match state.as_str() {
+            "SUCCESS" => 0,
+            "FAILURE" | "ERROR" => 1,
+            _ => 2,
+        },
+        PrEvent::ChecksFailed => match state.as_str() {
+            "FAILURE" | "ERROR" => 0,
+            "SUCCESS" => 1,
+            _ => 2,
+        },
+        _ => 2,
+    }
+}
+
+/// Two-step GraphQL poller for `ChecksPassed` and `ChecksFailed`:
+/// 1. One cheap list page (`first: 50`, 1 pt) collects open PRs and rollup states, applying draft,
+///    fork, base, label, and rollup filters before any detail query.
+/// 2. Detail reads (`nodes(ids: $ids)`) run in batches of at most 3 PRs within a fixed point budget
+///    (`DETAIL_POINT_BUDGET = 4`), rotating fairly across candidates and prioritizing PRs whose
+///    rollup state matches the event. A batch hitting 502/504/`RESOURCE_LIMITS_EXCEEDED`/timeout is
+///    queued for 1-PR-at-a-time retry on the next check without failing the whole poll.
+pub async fn poll_pr_checks(
+    token: &str,
+    query: &PrQuery<'_>,
+    state: &mut ChecksState,
+    skip: &(dyn Fn(&str) -> bool + Sync),
+    retry_keys: &[String],
+) -> Result<ChecksScan, String> {
+    if !matches!(query.event, PrEvent::ChecksPassed | PrEvent::ChecksFailed) {
+        return Err(format!("poll_pr_checks only supports checks events, got {:?}", query.event));
+    }
+    let slug = parse_repo(query.repo)?;
+    let since_dt = DateTime::parse_from_rfc3339(query.since).map_err(|e| format!("invalid GitHub watermark {:?}: {e}", query.since))?;
+    let (owner, name) = split_slug(&slug);
+    let client = Client::new(token);
+    let map_err = |e: Error| map_repo_error(&slug, e);
+    let retry_set: HashSet<&str> = retry_keys.iter().map(String::as_str).collect();
+    state.scan_tick = state.scan_tick.saturating_add(1);
+    let tick = state.scan_tick;
+
+    // Step 1: one cheap list page (1 GraphQL point).
+    let list_data = client
+        .graphql(PR_CHECKS_LIST_QUERY, serde_json::json!({ "owner": owner, "name": name, "after": state.list_cursor }))
+        .await
+        .map_err(&map_err)?;
+    let repo_obj = require_repository(&list_data, &slug).map_err(&map_err)?;
+    let conn = &repo_obj["pullRequests"];
+    let Some(list_nodes) = conn["nodes"].as_array() else {
+        return Err("GitHub sent a bad pull requests response".to_owned());
+    };
+    for node in list_nodes {
+        if node.is_null() {
+            continue;
+        }
+        let Some(mut pr) = parse_gql_pr(&slug, node) else { continue };
+        let commit = node["commits"]["nodes"]
+            .as_array()
+            .and_then(|arr| arr.last())
+            .and_then(|c| c.get("commit"))
+            .filter(|v| v.is_object());
+        if pr.head_sha.is_empty() {
+            if let Some(oid) = commit.and_then(|c| c["oid"].as_str()).filter(|s| !s.is_empty()) {
+                pr.head_sha = oid.to_owned();
+            }
+        }
+        let node_id = node["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("PR_{}", pr.number));
+        let rollup_state = commit
+            .and_then(|c| c.get("statusCheckRollup"))
+            .and_then(|r| r.get("state"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        state.cycle_node_ids.insert(node_id.clone());
+        if !pr.head_sha.is_empty() {
+            state.cycle_open_keys.insert(pr_match_key(&slug, pr.number, query.event, &pr.head_sha, None));
+        }
+        let passes = pr_matches_filters(&pr, query.base, query.label, query.drafts, query.forks, true)
+            && !pr.head_sha.is_empty()
+            && rollup_state.is_some();
+        if passes {
+            match state.candidates.get_mut(&node_id) {
+                Some(existing) if existing.pr.head_sha == pr.head_sha && existing.rollup_state == rollup_state => {
+                    existing.pr = pr;
+                }
+                _ => {
+                    state.candidates.insert(node_id.clone(), ChecksCandidate { node_id, pr, rollup_state, last_checked: 0 });
+                }
+            }
+        } else {
+            state.candidates.remove(&node_id);
+        }
+    }
+    let has_next = conn["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
+    let end_cursor = conn["pageInfo"]["endCursor"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let mut cycle_open_keys = if has_next && end_cursor.is_some() {
+        state.list_cursor = end_cursor;
+        None
+    } else {
+        state.list_cursor = None;
+        state.candidates.retain(|id, _| state.cycle_node_ids.contains(id));
+        state.retry_singles.retain(|id| state.candidates.contains_key(id));
+        state.cycle_node_ids.clear();
+        Some(std::mem::take(&mut state.cycle_open_keys))
+    };
+
+    // Step 2: detail reads within DETAIL_POINT_BUDGET, starting with 1-by-1 retries of overloaded batches.
+    let mut matched = Vec::new();
+    let mut evaluated_non_matches = Vec::new();
+    let mut budget_left = DETAIL_POINT_BUDGET;
+    let is_eligible = |cand: &ChecksCandidate| -> bool {
+        pr_matches_filters(&cand.pr, query.base, query.label, query.drafts, query.forks, true)
+            && !cand.pr.head_sha.is_empty()
+            && cand.rollup_state.is_some()
+            && !skip(&pr_match_key(&slug, cand.pr.number, query.event, &cand.pr.head_sha, None))
+    };
+
+    let mut batches: Vec<(Vec<String>, bool)> = Vec::new();
+    let mut checked_this_tick: HashSet<String> = HashSet::new();
+    while budget_left >= 1 {
+        let Some(id) = state.retry_singles.pop_front() else { break };
+        if checked_this_tick.contains(&id) {
+            continue;
+        }
+        let eligible = state.candidates.get(&id).is_some_and(&is_eligible);
+        if !eligible {
+            continue;
+        }
+        if let Some(cand) = state.candidates.get_mut(&id) {
+            cand.last_checked = tick;
+        }
+        checked_this_tick.insert(id.clone());
+        budget_left -= 1;
+        batches.push((vec![id], true));
+    }
+
+    if budget_left >= 1 {
+        let queued_singles: HashSet<&str> = state.retry_singles.iter().map(String::as_str).collect();
+        let mut eligible_ids: Vec<(u64, u8, u64, String)> = state
+            .candidates
+            .values()
+            .filter(|cand| !checked_this_tick.contains(&cand.node_id) && !queued_singles.contains(cand.node_id.as_str()) && is_eligible(cand))
+            .map(|cand| (cand.last_checked, rollup_priority(query.event, cand.rollup_state.as_deref()), cand.pr.number, cand.node_id.clone()))
+            .collect();
+        eligible_ids.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+        let mut cursor_idx = 0usize;
+        while budget_left >= 1 && cursor_idx < eligible_ids.len() {
+            let take = if budget_left == 1 { 1 } else { DETAIL_BATCH_SIZE }.min(eligible_ids.len() - cursor_idx);
+            let cost = if take <= 1 { 1 } else { 2 };
+            budget_left -= cost;
+            let batch: Vec<String> = eligible_ids[cursor_idx..cursor_idx + take].iter().map(|(_, _, _, id)| id.clone()).collect();
+            for id in &batch {
+                if let Some(cand) = state.candidates.get_mut(id) {
+                    cand.last_checked = tick;
+                }
+            }
+            cursor_idx += take;
+            batches.push((batch, false));
+        }
+    }
+
+    for (batch_ids, is_single_retry) in batches {
+        let detail_res = client.graphql(PR_CHECKS_DETAIL_QUERY, serde_json::json!({ "ids": batch_ids })).await;
+        let data = match detail_res {
+            Ok(data) => data,
+            Err(err) if is_detail_overload(&err) => {
+                if !is_single_retry && batch_ids.len() > 1 {
+                    for id in batch_ids {
+                        if !state.retry_singles.iter().any(|existing| existing == &id) {
+                            state.retry_singles.push_back(id);
+                        }
+                    }
+                }
+                continue;
+            }
+            Err(err) => return Err(map_err(err)),
+        };
+        let Some(nodes) = data["nodes"].as_array() else {
+            return Err("GitHub sent a bad pull request detail response".to_owned());
+        };
+        for (idx, node) in nodes.iter().enumerate() {
+            if node.is_null() || !node.is_object() {
+                continue;
+            }
+            let node_id = node["id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| batch_ids.get(idx).cloned());
+            let Some(node_id) = node_id else { continue };
+            let Some(mut cand) = state.candidates.get(&node_id).cloned() else { continue };
+            let old_key = pr_match_key(&slug, cand.pr.number, query.event, &cand.pr.head_sha, None);
+
+            let pr_state = node["state"].as_str().unwrap_or("OPEN").to_ascii_uppercase();
+            if pr_state != "OPEN" {
+                evaluated_non_matches.push(old_key);
+                state.candidates.remove(&node_id);
+                continue;
+            }
+            let commit = node["commits"]["nodes"]
+                .as_array()
+                .and_then(|arr| arr.last())
+                .and_then(|c| c.get("commit"))
+                .filter(|v| v.is_object());
+            let Some(commit) = commit else {
+                evaluated_non_matches.push(old_key);
+                continue;
+            };
+            let latest_sha = node["headRefOid"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| commit["oid"].as_str().filter(|s| !s.is_empty()));
+            if let Some(new_sha) = latest_sha.filter(|s| *s != cand.pr.head_sha) {
+                evaluated_non_matches.push(old_key);
+                cand.pr.head_sha = new_sha.to_owned();
+                let new_key = pr_match_key(&slug, cand.pr.number, query.event, &cand.pr.head_sha, None);
+                if let Some(keys) = cycle_open_keys.as_mut() {
+                    keys.insert(new_key.clone());
+                } else {
+                    state.cycle_open_keys.insert(new_key.clone());
+                }
+                if let Some(slot) = state.candidates.get_mut(&node_id) {
+                    slot.pr.head_sha = cand.pr.head_sha.clone();
+                }
+                if skip(&new_key) {
+                    continue;
+                }
+            }
+            let key = pr_match_key(&slug, cand.pr.number, query.event, &cand.pr.head_sha, None);
+            let ctx_conn = &commit["statusCheckRollup"]["contexts"];
+            let mut contexts: Vec<Value> = ctx_conn["nodes"].as_array().cloned().unwrap_or_default();
+            let suites: Vec<Value> = commit["checkSuites"]["nodes"].as_array().cloned().unwrap_or_default();
+
+            let mut ctx_has_next = ctx_conn["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
+            let mut ctx_cursor = ctx_conn["pageInfo"]["endCursor"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+            let mut ctx_pages = 1usize;
+            let commit_oid = commit["oid"].as_str().filter(|s| !s.is_empty()).unwrap_or(&cand.pr.head_sha);
+            let mut ctx_overloaded = false;
+            while ctx_has_next && ctx_pages < CONTEXT_PAGES_MAX {
+                let Some(next_after) = ctx_cursor.take() else { break };
+                match client
+                    .graphql(
+                        COMMIT_CONTEXTS_QUERY,
+                        serde_json::json!({ "owner": owner, "name": name, "oid": commit_oid, "after": next_after }),
+                    )
+                    .await
+                {
+                    Ok(more_data) => {
+                        let more_repo = require_repository(&more_data, &slug).map_err(&map_err)?;
+                        let more_conn = &more_repo["object"]["statusCheckRollup"]["contexts"];
+                        if let Some(more_nodes) = more_conn["nodes"].as_array() {
+                            contexts.extend(more_nodes.iter().cloned());
+                        }
+                        ctx_has_next = more_conn["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
+                        ctx_cursor = more_conn["pageInfo"]["endCursor"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+                        ctx_pages += 1;
+                    }
+                    Err(err) if is_detail_overload(&err) => {
+                        ctx_overloaded = true;
+                        break;
+                    }
+                    Err(err) => return Err(map_err(err)),
+                }
+            }
+            if ctx_overloaded {
+                continue;
+            }
+
+            let summary = evaluate_commit_checks(&contexts, &suites);
+            if summary.total == 0 || summary.pending > 0 {
+                evaluated_non_matches.push(key);
+                continue;
+            }
+            let is_retry = retry_set.contains(key.as_str());
+            let after_since = DateTime::parse_from_rfc3339(&summary.latest_at).is_ok_and(|dt| dt > since_dt);
+            let ok = match query.event {
+                PrEvent::ChecksPassed => summary.failed.is_empty() && summary.stale == 0 && (after_since || is_retry),
+                PrEvent::ChecksFailed => !summary.failed.is_empty() && (after_since || is_retry),
+                _ => false,
+            };
+            if ok {
+                let matched_at = if summary.latest_at.is_empty() { cand.pr.updated_at.clone() } else { summary.latest_at.clone() };
+                matched.push(PrMatch { event: query.event, pr: cand.pr, checks: Some(summary), review: None, matched_at });
+            } else {
+                evaluated_non_matches.push(key);
+            }
+        }
+    }
+
+    matched.sort_by(|a, b| {
+        let ta = DateTime::parse_from_rfc3339(&a.matched_at).ok();
+        let tb = DateTime::parse_from_rfc3339(&b.matched_at).ok();
+        ta.cmp(&tb).then_with(|| a.pr.number.cmp(&b.pr.number))
+    });
+    Ok(ChecksScan { matches: matched, evaluated_non_matches, cycle_open_keys })
+}
+
 /// Polls pull requests in `query.repo` for `query.event` over GitHub GraphQL, applying `base`, `label`,
 /// `drafts`, `forks`, and `since` filters, resuming truncated scans from `after`, honoring `skip`, and
 /// retrying released keys in `retry_keys`.
@@ -1232,7 +1647,6 @@ pub async fn poll_prs(
     let client = Client::new(token);
     let map_err = |e: Error| map_repo_error(&slug, e);
     let key_prefix = format!("{PR_KEY_PREFIX}{}#", slug.to_ascii_lowercase());
-    let retry_set: HashSet<&str> = retry_keys.iter().map(String::as_str).collect();
     let mut matched = Vec::new();
     let mut cursor = after.map(str::to_owned);
     let mut truncated = false;
@@ -1315,98 +1729,13 @@ pub async fn poll_prs(
             }
         }
         PrEvent::ChecksPassed | PrEvent::ChecksFailed => {
-            let mut seen_numbers = HashSet::new();
-            for page in 1..=PR_PAGES {
-                let data = client
-                    .graphql(PR_CHECKS_QUERY, serde_json::json!({ "owner": owner, "name": name, "after": cursor }))
-                    .await
-                    .map_err(&map_err)?;
-                let repo_obj = require_repository(&data, &slug).map_err(&map_err)?;
-                let conn = &repo_obj["pullRequests"];
-                let Some(nodes) = conn["nodes"].as_array() else {
-                    return Err("GitHub sent a bad pull requests response".to_owned());
-                };
-                for node in nodes {
-                    if node.is_null() {
-                        continue;
-                    }
-                    let Some(mut pr) = parse_gql_pr(&slug, node) else { continue };
-                    let commit = node["commits"]["nodes"]
-                        .as_array()
-                        .and_then(|arr| arr.last())
-                        .and_then(|c| c.get("commit"))
-                        .filter(|v| v.is_object());
-                    if pr.head_sha.is_empty() {
-                        if let Some(oid) = commit.and_then(|c| c["oid"].as_str()).filter(|s| !s.is_empty()) {
-                            pr.head_sha = oid.to_owned();
-                        }
-                    }
-                    if !seen_numbers.insert(pr.number)
-                        || !pr_matches_filters(&pr, query.base, query.label, query.drafts, query.forks, true)
-                        || pr.head_sha.is_empty()
-                    {
-                        continue;
-                    }
-                    let key = pr_match_key(&slug, pr.number, query.event, &pr.head_sha, None);
-                    if skip(&key) {
-                        continue;
-                    }
-                    let Some(commit) = commit else { continue };
-                    let ctx_conn = &commit["statusCheckRollup"]["contexts"];
-                    let mut contexts: Vec<Value> = ctx_conn["nodes"].as_array().cloned().unwrap_or_default();
-                    let suites: Vec<Value> = commit["checkSuites"]["nodes"].as_array().cloned().unwrap_or_default();
-
-                    let mut ctx_has_next = ctx_conn["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
-                    let mut ctx_cursor = ctx_conn["pageInfo"]["endCursor"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-                    let mut ctx_pages = 1usize;
-                    let commit_oid = commit["oid"].as_str().filter(|s| !s.is_empty()).unwrap_or(&pr.head_sha);
-                    while ctx_has_next && ctx_pages < CONTEXT_PAGES_MAX {
-                        let Some(next_after) = ctx_cursor.take() else { break };
-                        let more_data = client
-                            .graphql(
-                                COMMIT_CONTEXTS_QUERY,
-                                serde_json::json!({ "owner": owner, "name": name, "oid": commit_oid, "after": next_after }),
-                            )
-                            .await
-                            .map_err(&map_err)?;
-                        let more_repo = require_repository(&more_data, &slug).map_err(&map_err)?;
-                        let more_conn = &more_repo["object"]["statusCheckRollup"]["contexts"];
-                        if let Some(more_nodes) = more_conn["nodes"].as_array() {
-                            contexts.extend(more_nodes.iter().cloned());
-                        }
-                        ctx_has_next = more_conn["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
-                        ctx_cursor = more_conn["pageInfo"]["endCursor"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-                        ctx_pages += 1;
-                    }
-
-                    let summary = evaluate_commit_checks(&contexts, &suites);
-                    if summary.total == 0 || summary.pending > 0 {
-                        continue;
-                    }
-                    let is_retry = retry_set.contains(key.as_str());
-                    let after_since = DateTime::parse_from_rfc3339(&summary.latest_at).is_ok_and(|dt| dt > since_dt);
-                    let ok = match query.event {
-                        PrEvent::ChecksPassed => summary.failed.is_empty() && summary.stale == 0 && (after_since || is_retry),
-                        PrEvent::ChecksFailed => !summary.failed.is_empty() && (after_since || is_retry),
-                        _ => false,
-                    };
-                    if ok {
-                        let matched_at = if summary.latest_at.is_empty() { pr.updated_at.clone() } else { summary.latest_at.clone() };
-                        matched.push(PrMatch { event: query.event, pr, checks: Some(summary), review: None, matched_at });
-                    }
-                }
-                let has_next = conn["pageInfo"]["hasNextPage"].as_bool().unwrap_or(false);
-                let end_cursor = conn["pageInfo"]["endCursor"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-                if !has_next || end_cursor.is_none() {
-                    break;
-                }
-                if page == PR_PAGES {
-                    truncated = true;
-                    next_cursor = end_cursor;
-                    break;
-                }
-                cursor = end_cursor;
-            }
+            let mut state = ChecksState { list_cursor: cursor, ..ChecksState::default() };
+            let scan = poll_pr_checks(token, query, &mut state, skip, retry_keys).await?;
+            return Ok(PrScan {
+                matches: scan.matches,
+                truncated: state.list_cursor.is_some(),
+                next_cursor: state.list_cursor,
+            });
         }
         PrEvent::ChangesRequested | PrEvent::Approved => {
             let target_state = if query.event == PrEvent::ChangesRequested { "CHANGES_REQUESTED" } else { "APPROVED" };
@@ -1439,8 +1768,10 @@ pub async fn poll_prs(
                     let reviews = parse_gql_reviews(node);
                     let latest_by_reviewer = latest_reviewer_states(&reviews);
                     let mut seen_reviews = HashSet::new();
-                    for (mut review, assoc) in reviews {
-                        if !seen_reviews.insert(review.id) || review.state != target_state || !is_trusted_association(&assoc) {
+                    for parsed in reviews {
+                        let trusted = parsed.is_trusted();
+                        let mut review = parsed.review;
+                        if !seen_reviews.insert(review.id) || review.state != target_state || !trusted {
                             continue;
                         }
                         let reviewer = review.author.to_ascii_lowercase();
@@ -1487,8 +1818,10 @@ pub async fn poll_prs(
                     continue;
                 }
                 let latest_by_reviewer = latest_reviewer_states(&reviews);
-                let Some((mut review, assoc)) = reviews.into_iter().find(|(r, _)| r.id == review_id) else { continue };
-                if review.state != target_state || !is_trusted_association(&assoc) {
+                let Some(parsed) = reviews.into_iter().find(|r| r.review.id == review_id) else { continue };
+                let trusted = parsed.is_trusted();
+                let mut review = parsed.review;
+                if review.state != target_state || !trusted {
                     continue;
                 }
                 let reviewer = review.author.to_ascii_lowercase();
@@ -1854,6 +2187,7 @@ mod tests {
         merged_at: Option<&str>,
     ) -> Value {
         serde_json::json!({
+            "id": format!("PR_{number}"),
             "databaseId": 5000 + number,
             "number": number,
             "state": state,
@@ -2294,23 +2628,37 @@ mod tests {
             assert_eq!(target, "/graphql");
             let q = body["query"].as_str().unwrap_or_default();
             if q.contains("pullRequests(") {
-                let page1: Vec<Value> = (1..=100)
-                    .map(|i| gql_workflow_check_run(i, &format!("job-{i}"), "CI", "pull_request", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:02:00Z"), None, None))
-                    .collect();
                 let mut pr = gql_pr_node(90, "Huge monorepo PR", "OPEN", false, "feat/90", "sha90", "main", &[], "2026-10-18T10:00:00Z", "2026-10-18T10:00:00Z", None);
                 pr["commits"] = serde_json::json!({
-                    "nodes": [{
-                        "commit": {
-                            "oid": "sha90",
-                            "statusCheckRollup": {
-                                "contexts": { "pageInfo": { "hasNextPage": true, "endCursor": "ctx-p1" }, "nodes": page1 }
-                            },
-                            "checkSuites": { "nodes": [] }
-                        }
-                    }]
+                    "nodes": [{ "commit": { "oid": "sha90", "statusCheckRollup": { "state": "FAILURE" } } }]
                 });
                 MockResponse::ok(serde_json::json!({
                     "data": { "repository": { "pullRequests": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [pr] } } }
+                }))
+            } else if q.contains("nodes(ids:") {
+                let page1: Vec<Value> = (1..=100)
+                    .map(|i| gql_workflow_check_run(i, &format!("job-{i}"), "CI", "pull_request", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:02:00Z"), None, None))
+                    .collect();
+                MockResponse::ok(serde_json::json!({
+                    "data": {
+                        "nodes": [{
+                            "id": "PR_90",
+                            "state": "OPEN",
+                            "number": 90,
+                            "headRefOid": "sha90",
+                            "commits": {
+                                "nodes": [{
+                                    "commit": {
+                                        "oid": "sha90",
+                                        "statusCheckRollup": {
+                                            "contexts": { "pageInfo": { "hasNextPage": true, "endCursor": "ctx-p1" }, "nodes": page1 }
+                                        },
+                                        "checkSuites": { "nodes": [] }
+                                    }
+                                }]
+                            }
+                        }]
+                    }
                 }))
             } else if q.contains("object(oid:") {
                 let after = body["variables"]["after"].as_str().unwrap_or_default();
@@ -2357,7 +2705,7 @@ mod tests {
         assert_eq!((checks.total, checks.passed, checks.failed.len()), (351, 350, 1));
         assert_eq!(checks.failed[0].name, "job-351-late-fail");
         assert_eq!(checks.failed[0].summary.as_deref(), Some("boom on page 4"));
-        assert_eq!(seen.lock().unwrap().len(), 8, "4 GraphQL calls per poll (1 PR list + 3 context pages)");
+        assert_eq!(seen.lock().unwrap().len(), 10, "5 GraphQL calls per poll (1 list + 1 detail + 3 context pages)");
     }
 
     #[test]
@@ -2490,6 +2838,42 @@ mod tests {
         let (addr, _) = spawn_mock_github(|target, body| {
             assert_eq!(target, "/graphql");
             let q = body["query"].as_str().unwrap_or_default();
+            if q.contains("nodes(ids:") {
+                let ids: Vec<String> = body["variables"]["ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                let nodes: Vec<Value> = ids
+                    .iter()
+                    .map(|id| {
+                        let num: u64 = id.strip_prefix("PR_").unwrap().parse().unwrap();
+                        let sha = format!("sha{num}");
+                        serde_json::json!({
+                            "id": id,
+                            "state": "OPEN",
+                            "number": num,
+                            "headRefOid": sha,
+                            "commits": {
+                                "nodes": [{
+                                    "commit": {
+                                        "oid": sha,
+                                        "statusCheckRollup": {
+                                            "contexts": {
+                                                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                                "nodes": [gql_workflow_check_run(1, "ci", "CI", "pull_request", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:05:00Z"), None, None)]
+                                            }
+                                        },
+                                        "checkSuites": { "nodes": [] }
+                                    }
+                                }]
+                            }
+                        })
+                    })
+                    .collect();
+                return MockResponse::ok(serde_json::json!({ "data": { "nodes": nodes } }));
+            }
             let is_merged = q.contains("states: [MERGED]");
             let is_checks = q.contains("statusCheckRollup");
             let merged_at = is_merged.then_some("2026-10-19T10:06:00Z");
@@ -2502,18 +2886,7 @@ mod tests {
             if is_checks {
                 for (pr, sha) in [(&mut same, "sha80"), (&mut fork, "sha81"), (&mut deleted, "sha82")] {
                     pr["commits"] = serde_json::json!({
-                        "nodes": [{
-                            "commit": {
-                                "oid": sha,
-                                "statusCheckRollup": {
-                                    "contexts": {
-                                        "pageInfo": { "hasNextPage": false, "endCursor": null },
-                                        "nodes": [gql_workflow_check_run(1, "ci", "CI", "pull_request", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:05:00Z"), None, None)]
-                                    }
-                                },
-                                "checkSuites": { "nodes": [] }
-                            }
-                        }]
+                        "nodes": [{ "commit": { "oid": sha, "statusCheckRollup": { "state": "SUCCESS" } } }]
                     });
                 }
             }
@@ -2581,5 +2954,264 @@ mod tests {
         assert!(!scan2.truncated, "reaching end of pages must clear truncated");
         assert_eq!(scan2.next_cursor, None);
         assert_eq!(scan2.matches.iter().map(|m| m.pr.number).collect::<Vec<_>>(), vec![4]);
+    }
+
+    #[test]
+    fn evaluate_commit_checks_treats_app_action_required_as_failed_and_workflow_approval_as_pending() {
+        // M3 (meshery#24772, helm#32735, dapr#10411): DCO app suite ends COMPLETED + ACTION_REQUIRED
+        // with workflowRun=null and checkRuns.totalCount=1 -> must NOT count as pending, so checks-failed fires.
+        let dco_contexts = vec![
+            gql_app_check_run(10, "DCO", 1234, "dco", "COMPLETED", Some("ACTION_REQUIRED"), Some("2026-10-19T10:05:00Z")),
+            gql_workflow_check_run(11, "unit-tests", "CI", "pull_request", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:04:00Z"), None, None),
+        ];
+        let dco_suites = vec![
+            serde_json::json!({ "status": "COMPLETED", "conclusion": "ACTION_REQUIRED", "workflowRun": null, "checkRuns": { "totalCount": 1 } }),
+            serde_json::json!({ "status": "COMPLETED", "conclusion": "SUCCESS", "workflowRun": { "databaseId": 1 }, "checkRuns": { "totalCount": 1 } }),
+        ];
+        let s_dco = evaluate_commit_checks(&dco_contexts, &dco_suites);
+        assert_eq!((s_dco.total, s_dco.passed, s_dco.failed.len(), s_dco.pending), (2, 1, 1, 0));
+        assert_eq!(s_dco.failed[0].name, "DCO");
+        assert_eq!(s_dco.failed[0].conclusion, "action_required");
+
+        // A workflow suite with checkRuns.totalCount > 0 and COMPLETED + ACTION_REQUIRED also goes to failed, not pending.
+        let wf_with_runs = vec![
+            serde_json::json!({ "status": "COMPLETED", "conclusion": "ACTION_REQUIRED", "workflowRun": { "databaseId": 2 }, "checkRuns": { "totalCount": 1 } }),
+        ];
+        let s_wf_runs = evaluate_commit_checks(&dco_contexts, &wf_with_runs);
+        assert_eq!(s_wf_runs.pending, 0);
+        assert_eq!(s_wf_runs.failed.len(), 1);
+
+        // Fork PR awaiting maintainer approval: workflowRun != null AND checkRuns.totalCount == 0 AND ACTION_REQUIRED -> pending!
+        let fork_approval = vec![
+            serde_json::json!({ "status": "COMPLETED", "conclusion": "ACTION_REQUIRED", "workflowRun": { "databaseId": 3 }, "checkRuns": { "totalCount": 0 } }),
+        ];
+        let s_fork = evaluate_commit_checks(&dco_contexts[1..], &fork_approval);
+        assert_eq!(s_fork.pending, 1, "fork approval workflow with 0 check runs must count as pending");
+    }
+
+    #[test]
+    fn poll_pr_checks_batches_caps_rotates_and_shrinks_after_overload() {
+        // Serious + Small #3:
+        // - Cheap list filters drafts, forks, no-rollup, and busy PRs before any detail read.
+        // - Detail batches at most 3 PRs, caps at 4 detail points (2 batches of 3) per check, and uses checkSuites(last: 50).
+        // - Rotates across all 9 eligible candidates without starvation, reading matching rollup state first while
+        //   still judging via evaluate_commit_checks (PR #8 has FAILURE rollup but green rerun -> still matches).
+        // - On 502/504/RESOURCE_LIMITS_EXCEEDED for a batch, the poll does NOT fail, remaining batches still run,
+        //   and the next check retries the overloaded batch one PR at a time.
+        let since = "2026-10-19T10:00:00Z";
+        let detail_batches: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>> = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let batches_bg = detail_batches.clone();
+        let saw_last_50 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let last_50_bg = saw_last_50.clone();
+
+        let (addr, _) = spawn_mock_github(move |target, body| {
+            assert_eq!(target, "/graphql");
+            let q = body["query"].as_str().unwrap_or_default();
+            if q.contains("pullRequests(") {
+                assert!(!q.contains("checkSuites("), "list query must NOT fetch checkSuites or check runs");
+                let mut nodes = Vec::new();
+                // Filtered out before any detail read: draft (#101), fork (#102), no rollup (#103), skipped/busy (#104).
+                let mut draft = gql_pr_node(101, "Draft", "OPEN", true, "feat/101", "sha101", "main", &[], since, "2026-10-19T10:05:00Z", None);
+                draft["commits"] = serde_json::json!({ "nodes": [{ "commit": { "oid": "sha101", "statusCheckRollup": { "state": "SUCCESS" } } }] });
+                let mut fork = gql_pr_node(102, "Fork", "OPEN", false, "feat/102", "sha102", "main", &[], since, "2026-10-19T10:05:00Z", None);
+                fork["headRepository"] = serde_json::json!({ "nameWithOwner": "stranger/app" });
+                fork["commits"] = serde_json::json!({ "nodes": [{ "commit": { "oid": "sha102", "statusCheckRollup": { "state": "SUCCESS" } } }] });
+                let mut no_rollup = gql_pr_node(103, "No rollup", "OPEN", false, "feat/103", "sha103", "main", &[], since, "2026-10-19T10:05:00Z", None);
+                no_rollup["commits"] = serde_json::json!({ "nodes": [{ "commit": { "oid": "sha103", "statusCheckRollup": null } }] });
+                let mut busy = gql_pr_node(104, "Busy", "OPEN", false, "feat/104", "sha104", "main", &[], since, "2026-10-19T10:05:00Z", None);
+                busy["commits"] = serde_json::json!({ "nodes": [{ "commit": { "oid": "sha104", "statusCheckRollup": { "state": "SUCCESS" } } }] });
+                nodes.extend([draft, fork, no_rollup, busy]);
+
+                // 9 eligible PRs: #1..#6 have SUCCESS rollup; #7..#9 have FAILURE rollup (#8 actually passed on rerun!).
+                for n in 1u64..=9 {
+                    let mut pr = gql_pr_node(n, &format!("PR #{n}"), "OPEN", false, &format!("feat/{n}"), &format!("sha{n}"), "main", &[], since, "2026-10-19T10:05:00Z", None);
+                    let rollup_state = if n <= 6 { "SUCCESS" } else { "FAILURE" };
+                    pr["commits"] = serde_json::json!({
+                        "nodes": [{ "commit": { "oid": format!("sha{n}"), "statusCheckRollup": { "state": rollup_state } } }]
+                    });
+                    nodes.push(pr);
+                }
+                MockResponse::ok(serde_json::json!({
+                    "data": { "repository": { "pullRequests": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": nodes } } }
+                }))
+            } else if q.contains("nodes(ids:") {
+                if q.contains("checkSuites(last: 50)") {
+                    last_50_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let ids: Vec<String> = body["variables"]["ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                assert!(ids.len() <= 3, "detail batch size must be <= 3, got {}", ids.len());
+                batches_bg.lock().unwrap().push(ids.clone());
+                // PR_2 always causes a 502 (both in its initial batch and when retried alone).
+                if ids.iter().any(|id| id == "PR_2") {
+                    return MockResponse::err(502, "Bad Gateway");
+                }
+                // PR_9 causes GraphQL RESOURCE_LIMITS_EXCEEDED when batched, succeeds alone.
+                if ids.len() > 1 && ids.iter().any(|id| id == "PR_9") {
+                    return MockResponse::ok(serde_json::json!({
+                        "data": null,
+                        "errors": [{ "type": "RESOURCE_LIMITS_EXCEEDED", "message": "Resource limits exceeded" }]
+                    }));
+                }
+                let nodes: Vec<Value> = ids
+                    .iter()
+                    .map(|id| {
+                        let num: u64 = id.strip_prefix("PR_").unwrap().parse().unwrap();
+                        let sha = format!("sha{num}");
+                        let contexts = match num {
+                            // PR_7 is genuinely failed; PR_8 failed then passed on rerun; others are green!
+                            7 => vec![gql_workflow_check_run(70, "ci", "CI", "pull_request", "COMPLETED", Some("FAILURE"), Some("2026-10-19T10:05:00Z"), None, None)],
+                            8 => vec![
+                                gql_workflow_check_run(80, "ci", "CI", "pull_request", "COMPLETED", Some("FAILURE"), Some("2026-10-19T10:02:00Z"), None, None),
+                                gql_workflow_check_run(81, "ci", "CI", "pull_request", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:06:00Z"), None, None),
+                            ],
+                            _ => vec![gql_workflow_check_run(num * 10, "ci", "CI", "pull_request", "COMPLETED", Some("SUCCESS"), Some("2026-10-19T10:05:00Z"), None, None)],
+                        };
+                        serde_json::json!({
+                            "id": id,
+                            "state": "OPEN",
+                            "number": num,
+                            "headRefOid": sha,
+                            "commits": {
+                                "nodes": [{
+                                    "commit": {
+                                        "oid": sha,
+                                        "statusCheckRollup": { "contexts": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": contexts } },
+                                        "checkSuites": { "nodes": [] }
+                                    }
+                                }]
+                            }
+                        })
+                    })
+                    .collect();
+                MockResponse::ok(serde_json::json!({ "data": { "nodes": nodes } }))
+            } else {
+                MockResponse::err(500, &format!("unexpected query {q}"))
+            }
+        });
+        let _guard = TestApiGuard::set(addr);
+
+        let busy_key = pr_match_key("acme/app", 104, PrEvent::ChecksPassed, "sha104", None);
+        let skip = |k: &str| k == busy_key;
+        let query = PrQuery { repo: "acme/app", event: PrEvent::ChecksPassed, base: "", label: "", drafts: false, forks: false, since };
+        let mut state = ChecksState::default();
+
+        // Check 1: SUCCESS-rollup PRs #1..#6 prioritized first in 2 batches of 3.
+        // Batch 1 ([PR_1, PR_2, PR_3]) hits 502 -> queued for 1-by-1 retry next check, does NOT fail poll!
+        // Batch 2 ([PR_4, PR_5, PR_6]) still runs and matches!
+        let scan1 = run_async(poll_pr_checks("t", &query, &mut state, &skip, &[])).unwrap();
+        assert!(saw_last_50.load(std::sync::atomic::Ordering::SeqCst), "detail query must use checkSuites(last: 50)");
+        let nums1: Vec<u64> = scan1.matches.iter().map(|m| m.pr.number).collect();
+        assert_eq!(nums1, vec![4, 5, 6], "batch 2 must still succeed when batch 1 hits 502");
+        assert_eq!(
+            *detail_batches.lock().unwrap(),
+            vec![
+                vec!["PR_1".to_owned(), "PR_2".to_owned(), "PR_3".to_owned()],
+                vec!["PR_4".to_owned(), "PR_5".to_owned(), "PR_6".to_owned()],
+            ],
+            "check 1 must cap at 2 batches of 3 and skip filtered/busy PRs 101..104"
+        );
+
+        // Check 2: shrinks failed batch to 1-by-1 retries ([PR_1], [PR_2]->502 skipped, [PR_3]) = 3 pts,
+        // leaving 1 pt for 1 unchecked PR ([PR_7])! PR_1 and PR_3 recover cleanly!
+        detail_batches.lock().unwrap().clear();
+        let scan2 = run_async(poll_pr_checks("t", &query, &mut state, &skip, &[])).unwrap();
+        let nums2: Vec<u64> = scan2.matches.iter().map(|m| m.pr.number).collect();
+        assert_eq!(nums2, vec![1, 3], "1-by-1 retry must recover PR_1 and PR_3 while isolating bad PR_2");
+        assert_eq!(
+            *detail_batches.lock().unwrap(),
+            vec![
+                vec!["PR_1".to_owned()],
+                vec!["PR_2".to_owned()],
+                vec!["PR_3".to_owned()],
+                vec!["PR_7".to_owned()],
+            ]
+        );
+
+        // Check 3: rotates to remaining unchecked FAILURE-rollup PRs [PR_8, PR_9] (plus PR_4 to fill batch of 3 ->
+        // hits RESOURCE_LIMITS_EXCEEDED on PR_9!), then next batch checks [PR_5, PR_6, PR_1].
+        detail_batches.lock().unwrap().clear();
+        let scan3 = run_async(poll_pr_checks("t", &query, &mut state, &skip, &[])).unwrap();
+        let nums3: Vec<u64> = scan3.matches.iter().map(|m| m.pr.number).collect();
+        assert_eq!(nums3, vec![1, 5, 6]);
+        assert_eq!(
+            *detail_batches.lock().unwrap(),
+            vec![
+                vec!["PR_8".to_owned(), "PR_9".to_owned(), "PR_4".to_owned()],
+                vec!["PR_5".to_owned(), "PR_6".to_owned(), "PR_1".to_owned()],
+            ]
+        );
+
+        // Check 4: retries [PR_8], [PR_9], [PR_4] 1-by-1 -> PR_8 (FAILURE rollup but green rerun!) matches ChecksPassed!
+        detail_batches.lock().unwrap().clear();
+        let scan4 = run_async(poll_pr_checks("t", &query, &mut state, &skip, &[])).unwrap();
+        let nums4: Vec<u64> = scan4.matches.iter().map(|m| m.pr.number).collect();
+        assert!(nums4.contains(&8), "PR_8 (FAILURE rollup, green rerun) must be reached via rotation and judged green: {nums4:?}");
+        assert!(nums4.contains(&9), "PR_9 must succeed when shrunk to a 1-PR retry: {nums4:?}");
+        // Verify none of the filtered-out PRs (101..104) ever entered a detail call.
+        for batch in detail_batches.lock().unwrap().iter() {
+            for id in batch {
+                assert!(!matches!(id.as_str(), "PR_101" | "PR_102" | "PR_103" | "PR_104"));
+            }
+        }
+    }
+
+    #[test]
+    fn poll_prs_reviews_accepts_human_maintainers_who_can_push_and_rejects_bots() {
+        // M4: Maintainers with private org membership have authorAssociation=CONTRIBUTOR + authorCanPushToRepository=true.
+        // Human users who can push count; bots with push access stay out unless already allowed by association.
+        let since = "2026-10-19T10:00:00Z";
+        let (addr, _) = spawn_mock_github(|target, body| {
+            if target == "/graphql" {
+                let mut pr = gql_pr_node(60, "Maintainer review", "OPEN", false, "feat/60", "sha60", "main", &[], "2026-10-18T10:00:00Z", "2026-10-19T10:10:00Z", None);
+                pr["reviews"] = serde_json::json!({
+                    "nodes": [
+                        // Private-membership human maintainer: CONTRIBUTOR + authorCanPushToRepository=true -> ACCEPTED
+                        { "databaseId": 1, "state": "CHANGES_REQUESTED", "authorAssociation": "CONTRIBUTOR", "authorCanPushToRepository": true, "author": { "__typename": "User", "login": "private-maint" }, "body": "Fix race", "url": "https://github.com/acme/app/pull/60#r1", "submittedAt": "2026-10-19T10:05:00Z" },
+                        // Bot with push access and NONE/CONTRIBUTOR association -> REJECTED
+                        { "databaseId": 2, "state": "CHANGES_REQUESTED", "authorAssociation": "CONTRIBUTOR", "authorCanPushToRepository": true, "author": { "__typename": "Bot", "login": "coderabbitai" }, "body": "Nit", "url": "https://github.com/acme/app/pull/60#r2", "submittedAt": "2026-10-19T10:06:00Z" },
+                        { "databaseId": 3, "state": "APPROVED", "authorAssociation": "NONE", "authorCanPushToRepository": true, "author": { "__typename": "User", "login": "auto-review[bot]" }, "body": "LGTM", "url": "https://github.com/acme/app/pull/60#r3", "submittedAt": "2026-10-19T10:06:30Z" },
+                        // Bot that was already let in by association (COLLABORATOR) -> STILL ACCEPTED
+                        { "databaseId": 4, "state": "APPROVED", "authorAssociation": "COLLABORATOR", "authorCanPushToRepository": true, "author": { "__typename": "Bot", "login": "trusted-bot" }, "body": "OK", "url": "https://github.com/acme/app/pull/60#r4", "submittedAt": "2026-10-19T10:07:00Z" },
+                        // Outside human contributor who CANNOT push -> REJECTED
+                        { "databaseId": 5, "state": "CHANGES_REQUESTED", "authorAssociation": "CONTRIBUTOR", "authorCanPushToRepository": false, "author": { "__typename": "User", "login": "outsider" }, "body": "Nope", "url": "https://github.com/acme/app/pull/60#r5", "submittedAt": "2026-10-19T10:08:00Z" },
+                        // Enterprise human user who can push -> ACCEPTED
+                        { "databaseId": 6, "state": "APPROVED", "authorAssociation": "NONE", "authorCanPushToRepository": true, "author": { "__typename": "EnterpriseUserAccount", "login": "ent-maint" }, "body": "Ship", "url": "https://github.com/acme/app/pull/60#r6", "submittedAt": "2026-10-19T10:09:00Z" },
+                    ]
+                });
+                let q = body["query"].as_str().unwrap_or_default();
+                assert!(q.contains("authorCanPushToRepository"), "review query must fetch authorCanPushToRepository");
+                MockResponse::ok(serde_json::json!({
+                    "data": { "repository": { "pullRequests": { "pageInfo": { "hasNextPage": false, "endCursor": null }, "nodes": [pr] } } }
+                }))
+            } else if target.starts_with("/repos/acme/app/pulls/60/reviews/") {
+                MockResponse::ok(serde_json::json!([]))
+            } else {
+                MockResponse::err(500, &format!("unexpected {target}"))
+            }
+        });
+        let _guard = TestApiGuard::set(addr);
+
+        let q_changes = PrQuery { repo: "acme/app", event: PrEvent::ChangesRequested, base: "", label: "", drafts: false, forks: false, since };
+        let changes: Vec<u64> = run_async(poll_prs("t", &q_changes, None, &|_| false, &[]))
+            .unwrap()
+            .matches
+            .into_iter()
+            .map(|m| m.review.unwrap().id)
+            .collect();
+        assert_eq!(changes, vec![1], "human maintainer who can push (#1) accepted; bots (#2) and non-push outsider (#5) rejected");
+
+        let q_approved = PrQuery { repo: "acme/app", event: PrEvent::Approved, base: "", label: "", drafts: false, forks: false, since };
+        let approved: Vec<u64> = run_async(poll_prs("t", &q_approved, None, &|_| false, &[]))
+            .unwrap()
+            .matches
+            .into_iter()
+            .map(|m| m.review.unwrap().id)
+            .collect();
+        assert_eq!(approved, vec![4, 6], "COLLABORATOR bot (#4) and enterprise human with push (#6) accepted; [bot] (#3) rejected");
     }
 }
