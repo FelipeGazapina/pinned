@@ -533,7 +533,8 @@ function upstashCardHtml() {
   const body = !account
     ? `<p class="hint">Sign in to pinned to run sessions in Upstash Boxes.</p>`
     : connected && !agentAsking("connect_upstash")
-      ? `<p class="connected">Box key <b>${esc(connected.key_hint)}</b> · Claude token <b>${esc(connected.claude_hint)}</b></p>
+      ? `<p class="connected">Box key <b>${esc(connected.key_hint)}</b>${connected.claude_hint ? ` · Claude token <b>${esc(connected.claude_hint)}</b>` : ""}</p>
+         ${connected.claude_hint || Object.keys(settings.box_claude_tokens || {}).length ? "" : `<p class="hint box-no-token">No box can open yet: pick the Claude account your boxes sign in with, below.</p>`}
          ${boxLoginsHtml()}
          ${boxTokensHtml()}
          ${boxPermissionsHtml()}
@@ -542,10 +543,9 @@ function upstashCardHtml() {
       : `${agentAskingHtml("connect_upstash")}<ol class="steps">
            <li>Create a Box API key in the Box tab of the Upstash console.
              <button class="secondary" data-action="open-upstash-console">Open Upstash ↗</button>
-             <div class="row"><input id="upstash-key" type="password" placeholder="box_…" autocomplete="off"></div></li>
-           <li>Run <code>claude setup-token</code> in a terminal and paste the token it prints. Boxes then run Claude on your subscription.
-             <div class="row"><input id="claude-token" type="password" placeholder="sk-ant-oat01-…" autocomplete="off">
+             <div class="row"><input id="upstash-key" type="password" placeholder="box_…" autocomplete="off">
              <button class="primary" data-action="connect-upstash">Connect</button></div></li>
+           <li>Once connected, pick the Claude account your boxes sign in with.</li>
          </ol>
          <p class="error" id="upstash-error"></p>`;
   return `<div class="card">
@@ -604,14 +604,14 @@ function boxLoginsHtml() {
 }
 
 /** The Claude token each pinned account signs a box in with: the one its project runs on, or the
- * one `delegate_task` names. The token Connect took is the claude account's. */
+ * one `delegate_task` names. The connection's own token, when it has one, is the claude account's. */
 function boxTokensHtml() {
   const kept = Object.entries(settings.box_claude_tokens || {});
   const asked = agentAsking("set_box_claude_token")?.args.name;
   const rows = kept.map(([name, hint]) => `<div class="row box-token"><span><b>${esc(name)}</b> · token <b>${esc(hint)}</b></span>
       <button class="secondary" data-action="remove-box-token" data-name="${esc(name)}">Remove</button></div>`).join("");
   return `<div class="box-tokens">
-      <p class="hint">Claude token per account. Every box signs in with the token of the account its project runs on, or of the one <code>delegate_task</code> names. The token above is the claude account's. A box whose account has no token here doesn't open.</p>
+      <p class="hint">Claude token per account. Every box signs in with the token of the account its project runs on, or of the one <code>delegate_task</code> names.${settings.upstash?.claude_hint ? " The token above is the claude account's." : ""} A box whose account has no token here doesn't open. To add one by hand, run <code>claude setup-token</code> where that account is signed in and paste the token it prints.</p>
       ${rows}
       ${agentAskingHtml("set_box_claude_token")}
       <div class="row"><input id="box-token-name" type="text" placeholder="Account, as work" autocomplete="off" spellcheck="false"${asked == null ? "" : ` value="${esc(asked)}" readonly`}>
@@ -2970,10 +2970,12 @@ const actions = {
   "open-upstash-console": () => (TAURI ? invoke("open_url", { url: UPSTASH_CONSOLE }) : window.open(UPSTASH_CONSOLE, "_blank", "noopener")),
   async "connect-upstash"() {
     const key = document.getElementById("upstash-key").value;
-    const claude_token = document.getElementById("claude-token").value;
-    if (!key.trim() || !claude_token.trim()) return;
+    if (!key.trim()) {
+      document.getElementById("upstash-error").textContent = "Paste the Box API key first.";
+      return;
+    }
     try {
-      settings.upstash = await connectorCall("connect_upstash", { key, claude_token });
+      settings.upstash = await connectorCall("connect_upstash", { key });
       showPage("integrations");
     } catch (e) {
       document.getElementById("upstash-error").textContent = e;
@@ -3039,6 +3041,7 @@ const actions = {
       return;
     }
     settings.upstash = null;
+    settings.box_claude_tokens = {};
     showPage("integrations");
   },
   "open-github-tokens": () => (TAURI ? invoke("open_github_tokens") : window.open(GITHUB_TOKENS, "_blank", "noopener")),
@@ -3553,7 +3556,7 @@ settingsPage.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && e.target.id === "vercel-key") runAction("connect-vercel");
   if (e.key === "Enter" && e.target.id === "posthog-key") runAction("connect-posthog");
   if (e.key === "Enter" && e.target.id === "elevenlabs-key") runAction("connect-elevenlabs");
-  if (e.key === "Enter" && e.target.id === "claude-token") runAction("connect-upstash");
+  if (e.key === "Enter" && e.target.id === "upstash-key") runAction("connect-upstash");
   if (e.key === "Enter" && e.target.id === "box-token") runAction("add-box-token");
   if (e.key === "Enter" && e.target.id === "convex-key") runAction("connect-convex");
   if (e.key === "Enter" && e.target.id === "bunny-key") runAction("connect-bunny");

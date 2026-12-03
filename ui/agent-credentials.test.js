@@ -158,6 +158,20 @@ test("the Linear key typed in that form approves the request with it, and the ap
   assert.deepEqual(waitingIds(context), []);
 });
 
+test("an agent's connect_upstash asks the user for the Box key alone, and that key approves it", async () => {
+  const { context, calls, dom, state, actions } = app({ answer: async () => ({ decision: "approved", outcome: "done", result: { key_hint: "…yped", claude_hint: "" } }) });
+  context.onAgentConfirmations([{ ...asked, action: "connect_upstash", args: {} }]);
+  await click(context, "approve", "c-5");
+  assert.deepEqual(calls, []);
+  assert.match(dom["settings-page"].innerHTML, /Entering the key here approves it\.[\s\S]*<input id="upstash-key"/);
+  assert.equal(dom["upstash-key"].focused, true);
+  dom["upstash-key"].value = "box_typed";
+  await actions["connect-upstash"]();
+  assert.deepEqual(here(calls), [{ cmd: "decide_confirmation", id: "c-5", approve: true, entered: { key: "box_typed" } }]);
+  assert.deepEqual(here(state("settings.upstash")), { key_hint: "…yped", claude_hint: "" });
+  assert.deepEqual(waitingIds(context), []);
+});
+
 test("a key the service refuses shows in the form's error line, the request keeps waiting, and another key tries again", async () => {
   const answers = [Promise.reject("Linear refused the key"), Promise.resolve({ decision: "approved", outcome: "done", result: linearAccount })];
   answers[0].catch(() => {});

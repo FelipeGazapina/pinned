@@ -187,3 +187,30 @@ test("Use for boxes needs the password on a locked app, then keeps the token the
   assert.deepEqual(here(context.__settings.box_claude_tokens), { bloom: "…oken" }, "the app gets the hint, never the token");
   assert.match(context.__card(), /data-account="bloom" data-machine="mini-id">Renew</);
 });
+
+test("connecting with the Box key alone shows at once the Claude accounts to use for boxes", async () => {
+  const fields = new Map();
+  const byId = (id) => {
+    if (!fields.has(id)) fields.set(id, { ...element(), value: "" });
+    return fields.get(id);
+  };
+  const { context, calls } = app({ connect_upstash: { key_hint: "…a1b2", claude_hint: "" } }, {
+    ...twoMachines(),
+    document: { body: { dataset: {} }, getElementById: byId, querySelector: () => element(), querySelectorAll: () => [] },
+    icon: () => "",
+    agentConsentHtml: () => "",
+    convexCardHtml: () => "",
+    bunnyCardHtml: () => "",
+    externalAgentsCardHtml: () => "",
+    loadExternalAgents() {},
+    loadConvexProjects() {},
+  });
+  byId("upstash-key").value = "box_typed";
+  await context.__actions["connect-upstash"]();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(here(calls.at(-1)), { cmd: "connect_upstash", key: "box_typed" });
+  assert.match(byId("settings-page").innerHTML, /No box can open yet/, "the page was drawn again, connected");
+  const rows = byId("box-logins").innerHTML;
+  assert.match(rows, /data-action="use-for-boxes" data-account="claude" data-machine="mac-id">Use for boxes</);
+  assert.match(rows, /data-action="use-for-boxes" data-account="bloom" data-machine="mini-id">Use for boxes</);
+});
