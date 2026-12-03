@@ -11,12 +11,12 @@ use pinned_core::account::Credentials;
 use pinned_core::accounts::{self, Provider};
 use pinned_core::agent::{session_env, Subject, CAPTAIN_CONNECTOR, DELEGATE_CONNECTOR, INTERACTIVE_CONNECTOR};
 use pinned_core::connectors::{unix_millis, BoxAccess, BoxEndRelease, BoxPermission, BoxSize, BoxStep, Connectors, FixedClaim, Placement, Run};
-use pinned_core::delegate::{BoxTarget, Delegator, DelegatorKind, Origin, RemoteEnd, Request, RunTarget, TaskOutcome, TaskRecord, TaskUsage};
+use pinned_core::delegate::{driver_provider, BoxTarget, Delegator, DelegatorKind, Origin, RemoteEnd, Request, RunTarget, TaskOutcome, TaskRecord, TaskUsage};
 use pinned_core::surface::ActorRole;
 use pinned_core::global_orchestrator::BusyPolicy;
 use serde::{Deserialize, Serialize};
 use pinned_core::upstash::{self, BoxId, BoxUsage, Exec, Listed, NewBox, PinnedBox, PinnedCount, StuckBox};
-use pinned_core::wire::{BoxStatus, Call, ProjectView, RunSpec, TabView, box_usd_per_hour};
+use pinned_core::wire::{BoxStatus, Call, MachineView, ProjectView, RunSpec, TabView, box_usd_per_hour};
 use pinned_core::github;
 use pinned_core::machine;
 use pinned_core::taste::{BoxSizeChoice, TasteScope, Tastes};
@@ -973,16 +973,54 @@ const PROJECTS_WAIT: Duration = Duration::from_secs(10);
 /// Where to add the Claude token a box needs.
 const ADD_TOKEN: &str = "add it in Settings › Integrations › Upstash Box › Claude token per account";
 
-/// Refuses `account` when no Claude token is kept for it, before any box is reserved or billed. A
-/// box never signs in as another account instead.
-fn token_kept(connectors: &Connectors, account: &str, project: Option<&str>) -> Result<(), String> {
-    if connectors.box_claude_token(account).is_some() {
+/// Whether `account` may sign a box in, given what the machines report of it. Runs before any box
+/// is reserved or billed: a provider that can't run in a box refuses first, then a missing Claude
+/// token. A box never signs in as another account instead.
+fn may_sign_in(machines: &[MachineView], account: &str, token_kept: bool, project: Option<&str>) -> Result<(), String> {
+    if let Some(reason) = provider_refusal(machines, account) {
+        return Err(reason);
+    }
+    if token_kept {
         return Ok(());
     }
     Err(match project {
         Some(project) => format!("No Claude token is kept for {account}, the account {project} runs on: {ADD_TOKEN}."),
         None => format!("No Claude token is kept for {account}: {ADD_TOKEN}."),
     })
+}
+
+/// The reason a box can't run `account`'s provider, when it can't. A built-in id names its provider
+/// even with no machine online; any other id is refused only when every machine that reports it
+/// runs a provider that can't run in a box.
+fn provider_refusal(machines: &[MachineView], account: &str) -> Option<String> {
+    if let Some(built_in) = Provider::ALL.iter().find(|p| p.spec().builtin == account) {
+        return built_in.box_refusal();
+    }
+    let reported: Vec<Option<Provider>> = machines
+        .iter()
+        .filter_map(|m| m.state.as_ref())
+        .flat_map(|state| &state.accounts)
+        .filter(|a| a.id == account)
+        .map(|a| driver_provider(&a.driver_kind).ok())
+        .collect();
+    // An unknown kind is no refusal, so one such machine lets the token decide.
+    let reasons = reported.iter().map(|p| p.and_then(Provider::box_refusal)).collect::<Option<Vec<String>>>()?;
+    reasons.into_iter().next()
+}
+
+/// `may_sign_in` for `signs_in`, with the hub's machines for `account` read here.
+async fn check_sign_in(hub: &Hub, account: &Account, connectors: &Connectors, signs_in: &str, project: Option<&str>) -> Result<(), String> {
+    let machines = hub.machines(account).await?;
+    may_sign_in(&machines, signs_in, connectors.box_claude_token(signs_in).is_some(), project)
+}
+
+/// Why a box can't run the provider `kind` names: the same reason as `box_refusal`, or an error for a
+/// kind no provider has.
+fn driver_refusal(kind: &str) -> Result<(), String> {
+    match driver_provider(kind)?.box_refusal() {
+        Some(reason) => Err(reason),
+        None => Ok(()),
+    }
 }
 
 /// A project's short name: its repository's, else its folder's.
@@ -1381,7 +1419,7 @@ impl Boxes {
             Some(named) => named.to_owned(),
             None => project_account(hub, account, folder, run.repo.as_deref()).await?,
         };
-        token_kept(&connectors, &signs_in, Some(&project_name(folder, run.repo.as_deref())))?;
+        check_sign_in(hub, account, &connectors, &signs_in, Some(&project_name(folder, run.repo.as_deref()))).await?;
         run.account = Some(signs_in);
         match permission {
             // The owner's own Run now click is the yes: an agent's never opens a box.
@@ -1434,7 +1472,7 @@ impl Boxes {
             Some(tab) => tab.account,
             None => project_account(hub, account, None, Some(&repo)).await?,
         };
-        token_kept(&connectors, &signs_in, Some(&project_name(None, Some(&repo))))?;
+        check_sign_in(hub, account, &connectors, &signs_in, Some(&project_name(None, Some(&repo)))).await?;
         self.within_cap(&hub.db.boxes(account.id).await?)?;
         let name = machine::repo_name(&repo).unwrap_or("repo").to_owned();
         let id = new_row_id();
@@ -1490,13 +1528,13 @@ impl Boxes {
         self.agents_have_room(hub, account).await?;
         let asked = Subject::LinearIssue { issue: format!("workers of {} {}", origin.machine_name, origin.tab) };
         allowed(&connectors, connectors.box_access().worker, "Workers", DELEGATE_CONNECTOR, &asked).await?;
-        if request.target.driver_kind.as_deref().is_some_and(|kind| kind != "claude") {
-            return Err("a box runs Claude Code only: leave driverKind out".into());
+        if let Some(kind) = request.target.driver_kind.as_deref() {
+            driver_refusal(kind)?;
         }
         let repo = boxed.repo.or(repo).as_deref().and_then(origin_repo).ok_or("a box clones a GitHub repository, and this thread's origin is none: pass target.box.repo as owner/repo")?;
         let claude = match request.target.account.take().filter(|name| !name.is_empty()) {
             Some(named) => {
-                token_kept(&connectors, &named, None)?;
+                check_sign_in(hub, account, &connectors, &named, None).await?;
                 named
             }
             None => {
@@ -1504,7 +1542,7 @@ impl Boxes {
                     Some(tab) => tab.account,
                     None => project_account(hub, account, None, Some(&repo)).await?,
                 };
-                token_kept(&connectors, &signs_in, Some(&project_name(None, Some(&repo))))?;
+                check_sign_in(hub, account, &connectors, &signs_in, Some(&project_name(None, Some(&repo)))).await?;
                 signs_in
             }
         };
@@ -1544,7 +1582,7 @@ impl Boxes {
             };
         }
         let signs_in = project_account(hub, account, None, Some(&repo)).await?;
-        token_kept(&connectors, &signs_in, Some(&project_name(None, Some(&repo))))?;
+        check_sign_in(hub, account, &connectors, &signs_in, Some(&project_name(None, Some(&repo)))).await?;
         self.within_cap(&hub.db.boxes(account.id).await?)?;
         let name = machine::repo_name(&repo).unwrap_or("repo").to_owned();
         let budget_usd = box_budget(hub, account, Some(&repo), None).await?;
@@ -3118,6 +3156,64 @@ mod tests {
         // A workflow run reserves no row either: the kind is fresh, so the hub creates its box and stores none.
         assert!(matches!(connectors.claim_fixed_row("proposed"), Ok(FixedClaim::Create)));
         assert_eq!(connectors.box_access().workflow, BoxPermission::Fresh);
+    }
+
+    const ANTIGRAVITY_REFUSAL: &str = "Antigravity can't run in an Upstash Box yet: a box signs in with a Claude token, and pinned has no login for Antigravity there. Run it on one of your machines, or pick a Claude Code account.";
+    const CODEX_REFUSAL: &str = "Codex can't run in an Upstash Box yet: a box signs in with a Claude token, and pinned has no login for Codex there. Run it on one of your machines, or pick a Claude Code account.";
+    const WORK_MISSING_TOKEN: &str = "No Claude token is kept for work: add it in Settings › Integrations › Upstash Box › Claude token per account.";
+
+    /// A machine as the hub lists it. `accounts` is what it last reported, as `(id, driver_kind)`; an offline machine reports nothing.
+    fn machine(online: bool, accounts: &[(&str, &str)]) -> MachineView {
+        let state = serde_json::json!({ "accounts": accounts.iter().map(|(id, kind)| serde_json::json!({ "id": id, "driver_kind": kind, "can_run_child_task": true })).collect::<Vec<_>>() });
+        serde_json::from_value(serde_json::json!({ "id": Uuid::new_v4().to_string(), "name": "mac", "os": "macos", "online": online, "last_seen": 0, "state": online.then_some(state) })).unwrap()
+    }
+
+    #[test]
+    fn an_antigravity_account_an_online_machine_reports_is_refused_with_its_reason_even_with_a_token_kept() {
+        let machines = [machine(true, &[("work", "antigravity")])];
+        assert_eq!(may_sign_in(&machines, "work", true, Some("site")), Err(ANTIGRAVITY_REFUSAL.into()));
+        assert_eq!(may_sign_in(&machines, "work", false, None), Err(ANTIGRAVITY_REFUSAL.into()));
+    }
+
+    #[test]
+    fn the_built_in_antigravity_id_is_refused_with_no_machine_online() {
+        assert_eq!(may_sign_in(&[], "antigravity", false, None), Err(ANTIGRAVITY_REFUSAL.into()));
+        assert_eq!(may_sign_in(&[machine(false, &[])], "antigravity", false, Some("site")), Err(ANTIGRAVITY_REFUSAL.into()));
+    }
+
+    #[test]
+    fn a_claude_account_with_a_token_opens_and_one_without_gets_todays_message() {
+        let machines = [machine(true, &[("work", "claude")])];
+        assert_eq!(may_sign_in(&machines, "work", true, Some("site")), Ok(()));
+        assert_eq!(may_sign_in(&[], "claude", true, None), Ok(()));
+        assert_eq!(
+            may_sign_in(&machines, "work", false, Some("site")),
+            Err("No Claude token is kept for work, the account site runs on: add it in Settings › Integrations › Upstash Box › Claude token per account.".into())
+        );
+        assert_eq!(may_sign_in(&machines, "work", false, None), Err(WORK_MISSING_TOKEN.into()));
+    }
+
+    #[test]
+    fn an_account_claude_on_one_machine_and_antigravity_on_another_is_not_refused_by_the_provider_rule() {
+        let machines = [machine(true, &[("work", "claude")]), machine(true, &[("work", "antigravity")])];
+        assert_eq!(may_sign_in(&machines, "work", false, None), Err(WORK_MISSING_TOKEN.into()), "a machine can run it, so only the token is asked");
+        assert_eq!(may_sign_in(&machines, "work", true, None), Ok(()));
+    }
+
+    #[test]
+    fn an_account_no_machine_reports_falls_through_to_the_token_check() {
+        assert_eq!(may_sign_in(&[], "work", false, None), Err(WORK_MISSING_TOKEN.into()));
+        assert_eq!(may_sign_in(&[machine(false, &[("work", "antigravity")])], "work", false, None), Err(WORK_MISSING_TOKEN.into()), "an offline machine's last report is not kept");
+        assert_eq!(may_sign_in(&[machine(true, &[("work", "gemini")])], "work", false, None), Err(WORK_MISSING_TOKEN.into()), "a kind no provider is named by is no refusal");
+        assert_eq!(may_sign_in(&[machine(true, &[("other", "antigravity")])], "work", true, None), Ok(()));
+    }
+
+    #[test]
+    fn a_driver_kind_gets_its_providers_box_refusal_and_an_unknown_one_is_an_error() {
+        assert_eq!(driver_refusal("antigravity"), Err(ANTIGRAVITY_REFUSAL.into()));
+        assert_eq!(driver_refusal("codex"), Err(CODEX_REFUSAL.into()));
+        assert_eq!(driver_refusal("claude"), Ok(()));
+        assert_eq!(driver_refusal("gemini"), Err("driverKind must be claude, codex, cursor or antigravity, not \"gemini\"".into()));
     }
 
     #[test]

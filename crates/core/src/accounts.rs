@@ -127,6 +127,17 @@ impl Provider {
             Provider::Antigravity => &ANTIGRAVITY,
         }
     }
+
+    /// Why an Upstash Box can't run this provider, or None when it can. The one place that knows.
+    pub fn box_refusal(self) -> Option<String> {
+        let name = self.spec().name;
+        match self {
+            Provider::Claude => None,
+            Provider::Codex | Provider::Cursor | Provider::Antigravity => Some(format!(
+                "{name} can't run in an Upstash Box yet: a box signs in with a Claude token, and pinned has no login for {name} there. Run it on one of your machines, or pick a Claude Code account."
+            )),
+        }
+    }
 }
 
 /// How pinned runs a provider's CLI: a program, and the arguments before the CLI's own.
@@ -869,5 +880,22 @@ echo "✓ Logged in as ana@acme.dev""#);
         assert!(!accounts.home(&go).join("opencode-go.key").exists());
         assert!(accounts.home(&go).is_dir(), "removing a Go account still leaves its home");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_box_runs_only_claude_and_says_why_it_cannot_run_the_others() {
+        assert_eq!(Provider::Claude.box_refusal(), None);
+        assert_eq!(
+            Provider::Antigravity.box_refusal().as_deref(),
+            Some("Antigravity can't run in an Upstash Box yet: a box signs in with a Claude token, and pinned has no login for Antigravity there. Run it on one of your machines, or pick a Claude Code account.")
+        );
+        assert_eq!(
+            Provider::Codex.box_refusal().as_deref(),
+            Some("Codex can't run in an Upstash Box yet: a box signs in with a Claude token, and pinned has no login for Codex there. Run it on one of your machines, or pick a Claude Code account.")
+        );
+        assert_eq!(
+            Provider::Cursor.box_refusal().as_deref(),
+            Some("Cursor can't run in an Upstash Box yet: a box signs in with a Claude token, and pinned has no login for Cursor there. Run it on one of your machines, or pick a Claude Code account.")
+        );
     }
 }

@@ -704,6 +704,11 @@ mod tests {
     }
 
     #[test]
+    fn the_catalog_tells_an_agent_why_a_box_cannot_run_antigravity() {
+        assert!(antigravity_constraints().contains(&"Antigravity can't run in an Upstash Box yet: a box signs in with a Claude token, and pinned has no login for Antigravity there. Run it on one of your machines, or pick a Claude Code account.".to_string()));
+    }
+
+    #[test]
     fn a_prompt_only_launch_keeps_its_prompt_last() {
         // `hand_to` on a tab with no session launches with the prompt alone.
         let mut args = owned(&["look at the repo"]);

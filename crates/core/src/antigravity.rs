@@ -40,6 +40,7 @@ use trust::Trust;
 pub const SUBCOMMAND: &str = "antigravity";
 pub const LOGIN: &str = "--login";
 pub const STATUS: &str = "--status";
+const INSTALL: &str = "--install";
 
 /// The commands a session runs itself, as the composer's `/` menu lists them.
 pub const COMMANDS: &[(&str, &str)] = &[
@@ -56,7 +57,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
 /// Runs `args`, the path of `agy` and then the flags, and returns the exit code.
 pub fn main(args: &[String]) -> i32 {
     let Some((agy, rest)) = args.split_first() else {
-        eprintln!("usage: pinned {SUBCOMMAND} <path to agy> [{LOGIN} | {STATUS} | Claude Code's flags]");
+        eprintln!("usage: pinned {SUBCOMMAND} <path to agy> [{LOGIN} | {STATUS} | {INSTALL} | Claude Code's flags]");
         return 2;
     };
     let (agy, profile) = (Path::new(agy), Profile::of_env());
@@ -72,6 +73,13 @@ pub fn main(args: &[String]) -> i32 {
         Some(STATUS) => {
             println!("{}", json!({ "loggedIn": profile.signed_in(agy) }));
             Ok(0)
+        }
+        Some(INSTALL) => {
+            if agy.is_file() {
+                Ok(0)
+            } else {
+                install::newest(agy).map(|()| 0)
+            }
         }
         _ => std::env::current_dir().map_err(|e| e.to_string()).and_then(|here| converse(profile, agy, &flags, here)),
     };
@@ -172,6 +180,15 @@ fn read_keys(events: Sender<Event>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_keeps_an_agy_that_is_there_and_downloads_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let agy = dir.path().join("agy");
+        std::fs::write(&agy, "kept").unwrap();
+        assert_eq!(main(&[agy.display().to_string(), INSTALL.to_owned()]), 0);
+        assert_eq!(std::fs::read(&agy).unwrap(), b"kept");
+    }
 
     #[test]
     fn a_headless_run_starts_nothing_where_the_project_would_run_things_first() {
