@@ -2163,6 +2163,9 @@ document.getElementById("new-thread").onclick = (e) => newThread(e.shiftKey);
 document.getElementById("add-project").onclick = () => addProject();
 
 const closedEntry = (tab) => ({ machine: tab.machine, cwd: tab.view.cwd, session: threadOf(tab).session, title: sideMarks.titles[threadKey(tab)], pinned: isPinned(tab) });
+/** The Settings › Archive entry of the tab's conversation, which keeps it to bring back. Its session is
+ * the machine's, which the thread may not have read yet. */
+const archiveEntry = (tab) => ({ ...closedEntry(tab), session: tab.view.session ?? threadOf(tab).session, name: threadTitle(tab), project: projectName(tab), at: nowS(), created: unixOf(threadOf(tab).items[0]?.at) || undefined });
 /** Called as a tab closes, so ⌘⇧T can bring its conversation back, unless it was archived or deleted. */
 function rememberClosed(tab) {
   if (!tab.forget) pushClosed({ thread: closedEntry(tab) });
@@ -2212,7 +2215,7 @@ function forget(tab) {
 async function archiveThread(tab) {
   if (turnLive(tab)) return;
   if (sideSettings.confirmArchive && !(await confirmAction(`Archive thread "${esc(threadTitle(tab))}"?`, "Settings › Archive keeps it to bring back.", "Archive"))) return;
-  archived.push({ ...closedEntry(tab), name: threadTitle(tab), project: projectName(tab), at: nowS(), created: unixOf(threadOf(tab).items[0]?.at) || undefined });
+  archived.push(archiveEntry(tab));
   saveArchived();
   forget(tab);
 }

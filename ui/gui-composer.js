@@ -1652,9 +1652,10 @@ function modelMenuOn(lines) {
 /** A model T3 Code lists is picked from claude's /model menu with "s", for this session alone,
  * since Enter there saves it as every session's default. The machine sets a model no such menu
  * names, or one from another account. */
-function pickModel(tab, model, account) {
+async function pickModel(tab, model, account) {
   if (!model || !account) return;
   composerMenu.hidden = true;
+  if (pickBlocked(tab, account)) return;
   const same = account.id === tab.view.account;
   if (same && modelOf(tab) === model) return;
   const done = (ok) => {
@@ -1662,12 +1663,40 @@ function pickModel(tab, model, account) {
     threadOf(tab).picked = account.auth === "opencode-go" ? model.name : model.name.replace(/^Claude /, "");
     if (tab === active) renderComposer(tab);
   };
+  const leaving = startsOver(tab, account);
+  if (leaving) {
+    const from = accountOf(tab.machine, tab.view.account)?.provider_name ?? "Claude Code";
+    const captain = tab.view.role === "orchestrator" ? " The Captain keeps its role, its plan and its workers." : "";
+    const ok = await confirmAction(
+      `Start a new conversation on ${esc(account.provider_name)}?`,
+      `${esc(from)} and ${esc(account.provider_name)} can't continue each other's conversations. This thread starts a new one with ${esc(model.name)}, and the current conversation moves to Settings › Archive.${captain}`,
+      "Start new conversation",
+    );
+    if (!ok) return focusInput();
+  }
   if (!same || !model.menu) {
     refit(tab);
-    return whenIdle(tab, () =>
-      callOn(tab.machine, { cmd: "set_model", tab: tab.view.id, model: model.slug, cols: tab.term.cols, rows: tab.term.rows, account: account.id })
+    // The conversation and account confirmed above, which a turn that runs meanwhile may change.
+    const confirmed = { session: tab.view.session, account: tab.view.account };
+    return whenIdle(tab, async () => {
+      if (leaving && (tab.view.session !== confirmed.session || tab.view.account !== confirmed.account))
+        return showComposerNote(`The thread changed before ${model.name} was set. Pick the model again.`, true);
+      // Built from the conversation being left, before the machine starts the new one.
+      const entry = leaving ? archiveEntry(tab) : null;
+      return callOn(tab.machine, { cmd: "set_model", tab: tab.view.id, model: model.slug, cols: tab.term.cols, rows: tab.term.rows, account: account.id, ...(leaving && { new_conversation: true }) })
+        .then(() => {
+          if (!entry) return;
+          archived.push(entry);
+          saveArchived();
+          // fetchThread keeps the old items when a read holds no session, and the new conversation has none yet.
+          Object.assign(threadOf(tab), { session: null, items: [], next: 0, history: null, todos: null, branch: null, context: null, loaded: false });
+        })
         .then(() => refreshTabs(tab.machine))
-        .then(() => done(true), (e) => showComposerNote(String(e), true)));
+        .then(() => {
+          done(true);
+          if (leaving) fetchThread(tab);
+        }, (e) => showComposerNote(String(e), true));
+    });
   }
   whenIdle(tab, async () =>
     done(await throughMenu(tab, "/model", modelMenuOn, async (menu) => {
