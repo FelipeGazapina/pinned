@@ -108,7 +108,7 @@ fn ready_to_dev(id: &str, since: DateTime<Utc>) -> Connector {
 /// A store that keeps claims as a hub's `trigger_fires` does, by workflow and key with the
 /// claimer, and can be told to fail claims, store a failed one, wait, or fail saves.
 #[derive(Clone, Default)]
-struct Claims {
+pub(super) struct Claims {
     inner: MemStorage,
     rows: Arc<Mutex<BTreeMap<(String, String), String>>>,
     /// One entry per coming claim: true fails it. Claims after the script succeed.
@@ -118,7 +118,7 @@ struct Claims {
     wait: Arc<Mutex<Duration>>,
     calls: Arc<Mutex<Vec<String>>>,
     released: Arc<Mutex<Vec<String>>>,
-    fail_save: Arc<AtomicBool>,
+    pub(super) fail_save: Arc<AtomicBool>,
     /// The connectors whose store a fires call must find unlocked, once a test names them.
     watched: Arc<std::sync::OnceLock<std::sync::Weak<Connectors>>>,
     /// The fires calls made while the watched store was locked.
@@ -261,7 +261,7 @@ impl Storage for Claims {
 
 /// The account's connectors with `workflows` and the Linear key `key` (each test its own, as the
 /// viewer id is kept per key).
-fn on(claims: &Claims, workflows: Vec<Connector>, key: &str) -> Connectors {
+pub(super) fn on(claims: &Claims, workflows: Vec<Connector>, key: &str) -> Connectors {
     claims.inner.save(&serde_json::to_vec(&Store { connectors: workflows, ..Store::default() }).unwrap()).unwrap();
     claims.inner.write_key(LINEAR_KEY, key).unwrap();
     Connectors::new(claims.clone(), "/bin/pinned".into())
@@ -285,7 +285,7 @@ fn check(connectors: &Connectors) -> (Vec<Run>, Option<String>) {
     check_answering(connectors, Ok(()))
 }
 
-fn since_of(connectors: &Connectors, id: &str) -> DateTime<Utc> {
+pub(super) fn since_of(connectors: &Connectors, id: &str) -> DateTime<Utc> {
     let store = connectors.store.lock().unwrap();
     let since = &store.connectors.iter().find(|c| c.id == id).unwrap().since;
     DateTime::parse_from_rfc3339(since).unwrap().with_timezone(&Utc)

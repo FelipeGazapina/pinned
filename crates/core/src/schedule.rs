@@ -283,6 +283,21 @@ pub fn next_after(schedule: &Schedule, tz: &str, after: i64) -> Result<Option<i6
     }
 }
 
+/// The latest run time after `after` and up to `until`.
+pub fn last_due(schedule: &Schedule, tz: &str, after: i64, until: i64) -> Result<Option<i64>, String> {
+    let mut last = None;
+    while let Some(at) = next_after(schedule, tz, last.unwrap_or(after))?.filter(|at| *at <= until) {
+        last = Some(at);
+    }
+    Ok(last)
+}
+
+/// `at` to the minute in `tz`, with its offset: "2026-12-03 09:00 -03:00".
+pub fn local_minute(tz: &str, at: i64) -> Result<String, String> {
+    let at = parse_tz(tz)?.timestamp_opt(at, 0).single().ok_or_else(|| format!("{at} is not a time"))?;
+    Ok(at.format("%Y-%m-%d %H:%M %:z").to_string())
+}
+
 /// The next [`DRY_RUN_COUNT`] run times after `after`, for `save_schedule`'s dry run.
 pub fn next_runs(schedule: &Schedule, tz: &str, after: i64) -> Result<Vec<i64>, String> {
     let mut out = Vec::with_capacity(DRY_RUN_COUNT);
