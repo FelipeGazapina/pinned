@@ -434,7 +434,7 @@ impl Session {
         let waits = self.idle.is_some_and(|since| now - since > IDLE_NOTICE);
         if waits && self.turn.is_none() {
             self.idle = None;
-            self.notify("idle_prompt", "Claude is waiting for your input");
+            self.notify("idle_prompt", "Antigravity is waiting for your input");
         }
         self.take_for_said(|at| now - at > REFUSAL_WAIT);
         let Some(turn) = &mut self.turn else { return };
@@ -1223,8 +1223,8 @@ impl Session {
 
     fn announce(&self) {
         match self.asks.front() {
-            Some(Ask::Permission { call, .. }) => self.notify("permission_prompt", &format!("Claude needs your permission to use {}", call.name)),
-            Some(_) => self.notify("permission_prompt", "Claude needs your input"),
+            Some(Ask::Permission { call, .. }) => self.notify("permission_prompt", &format!("Antigravity needs your permission to use {}", call.name)),
+            Some(_) => self.notify("permission_prompt", "Antigravity needs your input"),
             None => {}
         }
     }
@@ -1481,6 +1481,11 @@ mod tests {
 
     impl Played {
         fn new(flags: &[&str]) -> Played {
+            Self::opened(flags, |_| {})
+        }
+
+        /// `new`, with what `opened` changes in the session before it runs.
+        fn opened(flags: &[&str], opened: impl FnOnce(&mut Session) + Send + 'static) -> Played {
             let dir = tempfile::tempdir().unwrap();
             let cwd = dir.path().to_owned();
             let flags = Flags::parse(&flags.iter().map(|f| f.to_string()).collect::<Vec<_>>()).unwrap();
@@ -1507,7 +1512,9 @@ mod tests {
                     effort: None,
                 };
                 let front = if flags.print { Front::Print(flags.format) } else { Front::Terminal(screen) };
-                Session::open(agent, start, front, to).unwrap().run(inbox, flags.prompt)
+                let mut session = Session::open(agent, start, front, to).unwrap();
+                opened(&mut session);
+                session.run(inbox, flags.prompt)
             });
             let mut played = Played { heard: BufReader::new(agent_in).lines(), says, events, term, run, dir };
             let id = played.hears("session/new")["id"].clone();
@@ -2151,6 +2158,39 @@ mod tests {
         assert_eq!(agy.hears("q1")["result"]["action"], "cancel");
         agy.answers(&prompt["id"], json!({ "stopReason": "cancelled" }));
         agy.shows("Interrupted");
+        agy.leaves();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_notice_that_the_session_waits_names_antigravity() {
+        let told = tempfile::tempdir().unwrap();
+        let file = told.path().join("notices");
+        let keeps = hook("Notification", &format!("cat >> '{0}'; echo >> '{0}'", file.display()));
+        let notices = |count: usize| {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                let said: Vec<Value> = std::fs::read_to_string(&file).unwrap_or_default().lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+                if said.len() == count {
+                    return said[count - 1]["message"].clone();
+                }
+                assert!(Instant::now() < until, "waited for {count} notices, heard {said:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let mut agy = Played::opened(&["--settings", &keeps], |session| session.idle = Instant::now().checked_sub(IDLE_NOTICE + TICK));
+        assert_eq!(notices(1), "Antigravity is waiting for your input");
+
+        agy.pastes("go");
+        agy.hears("session/prompt");
+        agy.asks_to_run("t1", "make");
+        assert_eq!(notices(2), "Antigravity needs your permission to use Bash");
+        agy.types("\r");
+        assert_eq!(agy.hears("ask-t1")["result"]["outcome"]["optionId"], "allow");
+
+        let form = json!({ "properties": { "q": { "type": "string", "title": "Which one?", "oneOf": [{ "const": "a", "title": "A" }] } } });
+        agy.send(json!({ "id": "q1", "method": "elicitation/create", "params": { "requestedSchema": form } }));
+        assert_eq!(notices(3), "Antigravity needs your input");
         agy.leaves();
     }
 
