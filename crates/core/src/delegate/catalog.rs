@@ -293,7 +293,7 @@ pub fn codex_constraints() -> Vec<String> {
 }
 
 pub fn antigravity_constraints() -> Vec<String> {
-    vec!["With auto access a child edits files in its folder and the user answers for every command it runs. Give it full-access to run commands by itself.".into()]
+    vec!["With auto access a child edits files in its folder, and the user answers for every command it runs. A child with no thread to ask in is refused those commands. Give it full-access to run commands by itself.".into()]
 }
 
 pub fn cursor_constraints() -> Vec<String> {

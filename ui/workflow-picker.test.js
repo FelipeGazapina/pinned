@@ -493,19 +493,29 @@ test("Settings search finds Workflows by posthog, error and observability", () =
   for (const word of ["posthog", "error", "observability"]) assert.ok(workflows.terms.join(" ").split(" ").includes(word), word);
 });
 
-test("a workflow of an Antigravity project offers its account's models in every model field and names Antigravity", async () => {
+/** The Workflows page beside a project that runs on an Antigravity account. `late` gives the machine's
+ * accounts only once the page asks for them. */
+function antigravityProject({ late = false } = {}) {
   const env = load({ linear: LINEAR });
+  const local = env.context.machines.get("local");
   const accounts = [{ id: "claude", name: "Claude Code", provider: "claude" }, { id: "google", name: "Google", provider: "antigravity", models: [{ slug: "gemini-3.1-pro" }, { slug: "gemini-3.8-flash" }] }];
-  Object.assign(env.context.machines.get("local"), { accounts, projects: [{ path: "/code/app", account: "google" }] });
+  Object.assign(local, { accounts: late ? undefined : accounts, projects: [{ path: "/code/app", account: "google" }] });
+  const account = (id) => local.accounts?.find((a) => a.id === id);
   Object.assign(env.context, {
     active: { view: { cwd: "/code/app" } },
     HARNESS: new Set(["claude", "antigravity"]),
     DEFAULT_ACCOUNT: "claude",
     machineName: () => "this Mac",
     onlineMachines: () => ["local"],
-    accountOf: (_machine, id) => accounts.find((a) => a.id === id),
-    accountName: (_machine, id) => accounts.find((a) => a.id === id)?.name ?? id,
+    accountsOf: async () => (local.accounts = accounts),
+    accountOf: (_machine, id) => account(id),
+    accountName: (_machine, id) => account(id)?.name ?? id,
   });
+  return env;
+}
+
+test("a workflow of an Antigravity project offers its account's models in every model field and names Antigravity", async () => {
+  const env = antigravityProject();
   const values = (html) => [...html.matchAll(/value="([^"]+)"/g)].map((m) => m[1]);
   const offered = (list) => values(env.html().match(new RegExp(`<datalist id="${list}">(.*?)</datalist>`))[1]);
   const modelField = (bind) => env.html().match(new RegExp(`<input data-bind="${bind}"[^>]*>`))[0];
@@ -537,4 +547,28 @@ test("a workflow of an Antigravity project offers its account's models in every 
   assert.deepEqual(offered("step-models"), CLAUDE);
   sends("input", "graph.nodes.1.account", "google");
   assert.deepEqual(values(env.context.document.getElementById("step-models").innerHTML), GEMINI, "a step typed onto an account of its own");
+
+  const step = draft().graph.nodes[1];
+  const placed = (account, models) => {
+    [draft().model, step.model] = models;
+    sends("input", "graph.nodes.1.account", account);
+    sends("change", "graph.nodes.1.account", account);
+    return step.model;
+  };
+  assert.equal(placed("google", ["", "opus"]), "", "Antigravity has no such model");
+  assert.equal(placed("google", ["opus", "opus"]), "gemini-3.1-pro", "an empty model would be the workflow's, which Antigravity has not");
+  assert.match(modelField("graph.nodes.1.model"), /value="gemini-3.1-pro"/);
+  assert.equal(placed("google", ["opus", "gemini-3.8-flash"]), "gemini-3.8-flash");
+  assert.equal(placed("claude", ["opus", "gemini-3.8-flash"]), "");
+  assert.equal(placed("claude", ["", "claude-opus-5-5"]), "claude-opus-5-5", "Claude takes a model pinned does not list");
+});
+
+test("a new workflow gives up its Claude model once the machine's accounts show that Antigravity runs it", async () => {
+  const env = antigravityProject({ late: true });
+  await openPicker(env);
+  await env.click("linear-label");
+  await new Promise((r) => setImmediate(r));
+  const { draft } = env.state().view;
+  assert.deepEqual([draft.model, draft.graph.nodes[1].model], ["", ""]);
+  assert.equal(env.context.who(draft), "Antigravity");
 });

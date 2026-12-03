@@ -63,7 +63,7 @@ impl Input {
                 self.at = 0;
             }
             Key::Ctrl('w') => {
-                let word = left.trim_end().rfind(char::is_whitespace).map_or(0, |space| space + 1);
+                let word = left.trim_end().char_indices().rfind(|(_, c)| c.is_whitespace()).map_or(0, |(at, space)| at + space.len_utf8());
                 self.text.replace_range(word..self.at, "");
                 self.at = word;
             }
@@ -97,10 +97,9 @@ impl Input {
         put(left, "");
         put(&under.unwrap_or(' ').to_string(), "7");
         put(rest, "");
-        let hidden = lines.len().saturating_sub(SHOWN);
+        let first = lines.len().saturating_sub(SHOWN).min(left.matches('\n').count());
         let head = |i: usize| if i == 0 { Line::of("❯ ", BOLD) } else { Line::from("  ") };
-        lines.drain(..hidden);
-        lines.into_iter().enumerate().map(|(i, line)| head(i).then(line)).collect()
+        lines.into_iter().skip(first).take(SHOWN).enumerate().map(|(i, line)| head(i).then(line)).collect()
     }
 }
 
@@ -125,6 +124,7 @@ mod tests {
         assert_eq!(input.key(Key::Enter).as_deref(), Some("dois"));
         for (keys, sent) in [
             (vec![text("a b"), Key::Ctrl('w'), text("c")], "a c"),
+            (vec![text("a\u{a0}b\u{3000}"), Key::Ctrl('w'), text("c")], "a\u{a0}c"),
             (vec![text("abc"), Key::Left, Key::Ctrl('u'), text("x")], "xc"),
             (vec![text("abc"), Key::Ctrl('a'), Key::Right, Key::Ctrl('k')], "a"),
             (vec![text("one\\"), Key::Enter, text("two")], "one\ntwo"),
@@ -137,6 +137,20 @@ mod tests {
         input.key(Key::Up);
         input.key(Key::Down);
         assert!(input.is_empty());
+    }
+
+    #[test]
+    fn a_long_prompt_is_drawn_around_the_cursor() {
+        let mut input = typed(&[text(&(1..=12).map(|n| n.to_string()).collect::<Vec<_>>().join("\n"))]);
+        let drawn = |input: &Input| {
+            let term = Term::new(10, 12);
+            Screen::new(Box::new(term.clone()), (10, 12)).draw(&[], &input.draw());
+            let lines: Vec<String> = term.lines().iter().map(|line| line.trim_end().to_owned()).filter(|line| !line.is_empty()).collect();
+            (lines.len(), lines[0].clone(), lines[lines.len() - 1].clone())
+        };
+        assert_eq!(drawn(&input), (8, "❯ 5".into(), "  12".into()));
+        input.key(Key::Ctrl('a'));
+        assert_eq!(drawn(&input), (8, "❯ 1".into(), "  8".into()));
     }
 
     #[test]

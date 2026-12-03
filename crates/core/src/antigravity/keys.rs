@@ -1,5 +1,7 @@
 //! The keys a terminal sends, out of the bytes it sends them as.
 
+use std::time::{Duration, Instant};
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Key {
     Text(String),
@@ -15,6 +17,9 @@ pub enum Key {
     Ctrl(char),
 }
 
+/// How long an Esc may be the start of a longer sequence.
+pub const ESC_WAIT: Duration = Duration::from_millis(50);
+
 const PASTE: &[u8] = b"\x1b[200~";
 const PASTED: &[u8] = b"\x1b[201~";
 
@@ -22,11 +27,14 @@ const PASTED: &[u8] = b"\x1b[201~";
 #[derive(Default)]
 pub struct Keys {
     rest: Vec<u8>,
+    /// When the last bytes came.
+    fed: Option<Instant>,
 }
 
 impl Keys {
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Key> {
         self.rest.extend_from_slice(bytes);
+        self.fed = Some(Instant::now());
         let mut keys = vec![];
         while let Some((key, used)) = next(&self.rest) {
             self.rest.drain(..used);
@@ -44,14 +52,12 @@ impl Keys {
         !self.rest.is_empty()
     }
 
-    /// The keys in a rest that nothing followed.
-    pub fn settle(&mut self) -> Vec<Key> {
-        if self.rest.starts_with(PASTE) {
-            return vec![];
+    /// The key in a rest that nothing has followed by `now`.
+    pub fn settle(&mut self, now: Instant) -> Option<Key> {
+        if self.rest.starts_with(PASTE) || self.fed.is_none_or(|at| now < at + ESC_WAIT) {
+            return None;
         }
-        let esc = self.rest.first() == Some(&0x1b);
-        self.rest.clear();
-        esc.then_some(Key::Esc).into_iter().collect()
+        (std::mem::take(&mut self.rest) == [0x1b]).then_some(Key::Esc)
     }
 }
 
@@ -136,13 +142,16 @@ mod tests {
     fn a_key_cut_by_a_read_waits_for_its_rest() {
         let mut keys = Keys::default();
         assert_eq!(keys.feed(b"\x1b[200~lo"), []);
-        assert!(keys.settle().is_empty() && keys.pending(), "a paste still coming is kept");
+        let late = || Instant::now() + ESC_WAIT;
+        assert!(keys.settle(late()).is_none() && keys.pending(), "a paste still coming is kept");
         assert_eq!(keys.feed(b"ng\x1b[201~"), [Key::Text("long".into())]);
         assert_eq!(keys.feed(&"é".as_bytes()[..1]), []);
         assert_eq!(keys.feed(&"é".as_bytes()[1..]), [Key::Text("é".into())]);
         assert_eq!(keys.feed(b"\x1b"), []);
-        assert!(keys.pending());
-        assert_eq!(keys.settle(), [Key::Esc]);
+        assert!(keys.settle(Instant::now()).is_none() && keys.pending(), "an Esc may start a longer sequence");
+        assert_eq!(keys.settle(late()), Some(Key::Esc));
         assert!(!keys.pending());
+        assert_eq!(keys.feed(b"\x1b["), []);
+        assert!(keys.settle(late()).is_none() && !keys.pending(), "the start of a sequence is no Esc");
     }
 }

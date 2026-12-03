@@ -52,13 +52,17 @@ pub fn seed(file: &Path, trust: Option<&Path>) -> Result<(), String> {
 /// Whether the user trusted `folder`, or one it is in, in the account config at `file`.
 pub fn trusted(file: &Path, folder: &Path) -> bool {
     let config: Value = std::fs::read(file).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
-    Path::new(&key(folder)).ancestors().any(|dir| config["projects"][dir.display().to_string()]["hasTrustDialogAccepted"] == true)
+    real(folder).ancestors().filter_map(Path::to_str).any(|dir| config["projects"][dir]["hasTrustDialogAccepted"] == true)
 }
 
 /// The folder as claude names it in its `projects` map: the path its own working directory
 /// resolves to.
 fn key(folder: &Path) -> String {
-    dunce::canonicalize(folder).unwrap_or_else(|_| folder.to_owned()).display().to_string()
+    real(folder).display().to_string()
+}
+
+fn real(folder: &Path) -> PathBuf {
+    dunce::canonicalize(folder).unwrap_or_else(|_| folder.to_owned())
 }
 
 /// The folders pinned cloned or made, the only ones it marks trusted for a session. A folder the
@@ -208,6 +212,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_whose_name_is_no_text_is_not_trusted_for_one_that_reads_alike() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = temp("no-text");
+        let file = dir.join("config.json");
+        std::fs::write(&file, "{\"projects\":{\"/w/\u{fffd}\":{\"hasTrustDialogAccepted\":true}}}").unwrap();
+        assert_eq!([&b"/w/\xff"[..], "/w/\u{fffd}/in".as_bytes()].map(|path| trusted(&file, Path::new(std::ffi::OsStr::from_bytes(path)))), [false, true]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

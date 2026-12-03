@@ -177,11 +177,11 @@ fn files(dir: &Path, depth: usize, want: &dyn Fn(&Path) -> bool) -> Vec<PathBuf>
     out
 }
 
-/// The `key: value` lines of a markdown file's front matter, and the text after it. A folded
+/// The `key: value` lines of a markdown file's front matter, and the text after its last line. A folded
 /// value (`>` or `|`) takes the indented lines below it.
 pub(crate) fn front_matter(text: &str) -> (impl Fn(&str) -> Option<String> + '_, &str) {
     let (head, body) = match text.strip_prefix("---\n").and_then(|rest| rest.split_once("\n---")) {
-        Some((head, body)) => (head, body),
+        Some((head, rest)) => (head, rest.split_once('\n').map_or("", |(_, body)| body)),
         None => ("", text),
     };
     let lookup = move |key: &str| {

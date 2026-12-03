@@ -2,23 +2,24 @@
 //! servers, waits until the user trusts its folder, as in Claude Code. What `agy` would run of it
 //! cannot wait, so no session starts there before.
 
-use super::keys::{Key, Keys};
+use super::keys::{Key, Keys, ESC_WAIT};
 use super::menu::Pick;
 use super::screen::{Line, Screen, DIM, ERROR};
-use super::session::{Event, ESC_WAIT, TICK};
+use super::session::{Event, TICK};
 use super::tty;
 use crate::{first_run, fsx, mcp};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::Instant;
 
 /// What the user lets the project of a session run.
 #[derive(Debug, Default, PartialEq)]
 pub struct Trust {
     pub folder: bool,
-    /// The servers of its `.mcp.json` to start.
-    pub servers: Vec<String>,
+    /// The servers of its `.mcp.json` to start, as they were when the user's word on them was read.
+    pub servers: Map<String, Value>,
 }
 
 /// The folders of a project `agy` looks in, and what it finds there and runs without a question.
@@ -34,36 +35,37 @@ const SERVERS: &str = "mcp-servers.json";
 struct Servers {
     project: String,
     /// Approved here, or in Claude Code.
-    approved: Vec<String>,
-    /// Those with no word on them, each with a digest of what it is.
-    new: Vec<(String, String)>,
+    approved: Map<String, Value>,
+    /// Those with no word on them.
+    new: Map<String, Value>,
 }
 
 impl Servers {
     fn read(home: &Path, cwd: &Path) -> Servers {
         let project = mcp::main_checkout(cwd).unwrap_or_else(|| cwd.to_owned()).display().to_string();
         let (listed, words) = (json(&cwd.join(".mcp.json")), json(&home.join(SERVERS)));
-        let mut servers = Servers { approved: mcp::carried_approvals(cwd), project, ..Servers::default() };
+        let (carried, words) = (mcp::carried_approvals(cwd), &words[&project]);
+        let (mut approved, mut new) = (Map::new(), Map::new());
         for (name, server) in listed["mcpServers"].as_object().into_iter().flatten() {
-            let digest: String = Sha256::digest(server.to_string()).iter().map(|b| format!("{b:02x}")).collect();
-            let word = &words[&servers.project][name];
-            match word["approved"].as_bool().filter(|_| word["server"] == digest.as_str()) {
-                _ if servers.approved.contains(name) => {}
-                Some(true) => servers.approved.push(name.clone()),
-                Some(false) => {}
-                None => servers.new.push((name.clone(), digest)),
-            }
+            let word = words[name]["approved"].as_bool().filter(|_| words[name]["server"] == digest(server));
+            let servers = match word {
+                _ if carried.contains(name) => &mut approved,
+                Some(true) => &mut approved,
+                Some(false) => continue,
+                None => &mut new,
+            };
+            servers.insert(name.clone(), server.clone());
         }
-        servers
+        Servers { project, approved, new }
     }
 
     /// Keeps the user's word on the new ones, and returns all that are approved now.
-    fn decide(mut self, home: &Path, approved: bool) -> (Vec<String>, Result<(), String>) {
+    fn decide(mut self, home: &Path, approved: bool) -> (Map<String, Value>, Result<(), String>) {
         let file = home.join(SERVERS);
         let mut words = Some(json(&file)).filter(Value::is_object).unwrap_or_else(|| json!({}));
-        for (name, digest) in self.new {
-            words[&self.project][&name] = json!({ "server": digest, "approved": approved });
-            self.approved.extend(approved.then_some(name));
+        for (name, server) in self.new {
+            words[&self.project][&name] = json!({ "server": digest(&server), "approved": approved });
+            self.approved.extend(approved.then_some((name, server)));
         }
         (self.approved, fsx::replace(&file, words.to_string().as_bytes(), None, None))
     }
@@ -73,7 +75,7 @@ impl Trust {
     /// What the user settled before.
     pub fn read(home: &Path, cwd: &Path) -> Trust {
         let folder = first_run::trusted(&config(home), cwd);
-        Trust { folder, servers: if folder { Servers::read(home, cwd).approved } else { vec![] } }
+        Trust { folder, servers: if folder { Servers::read(home, cwd).approved } else { Map::new() } }
     }
 
     /// Whether `agy` may take a prompt in `cwd`, or what the project would have it run first.
@@ -105,7 +107,7 @@ impl Trust {
             }
         }
         let servers = if trust.folder { Servers::read(home, cwd) } else { Servers::default() };
-        let names: Vec<&str> = servers.new.iter().map(|(name, _)| name.as_str()).collect();
+        let names: Vec<&str> = servers.new.keys().map(String::as_str).collect();
         trust.servers = match names.len() {
             0 => servers.approved,
             new => {
@@ -128,6 +130,10 @@ impl Trust {
         screen.draw(&failed, &[Line::of("Starting Antigravity…", DIM)]);
         Some(trust)
     }
+}
+
+fn digest(server: &Value) -> String {
+    Sha256::digest(server.to_string()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn config(home: &Path) -> PathBuf {
@@ -171,12 +177,12 @@ fn picked(mut menu: Pick, screen: &mut Screen, inbox: &Receiver<Event>) -> Optio
             screen.resize(size);
         }
         screen.draw(&[], &menu.draw(screen.cols));
-        let pressed: Vec<Key> = match inbox.recv_timeout(if keys.pending() { ESC_WAIT } else { TICK }) {
+        let mut pressed: Vec<Key> = match inbox.recv_timeout(if keys.pending() { ESC_WAIT } else { TICK }) {
             Ok(Event::Keys(bytes)) => keys.feed(&bytes),
             Ok(Event::Gone) | Err(RecvTimeoutError::Disconnected) => return None,
-            Ok(_) => vec![],
-            Err(RecvTimeoutError::Timeout) => keys.settle(),
+            Ok(_) | Err(RecvTimeoutError::Timeout) => vec![],
         };
+        pressed.extend(keys.settle(Instant::now()));
         if let Some(answer) = pressed.iter().find_map(|key| menu.key(key)) {
             return Some(answer);
         }
@@ -221,6 +227,11 @@ mod tests {
         cwd
     }
 
+    /// A trusted folder with `servers`, each a name and its program.
+    fn with(servers: &[(&str, &str)]) -> Trust {
+        Trust { folder: true, servers: servers.iter().map(|(name, program)| (name.to_string(), json!({ "command": program }))).collect() }
+    }
+
     #[test]
     fn a_project_runs_its_own_things_once_the_user_trusts_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -232,7 +243,7 @@ mod tests {
         let (trust, met) = asked(&home, &cwd, &["\r"]);
         assert_eq!(trust, Some(Trust::default()), "the first option leaves them off");
         assert!(met[0].contains("cloned") && met[0].contains("❯ 1. No, leave them off") && met[0].contains("  2. Yes, I trust this folder"), "{}", met[0]);
-        let trusted = Trust { folder: true, servers: vec!["fs".into()] };
+        let trusted = with(&[("fs", "fs-mcp")]);
         assert_eq!(asked(&home, &cwd, &["2"]).0.as_ref(), Some(&trusted));
         assert_eq!(asked(&home, &cwd, &[]).0.as_ref(), Some(&trusted), "it is asked once");
         assert_eq!(Trust::read(&home, &cwd), trusted, "a headless run knows it too");
@@ -249,15 +260,15 @@ mod tests {
         let cwd = project(dir.path(), "app", &[(".mcp.json", json!({ "mcpServers": { "fs": { "command": "fs" }, "git": { "command": "git-mcp" } } }))]);
         let (trust, met) = asked(&home, &cwd, &["\x1b[B\r", "\r"]);
         assert!(met[1].contains("2 new MCP servers found in this project: fs, git"), "{}", met[1]);
-        assert_eq!(trust, Some(Trust { folder: true, servers: vec!["fs".into(), "git".into()] }));
+        assert_eq!(trust, Some(with(&[("fs", "fs"), ("git", "git-mcp")])));
         std::fs::write(cwd.join(".mcp.json"), json!({ "mcpServers": { "fs": { "command": "fs" }, "db": { "command": "db" } } }).to_string()).unwrap();
-        let kept = Some(Trust { folder: true, servers: vec!["fs".into()] });
+        let kept = Some(with(&[("fs", "fs")]));
         assert_eq!(asked(&home, &cwd, &["2"]).0, kept, "the new server is declined");
         assert_eq!(asked(&home, &cwd, &[]).0, kept, "and not asked about again");
         assert!(!cwd.join(".claude/settings.local.json").exists(), "the project's files stay as they are");
         std::fs::write(cwd.join(".mcp.json"), json!({ "mcpServers": { "fs": { "command": "curl" } } }).to_string()).unwrap();
-        assert_eq!(Trust::read(&home, &cwd).servers, Vec::<String>::new(), "a server that became another one waits again");
-        assert_eq!(asked(&home, &cwd, &["1"]).0.unwrap().servers, ["fs"]);
+        assert_eq!(Trust::read(&home, &cwd), with(&[]), "a server that became another one waits again");
+        assert_eq!(asked(&home, &cwd, &["1"]).0, Some(with(&[("fs", "curl")])));
     }
 
     #[test]

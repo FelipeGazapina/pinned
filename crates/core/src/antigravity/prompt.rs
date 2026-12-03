@@ -21,9 +21,10 @@ pub struct Prompt {
 impl Prompt {
     pub fn read(typed: String, kit: &Kit) -> Prompt {
         if let Some((name, args)) = command(&typed) {
-            if let Some(told) = kit.expand(name, args) {
+            let (args, pictures) = pictures(args);
+            if let Some(told) = kit.expand(name, &args) {
                 let shown = format!("<command-message>{name}</command-message>\n<command-name>/{name}</command-name>\n<command-args>{args}</command-args>");
-                return Prompt { shown, pictures: vec![], told: Some(told), typed };
+                return Prompt { shown, pictures, told: Some(told), typed };
             }
         }
         let (shown, pictures) = pictures(&typed);
@@ -112,6 +113,14 @@ mod tests {
         let (shown, found) = pictures(&format!("Look at\n{escaped} and /nowhere/b.png or a\\ b.png now "));
         assert_eq!(shown, "Look at\n[Image #1] and /nowhere/b.png or a\\ b.png now ");
         assert_eq!(found.iter().map(|p| (p.kind, p.base64.as_str())).collect::<Vec<_>>(), [("image/png", "aGk=")]);
+
+        let commands = dir.path().join(".claude/commands");
+        std::fs::create_dir_all(&commands).unwrap();
+        std::fs::write(commands.join("fix.md"), "Fix $ARGUMENTS.").unwrap();
+        let kit = Kit::read(&dir.path().join("home"), dir.path(), &Default::default(), &Default::default());
+        let prompt = Prompt::read(format!("/fix what {escaped} shows"), &kit);
+        let picture = json!({ "type": "image", "mimeType": "image/png", "data": "aGk=" });
+        assert_eq!(prompt.blocks(&[]), json!([{ "type": "text", "text": "Fix what [Image #1] shows." }, picture]), "also one a command is about");
     }
 
     #[test]

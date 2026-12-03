@@ -1251,7 +1251,28 @@ function antigravityFor(c, step) {
   const runs = id && accountOf(machine, id);
   return runs?.provider === "antigravity" ? runs : undefined;
 }
-const sessionModels = (c, step) => antigravityFor(c, step)?.models?.map((m) => m.slug) ?? MODELS;
+function sessionModels(c, step) {
+  const own = antigravityFor(c, step);
+  return own ? (own.models ?? []).map((m) => m.slug) : MODELS;
+}
+/** Whether the account a session of the workflow runs on has `model`. Claude takes more than pinned lists. */
+function hasModel(c, step, model) {
+  if (antigravityFor(c, step)) return sessionModels(c, step).includes(model);
+  const others = (machines.get(folderMachine(c))?.accounts ?? []).filter((a) => a.provider === "antigravity");
+  return model.startsWith("claude") || !others.some((a) => a.models?.some((m) => m.slug === model));
+}
+/** Takes back the model that a session of the workflow can't run on its account. An empty one is the
+ * workflow's for a step, which then names the first of its own where the workflow's won't run either. */
+function fitModel(c, step) {
+  const fits = (model) => !model || hasModel(c, step, model);
+  if (!step) c.model = fits(c.model) ? c.model : "";
+  else if (!fits(step.model || c.model)) step.model = fits(c.model) ? "" : sessionModels(c, step)[0] ?? "";
+}
+function fitModels(c) {
+  fitModel(c);
+  for (const step of c.graph?.nodes ?? []) if (graphNodeKind(step) === "session") fitModel(c, step);
+  return c;
+}
 const defaultModelHint = (c, step) => (antigravityFor(c, step) ? "Antigravity's default" : "claude's default");
 
 /** The accounts of the connector's machine that can run one. Its prompts rely on the hooks of Claude Code, which Codex has not. */
@@ -1282,6 +1303,7 @@ async function loadFolders(c) {
   fillList("folders", suggestions.folders);
   if (machine && !machines.get(machine)?.accounts) {
     await accountsOf(machine).catch(console.warn);
+    if (!c.id) fitModels(c);
     if (page === "connectors" && view.name === "edit" && view.draft === c) redraw();
   }
 }
@@ -1295,6 +1317,7 @@ async function fillRepo() {
   } catch {}
   if (view.draft !== draft || draft.folder.trim() !== folder) return;
   if (repo) draft.repo = repo;
+  fitModels(draft);
   redraw();
 }
 
@@ -2159,8 +2182,7 @@ function blank(kind) {
     columns: { picked: "", coding: "", review: "" },
     ...clone(defaults ?? {}),
   };
-  if (antigravityFor(c)) c.model = "";
-  return { ...c, instructions: defaultText(c) };
+  return fitModels({ ...c, instructions: defaultText(c) });
 }
 
 function commandPreview(c) {
@@ -2312,14 +2334,12 @@ const RESHAPES = {
     return { ...c, trigger: { ...c.trigger, to: { kind: value } } };
   },
   fix: (c, fix) => ({ ...c, fix }),
-  account: (c, account) => {
-    const next = { ...c, account };
-    if (!antigravityFor(next) === !antigravityFor(c)) return next;
-    for (const step of next.graph?.nodes ?? []) if (graphNodeKind(step) === "session" && !step.account?.trim() && step.model === c.model) step.model = "";
-    return { ...next, model: "" };
-  },
-  machine: (c, machine) => ({ ...c, machine: machine === BOX ? { kind: BOX, size: "medium" } : machine }),
+  account: (c, account) => fitModels({ ...c, account }),
+  machine: (c, machine) => fitModels({ ...c, machine: machine === BOX ? { kind: BOX, size: "medium" } : machine }),
 };
+
+/** The fields of a step that decide which account runs its session. */
+const PLACES_STEP = /^graph\.nodes\.\d+\.(account|folder)$/;
 
 /** Applies `change` to the draft, swapping in the new defaults where the old ones were untouched. */
 function reshape(change) {
@@ -3021,7 +3041,7 @@ settingsPage.addEventListener("input", (e) => {
   }
   if (path.startsWith("trigger.")) syncWatchFromTrigger(view.draft);
   if (path.startsWith("graph.nodes") && path.includes(".watch.")) syncLegacyFromGraph(view.draft);
-  if (/^graph\.nodes\.\d+\.(account|folder)$/.test(path)) fillList("step-models", sessionModels(view.draft, boundGraphNode(path)));
+  if (PLACES_STEP.test(path)) fillList("step-models", sessionModels(view.draft, boundGraphNode(path)));
   refresh();
 });
 
@@ -3054,6 +3074,13 @@ settingsPage.addEventListener("change", async (e) => {
   const path = e.target.dataset.bind;
   if (path in RESHAPES) return reshape((c) => RESHAPES[path](c, e.target.value));
   if (path === "folder") return fillRepo();
+  if (PLACES_STEP.test(path)) {
+    const step = boundGraphNode(path);
+    const { model } = step;
+    fitModel(view.draft, step);
+    if (step.model !== model) redraw();
+    return;
+  }
   if (path === "slackBot") return void loadSlackChannels(e.target.value);
   if (e.target.dataset.toggle !== "enabled") return;
   // The list's switch saves right away, as the connector's other fields are already saved.

@@ -116,8 +116,8 @@ const HOLD_CLEAR: Duration = Duration::from_secs(5);
 const IDLE_NOTICE_GRACE: Duration = Duration::from_secs(10);
 /// Claude Code's built-in commands that run at its prompt and start no turn, so no hook answers
 /// them. An unknown command, a skill or a custom command included, waits for Done like a prompt.
-const LOCAL_COMMANDS: [&str; 25] = [
-    "effort", "model", "config", "status", "cost", "usage", "help", "context", "permissions", "hooks", "mcp", "doctor", "theme", "vim", "output-style", "privacy-settings", "terminal-setup", "agents", "plugin", "release-notes", "export", "add-dir", "ide", "todos", "fast",
+const LOCAL_COMMANDS: [&str; 27] = [
+    "effort", "model", "config", "status", "cost", "usage", "help", "context", "permissions", "hooks", "mcp", "doctor", "theme", "vim", "output-style", "privacy-settings", "terminal-setup", "agents", "plugin", "release-notes", "export", "add-dir", "ide", "todos", "fast", "rename", "reload-skills",
 ];
 /// How long a compaction's mark holds when no end comes for it: the tab then reads as it did before.
 const COMPACT_WAIT: Duration = Duration::from_secs(600);
@@ -3055,10 +3055,8 @@ impl Machine {
     /// Moves the tab to `to`, keeping its conversation. `model` replaces the picked model, or when
     /// absent, a model from another auth is dropped instead of carried into the new account.
     fn move_to_account(&self, tab: &str, to: Account, model: Option<&str>, cols: u16, rows: u16) -> Result<String, String> {
-        let (from, program, session, working, global) = self.tab(tab, |t| {
-            let working = t.status == Some(AgentStatus::Working) || (t.status == Some(AgentStatus::NeedsInput) && t.interrupted);
-            (t.account.clone(), t.program, t.claude_session.clone(), working, global::is_global(&t.env))
-        })?;
+        let works = |t: &Tab| t.status == Some(AgentStatus::Working) || (t.status == Some(AgentStatus::NeedsInput) && t.interrupted);
+        let (from, program, session, working, global) = self.tab(tab, |t| (t.account.clone(), t.program, t.claude_session.clone(), works(t), global::is_global(&t.env)))?;
         if program != Program::Agent {
             return Err("a sign-in tab has no conversation to move".into());
         }
@@ -3082,6 +3080,10 @@ impl Machine {
             std::fs::create_dir_all(&into).and_then(|_| copy_tree(file.parent().unwrap(), &into, session)).map_err(|e| format!("could not copy the conversation to {}: {e}", to.id))?;
         }
         self.tab(tab, |t| {
+            // The sign-in check and the copy can take seconds, in which the session may go on.
+            if t.account.id != from.id || t.claude_session != session || works(t) {
+                return Err(format!("{} went on in this tab while pinned looked at account {}. Switch accounts when the turn ends.", t.agent(), to.id));
+            }
             match model {
                 Some(model) => t.model = Some(model.to_owned()),
                 // A model id belongs to the provider and the auth that served it. Moving between a
@@ -3092,7 +3094,8 @@ impl Machine {
             t.account = to;
             t.resume_at = None;
             t.reopen(model);
-        })?;
+            Ok(())
+        })??;
         self.relaunch(tab, cols, rows)
     }
 
@@ -5912,11 +5915,11 @@ impl Machine {
     /// go one by one and the one it can't read waits for a newer hub.
     fn record_now(&self) {
         let mut passed: HashSet<String> = HashSet::new();
-        let failed = loop {
+        let failed = 'batches: loop {
             let mut records = self.delegates.unrecorded(RECORDS_PER_SEND + passed.len());
             records.retain(|r| !passed.contains(&r.id));
             if records.is_empty() {
-                break (!passed.is_empty()).then(|| format!("it can't read {} of them", passed.len()));
+                break 'batches (!passed.is_empty()).then(|| format!("it can't read {} of them", passed.len()));
             }
             let Err(e) = self.send_batch(&records) else { continue };
             if !crate::link::is_unknown_command(&e) || e.contains("record_tasks") {
@@ -5925,7 +5928,7 @@ impl Machine {
             for record in &records {
                 if let Err(e) = self.send_batch(std::slice::from_ref(record)) {
                     if crate::link::is_unanswered(&e) {
-                        break;
+                        break 'batches Some(e);
                     }
                     passed.insert(record.id.clone());
                 }
@@ -6713,11 +6716,9 @@ impl Machine {
         if let Some(kind) = request.target.driver_kind.as_deref() {
             crate::delegate::require_driver(&account.id, account.provider, kind)?;
         }
-        let bin = self.launch.bin(account.provider);
-        if !bin.is_file() {
+        if !self.launch.bin(account.provider).is_file() {
             return Err(format!("{} is not installed on this machine", account.provider.spec().name));
         }
-        let cli = self.launch.cli(account.provider);
         if !self.status(&account).signed_in {
             return Err(format!("account {} is not signed in on this machine", account.id));
         }
@@ -6783,7 +6784,7 @@ impl Machine {
         self.ensure_parent(parent_tab.as_deref(), Some(&task.id))?;
         if account.provider == Provider::Cursor {
             if let Some(name) = model.clone() {
-                let ids = self.delegates.cursor_ids(&bin, self.launch.path_env.as_deref());
+                let ids = self.delegates.cursor_ids(&self.launch.bin(account.provider), self.launch.path_env.as_deref());
                 model = Some(crate::delegate::map_cursor_model(&ids, &name, effort.as_deref()));
                 self.delegates.set_model(&task.id, model.clone());
             }
@@ -6823,6 +6824,7 @@ impl Machine {
             self.watch_thread(child, account.clone());
         }
         let mcp = self.session_mcp(&account, &cwd);
+        let cli = self.launch.cli(account.provider);
         let argv = [cli.lead, driver_args(
             account.provider,
             &SpawnSpec {
@@ -12303,6 +12305,22 @@ pub(crate) mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn a_thread_that_goes_on_while_the_sign_in_is_checked_stays_on_its_account() {
+        let (m, dir, pinned) = antigravity_machine("antigravity-move");
+        std::fs::write(&pinned, "#!/bin/sh\n: > \"$0.asked\"\nwhile [ ! -e \"$0.go\" ]; do sleep 0.02; done\necho '{\"loggedIn\":true}'\n").unwrap();
+        let tab = m.add_tab(dir.join("app"), Account::builtin(Provider::Claude), vec![], vec![], false, None);
+        let (machine, moves) = (m.clone(), Call::SwitchAccount { tab: tab.clone(), account: "google".into(), cols: 80, rows: 24 });
+        let moving = std::thread::spawn(move || machine.call(moves));
+        wait_for("the sign-in check", || dir.join("pinned.asked").exists());
+        m.tab(&tab, |t| t.claude_session = Some("s1".into())).unwrap();
+        std::fs::write(dir.join("pinned.go"), "").unwrap();
+        assert_eq!(moving.join().unwrap(), Err("claude went on in this tab while pinned looked at account google. Switch accounts when the turn ends.".into()));
+        assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.claude_session.clone())).unwrap(), ("claude".into(), Some("s1".into())));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn an_antigravity_run_needs_a_sign_in_a_model_it_is_offered_and_the_conversation_it_resumes() {
         let (m, dir, pinned) = antigravity_machine("antigravity-run");
         let app = dir.join("app").display().to_string();
@@ -13846,6 +13864,8 @@ exec sleep 30
             (b"/model opus\x7f\x7f\r", true),
             (b"\x1b[C/effort\r", true),
             (b"\x1b[200~/effort\x1b[201~\r", true),
+            (b"/rename Blue\r", true),
+            (b"/reload-skills\r", true),
             (b"/models\r", false),
             (b"/mod\r", false),
             (b"/review\r", false),
@@ -21159,6 +21179,29 @@ Have another model review a risky change before it goes ahead.";
         assert!(record.moved_because.unwrap().contains(GO_429));
         let stats = m.local_delegation_stats(30).brief();
         assert_eq!(stats["byModel"]["claude-opus-5-5"]["movedByLimit"], 1, "{stats}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_task_a_limit_moves_to_another_provider_runs_that_provider_s_cli() {
+        let dir = temp("provider-limited-cli");
+        let codex = dir.join("codex");
+        std::fs::create_dir_all(dir.join("app")).unwrap();
+        std::fs::write(&codex, "#!/bin/sh\n[ \"$1 $2\" = \"login status\" ] || echo \"$1\" > \"$0.ran\"\n").unwrap();
+        std::fs::set_permissions(&codex, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, thread_claude(&dir)), (Provider::Codex, codex)]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        for (provider, name) in [(Provider::Claude, "Work"), (Provider::Codex, "Side")] {
+            m.call(Call::AddAccount { provider, name: name.into(), auth: None, key: None }).unwrap();
+        }
+        let rung = |provider: &str, model: &str| taste::ModelRef { provider: Some(provider.into()), model: model.into() };
+        m.set_local_taste(&TasteScope::Captains, TastePatch { ladder: Some(vec![rung("work", "claude-sonnet-5-5"), rung("side", "gpt-6-luna")]), ..TastePatch::default() }).unwrap();
+        let path = m.open_project(dir.join("app")).display().to_string();
+        let captain = m.open_orchestrator(&path).unwrap();
+        m.delegates.limits().mark("work", GO_429, None);
+        let moved = delegate_task(&m, &captain, work_on("work", Some("claude-sonnet-5-5")));
+        assert_eq!((moved["providerInstanceId"].as_str(), moved["model"].as_str()), (Some("side"), Some("gpt-6-luna")), "{moved}");
+        wait_for("Codex", || std::fs::read_to_string(dir.join("codex.ran")).is_ok_and(|ran| ran == "exec\n"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -178,10 +178,8 @@ pub(crate) fn claude_roots(home: &Path, project: Option<&Path>, plugin_dirs: &[P
         }
     }
     for dir in plugin_dirs {
-        let Some(id) = dir.file_name().and_then(|s| s.to_str()) else { continue };
-        let manifest = read_json(&dir.join(".claude-plugin/plugin.json"));
-        let Some(name) = manifest["name"].as_str().or(id.split('@').next()).filter(|name| !name.is_empty()) else { continue };
-        out.push(root(dir.clone(), format!("{name}:"), Place::OwnedElsewhere(OwnedElsewhere::SyncedPlugin { plugin: id.to_owned() })));
+        let Some((plugin, name)) = synced_plugin(dir) else { continue };
+        out.push(root(dir.clone(), format!("{name}:"), Place::OwnedElsewhere(OwnedElsewhere::SyncedPlugin { plugin })));
     }
     if let Some(account) = crate::commands::account(home) {
         let synced = Place::OwnedElsewhere(OwnedElsewhere::ClaudeAccountSynced { home: home.to_path_buf() });
@@ -191,6 +189,15 @@ pub(crate) fn claude_roots(home: &Path, project: Option<&Path>, plugin_dirs: &[P
         }
     }
     out
+}
+
+/// The id of a plugin synced from another machine, which names its folder, and the name its manifest
+/// or else the id gives it.
+fn synced_plugin(dir: &Path) -> Option<(String, String)> {
+    let id = dir.file_name()?.to_str()?;
+    let manifest = read_json(&dir.join(".claude-plugin/plugin.json"));
+    let name = [manifest["name"].as_str(), id.split('@').next()].into_iter().flatten().find(|name| !name.is_empty())?;
+    Some((id.to_owned(), name.to_owned()))
 }
 
 fn directory_source(home: &Path, id: &str) -> Option<(String, PathBuf)> {
@@ -221,9 +228,8 @@ fn roots(places: &Places) -> Vec<Root> {
     }
     if let Some(synced) = &places.synced_plugins {
         for dir in children(&synced.join("plugins")) {
-            let Some(id) = dir.file_name().and_then(|s| s.to_str()).map(str::to_owned) else { continue };
-            let name = id.split('@').next().unwrap_or(&id).to_owned();
-            rows.push((dir.join("skills"), Place::OwnedElsewhere(OwnedElsewhere::SyncedPlugin { plugin: id }), format!("{name}:")));
+            let Some((plugin, name)) = synced_plugin(&dir) else { continue };
+            rows.push((dir.join("skills"), Place::OwnedElsewhere(OwnedElsewhere::SyncedPlugin { plugin }), format!("{name}:")));
         }
     }
     rows.push((places.pinned_plugin.join("skills"), Place::OwnedElsewhere(OwnedElsewhere::Pinned), "pinned:".into()));
@@ -882,6 +888,20 @@ mod tests {
         assert_eq!(copy(&listing, &f.dir("config/synced-plugins/plugins/far@mkt/skills/far-skill")).scope, Scope::Plugin { plugin: "far".into() });
         assert_eq!(copy(&listing, &f.dir("pinned-plugin/skills/bro")).scope, Scope::Builtin);
         assert_eq!(serde_json::to_value(copy(&listing, &f.dir("pinned-plugin/skills/bro"))).unwrap()["why"], OwnedElsewhere::Pinned.why());
+    }
+
+    #[test]
+    fn a_synced_plugin_is_called_what_its_manifest_says_or_else_by_its_id() {
+        let f = fixture();
+        let plugin = f.root.join("config/synced-plugins/plugins/far@mkt");
+        for (manifest, key) in [(r#"{"name":"distant"}"#, "distant:far-skill"), (r#"{"name":""}"#, "far:far-skill"), ("", "far:far-skill")] {
+            put(&plugin.join(".claude-plugin/plugin.json"), manifest);
+            let loaded = claude_roots(&f.places.home.join(".claude"), None, std::slice::from_ref(&plugin));
+            let prefix = &loaded.iter().find(|root| root.base == plugin).unwrap().prefix;
+            let listing = list(&f.places);
+            let listed = listing.copies.iter().find(|copy| copy.dir.ends_with("far-skill")).unwrap();
+            assert_eq!((format!("{prefix}far-skill"), listed.key.as_str()), (key.to_owned(), key), "{manifest}");
+        }
     }
 
     #[test]

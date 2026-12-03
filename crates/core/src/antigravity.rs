@@ -60,7 +60,13 @@ pub fn main(args: &[String]) -> i32 {
         return 2;
     };
     let (agy, profile) = (Path::new(agy), Profile::of_env());
-    let flags = Flags::parse(rest);
+    let flags = match Flags::parse(rest) {
+        Ok(flags) => flags,
+        Err(why) => {
+            eprintln!("{why}");
+            return 1;
+        }
+    };
     let ended = match rest.first().map(String::as_str) {
         Some(LOGIN) => login(&profile, agy),
         Some(STATUS) => {
@@ -172,7 +178,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(".agents")).unwrap();
         std::fs::write(dir.path().join(".agents/hooks.json"), "{}").unwrap();
-        let flags = Flags::parse(&["-p".to_owned(), "hi".to_owned()]);
+        let flags = Flags::parse(&["-p".to_owned(), "hi".to_owned()]).unwrap();
         let run = || converse(Profile { home: dir.path().join("home") }, Path::new("no-agy"), &flags, dir.path().to_owned()).unwrap_err();
         assert!(run().contains("hooks.json"), "{}", run());
         std::fs::remove_dir_all(dir.path().join(".agents")).unwrap();

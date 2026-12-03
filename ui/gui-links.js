@@ -140,14 +140,12 @@ async function pickLinkedModel(tab, link) {
   const provider = link.provider === "claudeagent" ? "claude" : link.provider;
   const account = modelAccounts(tab).find((a) => a.provider === provider && a.auth !== "opencode-go");
   if (!account) return [`The link asks for ${link.provider}; this thread runs ${agentOf(tab)}.`];
-  const models = modelsForAccount(account);
-  const pick = link.model ? linkedModel(link.model, models) : null;
-  if (link.model && !pick) return [`The model ${link.model} isn't one ${account.provider_name} offers here, so your default stands in.`];
+  const pick = link.model ? linkedModel(link.model, modelsForAccount(account)) : null;
   const here = account.id === tab.view.account;
   if (here && pick?.menu) untilClaudeStarts(tab).then((up) => up && pickModel(tab, pick, account));
   else if (pick) await pickModel(tab, pick, account);
   else if (!here) await switchAccount(tab, account.id);
-  return [];
+  return link.model && !pick ? [`The model ${link.model} isn't one ${account.provider_name} offers here, so your default stands in.`] : [];
 }
 
 async function projectsWithRepo(repo) {

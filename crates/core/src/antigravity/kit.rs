@@ -4,7 +4,8 @@
 use super::flags::Flags;
 use super::policy::real;
 use crate::commands::{front_matter, on_disk, Found};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// How deep a `CLAUDE.md` may import files that import others.
@@ -22,10 +23,10 @@ pub struct Kit {
 }
 
 impl Kit {
-    /// `approved` names the servers of the project's `.mcp.json` to bring.
-    pub fn read(home: &Path, cwd: &Path, approved: &[String], flags: &Flags) -> Kit {
+    /// `approved` holds the project's own MCP servers to bring.
+    pub fn read(home: &Path, cwd: &Path, approved: &Map<String, Value>, flags: &Flags) -> Kit {
         let commands = on_disk(home, cwd, &flags.plugins);
-        let servers = servers(cwd, approved, flags);
+        let servers = servers(approved, flags);
         let told = [flags.system.join("\n\n"), naming(&servers), instructions(home, cwd)];
         Kit { servers, plugins: flags.plugins.clone(), told, skills: skills(&commands), commands }
     }
@@ -61,7 +62,7 @@ impl Kit {
     pub fn expand(&self, name: &str, args: &str) -> Option<String> {
         let found = self.commands.iter().find(|f| f.command.name == name)?;
         let text = std::fs::read_to_string(&found.file).ok()?;
-        let body = front_matter(&text).1.trim_start_matches('-').trim();
+        let body = front_matter(&text).1.trim();
         let mut told = match found.file.parent() {
             Some(dir) if found.command.skill => format!("Base directory for this skill: {}\n\n{body}", dir.display()),
             _ => body.to_owned(),
@@ -75,20 +76,16 @@ impl Kit {
     }
 }
 
-/// The servers of the `--mcp-config` files, then the project's own that the user approved.
-fn servers(cwd: &Path, approved: &[String], flags: &Flags) -> Vec<Value> {
-    let read = |file: &PathBuf| std::fs::read(file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_default();
+/// The servers of each `--mcp-config`, then the project's own that the user approved.
+fn servers(approved: &Map<String, Value>, flags: &Flags) -> Vec<Value> {
     let mut found: Vec<Value> = vec![];
     let mut add = |name: &str, config: &Value| {
         if found.iter().all(|s| s["name"] != name) {
             found.extend(server(name, config));
         }
     };
-    for config in flags.mcp.iter().map(read) {
-        config["mcpServers"].as_object().into_iter().flatten().for_each(|(name, server)| add(name, server));
-    }
-    let project = read(&cwd.join(".mcp.json"));
-    project["mcpServers"].as_object().into_iter().flatten().filter(|(name, _)| !flags.strict_mcp && approved.contains(name)).for_each(|(name, server)| add(name, server));
+    let project = (!flags.strict_mcp).then_some(approved);
+    flags.mcp.iter().filter_map(|config| config["mcpServers"].as_object()).chain(project).flatten().for_each(|(name, server)| add(name, server));
     found
 }
 
@@ -141,24 +138,29 @@ fn instructions(home: &Path, cwd: &Path) -> String {
     dirs.push(home);
     let inside = |dir: &Path| (dir != home).then(|| real(root));
     let files = dirs.iter().rev().flat_map(|dir| ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"].map(|name| (dir.join(name), inside(dir))));
-    files.filter_map(|(file, inside)| Some((imported(&file, inside.as_deref(), IMPORTS)?, file))).map(|(text, file)| format!("Contents of {}:\n\n{text}", file.display())).collect::<Vec<_>>().join("\n\n")
+    let mut seen = HashSet::new();
+    let texts = files.filter_map(|(file, inside)| Some((imported(&file, inside.as_deref(), IMPORTS, &mut seen)?, file))).filter(|(text, _)| !text.is_empty());
+    texts.map(|(text, file)| format!("Contents of {}:\n\n{text}", file.display())).collect::<Vec<_>>().join("\n\n")
 }
 
-/// The text of `file` with the files that its `@path` lines import, unless nothing is in it. All of
-/// them are `inside` that folder, if one is given.
-fn imported(file: &Path, inside: Option<&Path>, depth: usize) -> Option<String> {
-    let fits = file.metadata().is_ok_and(|m| m.is_file() && m.len() <= IMPORT_BYTES) && inside.is_none_or(|dir| real(file).starts_with(dir));
+/// The text of `file` with the files that its `@path` lines import, which is empty for one `seen`
+/// before. All of them are `inside` that folder, if one is given.
+fn imported(file: &Path, inside: Option<&Path>, depth: usize, seen: &mut HashSet<PathBuf>) -> Option<String> {
+    let path = real(file);
+    let fits = file.metadata().is_ok_and(|m| m.is_file() && m.len() <= IMPORT_BYTES) && inside.is_none_or(|dir| path.starts_with(dir));
     let text = fits.then(|| std::fs::read_to_string(file).ok())??;
-    let import = |line: &str| {
+    if !seen.insert(path) {
+        return Some(String::new());
+    }
+    let mut import = |line: &str| {
         let path = line.trim().strip_prefix('@').filter(|path| !path.contains(char::is_whitespace))?;
         if matches!(Path::new(path).file_name()?.to_str()?, "AGENTS.md" | "GEMINI.md") {
             return Some(String::new());
         }
         let path = path.strip_prefix("~/").map_or_else(|| file.parent().unwrap_or(file).join(path), |path| crate::machine::home().join(path));
-        imported(&path, inside, depth.checked_sub(1)?)
+        imported(&path, inside, depth.checked_sub(1)?, seen)
     };
-    let text = text.lines().map(|line| import(line).unwrap_or_else(|| line.to_owned())).collect::<Vec<_>>().join("\n").trim().to_owned();
-    (!text.is_empty()).then_some(text)
+    Some(text.lines().map(|line| import(line).unwrap_or_else(|| line.to_owned())).collect::<Vec<_>>().join("\n").trim().to_owned())
 }
 
 #[cfg(test)]
@@ -172,17 +174,14 @@ mod tests {
 
     #[test]
     fn servers_keep_their_programs_addresses_and_secrets() {
-        let dir = tempfile::tempdir().unwrap();
         let config = json!({ "mcpServers": {
             "db": { "command": "db-mcp", "args": ["--url", "${NO_SUCH_VARIABLE:-local}"], "env": { "KEY": "k" } },
             "web": { "type": "http", "url": "https://x/mcp", "headers": { "Authorization": "Bearer k" } },
         } });
-        write(dir.path().join("a.json"), &config.to_string());
-        write(dir.path().join("b.json"), &json!({ "mcpServers": { "db": { "command": "other" } } }).to_string());
-        write(dir.path().join(".mcp.json"), &json!({ "mcpServers": { "fs": { "command": "fs-mcp" }, "new": { "command": "n" } } }).to_string());
-        let flags = Flags { mcp: vec![dir.path().join("a.json"), dir.path().join("b.json")], ..Flags::default() };
+        let project = Map::from_iter([("fs".to_owned(), json!({ "command": "fs-mcp" }))]);
+        let flags = Flags { mcp: vec![config, json!({ "mcpServers": { "db": { "command": "other" } } })], ..Flags::default() };
         assert_eq!(
-            servers(dir.path(), &["fs".into()], &flags),
+            servers(&project, &flags),
             [
                 json!({ "name": "db", "command": "db-mcp", "args": ["--url", "local"], "env": [{ "name": "KEY", "value": "k" }] }),
                 json!({ "type": "http", "name": "web", "url": "https://x/mcp", "headers": [{ "name": "Authorization", "value": "Bearer k" }] }),
@@ -190,7 +189,7 @@ mod tests {
             ]
         );
         let strict = Flags { strict_mcp: true, ..Flags::default() };
-        assert_eq!(servers(dir.path(), &["fs".into()], &strict), Vec::<Value>::new(), "the project's own stay off");
+        assert_eq!(servers(&project, &strict), Vec::<Value>::new(), "the project's own stay off");
         let env = |name: &str| (name == "A").then(|| "1".to_owned());
         assert_eq!(filled("x${A}${B:-2}${C}$D", &env), "x12${C}$D");
     }
@@ -206,15 +205,17 @@ mod tests {
         write(cwd.join("CLAUDE.md"), "@AGENTS.md\n");
         write(cwd.join(".claude/skills/ship/SKILL.md"), "---\nname: ship\ndescription: Ships it\n---\nRun the checks.\n");
         write(cwd.join(".claude/commands/fix.md"), "---\ndescription: Fixes\n---\nFix $ARGUMENTS now.\n");
+        write(cwd.join(".claude/commands/list.md"), "- one\n- two\n");
         write(home.path().join("p/.claude-plugin/plugin.json"), r#"{"name":"pinned"}"#);
         write(home.path().join("p/skills/bro/SKILL.md"), "---\nname: bro\ndescription: Says it plainly\n---\nPlain words.\n");
         let flags = Flags { plugins: vec![home.path().join("p")], system: vec!["Be a worker.".into()], ..Flags::default() };
-        let mut kit = Kit::read(home.path(), &cwd, &[], &flags);
+        let mut kit = Kit::read(home.path(), &cwd, &Map::new(), &flags);
         let system = kit.system();
         assert!(system.starts_with("Be a worker.\n\n"), "{system}");
         assert!(system.contains("\n- ship: Ships it (") && system.contains("\n- pinned:bro: Says it plainly ("), "{system}");
         assert!(system.ends_with(&format!("Contents of {}:\n\nBe brief.\nUse tabs.", repo.path().join("CLAUDE.md").display())), "{system}");
         assert_eq!(kit.expand("fix", "the form").as_deref(), Some("Fix the form now."));
+        assert_eq!(kit.expand("list", "").as_deref(), Some("- one\n- two"));
         let dir = cwd.join(".claude").join("skills").join("ship");
         assert_eq!(kit.expand("ship", "it").unwrap(), format!("Base directory for this skill: {}\n\nRun the checks.\n\nARGUMENTS: it", dir.display()));
         assert_eq!(kit.expand("nothing", ""), None);
@@ -237,6 +238,9 @@ mod tests {
         write(repo.join("own.md"), "its own");
         let path = repo.join("CLAUDE.md").display().to_string();
         assert_eq!(instructions(&home, &repo), format!("Contents of {path}:\n\n@../secret.md\n@link.md\nits own"));
+        write(repo.join("CLAUDE.md"), "@own.md\n@own.md\n@twice.md\nonce");
+        write(repo.join("twice.md"), "@own.md\n@CLAUDE.md\n@twice.md");
+        assert_eq!(instructions(&home, &repo), format!("Contents of {path}:\n\nits own\n\n\nonce"), "a file is told once");
         write(home.join("CLAUDE.md"), "@../secret.md");
         assert!(instructions(&home, &repo).contains("a secret"), "the account's own may come from anywhere");
     }

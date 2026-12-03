@@ -352,6 +352,10 @@ enum Shell {
     Zsh,
 }
 
+/// How many expansions and commands may be open in one another. No line anyone writes comes near it,
+/// and reading on would end in a stack overflow, which lets the call run unguarded.
+const DEEPEST: usize = 100;
+
 struct Lexer<'h> {
     c: Vec<char>,
     i: usize,
@@ -366,6 +370,10 @@ struct Lexer<'h> {
     not_arithmetic: HashSet<usize>,
     /// How many commands so far fetch from the network.
     fetches: usize,
+    /// How many expansions and commands are open here.
+    nested: usize,
+    /// More were than `DEEPEST`, so the rest was not read.
+    too_deep: bool,
 }
 
 /// Which word of `case <word> in` comes next.
@@ -426,17 +434,21 @@ fn blank(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\r')
 }
 
-/// The commands of a line as each shell reads it, once where they agree.
-fn readings(src: &str, home: &str, claude_home: Option<&str>) -> Vec<Vec<Segment>> {
+/// The commands of a line as each shell reads it, once where they agree. None for one nested too
+/// deep to read.
+fn readings(src: &str, home: &str, claude_home: Option<&str>) -> Option<Vec<Vec<Segment>>> {
     let mut readings = vec![];
     for shell in [Shell::Bash3, Shell::Bash, Shell::Zsh] {
         let mut lx = Lexer::new(src, home, claude_home, 0, shell);
         lx.list(0, false);
+        if lx.too_deep {
+            return None;
+        }
         if !readings.contains(&lx.out) {
             readings.push(lx.out);
         }
     }
-    readings
+    Some(readings)
 }
 
 fn is_fetch(seg: &Segment) -> bool {
@@ -446,7 +458,19 @@ fn is_fetch(seg: &Segment) -> bool {
 impl<'h> Lexer<'h> {
     fn new(src: &str, home: &'h str, claude_home: Option<&'h str>, next_id: usize, shell: Shell) -> Self {
         let c: Vec<char> = src.chars().collect();
-        Lexer { stop: c.len(), c, i: 0, shell, home, claude_home, out: vec![], next_id, pending: vec![], not_arithmetic: HashSet::new(), fetches: 0 }
+        Lexer { stop: c.len(), c, i: 0, shell, home, claude_home, out: vec![], next_id, pending: vec![], not_arithmetic: HashSet::new(), fetches: 0, nested: 0, too_deep: false }
+    }
+
+    /// Reads what opens here, one level deeper, unless that is too deep.
+    fn deeper<T: Default>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
+        if self.nested == DEEPEST {
+            (self.too_deep, self.i) = (true, self.stop);
+            return T::default();
+        }
+        self.nested += 1;
+        let value = read(self);
+        self.nested -= 1;
+        value
     }
 
     /// The value of a variable the lexer knows: `HOME`, and `CLAUDE_CONFIG_DIR` when the session's
@@ -710,7 +734,7 @@ impl<'h> Lexer<'h> {
         let before = self.fetches;
         // A line that ends in here is not the one before the bodies of the here-documents outside.
         let outside = std::mem::take(&mut self.pending);
-        self.list(d, true);
+        self.deeper(|lx| lx.list(d, true));
         // From 5.2 on, bash reads the body of one left open in here from the lines that follow.
         if self.shell != Shell::Bash {
             self.pending.clear();
@@ -836,7 +860,11 @@ impl<'h> Lexer<'h> {
     /// Reads the arithmetic expression that `skip` characters open here, when `close` ends it. It
     /// runs the commands of its substitutions and no other.
     fn arithmetic(&mut self, w: &mut WordBuilder, d: usize, skip: usize, open: char, close: &str) -> bool {
-        let (start, commands, heredocs) = (self.i, self.out.len(), self.pending.len());
+        self.deeper(|lx| lx.expression(w, d, skip, open, close))
+    }
+
+    fn expression(&mut self, w: &mut WordBuilder, d: usize, skip: usize, open: char, close: &str) -> bool {
+        let (start, commands, heredocs, fetches) = (self.i, self.out.len(), self.pending.len(), self.fetches);
         if self.not_arithmetic.contains(&start) {
             return false;
         }
@@ -879,7 +907,7 @@ impl<'h> Lexer<'h> {
             }
         }
         self.not_arithmetic.extend(opened.into_iter().chain([start]));
-        self.i = start;
+        (self.i, self.fetches) = (start, fetches);
         self.out.truncate(commands);
         self.pending.truncate(heredocs);
         false
@@ -955,7 +983,7 @@ impl<'h> Lexer<'h> {
             }
             Some('{') => {
                 self.i += 2;
-                self.parameter(w, d, in_dq);
+                self.deeper(|lx| lx.parameter(w, d, in_dq));
             }
             Some(c) if c.is_ascii_alphabetic() || c == '_' => {
                 self.i += 1;
@@ -1061,9 +1089,10 @@ impl<'h> Lexer<'h> {
                 c => inner.push(c),
             }
         }
-        let mut sub = Lexer::new(&inner, self.home, self.claude_home, self.next_id, self.shell);
-        sub.list(d + 1, false);
+        let mut sub = Lexer { nested: self.nested, ..Lexer::new(&inner, self.home, self.claude_home, self.next_id, self.shell) };
+        sub.deeper(|lx| lx.list(d + 1, false));
         self.next_id = sub.next_id;
+        self.too_deep |= sub.too_deep;
         w.word.fetch |= sub.fetches > 0;
         self.fetches += sub.fetches;
         self.out.append(&mut sub.out);
@@ -1229,9 +1258,11 @@ fn commands(words: &[Word]) -> Vec<Cmd> {
 
 /// The commands a shell line runs, each as its words with one space between them: with what stands
 /// before its program, and without. `$HOME` reads as `~`, and quotes and redirections are left out.
-pub(crate) fn command_lines(line: &str) -> Vec<String> {
+/// None for a line nested too deep to read.
+pub(crate) fn command_lines(line: &str) -> Option<impl Iterator<Item = String>> {
     let text = |words: &[Word]| words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
-    readings(line, "~", None).iter().flatten().flat_map(|segment| std::iter::once(0).chain(starts(&segment.words)).map(|at| text(&segment.words[at..])).collect::<Vec<_>>()).collect()
+    let lines = move |segment: Segment| std::iter::once(0).chain(starts(&segment.words)).map(move |at| text(&segment.words[at..]));
+    Some(readings(line, "~", None)?.into_iter().flatten().flat_map(lines))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1385,12 +1416,16 @@ impl<'c, 'a> Scan<'c, 'a> {
     // -- a Bash line --------------------------------------------------------------------------
 
     fn line(&mut self, line: &str, cwd: Option<PathBuf>, nest: u8) {
-        if nest > 8 || !self.read.insert((line.to_owned(), cwd.clone(), nest)) {
+        if !self.read.insert((line.to_owned(), cwd.clone(), nest)) {
             return;
         }
         self.production(line);
         let claude_home = self.ctx.claude_home.map(|c| c.to_string_lossy().into_owned());
-        for segs in readings(line, &self.home(), claude_home.as_deref()) {
+        let Some(readings) = Some(line).filter(|_| nest <= 8).and_then(|line| readings(line, &self.home(), claude_home.as_deref())) else {
+            // It may do anything, so it is held as the first item, which holds everywhere.
+            return self.hit(NeverItem::DeleteOutside, "a line nested too deep to read");
+        };
+        for segs in readings {
             let mut frames = vec![Frame { cwd: cwd.clone(), fetched: false }];
             for seg in &segs {
                 while frames.len() <= seg.depth {
@@ -2798,6 +2833,22 @@ mod tests {
         assert_eq!(ForcePush.label(), "force-push");
         let labels: std::collections::HashSet<_> = [DeleteOutside, ForcePush, PushToMain, Release, Deploy, Production, Secrets, Payment, WriteOutside, SelfGrant, NetworkInstall, MachineWide].map(NeverItem::label).into();
         assert_eq!(labels.len(), 12);
+    }
+
+    #[test]
+    fn a_line_nested_too_deep_to_read_is_held() {
+        let nested = |open: &str, close: &str, levels: usize| format!("echo {}x{}", open.repeat(levels), close.repeat(levels));
+        let f = fx();
+        for (open, close) in [("$(echo ", ")"), ("${a:-", "}"), ("\"${a:-", "}\""), ("$((1 + ", "))"), ("$[1 + ", "]"), ("<(echo ", ")"), ("$(( ", "")] {
+            assert_eq!(bash(&f, FOO, &nested(open, close, 20)), None, "{open}");
+            for levels in [101, 20_000] {
+                assert_eq!(bash(&f, FOO, &nested(open, close, levels)), Some(DeleteOutside), "{levels} {open}");
+                assert!(command_lines(&nested(open, close, levels)).is_none(), "{levels} {open}");
+            }
+        }
+        let quoted = |line: String| format!("bash -c '{}'", line.replace('\'', "'\\''"));
+        let scripts = |levels| (0..levels).fold("git push -f".to_owned(), |line, _| quoted(line));
+        assert_eq!([scripts(8), scripts(9)].map(|line| bash(&f, FOO, &line)), [Some(ForcePush), Some(DeleteOutside)]);
     }
 
     #[test]

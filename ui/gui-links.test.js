@@ -45,7 +45,8 @@ test("what the machine sets is set before the thread's first prompt, a model of 
   assert.deepEqual(await opened({ provider: "claudeagent", model: "opus" }), { notes: [], picked: [] });
 });
 
-test("a link that names what this machine lacks says so and changes nothing", async () => {
+test("a link that names what this machine lacks says so and changes no more than it has", async () => {
   assert.deepEqual(await opened({ provider: "antigravity" }, { accounts: [CLAUDE] }), { notes: ["The link asks for antigravity; this thread runs Claude."], picked: [] });
-  assert.deepEqual(await opened({ provider: "antigravity", model: "opus" }), { notes: ["The model opus isn't one Antigravity offers here, so your default stands in."], picked: [] });
+  assert.deepEqual(await opened({ provider: "antigravity", model: "opus" }), { notes: ["The model opus isn't one Antigravity offers here, so your default stands in."], picked: [["google"]] });
+  assert.deepEqual(await opened({ provider: "antigravity", model: "opus" }, { account: "google" }), { notes: ["The model opus isn't one Antigravity offers here, so your default stands in."], picked: [] });
 });

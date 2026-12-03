@@ -387,7 +387,12 @@ impl Questions {
         };
         let free = q.options.len();
         match key {
-            Key::Text(text) if self.at == free => q.other.push_str(&text.replace('\n', " ")),
+            Key::Text(text) if self.at == free => {
+                q.other.push_str(&text.replace('\n', " "));
+                if !q.multi {
+                    q.picked.clear();
+                }
+            }
             Key::Backspace if self.at == free => drop(q.other.pop()),
             Key::Text(text) if text == " " => return self.pick(),
             Key::Text(text) => {
@@ -562,6 +567,13 @@ mod tests {
         assert_eq!(asked.key(&Key::Enter), Some(Some(json!({ "q1": "2", "q2": ["1"], "q2_other": "XXL" }))));
         assert_eq!(asked.said(), "Your questions have been answered: \"Which color?\"=\"Green\", \"Which sizes?\"=\"S, XXL\". You can now continue with these answers in mind.");
         assert_eq!(form().key(&Key::Esc), Some(None));
+    }
+
+    #[test]
+    fn words_of_the_user_s_own_take_the_place_of_the_option_they_picked() {
+        let mut asked = form();
+        let keys = [Key::Enter, Key::Left, Key::Up, type_in("Red"), Key::Right, Key::Right, Key::Enter];
+        assert_eq!(keys.iter().find_map(|k| asked.key(k)), Some(Some(json!({ "q1_other": "Red" }))));
     }
 
     #[test]

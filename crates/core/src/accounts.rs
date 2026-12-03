@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 pub const ACCOUNT_ENV: &str = "PINNED_ACCOUNT";
 /// The account a session runs under when nothing names one.
 pub const DEFAULT: &str = "claude";
-/// A status check that takes longer than this counts as signed out.
-const STATUS_WAIT: Duration = Duration::from_secs(10);
+/// How long a CLI gets to say whether it is signed in.
+pub(crate) const STATUS_WAIT: Duration = Duration::from_secs(10);
 /// How long the 20 s machine report trusts a status the CLI gave, before it asks again.
 pub const STATUS_FRESH: Duration = Duration::from_secs(300);
 const FILE: &str = "accounts.json";
@@ -47,6 +47,8 @@ pub struct Spec {
     pub default_home: &'static str,
     pub login: &'static [&'static str],
     pub status: &'static [&'static str],
+    /// A status check that takes longer than this counts as signed out.
+    pub status_wait: Duration,
     /// Reads what the `status` command printed and how it exited.
     pub parse_status: fn(&Output) -> Status,
     /// Whether pinned's hooks, statusline, MCP config, plugin and `--resume` apply.
@@ -62,6 +64,7 @@ const CLAUDE: Spec = Spec {
     default_home: ".claude",
     login: &["auth", "login"],
     status: &["auth", "status"],
+    status_wait: STATUS_WAIT,
     parse_status: claude_status,
     harness: true,
     bypass_flag: "--dangerously-skip-permissions",
@@ -75,6 +78,7 @@ const CODEX: Spec = Spec {
     default_home: ".codex",
     login: &["login"],
     status: &["login", "status"],
+    status_wait: STATUS_WAIT,
     parse_status: codex_status,
     harness: false,
     bypass_flag: "--dangerously-bypass-approvals-and-sandbox",
@@ -89,6 +93,7 @@ const CURSOR: Spec = Spec {
     default_home: "",
     login: &["login"],
     status: &["status"],
+    status_wait: STATUS_WAIT,
     parse_status: cursor_status,
     harness: false,
     bypass_flag: "--force",
@@ -104,6 +109,8 @@ const ANTIGRAVITY: Spec = Spec {
     default_home: crate::antigravity::DEFAULT_HOME,
     login: &[crate::antigravity::LOGIN],
     status: &[crate::antigravity::STATUS],
+    // It starts the whole agent, which asks Google.
+    status_wait: Duration::from_secs(30),
     parse_status: claude_status,
     harness: true,
     bypass_flag: "--dangerously-skip-permissions",
@@ -350,9 +357,12 @@ impl Accounts {
         self
     }
 
-    /// The built-in accounts, then the added ones in the order they were added.
+    /// The built-in accounts, then the added ones in the order they were added. One added before its
+    /// id became a provider's keeps it, and that provider has no built-in account while it does.
     pub fn list(&self) -> Vec<Account> {
-        Provider::ALL.into_iter().map(Account::builtin).chain(self.added.lock().unwrap().iter().cloned()).collect()
+        let added = self.added.lock().unwrap();
+        let builtin = Provider::ALL.into_iter().map(Account::builtin).filter(|builtin| added.iter().all(|a| a.id != builtin.id));
+        builtin.chain(added.iter().cloned()).collect()
     }
 
     pub fn get(&self, id: &str) -> Option<Account> {
@@ -507,16 +517,16 @@ impl Accounts {
         if let Some(path) = path_env {
             cmd.env("PATH", path);
         }
-        run(cmd).map(|out| (spec.parse_status)(&out)).unwrap_or_default()
+        run(cmd, spec.status_wait).map(|out| (spec.parse_status)(&out)).unwrap_or_default()
     }
 }
 
-/// Runs `cmd` to its end, or kills it after `STATUS_WAIT`. Its output must fit a pipe's buffer.
-pub(crate) fn run(mut cmd: Command) -> Option<Output> {
+/// Runs `cmd` to its end, or kills it after `wait`. Its output must fit a pipe's buffer.
+pub(crate) fn run(mut cmd: Command, wait: Duration) -> Option<Output> {
     let mut child = cmd.spawn().ok()?;
     let start = Instant::now();
     while child.try_wait().ok()?.is_none() {
-        if start.elapsed() > STATUS_WAIT {
+        if start.elapsed() > wait {
             let _ = child.kill();
             let _ = child.wait();
             return None;
@@ -600,6 +610,18 @@ mod tests {
         assert_eq!(accounts.add(Provider::Codex, " ?! ", Auth::Login), Err("an account needs a name with a letter or digit".into()));
         assert_eq!(ids(&Accounts::load(Some(&dir), "/Users/ana".into())), ["claude", "codex", "cursor", "antigravity", "claude-teams"]);
         assert_eq!(accounts.add(Provider::Cursor, "Other", Auth::Login), Err("Cursor signs in only through its built-in account".into()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_added_account_keeps_an_id_that_became_a_provider_s() {
+        let dir = temp("taken-id");
+        let old = Account { id: "antigravity".into(), provider: Provider::Claude, name: "Antigravity".into(), auth: Auth::Login };
+        std::fs::write(dir.join(FILE), serde_json::to_vec(&[&old]).unwrap()).unwrap();
+        let accounts = Accounts::load(Some(&dir), "/Users/ana".into());
+        assert_eq!((ids(&accounts), accounts.get("antigravity")), (vec!["claude".into(), "codex".into(), "cursor".into(), "antigravity".into()], Some(old)));
+        accounts.remove("antigravity").unwrap();
+        assert_eq!(accounts.get("antigravity"), Some(Account::builtin(Provider::Antigravity)));
         let _ = std::fs::remove_dir_all(dir);
     }
 

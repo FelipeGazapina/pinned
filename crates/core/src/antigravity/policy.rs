@@ -58,6 +58,7 @@ pub struct Said {
 }
 
 const HOOK_WAIT: Duration = Duration::from_secs(60);
+const LONGEST_HOOK_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long the output of a hook that ended may stay open, as it does in a program it left behind.
 const DRAIN_WAIT: Duration = Duration::from_millis(500);
 /// What an edit without a question stays out of, as it decides what runs next or with which rules:
@@ -80,7 +81,7 @@ impl Settings {
         let json = |path: PathBuf| std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
         let mut settings = Settings { allow: flags.allowed.clone(), deny: flags.disallowed.clone(), tools: flags.tools.clone(), home: Some(real(home)), ..Settings::default() };
         let (project, refusals): (Vec<Value>, Vec<Value>) = ["settings.json", "settings.local.json"].into_iter().filter_map(|name| json(cwd.join(".claude").join(name))).partition(|_| trusted);
-        let values: Vec<Value> = json(home.join("settings.json")).into_iter().chain(project).chain(flags.read_settings()).collect();
+        let values: Vec<Value> = json(home.join("settings.json")).into_iter().chain(project).chain(flags.settings.iter().cloned()).collect();
         let hooks_run = !values.iter().any(|value| value["disableAllHooks"] == true);
         for value in values {
             if hooks_run {
@@ -117,7 +118,7 @@ impl Settings {
                         matcher: group["matcher"].as_str().unwrap_or_default().into(),
                         command: command.into(),
                         args: hook["args"].is_array().then(|| strings(&hook["args"]).collect()),
-                        wait: hook["timeout"].as_u64().map_or(HOOK_WAIT, Duration::from_secs),
+                        wait: hook["timeout"].as_u64().map_or(HOOK_WAIT, |secs| Duration::from_secs(secs).min(LONGEST_HOOK_WAIT)),
                     });
                 }
             }
@@ -258,19 +259,22 @@ impl Hook {
 }
 
 struct Printed {
-    text: Arc<Mutex<Vec<u8>>>,
+    /// None once it was taken, as a program the hook left behind may go on printing.
+    text: Arc<Mutex<Option<Vec<u8>>>>,
     closed: Receiver<()>,
 }
 
 impl Printed {
     fn by(mut program: impl Read + Send + 'static) -> Printed {
-        let (text, (open, closed)) = (Arc::<Mutex<Vec<u8>>>::default(), channel());
+        let (text, (open, closed)) = (Arc::new(Mutex::new(Some(vec![]))), channel());
         let heard = text.clone();
         std::thread::spawn(move || {
             let _open = open;
             let mut bytes = [0; 4096];
             while let Ok(read @ 1..) = program.read(&mut bytes) {
-                heard.lock().unwrap().extend_from_slice(&bytes[..read]);
+                if let Some(text) = heard.lock().unwrap().as_mut() {
+                    text.extend_from_slice(&bytes[..read]);
+                }
             }
         });
         Printed { text, closed }
@@ -278,7 +282,7 @@ impl Printed {
 
     fn text(self) -> String {
         let _ = self.closed.recv_timeout(DRAIN_WAIT);
-        String::from_utf8_lossy(&self.text.lock().unwrap()).into_owned()
+        String::from_utf8_lossy(&self.text.lock().unwrap().take().unwrap_or_default()).into_owned()
     }
 }
 
@@ -337,7 +341,7 @@ fn covers(rule: &str, call: &Call, cwd: &Path, refuses: bool) -> bool {
             match refuses {
                 true => {
                     let named = in_words(pattern);
-                    command_matches(pattern, command) || command_lines(command).iter().any(|line| command_matches(&named, line))
+                    command_matches(pattern, command) || command_lines(command).is_none_or(|mut lines| lines.any(|line| command_matches(&named, &line)))
                 }
                 false => command == pattern || (!joined() && command_matches(pattern, command)),
             }
@@ -356,10 +360,8 @@ fn command_matches(pattern: &str, command: &str) -> bool {
 
 /// A command rule's pattern in the words its commands are compared in, or as it is when it names several.
 fn in_words(pattern: &str) -> String {
-    match command_lines(pattern).as_slice() {
-        [whole, ..] if !pattern.contains(['&', ';', '|', '<', '>', '(', '`', '\n']) => whole.clone(),
-        _ => pattern.to_owned(),
-    }
+    let one = !pattern.contains(['&', ';', '|', '<', '>', '(', '`', '\n']);
+    command_lines(pattern).filter(|_| one).and_then(|mut lines| lines.next()).unwrap_or_else(|| pattern.to_owned())
 }
 
 /// `//abs/path`, `~/path` and paths from the project on, with `*` and `**`, as in a .gitignore: a
@@ -528,6 +530,7 @@ mod tests {
             assert!(!refused("Bash(git push:*)", command), "{command}");
         }
         assert!(refused("Bash(git push)", "git push 2>/dev/null"));
+        assert!(refused("Bash(git push:*)", &format!("echo {}", "$(echo ".repeat(200))), "nobody can tell what it runs");
         assert!(refused("Bash(cat ~/.ssh/*)", "cat \"$HOME/.ssh/id\"") && refused("Bash(cat \"$HOME\"/.ssh/*)", "cat ~/.ssh/id"));
         assert!(refused("Bash(git * --force)", "cd a && git push --force") && !refused("Bash(git * --force)", "git push"));
     }
@@ -621,9 +624,9 @@ mod tests {
             ],
             "SessionStart": [hook("startup|resume", "sleep 20 & pwd")],
             "UserPromptSubmit": [hook("", "echo remember this")],
-            "Stop": [hook("", "echo ignored"), hook("", "exit 1")],
+            "Stop": [hook("", "echo ignored"), json!({ "hooks": [{ "type": "command", "command": "exit 1", "timeout": u64::MAX }] })],
         } });
-        let flags = Flags { settings: vec![settings.to_string()], ..Flags::default() };
+        let flags = Flags { settings: vec![settings], ..Flags::default() };
         let settings = Settings::read(dir.path(), dir.path(), false, &flags);
         let verdict = |call: Call| {
             let said = settings.run("PreToolUse", &json!({ "tool_name": call.name, "tool_input": call.input }));
@@ -641,7 +644,7 @@ mod tests {
         assert_eq!(settings.run("SessionStart", &json!({ "cwd": here, "source": "startup" })).context, [here.display().to_string()], "it runs in the session's folder");
         assert!(began.elapsed() < Duration::from_secs(10), "what it leaves running holds nothing up");
         assert_eq!(settings.run("SessionStart", &json!({ "source": "clear" })), Said::default());
-        let off = Flags { settings: flags.settings.iter().cloned().chain([r#"{"disableAllHooks":true}"#.to_owned()]).collect(), ..Flags::default() };
+        let off = Flags { settings: flags.settings.iter().cloned().chain([json!({ "disableAllHooks": true })]).collect(), ..Flags::default() };
         assert_eq!(Settings::read(dir.path(), dir.path(), false, &off).run("UserPromptSubmit", &json!({})), Said::default());
         let failed = vec!["The Stop hook `exit 1` failed: it ended with code 1".to_owned()];
         assert_eq!(settings.run("Stop", &json!({})), Said { failed, ..Said::default() }, "a hook that only prints changes nothing, and one that fails is named");

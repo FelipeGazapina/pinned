@@ -63,20 +63,21 @@ fn resets(text: &str, now: u64) -> Option<u64> {
 
 /// The seconds in a Go duration, such as `1h4m42.5s`, rounded up.
 fn duration(text: &str) -> Option<u64> {
-    let (mut secs, mut number) = (0.0, String::new());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '0'..='9' | '.' => number.push(c),
-            'h' => secs += number.parse::<f64>().ok()? * 3600.0,
-            'm' if chars.next_if_eq(&'s').is_some() => secs += number.parse::<f64>().ok()? / 1000.0,
-            'm' => secs += number.parse::<f64>().ok()? * 60.0,
-            's' => secs += number.parse::<f64>().ok()?,
+    let (mut secs, mut rest) = (0.0, text);
+    while !rest.is_empty() {
+        let (number, after) = rest.split_at(rest.find(|c: char| !matches!(c, '0'..='9' | '.'))?);
+        let (unit, after) = after.split_at(after.find(|c: char| c.is_ascii_digit()).unwrap_or(after.len()));
+        let one = match unit {
+            "h" => 3600.0,
+            "m" => 60.0,
+            "s" => 1.0,
+            "ms" => 1e-3,
+            "us" | "µs" => 1e-6,
+            "ns" => 1e-9,
             _ => return None,
-        }
-        if !matches!(c, '0'..='9' | '.') {
-            number.clear();
-        }
+        };
+        secs += number.parse::<f64>().ok()? * one;
+        rest = after;
     }
     (secs > 0.0).then(|| secs.ceil() as u64)
 }
@@ -101,6 +102,12 @@ mod tests {
             assert_eq!(of(text, false, now), Failure { text: said.into(), limit, resets }, "{text}");
         }
         assert!(of("", true, now).limit, "agy refused the turn over its allowance");
+    }
+
+    #[test]
+    fn a_wait_is_read_as_go_writes_it() {
+        let rows = [("1h4m42.5s", Some(3883)), ("850ms", Some(1)), ("1.5µs", Some(1)), ("90s500ns", Some(91)), ("0s", None), ("90", None), ("1m30", None), ("5d", None)];
+        rows.iter().for_each(|(text, secs)| assert_eq!(duration(text), *secs, "{text}"));
     }
 
     #[test]

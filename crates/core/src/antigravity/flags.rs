@@ -1,6 +1,6 @@
 //! The command line pinned starts a Claude Code session with, read for an Antigravity one.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::path::PathBuf;
 
 /// What a session does with a tool call it was not told about.
@@ -55,9 +55,10 @@ pub enum Format {
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Flags {
-    pub mcp: Vec<PathBuf>,
-    /// The `--settings` values, each a file or inline JSON.
-    pub settings: Vec<String>,
+    /// What each `--mcp-config` holds.
+    pub mcp: Vec<Value>,
+    /// What each `--settings` holds.
+    pub settings: Vec<Value>,
     pub plugins: Vec<PathBuf>,
     pub mode: Option<Mode>,
     pub bypass: bool,
@@ -85,7 +86,9 @@ const LISTS: [&str; 4] = ["--mcp-config", "--allowedTools", "--disallowedTools",
 const SWITCHES: [&str; 6] = ["--dangerously-skip-permissions", "-p", "--print", "--verbose", "--no-session-persistence", "--strict-mcp-config"];
 
 impl Flags {
-    pub fn parse(args: &[String]) -> Flags {
+    /// Fails on a file or JSON that cannot be read, as a session without it would run without the
+    /// rules and the servers it was started with.
+    pub fn parse(args: &[String]) -> Result<Flags, String> {
         let mut flags = Flags::default();
         let mut args = args.iter().peekable();
         while let Some(arg) = args.next() {
@@ -102,7 +105,7 @@ impl Flags {
                 while let Some(value) = args.next_if(|a| !a.starts_with('-')) {
                     values.push(value.clone());
                 }
-                flags.list(name, values);
+                flags.list(name, values)?;
             } else if SWITCHES.contains(&name) {
                 match name {
                     "--dangerously-skip-permissions" => flags.bypass = true,
@@ -112,25 +115,26 @@ impl Flags {
                     _ => {}
                 }
             } else if let Some(value) = inline.or_else(|| args.next().cloned()) {
-                flags.one(name, value);
+                flags.one(name, value)?;
             }
         }
-        flags
+        Ok(flags)
     }
 
-    fn list(&mut self, name: &str, values: Vec<String>) {
+    fn list(&mut self, name: &str, values: Vec<String>) -> Result<(), String> {
         match name {
-            "--mcp-config" => self.mcp.extend(values.into_iter().map(PathBuf::from)),
+            "--mcp-config" => self.mcp.extend(values.iter().map(|value| json(name, value)).collect::<Result<Vec<_>, _>>()?),
             "--allowedTools" => self.allowed.extend(values.iter().flat_map(|v| rules(v))),
             "--disallowedTools" => self.disallowed.extend(values.iter().flat_map(|v| rules(v))),
             _ if values == ["default"] => {}
             _ => self.tools = Some(values.iter().flat_map(|v| rules(v)).collect()),
         }
+        Ok(())
     }
 
-    fn one(&mut self, name: &str, value: String) {
+    fn one(&mut self, name: &str, value: String) -> Result<(), String> {
         match name {
-            "--settings" => self.settings.push(value),
+            "--settings" => self.settings.push(json(name, &value)?),
             "--plugin-dir" => self.plugins.push(value.into()),
             "--permission-mode" => self.mode = Some(Mode::parse(&value)),
             "--resume" | "-r" => self.resume = Some(value),
@@ -149,18 +153,16 @@ impl Flags {
             "--json-schema" => self.schema = Some(value),
             _ => {}
         }
+        Ok(())
     }
+}
 
-    /// The `--settings`, each parsed; one that is neither JSON nor a readable file is left out.
-    pub fn read_settings(&self) -> Vec<Value> {
-        let read = |text: &String| {
-            if text.trim_start().starts_with('{') {
-                return serde_json::from_str(text).ok();
-            }
-            serde_json::from_slice(&std::fs::read(text).ok()?).ok()
-        };
-        self.settings.iter().filter_map(read).collect()
-    }
+/// The JSON object that `value` is, or that the file it names holds.
+fn json(flag: &str, value: &str) -> Result<Value, String> {
+    let inline = value.trim_start().starts_with('{');
+    let failed = |e: &dyn std::fmt::Display| format!("{flag} {}: {e}", if inline { "{…}" } else { value });
+    let text = if inline { value.as_bytes().to_vec() } else { std::fs::read(value).map_err(|e| failed(&e))? };
+    serde_json::from_slice::<Map<String, Value>>(&text).map(Value::Object).map_err(|e| failed(&e))
 }
 
 /// The tool rules in `Bash(git diff:*),Read Edit`, split at the commas and spaces outside parentheses.
@@ -180,22 +182,30 @@ fn rules(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn read(args: &[&str]) -> Result<Flags, String> {
+        Flags::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+    }
 
     fn parse(args: &[&str]) -> Flags {
-        Flags::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+        read(args).unwrap()
     }
 
     #[test]
     fn a_session_start_is_read_as_claude_code_reads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.json").display().to_string();
+        std::fs::write(&file, r#"{"mcpServers":{"a":{"command":"a"}}}"#).unwrap();
         let flags = parse(&[
-            "--mcp-config", "/t/a.json", "/t/b.json", "--settings", "/t/s.json", "--plugin-dir", "/p1", "--plugin-dir", "/p2", "--dangerously-skip-permissions",
+            "--mcp-config", &file, r#"{"mcpServers":{}}"#, "--settings", r#"{"disableAllHooks":true}"#, "--settings", &file, "--plugin-dir", "/p1", "--plugin-dir", "/p2", "--dangerously-skip-permissions",
             "--permission-mode", "plan", "--model", "gemini-4-carbon", "--effort", "high", "--name", "Fix it", "--worktree=eng-7", "--append-system-prompt", "--be brief", "Do the thing",
         ]);
         assert_eq!(
             flags,
             Flags {
-                mcp: vec!["/t/a.json".into(), "/t/b.json".into()],
-                settings: vec!["/t/s.json".into()],
+                mcp: vec![json!({ "mcpServers": { "a": { "command": "a" } } }), json!({ "mcpServers": {} })],
+                settings: vec![json!({ "disableAllHooks": true }), json!({ "mcpServers": { "a": { "command": "a" } } })],
                 plugins: vec!["/p1".into(), "/p2".into()],
                 bypass: true,
                 mode: Some(Mode::Plan),
@@ -208,6 +218,21 @@ mod tests {
                 ..Flags::default()
             }
         );
+    }
+
+    #[test]
+    fn rules_and_servers_that_cannot_be_read_start_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gone, broken, list) = (dir.path().join("gone.json"), dir.path().join("broken.json"), dir.path().join("list.json"));
+        std::fs::write(&broken, "{\"permissions\": ").unwrap();
+        std::fs::write(&list, "[]").unwrap();
+        for flag in ["--settings", "--mcp-config"] {
+            for file in [&gone, &broken, &list] {
+                let file = file.display().to_string();
+                assert!(read(&[flag, &file]).is_err_and(|why| why.starts_with(&format!("{flag} {file}: "))), "{flag} {file}");
+            }
+            assert!(read(&[flag, "{\"key\": secret}"]).is_err_and(|why| why.starts_with(&format!("{flag} {{…}}: ")) && !why.contains("secret")));
+        }
     }
 
     #[test]

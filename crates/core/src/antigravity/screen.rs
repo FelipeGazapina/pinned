@@ -39,6 +39,7 @@ impl Line {
 
     /// The rows it takes in `cols`, broken at spaces where it can, the later ones behind `indent` spaces.
     pub fn wrapped(&self, cols: usize, indent: usize) -> Vec<Line> {
+        let indent = indent.min(cols.saturating_sub(2));
         let cells: Vec<(char, &'static str)> = self.0.iter().flat_map(|(text, color)| text.chars().map(|c| (c, *color))).collect();
         let mut rows = vec![];
         let mut rest = &cells[..];
@@ -122,9 +123,11 @@ impl Screen {
         (self.cols, self.rows, self.drawn) = (cols, rows, 0);
         self.write("\x1b[2J\x1b[H");
     }
+}
 
+impl Drop for Screen {
     /// Leaves the terminal as a shell expects it.
-    pub fn close(&mut self) {
+    fn drop(&mut self) {
         self.write("\x1b[?2004l\x1b[?25h");
     }
 }
@@ -184,5 +187,6 @@ pub mod tests {
         let mut screen = Screen::new(Box::new(term.clone()), (10, 6));
         screen.draw(&lines(&["日本語日本語日", "a\x1b[2Jb"]), &lines(&["p"]));
         assert_eq!(term.lines()[..4], ["日本語日本", "  語日", "a[2Jb", "p"]);
+        assert_eq!(Line::from("abcdefgh").wrapped(3, 5), lines(&["abc", " de", " fg", " h"]), "a narrow terminal has room for less indent");
     }
 }
