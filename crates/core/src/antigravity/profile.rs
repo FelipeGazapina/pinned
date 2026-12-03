@@ -84,9 +84,10 @@ impl Profile {
         self.gemini().join(APP_DIR).join("settings.json")
     }
 
-    /// What each conversation of the account was last doing, as every `agy` on the profile writes it.
-    fn summaries(&self) -> PathBuf {
-        self.gemini().join(APP_DIR).join("jetbox_summaries_proto.pb")
+    /// What each conversation of the account was last doing, as every `agy` on the profile writes it,
+    /// and under the older name that `agy` reads where that one is missing.
+    fn summaries(&self) -> [PathBuf; 2] {
+        ["jetbox_summaries_proto.pb", "jetbox_summaries.pb"].map(|name| self.gemini().join(APP_DIR).join(name))
     }
 
     /// How the profile signs in. It is Google's login unless the user wrote another `auth.type`
@@ -182,9 +183,11 @@ impl Profile {
         if older(version, OLDEST) {
             return Err(StartError::Old(version.to_owned()));
         }
-        // As it authenticates, agy goes on by itself with every conversation this says is at work: one
+        // As it authenticates, agy goes on by itself with every conversation these say is at work: one
         // whose session was closed, and one that another session of the account has open.
-        let _ = std::fs::remove_file(self.summaries());
+        for summaries in self.summaries() {
+            let _ = std::fs::remove_file(summaries);
+        }
         agent.call("authenticate", json!({ "methodId": self.method() }), START_WAIT).map(|_| ()).map_err(auth_error)
     }
 
@@ -345,7 +348,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let profile = Profile { home: dir.path().join("antigravity") };
         profile.prepare().unwrap();
-        std::fs::write(profile.summaries(), "at work").unwrap();
+        for summaries in profile.summaries() {
+            std::fs::write(summaries, "at work").unwrap();
+        }
         let (agent_in, client_out) = std::io::pipe().unwrap();
         let (client_in, mut agent_out) = std::io::pipe().unwrap();
         let agent = Agent::over(client_in, client_out, |_| {});
@@ -354,13 +359,13 @@ mod tests {
             let mut found = vec![];
             for line in BufReader::new(agent_in).lines().take(2) {
                 let asked: Value = serde_json::from_str(&line.unwrap()).unwrap();
-                found.push((asked["method"].as_str().unwrap().to_owned(), summaries.exists()));
+                found.push((asked["method"].as_str().unwrap().to_owned(), summaries.each_ref().map(|s| s.exists())));
                 writeln!(agent_out, "{}", json!({ "jsonrpc": "2.0", "id": asked["id"], "result": {} })).unwrap();
             }
             found
         });
         assert_eq!(profile.handshake(&agent), Ok(()));
-        assert_eq!(serving.join().unwrap(), [("initialize".to_owned(), true), ("authenticate".to_owned(), false)]);
+        assert_eq!(serving.join().unwrap(), [("initialize".to_owned(), [true; 2]), ("authenticate".to_owned(), [false; 2])]);
     }
 
     #[test]

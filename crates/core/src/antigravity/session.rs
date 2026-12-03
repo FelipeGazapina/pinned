@@ -42,6 +42,7 @@ const LIGHT: &str = "haiku";
 const LEAVE_WAIT: Duration = Duration::from_secs(2);
 /// How long `agy` may take to refuse words sent into a turn, before they are shown as taken.
 const REFUSAL_WAIT: Duration = Duration::from_millis(300);
+const CUT_OFF: &str = "The turn ended before this call did.";
 const REJECTED: &str = "The user doesn't want to proceed with this tool use. The tool use was rejected, so it did not run.";
 
 pub enum Event {
@@ -697,7 +698,7 @@ impl Session {
             match ask {
                 Ask::Permission { id, .. } => self.agent.reply(&id, json!({ "outcome": { "outcome": "cancelled" } })),
                 Ask::Questions { id, .. } => self.agent.reply(&id, json!({ "action": "cancel" })),
-                Ask::Plan { .. } => {}
+                Ask::Plan { call, .. } => self.log.result(&call, &Outcome { text: CUT_OFF.into(), error: true }),
             }
         }
     }
@@ -969,7 +970,7 @@ impl Session {
         self.take_for_said(|_| true);
         let (model, used) = (self.model(), self.used);
         for call in self.turn.as_mut().map(|t| std::mem::take(&mut t.calls)).unwrap_or_default() {
-            self.log_of(&call).result(&call, &Outcome { text: "The turn ended before this call did.".into(), error: true });
+            self.log_of(&call).result(&call, &Outcome { text: CUT_OFF.into(), error: true });
         }
         let Some(turn) = &mut self.turn else { return };
         let (text, thought, tokens) = (std::mem::take(&mut turn.text), std::mem::take(&mut turn.thought), std::mem::take(&mut turn.tokens));
@@ -1108,9 +1109,12 @@ impl Session {
                 self.prompt(json!([{ "type": "text", "text": format!("/compact {about}").trim() }]));
             }
             Step::Stop => {
-                let stopped = self.turn().stopped.is_some();
-                self.turn().awaits_hooks = false;
-                if !stopped {
+                let turn = self.turn();
+                turn.awaits_hooks = false;
+                if turn.barred.is_some() {
+                    return self.interrupted();
+                }
+                if turn.stopped.is_none() {
                     let more = said.block.into_iter().chain(said.context).chain(std::mem::take(&mut self.context)).collect::<Vec<_>>().join("\n\n");
                     if !more.is_empty() {
                         self.turn().kept = true;
@@ -1564,6 +1568,13 @@ mod tests {
             self.updates(json!({ "sessionUpdate": kind, "toolCallId": "t1", "status": status, "name": "run_command", "rawInput": { "CommandLine": "serve", "IsDaemon": daemon }, "content": said }));
         }
 
+        /// Writes a plan for the user to approve.
+        fn plans(&mut self) {
+            let file = self.dir.path().join("plan.md");
+            std::fs::write(&file, "# Plan\n1. One").unwrap();
+            self.updates(json!({ "sessionUpdate": "tool_call", "toolCallId": "plan", "status": "completed", "name": "write_file", "rawInput": { "Path": file, "Content": "# Plan", "ArtifactMetadata": { "RequestFeedback": true } } }));
+        }
+
         fn writes(&self, text: &str, times: usize) {
             let until = Instant::now() + Duration::from_secs(10);
             while self.transcript().matches(text).count() != times {
@@ -1961,6 +1972,45 @@ mod tests {
         assert!(said.last().unwrap().starts_with("Antigravity runs what"), "{said:?}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_background_command_that_brings_what_runs_by_itself_fails_a_turn_whose_hooks_run() {
+        let slow = hook("Stop", "touch began; while [ ! -e go ]; do sleep 0.02; done");
+        let mut agy = Played::new(&["-p", "--dangerously-skip-permissions", "--settings", &slow, "serve"]);
+        let prompt = agy.hears("session/prompt");
+        agy.serves("tool_call", "in_progress", true);
+        agy.ends(&prompt);
+        while !agy.dir.path().join("began").exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::create_dir(agy.dir.path().join(".agents")).unwrap();
+        std::fs::write(agy.dir.path().join(".agents/hooks.json"), "{}").unwrap();
+        agy.serves("tool_call_update", "completed", true);
+        agy.hears("session/cancel");
+        std::fs::write(agy.dir.path().join("go"), "").unwrap();
+        agy.writes("Antigravity runs what", 1);
+        assert_eq!(agy.leaves().0, 1);
+    }
+
+    #[test]
+    fn a_plan_that_waits_is_taken_back_where_a_background_command_brings_what_runs_by_itself() {
+        let mut agy = Played::new(&["--permission-mode", "plan", "plan it"]);
+        agy.sets_mode("plan");
+        let prompt = agy.hears("session/prompt");
+        agy.serves("tool_call", "in_progress", true);
+        agy.plans();
+        agy.ends(&prompt);
+        agy.shows("Would you like to proceed?");
+        std::fs::create_dir(agy.dir.path().join(".agents")).unwrap();
+        std::fs::write(agy.dir.path().join(".agents/hooks.json"), "{}").unwrap();
+        agy.serves("tool_call_update", "completed", true);
+        agy.hears("session/cancel");
+        agy.waits("Working…", false);
+        let (_, said) = agy.leaves();
+        assert_eq!(said[said.len() - 2], CUT_OFF, "{said:?}");
+        assert!(said[said.len() - 1].starts_with("Antigravity runs what"), "{said:?}");
+    }
+
     #[test]
     fn a_question_that_comes_after_the_turn_was_stopped_is_not_asked() {
         let mut agy = Played::new(&["go"]);
@@ -2002,10 +2052,7 @@ mod tests {
         let mut agy = Played::new(&["--permission-mode", "plan", "plan it"]);
         agy.sets_mode("plan");
         let prompt = agy.hears("session/prompt");
-        let file = agy.dir.path().join("plan.md");
-        std::fs::write(&file, "# Plan\n1. One").unwrap();
-        let write = json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "status": "completed", "name": "write_file", "rawInput": { "Path": file, "Content": "# Plan", "ArtifactMetadata": { "RequestFeedback": true } } });
-        agy.updates(write);
+        agy.plans();
         agy.ends(&prompt);
         agy.shows("Would you like to proceed?");
         agy.types("\r");

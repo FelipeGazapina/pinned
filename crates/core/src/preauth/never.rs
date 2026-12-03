@@ -711,7 +711,11 @@ impl<'h> Lexer<'h> {
         // A line that ends in here is not the one before the bodies of the here-documents outside.
         let outside = std::mem::take(&mut self.pending);
         self.list(d, true);
-        self.pending = outside;
+        // From 5.2 on, bash reads the body of one left open in here from the lines that follow.
+        if self.shell != Shell::Bash {
+            self.pending.clear();
+        }
+        self.pending.extend(outside);
         self.fetches > before
     }
 
@@ -1257,8 +1261,8 @@ struct Scan<'c, 'a> {
     hits: Vec<NeverHit>,
     tagged: bool,
     pushed: bool,
-    /// The lines it went through, each with the folder it runs in.
-    read: HashSet<(String, Option<PathBuf>)>,
+    /// The lines it went through, each with the folder it runs in and how deep it is nested.
+    read: HashSet<(String, Option<PathBuf>, u8)>,
 }
 
 const DEV_OK: &[&str] = &["/dev/null", "/dev/stdout", "/dev/stderr", "/dev/stdin", "/dev/tty", "/dev/zero"];
@@ -1381,7 +1385,7 @@ impl<'c, 'a> Scan<'c, 'a> {
     // -- a Bash line --------------------------------------------------------------------------
 
     fn line(&mut self, line: &str, cwd: Option<PathBuf>, nest: u8) {
-        if nest > 8 || !self.read.insert((line.to_owned(), cwd.clone())) {
+        if nest > 8 || !self.read.insert((line.to_owned(), cwd.clone(), nest)) {
             return;
         }
         self.production(line);
@@ -2140,6 +2144,8 @@ mod tests {
             ("x=((1 << 2))\ngit push -f", Some(ForcePush)),
             ("((echo \"1) first\"; git push -f))", Some(ForcePush)),
             ("git commit -m \"$(cat <<E)\"\ngit push -f\nE", Some(ForcePush)),
+            ("git commit -m \"$(cat <<E)\"\nit's done\nE\ngit push -f", Some(ForcePush)),
+            ("cat <<A \"$(cat <<B)\"\n'\nB\n\"\nA\ngit push -f", Some(ForcePush)),
             ("cat <<A <<B; git push -f\nno end", Some(ForcePush)),
         ]);
     }
