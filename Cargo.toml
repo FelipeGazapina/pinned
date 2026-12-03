@@ -45,7 +45,9 @@ windows-sys = { version = "0.61", features = ["Win32_System_Power"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
 tauri-plugin-single-instance = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
 # Already in the build through wry; the browser panel reads the page's back-forward list from it.
 webkit2gtk = { version = "2.0", features = ["v2_8"] }

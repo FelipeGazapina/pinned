@@ -631,9 +631,9 @@ fn main() {
     let launch = Launch::prepare(&exe).expect("could not prepare claude launch");
     // A second launch hands over to the running app, which shows its window, instead of starting
     // a second process that would take over the same sessions and hub link. It must come first.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let builder = tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app, _, _| settle(app, Moment::Reopen)));
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let builder = tauri::Builder::default();
     let builder = builder
         .plugin(tauri_plugin_dialog::init())
@@ -717,10 +717,8 @@ fn main() {
             let updater = handle.clone();
             let machine = Machine::new(launch, config.clone(), from_arg, move |event: MachineEvent| drop(handle.emit("machine", event)));
             machine.set_installer(Arc::new(DesktopUpdate { app: updater }));
-            // macOS and Linux (through the single-instance plugin) bring the window back when the
-            // app is opened again. On Windows a second launch is a second process, which would come
-            // up with no window too and take over the same sessions and the same hub link, so the
-            // setting is not offered there.
+            // Run in the background is not offered on Windows, where the app has not been tried
+            // without its window.
             if cfg!(any(target_os = "macos", target_os = "linux")) {
                 machine.set_window(Arc::new(DesktopWindow { app: app.handle().clone() }));
             }
