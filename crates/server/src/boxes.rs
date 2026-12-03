@@ -973,10 +973,9 @@ const PROJECTS_WAIT: Duration = Duration::from_secs(10);
 /// Where to add the Claude token a box needs.
 const ADD_TOKEN: &str = "add it in Settings › Integrations › Upstash Box › Claude token per account";
 
-/// Refuses `account` when no Claude token is kept for it, before any box is reserved or billed. A
-/// box never signs in as another account instead.
-/// Whether `account` may sign a box in, given what the machines report of it: a provider that can't
-/// run in a box refuses first, then a missing Claude token.
+/// Whether `account` may sign a box in, given what the machines report of it. Runs before any box
+/// is reserved or billed: a provider that can't run in a box refuses first, then a missing Claude
+/// token. A box never signs in as another account instead.
 fn may_sign_in(machines: &[MachineView], account: &str, token_kept: bool, project: Option<&str>) -> Result<(), String> {
     if let Some(reason) = provider_refusal(machines, account) {
         return Err(reason);
