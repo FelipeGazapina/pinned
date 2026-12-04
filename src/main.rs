@@ -946,10 +946,10 @@ fn watch_full_screen(app: &AppHandle) {
     *app.state::<Panel>().full_screen.lock().unwrap() = Default::default();
     ONCE.call_once(|| unsafe {
         for (name, passage) in [
-            (NSWindowWillEnterFullScreenNotification, Passage::Starts),
-            (NSWindowWillExitFullScreenNotification, Passage::Starts),
-            (NSWindowDidEnterFullScreenNotification, Passage::Ends),
-            (NSWindowDidExitFullScreenNotification, Passage::Ends),
+            (NSWindowWillEnterFullScreenNotification, Passage::Enters),
+            (NSWindowDidEnterFullScreenNotification, Passage::IsIn),
+            (NSWindowWillExitFullScreenNotification, Passage::Leaves),
+            (NSWindowDidExitFullScreenNotification, Passage::IsOut),
         ] {
             let app = app.clone();
             let heard = block2::RcBlock::new(move |note: std::ptr::NonNull<NSNotification>| {
@@ -965,7 +965,7 @@ fn watch_full_screen(app: &AppHandle) {
         // can learn them after its first window is made.
         let Some(delegate) = AnyClass::get(c"TaoWindowDelegate") else { return };
         type Failed = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
-        for (name, passage) in [(sel!(windowDidFailToEnterFullScreen:), Passage::Ends), (sel!(windowDidFailToExitFullScreen:), Passage::FailsToLeave)] {
+        for (name, passage) in [(sel!(windowDidFailToEnterFullScreen:), Passage::IsOut), (sel!(windowDidFailToExitFullScreen:), Passage::FailsToLeave)] {
             let tao = delegate.instance_method(name).map(|method| std::mem::transmute::<Imp, Failed>(method.implementation()));
             let app = app.clone();
             let heard = block2::RcBlock::new(move |this: *mut AnyObject, window: *mut AnyObject| {
@@ -982,10 +982,48 @@ fn watch_full_screen(app: &AppHandle) {
 
 #[cfg(target_os = "macos")]
 fn full_screen_passes(app: &AppHandle, passage: background::Passage, window: usize) {
-    let main = main_ns_window(app).map(|main| objc2::rc::Retained::as_ptr(&main) as usize);
-    if app.state::<Panel>().full_screen.lock().unwrap().passes(passage, window, main) {
-        // By then tao has heard the same news.
-        after_this_event(app, close_main);
+    if floats(app) {
+        return;
+    }
+    let main = main_ns_window(app);
+    let place = main.as_deref().and_then(place);
+    let main = main.map(|main| objc2::rc::Retained::as_ptr(&main) as usize);
+    let landing = app.state::<Panel>().full_screen.lock().unwrap().passes(passage, window, main, place);
+    if landing == background::Landing::default() {
+        return;
+    }
+    let app = app.clone();
+    let land = block2::RcBlock::new(move || {
+        if let Some(before) = landing.before {
+            put_back(&app, before);
+        }
+        if landing.closes {
+            after_this_event(&app, close_main);
+        }
+    });
+    // After tao has heard the same news, and outside its events, for the reason `leave_full_screen` gives.
+    unsafe { objc2_foundation::NSOperationQueue::mainQueue().addOperationWithBlock(&land) };
+}
+
+/// None while the window is on no screen.
+#[cfg(target_os = "macos")]
+fn place(window: &objc2_app_kit::NSWindow) -> Option<background::Place> {
+    let frame = |rect: objc2_foundation::NSRect| background::Frame {
+        x: rect.origin.x,
+        y: rect.origin.y,
+        width: rect.size.width,
+        height: rect.size.height,
+    };
+    Some(background::Place { window: frame(window.frame()), screen: frame(window.screen()?.visibleFrame()) })
+}
+
+/// Gives the main window, now out of full screen, the size it had before.
+#[cfg(target_os = "macos")]
+fn put_back(app: &AppHandle, before: background::Place) {
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+    let Some(main) = main_ns_window(app) else { return };
+    if let Some(background::Frame { x, y, width, height }) = place(&main).and_then(|now| now.correction(before)) {
+        main.setFrame_display(NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)), false);
     }
 }
 

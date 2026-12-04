@@ -129,19 +129,75 @@ impl<Next> Retired<Next> {
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, PartialEq)]
 pub enum Passage {
-    Starts,
-    /// The window is in or out, or it failed to enter and is out.
-    Ends,
+    Enters,
+    IsIn,
+    Leaves,
+    /// The window left, or it failed to enter.
+    IsOut,
     /// The window is still in full screen.
     FailsToLeave,
 }
 
-/// The main window's passage into or out of full screen, and the close that waits for its end.
+/// A rectangle of the screen, as AppKit gives it: in points, from the bottom left.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Frame {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// A window's frame, and the part of its screen that the menu bar and the Dock leave free.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Place {
+    pub window: Frame,
+    pub screen: Frame,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Place {
+    /// The frame to set on a window that is here after full screen and was at `before` ahead of it.
+    /// AppKit brings back the last size the user gave the window and forgets one set by code since.
+    /// None when the size is right. On a screen that changed, the frame is moved and cut to fit.
+    pub fn correction(self, before: Place) -> Option<Frame> {
+        let Place { window, screen } = self;
+        let Frame { x, y, width, height } = before.window;
+        if (window.width, window.height) == (width, height) {
+            return None;
+        }
+        if screen == before.screen {
+            return Some(before.window);
+        }
+        let (width, height) = (width.min(screen.width), height.min(screen.height));
+        Some(Frame {
+            x: x.min(screen.x + screen.width - width).max(screen.x),
+            y: y.min(screen.y + screen.height - height).max(screen.y),
+            width,
+            height,
+        })
+    }
+}
+
+/// What is left to do with the main window when a passage ends.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Landing {
+    /// Where the window was before full screen, now that it is out.
+    pub before: Option<Place>,
+    /// Whether to close it again, after its frame is right.
+    pub closes: bool,
+}
+
+/// The main window's passage into or out of full screen, where it was before, and the close that
+/// waits for the passage to end.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Default)]
 pub struct FullScreen {
     moving: bool,
     closing: bool,
+    before: Option<Place>,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -164,15 +220,24 @@ impl FullScreen {
         self.closing && !self.moving
     }
 
-    /// Whether to close the `main` window again, now that its passage is over. The passage is of
-    /// `window`, and changes nothing when that is another one; both are addresses. A failure to leave
-    /// drops the close, so the user's next way out of full screen does not hide the window.
-    pub fn passes(&mut self, passage: Passage, window: usize, main: Option<usize>) -> bool {
+    /// Follows the `main` window, which is at `place`. The passage is of `window`, and changes nothing
+    /// when that is another one; both are addresses. A failure to leave drops the close, so the user's
+    /// next way out of full screen does not hide the window.
+    pub fn passes(&mut self, passage: Passage, window: usize, main: Option<usize>, place: Option<Place>) -> Landing {
         if main != Some(window) {
-            return false;
+            return Landing::default();
         }
-        self.moving = passage == Passage::Starts;
-        !self.moving && std::mem::take(&mut self.closing) && passage == Passage::Ends
+        if passage == Passage::Enters {
+            self.before = place;
+        }
+        self.moving = matches!(passage, Passage::Enters | Passage::Leaves);
+        if self.moving {
+            return Landing::default();
+        }
+        Landing {
+            before: if passage == Passage::IsOut { self.before.take() } else { None },
+            closes: std::mem::take(&mut self.closing) && passage != Passage::FailsToLeave,
+        }
     }
 }
 
@@ -290,7 +355,7 @@ mod tests {
 
     /// Whether the main window is closed again after each of `passages`.
     fn closes<const N: usize>(main: &mut FullScreen, passages: [Passage; N]) -> [bool; N] {
-        passages.map(|passage| main.passes(passage, 1, Some(1)))
+        passages.map(|passage| main.passes(passage, 1, Some(1), None).closes)
     }
 
     /// A window in full screen that was closed and is on its way out.
@@ -298,7 +363,7 @@ mod tests {
         let mut main = FullScreen::default();
         main.close();
         assert!(main.must_leave());
-        assert_eq!(closes(&mut main, [Passage::Starts]), [false]);
+        assert_eq!(closes(&mut main, [Passage::Leaves]), [false]);
         main
     }
 
@@ -307,7 +372,7 @@ mod tests {
         let mut main = leaving();
         main.close();
         assert!(!main.must_leave(), "it is leaving already");
-        assert_eq!(closes(&mut main, [Passage::Ends, Passage::Ends]), [true, false]);
+        assert_eq!(closes(&mut main, [Passage::IsOut, Passage::IsOut]), [true, false]);
     }
 
     #[test]
@@ -317,38 +382,109 @@ mod tests {
         assert!(!main.is_moving());
         main.close();
         assert!(main.must_leave());
-        assert_eq!(closes(&mut main, [Passage::Starts, Passage::Ends]), [false, true]);
+        assert_eq!(closes(&mut main, [Passage::Leaves, Passage::IsOut]), [false, true]);
     }
 
     #[test]
     fn leaving_by_the_green_button_after_a_failure_does_not_close_the_window() {
-        assert_eq!(closes(&mut leaving(), [Passage::FailsToLeave, Passage::Starts, Passage::Ends]), [false; 3]);
+        assert_eq!(closes(&mut leaving(), [Passage::FailsToLeave, Passage::Leaves, Passage::IsOut]), [false; 3]);
     }
 
     #[test]
     fn a_close_on_the_way_in_waits_for_the_end_and_is_not_kept_after_it() {
-        let mut main = FullScreen::default();
-        assert_eq!(closes(&mut main, [Passage::Starts]), [false]);
-        assert!(main.is_moving());
-        main.close();
-        assert!(!main.must_leave(), "macOS would not take the order yet");
-        assert_eq!(closes(&mut main, [Passage::Ends]), [true], "from full screen, or from a failure to enter it");
-        assert_eq!(closes(&mut main, [Passage::Starts, Passage::Ends]), [false; 2]);
+        for end in [Passage::IsIn, Passage::IsOut] {
+            let mut main = FullScreen::default();
+            assert_eq!(closes(&mut main, [Passage::Enters]), [false]);
+            assert!(main.is_moving());
+            main.close();
+            assert!(!main.must_leave(), "macOS would not take the order yet");
+            assert_eq!(closes(&mut main, [end]), [true], "from full screen, or from a failure to enter it");
+            assert_eq!(closes(&mut main, [Passage::Leaves, Passage::IsOut]), [false; 2]);
+        }
     }
 
     #[test]
     fn another_window_leaving_full_screen_does_not_close_the_main_one() {
         let mut main = leaving();
-        assert!(!main.passes(Passage::Ends, 2, Some(1)));
-        assert!(!main.passes(Passage::Ends, 2, None), "the main window is gone");
+        assert!(!main.passes(Passage::IsOut, 2, Some(1), None).closes);
+        assert!(!main.passes(Passage::IsOut, 2, None, None).closes, "the main window is gone");
         assert!(main.is_moving(), "the main window is still on its way out");
-        assert_eq!(closes(&mut main, [Passage::Ends]), [true]);
+        assert_eq!(closes(&mut main, [Passage::IsOut]), [true]);
     }
 
     #[test]
     fn opening_the_app_calls_the_close_off() {
         let mut main = leaving();
         main.call_off();
-        assert_eq!(closes(&mut main, [Passage::Ends]), [false]);
+        assert_eq!(closes(&mut main, [Passage::IsOut]), [false]);
+    }
+
+    const SCREEN: Frame = Frame { x: 0.0, y: 70.0, width: 1440.0, height: 800.0 };
+    const BORN: Place = Place { window: Frame { x: 340.0, y: 240.0, width: 760.0, height: 460.0 }, screen: SCREEN };
+    const GROWN: Place = Place { window: Frame { x: 340.0, y: 80.0, width: 980.0, height: 620.0 }, screen: SCREEN };
+    const FILLING: Place = Place { window: Frame { x: 0.0, y: 0.0, width: 1440.0, height: 900.0 }, screen: SCREEN };
+
+    /// A window in full screen that was at `GROWN` before.
+    fn filling() -> FullScreen {
+        let mut main = FullScreen::default();
+        assert_eq!(main.passes(Passage::Enters, 1, Some(1), Some(GROWN)), Landing::default());
+        assert_eq!(main.passes(Passage::IsIn, 1, Some(1), Some(FILLING)), Landing::default());
+        main
+    }
+
+    #[test]
+    fn leaving_full_screen_goes_back_to_the_place_before_it_once() {
+        let mut main = filling();
+        assert_eq!(main.passes(Passage::Leaves, 1, Some(1), Some(FILLING)), Landing::default());
+        assert_eq!(main.passes(Passage::IsOut, 1, Some(1), Some(BORN)), Landing { before: Some(GROWN), closes: false });
+        assert_eq!(main.passes(Passage::IsOut, 1, Some(1), Some(BORN)), Landing::default());
+    }
+
+    #[test]
+    fn a_window_closed_in_full_screen_goes_back_to_its_place_and_closes() {
+        let mut main = filling();
+        main.close();
+        assert_eq!(main.passes(Passage::Leaves, 1, Some(1), Some(FILLING)), Landing::default());
+        assert_eq!(main.passes(Passage::IsOut, 1, Some(1), Some(BORN)), Landing { before: Some(GROWN), closes: true });
+    }
+
+    #[test]
+    fn a_failure_to_leave_keeps_the_place_for_the_next_way_out() {
+        let mut main = filling();
+        for passage in [Passage::Leaves, Passage::FailsToLeave, Passage::Leaves] {
+            assert_eq!(main.passes(passage, 1, Some(1), Some(FILLING)), Landing::default());
+        }
+        assert_eq!(main.passes(Passage::IsOut, 1, Some(1), Some(BORN)).before, Some(GROWN));
+    }
+
+    #[test]
+    fn another_window_in_full_screen_leaves_the_place_of_the_main_one() {
+        let mut main = filling();
+        for passage in [Passage::Enters, Passage::IsIn, Passage::Leaves, Passage::IsOut] {
+            assert_eq!(main.passes(passage, 2, Some(1), Some(FILLING)), Landing::default());
+        }
+        assert_eq!(main.passes(Passage::IsOut, 1, Some(1), Some(BORN)).before, Some(GROWN));
+    }
+
+    #[test]
+    fn a_size_set_by_code_comes_back_after_full_screen() {
+        assert_eq!(BORN.correction(GROWN), Some(GROWN.window));
+    }
+
+    #[test]
+    fn a_window_that_comes_back_at_its_size_is_left_alone() {
+        assert_eq!(GROWN.correction(GROWN), None);
+        let moved = Place { window: Frame { x: 12.0, ..GROWN.window }, ..GROWN };
+        assert_eq!(moved.correction(GROWN), None, "AppKit chose another spot for it");
+    }
+
+    #[test]
+    fn a_window_out_of_reach_is_brought_onto_the_screen_it_is_on() {
+        let small = Frame { x: 0.0, y: 50.0, width: 900.0, height: 600.0 };
+        let now = Place { window: Frame { x: 100.0, y: 100.0, width: 760.0, height: 460.0 }, screen: small };
+        let right = Place { window: Frame { x: 2000.0, y: 300.0, width: 800.0, height: 500.0 }, screen: Frame { x: 1440.0, ..SCREEN } };
+        assert_eq!(now.correction(right), Some(Frame { x: 100.0, y: 150.0, width: 800.0, height: 500.0 }));
+        let below = Place { window: Frame { x: -1500.0, y: -900.0, width: 980.0, height: 620.0 }, screen: Frame { x: -1600.0, y: -1000.0, ..SCREEN } };
+        assert_eq!(now.correction(below), Some(small), "cut to the size of the screen");
     }
 }
