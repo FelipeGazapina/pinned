@@ -178,6 +178,12 @@ pub enum Effect {
         connector: String,
         text: String,
     },
+    /// Post `text` as a new message in the Slack channel `channel`.
+    PostInChannel {
+        connector: String,
+        channel: String,
+        text: String,
+    },
     /// File a Linear issue for the run's Slack thread.
     FileIssue {
         connector: String,
@@ -521,8 +527,8 @@ pub fn session_steps(library: &Library, connector: &str) -> usize {
     count(library, connector, &mut Vec::new())
 }
 
-/// Whether the branch out of `port` acts on its own, hub-side: it reaches a reply, a file-issue or
-/// a page, and no talk, session or call, which would need the thread's session.
+/// Whether the branch out of `port` acts on its own, hub-side: it reaches a reply, a post in a
+/// channel, a file-issue or a page, and no talk, session or call, which would need the thread's session.
 pub fn branch_without_session(library: &Library, connector: &str, from: &NodeId, port: &PortId) -> bool {
     let Some(graph) = library.get(connector) else {
         return false;
@@ -536,7 +542,7 @@ pub fn branch_without_session(library: &Library, connector: &str, from: &NodeId,
         let Some(node) = graph.node(&id) else { return false };
         match &node.kind {
             NodeKind::Talk { .. } | NodeKind::Session(_) | NodeKind::Call { .. } | NodeKind::Trigger { .. } => return false,
-            NodeKind::Reply { .. } | NodeKind::FileIssue { .. } | NodeKind::Page { .. } => acts = true,
+            NodeKind::Reply { .. } | NodeKind::PostInChannel { .. } | NodeKind::FileIssue { .. } | NodeKind::Page { .. } => acts = true,
             NodeKind::Stop
             | NodeKind::Join(_)
             | NodeKind::StagePicked
@@ -647,6 +653,7 @@ fn step(run: &mut Run, library: &Library) -> Next {
         NodeKind::Page { group } => Next::Act(Effect::Page { connector, group }),
         NodeKind::StagePicked => Next::Act(Effect::StagePicked { connector }),
         NodeKind::Reply { text } => Next::Act(Effect::Reply { connector, text }),
+        NodeKind::PostInChannel { channel, text } => Next::Act(Effect::PostInChannel { connector, channel, text }),
         NodeKind::FileIssue { team, label, assignee, title, description } => Next::Act(Effect::FileIssue {
             connector,
             team,
@@ -847,6 +854,12 @@ fn apply(
         (Effect::Reply { connector, text }, Supplied::Done) => {
             let node = front_node(run)?;
             record(run, &connector, &node, json!({ "reply": text }), at);
+            follow_out(run);
+            Ok(())
+        }
+        (Effect::PostInChannel { connector, channel, .. }, Supplied::Done) => {
+            let node = front_node(run)?;
+            record(run, &connector, &node, json!({ "post-in-channel": channel }), at);
             follow_out(run);
             Ok(())
         }
@@ -1222,6 +1235,7 @@ fn path_pages(
             | NodeKind::Join(_)
             | NodeKind::StagePicked
             | NodeKind::Reply { .. }
+            | NodeKind::PostInChannel { .. }
             | NodeKind::FileIssue { .. }
             | NodeKind::TakeIssue { .. }
             | NodeKind::MoveColumn { .. }
@@ -1406,6 +1420,12 @@ fn front(run: &Run) -> Result<(String, NodeId), String> {
     Ok((frame.connector.clone(), node))
 }
 
+/// The name of the step the run is at, for an error a person reads.
+pub fn step_name(run: &Run, library: &Library) -> String {
+    let Ok((connector, id)) = front(run) else { return "a step".into() };
+    library.get(&connector).and_then(|graph| graph.node(&id)).map_or(id.0, |node| node.name.clone())
+}
+
 fn front_node(run: &Run) -> Result<NodeId, String> {
     front(run).map(|(_, node)| node)
 }
@@ -1469,6 +1489,7 @@ fn own_prompt(run: &Run, effect: &Effect) -> String {
         | Effect::Page { .. }
         | Effect::StagePicked { .. }
         | Effect::Reply { .. }
+        | Effect::PostInChannel { .. }
         | Effect::FileIssue { .. }
         | Effect::TakeIssue { .. }
         | Effect::MoveColumn { .. } => String::new(),
@@ -1482,6 +1503,7 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::Page { .. } => "page",
         Effect::StagePicked { .. } => "stage-picked",
         Effect::Reply { .. } => "reply",
+        Effect::PostInChannel { .. } => "post-in-channel",
         Effect::FileIssue { .. } => "file-issue",
         Effect::TakeIssue { .. } => "take-issue",
         Effect::MoveColumn { .. } => "move-column",
@@ -1660,6 +1682,7 @@ mod tests {
                         | Effect::Page { .. }
                         | Effect::StagePicked { .. }
                         | Effect::Reply { .. }
+                        | Effect::PostInChannel { .. }
                         | Effect::FileIssue { .. }
                         | Effect::TakeIssue { .. }
                         | Effect::MoveColumn { .. }

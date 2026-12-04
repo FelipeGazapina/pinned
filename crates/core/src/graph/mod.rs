@@ -103,6 +103,14 @@ pub enum NodeKind {
         #[serde(default)]
         text: String,
     },
+    /// Posts `text` as a new message in the Slack channel `channel`, hub-side, whatever started the
+    /// run. `channel` is a name, with or without `#`, or an id. It is never a template.
+    PostInChannel {
+        #[serde(default)]
+        channel: String,
+        #[serde(default)]
+        text: String,
+    },
     /// Files a Linear issue for the run's Slack thread, hub-side, linking back to the thread.
     /// An issue the thread already filed is answered, never filed twice.
     FileIssue {
@@ -419,6 +427,7 @@ impl NodeKind {
             | NodeKind::Page { .. }
             | NodeKind::StagePicked
             | NodeKind::Reply { .. }
+            | NodeKind::PostInChannel { .. }
             | NodeKind::FileIssue { .. }
             | NodeKind::TakeIssue { .. }
             | NodeKind::MoveColumn { .. }
