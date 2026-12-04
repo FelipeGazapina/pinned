@@ -196,7 +196,9 @@ class Hub {
     const perf = globalThis.pinnedPerf;
     const done = perf
       ? frame.type === "hub" && frame.call?.cmd === "team"
-        ? perf.startRpc("team", frame.call?.op?.op ?? "unknown")
+        ? frame.call.op?.op === "hub"
+          ? perf.startRpc("hub", frame.call.op.call?.cmd ?? "unknown")
+          : perf.startRpc("team", frame.call.op?.op ?? "unknown")
         : frame.type === "hub"
           ? perf.startRpc("hub", frame.call?.cmd ?? "unknown")
           : perf.startRpc("remote", frame.call?.cmd ?? frame.type ?? "unknown")
@@ -208,7 +210,7 @@ class Hub {
           resolve(value);
         },
         reject: (err) => {
-          done?.(false);
+          done?.(false, err);
           reject(err);
         },
       });

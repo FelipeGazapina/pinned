@@ -3731,7 +3731,7 @@ settingsSection({ page: "connectors", label: "Workflows", icon: "workflow", show
     if (page === "connectors") redraw();
   });
 }, search: [{ title: "Workflows", terms: ["linear label status assigned column slack mention github issue issues pr pull request ci checks review merge automation trigger posthog error errors observability"] }] });
-settingsSection({ page: "account", label: "Account", icon: "circle-user", show: () => showAccount(), search: [{ title: "Password", terms: ["account change sign in out email"] }] });
+settingsSection({ page: "account", label: "Account", icon: "circle-user", show: () => showAccount(), search: [{ title: "Password", terms: ["account change sign in out email"] }, { title: "Share usage and errors", terms: ["telemetry analytics privacy diagnostics crashes"], when: () => globalThis.pinnedTelemetry?.standing !== "unavailable" }] });
 settingsSection({ page: "machines", label: "Machines", icon: "server", show: () => showMachinesAndRecheckSync(), search: [{ title: "Machines", terms: ["pair rename remove server node computer run in the background window"] }] });
 settingsSection({ page: "archive", label: "Archive", icon: "archive", show: () => showArchive(), search: [{ title: "Archive", terms: ["archived threads unarchive delete restore"] }] });
 document.getElementById("settings-toggle").onclick = toggleSettings;
