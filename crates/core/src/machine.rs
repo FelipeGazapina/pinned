@@ -1012,6 +1012,11 @@ impl Tab {
         args
     }
 
+    /// The tab's conversation is `session`, whose plans it shows now or once it starts again.
+    fn holds(&self, session: &str) -> bool {
+        self.claude_session.as_deref() == Some(session) || self.ended_session.as_deref() == Some(session)
+    }
+
     /// No session runs or starts here since one ended, so a hook that comes now was still on its way.
     fn over(&self) -> bool {
         self.ended && !self.starting
@@ -3587,7 +3592,7 @@ impl Machine {
             let closed = tabs.remove(tab);
             let owned: Vec<PathBuf> = tabs.values().filter_map(|t| t.made.clone()).collect();
             // A session no other tab holds is gone, and its plans with it.
-            let gone = closed.as_ref().and_then(|t| t.claude_session.clone().or(t.ended_session.clone()).or(t.left_session.clone())).filter(|s| !tabs.values().any(|t| t.claude_session.as_ref() == Some(s)));
+            let gone = closed.as_ref().and_then(|t| t.claude_session.clone().or(t.ended_session.clone()).or(t.left_session.clone())).filter(|s| !tabs.values().any(|t| t.holds(s)));
             (closed, owned, tabs.is_empty(), gone)
         };
         if let Some(session) = gone {
@@ -4358,7 +4363,7 @@ impl Machine {
     /// A session another tab still holds keeps its plans there too.
     fn carry_plans(&self, tab: &str, old: Option<String>, new: &str) {
         let Some(old) = old.filter(|old| old != new) else { return };
-        let still_held = self.tabs.lock().unwrap().iter().any(|(id, t)| id != tab && t.claude_session.as_deref() == Some(old.as_str()));
+        let still_held = self.tabs.lock().unwrap().iter().any(|(id, t)| id != tab && t.holds(&old));
         if self.plans.lock().unwrap().carry(&old, new, still_held) {
             self.emit_tabs();
         }
@@ -22952,6 +22957,31 @@ Have another model review a risky change before it goes ahead.";
         m.close_tab(&third);
         assert_eq!(titles(&holder), ["Fix login"], "closing a tab that shares the session keeps its plans");
         assert_eq!(ask_as(&holder, json!({ "name": "plan_step", "step": "s1", "state": "done" })), Ok("p1 rev 2: Fix login\nl1 Build: s1 done".into()));
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_ended_captain_keeps_its_plans_when_another_tab_on_its_session_moves_on_or_closes() {
+        let dir = temp("plans-ended");
+        let (m, sock, project, ended, other) = captain_and_thread(&dir);
+        m.tab(&other, |t| t.env = role_env(Role::Orchestrator, &project)).unwrap();
+        let plan = json!({ "name": "plan_set", "title": "Fix login", "lists": [{ "name": "Build", "steps": [{ "name": "Write" }] }] });
+        assert!(ask(&sock, &json!({ "kind": "project", "tab": ended, "tool": plan }).to_string()).is_ok());
+        m.record_session(&other, "cap-1".into(), None);
+        keep_transcript(&m.accounts.home(&m.tab(&ended, |t| t.account.clone()).unwrap()), "cap-1");
+        m.end_session(&ended, None);
+        let saved = || std::fs::read_to_string(dir.join("config/plans.json")).unwrap();
+
+        m.record_session(&other, "cap-2".into(), None);
+        assert!(saved().contains("cap-1") && saved().contains("cap-2"), "the other tab moved on: {}", saved());
+        m.record_session(&other, "cap-1".into(), None);
+        m.close_tab(&other);
+        assert!(saved().contains("cap-1"), "the other tab closed: {}", saved());
+
+        m.start_claude(&ended, 80, 24).unwrap();
+        assert_eq!(glances_on(&m, &ended)[0]["title"], "Fix login", "the Captain that starts again shows its plan");
         m.quit();
         let _ = std::fs::remove_dir_all(dir);
     }
