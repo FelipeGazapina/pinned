@@ -450,7 +450,7 @@ async function dictationAllowed() {
 }
 
 async function startDictation() {
-  if (dictationState.want || dictationUnavailable()) return;
+  if (document.hidden || dictationState.want || dictationUnavailable()) return;
   dictationState.want = true;
   dictationState.live = null;
   dictationState.session = { raw: [], cleaned: [], startedAt: Date.now() };

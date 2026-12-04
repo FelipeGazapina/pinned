@@ -274,9 +274,7 @@ test("the web UI on Linux keeps dictation enabled for the browser's engine", () 
   assert.equal(button.title, "Dictate with your voice");
 });
 
-// The native side stops its helper as it hides the window. The page starts a helper that stops while
-// the session is wanted, so it must have given the session up first.
-test("hiding the window ends the dictation, and the stopped helper is not started again", async () => {
+function loadDictationSession({ hidden }) {
   const src = readFileSync(new URL("./gui-dictation.js", import.meta.url), "utf8");
   const between = (from, to) => src.slice(src.indexOf(from), src.indexOf(to, src.indexOf(from)));
   const handlers = {};
@@ -285,6 +283,7 @@ test("hiding the window ends the dictation, and the stopped helper is not starte
   const context = {
     TAURI: {},
     IS_MAC: true,
+    document: { hidden },
     account: null,
     prompt: { focus: noop },
     composerNote: { textContent: "" },
@@ -297,7 +296,13 @@ test("hiding the window ends the dictation, and the stopped helper is not starte
   vm.createContext(context);
   vm.runInContext(`const DICTATION_ALLOWED_NOTE = "";\n${between("async function startDictation()", "/** The session the helper dropped")}
     ${between("/** The session the helper dropped", "function dropWebDictation")}\n${between('if (TAURI) listen("dictation://toggle"', "renderDictationButton();")}`, context);
+  return { context, handlers, invoked };
+}
 
+// The native side stops its helper as it hides the window. The page starts a helper that stops while
+// the session is wanted, so it must have given the session up first.
+test("hiding the window ends the dictation, and the stopped helper is not started again", async () => {
+  const { context, handlers, invoked } = loadDictationSession({ hidden: false });
   await context.startDictation();
   handlers["dictation://status"]({ running: false });
   assert.deepEqual(invoked, ["dictation_start", "dictation_start"], "a helper that stops by itself is started again");
@@ -307,4 +312,18 @@ test("hiding the window ends the dictation, and the stopped helper is not starte
   status({ running: false });
   assert.deepEqual(invoked, ["dictation_start", "dictation_start", "dictation_stop"]);
   assert.equal(context.dictationState.want, false);
+});
+
+test("a tap of fn while the window is hidden starts no dictation", async () => {
+  const { context, invoked } = loadDictationSession({ hidden: true });
+  await context.startDictation();
+  assert.deepEqual(invoked, []);
+  assert.equal(context.dictationState.want, false);
+});
+
+test("a tap of fn while the window is visible starts the dictation", async () => {
+  const { context, invoked } = loadDictationSession({ hidden: false });
+  await context.startDictation();
+  assert.deepEqual(invoked, ["dictation_start"]);
+  assert.equal(context.dictationState.want, true);
 });

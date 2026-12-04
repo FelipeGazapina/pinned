@@ -46,7 +46,7 @@ pub fn watch(app: &AppHandle) {
     use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSEventType};
     use std::cell::Cell;
     use std::ptr::NonNull;
-    use tauri::Emitter;
+    use tauri::{Emitter, Manager};
 
     let app = app.clone();
     let tap = Cell::new(Tap::Idle);
@@ -61,7 +61,7 @@ pub fn watch(app: &AppHandle) {
         };
         let (next, tapped) = tap.get().feed(key);
         tap.set(next);
-        if tapped {
+        if tapped && app.get_window("main").is_some_and(|main| main.is_visible().unwrap_or(false)) {
             let _ = app.emit(EVENT_TOGGLE, ());
         }
         event.as_ptr()
