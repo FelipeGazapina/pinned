@@ -846,8 +846,7 @@ struct Tab {
     /// `permission_mode` is the mode the running session is in: a hook reported it, or the start
     /// asked for it. A bare resume starts in the default mode whatever was recorded before.
     mode_live: bool,
-    /// The permission mode the last non-wake start named, kept across a wake from sleep only when
-    /// the wake names the same mode.
+    /// The permission mode named by the last start that did not wake the session from sleep.
     started_mode: Option<String>,
     /// The effort the running session was started at, when its start named one. A resume starts
     /// at the default effort whatever the conversation ran at before.
@@ -2933,7 +2932,9 @@ impl Machine {
             let named = |flag: &str| args.iter().position(|a| a == flag).and_then(|at| args.get(at + 1).cloned());
             let mode = named("--permission-mode");
             t.mode_live = mode.is_some();
-            t.started_mode = if slept { mode.filter(|mode| t.started_mode.as_ref() == Some(mode)) } else { mode };
+            if !slept {
+                t.started_mode = mode;
+            }
             t.effort = named("--effort");
             let keeps_model = t.account.provider == Provider::Antigravity && args.iter().any(|a| a == "--resume");
             if let Some(model) = t.model.clone().filter(|_| !keeps_model && !args.iter().any(|a| a == "--model")) {
@@ -11366,24 +11367,29 @@ pub(crate) mod tests {
     fn a_mode_switched_to_during_a_conversation_does_not_come_back_after_sleep_and_end() {
         let (m, dir, claude, _tab) = killed_mid_turn("ended-modes-sleep", true);
         let auto: &[&str] = &["--permission-mode", "auto"];
-        let cases: [(&[&str], &[&str]); 2] = [
-            (&[], &["--resume", "s1"]),
-            (auto, &["--resume", "s1", "--permission-mode", "auto"]),
+        // What the tab opened with, the mode it slept and woke in before it went to auto, and what the
+        // next start adds.
+        let cases: [(&[&str], &str, &[&str]); 3] = [
+            (&[], "auto", &["--resume", "s1"]),
+            (auto, "auto", &["--resume", "s1", "--permission-mode", "auto"]),
+            (auto, "plan", &["--resume", "s1", "--permission-mode", "auto"]),
         ];
-        for (opened, next) in cases {
+        for (opened, slept_in, next) in cases {
             let tab = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), opened.iter().map(|arg| arg.to_string()).collect(), vec![], false, None);
+            let reports = |mode: &str| m.record_event(AgentEvent { permission_mode: Some(mode.into()), ..hook(&tab, AgentStatus::Done) });
             m.start_claude(&tab, 80, 24).unwrap();
             started(&claude, &tab);
-            m.record_event(AgentEvent { permission_mode: Some("auto".into()), ..hook(&tab, AgentStatus::Done) });
+            reports(slept_in);
             for wake in ["first", "second"] {
                 m.rest(&tab, true, SystemTime::now() + REST_AFTER);
-                assert!(m.tab(&tab, |t| t.asleep).unwrap(), "opened with {opened:?}, {wake} sleep");
+                assert!(m.tab(&tab, |t| t.asleep).unwrap(), "opened with {opened:?}, {wake} sleep in {slept_in}");
                 m.wake(&tab, 80, 24).unwrap();
-                assert_eq!(started(&claude, &tab)[4..], ["--resume", "s1", "--permission-mode", "auto"], "opened with {opened:?}, {wake} wake");
+                assert_eq!(started(&claude, &tab)[4..], ["--resume", "s1", "--permission-mode", slept_in], "opened with {opened:?}, {wake} wake");
             }
+            reports("auto");
             kill_session(&m, &tab);
             m.start_claude(&tab, 80, 24).unwrap();
-            assert_eq!(started(&claude, &tab)[4..], *next, "opened with {opened:?}, after sleep and end");
+            assert_eq!(started(&claude, &tab)[4..], *next, "opened with {opened:?}, slept in {slept_in}, after sleep and end");
         }
         let _ = std::fs::remove_dir_all(dir);
     }
