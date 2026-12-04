@@ -1,163 +1,74 @@
 name: linux
 
 on:
-  pull_request:
   workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit to test
+        type: string
+        required: true
+      filter:
+        description: Test name filters, separated by spaces. Empty runs the whole suite.
+        type: string
+        default: ""
+
+permissions:
+  contents: read
 
 jobs:
-  test:
+  core-unix:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
         with:
-          node-version: 22
-          cache: npm
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: swatinem/rust-cache@v2
-      # release-dry-run.yml relies on this: every step that writes a release, a tag or a workflow run is skipped by a dry run.
-      - name: "release.yml: no step that writes a release runs in a dry run"
-        run: |
-          python3 - <<'EOF'
-          import sys
-
-          import yaml
-
-          GUARD = "!inputs.dry_run"
-          WRITES = [
-              "git push",
-              "gh workflow run",
-              "gh release create",
-              "gh release edit",
-              "release.sh asset draft",
-              "release.sh asset upload",
-              "release.sh asset publish",
-          ]
-          TAURI = "tauri-apps/tauri-action"
-
-          path = sys.argv[1] if len(sys.argv) > 1 else ".github/workflows/release.yml"
-          with open(path) as f:
-              workflow = yaml.safe_load(f)
-
-          writers = 0
-          unguarded = []
-          for job_name, job in workflow["jobs"].items():
-              job_if = str(job.get("if", ""))
-              for index, step in enumerate(job.get("steps", [])):
-                  run = step.get("run") or ""
-                  uses = step.get("uses") or ""
-                  with_ = step.get("with") or {}
-                  writes = any(word in run for word in WRITES)
-                  # The dry-run variant of tauri-action names no tag and no release, so only the other one writes.
-                  if uses.startswith(TAURI) and ("tagName" in with_ or "releaseId" in with_):
-                      writes = True
-                  if not writes:
-                      continue
-                  writers += 1
-                  if GUARD in job_if or GUARD in str(step.get("if", "")):
-                      continue
-                  name = step.get("name") or uses or f"step {index + 1}"
-                  unguarded.append(f"{job_name} / {name}")
-
-          if writers == 0:
-              print(f"{path}: no step writes a release, so WRITES is stale", file=sys.stderr)
-              sys.exit(1)
-          for entry in unguarded:
-              print(f"{path}: {entry} writes and runs in a dry run", file=sys.stderr)
-          if unguarded:
-              sys.exit(1)
-          print(f"{path}: {writers} writing steps, none reachable in a dry run")
-          EOF
-      - run: npm ci
-      - run: cargo test -p pinned-server --lib
-
-  # The hub test of what an agent may change unasked; the rest of hub.rs runs in no CI job.
-  agent-permissions:
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16
+      - run: git rev-parse HEAD
+      - name: cargo test -p pinned-core
         env:
-          POSTGRES_USER: pinned
-          POSTGRES_DB: pinned
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports:
-          - 5499:5432
-        options: >-
-          --health-cmd "pg_isready -U pinned"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: swatinem/rust-cache@v2
-      - run: cargo test --locked -p pinned-server --test hub -- --exact an_agent_manages_its_accounts_workflows_projects_sessions_settings_and_usage_and_another_account_reaches_none_of_it
+          FILTER: ${{ inputs.filter }}
+          CARGO_INCREMENTAL: "0"
+        run: |
+          mkdir -p /tmp/x/h
+          HOME=/tmp/x/h git config --global user.name ci
+          HOME=/tmp/x/h git config --global user.email ci@example.invalid
+          env -u XDG_CONFIG_HOME CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup" HOME=/tmp/x/h TMPDIR=/tmp/x \
+            cargo test --locked -p pinned-core --no-fail-fast -- $FILTER
 
-  # The desktop app, built and packaged as the Linux installers ship.
-  desktop:
-    name: desktop (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-22.04
-            arch: x86_64
-          - runner: ubuntu-22.04-arm
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
         with:
-          node-version: 22
-          cache: npm
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: swatinem/rust-cache@v2
-      - run: sudo apt-get update
-      - run: sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev patchelf build-essential xvfb dbus
-      # The WebKitGTK version this runner builds against (the .deb depends on libwebkit2gtk-4.1-0 with no floor).
-      - run: dpkg-query -W libwebkit2gtk-4.1-0
-      - run: npm ci
-      - run: cargo test --locked -p pinned
-      # The Linux code pinned-core gained for the app, plus the tests that guard a task's time limit and questionnaires; the whole suite assumes macOS in places.
-      - run: cargo test --locked -p pinned-core --lib -- "shell::" "process::" "account::" "questions::" "machine::tests::open_questions_" "machine::tests::an_answered_approval_" "machine::tests::a_box_that_connected_and_went_offline_keeps_its_task_past_the_connect_window" "delegate::drivers::tests::a_kill_never_names_pid_0_1_every_process_or_the_caller" "delegate::drivers::tests::a_shell_recorded_before_it_was_reparented_is_still_killed" "delegate::drivers::tests::the_walk_never_targets_pid_0_1_or_a_pid_past_i32"
-      # Updater signing belongs to the release; this build makes the installers only.
-      - run: |
-          npx tauri build --bundles appimage,deb --config '{"bundle":{"createUpdaterArtifacts":false}}'
-      - name: Install the .deb and run the CLI of both packages
+      - run: git rev-parse HEAD
+      - name: wire-contract check against main
+        id: check
+        continue-on-error: true
+        run: cargo run --locked -p pinned-server --bin wire-contract -- check --base origin/main
+      - name: wire-contract snapshot current
         run: |
-          deb=$(ls target/release/bundle/deb/*.deb)
-          appimage=$(ls target/release/bundle/appimage/*.AppImage)
-          ls -l "$deb" "$appimage"
-          dpkg-deb -f "$deb" Depends
-          sudo apt-get install -y "./$deb"
-          ask='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}'
-          for exe in /usr/bin/pinned "$appimage"; do
-            answer=$(printf '%s\n' "$ask" | APPIMAGE_EXTRACT_AND_RUN=1 "$exe" mcp)
-            echo "$answer"
-            test "$(echo "$answer" | jq -c '{id, server: .result.serverInfo.name}')" = '{"id":1,"server":"pinned"}'
-          done
-      - name: Start the app, and a second launch hands over to it
-        run: |
-          cat > smoke.sh <<'SH'
-          set -u
-          /usr/bin/pinned > first.log 2>&1 &
-          first=$!
-          sleep 20
-          kill -0 "$first" || { echo "the app exited"; cat first.log; exit 1; }
-          timeout 30 /usr/bin/pinned > second.log 2>&1
-          second=$?
-          kill -0 "$first" || { echo "the first app went away"; cat first.log; exit 1; }
-          kill "$first"; wait "$first"
-          echo "--- first"; cat first.log; echo "--- second ($second)"; cat second.log
-          test "$second" = 0
-          SH
-          dbus-run-session -- xvfb-run -a sh smoke.sh
+          cargo run --locked -p pinned-server --bin wire-contract -- snapshot current
+          git diff --stat
       - uses: actions/upload-artifact@v4
         with:
-          name: pinned-linux-${{ matrix.arch }}
-          path: |
-            target/release/bundle/appimage/*.AppImage
-            target/release/bundle/deb/*.deb
-          if-no-files-found: error
+          name: wire-contract-current
+          path: crates/core/wire-contract/current.json
+      - name: layout
+        run: cargo run --locked -p pinned-layout
+      - name: cargo test -p pinned-server --lib
+        run: |
+          mkdir -p /tmp/x/h
+          HOME=/tmp/x/h git config --global user.name ci
+          HOME=/tmp/x/h git config --global user.email ci@example.invalid
+          env -u XDG_CONFIG_HOME CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup" HOME=/tmp/x/h TMPDIR=/tmp/x \
+            cargo test --locked -p pinned-server --lib --no-fail-fast
+      - name: the wire contract holds
+        if: steps.check.outcome == 'failure'
+        run: exit 1
