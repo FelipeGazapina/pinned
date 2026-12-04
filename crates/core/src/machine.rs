@@ -4596,14 +4596,18 @@ impl Machine {
         if tab == caller {
             return Err("enqueue hands a message to a Captain; your own session is the one reading this".into());
         }
-        let (running, model, account, cwd, resumes) = self.tab(&tab, |t| (t.live() || t.starting, t.model.clone(), t.account.clone(), t.cwd.clone(), t.claude_session.is_some() || t.ended_session.is_some()))?;
+        let (running, model, account, cwd, resumes, effort) = self.tab(&tab, |t| {
+            let effort = t.effort.clone().filter(|_| t.ended_session.is_some() && t.account.provider == Provider::Claude);
+            (t.live() || t.starting, t.model.clone(), t.account.clone(), t.cwd.clone(), t.claude_session.is_some() || t.ended_session.is_some(), effort)
+        })?;
         if !running {
             let tastes = self.tastes();
             let limits = self.limits_from(&tastes, caller, &project);
             // A Captain with no conversation starts a fresh one on the project's defaults, which the
-            // limits see. One with a conversation resumes it on neither.
-            let (default_model, default_effort) = if resumes { (None, None) } else { self.session_defaults(&tastes, &account, &cwd) };
-            limits.admit(&account, model.or(default_model).as_deref(), default_effort.as_deref(), &self.claude_models())?;
+            // limits see. One with a conversation resumes it on neither, and one whose session ended
+            // at the effort it ran at.
+            let (default_model, effort) = if resumes { (None, effort) } else { self.session_defaults(&tastes, &account, &cwd) };
+            limits.admit(&account, model.or(default_model).as_deref(), effort.as_deref(), &self.claude_models())?;
             let working = self.delegates.working_in(&project);
             if working >= limits.parallel as usize {
                 return Err(workers_full(working));
@@ -11308,6 +11312,32 @@ pub(crate) mod tests {
         assert_eq!((ended.state, ended.summary.as_deref(), ended.conversation.as_deref()), (crate::delegate::WorkState::ResultAvailable, Some("Matches the boards."), Some("s-child")));
         assert_eq!((ended.steps.is_empty(), ended.usage.tokens_out), (false, 10_000), "its last steps and what it used");
         assert_eq!(sessions::load(&dir.join("config/sessions.json")), vec![], "and the session that ended does not open at the next launch");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_agents_message_does_not_start_an_ended_captain_above_the_projects_most_effort() {
+        let high = TastePatch { default_effort: Some(taste::Effort::High), ..TastePatch::default() };
+        let (m, dir, captain) = limited_captain("ended-max-effort", high);
+        let (claude, path, work) = (dir.join("claude"), dir.join("app").display().to_string(), m.accounts.get("work").unwrap());
+        m.tab(&captain, |t| t.account = work).unwrap();
+        m.start_claude(&captain, 80, 24).unwrap();
+        started(&claude, &captain);
+        keep_transcript(&dir.join("config/accounts/work"), "s1");
+        m.record_event(hook(&captain, AgentStatus::Done));
+        kill_session(&m, &captain);
+
+        let caller = m.open_tab(Some(path.clone()), false).unwrap();
+        let send = |request: &str| m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request }) });
+        m.set_local_taste(&TasteScope::Captains, TastePatch { default_effort: Some(taste::Effort::Low), max_effort: Some(taste::Effort::Medium), ..TastePatch::default() }).unwrap();
+        assert_eq!(send("r-1"), Err("effort high is above medium, the most this project allows. Ask for medium or less, or raise Max effort in Settings › Way of working".into()));
+        assert!(!m.view(&captain).unwrap().running, "a refused message starts nothing");
+
+        m.set_local_taste(&TasteScope::Captains, TastePatch { max_effort: Some(taste::Effort::High), ..TastePatch::default() }).unwrap();
+        assert_eq!(send("r-2"), Ok(json!({ "outcome": "iniciado", "tab": captain })));
+        let args = started(&claude, &captain);
+        assert!(args.windows(4).any(|flags| flags == ["--resume", "s1", "--effort", "high"]), "{args:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
