@@ -364,18 +364,20 @@ fn two_steps_post_the_same_text_in_the_same_channel_twice() {
 #[test]
 fn a_run_that_fails_after_its_post_is_not_started_again_by_the_next_check() {
     let slack = FakeSlack::serve();
-    let fails = [("reply", NodeKind::Reply { text: "needs a thread".into() }), ("call", NodeKind::Call { workflow: "gone".into() })];
-    for (name, kind) in fails {
-        let (connectors, dir) = two_bots(&format!("post-then-{name}"), vec![on_label(vec![post("engg-chat", "hi"), node("next", "Next", kind)])]);
+    let reply = || node("next", "Next", NodeKind::Reply { text: "needs a thread".into() });
+    let call = node("next", "Next", NodeKind::Call { workflow: "gone".into() });
+    let cases = [("reply", vec![post("engg-chat", "hi"), reply()], 0), ("call", vec![post("engg-chat", "hi"), call], 0), ("silent", vec![reply()], 1)];
+    for (name, steps, starts) in cases {
+        let (connectors, dir) = two_bots(&format!("post-then-{name}"), vec![on_label(steps)]);
         connectors.begin("c1".into(), Subject::LinearIssue { issue: "uuid".into() }, issue_trigger(), "2026-10-29T12:00:00Z").unwrap();
         go(&connectors);
         why(&connectors);
         let runs = connectors.runs.lock().unwrap().clone();
         let next = connectors.store.lock().unwrap().settle(&["c1".into()], vec![("c1".into(), Found::Issue(issue()))], checked_at(), "/bin/pinned", &runs, false, &Guards::default());
-        assert!(next.starts.is_empty() && next.work.is_empty(), "{name}");
+        assert_eq!((next.starts.len(), next.work.len()), (starts, 0), "{name}");
         let _ = std::fs::remove_dir_all(dir);
     }
-    assert_eq!(slack.texts(), ["hi", "hi"], "one post for each of the two workflows");
+    assert_eq!(slack.texts(), ["hi", "hi"], "one post for each of the two workflows that post");
 }
 
 #[test]

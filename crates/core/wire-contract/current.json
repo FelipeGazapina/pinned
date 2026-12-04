@@ -9835,6 +9835,29 @@
                 ]
               },
               {
+                "description": "Posts `text` as a new message in the Slack channel `channel`, hub-side, whatever started the\nrun. `channel` is a name, with or without `#`, or an id. It is never a template.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "post-in-channel"
+                  },
+                  "channel": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "type",
+                  "channel",
+                  "text"
+                ]
+              },
+              {
                 "description": "Files a Linear issue for the run's Slack thread, hub-side, linking back to the thread.\nAn issue the thread already filed is answered, never filed twice.",
                 "type": "object",
                 "properties": {
@@ -25357,6 +25380,27 @@
                 ]
               },
               {
+                "description": "Posts `text` as a new message in the Slack channel `channel`, hub-side, whatever started the\nrun. `channel` is a name, with or without `#`, or an id. It is never a template.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "post-in-channel"
+                  },
+                  "channel": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
                 "description": "Files a Linear issue for the run's Slack thread, hub-side, linking back to the thread.\nAn issue the thread already filed is answered, never filed twice.",
                 "type": "object",
                 "properties": {
@@ -36942,6 +36986,29 @@
                 },
                 "required": [
                   "type",
+                  "text"
+                ]
+              },
+              {
+                "description": "Posts `text` as a new message in the Slack channel `channel`, hub-side, whatever started the\nrun. `channel` is a name, with or without `#`, or an id. It is never a template.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "post-in-channel"
+                  },
+                  "channel": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "type",
+                  "channel",
                   "text"
                 ]
               },
@@ -49320,6 +49387,27 @@
                 ]
               },
               {
+                "description": "Posts `text` as a new message in the Slack channel `channel`, hub-side, whatever started the\nrun. `channel` is a name, with or without `#`, or an id. It is never a template.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "post-in-channel"
+                  },
+                  "channel": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
                 "description": "Files a Linear issue for the run's Slack thread, hub-side, linking back to the thread.\nAn issue the thread already filed is answered, never filed twice.",
                 "type": "object",
                 "properties": {
@@ -58725,6 +58813,29 @@
                 ]
               },
               {
+                "description": "Posts `text` as a new message in the Slack channel `channel`, hub-side, whatever started the\nrun. `channel` is a name, with or without `#`, or an id. It is never a template.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "post-in-channel"
+                  },
+                  "channel": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "type",
+                  "channel",
+                  "text"
+                ]
+              },
+              {
                 "description": "Files a Linear issue for the run's Slack thread, hub-side, linking back to the thread.\nAn issue the thread already filed is answered, never filed twice.",
                 "type": "object",
                 "properties": {
@@ -60715,6 +60826,27 @@
                   "type": {
                     "type": "string",
                     "const": "reply"
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
+                "description": "Posts `text` as a new message in the Slack channel `channel`, hub-side, whatever started the\nrun. `channel` is a name, with or without `#`, or an id. It is never a template.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "post-in-channel"
+                  },
+                  "channel": {
+                    "type": "string",
+                    "default": ""
                   },
                   "text": {
                     "type": "string",
@@ -69839,6 +69971,29 @@
                 ]
               },
               {
+                "description": "Posts `text` as a new message in the Slack channel `channel`, hub-side, whatever started the\nrun. `channel` is a name, with or without `#`, or an id. It is never a template.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "post-in-channel"
+                  },
+                  "channel": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "type",
+                  "channel",
+                  "text"
+                ]
+              },
+              {
                 "description": "Files a Linear issue for the run's Slack thread, hub-side, linking back to the thread.\nAn issue the thread already filed is answered, never filed twice.",
                 "type": "object",
                 "properties": {
@@ -72943,6 +73098,27 @@
                   "type": {
                     "type": "string",
                     "const": "reply"
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
+                "description": "Posts `text` as a new message in the Slack channel `channel`, hub-side, whatever started the\nrun. `channel` is a name, with or without `#`, or an id. It is never a template.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "post-in-channel"
+                  },
+                  "channel": {
+                    "type": "string",
+                    "default": ""
                   },
                   "text": {
                     "type": "string",
@@ -83741,6 +83917,29 @@
                 ]
               },
               {
+                "description": "Posts `text` as a new message in the Slack channel `channel`, hub-side, whatever started the\nrun. `channel` is a name, with or without `#`, or an id. It is never a template.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "post-in-channel"
+                  },
+                  "channel": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "type",
+                  "channel",
+                  "text"
+                ]
+              },
+              {
                 "description": "Files a Linear issue for the run's Slack thread, hub-side, linking back to the thread.\nAn issue the thread already filed is answered, never filed twice.",
                 "type": "object",
                 "properties": {
@@ -89412,6 +89611,27 @@
                   "type": {
                     "type": "string",
                     "const": "reply"
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
+                "description": "Posts `text` as a new message in the Slack channel `channel`, hub-side, whatever started the\nrun. `channel` is a name, with or without `#`, or an id. It is never a template.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "post-in-channel"
+                  },
+                  "channel": {
+                    "type": "string",
+                    "default": ""
                   },
                   "text": {
                     "type": "string",
