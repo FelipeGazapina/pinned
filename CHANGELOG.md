@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.18.19 (2026-12-04)
+
+### Fixed
+
+- The desktop prompt box stays tall enough to click comfortably, focuses when you click anywhere on its open space, and no longer shows scrollbars over the placeholder or short drafts.
+
 ## 0.18.18 (2026-12-04)
 
 ### Added
