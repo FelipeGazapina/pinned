@@ -109,8 +109,21 @@ fn open_main(app: &AppHandle) -> tauri::Result<()> {
     app.state::<Panel>().full_screen.lock().unwrap().call_off();
     if let Some(window) = app.get_window("main") {
         let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
+        #[cfg(target_os = "linux")]
+        {
+            use gtk::prelude::{GtkWindowExt, WidgetExt};
+            // tao's show() ends in show_all(), which also shows the browser pages browser_hide hid, and
+            // its set_focus() is dropped while the window is still hidden.
+            if let Ok(gtk_window) = window.gtk_window() {
+                gtk_window.show();
+                gtk_window.present_with_time(0);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
         return Ok(());
     }
     make_main(app, None)

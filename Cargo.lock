@@ -3409,6 +3409,7 @@ version = "0.18.17"
 dependencies = [
  "block2",
  "dunce",
+ "gtk",
  "libc",
  "objc2",
  "objc2-app-kit",
