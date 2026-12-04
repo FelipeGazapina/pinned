@@ -16,7 +16,6 @@ function storedAlwaysOnTop() {
     return JSON.parse(load("gui-features"))?.alwaysOnTop;
   } catch {}
 }
-if (window.__PINNED_WINDOW) moveAlwaysOnTopChoice().catch((e) => console.warn("always on top", e));
 
 /** A seção de funcionalidades opcionais da página General. Cada funcionalidade nova ganha uma linha aqui. */
 async function featuresSettingsHtml() {

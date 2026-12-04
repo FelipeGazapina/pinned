@@ -721,7 +721,9 @@ document.getElementById("gui-minimize").onclick = () => setView("pill");
 
 document.body.dataset.mode = load("mode") === "terminal" ? "terminal" : "gui";
 // The window opens at the terminal's size, unless it took the place and the size of another one.
-if (TAURI && guiOn() && !window.__PINNED_PLACED) fitWindowTo("gui").catch(console.warn);
+const launchFit = TAURI && guiOn() && !window.__PINNED_PLACED ? fitWindowTo("gui").catch(console.warn) : Promise.resolve();
+// This may replace the window, and the new one takes the size this one has by then.
+if (window.__PINNED_WINDOW) launchFit.then(moveAlwaysOnTopChoice).catch((e) => console.warn("always on top", e));
 document.body.dataset.panel = "closed";
 document.body.dataset.drawer = "closed";
 document.body.dataset.sidebar = ui.sidebarOpen ? "open" : "closed";

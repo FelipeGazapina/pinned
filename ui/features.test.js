@@ -3,8 +3,12 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 
-/** gui-features.js runs in the page: the window is asked through invoke, and an older choice waits in localStorage. */
-function loadFeatures({ inApp = true, windowKind = "app", stored = null, appChoice = { on: false, chosen: false }, fail = {} } = {}) {
+const read = (name) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
+const gui = read("gui.js");
+const launch = gui.slice(gui.indexOf("// The window opens at the terminal's size"), gui.indexOf('document.body.dataset.panel = "closed"'));
+
+/** gui-features.js runs in the page, and then gui.js sizes the window: the window is asked through invoke, and an older choice waits in localStorage. */
+function loadFeatures({ inApp = true, windowKind = "app", stored = null, appChoice = { on: false, chosen: false }, fail = {}, fit = async () => {} } = {}) {
   const calls = [];
   const saved = {};
   const warnings = [];
@@ -17,6 +21,8 @@ function loadFeatures({ inApp = true, windowKind = "app", stored = null, appChoi
     IS_MAC: true,
     LOCAL: "local",
     machineBackgroundHtml: () => "",
+    guiOn: () => true,
+    fitWindowTo: fit,
     load: () => stored,
     save: (key, value) => {
       saved[key] = value;
@@ -33,7 +39,8 @@ function loadFeatures({ inApp = true, windowKind = "app", stored = null, appChoi
     },
   };
   vm.createContext(context);
-  vm.runInContext(readFileSync(new URL("./gui-features.js", import.meta.url), "utf8"), context);
+  vm.runInContext(read("gui-features.js"), context);
+  vm.runInContext(launch, context);
   return { context, calls, saved, box, errorLine, warnings };
 }
 
@@ -60,6 +67,27 @@ test("an older choice is handed to the app once and then forgotten", async () =>
 
 test("an older choice of on replaces the window and is forgotten", async () => {
   const { calls, saved } = loadFeatures({ stored: olderChoice(true) });
+  await settle();
+  assert.deepEqual(plain(calls).at(-1), ["set_always_on_top", { on: true }]);
+  assert.deepEqual(saved, { "gui-features": null });
+});
+
+test("an older choice waits until the window has its launch size, which the new window takes", async () => {
+  let fitted;
+  const { calls } = loadFeatures({ stored: olderChoice(true), fit: () => new Promise((done) => (fitted = done)) });
+  await settle();
+  assert.deepEqual(calls, []);
+  fitted();
+  await settle();
+  assert.deepEqual(plain(calls), [["get_always_on_top"], ["set_always_on_top", { on: true }]]);
+});
+
+test("an older choice is handed over when the window could not be sized", async () => {
+  let failed;
+  const { calls, saved } = loadFeatures({ stored: olderChoice(true), fit: () => new Promise((_, fail) => (failed = fail)) });
+  await settle();
+  assert.deepEqual(calls, []);
+  failed("no window");
   await settle();
   assert.deepEqual(plain(calls).at(-1), ["set_always_on_top", { on: true }]);
   assert.deepEqual(saved, { "gui-features": null });
