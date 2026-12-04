@@ -91,6 +91,7 @@ pub mod taste;
 pub mod team_call;
 pub mod team_tools;
 pub mod teams;
+pub mod telemetry;
 pub mod thread;
 pub mod titles;
 pub mod trigger_join;

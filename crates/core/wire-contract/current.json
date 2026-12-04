@@ -7814,6 +7814,40 @@
                 ]
               },
               {
+                "description": "`telemetry::Standing`: takes what the app measured since its last call. An empty batch only\nasks whether to measure.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "telemetry"
+                  },
+                  "batch": {
+                    "$ref": "#/$defs/Batch"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "batch"
+                ]
+              },
+              {
+                "description": "`telemetry::Standing`, once the account's \"Share usage and errors\" is `on`.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "set_telemetry"
+                  },
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "on"
+                ]
+              },
+              {
                 "description": "`mcp::Entry`: adds a server, enabled, or with `id` changes that one, keeping its enabled\nstate. `secrets` holds what the user typed in the app; a name left out or blank keeps the\nvalue the server has, and a new name needs one.",
                 "type": "object",
                 "properties": {
@@ -13237,6 +13271,415 @@
               "sync_ipc_max_ms",
               "dup_rpcs",
               "incidents_total"
+            ]
+          },
+          "Batch": {
+            "description": "What an app or a machine says about itself. It never names an account: the hub knows that from\nthe connection. The kinds are lists, so a hub skips a list it does not know and refuses no batch.",
+            "type": "object",
+            "properties": {
+              "session": {
+                "description": "The `session` of the hub's last answer. The hub starts a new one for anything else.",
+                "type": "string",
+                "default": ""
+              },
+              "build": {
+                "$ref": "#/$defs/Build",
+                "default": {
+                  "version": "",
+                  "shell": "web",
+                  "os": ""
+                }
+              },
+              "acts": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Act"
+                },
+                "default": []
+              },
+              "views": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/View"
+                },
+                "default": []
+              },
+              "timings": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Timing"
+                },
+                "default": []
+              },
+              "faults": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Fault"
+                },
+                "default": []
+              }
+            },
+            "required": [
+              "session",
+              "build",
+              "acts",
+              "views",
+              "timings",
+              "faults"
+            ]
+          },
+          "Build": {
+            "type": "object",
+            "properties": {
+              "version": {
+                "type": "string",
+                "default": ""
+              },
+              "shell": {
+                "$ref": "#/$defs/Shell",
+                "default": "web"
+              },
+              "os": {
+                "description": "As `account::os` names it, or `ios` and `android` from a phone's browser.",
+                "type": "string",
+                "default": ""
+              }
+            },
+            "required": [
+              "version",
+              "shell",
+              "os"
+            ]
+          },
+          "Shell": {
+            "type": "string",
+            "enum": [
+              "desktop",
+              "web",
+              "node",
+              "hub"
+            ]
+          },
+          "Act": {
+            "description": "One call a person made.",
+            "type": "object",
+            "properties": {
+              "via": {
+                "$ref": "#/$defs/Via"
+              },
+              "op": {
+                "type": "string"
+              },
+              "outcome": {
+                "$ref": "#/$defs/Outcome"
+              },
+              "ms": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "place": {
+                "$ref": "#/$defs/Place"
+              },
+              "ago_ms": {
+                "description": "How long before the send it happened. The hub's clock dates every event, so a wrong clock on\nthe sender moves none.",
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "via",
+              "op",
+              "outcome",
+              "ms",
+              "place",
+              "ago_ms"
+            ]
+          },
+          "Via": {
+            "description": "Where a call ran: `Local` and `Remote` are a machine's `Call`, `Hub` a `HubCall`, `Team` a `TeamOp`.",
+            "type": "string",
+            "enum": [
+              "local",
+              "remote",
+              "hub",
+              "team"
+            ]
+          },
+          "Outcome": {
+            "oneOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "ok",
+                  "refused"
+                ]
+              },
+              {
+                "description": "Nobody answered: the hub or the machine was offline, or the connection dropped.",
+                "type": "string",
+                "const": "unreachable"
+              },
+              {
+                "description": "An older hub or machine that does not know the call.",
+                "type": "string",
+                "const": "unsupported"
+              }
+            ]
+          },
+          "Place": {
+            "description": "What was on screen, as `readContext` in `ui/perf.js` names it.",
+            "type": "object",
+            "properties": {
+              "page": {
+                "description": "`thread`, `terminal`, `page:<slug>` or `settings:<slug>`.",
+                "type": "string"
+              },
+              "team": {
+                "type": "boolean",
+                "default": false
+              }
+            },
+            "required": [
+              "page",
+              "team"
+            ]
+          },
+          "View": {
+            "description": "One page opened, and how long it took to its first paint.",
+            "type": "object",
+            "properties": {
+              "place": {
+                "$ref": "#/$defs/Place"
+              },
+              "ms": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "ago_ms": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "place",
+              "ms",
+              "ago_ms"
+            ]
+          },
+          "Timing": {
+            "type": "object",
+            "properties": {
+              "what": {
+                "$ref": "#/$defs/Measured"
+              },
+              "spread": {
+                "$ref": "#/$defs/Spread"
+              }
+            },
+            "required": [
+              "what",
+              "spread"
+            ]
+          },
+          "Measured": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "call"
+                  },
+                  "via": {
+                    "$ref": "#/$defs/Via"
+                  },
+                  "op": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "via",
+                  "op"
+                ]
+              },
+              {
+                "description": "From a click or a key to the next paint.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "interaction"
+                  },
+                  "page": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "page"
+                ]
+              },
+              {
+                "description": "The page answered nothing for this long.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "stall"
+                  },
+                  "page": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "page"
+                ]
+              }
+            ]
+          },
+          "Spread": {
+            "description": "How many were measured and how many took longer than each step. Two spreads add up field by\nfield, which percentiles do not.",
+            "type": "object",
+            "properties": {
+              "count": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "failed": {
+                "description": "The calls that were refused.",
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "total_ms": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0,
+                "default": 0
+              },
+              "max_ms": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "over_100": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "over_200": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "over_500": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "over_1000": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "over_3000": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              }
+            },
+            "required": [
+              "count",
+              "failed",
+              "total_ms",
+              "max_ms",
+              "over_100",
+              "over_200",
+              "over_500",
+              "over_1000",
+              "over_3000"
+            ]
+          },
+          "Fault": {
+            "description": "Where pinned's own code broke. It has no message: `JSON.parse` quotes the text it could not read,\nand an error from a call may name a repository.",
+            "type": "object",
+            "properties": {
+              "name": {
+                "description": "The error's class.",
+                "type": "string"
+              },
+              "count": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "page": {
+                "type": "string",
+                "default": ""
+              },
+              "ago_ms": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "frames": {
+                "description": "The line that threw first, then its callers.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Frame"
+                }
+              }
+            },
+            "required": [
+              "name",
+              "count",
+              "page",
+              "ago_ms",
+              "frames"
+            ]
+          },
+          "Frame": {
+            "type": "object",
+            "properties": {
+              "file": {
+                "type": "string"
+              },
+              "function": {
+                "type": "string",
+                "default": ""
+              },
+              "line": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "column": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              }
+            },
+            "required": [
+              "file",
+              "function",
+              "line",
+              "column"
             ]
           },
           "Spec": {
@@ -22953,6 +23396,40 @@
                 ]
               },
               {
+                "description": "`telemetry::Standing`: takes what the app measured since its last call. An empty batch only\nasks whether to measure.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "telemetry"
+                  },
+                  "batch": {
+                    "$ref": "#/$defs/Batch"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "batch"
+                ]
+              },
+              {
+                "description": "`telemetry::Standing`, once the account's \"Share usage and errors\" is `on`.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "set_telemetry"
+                  },
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "on"
+                ]
+              },
+              {
                 "description": "`mcp::Entry`: adds a server, enabled, or with `id` changes that one, keeping its enabled\nstate. `secrets` holds what the user typed in the app; a name left out or blank keeps the\nvalue the server has, and a new name needs one.",
                 "type": "object",
                 "properties": {
@@ -28139,6 +28616,387 @@
                 "default": 0
               }
             }
+          },
+          "Batch": {
+            "description": "What an app or a machine says about itself. It never names an account: the hub knows that from\nthe connection. The kinds are lists, so a hub skips a list it does not know and refuses no batch.",
+            "type": "object",
+            "properties": {
+              "session": {
+                "description": "The `session` of the hub's last answer. The hub starts a new one for anything else.",
+                "type": "string",
+                "default": ""
+              },
+              "build": {
+                "$ref": "#/$defs/Build",
+                "default": {
+                  "version": "",
+                  "shell": "web",
+                  "os": ""
+                }
+              },
+              "acts": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Act"
+                },
+                "default": []
+              },
+              "views": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/View"
+                },
+                "default": []
+              },
+              "timings": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Timing"
+                },
+                "default": []
+              },
+              "faults": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Fault"
+                },
+                "default": []
+              }
+            }
+          },
+          "Build": {
+            "type": "object",
+            "properties": {
+              "version": {
+                "type": "string",
+                "default": ""
+              },
+              "shell": {
+                "$ref": "#/$defs/Shell",
+                "default": "web"
+              },
+              "os": {
+                "description": "As `account::os` names it, or `ios` and `android` from a phone's browser.",
+                "type": "string",
+                "default": ""
+              }
+            }
+          },
+          "Shell": {
+            "type": "string",
+            "enum": [
+              "desktop",
+              "web",
+              "node",
+              "hub"
+            ]
+          },
+          "Act": {
+            "description": "One call a person made.",
+            "type": "object",
+            "properties": {
+              "via": {
+                "$ref": "#/$defs/Via"
+              },
+              "op": {
+                "type": "string"
+              },
+              "outcome": {
+                "$ref": "#/$defs/Outcome"
+              },
+              "ms": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "place": {
+                "$ref": "#/$defs/Place"
+              },
+              "ago_ms": {
+                "description": "How long before the send it happened. The hub's clock dates every event, so a wrong clock on\nthe sender moves none.",
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "via",
+              "op",
+              "outcome",
+              "ms",
+              "place",
+              "ago_ms"
+            ]
+          },
+          "Via": {
+            "description": "Where a call ran: `Local` and `Remote` are a machine's `Call`, `Hub` a `HubCall`, `Team` a `TeamOp`.",
+            "type": "string",
+            "enum": [
+              "local",
+              "remote",
+              "hub",
+              "team"
+            ]
+          },
+          "Outcome": {
+            "oneOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "ok",
+                  "refused"
+                ]
+              },
+              {
+                "description": "Nobody answered: the hub or the machine was offline, or the connection dropped.",
+                "type": "string",
+                "const": "unreachable"
+              },
+              {
+                "description": "An older hub or machine that does not know the call.",
+                "type": "string",
+                "const": "unsupported"
+              }
+            ]
+          },
+          "Place": {
+            "description": "What was on screen, as `readContext` in `ui/perf.js` names it.",
+            "type": "object",
+            "properties": {
+              "page": {
+                "description": "`thread`, `terminal`, `page:<slug>` or `settings:<slug>`.",
+                "type": "string"
+              },
+              "team": {
+                "type": "boolean",
+                "default": false
+              }
+            },
+            "required": [
+              "page"
+            ]
+          },
+          "View": {
+            "description": "One page opened, and how long it took to its first paint.",
+            "type": "object",
+            "properties": {
+              "place": {
+                "$ref": "#/$defs/Place"
+              },
+              "ms": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "ago_ms": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "place",
+              "ms",
+              "ago_ms"
+            ]
+          },
+          "Timing": {
+            "type": "object",
+            "properties": {
+              "what": {
+                "$ref": "#/$defs/Measured"
+              },
+              "spread": {
+                "$ref": "#/$defs/Spread"
+              }
+            },
+            "required": [
+              "what",
+              "spread"
+            ]
+          },
+          "Measured": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "call"
+                  },
+                  "via": {
+                    "$ref": "#/$defs/Via"
+                  },
+                  "op": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "via",
+                  "op"
+                ]
+              },
+              {
+                "description": "From a click or a key to the next paint.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "interaction"
+                  },
+                  "page": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "page"
+                ]
+              },
+              {
+                "description": "The page answered nothing for this long.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "stall"
+                  },
+                  "page": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "page"
+                ]
+              }
+            ]
+          },
+          "Spread": {
+            "description": "How many were measured and how many took longer than each step. Two spreads add up field by\nfield, which percentiles do not.",
+            "type": "object",
+            "properties": {
+              "count": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "failed": {
+                "description": "The calls that were refused.",
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "total_ms": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0,
+                "default": 0
+              },
+              "max_ms": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "over_100": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "over_200": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "over_500": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "over_1000": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "over_3000": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              }
+            }
+          },
+          "Fault": {
+            "description": "Where pinned's own code broke. It has no message: `JSON.parse` quotes the text it could not read,\nand an error from a call may name a repository.",
+            "type": "object",
+            "properties": {
+              "name": {
+                "description": "The error's class.",
+                "type": "string"
+              },
+              "count": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "page": {
+                "type": "string",
+                "default": ""
+              },
+              "ago_ms": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "frames": {
+                "description": "The line that threw first, then its callers.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Frame"
+                }
+              }
+            },
+            "required": [
+              "name",
+              "count",
+              "ago_ms",
+              "frames"
+            ]
+          },
+          "Frame": {
+            "type": "object",
+            "properties": {
+              "file": {
+                "type": "string"
+              },
+              "function": {
+                "type": "string",
+                "default": ""
+              },
+              "line": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "column": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              }
+            },
+            "required": [
+              "file",
+              "line"
+            ]
           },
           "Spec": {
             "description": "A server of the account's list, as the app and agents write it.",
@@ -34090,6 +34948,40 @@
                 "required": [
                   "cmd",
                   "incident"
+                ]
+              },
+              {
+                "description": "`telemetry::Standing`: takes what the app measured since its last call. An empty batch only\nasks whether to measure.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "telemetry"
+                  },
+                  "batch": {
+                    "$ref": "#/$defs/Batch"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "batch"
+                ]
+              },
+              {
+                "description": "`telemetry::Standing`, once the account's \"Share usage and errors\" is `on`.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "set_telemetry"
+                  },
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "on"
                 ]
               },
               {
@@ -40208,6 +41100,415 @@
               "incidents_total"
             ]
           },
+          "Batch": {
+            "description": "What an app or a machine says about itself. It never names an account: the hub knows that from\nthe connection. The kinds are lists, so a hub skips a list it does not know and refuses no batch.",
+            "type": "object",
+            "properties": {
+              "session": {
+                "description": "The `session` of the hub's last answer. The hub starts a new one for anything else.",
+                "type": "string",
+                "default": ""
+              },
+              "build": {
+                "$ref": "#/$defs/Build",
+                "default": {
+                  "version": "",
+                  "shell": "web",
+                  "os": ""
+                }
+              },
+              "acts": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Act"
+                },
+                "default": []
+              },
+              "views": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/View"
+                },
+                "default": []
+              },
+              "timings": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Timing"
+                },
+                "default": []
+              },
+              "faults": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Fault"
+                },
+                "default": []
+              }
+            },
+            "required": [
+              "session",
+              "build",
+              "acts",
+              "views",
+              "timings",
+              "faults"
+            ]
+          },
+          "Build": {
+            "type": "object",
+            "properties": {
+              "version": {
+                "type": "string",
+                "default": ""
+              },
+              "shell": {
+                "$ref": "#/$defs/Shell",
+                "default": "web"
+              },
+              "os": {
+                "description": "As `account::os` names it, or `ios` and `android` from a phone's browser.",
+                "type": "string",
+                "default": ""
+              }
+            },
+            "required": [
+              "version",
+              "shell",
+              "os"
+            ]
+          },
+          "Shell": {
+            "type": "string",
+            "enum": [
+              "desktop",
+              "web",
+              "node",
+              "hub"
+            ]
+          },
+          "Act": {
+            "description": "One call a person made.",
+            "type": "object",
+            "properties": {
+              "via": {
+                "$ref": "#/$defs/Via"
+              },
+              "op": {
+                "type": "string"
+              },
+              "outcome": {
+                "$ref": "#/$defs/Outcome"
+              },
+              "ms": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "place": {
+                "$ref": "#/$defs/Place"
+              },
+              "ago_ms": {
+                "description": "How long before the send it happened. The hub's clock dates every event, so a wrong clock on\nthe sender moves none.",
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "via",
+              "op",
+              "outcome",
+              "ms",
+              "place",
+              "ago_ms"
+            ]
+          },
+          "Via": {
+            "description": "Where a call ran: `Local` and `Remote` are a machine's `Call`, `Hub` a `HubCall`, `Team` a `TeamOp`.",
+            "type": "string",
+            "enum": [
+              "local",
+              "remote",
+              "hub",
+              "team"
+            ]
+          },
+          "Outcome": {
+            "oneOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "ok",
+                  "refused"
+                ]
+              },
+              {
+                "description": "Nobody answered: the hub or the machine was offline, or the connection dropped.",
+                "type": "string",
+                "const": "unreachable"
+              },
+              {
+                "description": "An older hub or machine that does not know the call.",
+                "type": "string",
+                "const": "unsupported"
+              }
+            ]
+          },
+          "Place": {
+            "description": "What was on screen, as `readContext` in `ui/perf.js` names it.",
+            "type": "object",
+            "properties": {
+              "page": {
+                "description": "`thread`, `terminal`, `page:<slug>` or `settings:<slug>`.",
+                "type": "string"
+              },
+              "team": {
+                "type": "boolean",
+                "default": false
+              }
+            },
+            "required": [
+              "page",
+              "team"
+            ]
+          },
+          "View": {
+            "description": "One page opened, and how long it took to its first paint.",
+            "type": "object",
+            "properties": {
+              "place": {
+                "$ref": "#/$defs/Place"
+              },
+              "ms": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "ago_ms": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "place",
+              "ms",
+              "ago_ms"
+            ]
+          },
+          "Timing": {
+            "type": "object",
+            "properties": {
+              "what": {
+                "$ref": "#/$defs/Measured"
+              },
+              "spread": {
+                "$ref": "#/$defs/Spread"
+              }
+            },
+            "required": [
+              "what",
+              "spread"
+            ]
+          },
+          "Measured": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "call"
+                  },
+                  "via": {
+                    "$ref": "#/$defs/Via"
+                  },
+                  "op": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "via",
+                  "op"
+                ]
+              },
+              {
+                "description": "From a click or a key to the next paint.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "interaction"
+                  },
+                  "page": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "page"
+                ]
+              },
+              {
+                "description": "The page answered nothing for this long.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "stall"
+                  },
+                  "page": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "page"
+                ]
+              }
+            ]
+          },
+          "Spread": {
+            "description": "How many were measured and how many took longer than each step. Two spreads add up field by\nfield, which percentiles do not.",
+            "type": "object",
+            "properties": {
+              "count": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "failed": {
+                "description": "The calls that were refused.",
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "total_ms": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0,
+                "default": 0
+              },
+              "max_ms": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "over_100": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "over_200": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "over_500": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "over_1000": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "over_3000": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              }
+            },
+            "required": [
+              "count",
+              "failed",
+              "total_ms",
+              "max_ms",
+              "over_100",
+              "over_200",
+              "over_500",
+              "over_1000",
+              "over_3000"
+            ]
+          },
+          "Fault": {
+            "description": "Where pinned's own code broke. It has no message: `JSON.parse` quotes the text it could not read,\nand an error from a call may name a repository.",
+            "type": "object",
+            "properties": {
+              "name": {
+                "description": "The error's class.",
+                "type": "string"
+              },
+              "count": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "page": {
+                "type": "string",
+                "default": ""
+              },
+              "ago_ms": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "frames": {
+                "description": "The line that threw first, then its callers.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Frame"
+                }
+              }
+            },
+            "required": [
+              "name",
+              "count",
+              "page",
+              "ago_ms",
+              "frames"
+            ]
+          },
+          "Frame": {
+            "type": "object",
+            "properties": {
+              "file": {
+                "type": "string"
+              },
+              "function": {
+                "type": "string",
+                "default": ""
+              },
+              "line": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "column": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              }
+            },
+            "required": [
+              "file",
+              "function",
+              "line",
+              "column"
+            ]
+          },
           "Spec": {
             "description": "A server of the account's list, as the app and agents write it.",
             "type": "object",
@@ -46084,6 +47385,40 @@
                 ]
               },
               {
+                "description": "`telemetry::Standing`: takes what the app measured since its last call. An empty batch only\nasks whether to measure.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "telemetry"
+                  },
+                  "batch": {
+                    "$ref": "#/$defs/Batch"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "batch"
+                ]
+              },
+              {
+                "description": "`telemetry::Standing`, once the account's \"Share usage and errors\" is `on`.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "set_telemetry"
+                  },
+                  "on": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "on"
+                ]
+              },
+              {
                 "description": "`mcp::Entry`: adds a server, enabled, or with `id` changes that one, keeping its enabled\nstate. `secrets` holds what the user typed in the app; a name left out or blank keeps the\nvalue the server has, and a new name needs one.",
                 "type": "object",
                 "properties": {
@@ -51948,6 +53283,387 @@
                 "default": 0
               }
             }
+          },
+          "Batch": {
+            "description": "What an app or a machine says about itself. It never names an account: the hub knows that from\nthe connection. The kinds are lists, so a hub skips a list it does not know and refuses no batch.",
+            "type": "object",
+            "properties": {
+              "session": {
+                "description": "The `session` of the hub's last answer. The hub starts a new one for anything else.",
+                "type": "string",
+                "default": ""
+              },
+              "build": {
+                "$ref": "#/$defs/Build",
+                "default": {
+                  "version": "",
+                  "shell": "web",
+                  "os": ""
+                }
+              },
+              "acts": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Act"
+                },
+                "default": []
+              },
+              "views": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/View"
+                },
+                "default": []
+              },
+              "timings": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Timing"
+                },
+                "default": []
+              },
+              "faults": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Fault"
+                },
+                "default": []
+              }
+            }
+          },
+          "Build": {
+            "type": "object",
+            "properties": {
+              "version": {
+                "type": "string",
+                "default": ""
+              },
+              "shell": {
+                "$ref": "#/$defs/Shell",
+                "default": "web"
+              },
+              "os": {
+                "description": "As `account::os` names it, or `ios` and `android` from a phone's browser.",
+                "type": "string",
+                "default": ""
+              }
+            }
+          },
+          "Shell": {
+            "type": "string",
+            "enum": [
+              "desktop",
+              "web",
+              "node",
+              "hub"
+            ]
+          },
+          "Act": {
+            "description": "One call a person made.",
+            "type": "object",
+            "properties": {
+              "via": {
+                "$ref": "#/$defs/Via"
+              },
+              "op": {
+                "type": "string"
+              },
+              "outcome": {
+                "$ref": "#/$defs/Outcome"
+              },
+              "ms": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "place": {
+                "$ref": "#/$defs/Place"
+              },
+              "ago_ms": {
+                "description": "How long before the send it happened. The hub's clock dates every event, so a wrong clock on\nthe sender moves none.",
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "via",
+              "op",
+              "outcome",
+              "ms",
+              "place",
+              "ago_ms"
+            ]
+          },
+          "Via": {
+            "description": "Where a call ran: `Local` and `Remote` are a machine's `Call`, `Hub` a `HubCall`, `Team` a `TeamOp`.",
+            "type": "string",
+            "enum": [
+              "local",
+              "remote",
+              "hub",
+              "team"
+            ]
+          },
+          "Outcome": {
+            "oneOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "ok",
+                  "refused"
+                ]
+              },
+              {
+                "description": "Nobody answered: the hub or the machine was offline, or the connection dropped.",
+                "type": "string",
+                "const": "unreachable"
+              },
+              {
+                "description": "An older hub or machine that does not know the call.",
+                "type": "string",
+                "const": "unsupported"
+              }
+            ]
+          },
+          "Place": {
+            "description": "What was on screen, as `readContext` in `ui/perf.js` names it.",
+            "type": "object",
+            "properties": {
+              "page": {
+                "description": "`thread`, `terminal`, `page:<slug>` or `settings:<slug>`.",
+                "type": "string"
+              },
+              "team": {
+                "type": "boolean",
+                "default": false
+              }
+            },
+            "required": [
+              "page"
+            ]
+          },
+          "View": {
+            "description": "One page opened, and how long it took to its first paint.",
+            "type": "object",
+            "properties": {
+              "place": {
+                "$ref": "#/$defs/Place"
+              },
+              "ms": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "ago_ms": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "place",
+              "ms",
+              "ago_ms"
+            ]
+          },
+          "Timing": {
+            "type": "object",
+            "properties": {
+              "what": {
+                "$ref": "#/$defs/Measured"
+              },
+              "spread": {
+                "$ref": "#/$defs/Spread"
+              }
+            },
+            "required": [
+              "what",
+              "spread"
+            ]
+          },
+          "Measured": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "call"
+                  },
+                  "via": {
+                    "$ref": "#/$defs/Via"
+                  },
+                  "op": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "via",
+                  "op"
+                ]
+              },
+              {
+                "description": "From a click or a key to the next paint.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "interaction"
+                  },
+                  "page": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "page"
+                ]
+              },
+              {
+                "description": "The page answered nothing for this long.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "stall"
+                  },
+                  "page": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "page"
+                ]
+              }
+            ]
+          },
+          "Spread": {
+            "description": "How many were measured and how many took longer than each step. Two spreads add up field by\nfield, which percentiles do not.",
+            "type": "object",
+            "properties": {
+              "count": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "failed": {
+                "description": "The calls that were refused.",
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "total_ms": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0,
+                "default": 0
+              },
+              "max_ms": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "over_100": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "over_200": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "over_500": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "over_1000": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "over_3000": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              }
+            }
+          },
+          "Fault": {
+            "description": "Where pinned's own code broke. It has no message: `JSON.parse` quotes the text it could not read,\nand an error from a call may name a repository.",
+            "type": "object",
+            "properties": {
+              "name": {
+                "description": "The error's class.",
+                "type": "string"
+              },
+              "count": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "page": {
+                "type": "string",
+                "default": ""
+              },
+              "ago_ms": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "frames": {
+                "description": "The line that threw first, then its callers.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/Frame"
+                }
+              }
+            },
+            "required": [
+              "name",
+              "count",
+              "ago_ms",
+              "frames"
+            ]
+          },
+          "Frame": {
+            "type": "object",
+            "properties": {
+              "file": {
+                "type": "string"
+              },
+              "function": {
+                "type": "string",
+                "default": ""
+              },
+              "line": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "column": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              }
+            },
+            "required": [
+              "file",
+              "line"
+            ]
           },
           "Spec": {
             "description": "A server of the account's list, as the app and agents write it.",
@@ -78662,6 +80378,178 @@
         "required": [
           "workflow"
         ]
+      }
+    },
+    "TelemetryStanding": {
+      "send": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Standing",
+        "description": "What the hub answers every `Telemetry` and `SetTelemetry`.",
+        "oneOf": [
+          {
+            "description": "This hub sends nothing to anyone, so the app has no switch to show.",
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "const": "unavailable"
+              }
+            },
+            "required": [
+              "state"
+            ]
+          },
+          {
+            "description": "The account's switch is off.",
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "const": "off"
+              }
+            },
+            "required": [
+              "state"
+            ]
+          },
+          {
+            "description": "`acts` are the calls that count as a person's act. The app records no other.",
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "const": "on"
+              },
+              "session": {
+                "type": "string"
+              },
+              "acts": {
+                "$ref": "#/$defs/Acts"
+              }
+            },
+            "required": [
+              "state",
+              "session",
+              "acts"
+            ]
+          }
+        ],
+        "$defs": {
+          "Acts": {
+            "description": "Calls by name: a machine's, the hub's and a team's.",
+            "type": "object",
+            "properties": {
+              "node": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "hub": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "team": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "node",
+              "hub",
+              "team"
+            ]
+          }
+        }
+      },
+      "accept": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Standing",
+        "description": "What the hub answers every `Telemetry` and `SetTelemetry`.",
+        "oneOf": [
+          {
+            "description": "This hub sends nothing to anyone, so the app has no switch to show.",
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "const": "unavailable"
+              }
+            },
+            "required": [
+              "state"
+            ]
+          },
+          {
+            "description": "The account's switch is off.",
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "const": "off"
+              }
+            },
+            "required": [
+              "state"
+            ]
+          },
+          {
+            "description": "`acts` are the calls that count as a person's act. The app records no other.",
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "const": "on"
+              },
+              "session": {
+                "type": "string"
+              },
+              "acts": {
+                "$ref": "#/$defs/Acts"
+              }
+            },
+            "required": [
+              "state",
+              "session",
+              "acts"
+            ]
+          }
+        ],
+        "$defs": {
+          "Acts": {
+            "description": "Calls by name: a machine's, the hub's and a team's.",
+            "type": "object",
+            "properties": {
+              "node": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "hub": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "team": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "node",
+              "hub",
+              "team"
+            ]
+          }
+        }
       }
     },
     "ToClient": {

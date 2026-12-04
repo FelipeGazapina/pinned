@@ -54,6 +54,7 @@ struct TestHub {
     team_policy: pinned_core::teams::TeamPolicy,
     /// Where the hub files reports; a test points it at a fake GitHub.
     reports: Option<pinned_server::reports::Config>,
+    telemetry: Option<pinned_server::telemetry::Config>,
     /// What synced projects may take: the hub's default unless `start_with_sync_limits` names others.
     sync_limits: SyncLimits,
 }
@@ -124,7 +125,7 @@ impl TestHub {
         std::fs::create_dir_all(dir.join("downloads")).unwrap();
         std::fs::write(dir.join("downloads/pinned-server-x86_64-unknown-linux-musl"), "ELF").unwrap();
         let boxes = FakeBoxes::new(dir.join("boxes"));
-        let mut hub = TestHub { runtime: tokio::runtime::Runtime::new().unwrap(), running: None, url: String::new(), database, dir, boxes, policy, learning, signup, access, team_policy, reports, sync_limits };
+        let mut hub = TestHub { runtime: tokio::runtime::Runtime::new().unwrap(), running: None, url: String::new(), database, dir, boxes, policy, learning, signup, access, team_policy, reports, telemetry: None, sync_limits };
         hub.serve(listen);
         hub
     }
@@ -168,6 +169,7 @@ impl TestHub {
             learning_db: self.learning.as_ref().map(|learning| format!("{}/{learning}", postgres())),
             access: self.access.clone(),
             reports: self.reports.clone(),
+            telemetry: self.telemetry.clone(),
             sync_limits: self.sync_limits,
         }
     }
@@ -13696,6 +13698,8 @@ mod reports;
 mod reports_poller;
 #[path = "hub/plans.rs"]
 mod plans;
+#[path = "hub/telemetry.rs"]
+mod telemetry;
 
 #[test]
 fn an_account_over_the_sync_limit_takes_a_push_that_does_not_grow_it_and_refuses_one_that_does() {

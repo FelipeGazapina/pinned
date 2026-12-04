@@ -115,6 +115,7 @@ pub fn current(version: &str, routes: &[&str]) -> Contract {
     outbound.insert("StuckBox".into(), schemas::<upstash::StuckBox>());
     outbound.insert("UnclaimedEnd".into(), schemas::<crate::delegate::UnclaimedEnd>());
     outbound.insert("SessionMarks".into(), schemas::<crate::marks::SessionMarks>());
+    outbound.insert("TelemetryStanding".into(), schemas::<crate::telemetry::Standing>());
     outbound.insert("ActAnswer".into(), schemas::<crate::surface::ActAnswer>());
     outbound.insert("AuditEntry".into(), schemas::<crate::surface::AuditEntry>());
     outbound.insert("Confirmation".into(), schemas::<crate::surface::Confirmation>());

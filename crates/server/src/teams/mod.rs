@@ -421,6 +421,9 @@ pub fn hub_rule(call: &HubCall) -> Rule {
         | HubCall::Reports { .. }
         | HubCall::ReportIssue { .. }
         | HubCall::ReportObservability { .. }
+        // What a person's app measured, and their switch for it.
+        | HubCall::Telemetry { .. }
+        | HubCall::SetTelemetry { .. }
         // The password, and a team inside a team.
         | HubCall::Unlock { .. }
         | HubCall::Team { .. }
