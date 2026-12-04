@@ -562,3 +562,93 @@ test("desktop #prompt stays easy to click and never shows spurious scrollbars", 
   assert.equal(ctx.prompt.style.height, "58px");
   assert.equal(ctx.prompt.dataset.overflow, undefined);
 });
+
+test("composer controls do not shrink into #tag-hint, and #tag-hint hides when space is tight", () => {
+  const composerRules = cssRules(readFileSync(new URL("./gui-composer.css", import.meta.url), "utf8"));
+  const orchestratorRules = cssRules(readFileSync(new URL("./gui-orchestrator.css", import.meta.url), "utf8"));
+
+  const controls = composerRules.find((r) => r.selector === "#composer .controls" && !r.atRules.length);
+  assert.ok(controls, "#composer .controls rule exists");
+  assert.match(controls.body, /\bflex:\s*none\b/);
+
+  const hideTagHint = orchestratorRules.find((r) => r.selector.includes("#tag-hint") && r.selector.includes('[data-narrow="true"]'));
+  assert.ok(hideTagHint, "#tag-hint hides in narrow/compact/resting/slim composer states");
+  assert.match(hideTagHint.selector, /\[data-compact="true"\]/);
+  assert.match(hideTagHint.selector, /\[data-resting="true"\]/);
+  assert.match(hideTagHint.selector, /\[data-slim="true"\]/);
+  assert.match(hideTagHint.body, /\bdisplay:\s*none\b/);
+});
+
+test("dropped macOS temp screenshots are uploaded in chat UI on LOCAL so the orchestrator can read them, while terminal mode pastes paths", async () => {
+  const vm = await import("node:vm");
+  const mainJs = readFileSync(new URL("./main.js", import.meta.url), "utf8");
+  const start = mainJs.indexOf("const DROPPED_IMAGE_MIME");
+  const end = mainJs.indexOf("TAURI?.webview.getCurrentWebview().onDragDropEvent", start);
+  assert.ok(start >= 0 && end > start, "dropPaths block exists in ui/main.js");
+
+  const pasteStart = mainJs.indexOf("function pastePaths(");
+  const pasteEnd = mainJs.indexOf("\n\n", pasteStart);
+
+  const tmpShot = "/var/folders/ab/cdef/T/TemporaryItems/NSIRD_screencaptureui_123/Screenshot 2026-12-04 at 16.32.47.png";
+  const state = {
+    gui: true,
+    readCalls: [],
+    attached: [],
+    pasted: [],
+    inserted: [],
+    notes: [],
+  };
+  const ctx = {
+    LOCAL: "local",
+    File,
+    guiOn: () => state.gui,
+    agentOf: () => "Claude",
+    showAttachNote: (text, error) => state.notes.push({ text, error }),
+    invoke: async (cmd, args) => {
+      state.readCalls.push({ cmd, args });
+      return new Uint8Array([0x89, 0x50, 0x4e, 0x47]).buffer;
+    },
+    attachFiles: async (tab, files) => state.attached.push({ tab, files }),
+    insertPaths: (paths, files, tab) => state.inserted.push({ paths, files, tab }),
+    pasteInto: (tab, text) => state.pasted.push({ tab, text }),
+  };
+  vm.createContext(ctx);
+  vm.runInContext(`${mainJs.slice(pasteStart, pasteEnd)}\n${mainJs.slice(start, end)}\nglobalThis.dropPaths = dropPaths;\nglobalThis.pastePaths = pastePaths;`, ctx);
+
+  const localTab = { machine: "local", view: { running: true }, term: { focus() {} } };
+
+  // Chat UI on LOCAL: reads dropped file immediately and uploads via attachFiles with image/png MIME type
+  state.gui = true;
+  await ctx.dropPaths(localTab, [tmpShot]);
+  assert.equal(state.readCalls.length, 1);
+  assert.equal(state.readCalls[0].cmd, "read_dropped");
+  assert.equal(state.readCalls[0].args.path, tmpShot);
+  assert.equal(state.attached.length, 1);
+  assert.equal(state.attached[0].files[0].name, "Screenshot 2026-12-04 at 16.32.47.png");
+  assert.equal(state.attached[0].files[0].type, "image/png");
+  assert.equal(state.attached[0].files[0].size, 4);
+  assert.equal(state.pasted.length, 0);
+
+  // Terminal mode on LOCAL: pastes escaped path directly into terminal without reading/uploading
+  state.gui = false;
+  state.readCalls.length = 0;
+  state.attached.length = 0;
+  await ctx.dropPaths(localTab, [tmpShot]);
+  assert.equal(state.readCalls.length, 0);
+  assert.equal(state.attached.length, 0);
+  assert.equal(state.pasted.length, 1);
+  assert.match(state.pasted[0].text, /Screenshot\\ 2026-12-04\\ at\\ 16\.32\.47\.png /);
+
+  // Stopped tab in chat UI: warns without calling read_dropped
+  state.gui = true;
+  const stoppedTab = { machine: "local", view: { running: false } };
+  await ctx.dropPaths(stoppedTab, [tmpShot]);
+  assert.equal(state.readCalls.length, 0);
+  assert.deepEqual(state.notes, [{ text: "Start Claude in this tab first.", error: true }]);
+
+  // pastePaths in GUI routes to the target tab (not terminal) even when another tab is active
+  const bgTab = { machine: "local", view: { running: true }, term: { focus() {} } };
+  ctx.pastePaths(bgTab, ["/Users/f/Library/Application Support/pinned/uploads/shot.png"], []);
+  assert.equal(state.inserted.length, 1);
+  assert.equal(state.inserted[0].tab, bgTab);
+});

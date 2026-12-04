@@ -1430,10 +1430,11 @@ async function stop(tab = active) {
 
 const escapePath = (p) => p.replace(/[^\w@%+=:,./-]/g, "\\$&");
 
-/** Files attached to the active thread show above the prompt and go out as escaped paths with it,
+/** Files attached to the thread show above the prompt and go out as escaped paths with it,
  * which claude reads as attachments. */
-function insertPaths(paths, files = []) {
-  const t = threadOf(active);
+function insertPaths(paths, files = [], tab = active) {
+  if (!tab) return;
+  const t = threadOf(tab);
   t.attachments = [...(t.attachments ?? []), ...paths.map((path, i) => ({
     path,
     name: files[i]?.name ?? path.split(/[\\/]/).pop(),
@@ -1441,9 +1442,11 @@ function insertPaths(paths, files = []) {
     size: files[i]?.size ?? null,
     file: files[i] ?? null,
   }))];
-  renderComposer(active);
+  if (tab === active) {
+    renderComposer(active);
+    prompt.focus();
+  }
   renderSidebar();
-  prompt.focus();
 }
 document.getElementById("composer-attach").onclick = () => document.getElementById("attach").click();
 // A picture pasted into the composer joins the strip above it, on this machine too, where the

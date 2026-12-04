@@ -1210,7 +1210,7 @@ function pasteInto(tab, text) {
 
 // Claude Code attaches an image when a file path is pasted, so an attached file becomes a paste of its escaped path.
 function pastePaths(tab, paths, files) {
-  if (guiOn() && tab === active) return insertPaths(paths, files);
+  if (guiOn()) return insertPaths(paths, files, tab);
   pasteInto(tab, paths.map((p) => p.replace(/[^\w@%+=:,./-]/g, "\\$&")).join(" ") + " ");
   tab.term.focus();
 }
@@ -1267,16 +1267,34 @@ attachInput.onchange = () => {
   attachInput.value = "";
 };
 
-TAURI?.webview.getCurrentWebview().onDragDropEvent(async ({ payload }) => {
-  if (payload.type !== "drop" || !active || dialogOpen()) return;
-  const tab = threadAt(payload.position) ?? active;
-  if (tab.machine === LOCAL) return tab.view.running && pastePaths(tab, payload.paths);
+const DROPPED_IMAGE_MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", bmp: "image/bmp", avif: "image/avif" };
+const droppedMime = (name) => {
+  const dot = name.lastIndexOf(".");
+  return dot >= 0 ? DROPPED_IMAGE_MIME[name.slice(dot + 1).toLowerCase()] ?? "" : "";
+};
+
+// In chat UI (and on remote machines) dropped files are saved into the machine's uploads folder
+// immediately: macOS floating screenshots live in a temp directory that disappears shortly after
+// the drop, and the global orchestrator's file tools only read its own uploads folder.
+async function dropPaths(tab, paths) {
+  if (!tab || !paths?.length) return;
+  if (tab.machine === LOCAL && !guiOn()) return tab.view.running && pastePaths(tab, paths);
+  if (!tab.view.running) return showAttachNote(`Start ${agentOf(tab)} in this tab first.`, true);
   try {
-    const files = await Promise.all(payload.paths.map(async (path) => new File([await invoke("read_dropped", { path })], path.split(/[\\/]/).pop())));
+    const files = await Promise.all(paths.map(async (path) => {
+      const name = path.split(/[\\/]/).pop();
+      return new File([await invoke("read_dropped", { path })], name, { type: droppedMime(name) });
+    }));
     await attachFiles(tab, files);
   } catch (e) {
     showAttachNote(String(e), true);
   }
+}
+
+TAURI?.webview.getCurrentWebview().onDragDropEvent(async ({ payload }) => {
+  if (payload.type !== "drop" || !active || dialogOpen()) return;
+  const tab = threadAt(payload.position) ?? active;
+  await dropPaths(tab, payload.paths);
 });
 
 // The app gets drops from Tauri above; a browser gets them here.
