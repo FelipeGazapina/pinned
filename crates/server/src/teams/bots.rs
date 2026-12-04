@@ -132,7 +132,7 @@ async fn set_enabled(hub: &Arc<Hub>, team: &Account, id: &str, enabled: bool) ->
     let mut stored = workflow(hub, team, id).await?;
     if stored.enabled != enabled {
         stored.enabled = enabled;
-        hub.connectors(team).await?.save_connector(stored)?;
+        hub.connectors(team).await?.save_workflow(stored).await?;
     }
     Ok(())
 }

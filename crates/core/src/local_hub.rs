@@ -220,7 +220,7 @@ impl LocalHub<'_> {
             HubCall::Classify { text, categories, question, instructions, model, unsure_below, sure_at } => {
                 done(self.connectors.agent_classify(crate::classify::Ask { text, categories, question, instructions, model, unsure_below, sure_at }).await)
             }
-            HubCall::SaveConnector { connector } => done(self.connectors.save_connector(connector)),
+            HubCall::SaveConnector { connector } => done(self.connectors.save_workflow(connector).await),
             HubCall::DeleteConnector { id } => done(self.connectors.delete_connector(&id)),
             HubCall::SetRepoInsight { settings } => done(self.connectors.set_repo_insight(settings)),
             HubCall::RunWorkflow { id } => {
