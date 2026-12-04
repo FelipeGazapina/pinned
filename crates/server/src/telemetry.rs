@@ -1,5 +1,5 @@
-//! pinned's own telemetry: takes what an app measured of itself (`pinned_core::telemetry`) and posts
-//! it to the PostHog project of whoever runs the hub. PostHog's names and JSON are in this file alone.
+//! pinned's own telemetry: takes what an app or a machine says of itself (`pinned_core::telemetry`) and
+//! posts it to the PostHog project of whoever runs the hub. PostHog's names and JSON are in this file alone.
 //! `pinned_core::posthog` is another thing, the connector to the PostHog of a user.
 
 use chrono::{DateTime, SecondsFormat};
@@ -21,6 +21,7 @@ const QUEUE: usize = 8192;
 const POST: usize = 500;
 const ROWS_AN_HOUR: u32 = 2000;
 const FAULTS_AN_HOUR: u32 = 100;
+const OWN_PANICS_A_RUN: u64 = 200;
 const HOUR: Duration = Duration::from_secs(60 * 60);
 /// How long before its session an event may be dated and still be in it.
 const BEFORE_MS: u64 = 60_000;
@@ -108,15 +109,32 @@ impl Telemetry {
         if !shares {
             return Standing::Off;
         }
-        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let now_ms = now_ms();
         let session = session(&batch.session, now_ms);
         let said = telemetry::read(batch);
         for event in self.within_budget(account, said.events) {
-            if queue.try_send(posted(account, &said.from, session, event, now_ms)).is_err() {
+            if queue.try_send(posted(Who::Account { id: account, session }, &said.from, event, now_ms)).is_err() {
                 self.lost.fetch_add(1, Ordering::Relaxed);
             }
         }
         Standing::On { session: session.to_string(), acts: telemetry::acts().clone() }
+    }
+
+    /// What `telemetry::on_panic` tells of the hub's own panics. None on a hub with no key. It stays out of
+    /// `spent`, which the thread that panicked may hold.
+    pub fn own_panics(&self) -> Option<impl Fn(Batch) + Send + Sync + 'static> {
+        let (queue, lost, sent) = (self.queue.clone()?, self.lost.clone(), AtomicU64::new(0));
+        Some(move |batch| {
+            if sent.fetch_add(1, Ordering::Relaxed) >= OWN_PANICS_A_RUN {
+                return;
+            }
+            let said = telemetry::read(batch);
+            for event in said.events {
+                if queue.try_send(posted(Who::Hub, &said.from, event, now_ms())).is_err() {
+                    lost.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        })
     }
 
     fn within_budget(&self, account: Uuid, mut events: Vec<Event>) -> Vec<Event> {
@@ -124,12 +142,16 @@ impl Telemetry {
         spent.retain(|_, spent| spent.since.elapsed() < HOUR);
         let spent = spent.entry(account).or_insert_with(|| Spent { since: Instant::now(), rows: 0, faults: 0 });
         events.retain(|event| {
-            let (used, most) = if matches!(event, Event::Fault { .. }) { (&mut spent.faults, FAULTS_AN_HOUR) } else { (&mut spent.rows, ROWS_AN_HOUR) };
+            let (used, most) = if matches!(event, Event::Fault { .. } | Event::Panic { .. }) { (&mut spent.faults, FAULTS_AN_HOUR) } else { (&mut spent.rows, ROWS_AN_HOUR) };
             *used += 1;
             *used <= most
         });
         events
     }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 /// The id of a session says when it began, so the hub remembers none.
@@ -145,17 +167,28 @@ fn began(session: Uuid) -> u64 {
     })
 }
 
+enum Who {
+    Account { id: Uuid, session: Uuid },
+    Hub,
+}
+
 /// PostHog leaves an event dated before its session out of it, and the act that starts a session happens
 /// just before the hub names it, so that act is dated at the session's start. An older one is of an earlier
-/// sitting that the app could not send: it keeps its date and is in no session. Timings are in none either:
-/// an app left open sends them all night, and its session would last as long.
-fn posted(account: Uuid, from: &Origin, session: Uuid, event: Event, now_ms: u64) -> Value {
-    let session = (!matches!(event, Event::Timing { .. })).then_some(session);
+/// sitting that the app could not send, and a panic may be days old: both keep their dates and are in no
+/// session. Timings are in none either: an app left open sends them all night, and its session would last
+/// as long. The hub's own panics pass here inside the panic hook, where a second one ends the hub.
+fn posted(who: Who, from: &Origin, event: Event, now_ms: u64) -> Value {
+    let (id, session, profile) = match who {
+        Who::Account { id, session } => (json!(id), Some(session), None),
+        Who::Hub => (json!("hub"), None, Some(false)),
+    };
+    let session = session.filter(|_| !matches!(event, Event::Panic { .. } | Event::Timing { .. }));
     let (name, ago_ms, mut properties) = match event {
         Event::Act { via, op, outcome, ms, page, team, ago_ms } => ("action", ago_ms, json!({ "op": op, "via": via, "outcome": outcome, "duration_ms": ms, "page": page, "team": team })),
         Event::View { page, team, ms, ago_ms } => ("$screen", ago_ms, json!({ "$screen_name": page, "team": team, "duration_ms": ms })),
         Event::Timing { of, spread } => ("timing", 0, timing(of, spread)),
-        Event::Fault { name, count, page, at, callers, ago_ms } => ("$exception", ago_ms, exception(&name, count, page, &at, &callers)),
+        Event::Fault { name, count, page, at, callers, ago_ms } => ("$exception", ago_ms, exception(name.as_str(), "javascript", count, page, &at, &callers)),
+        Event::Panic { count, at, ago_ms } => ("$exception", ago_ms, exception("panic", "rust", count, None, &at, &[])),
     };
     let at = now_ms.saturating_sub(ago_ms.into());
     let session = session.filter(|session| at + BEFORE_MS >= began(*session));
@@ -165,15 +198,16 @@ fn posted(account: Uuid, from: &Origin, session: Uuid, event: Event, now_ms: u64
         ("os", json!(from.os)),
         ("hub_version", json!(env!("CARGO_PKG_VERSION"))),
         ("$session_id", json!(session)),
+        ("$process_person_profile", json!(profile)),
         // The address PostHog sees is the hub's.
         ("$geoip_disable", json!(true)),
     ];
-    for (key, value) in every {
-        properties[key] = value;
+    if let Value::Object(properties) = &mut properties {
+        properties.extend(every.map(|(key, value)| (key.to_owned(), value)));
+        properties.retain(|_, value| !value.is_null());
     }
-    properties.as_object_mut().expect("an object").retain(|_, value| !value.is_null());
     let timestamp = DateTime::from_timestamp_millis(at.max(session.map_or(0, began)) as i64).map(|at| at.to_rfc3339_opts(SecondsFormat::Millis, true));
-    json!({ "event": name, "distinct_id": account, "timestamp": timestamp, "properties": properties })
+    json!({ "event": name, "distinct_id": id, "timestamp": timestamp, "properties": properties })
 }
 
 fn timing(of: Subject, spread: Spread) -> Value {
@@ -201,15 +235,15 @@ fn timing(of: Subject, spread: Spread) -> Value {
 
 /// PostHog groups by the fingerprint. It has no line where there is a function: a line moves in every
 /// release, which would open the same issue again.
-fn exception(name: &Code, count: u32, page: Option<Code>, at: &Spot, callers: &[Spot]) -> Value {
-    let (class, file) = (name.as_str(), at.file.as_str());
+fn exception(class: &str, lang: &str, count: u32, page: Option<Code>, at: &Spot, callers: &[Spot]) -> Value {
+    let file = at.file.as_str();
     let spot = format!("{file}:{}:{}", at.line, at.column);
     let (value, place) = match &at.function {
         Some(function) => (format!("{} at {spot}", function.as_str()), function.as_str().to_owned()),
         None => (spot, at.line.to_string()),
     };
     // PostHog reads the line that threw last.
-    let frames: Vec<Value> = callers.iter().rev().chain([at]).map(frame).collect();
+    let frames: Vec<Value> = callers.iter().rev().chain([at]).map(|spot| frame(spot, lang)).collect();
     json!({
         "$exception_list": [{
             "type": class,
@@ -224,10 +258,10 @@ fn exception(name: &Code, count: u32, page: Option<Code>, at: &Spot, callers: &[
 }
 
 /// A frame PostHog takes as it is, with no source map to look for. It asks for a function in each.
-fn frame(spot: &Spot) -> Value {
+fn frame(spot: &Spot, lang: &str) -> Value {
     json!({
         "platform": "custom",
-        "lang": "javascript",
+        "lang": lang,
         "function": spot.function.as_ref().unwrap_or(&spot.file),
         "filename": spot.file,
         "lineno": spot.line,
@@ -318,7 +352,7 @@ mod tests {
         rows.build = serde_json::from_value(json!({ "version": "0.18.17", "shell": "desktop", "os": "macos" })).unwrap();
         let session = v7(NOW - MINUTE);
         let said = telemetry::read(rows);
-        (session, said.events.into_iter().map(|event| posted(ANA, &said.from, session, event, NOW)).collect())
+        (session, said.events.into_iter().map(|event| posted(Who::Account { id: ANA, session }, &said.from, event, NOW)).collect())
     }
 
     #[test]
@@ -427,6 +461,43 @@ mod tests {
         );
     }
 
+    const DAY: u64 = 24 * 60 * MINUTE;
+
+    fn panics(count: usize, ago_ms: u64) -> Value {
+        json!(vec![json!({ "name": "panic", "count": 1, "ago_ms": ago_ms, "frames": [{ "file": "crates/core/src/link.rs", "line": 845, "column": 17 }] }); count])
+    }
+
+    fn panic_list() -> Value {
+        json!([{
+            "type": "panic",
+            "value": "crates/core/src/link.rs:845:17",
+            "mechanism": { "handled": false, "synthetic": false },
+            "stacktrace": { "type": "raw", "frames": [
+                { "platform": "custom", "lang": "rust", "function": "crates/core/src/link.rs", "filename": "crates/core/src/link.rs", "lineno": 845, "colno": 17, "in_app": true, "resolved": true },
+            ] },
+        }])
+    }
+
+    #[test]
+    fn a_panic_is_posted_as_an_exception_of_its_line_on_the_day_it_happened() {
+        let (_, posted) = posts(json!({ "faults": panics(1, 2 * DAY) }));
+        assert_eq!(
+            posted,
+            [json!({
+                "event": "$exception",
+                "distinct_id": "00000000-0000-0000-0000-0000000000a1",
+                "timestamp": "2026-12-01T12:00:00.000Z",
+                "properties": {
+                    "$exception_list": panic_list(),
+                    "$exception_fingerprint": "panic|crates/core/src/link.rs|845",
+                    "count": 1,
+                    "app_version": "0.18.17", "shell": "desktop", "os": "macos", "hub_version": env!("CARGO_PKG_VERSION"),
+                    "$geoip_disable": true,
+                },
+            })]
+        );
+    }
+
     #[test]
     fn an_event_is_never_dated_before_its_session_and_one_of_an_earlier_sitting_is_in_none() {
         let view = |ago_ms: u32| json!({ "place": { "page": "thread" }, "ms": 1, "ago_ms": ago_ms });
@@ -522,8 +593,59 @@ mod tests {
             telemetry.take(ANA, true, batch(json!({ "faults": faults(20) })));
         }
         assert_eq!(sent(&mut waiting, ANA, "$exception"), 100);
+        telemetry.take(ANA, true, batch(json!({ "faults": panics(1, 0) })));
+        assert_eq!(sent(&mut waiting, ANA, "$exception"), 0, "a panic is of the same share");
         telemetry.take(BOB, true, batch(json!({ "views": views(200) })));
         assert_eq!(sent(&mut waiting, BOB, "$screen"), 200);
+        telemetry.take(BOB, true, batch(json!({ "faults": panics(1, 0) })));
+        assert_eq!(sent(&mut waiting, BOB, "$exception"), 1);
+    }
+
+    #[test]
+    fn the_hubs_own_panic_is_posted_as_the_hubs_and_never_waits_for_the_thread_that_panicked() {
+        let (telemetry, mut waiting) = held(QUEUE);
+        let report = telemetry.own_panics().unwrap();
+        let _held = telemetry.spent.lock().unwrap();
+        let mut own = batch(json!({ "faults": panics(1, 0) }));
+        own.build = serde_json::from_value(json!({ "version": "0.18.17", "shell": "hub", "os": "linux" })).unwrap();
+        report(own.clone());
+        let mut posted = waiting.try_recv().unwrap();
+        assert!(posted["timestamp"].take().is_string());
+        assert_eq!(
+            posted,
+            json!({
+                "event": "$exception",
+                "distinct_id": "hub",
+                "timestamp": null,
+                "properties": {
+                    "$exception_list": panic_list(),
+                    "$exception_fingerprint": "panic|crates/core/src/link.rs|845",
+                    "count": 1,
+                    "app_version": "0.18.17", "shell": "hub", "os": "linux", "hub_version": env!("CARGO_PKG_VERSION"),
+                    "$process_person_profile": false, "$geoip_disable": true,
+                },
+            })
+        );
+
+        for _ in 0..1000 {
+            report(own.clone());
+        }
+        let rest = std::iter::from_fn(|| waiting.try_recv().ok()).count();
+        assert_eq!(rest, 199, "a panic in a loop sends 200 until the hub is started again");
+        assert!(Telemetry { queue: None, spent: Mutex::default(), lost: Arc::default() }.own_panics().is_none());
+    }
+
+    #[test]
+    fn a_panic_of_the_hub_reaches_the_queue_without_its_message() {
+        let (telemetry, mut waiting) = held(QUEUE);
+        // The hook stays for the tests beside this one: theirs runs first, and then finds no one at the queue.
+        telemetry::on_panic(telemetry::Build { version: "0.18.17".into(), shell: telemetry::Shell::Hub, os: "linux".into() }, telemetry.own_panics().unwrap());
+        let line = line!() + 1;
+        assert!(std::thread::spawn(|| panic!("no login for ana@acme.com")).join().is_err());
+        let here = json!(format!("panic|crates/server/src/telemetry.rs|{line}"));
+        let posted: Vec<Value> = std::iter::from_fn(|| waiting.try_recv().ok()).filter(|event| event["properties"]["$exception_fingerprint"] == here).collect();
+        assert_eq!(posted.len(), 1);
+        assert!(!posted[0].to_string().contains("acme"), "{posted:?}");
     }
 
     #[test]

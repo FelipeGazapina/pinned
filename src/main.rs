@@ -16,7 +16,7 @@ use background::{Background, Moment};
 use pinned_core::machine::{AppWindow, Launch, Machine, SelfUpdate};
 use pinned_core::wire::{Call, MachineEvent, TabId, UpdateStatus};
 use pinned_core::taste::{TasteField, TastePatch, TasteScope, Tastes};
-use pinned_core::{agent, connectors, reminders, uploads};
+use pinned_core::{agent, connectors, reminders, telemetry, uploads};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -627,6 +627,9 @@ fn main() {
         .setup(move |app| {
             app.manage(navigation::FramePermit(Arc::new(Mutex::new(None))));
             let config = app.path().app_config_dir().ok();
+            if let Some(config) = &config {
+                telemetry::keep_panics(config, telemetry::Build { version: env!("CARGO_PKG_VERSION").into(), shell: telemetry::Shell::Desktop, os: pinned_core::account::os() });
+            }
             let from_arg = std::env::args().nth(1).and_then(|d| dunce::canonicalize(d).ok()).filter(|p| p.is_dir());
             let handle = app.handle().clone();
             let updater = handle.clone();

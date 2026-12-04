@@ -1400,9 +1400,9 @@ async fn forward(hub: Arc<Hub>, account: Arc<Account>, machine: String, socket: 
         Some((connector, subject)) if account.working_on(&connector, &subject, |id| *id == machine) => hub.hub_call(&account, call).await,
         Some(_) => Err("this machine runs no session of that workflow on that subject".into()),
         // An app's first sign-in moves its own connectors and tastes in, which only an empty account
-        // takes, every machine keeps its projects' files in step with the account's, and a Capitão
-        // or the global orchestrator starts with the account's tastes, and a delegator reads how
-        // the account's delegated tasks went.
+        // takes, every machine keeps its projects' files in step with the account's, a Capitão
+        // or the global orchestrator starts with the account's tastes, a delegator reads how the
+        // account's delegated tasks went, and every machine says where its own code panicked.
         None if matches!(
             call,
             HubCall::Import { .. }
@@ -1416,6 +1416,7 @@ async fn forward(hub: Arc<Hub>, account: Arc<Account>, machine: String, socket: 
                 | HubCall::SyncPush { .. }
                 | HubCall::SyncPull { .. }
                 | HubCall::SyncMarkExecutable { .. }
+                | HubCall::Telemetry { .. }
         ) =>
         {
             if let HubCall::SyncChanges { project, .. } = &call {

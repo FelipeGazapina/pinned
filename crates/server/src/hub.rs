@@ -1004,6 +1004,15 @@ impl Hub {
         connectors.bunny_grant(machine, tab, &find, op).map_err(crate::bunny::GrantError::Refused)
     }
 
+    /// Sends this process's own panics to PostHog from now on. `main` asks for it and `new` does not: a
+    /// process has one panic hook, and a test runs several hubs.
+    pub fn watch_panics(&self) {
+        use pinned_core::telemetry::{on_panic, Build, Shell};
+        if let Some(report) = self.telemetry.own_panics() {
+            on_panic(Build { version: env!("CARGO_PKG_VERSION").to_owned(), shell: Shell::Hub, os: pinned_core::account::os() }, report);
+        }
+    }
+
     /// Boxed, to stay out of `hub_call`'s frame: an approved act runs one `hub_call` inside another, and in a
     /// debug build the two all but fill a thread's stack.
     fn telemetry_call(&self, account: Uuid, switch: Option<bool>, batch: pinned_core::telemetry::Batch) -> BoxFuture<'_, Result<Value, String>> {
