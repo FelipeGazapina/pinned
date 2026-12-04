@@ -1,11 +1,11 @@
 /* #349 units 5-6: the Plan surface and the Captains surface in the right panel, beside gui-panel.css. Only the app's tokens (gui-theme.css). */
 #panel-body[data-kind="plan"] { overflow: hidden; display: flex; flex-direction: column; }
-.pl { display: flex; flex-direction: column; min-height: 0; flex: 1; font-size: 13px; color: var(--g-fg); }
-.pl [data-state="done"] { --tone: var(--g-success); }
-.pl [data-state="running"] { --tone: var(--g-blue); }
-.pl [data-state="failed"] { --tone: var(--g-error); }
-.pl [data-state="waiting"] { --tone: var(--g-warning-fg); }
-.pl [data-state="pending"] { --tone: var(--g-muted); }
+#panel-body[data-kind="plan"] .pl { display: flex; flex-direction: column; min-height: 0; flex: 1; font-size: 13px; color: var(--g-fg); }
+#panel-body[data-kind="plan"] .pl [data-state="done"] { --tone: var(--g-success); }
+#panel-body[data-kind="plan"] .pl [data-state="running"] { --tone: var(--g-blue); }
+#panel-body[data-kind="plan"] .pl [data-state="failed"] { --tone: var(--g-error); }
+#panel-body[data-kind="plan"] .pl [data-state="waiting"] { --tone: var(--g-warning-fg); }
+#panel-body[data-kind="plan"] .pl [data-state="pending"] { --tone: var(--g-muted); }
 
 /* header, zoom, progress */
 .pl-head { display: flex; align-items: center; gap: 6px; flex: none; padding: 10px 12px 8px; }

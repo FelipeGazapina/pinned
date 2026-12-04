@@ -602,7 +602,7 @@ body[data-page="login"] #login { display: flex; flex-direction: column; gap: 10p
   .switch input { inset: -12px -8px; }
   /* Safari zooms into a field whose text is under 16px when it takes focus, so every field gets
      16px here, over the smaller sizes the views set. */
-  input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"]), select, textarea { font-size: 16px !important; }
+  input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"]), select, textarea:not(#prompt) { font-size: 16px !important; }
 }
 @media (pointer: coarse), (max-width: 600px) {
   body[data-tabs] #workspace { flex-direction: column; }
