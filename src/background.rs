@@ -116,9 +116,13 @@ impl FullScreen {
         self.closing && !self.moving
     }
 
-    /// Whether to close the window again, now that its passage is over. A failure to leave drops the
-    /// close, so the user's next way out of full screen does not hide the window.
-    pub fn passes(&mut self, passage: Passage) -> bool {
+    /// Whether to close the `main` window again, now that its passage is over. The passage is of
+    /// `window`, and changes nothing when that is another one; both are addresses. A failure to leave
+    /// drops the close, so the user's next way out of full screen does not hide the window.
+    pub fn passes(&mut self, passage: Passage, window: usize, main: Option<usize>) -> bool {
+        if main != Some(window) {
+            return false;
+        }
         self.moving = passage == Passage::Starts;
         !self.moving && std::mem::take(&mut self.closing) && passage == Passage::Ends
     }
@@ -195,7 +199,7 @@ mod tests {
 
     /// Whether the main window is closed again after each of `passages`.
     fn closes<const N: usize>(main: &mut FullScreen, passages: [Passage; N]) -> [bool; N] {
-        passages.map(|passage| main.passes(passage))
+        passages.map(|passage| main.passes(passage, 1, Some(1)))
     }
 
     /// A window in full screen that was closed and is on its way out.
@@ -239,6 +243,15 @@ mod tests {
         assert!(!main.must_leave(), "macOS would not take the order yet");
         assert_eq!(closes(&mut main, [Passage::Ends]), [true], "from full screen, or from a failure to enter it");
         assert_eq!(closes(&mut main, [Passage::Starts, Passage::Ends]), [false; 2]);
+    }
+
+    #[test]
+    fn another_window_leaving_full_screen_does_not_close_the_main_one() {
+        let mut main = leaving();
+        assert!(!main.passes(Passage::Ends, 2, Some(1)));
+        assert!(!main.passes(Passage::Ends, 2, None), "the main window is gone");
+        assert!(main.is_moving(), "the main window is still on its way out");
+        assert_eq!(closes(&mut main, [Passage::Ends]), [true]);
     }
 
     #[test]

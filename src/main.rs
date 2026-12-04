@@ -889,6 +889,7 @@ fn raise_open_panels(app: &AppHandle) {
 #[cfg(target_os = "macos")]
 fn watch_full_screen(app: &AppHandle) {
     use background::Passage;
+    use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
     use objc2::{ffi, sel};
     use objc2_app_kit::{
@@ -906,7 +907,11 @@ fn watch_full_screen(app: &AppHandle) {
             (NSWindowDidExitFullScreenNotification, Passage::Ends),
         ] {
             let app = app.clone();
-            let heard = block2::RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| full_screen_passes(&app, passage));
+            let heard = block2::RcBlock::new(move |note: std::ptr::NonNull<NSNotification>| {
+                if let Some(window) = note.as_ref().object() {
+                    full_screen_passes(&app, passage, Retained::as_ptr(&window) as usize);
+                }
+            });
             let observer = NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(Some(name), None, None, &heard);
             std::mem::forget(observer);
         }
@@ -922,7 +927,7 @@ fn watch_full_screen(app: &AppHandle) {
                 if let Some(tao) = tao {
                     tao(this, name, window);
                 }
-                full_screen_passes(&app, passage);
+                full_screen_passes(&app, passage, window as usize);
             });
             let imp = ffi::imp_implementationWithBlock(block2::RcBlock::as_ptr(&heard).cast());
             ffi::class_replaceMethod(delegate as *const _ as *mut _, name, imp, c"v@:@".as_ptr());
@@ -931,8 +936,9 @@ fn watch_full_screen(app: &AppHandle) {
 }
 
 #[cfg(target_os = "macos")]
-fn full_screen_passes(app: &AppHandle, passage: background::Passage) {
-    if app.state::<Panel>().full_screen.lock().unwrap().passes(passage) {
+fn full_screen_passes(app: &AppHandle, passage: background::Passage, window: usize) {
+    let main = main_ns_window(app).map(|main| objc2::rc::Retained::as_ptr(&main) as usize);
+    if app.state::<Panel>().full_screen.lock().unwrap().passes(passage, window, main) {
         // From another thread it runs after tao has heard the same news.
         let app = app.clone();
         std::thread::spawn(move || {
