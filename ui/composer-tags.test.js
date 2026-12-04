@@ -349,3 +349,27 @@ test("the routing strip says where a paragraph goes, and that a missing Captain 
   assert.match(two, /<span class="preview">#pinned sobe<\/span><span class="where">Goes to <b>Captain pinned<\/b> on Mac mini\.<\/span>/);
   assert.match(two, /<div class="route ambiguous" data-index="1">.*<span class="where">site is on 2 machines<\/span><span class="choices"><button type="button" data-machine="macbook">@macbook<\/button>/);
 });
+
+test("no stylesheet loaded by index.html applies an unscoped .pl rule to #prompt-mirror lines", () => {
+  const index = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  const hrefs = [...index.matchAll(/<link rel="stylesheet" href="([^"]+)">/g)].map((m) => m[1]).filter((h) => !h.startsWith("vendor/"));
+  const leaks = [];
+  for (const href of hrefs) {
+    const css = readFileSync(new URL(`./${href}`, import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    for (const [, header] of css.matchAll(/(?:^|[{}])\s*([^{}@][^{}]*)\{/g)) {
+      for (const selector of header.split(",").map((s) => s.trim())) {
+        if (/^\.pl(?=$|[\s:.[])/.test(selector)) leaks.push(`${href}: ${selector}`);
+      }
+    }
+  }
+  assert.deepEqual(leaks, []);
+});
+
+test("#prompt-mirror matches #prompt font variables and clears the generic .chip border", () => {
+  const composerCss = readFileSync(new URL("./gui-composer.css", import.meta.url), "utf8");
+  const mirrorRule = composerCss.match(/#prompt-mirror\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(mirrorRule, /var\(--prompt-size,\s*14px\)/);
+  assert.match(mirrorRule, /var\(--prompt-font,\s*var\(--g-sans\)\)/);
+  const chipRule = composerCss.match(/#prompt-mirror \.chip\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(chipRule, /\bborder:\s*0\b/);
+});
