@@ -7,12 +7,35 @@ on:
         description: Commit to build
         required: true
         type: string
+      shots:
+        description: Check the window on the runner, with screenshots (window-shots artifact)
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
+  can-control:
+    if: ${{ inputs.shots }}
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check that this runner lets a shell control and capture the screen
+        run: |
+          set -euo pipefail
+          swiftc -O .github/shots/can_control.swift -o "$RUNNER_TEMP/can-control"
+          "$RUNNER_TEMP/can-control"
+          screencapture -x "$RUNNER_TEMP/can-control.png"
+          "$RUNNER_TEMP/can-control" "$RUNNER_TEMP/can-control.png"
+
   dev-app:
+    needs: can-control
+    if: ${{ always() && !cancelled() && (needs.can-control.result == 'success' || needs.can-control.result == 'skipped') }}
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -53,3 +76,41 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
+
+  shots:
+    needs: dev-app
+    if: ${{ always() && inputs.shots && needs.dev-app.result == 'success' }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: pinned-dev-mac
+          path: ${{ runner.temp }}/download
+      - name: Unpack the dev app
+        run: |
+          set -euo pipefail
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/download/pinned-dev-mac.tar.gz"
+          test -x "$RUNNER_TEMP/pinned-dev-mac/pinned"
+          test -x "$RUNNER_TEMP/pinned-dev-mac/dictation-helper"
+      - name: Compile the window helper
+        run: swiftc -O .github/shots/ax.swift -o "$RUNNER_TEMP/ax"
+      - name: Run the window checks
+        env:
+          APP_SRC: ${{ runner.temp }}/pinned-dev-mac
+          AX: ${{ runner.temp }}/ax
+          OUT: ${{ runner.temp }}/window-shots
+        run: |
+          command -v jq >/dev/null || brew install jq
+          bash .github/shots/run.sh
+      - name: Keep the screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: window-shots
+          path: ${{ runner.temp }}/window-shots
+          if-no-files-found: warn
+          retention-days: 14
