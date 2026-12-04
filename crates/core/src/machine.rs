@@ -846,6 +846,8 @@ struct Tab {
     /// `permission_mode` is the mode the running session is in: a hook reported it, or the start
     /// asked for it. A bare resume starts in the default mode whatever was recorded before.
     mode_live: bool,
+    /// The permission mode named by the last start that did not wake the session from sleep.
+    started_mode: Option<String>,
     /// The effort the running session was started at, when its start named one. A resume starts
     /// at the default effort whatever the conversation ran at before.
     effort: Option<String>,
@@ -860,6 +862,13 @@ struct Tab {
     claude_session: Option<String>,
     /// The session a fresh start left, whose plans go to the next session a hook reports.
     left_session: Option<String>,
+    /// The conversation of the session that ended here, which the next start the person asks for
+    /// goes on with. `claude_session` is saved, and would open by itself at the next launch.
+    ended_session: Option<String>,
+    /// The last session here ended, and no other took its place.
+    ended: bool,
+    /// `/clear` left `claude_session`'s conversation, and no hook has named the next.
+    cleared: bool,
     /// `claude_session`'s transcript as read so far, which starts over whenever the session changes.
     tally: Tally,
     /// Held through each read of the transcript into `tally`, so a slower read never writes an
@@ -986,11 +995,46 @@ impl Tab {
         }
     }
 
+    /// The arguments that resume `session` as it ran here.
+    fn resume_as_it_ran(&self, session: &str) -> Vec<String> {
+        let mut args = crate::delegate::resume_args(self.account.provider, session);
+        // A resume starts in the default mode, and one of claude's at the default effort, and this session may have left both.
+        let known = self.account.provider.spec().harness && self.mode_live && !self.bypass && !self.permission_unknown;
+        let mode = self.permission_mode.clone().filter(|mode| match mode.as_str() {
+            "dontAsk" | "plan" => known,
+            // A session that ended comes back in a mode that asks less only when it was started in it.
+            "acceptEdits" | "auto" => known && (!self.ended || self.started_mode.as_ref() == Some(mode)),
+            _ => false,
+        });
+        // A read-only worker resumes with the same tools refused as when it started.
+        if self.read_only && mode.as_deref() == Some(crate::delegate::READ_ONLY_MODE) {
+            args.extend(crate::delegate::claude_read_only_args());
+        } else {
+            args.extend(mode.into_iter().flat_map(|mode| ["--permission-mode".to_owned(), mode]));
+        }
+        args.extend(self.effort.clone().filter(|_| self.account.provider == Provider::Claude).into_iter().flat_map(|effort| ["--effort".to_owned(), effort]));
+        args
+    }
+
+    /// The tab's conversation is `session`, whose plans it shows now or once it starts again.
+    fn holds(&self, session: &str) -> bool {
+        self.claude_session.as_deref() == Some(session) || self.ended_session.as_deref() == Some(session)
+    }
+
+    /// No session runs or starts here since one ended, so a hook that comes now was still on its way.
+    fn over(&self) -> bool {
+        self.ended && !self.starting
+    }
+
     /// Makes the next start resume the tab's conversation, if it has one. `model` is one just picked:
     /// an Antigravity conversation goes on with the one it keeps unless it is told another.
     fn reopen(&mut self, model: Option<&str>) {
-        let Some(saved) = self.saved() else { return };
-        (self.launch, self.resume_at) = saved.reopen(unix_now(), self.account.provider);
+        if let Some(ended) = &self.ended_session {
+            self.launch = self.resume_as_it_ran(ended);
+        } else {
+            let Some(saved) = self.saved() else { return };
+            (self.launch, self.resume_at) = saved.reopen(unix_now(), self.account.provider);
+        }
         if let Some(model) = model.filter(|_| self.account.provider == Provider::Antigravity) {
             self.launch.extend(["--model".to_owned(), model.to_owned()]);
         }
@@ -2051,7 +2095,7 @@ impl Machine {
 
     /// The tab's transcript file, in the home of the account it runs under.
     fn transcript(&self, tab: &str) -> Result<PathBuf, String> {
-        let (session, account, kept) = self.tab(tab, |t| (t.claude_session.clone(), t.account.clone(), t.last_found_transcript.clone()))?;
+        let (session, account, kept) = self.tab(tab, |t| (t.claude_session.clone().or(t.ended_session.clone()), t.account.clone(), t.last_found_transcript.clone()))?;
         let session = session.ok_or("this thread has no conversation yet")?;
         self.kept_transcript(tab, &account, &session, kept, || self.find_transcript(&account, &session)).ok_or_else(|| format!("{}'s transcript of this conversation is gone", account.provider.spec().name))
     }
@@ -2203,7 +2247,7 @@ impl Machine {
 
     /// The tab's transcript, once claude reported a session that has one.
     fn transcript_of(&self, tab: &str) -> Result<Option<PathBuf>, String> {
-        let (session, account, kept) = self.tab(tab, |t| (t.claude_session.clone(), t.account.clone(), t.last_found_transcript.clone()))?;
+        let (session, account, kept) = self.tab(tab, |t| (t.claude_session.clone().or(t.ended_session.clone()), t.account.clone(), t.last_found_transcript.clone()))?;
         Ok(session.as_deref().and_then(|s| self.kept_transcript(tab, &account, s, kept, || self.find_transcript(&account, s))))
     }
 
@@ -2845,7 +2889,7 @@ impl Machine {
                 return None;
             }
             let slept = std::mem::take(&mut t.asleep);
-            t.starting = true;
+            (t.starting, t.cleared) = (true, false);
             t.waking = slept;
             // What was typed for a session this start replaces is not for the next one. What was
             // typed for a session that sleeps is why it starts.
@@ -2853,10 +2897,20 @@ impl Machine {
                 t.held.clear();
                 t.keys.clear();
             }
+            // The conversation that ended here becomes the tab's again only now that the start is this
+            // one's alone. A restart that names no conversation asks for a new one.
+            let ended = t.ended_session.take();
+            if let Some(ended) = ended.as_ref().filter(|_| !replace && t.launch.is_empty()) {
+                t.launch = t.resume_as_it_ran(ended);
+            }
+            let resumed = ended.clone().filter(|ended| t.launch.contains(ended));
+            if resumed.is_some() {
+                t.claude_session.clone_from(&resumed);
+            }
             // Without launch arguments this is a fresh conversation, not the one recorded before.
             if t.launch.is_empty() {
                 dropped = t.drop_tally();
-                t.left_session = t.claude_session.take().or(t.left_session.take());
+                t.left_session = t.claude_session.take().or(ended).or(t.left_session.take());
             }
             let mut args = std::mem::take(&mut t.launch);
             t.owes_turn = t.claude_session.is_none() && !args.is_empty();
@@ -2875,16 +2929,22 @@ impl Machine {
                     args.extend(["--effort".to_owned(), effort.clone()]);
                 }
             }
-            t.mode_live = args.iter().any(|a| a == "--permission-mode");
-            t.effort = args.iter().position(|a| a == "--effort").and_then(|at| args.get(at + 1).cloned());
+            let named = |flag: &str| args.iter().position(|a| a == flag).and_then(|at| args.get(at + 1).cloned());
+            let mode = named("--permission-mode");
+            t.mode_live = mode.is_some();
+            if !slept {
+                t.started_mode = mode;
+            }
+            t.effort = named("--effort");
             let keeps_model = t.account.provider == Provider::Antigravity && args.iter().any(|a| a == "--resume");
             if let Some(model) = t.model.clone().filter(|_| !keeps_model && !args.iter().any(|a| a == "--model")) {
                 args.extend(["--model".to_owned(), model]);
             }
-            Some((t.cwd.clone(), t.account.clone(), t.program, args, t.env.clone(), t.bypass, asked, slept))
+            let unread = t.claude_session.is_some() && t.tally == Tally::default();
+            Some((t.cwd.clone(), t.account.clone(), t.program, args, t.env.clone(), t.bypass, asked, slept, unread, resumed))
         })?;
         self.save_dropped(dropped);
-        let Some((cwd, account, program, args, env, bypass, asked, slept)) = prepared else {
+        let Some((cwd, account, program, args, env, bypass, asked, slept, unread, resumed)) = prepared else {
             return self.tab(tab, |t| t.cwd.display().to_string());
         };
         let mut args = args;
@@ -2938,10 +2998,21 @@ impl Machine {
             self.seed_first_run(&account, &cwd);
         }
         let cmd = self.launch.command(program, &account, tab, &cwd, bypass, args, &env, &plugin_dirs, mcp.as_ref(), own_settings.as_ref());
-        if let Err(error) = self.spawn_with(tab, cmd, pty::size(cols, rows), (mcp, own_settings)) {
+        if let Err(error) = self.spawn_with(tab, cmd, pty::size(cols, rows), (mcp, own_settings), &asked) {
             // The next start asks for the same again: with its arguments gone it would open a new
             // conversation in place of this one.
-            let _ = self.tab(tab, |t| (t.starting, t.waking, t.launch, t.asleep) = (false, false, asked, slept));
+            let _ = self.tab(tab, |t| {
+                (t.starting, t.waking, t.launch, t.asleep) = (false, false, asked, slept);
+                // A conversation that ended waits for the person again, and not for the next launch.
+                if resumed.is_some() && t.claude_session == resumed {
+                    t.ended_session = t.claude_session.take();
+                }
+                // Left in `launch`, it would come back even when the person asks for a new one.
+                if t.ended_session.as_ref().is_some_and(|ended| t.launch.contains(ended)) {
+                    t.launch.clear();
+                }
+            });
+            self.save_sessions();
             return Err(error);
         }
         if first_run {
@@ -2949,6 +3020,10 @@ impl Machine {
         }
         self.continue_when_limit_lifts(tab);
         self.emit_tabs();
+        // A resumed session reports nothing until a turn, so the transcript is read here.
+        if unread {
+            self.refresh_stats(tab, false);
+        }
         Ok(cwd.display().to_string())
     }
 
@@ -3056,10 +3131,12 @@ impl Machine {
     /// absent, a model from another auth is dropped instead of carried into the new account.
     fn move_to_account(&self, tab: &str, to: Account, model: Option<&str>, cols: u16, rows: u16) -> Result<String, String> {
         let works = |t: &Tab| t.status == Some(AgentStatus::Working) || (t.status == Some(AgentStatus::NeedsInput) && t.interrupted);
-        let (from, program, session, working, global) = self.tab(tab, |t| (t.account.clone(), t.program, t.claude_session.clone(), works(t), global::is_global(&t.env)))?;
+        let (from, program, held, ended, working, global) = self.tab(tab, |t| (t.account.clone(), t.program, t.claude_session.clone(), t.ended_session.clone(), works(t), global::is_global(&t.env)))?;
         if program != Program::Agent {
             return Err("a sign-in tab has no conversation to move".into());
         }
+        // Where the conversation that ended can't go along, the tab starts a new one.
+        let session = held.clone().or_else(|| ended.clone().filter(|ended| to.provider == from.provider && self.find_transcript(&from, ended).is_some()));
         let fresh = session.is_none() && !global && from.provider.spec().harness && to.provider.spec().harness;
         if to.provider != from.provider && !fresh {
             return Err(format!("account {} runs {}, which can't resume a conversation of {}", to.id, to.provider.spec().name, from.provider.spec().name));
@@ -3081,7 +3158,7 @@ impl Machine {
         }
         self.tab(tab, |t| {
             // The sign-in check and the copy can take seconds, in which the session may go on.
-            if t.account.id != from.id || t.claude_session != session || works(t) {
+            if t.account.id != from.id || t.claude_session != held || t.ended_session != ended || works(t) {
                 return Err(format!("{} went on in this tab while pinned looked at account {}. Switch accounts when the turn ends.", t.agent(), to.id));
             }
             match model {
@@ -3093,7 +3170,9 @@ impl Machine {
             }
             t.account = to;
             t.resume_at = None;
-            t.reopen(model);
+            if session.is_some() {
+                t.reopen(model);
+            }
             Ok(())
         })??;
         self.relaunch(tab, cols, rows)
@@ -3240,11 +3319,12 @@ impl Machine {
 
     #[cfg(test)]
     fn spawn(&self, tab: &str, cmd: CommandBuilder, size: PtySize) -> Result<(), String> {
-        self.spawn_with(tab, cmd, size, (None, None))
+        self.spawn_with(tab, cmd, size, (None, None), &[])
     }
 
     /// `spawn`, keeping the session's own MCP config and settings `own` until the session ends.
-    fn spawn_with(&self, tab: &str, cmd: CommandBuilder, size: PtySize, own: (Option<mcp::SessionFiles>, Option<mcp::SessionSettings>)) -> Result<(), String> {
+    /// `asked` is what the start was asked with, which names the conversation it resumes.
+    fn spawn_with(&self, tab: &str, cmd: CommandBuilder, size: PtySize, own: (Option<mcp::SessionFiles>, Option<mcp::SessionSettings>), asked: &[String]) -> Result<(), String> {
         let (old, screen) = self.tab(tab, |t| (t.session.take(), t.screen.clone()))?;
         let session = {
             let mut screen = screen.lock().unwrap();
@@ -3266,17 +3346,26 @@ impl Machine {
                 }
             },
         )?;
-        self.tab(tab, |t| {
+        let moved = self.tab(tab, |t| {
             t.session = Some(pty);
             (t.mcp, t.own_settings) = own;
-            t.starting = false;
+            (t.starting, t.ended) = (false, false);
             t.started = Some(started);
             (t.status, t.title, t.message) = (None, None, None);
             (t.headless, t.stopped) = (false, None);
             (t.turn_pending, t.typed_at) = (None, None);
             t.shells_left = false;
             t.draft = Draft::default();
+            // The session this one replaces may have ended by itself while this one was on its way. Its
+            // conversation goes on only when this one resumes it.
+            let ended = t.ended_session.take().filter(|ended| asked.contains(ended));
+            let moved = ended.is_some();
+            t.claude_session = t.claude_session.take().or(ended);
+            moved
         })?;
+        if moved {
+            self.save_sessions();
+        }
         self.type_held_once_raw(tab, session);
         if !self.rest_looked_for.swap(true, Ordering::Relaxed) {
             self.every(REST_LOOK_EVERY, |machine| machine.rest_sessions(SystemTime::now()));
@@ -3323,17 +3412,7 @@ impl Machine {
             let session = t.session.take()?;
             // The session rested at its prompt, so its next start types nothing: a turn that was
             // cut off before waits for the user, as it did while the session ran.
-            t.launch = crate::delegate::resume_args(t.account.provider, &saved.session);
-            // A resume starts in the default mode, and one of claude's at the default effort, and this session may have left both.
-            let harness = t.account.provider.spec().harness;
-            let mode = t.permission_mode.clone().filter(|mode| harness && t.mode_live && !t.bypass && !t.permission_unknown && matches!(mode.as_str(), "acceptEdits" | "auto" | "dontAsk" | "plan"));
-            // A read-only worker resumes with the same tools refused as when it started.
-            if t.read_only && mode.as_deref() == Some(crate::delegate::READ_ONLY_MODE) {
-                t.launch.extend(crate::delegate::claude_read_only_args());
-            } else {
-                t.launch.extend(mode.into_iter().flat_map(|mode| ["--permission-mode".to_owned(), mode]));
-            }
-            t.launch.extend(t.effort.clone().filter(|_| t.account.provider == Provider::Claude).into_iter().flat_map(|effort| ["--effort".to_owned(), effort]));
+            t.launch = t.resume_as_it_ran(&saved.session);
             (t.asleep, t.mcp, t.own_settings, t.started) = (true, None, None, None);
             // The screen moves on before the tab is let go: the exit of the session dropped below
             // reaches no one, and a start that follows counts from here, so its output is its own.
@@ -3518,7 +3597,7 @@ impl Machine {
             let closed = tabs.remove(tab);
             let owned: Vec<PathBuf> = tabs.values().filter_map(|t| t.made.clone()).collect();
             // A session no other tab holds is gone, and its plans with it.
-            let gone = closed.as_ref().and_then(|t| t.claude_session.clone().or(t.left_session.clone())).filter(|s| !tabs.values().any(|t| t.claude_session.as_ref() == Some(s)));
+            let gone = closed.as_ref().and_then(|t| t.claude_session.clone().or(t.ended_session.clone()).or(t.left_session.clone())).filter(|s| !tabs.values().any(|t| t.holds(s)));
             (closed, owned, tabs.is_empty(), gone)
         };
         if let Some(session) = gone {
@@ -3547,7 +3626,7 @@ impl Machine {
         }
         let dir = self.open_project(path.into());
         let account = self.account_for(None, &dir)?;
-        self.tab(tab, |t| (t.cwd, t.account) = (dir.clone(), account))?;
+        self.tab(tab, |t| (t.cwd, t.account, t.ended_session) = (dir.clone(), account, None))?;
         self.emit_tabs();
         Ok(dir.display().to_string())
     }
@@ -3886,7 +3965,10 @@ impl Machine {
         match ready {
             Ready::Stopped | Ready::Fresh => {
                 self.tab(tab, |t| {
-                    let mut args = t.claude_session.as_deref().map(|session| crate::delegate::resume_args(t.account.provider, session)).unwrap_or_default();
+                    let mut args = match &t.ended_session {
+                        Some(ended) => t.resume_as_it_ran(ended),
+                        None => t.claude_session.as_deref().map(|session| crate::delegate::resume_args(t.account.provider, session)).unwrap_or_default(),
+                    };
                     args.push(if line.starts_with('-') { format!("\n{line}") } else { line.to_owned() });
                     t.launch = args;
                 })?;
@@ -4286,7 +4368,7 @@ impl Machine {
     /// A session another tab still holds keeps its plans there too.
     fn carry_plans(&self, tab: &str, old: Option<String>, new: &str) {
         let Some(old) = old.filter(|old| old != new) else { return };
-        let still_held = self.tabs.lock().unwrap().iter().any(|(id, t)| id != tab && t.claude_session.as_deref() == Some(old.as_str()));
+        let still_held = self.tabs.lock().unwrap().iter().any(|(id, t)| id != tab && t.holds(&old));
         if self.plans.lock().unwrap().carry(&old, new, still_held) {
             self.emit_tabs();
         }
@@ -4546,14 +4628,30 @@ impl Machine {
         if tab == caller {
             return Err("enqueue hands a message to a Captain; your own session is the one reading this".into());
         }
-        let (running, model, account, cwd, resumes) = self.tab(&tab, |t| (t.live() || t.starting, t.model.clone(), t.account.clone(), t.cwd.clone(), t.claude_session.is_some()))?;
+        let (running, model, account, cwd, resumes, ended, effort) = self.tab(&tab, |t| {
+            (t.live() || t.starting, t.model.clone(), t.account.clone(), t.cwd.clone(), t.claude_session.is_some(), t.ended_session.clone(), t.effort.clone())
+        })?;
         if !running {
             let tastes = self.tastes();
             let limits = self.limits_from(&tastes, caller, &project);
             // A Captain with no conversation starts a fresh one on the project's defaults, which the
-            // limits see. One with a conversation resumes it on neither.
-            let (default_model, default_effort) = if resumes { (None, None) } else { self.session_defaults(&tastes, &account, &cwd) };
-            limits.admit(&account, model.or(default_model).as_deref(), default_effort.as_deref(), &self.claude_models())?;
+            // limits see. One with a conversation resumes it on neither, and one whose session ended
+            // on the effort claude is told again or the model and effort an Antigravity conversation keeps.
+            // One that keeps no model the account still offers runs on Google's default, not the tab's.
+            let (model, effort) = match (ended, account.provider) {
+                (Some(_), Provider::Claude) => (model, effort),
+                (Some(ended), Provider::Antigravity) => {
+                    let (kept_model, kept_effort) = crate::antigravity::kept_choice(&self.accounts.home(&account), &ended);
+                    (kept_model.filter(|kept| self.require_listed(&account, Some(kept)).is_ok()), kept_effort)
+                }
+                (Some(_), _) => (model, None),
+                (None, _) if resumes => (model, None),
+                (None, _) => {
+                    let (default_model, default_effort) = self.session_defaults(&tastes, &account, &cwd);
+                    (model.or(default_model), default_effort)
+                }
+            };
+            limits.admit(&account, model.as_deref(), effort.as_deref(), &self.claude_models())?;
             let working = self.delegates.working_in(&project);
             if working >= limits.parallel as usize {
                 return Err(workers_full(working));
@@ -4652,6 +4750,9 @@ impl Machine {
             t.task = Some(task.id.clone());
             t.spawned_by.get_or_insert_with(|| caller.to_owned());
             t.env.extend(role_env(Role::Worker, &project));
+            // The new task's meter reads its conversation from the start, so one that an earlier
+            // task paid for would count twice.
+            t.ended_session = None;
             if let Some(effort) = &effort {
                 t.launch.extend(["--effort".to_owned(), effort.clone()]);
             }
@@ -5761,6 +5862,10 @@ impl Machine {
                 }
                 Message::Compacting { tab, compacting } => {
                     machine.record_compacting(&tab, compacting);
+                    Ok(String::new())
+                }
+                Message::Cleared { tab } => {
+                    let _ = machine.tab(&tab, |t| t.cleared = true);
                     Ok(String::new())
                 }
                 Message::Usage { usage, account } => {
@@ -6958,7 +7063,7 @@ impl Machine {
             AgentStatus::Failed => Some(event.message.clone().unwrap_or_else(|| "the turn failed".into())),
             _ => return false,
         };
-        if let Some(session) = self.tab(tab, |t| t.claude_session.clone()).ok().flatten() {
+        if let Some(session) = event.session.clone().or_else(|| self.tab(tab, |t| t.claude_session.clone()).ok().flatten()) {
             self.delegates.set_conversation(&task, session);
         }
         let reply = self.reply_of(tab, event);
@@ -7631,12 +7736,16 @@ impl Machine {
             bare: false,
             waking: false,
             mode_live: false,
+            started_mode: None,
             effort: None,
             shells_left: false,
             env,
             bypass,
             claude_session,
             left_session: None,
+            ended_session: None,
+            ended: false,
+            cleared: false,
             tally: Tally::default(),
             tally_read: Arc::default(),
             last_found_transcript: None,
@@ -7701,7 +7810,7 @@ impl Machine {
             self.sign_in_changed(&account);
         }
         let reason = stop_reason(task.and_then(|task| self.delegates.get(&task)).as_ref(), code);
-        self.end_session(tab);
+        self.end_session(tab, code);
         let _ = self.tab(tab, |t| {
             (t.session, t.background_wait, t.mcp, t.own_settings) = (None, None, None, None);
             if !t.headless && matches!(t.status, Some(AgentStatus::Working | AgentStatus::NeedsInput)) {
@@ -7731,13 +7840,18 @@ impl Machine {
         }
     }
 
-    /// Hooks report the session on every event, since /clear or /resume inside claude swaps it.
+    /// Hooks report the session on every event, since /clear or /resume inside claude swaps it. One
+    /// that comes once the session is over does not put it back, or it would open at the next launch.
     /// True when the session is new to the tab.
     fn record_session(&self, tab: &str, session: String, reported_cwd: Option<&str>) -> bool {
         let Ok((new, changed, task, old, dropped)) = self.tab(tab, |t| {
+            if t.over() {
+                return (false, false, t.task.clone(), None, None);
+            }
             let new = t.claude_session.as_ref() != Some(&session);
             let (mut old, mut dropped) = (None, None);
             if new {
+                t.cleared = false;
                 dropped = t.drop_tally();
                 old = t.claude_session.take().or(t.left_session.take());
             }
@@ -7930,6 +8044,9 @@ impl Machine {
                 }
                 AgentStatus::NeedsInput => {}
             }
+            if t.over() {
+                (t.interrupted, t.resume_at) = (false, None);
+            }
             let idle_notice = event.status == AgentStatus::NeedsInput && t.status == Some(AgentStatus::Done);
             if !idle_notice {
                 t.updated = Some(unix_now());
@@ -7962,8 +8079,9 @@ impl Machine {
             t.status = Some(event.status);
             t.owes_turn &= event.status == AgentStatus::NeedsInput;
             // The turn that starts may end the shells an earlier one left, and its end says which still run.
+            // Its conversation goes on, as one does that `/resume` brought back after `/clear`.
             if event.status == AgentStatus::Working {
-                t.shells_left = false;
+                (t.shells_left, t.cleared) = (false, false);
             }
             if event.title.is_some() {
                 t.title = event.title.clone();
@@ -8027,7 +8145,7 @@ impl Machine {
             }
             Done | Failed => {
                 let Ok(Some(((before, prompt), cwd, session))) =
-                    self.tab(tab, |t| Some((t.turn.take()?, t.cwd.clone(), t.claude_session.clone()?)))
+                    self.tab(tab, |t| Some((t.turn.take()?, t.cwd.clone(), event.session.clone().or(t.claude_session.clone())?)))
                 else {
                     return;
                 };
@@ -8039,14 +8157,25 @@ impl Machine {
         }
     }
 
-    fn end_session(&self, tab: &str) {
+    fn end_session(&self, tab: &str, code: Option<u32>) {
         if self.quitting.load(Ordering::SeqCst) {
             return;
         }
-        let _ = self.tab(tab, |t| (t.interrupted, t.resume_at) = (false, None));
+        // A resume the agent refused, or of a conversation it kept no transcript of, would be refused at every start.
+        let refused = code.is_some_and(|code| code != 0) && self.tab(tab, |t| t.status.is_none()) == Ok(true) && Self::resume_refused(&self.screen_text(tab));
+        // Claude looks for a conversation among those of the folder it starts in, and one that moved into
+        // a worktree on its way is kept among the main checkout's.
+        let left_behind = |file: &Path| {
+            self.tab(tab, |t| (t.cwd.clone(), t.account.clone())).is_ok_and(|(cwd, account)| {
+                let checkout = history::project_of(&cwd);
+                account.provider == Provider::Claude && checkout != cwd && file.starts_with(sync::claude_dir(&self.accounts.home(&account), &checkout))
+            })
+        };
+        let resumes = !refused && self.transcript_of(tab).is_ok_and(|file| file.is_some_and(|file| !left_behind(&file)));
         let ended = self.tab(tab, |t| {
             let dropped = t.drop_tally();
-            t.claude_session = None;
+            t.ended_session = t.claude_session.take().filter(|_| resumes && !t.cleared);
+            (t.ended, t.interrupted, t.resume_at) = (true, false, None);
             dropped
         });
         if let Ok(Some(dropped)) = ended {
@@ -10975,6 +11104,723 @@ pub(crate) mod tests {
         wait_for("claude's arguments", || text(&seen).ends_with("\r\n"));
         assert_eq!(text(&seen), "--settings|s|--plugin-dir|p|--resume|s1|\r\n");
         assert!(!m.view(&tab).unwrap().bypass);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A tab on the account Work whose claude was killed in the middle of a turn of the conversation
+    /// s1. Claude kept a transcript of it when `said`.
+    #[cfg(unix)]
+    fn killed_mid_turn(name: &str, said: bool) -> (Arc<Machine>, PathBuf, PathBuf, TabId) {
+        let dir = temp(name);
+        let (app, config) = (dir.join("app"), dir.join("config"));
+        std::fs::create_dir_all(&app).unwrap();
+        let claude = typed_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), sock: dir.join("pinned.sock"), ..launch() }, Some(config.clone()), None, |_| {});
+        m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
+        if said {
+            keep_transcript(&config.join("accounts/work"), "s1");
+        }
+        let tab = m.add_tab(app, m.accounts.get("work").unwrap(), vec![], vec![], false, None);
+        m.start_claude(&tab, 80, 24).unwrap();
+        assert!(!resumes(&started(&claude, &tab)));
+        m.record_event(hook(&tab, AgentStatus::Working));
+        kill_session(&m, &tab);
+        (m, dir, claude, tab)
+    }
+
+    /// A conversation of one turn of 150 s that cost US$ 3.00, kept in `home`.
+    fn keep_transcript(home: &Path, session: &str) -> PathBuf {
+        let file = home.join("projects/app").join(format!("{session}.jsonl"));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let lines = [
+            json!({ "type": "user", "timestamp": "2026-11-20T10:00:00Z", "message": { "role": "user", "content": "Fix the build" } }),
+            json!({ "type": "system", "subtype": "turn_duration", "durationMs": 150_000 }),
+            json!({ "type": "cost-state", "startTime": 100, "totalCostUSD": 3.0 }),
+        ];
+        std::fs::write(&file, lines.map(|line| format!("{line}\n")).concat()).unwrap();
+        file
+    }
+
+    #[cfg(unix)]
+    fn kill_session(m: &Machine, tab: &str) {
+        let pid = m.tab(tab, |t| t.session.as_ref().and_then(pty::Session::pid)).unwrap().unwrap() as i32;
+        // SAFETY: the pid is the fake agent's, which this test started and has not reaped.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        wait_for("the session to end", || !m.view(tab).unwrap().running);
+    }
+
+    fn resumes(args: &[String]) -> bool {
+        args.iter().any(|arg| arg == "--resume")
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_tab_whose_session_ended_goes_on_with_its_conversation_when_it_starts_again() {
+        let (m, dir, claude, tab) = killed_mid_turn("ended-resume", true);
+        let saved = || sessions::load(&dir.join("config/sessions.json")).into_iter().map(|s| s.session).collect::<Vec<_>>();
+        assert!(saved().is_empty(), "a session that ended does not open by itself at the next launch");
+
+        m.start_claude(&tab, 80, 24).unwrap();
+        assert_eq!(started(&claude, &tab)[4..], ["--resume", "s1"], "it waits for a prompt, though a turn was cut off");
+        assert_eq!(saved(), ["s1"], "opened again, it is kept for the next launch");
+
+        kill_session(&m, &tab);
+        assert!(saved().is_empty());
+        m.restart_claude(&tab, 80, 24).unwrap();
+        assert_eq!(started(&claude, &tab)[4..], ["--resume", "s1"], "it ended before a turn, and a restart goes on too");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_conversation_that_goes_on_after_its_session_ended_shows_its_cost_at_once_and_counts_it_once() {
+        let (m, dir, _claude, tab) = killed_mid_turn("ended-cost", true);
+        let costs = || saved_costs(&m, 0).into_iter().map(|r| (r.session, r.cost_usd, r.turns)).collect::<Vec<_>>();
+        wait_for("the ended session's save", || !costs().is_empty());
+        assert_eq!(costs(), [("s1".to_owned(), Some(3.0), 1)]);
+
+        m.start_claude(&tab, 80, 24).unwrap();
+        wait_for("the conversation's figures", || m.view(&tab).unwrap().stats.is_some_and(|stats| stats.cost_usd == Some(3.0)));
+        assert_eq!(m.view(&tab).unwrap().prompt_title.as_deref(), Some("Fix the build"));
+
+        append(&dir.join("config/accounts/work/projects/app/s1.jsonl"), &[json!({ "type": "cost-state", "startTime": 200, "totalCostUSD": 1.5 })]);
+        m.record_event(hook(&tab, AgentStatus::Done));
+        wait_for("the next turn's save", || costs() == [("s1".to_owned(), Some(4.5), 1)]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_tab_whose_session_ended_starts_a_new_conversation_when_asked_for_one() {
+        let (m, dir, claude, tab) = killed_mid_turn("ended-folder", true);
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        m.set_folder(&tab, &other.display().to_string()).unwrap();
+        m.start_claude(&tab, 80, 24).unwrap();
+        assert!(!resumes(&started(&claude, &tab)), "another folder was opened in the tab");
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (m, dir, claude, tab) = killed_mid_turn("ended-fresh", true);
+        m.relaunch(&tab, 80, 24).unwrap();
+        assert!(!resumes(&started(&claude, &tab)), "a restart on no conversation");
+        kill_session(&m, &tab);
+        m.start_claude(&tab, 80, 24).unwrap();
+        assert!(!resumes(&started(&claude, &tab)), "and the one it left does not come back");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_tab_whose_ended_conversation_cannot_resume_starts_a_new_one() {
+        let (m, dir, claude, tab) = killed_mid_turn("ended-unsaid", false);
+        m.start_claude(&tab, 80, 24).unwrap();
+        assert!(!resumes(&started(&claude, &tab)), "claude kept no transcript of it");
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (m, dir, claude, tab) = killed_mid_turn("ended-refused", true);
+        std::fs::write(&claude, "#!/bin/sh\necho 'No conversation found with session ID: s1'\nexit 1\n").unwrap();
+        m.start_claude(&tab, 80, 24).unwrap();
+        wait_for("the refusal", || !m.view(&tab).unwrap().running);
+        typed_claude(&dir);
+        m.start_claude(&tab, 80, 24).unwrap();
+        assert!(!resumes(&started(&claude, &tab)), "claude refused it once");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_conversation_that_quotes_a_refused_resume_still_goes_on() {
+        let (m, dir, claude, tab) = killed_mid_turn("ended-quotes", true);
+        std::fs::write(&claude, "#!/bin/sh\necho 'No conversation found with session ID: s1'\nread answer\nexit 1\n").unwrap();
+        let quotes = || wait_for("the quote", || Machine::resume_refused(&m.screen_text(&tab)));
+        m.start_claude(&tab, 80, 24).unwrap();
+        quotes();
+        kill_session(&m, &tab);
+        m.start_claude(&tab, 80, 24).unwrap();
+        quotes();
+        m.record_event(hook(&tab, AgentStatus::Working));
+        m.write_input(&tab, b"\n").unwrap();
+        wait_for("the crash", || !m.view(&tab).unwrap().running);
+
+        typed_claude(&dir);
+        m.start_claude(&tab, 80, 24).unwrap();
+        assert_eq!(started(&claude, &tab)[4..], ["--resume", "s1"], "it was killed once, and once it crashed after a turn began");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_ended_conversation_moves_to_another_account_of_its_provider_and_not_to_another_provider() {
+        let root = temp("ended-switch");
+        let m = Machine::new(Launch { bins: fake_bins(&root.join("bin")), ..launch() }, Some(root.join("config")), None, |_| {});
+        for name in ["Work", "Personal"] {
+            m.call(Call::AddAccount { provider: Provider::Claude, name: name.into(), auth: None, key: None }).unwrap();
+        }
+        std::fs::write(root.join("config/accounts/personal/signed-in"), "").unwrap();
+        let ended_on_work = |m: &Machine, root: &Path| {
+            let transcript = keep_transcript(&root.join("config/accounts/work"), "s1");
+            std::fs::create_dir_all(root.join("app")).unwrap();
+            let tab = m.add_tab(root.join("app"), m.accounts.get("work").unwrap(), vec![], vec![], false, Some("s1".into()));
+            m.spawn(&tab, sh("exit 0"), pty::size(80, 24)).unwrap();
+            wait_for("the session to end", || !m.view(&tab).unwrap().running);
+            (tab, transcript)
+        };
+        let (tab, _) = ended_on_work(&m, &root);
+        m.switch_account(&tab, "personal", 80, 24).unwrap();
+        assert!(root.join("config/accounts/personal/projects/app/s1.jsonl").is_file());
+        assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.claude_session.clone())).unwrap(), ("personal".into(), Some("s1".into())));
+
+        let (gone, transcript) = ended_on_work(&m, &root);
+        std::fs::remove_file(transcript).unwrap();
+        m.switch_account(&gone, "personal", 80, 24).unwrap();
+        assert_eq!(m.tab(&gone, |t| (t.account.id.clone(), t.claude_session.clone())).unwrap(), ("personal".into(), None), "with its transcript gone it starts anew");
+        let _ = std::fs::remove_dir_all(root);
+
+        let (m, dir, pinned) = antigravity_machine("ended-provider");
+        m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
+        let (tab, _) = ended_on_work(&m, &dir);
+        m.set_model(&tab, "gemini-3.8-flash", 80, 24, Some("google")).unwrap();
+        assert!(!resumes(&started(&pinned, &tab)));
+        assert_eq!(m.tab(&tab, |t| (t.account.id.clone(), t.claude_session.clone())).unwrap(), ("google".into(), None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_ended_conversation_goes_on_in_its_mode_and_at_its_effort_on_every_path() {
+        let as_it_ran = ["--resume", "s1", "--permission-mode", "plan", "--effort", "low"];
+        let (m, dir, _captain, _, _, _) = captain_with_thread_child("ended-flags");
+        m.call(Call::AddAccount { provider: Provider::Claude, name: "Personal".into(), auth: None, key: None }).unwrap();
+        keep_transcript(&dir.join("config/accounts/work"), "s1");
+        let claude = dir.join("claude");
+        type Restart = fn(&Machine, &str) -> Result<String, String>;
+        let restarts: [(&str, Restart); 5] = [
+            ("a start", |m, tab| m.start_claude(tab, 80, 24)),
+            ("a restart", |m, tab| m.restart_claude(tab, 80, 24)),
+            ("another model", |m, tab| m.set_model(tab, "claude-haiku-5-5", 80, 24, None)),
+            ("another account", |m, tab| m.switch_account(tab, "personal", 80, 24)),
+            ("permission prompts on", |m, tab| m.set_bypass(tab, false, 80, 24)),
+        ];
+        for (path, restart) in restarts {
+            let tab = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), vec!["--effort".into(), "low".into()], vec![], false, None);
+            m.start_claude(&tab, 80, 24).unwrap();
+            started(&claude, &tab);
+            m.record_event(AgentEvent { permission_mode: Some("plan".into()), ..hook(&tab, AgentStatus::Working) });
+            kill_session(&m, &tab);
+            restart(&m, &tab).unwrap();
+            let args = started(&claude, &tab);
+            assert!(args.windows(as_it_ran.len()).any(|flags| flags == as_it_ran), "{path}: {args:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (m, dir, captain) = limited_captain("ended-flags-captain", TastePatch { default_effort: Some(taste::Effort::Low), ..TastePatch::default() });
+        let (claude, path, work) = (dir.join("claude"), dir.join("app").display().to_string(), m.accounts.get("work").unwrap());
+        m.tab(&captain, |t| t.account = work).unwrap();
+        m.start_claude(&captain, 80, 24).unwrap();
+        started(&claude, &captain);
+        keep_transcript(&dir.join("config/accounts/work"), "s1");
+        m.record_event(AgentEvent { permission_mode: Some("plan".into()), ..hook(&captain, AgentStatus::Done) });
+        kill_session(&m, &captain);
+        assert_eq!(enqueue(&m, &path, "Where are we?", "r-1"), Ok(json!({ "outcome": "iniciado", "tab": captain })));
+        let (args, resumed) = (started(&claude, &captain), [&as_it_ran[..], &["[Orchestrator] Where are we?"]].concat());
+        assert!(args.windows(resumed.len()).any(|flags| flags == resumed), "a message to a Captain: {args:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_ended_conversation_comes_back_in_a_mode_that_asks_less_only_when_its_session_started_in_it() {
+        let (m, dir, claude, _tab) = killed_mid_turn("ended-modes", true);
+        let reports = |tab: &str, mode: &str| m.record_event(AgentEvent { permission_mode: Some(mode.into()), ..hook(tab, AgentStatus::Done) });
+        let auto: &[&str] = &["--permission-mode", "auto"];
+        let edits: &[&str] = &["--permission-mode", "acceptEdits"];
+        // What the tab opened with, whether it has Full access, the mode a hook reported, whether
+        // Shift+Tab came after it, and what both next starts add.
+        let cases: [(&[&str], bool, &str, bool, &[&str]); 7] = [
+            (auto, false, "auto", false, &["--resume", "s1", "--permission-mode", "auto"]),
+            (edits, false, "acceptEdits", false, &["--resume", "s1", "--permission-mode", "acceptEdits"]),
+            (&[], false, "auto", false, &["--resume", "s1"]),
+            (edits, false, "auto", false, &["--resume", "s1"]),
+            (auto, false, "plan", false, &["--resume", "s1", "--permission-mode", "plan"]),
+            (auto, false, "auto", true, &["--resume", "s1"]),
+            (&[], true, "bypassPermissions", false, &["--dangerously-skip-permissions", "--resume", "s1"]),
+        ];
+        for (opened, bypass, reported, shift_tab, next) in cases {
+            let tab = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), opened.iter().map(|arg| arg.to_string()).collect(), vec![], bypass, None);
+            m.start_claude(&tab, 80, 24).unwrap();
+            started(&claude, &tab);
+            reports(&tab, reported);
+            if shift_tab {
+                m.write_input(&tab, b"\x1b[Z").unwrap();
+            }
+            for end in ["first", "second"] {
+                kill_session(&m, &tab);
+                m.start_claude(&tab, 80, 24).unwrap();
+                assert_eq!(started(&claude, &tab)[4..], *next, "opened with {opened:?}, reported {reported}, Shift+Tab {shift_tab}, after the {end} end");
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_mode_switched_to_during_a_conversation_does_not_come_back_after_sleep_and_end() {
+        let (m, dir, claude, _tab) = killed_mid_turn("ended-modes-sleep", true);
+        let auto: &[&str] = &["--permission-mode", "auto"];
+        // What the tab opened with, the mode it slept and woke in before it went to auto, and what the
+        // next start adds.
+        let cases: [(&[&str], &str, &[&str]); 3] = [
+            (&[], "auto", &["--resume", "s1"]),
+            (auto, "auto", &["--resume", "s1", "--permission-mode", "auto"]),
+            (auto, "plan", &["--resume", "s1", "--permission-mode", "auto"]),
+        ];
+        for (opened, slept_in, next) in cases {
+            let tab = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), opened.iter().map(|arg| arg.to_string()).collect(), vec![], false, None);
+            let reports = |mode: &str| m.record_event(AgentEvent { permission_mode: Some(mode.into()), ..hook(&tab, AgentStatus::Done) });
+            m.start_claude(&tab, 80, 24).unwrap();
+            started(&claude, &tab);
+            reports(slept_in);
+            for wake in ["first", "second"] {
+                m.rest(&tab, true, SystemTime::now() + REST_AFTER);
+                assert!(m.tab(&tab, |t| t.asleep).unwrap(), "opened with {opened:?}, {wake} sleep in {slept_in}");
+                m.wake(&tab, 80, 24).unwrap();
+                assert_eq!(started(&claude, &tab)[4..], ["--resume", "s1", "--permission-mode", slept_in], "opened with {opened:?}, {wake} wake");
+            }
+            reports("auto");
+            kill_session(&m, &tab);
+            m.start_claude(&tab, 80, 24).unwrap();
+            assert_eq!(started(&claude, &tab)[4..], *next, "opened with {opened:?}, slept in {slept_in}, after sleep and end");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_ended_conversation_that_moved_into_a_worktree_goes_on_only_where_claude_finds_it() {
+        for (name, in_worktree) in [("ended-moved", false), ("ended-in-worktree", true)] {
+            let (m, dir, claude, tab) = killed_mid_turn(name, false);
+            let (app, home) = (dir.join("app"), dir.join("config/accounts/work"));
+            let worktree = app.join(".claude/worktrees/eng-7");
+            std::fs::create_dir_all(&worktree).unwrap();
+            let kept = sync::claude_dir(&home, if in_worktree { &worktree } else { &app });
+            std::fs::create_dir_all(&kept).unwrap();
+            std::fs::write(kept.join("s1.jsonl"), "{}\n").unwrap();
+
+            m.start_claude(&tab, 80, 24).unwrap();
+            started(&claude, &tab);
+            m.record_event(AgentEvent { cwd: Some(worktree.display().to_string()), ..hook(&tab, AgentStatus::Working) });
+            assert_eq!(m.tab(&tab, |t| t.cwd.clone()).unwrap(), worktree);
+            kill_session(&m, &tab);
+            m.start_claude(&tab, 80, 24).unwrap();
+            let args = started(&claude, &tab);
+            assert_eq!(resumes(&args), in_worktree, "{name}: {args:?}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_ended_session_does_not_open_at_the_next_launch_even_after_a_late_hook() {
+        let (m, dir, claude, tab) = killed_mid_turn("ended-late-hook", true);
+        let file = dir.join("config/sessions.json");
+        let limit = unix_now() + 3600;
+        let late = [
+            hook(&tab, AgentStatus::Working),
+            AgentEvent { message: Some("You've hit your session limit".into()), resume_at: Some(limit), ..hook(&tab, AgentStatus::Failed) },
+            hook(&tab, AgentStatus::Done),
+        ];
+        for event in late {
+            let status = event.status;
+            m.record_event(event);
+            let view = m.view(&tab).unwrap();
+            assert_eq!((view.session, view.interrupted, view.resume_at), (None, false, None), "after a late {status:?}");
+            assert_eq!(sessions::load(&file), vec![], "after a late {status:?}");
+        }
+        m.start_claude(&tab, 80, 24).unwrap();
+        assert_eq!(started(&claude, &tab)[4..], ["--resume", "s1"], "the person still finds the conversation");
+
+        kill_session(&m, &tab);
+        m.record_event(hook(&tab, AgentStatus::Working));
+        m.quit();
+        let again = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        assert_eq!(again.restore_tabs(), Vec::<TabId>::new());
+        assert_eq!(again.tabs(), vec![]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `exited` ends the session and right after fails the task, and the turn end lands in between.
+    #[test]
+    #[cfg(unix)]
+    fn a_turn_end_between_the_end_of_a_workers_session_and_the_failure_of_its_task_settles_the_task() {
+        let (m, dir, _captain, task, child, transcript) = captain_with_thread_child("ended-late-done");
+        let _ = started(&dir.join("claude"), &child);
+        m.record_event(AgentEvent { session: Some("s-child".into()), ..hook(&child, AgentStatus::Working) });
+        let usage = json!({ "input_tokens": 0, "output_tokens": 10_000 });
+        append(&transcript, &[json!({ "type": "assistant", "requestId": "m1", "message": { "id": "m1", "role": "assistant", "model": "claude-sonnet-5-5", "content": [{ "type": "text", "text": "Matches the boards." }], "usage": usage } })]);
+        m.end_session(&child, None);
+        m.record_event(AgentEvent { session: Some("s-child".into()), ..hook(&child, AgentStatus::Done) });
+
+        let ended = m.delegates.get(&task).unwrap();
+        assert_eq!((ended.state, ended.summary.as_deref(), ended.conversation.as_deref()), (crate::delegate::WorkState::ResultAvailable, Some("Matches the boards."), Some("s-child")));
+        assert_eq!((ended.steps.is_empty(), ended.usage.tokens_out), (false, 10_000), "its last steps and what it used");
+        assert_eq!(sessions::load(&dir.join("config/sessions.json")), vec![], "and the session that ended does not open at the next launch");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_agents_message_does_not_start_an_ended_captain_above_the_projects_most_effort() {
+        let high = TastePatch { default_effort: Some(taste::Effort::High), ..TastePatch::default() };
+        let (m, dir, captain) = limited_captain("ended-max-effort", high);
+        let (claude, path, work) = (dir.join("claude"), dir.join("app").display().to_string(), m.accounts.get("work").unwrap());
+        m.tab(&captain, |t| t.account = work).unwrap();
+        m.start_claude(&captain, 80, 24).unwrap();
+        started(&claude, &captain);
+        keep_transcript(&dir.join("config/accounts/work"), "s1");
+        m.record_event(hook(&captain, AgentStatus::Done));
+        kill_session(&m, &captain);
+
+        let caller = m.open_tab(Some(path.clone()), false).unwrap();
+        let send = |request: &str| m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request }) });
+        m.set_local_taste(&TasteScope::Captains, TastePatch { default_effort: Some(taste::Effort::Low), max_effort: Some(taste::Effort::Medium), ..TastePatch::default() }).unwrap();
+        assert_eq!(send("r-1"), Err("effort high is above medium, the most this project allows. Ask for medium or less, or raise Max effort in Settings › Way of working".into()));
+        assert!(!m.view(&captain).unwrap().running, "a refused message starts nothing");
+
+        m.set_local_taste(&TasteScope::Captains, TastePatch { max_effort: Some(taste::Effort::High), ..TastePatch::default() }).unwrap();
+        assert_eq!(send("r-2"), Ok(json!({ "outcome": "iniciado", "tab": captain })));
+        let args = started(&claude, &captain);
+        assert!(args.windows(4).any(|flags| flags == ["--resume", "s1", "--effort", "high"]), "{args:?}");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // An Antigravity session started at low, and `/effort high` was typed in it.
+        let (m, dir, pinned) = antigravity_machine("ended-max-effort-antigravity");
+        let path = dir.join("app").display().to_string();
+        let allow = |max: taste::Effort| m.set_local_taste(&TasteScope::Captains, TastePatch { default_effort: Some(taste::Effort::Low), max_effort: Some(max), ..TastePatch::default() }).unwrap();
+        allow(taste::Effort::Medium);
+        let captain = m.open_orchestrator(&path).unwrap();
+        m.start_claude(&captain, 80, 24).unwrap();
+        assert!(started(&pinned, &captain).windows(2).any(|flags| flags == ["--effort", "low"]));
+        let transcript = keep_transcript(&dir.join("config/accounts/google"), "s1");
+        for effort in ["low", "high"] {
+            append(&transcript, &[json!({ "type": "agent-session", "sessionId": "s1", "agentSession": "acp-1", "owner": "s1", "model": "gemini-3.8-flash", "effort": effort })]);
+        }
+        let caller = m.open_tab(Some(path.clone()), false).unwrap();
+        let send = |request: &str| m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request }) });
+        for (refused, sent) in [("r-1", "r-2"), ("r-3", "r-4")] {
+            for status in [AgentStatus::Working, AgentStatus::Done] {
+                m.record_event(hook(&captain, status));
+            }
+            kill_session(&m, &captain);
+            allow(taste::Effort::Medium);
+            assert_eq!(send(refused), Err("effort high is above medium, the most this project allows. Ask for medium or less, or raise Max effort in Settings › Way of working".into()));
+            assert!(!m.view(&captain).unwrap().running, "a refused message starts nothing");
+            allow(taste::Effort::High);
+            assert_eq!(send(sent), Ok(json!({ "outcome": "iniciado", "tab": captain })));
+            let args = started(&pinned, &captain);
+            assert!(resumes(&args) && !args.iter().any(|arg| arg == "--effort"), "it goes on at the effort it keeps: {args:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_agents_message_does_not_start_an_ended_antigravity_captain_above_the_projects_tier() {
+        let (m, dir, pinned) = antigravity_machine("ended-tier-antigravity");
+        let path = dir.join("app").display().to_string();
+        let allow = |tier: taste::Tier| m.set_local_taste(&TasteScope::Captains, TastePatch { tier: Some(tier), default_model: Some(named("gemini-3.8-flash")), ..TastePatch::default() }).unwrap();
+        allow(taste::Tier::Mid);
+        let captain = m.open_orchestrator(&path).unwrap();
+        m.start_claude(&captain, 80, 24).unwrap();
+        assert!(started(&pinned, &captain).windows(2).any(|flags| flags == ["--model", "gemini-3.8-flash"]));
+        let transcript = keep_transcript(&dir.join("config/accounts/google"), "s1");
+        for model in ["gemini-3.8-flash", "gemini-3.1-pro"] {
+            append(&transcript, &[json!({ "type": "agent-session", "sessionId": "s1", "agentSession": "acp-1", "owner": "s1", "model": model, "effort": null })]);
+        }
+        let caller = m.open_tab(Some(path.clone()), false).unwrap();
+        let send = |request: &str| m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request }) });
+        for (refused, sent) in [("r-1", "r-2"), ("r-3", "r-4")] {
+            for status in [AgentStatus::Working, AgentStatus::Done] {
+                m.record_event(hook(&captain, status));
+            }
+            kill_session(&m, &captain);
+            allow(taste::Tier::Mid);
+            assert_eq!(send(refused), Err("gemini-3.1-pro is a high-tier model; this project allows up to mid. Pick a mid model or raise Tier in Settings › Way of working".into()));
+            assert!(!m.view(&captain).unwrap().running, "a refused message starts nothing");
+            allow(taste::Tier::High);
+            assert_eq!(send(sent), Ok(json!({ "outcome": "iniciado", "tab": captain })));
+            let args = started(&pinned, &captain);
+            assert!(resumes(&args) && !args.iter().any(|arg| arg == "--model"), "it goes on on the model it keeps: {args:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_agents_message_does_not_start_an_ended_antigravity_captain_on_googles_default_under_a_tier() {
+        for (name, kept) in [("gone", Some("gemini-2.5-flash")), ("none", None)] {
+            let (m, dir, pinned) = antigravity_machine(&format!("ended-model-{name}"));
+            let path = dir.join("app").display().to_string();
+            let allow = |tier: taste::Tier| m.set_local_taste(&TasteScope::Captains, TastePatch { tier: Some(tier), default_model: Some(named("gemini-3.8-flash")), ..TastePatch::default() }).unwrap();
+            allow(taste::Tier::Mid);
+            let captain = m.open_orchestrator(&path).unwrap();
+            m.start_claude(&captain, 80, 24).unwrap();
+            assert!(started(&pinned, &captain).windows(2).any(|flags| flags == ["--model", "gemini-3.8-flash"]));
+            let transcript = keep_transcript(&dir.join("config/accounts/google"), "s1");
+            if let Some(model) = kept {
+                append(&transcript, &[json!({ "type": "agent-session", "sessionId": "s1", "agentSession": "acp-1", "owner": "s1", "model": model, "effort": null })]);
+            }
+            m.record_event(hook(&captain, AgentStatus::Done));
+            kill_session(&m, &captain);
+
+            let caller = m.open_tab(Some(path.clone()), false).unwrap();
+            let send = |request: &str| m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request }) });
+            assert_eq!(send("r-1"), Err("name a model: this project allows models up to the mid tier, and a worker without one runs on its account's default. Pick a mid model from orchestrator_capabilities, or raise Tier in Settings › Way of working".into()), "{name}");
+            assert!(!m.view(&captain).unwrap().running, "a refused message starts nothing");
+            allow(taste::Tier::High);
+            assert_eq!(send("r-2"), Ok(json!({ "outcome": "iniciado", "tab": captain })), "{name}");
+            let args = started(&pinned, &captain);
+            assert!(resumes(&args) && !args.iter().any(|arg| arg == "--model"), "{name}: {args:?}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_ended_conversation_that_clear_left_stays_gone_and_the_one_after_it_goes_on() {
+        type Hooks = fn(&str) -> Vec<Message>;
+        let cases: [(&str, Hooks, Option<&str>); 6] = [
+            ("/clear", |tab| vec![Message::Cleared { tab: tab.into() }], None),
+            ("a queued prompt ran before /clear", |tab| vec![Message::Agent(hook(tab, AgentStatus::Working)), Message::Cleared { tab: tab.into() }], None),
+            ("a late notice of the conversation it left", |tab| vec![Message::Cleared { tab: tab.into() }, Message::Agent(hook(tab, AgentStatus::NeedsInput))], None),
+            ("a turn after /clear", |tab| vec![Message::Cleared { tab: tab.into() }, Message::Agent(AgentEvent { session: Some("s2".into()), ..hook(tab, AgentStatus::Working) })], Some("s2")),
+            ("a turn's start in the conversation it left", |tab| vec![Message::Cleared { tab: tab.into() }, Message::Agent(hook(tab, AgentStatus::Working))], Some("s1")),
+            ("a compaction", |tab| [true, false].map(|compacting| Message::Compacting { tab: tab.into(), compacting }).into(), Some("s1")),
+        ];
+        for (i, (what, hooks, goes_on)) in cases.into_iter().enumerate() {
+            let (m, dir, claude, tab) = killed_mid_turn(&format!("clear-{i}"), true);
+            m.listen(|_| Err("not the machine's".into())).unwrap();
+            keep_transcript(&dir.join("config/accounts/work"), "s2");
+            m.start_claude(&tab, 80, 24).unwrap();
+            started(&claude, &tab);
+            for message in [Message::Agent(hook(&tab, AgentStatus::Done))].into_iter().chain(hooks(&tab)) {
+                assert_eq!(ask(&dir.join("pinned.sock"), &serde_json::to_string(&message).unwrap()), Ok(String::new()), "{what}");
+            }
+            kill_session(&m, &tab);
+            m.start_claude(&tab, 80, 24).unwrap();
+            let next: Vec<String> = goes_on.into_iter().flat_map(|session| ["--resume".to_owned(), session.to_owned()]).collect();
+            assert_eq!(started(&claude, &tab)[4..], next, "{what}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// The machine asks the hub for its tastes between the two looks a start takes at its tab, which is
+    /// where the other start runs here.
+    #[test]
+    #[cfg(unix)]
+    fn of_two_starts_at_once_in_an_ended_tab_one_runs_and_on_the_conversation_it_asked_for() {
+        type Start = fn(&Machine, &str) -> Result<String, String>;
+        let others: [(&str, Start, bool); 2] = [("new", |m, tab| m.relaunch(tab, 80, 24), false), ("same", |m, tab| m.start_claude(tab, 80, 24), true)];
+        for (name, other, goes_on) in others {
+            let dir = temp(&format!("ended-two-starts-{name}"));
+            let (project, config, home) = (dir.join("site"), dir.join("config"), dir.join(".claude"));
+            captains_may_edit(&config);
+            std::fs::create_dir_all(&project).unwrap();
+            let claude = recording_claude(&dir);
+            let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), claude_home: Some(home.clone()), ..launch() }, Some(config.clone()), None, |_| {});
+            let tab = m.open_orchestrator(&project.display().to_string()).unwrap();
+            m.start_claude(&tab, 80, 24).unwrap();
+            started(&claude, &tab);
+            keep_transcript(&home, "s1");
+            m.record_event(hook(&tab, AgentStatus::Done));
+            kill_session(&m, &tab);
+
+            let (machine, between, first) = (Arc::downgrade(&m), tab.clone(), AtomicBool::new(true));
+            m.set_hub(Arc::new(move |call| {
+                if matches!(call, HubCall::GetTastes) && first.swap(false, Ordering::SeqCst) {
+                    other(&machine.upgrade().unwrap(), &between).unwrap();
+                }
+                Err("not this test's".into())
+            }));
+            let before = m.screen_session(&tab);
+            m.start_claude(&tab, 80, 24).unwrap();
+            assert_eq!(m.screen_session(&tab), before.map(|session| session + 1), "{name}: one of the two ran a session");
+            let args = started(&claude, &tab);
+            assert_eq!(args.windows(2).any(|flags| flags == ["--resume", "s1"]), goes_on, "{name}: {args:?}");
+            let held: Option<String> = goes_on.then(|| "s1".into());
+            assert_eq!(m.tab(&tab, |t| (t.claude_session.clone(), t.ended_session.clone())).unwrap(), (held.clone(), None), "{name}");
+            let saved: Vec<String> = sessions::load(&config.join("sessions.json")).into_iter().map(|s| s.session).collect();
+            assert_eq!(saved, Vec::from_iter(held), "{name}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Runs `start` in `tab`, whose session on s1 sends a late hook when `late_hook` and is killed while
+    /// `start` is on its way. A start reads the global orchestrator's settings between its last look at
+    /// the tab and its process, which is where it is held.
+    #[cfg(unix)]
+    fn start_as_the_session_ends(m: &Arc<Machine>, tab: &str, late_hook: bool, start: fn(&Machine, &str) -> Result<String, String>) -> Result<String, String> {
+        let pid = m.tab(tab, |t| t.session.as_ref().and_then(pty::Session::pid)).unwrap().unwrap() as i32;
+        let held = m.global.lock().unwrap();
+        let (machine, id) = (m.clone(), tab.to_owned());
+        let starting = std::thread::spawn(move || start(&machine, &id));
+        wait_for("the start to take the tab", || m.tab(tab, |t| t.starting).unwrap());
+        if late_hook {
+            m.record_event(hook(tab, AgentStatus::Working));
+        }
+        // SAFETY: the pid is the fake agent's, which this test started and has not reaped.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        wait_for("the old session to end", || m.tab(tab, |t| t.session.is_none()).unwrap());
+        assert_eq!(m.tab(tab, |t| t.ended_session.clone()).unwrap().as_deref(), Some("s1"));
+        drop(held);
+        starting.join().unwrap()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_session_that_ends_while_a_new_conversation_is_on_its_way_does_not_give_it_the_old_one() {
+        let (m, dir, claude, tab) = killed_mid_turn("ended-in-fresh-start", true);
+        m.start_claude(&tab, 80, 24).unwrap();
+        started(&claude, &tab);
+
+        start_as_the_session_ends(&m, &tab, true, |m, tab| m.relaunch(tab, 80, 24)).unwrap();
+        assert!(!resumes(&started(&claude, &tab)));
+        assert_eq!(m.tab(&tab, |t| (t.claude_session.clone(), t.ended_session.clone())).unwrap(), (None, None));
+        assert_eq!(sessions::load(&dir.join("config/sessions.json")), vec![]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_session_that_ends_while_its_restart_fails_leaves_the_conversation_until_a_new_one_is_asked_for() {
+        let (m, dir, claude, tab) = killed_mid_turn("ended-in-failed-restart", true);
+        m.start_claude(&tab, 80, 24).unwrap();
+        started(&claude, &tab);
+
+        std::fs::remove_file(&claude).unwrap();
+        assert!(start_as_the_session_ends(&m, &tab, false, |m, tab| m.restart_claude(tab, 80, 24)).is_err(), "claude is gone");
+        assert_eq!(m.tab(&tab, |t| (t.claude_session.clone(), t.ended_session.clone(), t.launch.clone())).unwrap(), (None, Some("s1".into()), vec![]));
+        typed_claude(&dir);
+        m.relaunch(&tab, 80, 24).unwrap();
+        assert!(!resumes(&started(&claude, &tab)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_session_that_ends_while_its_restart_is_on_its_way_leaves_the_conversation_on_the_tab() {
+        let (m, dir, claude, tab) = killed_mid_turn("ended-in-restart", true);
+        m.start_claude(&tab, 80, 24).unwrap();
+        started(&claude, &tab);
+
+        start_as_the_session_ends(&m, &tab, false, |m, tab| m.restart_claude(tab, 80, 24)).unwrap();
+        assert!(resumes(&started(&claude, &tab)));
+        assert_eq!(m.tab(&tab, |t| (t.claude_session.clone(), t.ended_session.clone())).unwrap(), (Some("s1".into()), None));
+        let saved: Vec<String> = sessions::load(&dir.join("config/sessions.json")).into_iter().map(|s| s.session).collect();
+        assert_eq!(saved, ["s1"], "it opens at the next launch, as any conversation of a live tab");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_ended_conversation_whose_start_fails_waits_as_it_did_before() {
+        let (m, dir, claude, tab) = killed_mid_turn("ended-start-fails", true);
+        let saved = || sessions::load(&dir.join("config/sessions.json")).into_iter().map(|s| s.session).collect::<Vec<_>>();
+        m.tab(&tab, |t| (t.permission_mode, t.mode_live) = (Some("plan".into()), true)).unwrap();
+        std::fs::remove_file(&claude).unwrap();
+        assert!(m.start_claude(&tab, 80, 24).is_err() && m.restart_claude(&tab, 80, 24).is_err(), "claude is gone");
+        assert!(saved().is_empty(), "it does not open by itself at the next launch: {:?}", saved());
+        typed_claude(&dir);
+        m.start_claude(&tab, 80, 24).unwrap();
+        assert_eq!(started(&claude, &tab)[4..], ["--resume", "s1", "--permission-mode", "plan"]);
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (m, dir, captain, task, child, _) = captain_with_thread_child("ended-start-fails-worker");
+        let claude = dir.join("claude");
+        let _ = started(&claude, &child);
+        m.record_event(AgentEvent { session: Some("s-child".into()), ..hook(&child, AgentStatus::Working) });
+        m.call(Call::CancelTask { tab: captain.clone(), task }).unwrap();
+        wait_for("the worker's session to end", || !m.view(&child).unwrap().running);
+        std::fs::remove_file(&claude).unwrap();
+        assert!(m.start_claude(&child, 80, 24).is_err(), "claude is gone");
+        thread_claude(&dir);
+        m.call(Call::ActFor { caller: captain, call: json!({ "cmd": "start_claude", "tab": child, "cols": 80, "rows": 24 }) }).unwrap();
+        let args = started(&claude, &child);
+        assert!(!resumes(&args), "the new task would count the cancelled one's cost again: {args:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_cancelled_workers_thread_goes_on_with_its_conversation_and_its_task_stays_cancelled() {
+        let (m, dir, captain, task, child, _) = captain_with_thread_child_on("cancel-resume", json!({ "providerInstanceId": "work", "options": { "effort": "high" } }));
+        let claude = dir.join("claude");
+        let _ = started(&claude, &child);
+        m.record_event(AgentEvent { session: Some("s-child".into()), permission_mode: Some("auto".into()), ..hook(&child, AgentStatus::Working) });
+        m.call(Call::CancelTask { tab: captain, task: task.clone() }).unwrap();
+        wait_for("the worker's session to end", || !m.view(&child).unwrap().running);
+
+        m.start_claude(&child, 80, 24).unwrap();
+        let args = started(&claude, &child);
+        assert!(args.windows(6).any(|flags| flags == ["--resume", "s-child", "--permission-mode", "auto", "--effort", "high"]), "{args:?}");
+        for status in [AgentStatus::Working, AgentStatus::Done] {
+            m.record_event(AgentEvent { session: Some("s-child".into()), ..hook(&child, status) });
+        }
+        assert_eq!(m.delegates.get(&task).unwrap().state, crate::delegate::WorkState::Cancelled, "a turn the person asked for is not the task's");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_cancelled_read_only_worker_goes_on_with_its_tools_still_refused() {
+        let (m, dir, captain, task, child, _) = captain_with_thread_child_asking("cancel-read-only", json!({ "target": { "providerInstanceId": "work" }, "interactionMode": "plan" }));
+        let claude = dir.join("claude");
+        let _ = started(&claude, &child);
+        m.record_event(AgentEvent { session: Some("s-child".into()), permission_mode: Some("dontAsk".into()), ..hook(&child, AgentStatus::Working) });
+        m.call(Call::CancelTask { tab: captain, task }).unwrap();
+        wait_for("the worker's session to end", || !m.view(&child).unwrap().running);
+
+        m.start_claude(&child, 80, 24).unwrap();
+        let (args, resumed) = (started(&claude, &child), resumed_read_only("s-child"));
+        assert!(args.windows(resumed.len()).any(|flags| flags == resumed), "{args:?}");
+        assert_eq!(args.iter().filter(|arg| *arg == "--permission-mode").count(), 1, "{args:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_agent_that_starts_an_ended_workers_tab_starts_a_new_conversation_for_its_new_task() {
+        let (m, dir, captain, task, child, _) = captain_with_thread_child("cancel-start-for");
+        let claude = dir.join("claude");
+        let _ = started(&claude, &child);
+        m.record_event(AgentEvent { session: Some("s-child".into()), ..hook(&child, AgentStatus::Working) });
+        m.call(Call::CancelTask { tab: captain.clone(), task: task.clone() }).unwrap();
+        wait_for("the worker's session to end", || !m.view(&child).unwrap().running);
+
+        m.call(Call::ActFor { caller: captain, call: json!({ "cmd": "start_claude", "tab": child, "cols": 80, "rows": 24 }) }).unwrap();
+        assert!(!resumes(&started(&claude, &child)), "the new task's meter reads its transcript from the start, and would count the cancelled one's cost again");
+        assert_ne!(m.tab(&child, |t| t.task.clone()).unwrap(), Some(task));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_cancelled_antigravity_workers_thread_goes_on_with_its_conversation() {
+        let (m, dir, pinned) = antigravity_machine("antigravity-cancel-resume");
+        let captain = m.open_orchestrator(&dir.join("app").display().to_string()).unwrap();
+        let target = json!({ "providerInstanceId": "google", "model": "gemini-3.8-flash" });
+        let worker = delegate_task(&m, &captain, json!({ "title": "Fix the form", "task": "Fix the form.", "mode": "async", "runtimeMode": "auto", "target": target }));
+        let (task, tab) = (worker["taskId"].as_str().unwrap().to_owned(), worker["tabId"].as_str().unwrap().to_owned());
+        assert!(!resumes(&started(&pinned, &tab)));
+        keep_transcript(&dir.join("config/accounts/google"), "s1");
+        m.record_event(AgentEvent { permission_mode: Some("auto".into()), ..hook(&tab, AgentStatus::Working) });
+        m.call(Call::CancelTask { tab: captain, task: task.clone() }).unwrap();
+        wait_for("the worker's session to end", || !m.view(&tab).unwrap().running);
+
+        m.start_claude(&tab, 80, 24).unwrap();
+        let args = started(&pinned, &tab);
+        assert!(args.windows(4).any(|flags| flags == ["--resume", "s1", "--permission-mode", "auto"]), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "--model"), "the conversation keeps its own model: {args:?}");
+        assert_eq!(m.delegates.get(&task).unwrap().state, crate::delegate::WorkState::Cancelled);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -14841,6 +15687,27 @@ while True:
         let claude = recording_claude(&dir);
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(config), None, |_| {});
         let tab = m.restore_tabs().remove(0);
+        assert_eq!(enqueue(&m, &path, "Where are we?", "r-1"), Ok(json!({ "outcome": "iniciado", "tab": tab })));
+        assert_eq!(started(&claude, &tab)[7..11], ["--resume", "s1", "[Orchestrator] Where are we?", "--append-system-prompt"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_capitao_whose_session_ended_resumes_its_conversation_on_the_message() {
+        let dir = temp("enqueue-ended");
+        let (project, config, home) = (dir.join("site"), dir.join("config"), dir.join(".claude"));
+        captains_may_edit(&config);
+        std::fs::create_dir_all(&project).unwrap();
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), claude_home: Some(home.clone()), ..launch() }, Some(config), None, |_| {});
+        let path = project.display().to_string();
+        let tab = m.open_orchestrator(&path).unwrap();
+        m.start_claude(&tab, 80, 24).unwrap();
+        started(&claude, &tab);
+        keep_transcript(&home, "s1");
+        m.record_event(hook(&tab, AgentStatus::Done));
+        kill_session(&m, &tab);
         assert_eq!(enqueue(&m, &path, "Where are we?", "r-1"), Ok(json!({ "outcome": "iniciado", "tab": tab })));
         assert_eq!(started(&claude, &tab)[7..11], ["--resume", "s1", "[Orchestrator] Where are we?", "--append-system-prompt"]);
         let _ = std::fs::remove_dir_all(dir);
@@ -22254,6 +23121,13 @@ Have another model review a risky change before it goes ahead.";
         m.record_session(&captain, "cap-3".into(), Some(&project.display().to_string()));
         kept_only("cap-3", &rewound);
         assert_eq!(ask_as(json!({ "name": "plan_step", "step": "s2", "state": "done" })), Ok("p1 rev 3: Ship the form\nl1 Build: s1 done, s2 done".into()));
+
+        // So does one after the session ended.
+        std::fs::write(projects.join("cap-3.jsonl"), line("user", "u1", 0) + "\n").unwrap();
+        kill_session(&m, &captain);
+        m.relaunch(&captain, 80, 24).unwrap();
+        m.record_session(&captain, "cap-4".into(), Some(&project.display().to_string()));
+        kept_only("cap-4", "cap-3");
         m.quit();
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -22302,6 +23176,31 @@ Have another model review a risky change before it goes ahead.";
         m.close_tab(&third);
         assert_eq!(titles(&holder), ["Fix login"], "closing a tab that shares the session keeps its plans");
         assert_eq!(ask_as(&holder, json!({ "name": "plan_step", "step": "s1", "state": "done" })), Ok("p1 rev 2: Fix login\nl1 Build: s1 done".into()));
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_ended_captain_keeps_its_plans_when_another_tab_on_its_session_moves_on_or_closes() {
+        let dir = temp("plans-ended");
+        let (m, sock, project, ended, other) = captain_and_thread(&dir);
+        m.tab(&other, |t| t.env = role_env(Role::Orchestrator, &project)).unwrap();
+        let plan = json!({ "name": "plan_set", "title": "Fix login", "lists": [{ "name": "Build", "steps": [{ "name": "Write" }] }] });
+        assert!(ask(&sock, &json!({ "kind": "project", "tab": ended, "tool": plan }).to_string()).is_ok());
+        m.record_session(&other, "cap-1".into(), None);
+        keep_transcript(&m.accounts.home(&m.tab(&ended, |t| t.account.clone()).unwrap()), "cap-1");
+        m.end_session(&ended, None);
+        let saved = || std::fs::read_to_string(dir.join("config/plans.json")).unwrap();
+
+        m.record_session(&other, "cap-2".into(), None);
+        assert!(saved().contains("cap-1") && saved().contains("cap-2"), "the other tab moved on: {}", saved());
+        m.record_session(&other, "cap-1".into(), None);
+        m.close_tab(&other);
+        assert!(saved().contains("cap-1"), "the other tab closed: {}", saved());
+
+        m.start_claude(&ended, 80, 24).unwrap();
+        assert_eq!(glances_on(&m, &ended)[0]["title"], "Fix login", "the Captain that starts again shows its plan");
         m.quit();
         let _ = std::fs::remove_dir_all(dir);
     }
