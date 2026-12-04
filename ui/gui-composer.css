@@ -51,11 +51,11 @@
 #file-preview .none { margin: 0; padding: 24px; color: var(--g-muted); font-size: 13px; }
 
 #prompt-mirror { position: absolute; z-index: 0; pointer-events: none; overflow: hidden; box-sizing: border-box; padding: 16px 16px 8px;
-  font: 14px/1.625 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; color: var(--g-fg); white-space: pre-wrap; overflow-wrap: break-word; }
+  font: var(--prompt-size, 14px)/1.625 var(--prompt-font, var(--g-sans)); color: var(--g-fg); white-space: pre-wrap; overflow-wrap: break-word; }
 #prompt-mirror:empty { display: none; }
 #composer[data-chips="true"] #prompt { position: relative; z-index: 1; color: transparent; caret-color: var(--g-fg); }
 #composer[data-chips="true"] #prompt::selection { color: transparent; background: rgb(var(--g-info-rgb) / 0.3); }
-#prompt-mirror .chip { --chip: oklch(0.62 0.11 215); padding: 1px 3px; margin: 0 -3px; border-radius: 6px; font-weight: 500;
+#prompt-mirror .chip { --chip: oklch(0.62 0.11 215); padding: 1px 3px; margin: 0 -3px; border: 0; border-radius: 6px; font-weight: 500;
   background: color-mix(in oklab, var(--chip) 11%, transparent); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--chip) 34%, transparent);
   color: color-mix(in oklab, var(--chip) 22%, var(--g-fg)); }
 #prompt-mirror .chip.skill { --chip: oklch(0.62 0.16 322); }
