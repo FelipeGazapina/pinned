@@ -350,26 +350,140 @@ test("the routing strip says where a paragraph goes, and that a missing Captain 
   assert.match(two, /<div class="route ambiguous" data-index="1">.*<span class="where">site is on 2 machines<\/span><span class="choices"><button type="button" data-machine="macbook">@macbook<\/button>/);
 });
 
-test("no stylesheet loaded by index.html applies an unscoped .pl rule to #prompt-mirror lines", () => {
+function splitSelectors(header) {
+  const out = [];
+  let depth = 0;
+  let quote = "";
+  let start = 0;
+  for (let i = 0; i < header.length; i++) {
+    const ch = header[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < header.length) i++;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "(" || ch === "[") depth++;
+    else if (ch === ")" || ch === "]") depth = Math.max(0, depth - 1);
+    else if (ch === "," && depth === 0) {
+      const part = header.slice(start, i).trim();
+      if (part) out.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = header.slice(start).trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+function cssRules(source, atRules = []) {
+  const css = source.replace(/\/\*[\s\S]*?\*\//g, "");
+  const rules = [];
+  const len = css.length;
+  let i = 0;
+  while (i < len) {
+    while (i < len && /\s/.test(css[i])) i++;
+    if (i >= len) break;
+    const headerStart = i;
+    let quote = "";
+    let depth = 0;
+    while (i < len) {
+      const ch = css[i];
+      if (quote) {
+        if (ch === "\\" && i + 1 < len) i++;
+        else if (ch === quote) quote = "";
+        i++;
+        continue;
+      }
+      if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === "(" || ch === "[") depth++;
+      else if (ch === ")" || ch === "]") depth = Math.max(0, depth - 1);
+      else if (depth === 0 && (ch === "{" || ch === ";")) break;
+      i++;
+    }
+    if (i >= len) break;
+    const header = css.slice(headerStart, i).trim();
+    if (css[i] === ";") {
+      i++;
+      continue;
+    }
+    i++;
+    const bodyStart = i;
+    let brace = 1;
+    quote = "";
+    while (i < len && brace > 0) {
+      const ch = css[i];
+      if (quote) {
+        if (ch === "\\" && i + 1 < len) i++;
+        else if (ch === quote) quote = "";
+      } else if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === "{") brace++;
+      else if (ch === "}") brace--;
+      i++;
+    }
+    const body = css.slice(bodyStart, i - 1);
+    if (header.startsWith("@")) {
+      if (/^@(?:media|supports|container|layer)\b/i.test(header)) {
+        rules.push(...cssRules(body, [...atRules, header]));
+      }
+      continue;
+    }
+    for (const selector of splitSelectors(header)) {
+      rules.push({ selector, body, atRules });
+    }
+  }
+  return rules;
+}
+
+test("no stylesheet loaded by index.html leaks .pl or .mention rules onto #prompt-mirror", () => {
+  assert.deepEqual(
+    cssRules(`.a { color: red; }\n@media (min-width: 769px) { :is(.x, .pl) { font-size: 13px; } }`).map((r) => r.selector),
+    [".a", ":is(.x, .pl)"],
+  );
   const index = readFileSync(new URL("./index.html", import.meta.url), "utf8");
   const hrefs = [...index.matchAll(/<link rel="stylesheet" href="([^"]+)">/g)].map((m) => m[1]).filter((h) => !h.startsWith("vendor/"));
   const leaks = [];
+  const targetsClass = (selector, cls) => new RegExp(`(?:^|[\\s>+~,(])(?:[a-z*][\\w-]*)?\\.${cls}(?=$|[\\s>+~.,:#[)])`, "i").test(selector);
   for (const href of hrefs) {
-    const css = readFileSync(new URL(`./${href}`, import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
-    for (const [, header] of css.matchAll(/(?:^|[{}])\s*([^{}@][^{}]*)\{/g)) {
-      for (const selector of header.split(",").map((s) => s.trim())) {
-        if (/^\.pl(?=$|[\s:.[])/.test(selector)) leaks.push(`${href}: ${selector}`);
+    const css = readFileSync(new URL(`./${href}`, import.meta.url), "utf8");
+    for (const { selector } of cssRules(css)) {
+      if (targetsClass(selector, "pl") && !/^#panel-body\[data-kind="plan"\]\s/.test(selector) && !/^#prompt-mirror\b/.test(selector)) {
+        leaks.push(`${href}: ${selector}`);
+      }
+      if (targetsClass(selector, "mention") && !/^\.md\s/.test(selector) && !/^#prompt-mirror\b/.test(selector)) {
+        leaks.push(`${href}: ${selector}`);
       }
     }
   }
   assert.deepEqual(leaks, []);
 });
 
-test("#prompt-mirror matches #prompt font variables and clears the generic .chip border", () => {
-  const composerCss = readFileSync(new URL("./gui-composer.css", import.meta.url), "utf8");
-  const mirrorRule = composerCss.match(/#prompt-mirror\s*\{[^}]*\}/)?.[0] ?? "";
-  assert.match(mirrorRule, /var\(--prompt-size,\s*14px\)/);
-  assert.match(mirrorRule, /var\(--prompt-font,\s*var\(--g-sans\)\)/);
-  const chipRule = composerCss.match(/#prompt-mirror \.chip\s*\{[^}]*\}/)?.[0] ?? "";
-  assert.match(chipRule, /\bborder:\s*0\b/);
+test("#prompt-mirror stays aligned with #prompt across custom fonts, chips, resting/slim and coarse pointers", () => {
+  const composerRules = cssRules(readFileSync(new URL("./gui-composer.css", import.meta.url), "utf8"));
+  const styleRules = cssRules(readFileSync(new URL("./style.css", import.meta.url), "utf8"));
+
+  const baseMirror = composerRules.find((r) => r.selector === "#prompt-mirror" && !r.atRules.length);
+  assert.ok(baseMirror, "standalone #prompt-mirror rule exists");
+  assert.match(baseMirror.body, /var\(--prompt-size,\s*14px\)/);
+  assert.match(baseMirror.body, /var\(--prompt-font,\s*var\(--g-sans\)\)/);
+
+  const chipRule = composerRules.find((r) => r.selector === "#prompt-mirror .chip" && !r.atRules.length);
+  assert.ok(chipRule, "#prompt-mirror .chip rule exists");
+  assert.match(chipRule.body, /\bborder:\s*0\b/);
+  assert.match(chipRule.body, /\bmin-width:\s*0\b/);
+  assert.match(chipRule.body, /\bmin-height:\s*0\b/);
+
+  const transparentPrompt = composerRules.find((r) => r.selector.includes('[data-chips="true"]') && r.selector.endsWith("#prompt"));
+  assert.ok(transparentPrompt, "transparent prompt rule for chips exists");
+  assert.match(transparentPrompt.selector, /:not\(\[data-resting="true"\],\s*\[data-slim="true"\]\)/);
+
+  const coarseTextarea = styleRules.find((r) => r.atRules.some((a) => a.includes("pointer: coarse")) && /\btextarea\b/.test(r.selector));
+  assert.ok(coarseTextarea, "coarse-pointer textarea rule exists");
+  assert.match(coarseTextarea.selector, /textarea:not\(#prompt\)/);
+
+  const coarsePrompt = composerRules.find((r) => r.atRules.some((a) => a.includes("pointer: coarse")) && r.selector === "#prompt");
+  const coarseMirror = composerRules.find((r) => r.atRules.some((a) => a.includes("pointer: coarse")) && r.selector === "#prompt-mirror");
+  assert.ok(coarsePrompt && coarseMirror, "coarse-pointer font-size rule covers both #prompt and #prompt-mirror");
+  assert.match(coarsePrompt.body, /font-size:\s*max\(16px,\s*var\(--prompt-size,\s*16px\)\)/);
+  assert.match(coarseMirror.body, /font-size:\s*max\(16px,\s*var\(--prompt-size,\s*16px\)\)/);
 });

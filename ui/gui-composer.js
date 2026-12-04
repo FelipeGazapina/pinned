@@ -1122,9 +1122,14 @@ function rest() {
   // the composer, or a menu open from it, holds the row or the full box, so what it points at stays put.
   const slim = composerPressed || !composerMenu.hidden ? composer.dataset.slim === "true" : !phone && composer.dataset.compact === "true" && !!t && !typing && approval.hidden && !t.attachments?.length && document.getElementById("chat").dataset.hero !== "true";
   const resting = !phone && !slim && !!t && away && !typing && approval.hidden && composerMenu.hidden && !t.attachments?.length;
+  const changed = composer.dataset.slim !== String(slim) || composer.dataset.resting !== String(resting);
   if (composer.dataset.slim !== String(slim)) composer.dataset.slim = slim;
   if (composer.dataset.resting !== String(resting)) composer.dataset.resting = resting;
   hostControls();
+  if (changed && !slim && !resting && composer.dataset.chips === "true") {
+    fitPrompt();
+    renderMirror();
+  }
 }
 let pressTimer;
 const releasePress = (ms) => {
@@ -2034,6 +2039,10 @@ new ResizeObserver(([entry]) => {
   composer.dataset.narrow = width < 640;
   if (active) renderControls(active);
   rest();
+  if (composer.dataset.chips === "true" && composer.dataset.resting !== "true" && composer.dataset.slim !== "true") {
+    fitPrompt();
+    renderMirror();
+  }
 }).observe(composer.querySelector(".box"));
 
 const formatTokens = (n) => (n < 1000 ? `${Math.round(n)}` : n < 10_000 ? `${(n / 1000).toFixed(1).replace(/\.0$/, "")}k` : n < 999_500 ? `${Math.round(n / 1000)}k` : `${(n / 1e6).toFixed(1).replace(/\.0$/, "")}m`);
@@ -2443,7 +2452,7 @@ function showTagPopover() {
   tagPopover.innerHTML = composerTagPopoverHtml(token, tagList, tagHi, esc);
   tagPopover.hidden = false;
   tagPopover.querySelectorAll("button").forEach((button, i) => {
-    button.onmousedown = (e) => e.preventDefault();
+    button.onpointerdown = button.onmousedown = (e) => e.preventDefault();
     button.onclick = () => insertComposerTag(tagList[i].slug);
   });
   tagPopover.querySelector(".highlight")?.scrollIntoView({ block: "nearest" });
