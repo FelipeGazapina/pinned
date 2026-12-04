@@ -11401,9 +11401,10 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// `exited` ends the session and right after fails the task, and the turn end lands in between.
     #[test]
     #[cfg(unix)]
-    fn a_turn_end_that_arrives_after_the_workers_session_ended_still_settles_its_task() {
+    fn a_turn_end_between_the_end_of_a_workers_session_and_the_failure_of_its_task_settles_the_task() {
         let (m, dir, _captain, task, child, transcript) = captain_with_thread_child("ended-late-done");
         let _ = started(&dir.join("claude"), &child);
         m.record_event(AgentEvent { session: Some("s-child".into()), ..hook(&child, AgentStatus::Working) });
@@ -11531,14 +11532,15 @@ pub(crate) mod tests {
                 }
                 Err("not this test's".into())
             }));
+            let before = m.screen_session(&tab);
             m.start_claude(&tab, 80, 24).unwrap();
+            assert_eq!(m.screen_session(&tab), before.map(|session| session + 1), "{name}: one of the two ran a session");
             let args = started(&claude, &tab);
             assert_eq!(args.windows(2).any(|flags| flags == ["--resume", "s1"]), goes_on, "{name}: {args:?}");
             let held: Option<String> = goes_on.then(|| "s1".into());
             assert_eq!(m.tab(&tab, |t| (t.claude_session.clone(), t.ended_session.clone())).unwrap(), (held.clone(), None), "{name}");
             let saved: Vec<String> = sessions::load(&config.join("sessions.json")).into_iter().map(|s| s.session).collect();
             assert_eq!(saved, Vec::from_iter(held), "{name}");
-            assert!(!PathBuf::from(format!("{}.{tab}", claude.display())).exists(), "{name}: the other start ran a session too");
             let _ = std::fs::remove_dir_all(dir);
         }
     }
