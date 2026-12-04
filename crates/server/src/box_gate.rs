@@ -77,6 +77,8 @@ pub fn box_may_send(call: &HubCall) -> Result<(), String> {
         | HubCall::ConvexTables { .. }
         | HubCall::Convex { .. }
         | HubCall::Bunny { .. } => return Ok(()),
+        // What pinned measured of itself on the box, which nothing else of the account reads.
+        HubCall::Telemetry { .. } => return Ok(()),
         // The box's own run: its workflow session's callbacks, which the hub holds to the run it
         // works on, its delegated task's status, end and question back to the tab that delegated
         // it, its own task records and tabs, and a team's box asking the team's people.
@@ -155,6 +157,7 @@ pub fn box_may_send(call: &HubCall) -> Result<(), String> {
         | HubCall::DisconnectBunny { .. }
         | HubCall::SetBoxAccess { .. }
         | HubCall::SetRepoInsight { .. }
+        | HubCall::SetTelemetry { .. }
         | HubCall::AnswerBox { .. }
         | HubCall::SetReleaseProtection { .. }
         | HubCall::SetBoxSize { .. }

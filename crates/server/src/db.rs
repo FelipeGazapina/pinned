@@ -138,6 +138,8 @@ create table if not exists task_runs (task uuid not null references tasks on del
 create index if not exists task_runs_account on task_runs (account, task, due_at desc);
 -- Whether tag and main protection exist for the account's repos: set only by the user's app, off until then.
 alter table accounts add column if not exists release_protection boolean not null default false;
+-- Whether the account's apps tell whoever runs the hub how pinned is used and where it breaks.
+alter table accounts add column if not exists telemetry boolean not null default true;
 -- The version of the store and of the secrets the row holds. A write sets them only above what is
 -- stored, so a write that lands late never replaces a newer document. A hub that knows nothing of
 -- them writes the documents alone and leaves them as they are.
@@ -2484,6 +2486,15 @@ impl Db {
             .await
             .map_err(err)
             .map(drop)
+    }
+
+    pub async fn shares_telemetry(&self, account: Uuid) -> Result<bool, String> {
+        let row = self.client().await?.query_opt("select telemetry from accounts where id = $1", &[&account]).await.map_err(err)?;
+        Ok(row.is_some_and(|r| r.get(0)))
+    }
+
+    pub async fn set_shares_telemetry(&self, account: Uuid, on: bool) -> Result<(), String> {
+        self.client().await?.execute("update accounts set telemetry = $2 where id = $1", &[&account, &on]).await.map_err(err).map(drop)
     }
 
     pub async fn release_protection(&self, account: Uuid) -> Result<bool, String> {

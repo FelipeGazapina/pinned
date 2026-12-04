@@ -2,6 +2,7 @@ use pinned_core::account::{self, Credentials, Signup};
 use pinned_core::link;
 use pinned_core::machine::{Launch, Machine};
 use pinned_core::reminders;
+use pinned_core::telemetry;
 use pinned_server::http::TrustedProxy;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -172,11 +173,13 @@ fn hub(args: &[String]) -> Result<(), String> {
         access: pinned_server::http::Access { trusted_proxy, max_accounts, hashing: None },
         // A `--dev` hub files only on a local fake its override names, and reports nothing without one.
         reports: reports_config(dev_mode),
+        telemetry: pinned_server::telemetry::Config::from_env(dev_mode, &|name| std::env::var(name).ok(), &mut |warning| eprintln!("pinned-server: {warning}")),
         sync_limits,
     };
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     runtime.block_on(async {
         let pinned_server::Running { hub, server, addr } = pinned_server::start(config).await?;
+        hub.watch_panics();
         let watchdog = pinned_server::watchdog::start(&tokio::runtime::Handle::current(), addr, pinned_server::watchdog::Timing::HUB, |why| {
             eprintln!("pinned-server: watchdog: {why}; exiting so the hub is restarted");
             std::process::exit(1);
@@ -310,6 +313,7 @@ fn node(args: &[String]) -> Result<(), String> {
     let args = Args::parse(args, &["config-dir"], 0)?;
     let dir = args.config_dir();
     let mut creds = Credentials::load(&dir).ok_or_else(|| format!("{} has no account.json: run `pinned-server pair <hub url> <code>` first", dir.display()))?;
+    telemetry::keep_panics(&dir, telemetry::Build { version: VERSION.to_owned(), shell: telemetry::Shell::Node, os: account::os() });
     if let Some(login) = creds.forget_login(&dir)? {
         let hub = creds.hub.clone();
         std::thread::spawn(move || match account::logout(&hub, &login) {

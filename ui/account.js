@@ -43,6 +43,7 @@ function showAccount() {
       <div class="actions"><button class="secondary" data-action="sign-out">Sign out</button></div>
     </div>
     ${repoInsightHtml()}
+    ${telemetryHtml()}
     ${TAURI ? "" : notificationsHtml()}
     <form class="card new-password">
       <div class="card-head"><div><b>Password</b></div></div>
@@ -54,6 +55,7 @@ function showAccount() {
     </form>
     ${invitesHtml()}`;
   bindRepoInsight();
+  bindTelemetry();
   settingsPage.querySelector(".new-password").onsubmit = (e) => {
     e.preventDefault();
     changePassword(e.target);
@@ -179,6 +181,41 @@ function bindRepoInsight() {
     }
   };
 }
+
+function telemetryHtml() {
+  const standing = globalThis.pinnedTelemetry?.standing;
+  if (standing !== "on" && standing !== "off") return "";
+  return `<div class="card telemetry-share">
+      <div class="card-head"><div><b><label for="telemetry-share">Share usage and errors</label></b>
+        <div class="hint">Tells the makers of pinned which features you use, how fast they are and where pinned's own code breaks. It never includes what you type, your code, file or project names, or the text of an error.</div></div>
+        <label class="switch"><input type="checkbox" id="telemetry-share" aria-label="Share usage and errors"${standing === "on" ? " checked" : ""}><span></span></label></div>
+      <p class="error" id="telemetry-share-error"></p>
+    </div>`;
+}
+
+function bindTelemetry() {
+  const input = document.getElementById("telemetry-share");
+  if (!input) return;
+  // A device that is off hears only here, and on a new connection, that another one turned it on.
+  globalThis.pinnedTelemetry.ask();
+  input.onchange = async () => {
+    const error = document.getElementById("telemetry-share-error");
+    error.textContent = "";
+    try {
+      await globalThis.pinnedTelemetry.share(input.checked);
+    } catch (e) {
+      input.checked = !input.checked;
+      error.textContent = String(e);
+    }
+  };
+}
+
+globalThis.pinnedTelemetry?.onChange((standing) => {
+  if (!account || !settingsOpen() || page !== "account") return;
+  const input = document.getElementById("telemetry-share");
+  if (input && standing !== "unavailable") input.checked = standing === "on";
+  else showAccount();
+});
 
 function notificationsHtml() {
   const permission = window.Notification && navigator.serviceWorker ? Notification.permission : "unsupported";

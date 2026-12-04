@@ -197,6 +197,7 @@ function createPerfMonitor(env = globalThis) {
   let inFlightPeak = 0;
   let navs = new Map();
   let activeNav = null;
+  let latestNav = null;
 
   let trail = [];
   let incidents = [];
@@ -210,6 +211,15 @@ function createPerfMonitor(env = globalThis) {
   let installed = false;
   let ignoreNextBeat = false;
   const listeners = new Set();
+  const samplers = new Set();
+
+  function sample(kind, ms, ctx, call) {
+    for (const fn of samplers) {
+      try {
+        fn(kind, ms, ctx, call);
+      } catch {}
+    }
+  }
 
   function pageBucket(page) {
     let b = pages.get(page);
@@ -326,6 +336,7 @@ function createPerfMonitor(env = globalThis) {
         ctx,
       });
     }
+    sample("interaction", dur, ctx);
     dirty = true;
   }
 
@@ -354,6 +365,7 @@ function createPerfMonitor(env = globalThis) {
         ctx,
       });
     }
+    sample("stall", dur, ctx);
     dirty = true;
   }
 
@@ -445,7 +457,7 @@ function createPerfMonitor(env = globalThis) {
     }
 
     let ended = false;
-    return (ok = true) => {
+    return (ok = true, error = null) => {
       if (ended) return;
       ended = true;
       const ms = Math.max(0, perfClock() - start);
@@ -485,6 +497,8 @@ function createPerfMonitor(env = globalThis) {
           meta: { ok, duplicate, peakInFlight: entry.peakInFlight },
         });
       }
+      const via = transport === "local-sync" || transport === "local-async" ? "local" : transport;
+      sample("call", ms, ctx, { via, op, ok, error });
       dirty = true;
     };
   }
@@ -522,6 +536,7 @@ function createPerfMonitor(env = globalThis) {
     }
     const token = { label, start, ctx, rpcBurst: 0, painted: false, settled: false };
     activeNav = token;
+    latestNav = token;
 
     return {
       syncDone() {
@@ -557,6 +572,8 @@ function createPerfMonitor(env = globalThis) {
               });
             }
             if (activeNav === token && token.settled) activeNav = null;
+            // A team switch opens the team's home in the same paint: the person saw one page.
+            if (latestNav === token) sample("screen", paintMs, nowCtx);
             dirty = true;
           }, 0);
         });
@@ -903,6 +920,11 @@ function createPerfMonitor(env = globalThis) {
     return () => listeners.delete(fn);
   }
 
+  function onSample(fn) {
+    samplers.add(fn);
+    return () => samplers.delete(fn);
+  }
+
   return {
     THRESHOLDS,
     install,
@@ -911,6 +933,8 @@ function createPerfMonitor(env = globalThis) {
     persist,
     snapshot,
     onIncident,
+    onSample,
+    context: readContext,
     recordInteraction,
     recordStall,
     recordRender,

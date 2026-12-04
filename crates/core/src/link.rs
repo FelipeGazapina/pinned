@@ -925,6 +925,13 @@ async fn connection(shared: &Arc<Shared>, creds: &Credentials, machine: &Arc<Mac
         sharing.warm_statuses();
         report_state(&reporting, &sharing);
     });
+    // In a thread of its own, as a panic in the one above is among what it sends.
+    let (panicked, reporting) = (machine.clone(), shared.clone());
+    std::thread::spawn(move || {
+        if let Some(config) = panicked.sync_file().and_then(Path::parent) {
+            crate::telemetry::send_kept(config, |call| reporting.call(call));
+        }
+    });
     shared.send(&MachineFrame::Event { event: MachineEvent::Tabs { tabs: machine.tabs() } });
     for (account, usage) in machine.usage() {
         shared.send(&MachineFrame::Event { event: MachineEvent::Usage { usage, account } });

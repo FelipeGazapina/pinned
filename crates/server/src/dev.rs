@@ -121,7 +121,7 @@ fn loopback_url(name: &str, value: &str) -> Result<(), String> {
 }
 
 /// Whether `host`, as `Url::host_str` spells it, is this machine: `localhost` or a loopback IP.
-fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     bare.eq_ignore_ascii_case("localhost") || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }

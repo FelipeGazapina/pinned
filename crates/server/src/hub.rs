@@ -14,6 +14,7 @@ use pinned_core::taste::{TasteField, TastePatch, TasteScope, Tastes};
 use pinned_core::wire::box_usd_per_hour;
 use pinned_core::upstash;
 use base64::Engine;
+use futures_util::future::BoxFuture;
 use pinned_core::{github, sync};
 use pinned_core::wire::{
     Call, HubCall, Invites, MachineEvent, MachineId, MachineView, PairCode, ProjectView, Reply, RunSpec, RunStarted, TabId, TabView, Target, ToClient, ToMachine, UpdateStatus, EXE_PLACEHOLDER,
@@ -344,6 +345,7 @@ pub struct Hub {
     pub(crate) reports: crate::reports::Reports,
     /// Automatic performance observability triage via JEV and GitHub issues labeled `observability`.
     pub(crate) observability: crate::observability::Observability,
+    telemetry: crate::telemetry::Telemetry,
     /// `hub --dev`'s time scale. Timers it shortens call `dev.scale`; `Dev::OFF` otherwise.
     pub dev: Dev,
     /// Per-account concurrency cap for streaming Bunny Storage HTTP transfers.
@@ -492,12 +494,13 @@ impl Hub {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn new(db: Db, public_url: String, signup: Signup, box_api: Arc<dyn BoxApi>, box_policy: boxes::Policy, team_policy: pinned_core::teams::TeamPolicy, convex_http: Arc<dyn ConvexHttp>, reports: Option<crate::reports::Config>, dev: Dev) -> Result<Arc<Hub>, String> {
+    pub async fn new(db: Db, public_url: String, signup: Signup, box_api: Arc<dyn BoxApi>, box_policy: boxes::Policy, team_policy: pinned_core::teams::TeamPolicy, convex_http: Arc<dyn ConvexHttp>, reports: Option<crate::reports::Config>, telemetry: Option<crate::telemetry::Config>, dev: Dev) -> Result<Arc<Hub>, String> {
         let public_url = public_url.trim_end_matches('/').to_owned();
         let boxes = Boxes::new(box_api, box_policy, &public_url);
         let reports = crate::reports::Reports::start(&db, reports).await;
         let observability = crate::observability::Observability::from_process_env();
-        Ok(Arc::new_cyclic(|me| Hub { me: me.clone(), db, public_url, signup, boxes, team_policy, team_join_fails: Mutex::default(), convex_http, accounts: Mutex::default(), sockets: AtomicU64::new(1), agent_locks: Mutex::default(), unlocks: Mutex::default(), going_away: tokio::sync::watch::channel(false).0, held_expired: Mutex::default(), refuse_run_saves: Arc::default(), hold_backstop: Mutex::default(), persisted: Mutex::default(), copies: copies::Copies::new(), reports, observability, dev, bunny_concurrency: crate::bunny::Concurrency::default() }))
+        let telemetry = crate::telemetry::Telemetry::start(telemetry);
+        Ok(Arc::new_cyclic(|me| Hub { me: me.clone(), db, public_url, signup, boxes, team_policy, team_join_fails: Mutex::default(), convex_http, accounts: Mutex::default(), sockets: AtomicU64::new(1), agent_locks: Mutex::default(), unlocks: Mutex::default(), going_away: tokio::sync::watch::channel(false).0, held_expired: Mutex::default(), refuse_run_saves: Arc::default(), hold_backstop: Mutex::default(), persisted: Mutex::default(), copies: copies::Copies::new(), reports, observability, telemetry, dev, bunny_concurrency: crate::bunny::Concurrency::default() }))
     }
 
     /// Tells every socket to close with a going away frame. The hub stops serving afterwards.
@@ -1001,6 +1004,26 @@ impl Hub {
         connectors.bunny_grant(machine, tab, &find, op).map_err(crate::bunny::GrantError::Refused)
     }
 
+    /// Sends this process's own panics to PostHog from now on. `main` asks for it and `new` does not: a
+    /// process has one panic hook, and a test runs several hubs.
+    pub fn watch_panics(&self) {
+        use pinned_core::telemetry::{on_panic, Build, Shell};
+        if let Some(report) = self.telemetry.own_panics() {
+            on_panic(Build { version: env!("CARGO_PKG_VERSION").to_owned(), shell: Shell::Hub, os: pinned_core::account::os() }, report);
+        }
+    }
+
+    /// Boxed, to stay out of `hub_call`'s frame: an approved act runs one `hub_call` inside another, and in a
+    /// debug build the two all but fill a thread's stack.
+    fn telemetry_call(&self, account: Uuid, switch: Option<bool>, batch: pinned_core::telemetry::Batch) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async move {
+            if let Some(on) = switch {
+                self.db.set_shares_telemetry(account, on).await?;
+            }
+            json(self.telemetry.take(account, self.db.shares_telemetry(account).await?, batch))
+        })
+    }
+
     /// Answers an account-level call, from a client or (only a session's callbacks) a machine.
     pub async fn hub_call(self: &Arc<Self>, account: &Arc<Account>, call: HubCall) -> Result<Value, String> {
         let c = || self.connectors(account);
@@ -1306,6 +1329,8 @@ impl Hub {
                 let result = self.observability.triage(account, incident, self.reports.github_client(), env!("CARGO_PKG_VERSION")).await?;
                 return json(result);
             }
+            HubCall::Telemetry { batch } => return self.telemetry_call(account.id, None, batch).await,
+            HubCall::SetTelemetry { on } => return self.telemetry_call(account.id, Some(on), Default::default()).await,
             HubCall::ListMcpServers => return json(c().await?.mcp_servers()),
             HubCall::SaveMcpServer { id, server, secrets } => return json(c().await?.save_mcp_server(id.as_deref(), server, &secrets)?),
             HubCall::EnableMcpServer { id, enabled } => return json(c().await?.enable_mcp_server(&id, enabled)?),

@@ -461,6 +461,8 @@ impl LocalHub<'_> {
             | HubCall::Reports { .. }
             | HubCall::ReportIssue { .. }
             | HubCall::ReportObservability { .. }
+            | HubCall::Telemetry { .. }
+            | HubCall::SetTelemetry { .. }
             | HubCall::RecordGlobalOrchestratorSave { .. }
             | HubCall::GlobalOrchestratorSave
             | HubCall::Team { .. } => Answer::HubOnly,

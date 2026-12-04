@@ -1682,6 +1682,11 @@ pub enum HubCall {
     /// `observability::TriageResult`: classifies a scrubbed performance incident with the hub's JEV
     /// model (from env var) and files a GitHub issue labeled `observability` when classified as a bug.
     ReportObservability { incident: crate::observability::Incident },
+    /// `telemetry::Standing`: takes what the app measured since its last call. An empty batch only
+    /// asks whether to measure.
+    Telemetry { batch: crate::telemetry::Batch },
+    /// `telemetry::Standing`, once the account's "Share usage and errors" is `on`.
+    SetTelemetry { on: bool },
     /// `mcp::Entry`: adds a server, enabled, or with `id` changes that one, keeping its enabled
     /// state. `secrets` holds what the user typed in the app; a name left out or blank keeps the
     /// value the server has, and a new name needs one.

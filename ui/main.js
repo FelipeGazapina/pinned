@@ -828,8 +828,7 @@ function closeTab(tab) {
   removeTab(tab, true);
   render();
   closing.add(tab.key);
-  // The app quits with its last tab while signed out, so the local close goes through its own command.
-  const closed = tab.machine === LOCAL ? invoke("close_tab", { tab: tab.view.id }) : callOn(tab.machine, { cmd: "close_tab", tab: tab.view.id });
+  const closed = tab.machine === LOCAL ? localTransport.close(tab.view.id) : callOn(tab.machine, { cmd: "close_tab", tab: tab.view.id });
   closed.catch(console.warn).finally(() => closing.delete(tab.key));
 }
 
@@ -1615,6 +1614,7 @@ function connectHub(signedIn) {
       if (typeof fetchStuckBoxes === "function") fetchStuckBoxes();
       marksHub.hello(frame.account.id).catch(console.warn);
       showAgentConsent();
+      globalThis.pinnedTelemetry?.hello(hub);
     },
     machines: (list, tabs) => showMachines(list, tabs),
     marks: (rows) => marksHub.push(rows),
@@ -1689,6 +1689,7 @@ function disconnectHub() {
   delete machines.get(LOCAL)?.ownView;
   delete machines.get(LOCAL)?.syncStopped;
   resetAgentSurface();
+  globalThis.pinnedTelemetry?.leave();
   render();
 }
 
