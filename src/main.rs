@@ -653,7 +653,6 @@ fn main() {
         std::process::exit(code);
     }
     let exe = std::env::current_exe().expect("could not find pinned's own binary");
-    let launch = Launch::prepare(&exe).expect("could not prepare claude launch");
     // A second launch hands over to the running app, which shows its window, instead of starting
     // a second process that would take over the same sessions and hub link. It must come first.
     #[cfg(any(target_os = "linux", windows))]
@@ -741,6 +740,9 @@ fn main() {
             let from_arg = std::env::args().nth(1).and_then(|d| dunce::canonicalize(d).ok()).filter(|p| p.is_dir());
             let handle = app.handle().clone();
             let updater = handle.clone();
+            // Launch::prepare waits for setup: it creates a temporary folder that a second launch,
+            // ended by the single-instance plugin before this runs, would otherwise leave behind.
+            let launch = Launch::prepare(&exe).expect("could not prepare claude launch");
             let machine = Machine::new(launch, config.clone(), from_arg, move |event: MachineEvent| drop(handle.emit("machine", event)));
             machine.set_installer(Arc::new(DesktopUpdate { app: updater }));
             // Run in the background is not offered on Windows, where the app has not been tried
