@@ -107,8 +107,45 @@ stop_app() {
   sleep 1
 }
 
-wait_for() { # wait_for <condition> <seconds>: the window reaches the condition, or the wait times out
+wait_for() { # wait_for <condition> <seconds>: the window reaches the condition, then the state settles
   "$AX" wait "$PID" "$1" "$2" >>"$ERRORS" 2>&1
+  settle
+}
+
+# settle: the window state stops changing (an animation has ended), at most 15 s. Reads it into S.
+settle() {
+  local i previous=""
+  for i in $(seq 1 22); do
+    refresh
+    if [ "$S" = "$previous" ]; then
+      return 0
+    fi
+    previous="$S"
+    sleep 0.7
+  done
+  say "NOTE the window state kept changing for 15 s"
+}
+
+# until_true <seconds> <test...>: polls the test on the state; 0 when it holds in time
+until_true() {
+  local limit="$1" i
+  shift
+  for i in $(seq 1 $((limit * 2))); do
+    refresh
+    if "$@"; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  refresh
+  return 1
+}
+
+# wait_gui: the app has laid out its GUI at the expected size, then the state has settled.
+# The window starts at the terminal's 760x460 and grows when the GUI has loaded.
+wait_gui() {
+  until_true 40 fits_expected || say "NOTE the window is not ${EW}x${EH} after 20 s"
+  settle
 }
 
 focus() { # brings the app to the front, so the keys reach it
@@ -116,10 +153,11 @@ focus() { # brings the app to the front, so the keys reach it
   sleep 0.5
 }
 
-restart_app() { # starts the app again with its own HOME, and waits for its window
+restart_app() { # starts the app again with its own HOME, and waits for its window and its GUI
   stop_app
   launch "$CUR_HOME"
   if wait_for visible 30; then
+    wait_gui
     focus
     return 0
   fi
@@ -127,9 +165,10 @@ restart_app() { # starts the app again with its own HOME, and waits for its wind
   return 1
 }
 
-ensure_app() { # the app runs with its window; it is started again when it does not
+ensure_app() { # the app runs with its window and GUI; it is started again when it does not
   refresh
   if [ -n "$PID" ] && on_screen_now; then
+    wait_gui
     return 0
   fi
   restart_app
@@ -197,6 +236,12 @@ region_sha() {
 
 pixels_changed() { [ "$1" != none ] && [ "$2" != none ] && [ "$1" != "$2" ]; }
 
+# pixels_check <what> <before> <after>: logs both window hashes, then records a problem unless they differ
+pixels_check() {
+  say "PIXELS $1: ${2:0:12} -> ${3:0:12}"
+  need "$1 (window pixels change)" pixels_changed "$2" "$3"
+}
+
 dictation_pids() { pgrep -f dictation-helper 2>/dev/null | sort | tr '\n' ' '; }
 
 # MARK: Tests on the state. Each reads $S, refreshed by need.
@@ -211,7 +256,9 @@ not_full_screen() { jqt '[.ax[] | select(.fullscreen)] | length == 0'; }
 minimized_now() { jqt '[.ax[] | select(.minimized)] | length > 0'; }
 not_minimized() { jqt '[.ax[] | select(.minimized)] | length == 0'; }
 same_size() { jqt --argjson w "$W0" --argjson h "$H0" '.ax[0] | (.w - $w | fabs) < 1 and (.h - $h | fabs) < 1'; }
-fits_expected() { jqt --argjson w "$EW" --argjson h "$EH" '.ax[0] | (.w - $w | fabs) < 1 and (.h - $h | fabs) < 1'; }
+# The width is exact. The height allows 4 points: the app asks the web view for its own screen
+# height, which was 3 points more than the visible frame here (637 against 634).
+fits_expected() { jqt --argjson w "$EW" --argjson h "$EH" '.ax[0] | (.w - $w | fabs) < 1 and (.h - $h | fabs) < 4'; }
 
 buttons_top_left() { # close, minimize, fullscreen at the top left of the window, in that order
   printf '%s' "$1" | jq -e --argjson win "$(printf '%s' "$S" | jq -c '.ax[0]')" \
@@ -277,17 +324,17 @@ appearance_pass() {
   a="$(region_sha)"
   key 11 cmd # Cmd-B closes the sidebar
   b="$(region_sha)"
-  need "the window pixels to change on Cmd-B, the sidebar closing" pixels_changed "$a" "$b"
+  pixels_check "$tag Cmd-B, the sidebar closing" "$a" "$b"
   shot "01-$tag-sidebar-closed"
   a="$b"
   key 43 cmd # Cmd-comma opens Settings
   b="$(region_sha)"
-  need "the window pixels to change on Cmd-comma, Settings opening" pixels_changed "$a" "$b"
+  pixels_check "$tag Cmd-comma, Settings opening" "$a" "$b"
   shot "01-$tag-settings"
   a="$b"
   key 43 cmd # the same key goes back
   b="$(region_sha)"
-  need "the window pixels to change on the second Cmd-comma, back from Settings" pixels_changed "$a" "$b"
+  pixels_check "$tag second Cmd-comma, back from Settings" "$a" "$b"
   key 11 cmd # Cmd-B opens the sidebar again
   sleep 1
   need "the window still on screen after the appearance pass" on_screen_now
@@ -410,14 +457,14 @@ step5() {
   a="$(region_sha)"
   key 11 opt cmd # Opt-Cmd-B opens the side panel
   b="$(region_sha)"
-  need "the side panel to open on Opt-Cmd-B (window pixels change)" pixels_changed "$a" "$b"
+  pixels_check "the side panel opening on Opt-Cmd-B" "$a" "$b"
   shot 05-cmdw-panel-open
   a="$b"
   key 13 cmd # the first Cmd-W closes only the panel
   sleep 1
   b="$(region_sha)"
   need "the window still on screen after the first Cmd-W" on_screen_now
-  need "the panel to close on the first Cmd-W (window pixels change)" pixels_changed "$a" "$b"
+  pixels_check "the side panel closing on the first Cmd-W" "$a" "$b"
   need "the window still at ${W0}x${H0}" same_size
   shot 05-cmdw-after-first
   key 13 cmd # the second Cmd-W hides the window
@@ -489,8 +536,9 @@ step7() {
   stop_app
   launch "$probe_home"
   wait_for visible 30
-  sleep 1
-  refresh
+  # The GUI turns the window floating once it has loaded, after it has sized it.
+  until_true 30 floating_now
+  wait_gui
   need "a floating window (layer not 0)" floating_now
   need "no traffic lights" traffic_lights_absent
   need "a window of ${EW}x${EH}, not 760x460" fits_expected
