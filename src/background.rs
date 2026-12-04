@@ -77,6 +77,54 @@ pub fn fate(moment: Moment, mode: Mode, on: bool, signed_in: bool) -> Fate {
     }
 }
 
+/// The main window the app destroyed last, and the one that takes its place. The old one keeps its
+/// label until the system says it is gone, and its webview until that event has been handled. On
+/// macOS that webview's end also takes away what serves the page of any webview made with its label
+/// before then, so the next window waits here, and so does whoever asks for one meanwhile.
+#[derive(Default)]
+pub enum Retired<Next> {
+    #[default]
+    Gone,
+    Leaving(Option<Next>),
+}
+
+impl<Next> Retired<Next> {
+    /// Whether to destroy the window now, for `next` to follow. False when it is leaving already.
+    pub fn retire(&mut self, next: Option<Next>) -> bool {
+        if matches!(self, Retired::Leaving(_)) {
+            return false;
+        }
+        *self = Retired::Leaving(next);
+        true
+    }
+
+    /// Whether the window someone asks for now has to wait. If none waits yet, `next` does.
+    pub fn waits(&mut self, next: Next) -> bool {
+        match self {
+            Retired::Gone => false,
+            Retired::Leaving(waiting) => {
+                waiting.get_or_insert(next);
+                true
+            }
+        }
+    }
+
+    /// No window follows the one that is leaving, unless someone asks for it after this.
+    pub fn call_off(&mut self) {
+        if let Retired::Leaving(waiting) = self {
+            *waiting = None;
+        }
+    }
+
+    /// The retired window is gone with its webview. Returns the one to make now.
+    pub fn gone(&mut self) -> Option<Next> {
+        match std::mem::take(self) {
+            Retired::Gone => None,
+            Retired::Leaving(waiting) => waiting,
+        }
+    }
+}
+
 /// What macOS says of a window that goes into or out of full screen, which it animates.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, PartialEq)]
@@ -195,6 +243,49 @@ mod tests {
         for full_screen in [false, true] {
             assert_eq!(fates(Moment::Closed { full_screen }, Mode::Panel), [Fate::Shown, Fate::Shown, Fate::Shown, Fate::Gone]);
         }
+    }
+
+    /// A window on its way out, with one at "its spot" to take its place.
+    fn replaced() -> Retired<&'static str> {
+        let mut main = Retired::default();
+        assert!(main.retire(Some("its spot")));
+        main
+    }
+
+    #[test]
+    fn opening_the_app_while_the_window_is_replaced_waits_for_the_one_at_its_spot() {
+        let mut main = replaced();
+        assert!(main.waits("the first spot"), "a window made now would be blank");
+        assert_eq!(main.gone(), Some("its spot"));
+        assert_eq!(main.gone(), None, "one window follows");
+        assert!(!main.waits("the first spot"), "with none on its way out it opens at once");
+    }
+
+    #[test]
+    fn opening_the_app_while_the_window_goes_for_good_brings_one_back() {
+        let mut main = Retired::default();
+        assert!(main.retire(None));
+        assert!(main.waits("the first spot"));
+        assert_eq!(main.gone(), Some("the first spot"));
+    }
+
+    #[test]
+    fn going_without_a_window_calls_off_the_one_that_waits() {
+        let mut main = replaced();
+        main.call_off();
+        assert_eq!(main.gone(), None);
+
+        main.call_off();
+        assert!(!main.waits("the first spot"), "nothing is on its way out, so nothing would end the wait");
+    }
+
+    #[test]
+    fn a_window_on_its_way_out_is_not_retired_again() {
+        let mut main = replaced();
+        assert!(!main.retire(Some("the spot of a window half gone")));
+        assert!(!main.retire(None));
+        assert_eq!(main.gone(), Some("its spot"));
+        assert!(main.retire(None), "the next window can go too");
     }
 
     /// Whether the main window is closed again after each of `passages`.

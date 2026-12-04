@@ -48,8 +48,7 @@ struct Panel {
     opacity: AtomicU8,
     /// How the main window was born, or the last one while the app runs without.
     mode: Mutex<Mode>,
-    /// Set while a retired window is on its way out and another takes its place.
-    replacement: Mutex<Option<Replacement>>,
+    retired: Mutex<background::Retired<Replacement>>,
     /// Opening the app again calls off the close that waits here.
     #[cfg(target_os = "macos")]
     full_screen: Mutex<background::FullScreen>,
@@ -75,8 +74,21 @@ fn settle(app: &AppHandle, moment: Moment) {
             }
         }
         Fate::Hidden => hide_main(&handle),
-        Fate::Gone => retire_main(&handle),
+        Fate::Gone => {
+            handle.state::<Panel>().retired.lock().unwrap().call_off();
+            retire_main(&handle, None);
+        }
         Fate::LeavesFullScreen => leave_full_screen(&handle),
+    });
+}
+
+/// Runs `task` on the main thread after the event being handled there. Asked from the main thread
+/// itself, `run_on_main_thread` runs it at once.
+fn after_this_event(app: &AppHandle, task: fn(&AppHandle)) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let main = app.clone();
+        let _ = app.run_on_main_thread(move || task(&main));
     });
 }
 
@@ -107,6 +119,9 @@ fn hide_main(app: &AppHandle) {
 fn open_main(app: &AppHandle) -> tauri::Result<()> {
     #[cfg(target_os = "macos")]
     app.state::<Panel>().full_screen.lock().unwrap().call_off();
+    if app.state::<Panel>().retired.lock().unwrap().waits(Replacement(None)) {
+        return Ok(());
+    }
     if let Some(window) = app.get_window("main") {
         let _ = window.unminimize();
         #[cfg(target_os = "linux")]
@@ -162,22 +177,34 @@ fn floats(app: &AppHandle) -> bool {
     *app.state::<Panel>().mode.lock().unwrap() == Mode::Panel
 }
 
-/// Retires a main window that was not born the way Always on top asks for now. Its label is taken
-/// until it is gone, so `run` makes the new one when the system says so.
+/// Retires a main window that was not born the way Always on top asks for now, for another to take
+/// its place.
 fn replace_main(app: &AppHandle) {
     let Some(window) = app.get_window("main") else { return };
-    let panel = app.state::<Panel>();
-    if *panel.mode.lock().unwrap() == app.state::<AlwaysOnTop>().mode() {
+    if *app.state::<Panel>().mode.lock().unwrap() == app.state::<AlwaysOnTop>().mode() {
         return;
     }
-    *panel.replacement.lock().unwrap() = Some(Replacement(Spot::of(&window)));
-    retire_main(app);
+    retire_main(app, Some(Replacement(Spot::of(&window))));
+}
+
+/// Makes the window that waited for the retired one to be gone, if any.
+fn follow_main(app: &AppHandle) {
+    let next = app.state::<Panel>().retired.lock().unwrap().gone();
+    if let Some(Replacement(spot)) = next {
+        if let Err(e) = make_main(app, spot) {
+            eprintln!("pinned: could not replace the window: {e}");
+        }
+    }
 }
 
 /// Destroys the main window and everything that lives only for it, so its webview's memory goes:
 /// the dictation mic, the tabs' output and transcript watches sent to it, and the browser pages.
-fn retire_main(app: &AppHandle) {
+/// `run` hears when it is gone, and `next` follows it.
+fn retire_main(app: &AppHandle, next: Option<Replacement>) {
     let Some(window) = app.get_window("main") else { return };
+    if !app.state::<Panel>().retired.lock().unwrap().retire(next) {
+        return;
+    }
     app.state::<Arc<dictation::Dictation>>().end();
     let machine = app.state::<Arc<Machine>>();
     for tab in machine.tabs() {
@@ -758,7 +785,7 @@ fn main() {
                 update: Mutex::new(None),
                 opacity: AtomicU8::new(saved_opacity(config.clone())),
                 mode: Mutex::new(app.state::<AlwaysOnTop>().mode()),
-                replacement: Mutex::new(None),
+                retired: Mutex::default(),
                 #[cfg(target_os = "macos")]
                 full_screen: Mutex::default(),
             });
@@ -845,12 +872,7 @@ fn main() {
         }
         if let tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } = &event {
             if label == "main" {
-                let replacement = app.state::<Panel>().replacement.lock().unwrap().take();
-                if let Some(Replacement(spot)) = replacement {
-                    if let Err(e) = make_main(app, spot) {
-                        eprintln!("pinned: could not replace the window: {e}");
-                    }
-                }
+                after_this_event(app, follow_main);
             }
         }
         // No code: the last window went, which only happens when the app retires its own, to
@@ -860,6 +882,7 @@ fn main() {
             return;
         }
         if let tauri::RunEvent::ExitRequested { .. } = event {
+            app.state::<Panel>().retired.lock().unwrap().call_off();
             app.state::<Arc<Machine>>().quit();
         }
         if let tauri::RunEvent::Exit = event {
@@ -961,12 +984,8 @@ fn watch_full_screen(app: &AppHandle) {
 fn full_screen_passes(app: &AppHandle, passage: background::Passage, window: usize) {
     let main = main_ns_window(app).map(|main| objc2::rc::Retained::as_ptr(&main) as usize);
     if app.state::<Panel>().full_screen.lock().unwrap().passes(passage, window, main) {
-        // From another thread it runs after tao has heard the same news.
-        let app = app.clone();
-        std::thread::spawn(move || {
-            let main = app.clone();
-            let _ = app.run_on_main_thread(move || close_main(&main));
-        });
+        // By then tao has heard the same news.
+        after_this_event(app, close_main);
     }
 }
 
