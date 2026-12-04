@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.18.18 (2026-12-04)
+
+### Added
+
+- pinned tells its makers which features people use, how long things take and where pinned's own code breaks. It never includes what you type, your code, file or project names, or the text of an error. It is on by default on a hub set up for it. Settings › Account has Share usage and errors, one switch for every device of your account. A hub that isn't set up for it sends nothing and shows no switch.
+- The PostHog card in Connectors opens the pages that have its values: the project's settings for the project id, and the API key form with the query permission already set. The links follow US cloud, EU cloud or your own address.
+
 ## 0.18.17 (2026-12-03)
 
 ### Fixed
