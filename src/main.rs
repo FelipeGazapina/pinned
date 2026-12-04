@@ -14,6 +14,8 @@ mod menu;
 mod navigation;
 mod perf;
 mod ram;
+#[cfg(target_os = "macos")]
+mod traffic_lights;
 
 use always_on_top::{AlwaysOnTop, Mode};
 use background::{Background, Fate, Moment};
@@ -160,7 +162,12 @@ fn make_main(app: &AppHandle, spot: Option<Spot>) -> tauri::Result<()> {
     match mode {
         Mode::App => {
             #[cfg(target_os = "macos")]
-            watch_full_screen(app);
+            {
+                watch_full_screen(app);
+                if let Some(main) = main_ns_window(app) {
+                    traffic_lights::keep(&main);
+                }
+            }
             // The panel it may replace took the keyboard without making the app the active one.
             window.set_focus()?;
         }
@@ -1017,7 +1024,8 @@ fn place(window: &objc2_app_kit::NSWindow) -> Option<background::Place> {
     Some(background::Place { window: frame(window.frame()), screen: frame(window.screen()?.visibleFrame()) })
 }
 
-/// Gives the main window, now out of full screen, the size it had before.
+/// Gives the main window, now out of full screen, the size it had before and its traffic lights
+/// their place, which AppKit changes on the way out without drawing the window again.
 #[cfg(target_os = "macos")]
 fn put_back(app: &AppHandle, before: background::Place) {
     use objc2_foundation::{NSPoint, NSRect, NSSize};
@@ -1025,6 +1033,7 @@ fn put_back(app: &AppHandle, before: background::Place) {
     if let Some(background::Frame { x, y, width, height }) = place(&main).and_then(|now| now.correction(before)) {
         main.setFrame_display(NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)), false);
     }
+    traffic_lights::place(&main);
 }
 
 #[cfg(target_os = "macos")]

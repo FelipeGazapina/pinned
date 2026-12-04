@@ -67,10 +67,6 @@ impl Spot {
     }
 }
 
-/// Centres the traffic lights in the page's 49 point top bar.
-#[cfg(target_os = "macos")]
-const TRAFFIC_LIGHTS: LogicalPosition<f64> = LogicalPosition { x: 14.0, y: 24.0 };
-
 /// Makes the main window, at `spot` or where the config puts it. The config describes the panel.
 pub fn install_main_window(app: &tauri::AppHandle, frames: Arc<Mutex<Option<Url>>>, mode: Mode, spot: Option<Spot>) -> tauri::Result<tauri::WebviewWindow> {
     let config = app.config().app.windows.iter().find(|window| window.label == "main").cloned().expect("main window");
@@ -84,7 +80,7 @@ pub fn install_main_window(app: &tauri::AppHandle, frames: Arc<Mutex<Option<Url>
         builder = builder.decorations(true).closable(true).always_on_top(false).visible_on_all_workspaces(false).skip_taskbar(false);
         #[cfg(target_os = "macos")]
         {
-            builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true).traffic_light_position(TRAFFIC_LIGHTS);
+            builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
         }
     }
     if let Some(Spot { position, size }) = spot {
