@@ -4612,17 +4612,22 @@ impl Machine {
         if tab == caller {
             return Err("enqueue hands a message to a Captain; your own session is the one reading this".into());
         }
-        let (running, model, account, cwd, resumes, effort) = self.tab(&tab, |t| {
-            let effort = t.effort.clone().filter(|_| t.ended_session.is_some() && t.account.provider == Provider::Claude);
-            (t.live() || t.starting, t.model.clone(), t.account.clone(), t.cwd.clone(), t.claude_session.is_some() || t.ended_session.is_some(), effort)
+        let (running, model, account, cwd, resumes, ended, effort) = self.tab(&tab, |t| {
+            (t.live() || t.starting, t.model.clone(), t.account.clone(), t.cwd.clone(), t.claude_session.is_some(), t.ended_session.clone(), t.effort.clone())
         })?;
         if !running {
             let tastes = self.tastes();
             let limits = self.limits_from(&tastes, caller, &project);
             // A Captain with no conversation starts a fresh one on the project's defaults, which the
             // limits see. One with a conversation resumes it on neither, and one whose session ended
-            // at the effort it ran at.
-            let (default_model, effort) = if resumes { (None, effort) } else { self.session_defaults(&tastes, &account, &cwd) };
+            // at the effort it ran at, which claude is told again and an Antigravity conversation keeps.
+            let (default_model, effort) = match (ended, account.provider) {
+                (Some(_), Provider::Claude) => (None, effort),
+                (Some(ended), Provider::Antigravity) => (None, crate::antigravity::kept_effort(&self.accounts.home(&account), &ended)),
+                (Some(_), _) => (None, None),
+                (None, _) if resumes => (None, None),
+                (None, _) => self.session_defaults(&tastes, &account, &cwd),
+            };
             limits.admit(&account, model.or(default_model).as_deref(), effort.as_deref(), &self.claude_models())?;
             let working = self.delegates.working_in(&project);
             if working >= limits.parallel as usize {
@@ -11429,6 +11434,35 @@ pub(crate) mod tests {
         assert_eq!(send("r-2"), Ok(json!({ "outcome": "iniciado", "tab": captain })));
         let args = started(&claude, &captain);
         assert!(args.windows(4).any(|flags| flags == ["--resume", "s1", "--effort", "high"]), "{args:?}");
+        let _ = std::fs::remove_dir_all(dir);
+
+        // An Antigravity session started at low, and `/effort high` was typed in it.
+        let (m, dir, pinned) = antigravity_machine("ended-max-effort-antigravity");
+        let path = dir.join("app").display().to_string();
+        let allow = |max: taste::Effort| m.set_local_taste(&TasteScope::Captains, TastePatch { default_effort: Some(taste::Effort::Low), max_effort: Some(max), ..TastePatch::default() }).unwrap();
+        allow(taste::Effort::Medium);
+        let captain = m.open_orchestrator(&path).unwrap();
+        m.start_claude(&captain, 80, 24).unwrap();
+        assert!(started(&pinned, &captain).windows(2).any(|flags| flags == ["--effort", "low"]));
+        let transcript = keep_transcript(&dir.join("config/accounts/google"), "s1");
+        for effort in ["low", "high"] {
+            append(&transcript, &[json!({ "type": "agent-session", "sessionId": "s1", "agentSession": "acp-1", "owner": "s1", "model": "gemini-3.8-flash", "effort": effort })]);
+        }
+        let caller = m.open_tab(Some(path.clone()), false).unwrap();
+        let send = |request: &str| m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request }) });
+        for (refused, sent) in [("r-1", "r-2"), ("r-3", "r-4")] {
+            for status in [AgentStatus::Working, AgentStatus::Done] {
+                m.record_event(hook(&captain, status));
+            }
+            kill_session(&m, &captain);
+            allow(taste::Effort::Medium);
+            assert_eq!(send(refused), Err("effort high is above medium, the most this project allows. Ask for medium or less, or raise Max effort in Settings › Way of working".into()));
+            assert!(!m.view(&captain).unwrap().running, "a refused message starts nothing");
+            allow(taste::Effort::High);
+            assert_eq!(send(sent), Ok(json!({ "outcome": "iniciado", "tab": captain })));
+            let args = started(&pinned, &captain);
+            assert!(resumes(&args) && !args.iter().any(|arg| arg == "--effort"), "it goes on at the effort it keeps: {args:?}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
