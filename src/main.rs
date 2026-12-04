@@ -804,6 +804,8 @@ fn main() {
             app.manage(account::Account::start(app.handle(), app.path().app_config_dir()?, machine.clone(), exe.display().to_string()));
             app.manage(std::sync::Arc::new(dictation::Dictation::new(app.handle().clone())));
             fn_key::watch(app.handle());
+            #[cfg(target_os = "macos")]
+            watch_app_hide(app.handle());
             add_tray_or_go_without(app)?;
             let handle = app.handle().clone();
             machine.listen(move |message| match message {
@@ -934,6 +936,24 @@ fn raise_open_panels(app: &AppHandle) {
         };
         std::mem::forget(observer);
     });
+}
+
+/// Ends the dictation of a normal window when the whole app is hidden, as Cmd-H does. AppKit then
+/// takes the window out of sight without `hide_main`, and fn reaches only the active app.
+#[cfg(target_os = "macos")]
+fn watch_app_hide(app: &AppHandle) {
+    use objc2_app_kit::NSApplicationDidHideNotification;
+    use objc2_foundation::{NSNotification, NSNotificationCenter};
+    let app = app.clone();
+    let hidden = block2::RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
+        if !floats(&app) {
+            app.state::<Arc<dictation::Dictation>>().end();
+        }
+    });
+    let observer = unsafe {
+        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(Some(NSApplicationDidHideNotification), None, None, &hidden)
+    };
+    std::mem::forget(observer);
 }
 
 /// Follows a new main window into and out of full screen. The observers are set once and serve
