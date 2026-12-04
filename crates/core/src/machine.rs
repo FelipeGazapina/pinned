@@ -2997,15 +2997,18 @@ impl Machine {
             self.seed_first_run(&account, &cwd);
         }
         let cmd = self.launch.command(program, &account, tab, &cwd, bypass, args, &env, &plugin_dirs, mcp.as_ref(), own_settings.as_ref());
-        if let Err(error) = self.spawn_with(tab, cmd, pty::size(cols, rows), (mcp, own_settings)) {
+        if let Err(error) = self.spawn_with(tab, cmd, pty::size(cols, rows), (mcp, own_settings), &asked) {
             // The next start asks for the same again: with its arguments gone it would open a new
             // conversation in place of this one.
             let _ = self.tab(tab, |t| {
                 (t.starting, t.waking, t.launch, t.asleep) = (false, false, asked, slept);
                 // A conversation that ended waits for the person again, and not for the next launch.
                 if resumed.is_some() && t.claude_session == resumed {
-                    t.launch.clear();
                     t.ended_session = t.claude_session.take();
+                }
+                // Left in `launch`, it would come back even when the person asks for a new one.
+                if t.ended_session.as_ref().is_some_and(|ended| t.launch.contains(ended)) {
+                    t.launch.clear();
                 }
             });
             self.save_sessions();
@@ -3315,11 +3318,12 @@ impl Machine {
 
     #[cfg(test)]
     fn spawn(&self, tab: &str, cmd: CommandBuilder, size: PtySize) -> Result<(), String> {
-        self.spawn_with(tab, cmd, size, (None, None))
+        self.spawn_with(tab, cmd, size, (None, None), &[])
     }
 
     /// `spawn`, keeping the session's own MCP config and settings `own` until the session ends.
-    fn spawn_with(&self, tab: &str, cmd: CommandBuilder, size: PtySize, own: (Option<mcp::SessionFiles>, Option<mcp::SessionSettings>)) -> Result<(), String> {
+    /// `asked` is what the start was asked with, which names the conversation it resumes.
+    fn spawn_with(&self, tab: &str, cmd: CommandBuilder, size: PtySize, own: (Option<mcp::SessionFiles>, Option<mcp::SessionSettings>), asked: &[String]) -> Result<(), String> {
         let (old, screen) = self.tab(tab, |t| (t.session.take(), t.screen.clone()))?;
         let session = {
             let mut screen = screen.lock().unwrap();
@@ -3351,8 +3355,9 @@ impl Machine {
             (t.turn_pending, t.typed_at) = (None, None);
             t.shells_left = false;
             t.draft = Draft::default();
-            // The session this one replaces may have ended by itself while this one was on its way.
-            let ended = t.ended_session.take();
+            // The session this one replaces may have ended by itself while this one was on its way. Its
+            // conversation goes on only when this one resumes it.
+            let ended = t.ended_session.take().filter(|ended| asked.contains(ended));
             let moved = ended.is_some();
             t.claude_session = t.claude_session.take().or(ended);
             moved
@@ -11612,27 +11617,65 @@ pub(crate) mod tests {
         }
     }
 
-    /// A start reads the global orchestrator's settings between its last look at the tab and its
-    /// process, which is where the test holds the restart.
+    /// Runs `start` in `tab`, whose session on s1 sends a late hook when `late_hook` and is killed while
+    /// `start` is on its way. A start reads the global orchestrator's settings between its last look at
+    /// the tab and its process, which is where it is held.
+    #[cfg(unix)]
+    fn start_as_the_session_ends(m: &Arc<Machine>, tab: &str, late_hook: bool, start: fn(&Machine, &str) -> Result<String, String>) -> Result<String, String> {
+        let pid = m.tab(tab, |t| t.session.as_ref().and_then(pty::Session::pid)).unwrap().unwrap() as i32;
+        let held = m.global.lock().unwrap();
+        let (machine, id) = (m.clone(), tab.to_owned());
+        let starting = std::thread::spawn(move || start(&machine, &id));
+        wait_for("the start to take the tab", || m.tab(tab, |t| t.starting).unwrap());
+        if late_hook {
+            m.record_event(hook(tab, AgentStatus::Working));
+        }
+        // SAFETY: the pid is the fake agent's, which this test started and has not reaped.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        wait_for("the old session to end", || m.tab(tab, |t| t.session.is_none()).unwrap());
+        assert_eq!(m.tab(tab, |t| t.ended_session.clone()).unwrap().as_deref(), Some("s1"));
+        drop(held);
+        starting.join().unwrap()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_session_that_ends_while_a_new_conversation_is_on_its_way_does_not_give_it_the_old_one() {
+        let (m, dir, claude, tab) = killed_mid_turn("ended-in-fresh-start", true);
+        m.start_claude(&tab, 80, 24).unwrap();
+        started(&claude, &tab);
+
+        start_as_the_session_ends(&m, &tab, true, |m, tab| m.relaunch(tab, 80, 24)).unwrap();
+        assert!(!resumes(&started(&claude, &tab)));
+        assert_eq!(m.tab(&tab, |t| (t.claude_session.clone(), t.ended_session.clone())).unwrap(), (None, None));
+        assert_eq!(sessions::load(&dir.join("config/sessions.json")), vec![]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_session_that_ends_while_its_restart_fails_leaves_the_conversation_until_a_new_one_is_asked_for() {
+        let (m, dir, claude, tab) = killed_mid_turn("ended-in-failed-restart", true);
+        m.start_claude(&tab, 80, 24).unwrap();
+        started(&claude, &tab);
+
+        std::fs::remove_file(&claude).unwrap();
+        assert!(start_as_the_session_ends(&m, &tab, false, |m, tab| m.restart_claude(tab, 80, 24)).is_err(), "claude is gone");
+        assert_eq!(m.tab(&tab, |t| (t.claude_session.clone(), t.ended_session.clone(), t.launch.clone())).unwrap(), (None, Some("s1".into()), vec![]));
+        typed_claude(&dir);
+        m.relaunch(&tab, 80, 24).unwrap();
+        assert!(!resumes(&started(&claude, &tab)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     #[cfg(unix)]
     fn a_session_that_ends_while_its_restart_is_on_its_way_leaves_the_conversation_on_the_tab() {
         let (m, dir, claude, tab) = killed_mid_turn("ended-in-restart", true);
         m.start_claude(&tab, 80, 24).unwrap();
         started(&claude, &tab);
-        let pid = m.tab(&tab, |t| t.session.as_ref().and_then(pty::Session::pid)).unwrap().unwrap() as i32;
 
-        let held = m.global.lock().unwrap();
-        let (machine, restarted) = (m.clone(), tab.clone());
-        let restart = std::thread::spawn(move || machine.restart_claude(&restarted, 80, 24));
-        wait_for("the restart to take the tab", || m.tab(&tab, |t| t.starting).unwrap());
-        // SAFETY: the pid is the fake agent's, which this test started and has not reaped.
-        unsafe { libc::kill(pid, libc::SIGKILL) };
-        wait_for("the old session to end", || m.tab(&tab, |t| t.session.is_none()).unwrap());
-        assert_eq!(m.tab(&tab, |t| t.ended_session.clone()).unwrap().as_deref(), Some("s1"));
-        drop(held);
-
-        restart.join().unwrap().unwrap();
+        start_as_the_session_ends(&m, &tab, false, |m, tab| m.restart_claude(tab, 80, 24)).unwrap();
         assert!(resumes(&started(&claude, &tab)));
         assert_eq!(m.tab(&tab, |t| (t.claude_session.clone(), t.ended_session.clone())).unwrap(), (Some("s1".into()), None));
         let saved: Vec<String> = sessions::load(&dir.join("config/sessions.json")).into_iter().map(|s| s.session).collect();
