@@ -487,3 +487,78 @@ test("#prompt-mirror stays aligned with #prompt across custom fonts, chips, rest
   assert.match(coarsePrompt.body, /font-size:\s*max\(16px,\s*var\(--prompt-size,\s*16px\)\)/);
   assert.match(coarseMirror.body, /font-size:\s*max\(16px,\s*var\(--prompt-size,\s*16px\)\)/);
 });
+
+test("desktop #prompt stays easy to click and never shows spurious scrollbars", async () => {
+  const vm = await import("node:vm");
+  const guiRules = cssRules(readFileSync(new URL("./gui.css", import.meta.url), "utf8"));
+  const composerRules = cssRules(readFileSync(new URL("./gui-composer.css", import.meta.url), "utf8"));
+  const composerJs = readFileSync(new URL("./gui-composer.js", import.meta.url), "utf8");
+
+  const baseBox = guiRules.find((r) => r.selector === "#composer .box" && !r.atRules.length);
+  assert.ok(baseBox && /\bcursor:\s*text\b/.test(baseBox.body), "#composer .box advertises text cursor on empty space");
+
+  const basePrompt = guiRules.find((r) => r.selector === "#prompt" && !r.atRules.length);
+  assert.ok(basePrompt, "base #prompt rule exists");
+  assert.match(basePrompt.body, /\boverflow-x:\s*hidden\b/);
+  assert.match(basePrompt.body, /\boverflow-y:\s*hidden\b/);
+
+  const overflowPrompt = guiRules.find((r) => r.selector.includes('#prompt[data-overflow="true"]'));
+  assert.ok(overflowPrompt, "overflow-y auto is gated on data-overflow and expanded state");
+  assert.match(overflowPrompt.selector, /:not\(\[data-resting="true"\],\s*\[data-slim="true"\]\)/);
+  assert.match(overflowPrompt.body, /\boverflow-y:\s*auto\b/);
+
+  const desktop = (r) => r.atRules.some((a) => a.includes("min-width: 769px"));
+  const deskPrompt = composerRules.find((r) => desktop(r) && r.selector === "#composer #prompt" && /\bmin-height:/.test(r.body));
+  assert.ok(deskPrompt, "desktop #prompt sets an explicit min-height");
+  const minHeight = Number(deskPrompt.body.match(/\bmin-height:\s*(\d+)px/)?.[1] ?? 0);
+  assert.ok(minHeight >= 48, `desktop #prompt min-height (${minHeight}px) is large enough to click comfortably`);
+
+  const deskPadding = composerRules.find((r) => desktop(r) && r.selector === "#prompt-mirror" && /\bpadding:/.test(r.body));
+  const deskPromptPad = composerRules.find((r) => desktop(r) && r.selector === "#composer #prompt" && /\bpadding:/.test(r.body));
+  assert.ok(deskPadding && deskPromptPad && deskPadding.body === deskPromptPad.body, "desktop #prompt and #prompt-mirror share padding and line-height");
+
+  const slimPrompt = composerRules.find((r) => desktop(r) && r.selector === '#composer[data-slim="true"] #prompt');
+  const restingPrompt = composerRules.find((r) => !r.atRules.length && r.selector === '#composer[data-resting="true"] #prompt');
+  assert.match(slimPrompt?.body ?? "", /\bmin-height:\s*0\b/);
+  assert.match(restingPrompt?.body ?? "", /\bmin-height:\s*0\b/);
+
+  const start = composerJs.indexOf("const PROMPT_MAX_HEIGHT");
+  const end = composerJs.indexOf("\n\n", start);
+  const ctx = {
+    composer: { dataset: {} },
+    prompt: { dataset: {}, style: {}, scrollHeight: 58 },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(`${composerJs.slice(start, end)}\nglobalThis.fitPrompt = fitPrompt;`, ctx);
+
+  ctx.composer.dataset.resting = "true";
+  ctx.prompt.scrollHeight = 32;
+  ctx.fitPrompt();
+  assert.equal(ctx.prompt.style.height, undefined, "fitPrompt does not measure while resting");
+
+  ctx.composer.dataset.resting = "false";
+  ctx.composer.dataset.slim = "true";
+  ctx.prompt.scrollHeight = 46;
+  ctx.fitPrompt();
+  assert.equal(ctx.prompt.style.height, undefined, "fitPrompt does not measure while slim");
+
+  ctx.composer.dataset.slim = "false";
+  ctx.prompt.scrollHeight = 0;
+  ctx.fitPrompt();
+  assert.equal(ctx.prompt.style.height, "", "hidden prompt clears inline height instead of pinning 0px");
+
+  ctx.prompt.scrollHeight = 58;
+  ctx.fitPrompt();
+  assert.equal(ctx.prompt.style.height, "58px");
+  assert.equal(ctx.prompt.dataset.overflow, undefined);
+
+  ctx.prompt.scrollHeight = 300;
+  ctx.fitPrompt();
+  assert.equal(ctx.prompt.style.height, "208px");
+  assert.equal(ctx.prompt.dataset.overflow, "true");
+
+  ctx.prompt.scrollHeight = 58;
+  ctx.fitPrompt();
+  assert.equal(ctx.prompt.style.height, "58px");
+  assert.equal(ctx.prompt.dataset.overflow, undefined);
+});

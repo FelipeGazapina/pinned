@@ -251,9 +251,18 @@ function renderComposer(tab) {
   if (narrow(768) && !prompt.value) fitPrompt();
 }
 document.addEventListener("teams:changed", () => active && renderComposer(active));
+const PROMPT_MAX_HEIGHT = 208;
 function fitPrompt() {
+  if (composer.dataset.resting === "true" || composer.dataset.slim === "true") return;
+  delete prompt.dataset.overflow;
   prompt.style.height = "auto";
-  prompt.style.height = `${Math.min(prompt.scrollHeight, 208)}px`;
+  const scroll = prompt.scrollHeight;
+  if (!scroll) {
+    prompt.style.height = "";
+    return;
+  }
+  prompt.style.height = `${Math.min(scroll, PROMPT_MAX_HEIGHT)}px`;
+  if (scroll > PROMPT_MAX_HEIGHT) prompt.dataset.overflow = "true";
 }
 
 /** A turn a usage limit stopped continues by itself when it lifts, or now under another signed-in account. */
@@ -1126,11 +1135,23 @@ function rest() {
   if (composer.dataset.slim !== String(slim)) composer.dataset.slim = slim;
   if (composer.dataset.resting !== String(resting)) composer.dataset.resting = resting;
   hostControls();
-  if (changed && !slim && !resting && composer.dataset.chips === "true") {
+  if (changed && !slim && !resting) {
     fitPrompt();
-    renderMirror();
+    if (composer.dataset.chips === "true") renderMirror();
   }
 }
+const BOX_NON_PROMPT = "button, a, input, select, textarea, label, [role='button'], #composer-menu, #tag-popover, #context-card, #attachments, #prompt-blocks";
+const composerBox = composer.querySelector(".box");
+composerBox.addEventListener("mousedown", (e) => {
+  if (e.button !== 0 || e.target === prompt || e.target.closest(BOX_NON_PROMPT)) return;
+  e.preventDefault();
+  prompt.focus();
+});
+composerBox.addEventListener("click", (e) => {
+  if (e.target === prompt || e.target.closest(BOX_NON_PROMPT)) return;
+  if (window.getSelection?.()?.toString()) return;
+  if (document.activeElement !== prompt) prompt.focus();
+});
 let pressTimer;
 const releasePress = (ms) => {
   clearTimeout(pressTimer);
@@ -2033,17 +2054,21 @@ document.getElementById("more-button").onclick = (e) => {
   }
   openMenu(e.currentTarget, entries, "more");
 };
+let lastBoxWidth = 0;
 new ResizeObserver(([entry]) => {
   const width = entry.contentRect.width;
   composer.dataset.compact = width < 620;
   composer.dataset.narrow = width < 640;
   if (active) renderControls(active);
   rest();
-  if (composer.dataset.chips === "true" && composer.dataset.resting !== "true" && composer.dataset.slim !== "true") {
-    fitPrompt();
-    renderMirror();
+  if (width !== lastBoxWidth) {
+    lastBoxWidth = width;
+    if (composer.dataset.resting !== "true" && composer.dataset.slim !== "true") {
+      fitPrompt();
+      if (composer.dataset.chips === "true") renderMirror();
+    }
   }
-}).observe(composer.querySelector(".box"));
+}).observe(composerBox);
 
 const formatTokens = (n) => (n < 1000 ? `${Math.round(n)}` : n < 10_000 ? `${(n / 1000).toFixed(1).replace(/\.0$/, "")}k` : n < 999_500 ? `${Math.round(n / 1000)}k` : `${(n / 1e6).toFixed(1).replace(/\.0$/, "")}m`);
 const formatPercent = (p) => (p < 10 ? `${p.toFixed(1).replace(/\.0$/, "")}%` : `${Math.round(p)}%`);
