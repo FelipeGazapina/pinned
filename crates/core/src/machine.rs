@@ -8147,7 +8147,15 @@ impl Machine {
         }
         // A resume the agent refused, or of a conversation it kept no transcript of, would be refused at every start.
         let refused = code.is_some_and(|code| code != 0) && self.tab(tab, |t| t.status.is_none()) == Ok(true) && Self::resume_refused(&self.screen_text(tab));
-        let resumes = !refused && self.transcript_of(tab).is_ok_and(|file| file.is_some());
+        // Claude looks for a conversation among those of the folder it starts in, and one that moved into
+        // a worktree on its way is kept among the main checkout's.
+        let left_behind = |file: &Path| {
+            self.tab(tab, |t| (t.cwd.clone(), t.account.clone())).is_ok_and(|(cwd, account)| {
+                let checkout = history::project_of(&cwd);
+                account.provider == Provider::Claude && checkout != cwd && file.starts_with(sync::claude_dir(&self.accounts.home(&account), &checkout))
+            })
+        };
+        let resumes = !refused && self.transcript_of(tab).is_ok_and(|file| file.is_some_and(|file| !left_behind(&file)));
         let ended = self.tab(tab, |t| {
             let dropped = t.drop_tally();
             t.ended_session = t.claude_session.take().filter(|_| resumes && !t.cleared);
@@ -11312,6 +11320,30 @@ pub(crate) mod tests {
         let (args, resumed) = (started(&claude, &captain), [&as_it_ran[..], &["[Orchestrator] Where are we?"]].concat());
         assert!(args.windows(resumed.len()).any(|flags| flags == resumed), "a message to a Captain: {args:?}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_ended_conversation_that_moved_into_a_worktree_goes_on_only_where_claude_finds_it() {
+        for (name, in_worktree) in [("ended-moved", false), ("ended-in-worktree", true)] {
+            let (m, dir, claude, tab) = killed_mid_turn(name, false);
+            let (app, home) = (dir.join("app"), dir.join("config/accounts/work"));
+            let worktree = app.join(".claude/worktrees/eng-7");
+            std::fs::create_dir_all(&worktree).unwrap();
+            let kept = sync::claude_dir(&home, if in_worktree { &worktree } else { &app });
+            std::fs::create_dir_all(&kept).unwrap();
+            std::fs::write(kept.join("s1.jsonl"), "{}\n").unwrap();
+
+            m.start_claude(&tab, 80, 24).unwrap();
+            started(&claude, &tab);
+            m.record_event(AgentEvent { cwd: Some(worktree.display().to_string()), ..hook(&tab, AgentStatus::Working) });
+            assert_eq!(m.tab(&tab, |t| t.cwd.clone()).unwrap(), worktree);
+            kill_session(&m, &tab);
+            m.start_claude(&tab, 80, 24).unwrap();
+            let args = started(&claude, &tab);
+            assert_eq!(resumes(&args), in_worktree, "{name}: {args:?}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
