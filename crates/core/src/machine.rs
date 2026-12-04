@@ -119,9 +119,6 @@ const IDLE_NOTICE_GRACE: Duration = Duration::from_secs(10);
 const LOCAL_COMMANDS: [&str; 27] = [
     "effort", "model", "config", "status", "cost", "usage", "help", "context", "permissions", "hooks", "mcp", "doctor", "theme", "vim", "output-style", "privacy-settings", "terminal-setup", "agents", "plugin", "release-notes", "export", "add-dir", "ide", "todos", "fast", "rename", "reload-skills",
 ];
-/// Claude Code's built-in commands that change the session at its prompt and fire no hook that tells:
-/// `/clear`, under its three names, leaves the conversation, and `/plan` changes the permission mode.
-const SESSION_COMMANDS: [&str; 4] = ["clear", "reset", "new", "plan"];
 /// How long a compaction's mark holds when no end comes for it: the tab then reads as it did before.
 const COMPACT_WAIT: Duration = Duration::from_secs(600);
 const NO_PROJECT_WORK: &str = "the global orchestrator does no project work: hand it to the project's Capitão with send_to_captain";
@@ -868,7 +865,7 @@ struct Tab {
     ended_session: Option<String>,
     /// The last session here ended, and no other took its place.
     ended: bool,
-    /// The session was told to leave `claude_session`'s conversation, and no hook has named the next.
+    /// `/clear` left `claude_session`'s conversation, and no hook has named the next.
     cleared: bool,
     /// `claude_session`'s transcript as read so far, which starts over whenever the session changes.
     tally: Tally,
@@ -937,7 +934,7 @@ struct Tab {
     owes_reload: bool,
     /// Claude's permission mode from the latest hook that reported one. `plan` is read-only.
     permission_mode: Option<String>,
-    /// Shift+Tab or `/plan` changed the mode and no hook has reported the new one. A child stays read-only.
+    /// Shift+Tab changed the mode and no hook has reported the new one. A child stays read-only.
     permission_unknown: bool,
     /// The tab is a read-only worker: claude runs in `READ_ONLY_MODE` with every tool that writes or
     /// runs refused. While it stays in that mode, its children are read-only too.
@@ -1195,19 +1192,6 @@ impl Tab {
             (self.turn_pending, self.typed_at) = (Some(now), local.then_some(now));
         }
         self.stopped = None;
-    }
-
-    /// Notes what `command`, submitted as one of `SESSION_COMMANDS`, changes. True when it left the
-    /// permission mode unknown.
-    fn note_session_command(&mut self, command: Option<&str>) -> bool {
-        match command {
-            Some("plan") if self.account.provider.spec().harness => return !std::mem::replace(&mut self.permission_unknown, true),
-            Some("clear") => self.cleared = true,
-            // A session of pinned's own knows /clear by that name alone.
-            Some("reset" | "new") if self.account.provider != Provider::Antigravity => self.cleared = true,
-            _ => {}
-        }
-        false
     }
 
     /// Types a local slash command. Unlike a prompt it leaves `turn_pending` alone: a local
@@ -3459,21 +3443,18 @@ impl Machine {
             if blocked {
                 clear_since = None;
             } else if since.elapsed() >= HELD_SETTLE {
-                let typed = machine.tab(&tab, |t| {
-                    let Some(s) = t.session.as_mut() else { return (false, false) };
-                    let mut held = std::mem::take(&mut t.held);
-                    held.retain(|text| s.write(&paste(text)).is_ok());
-                    if !held.is_empty() {
-                        (t.turn_pending, t.typed_at) = (Some(Instant::now()), None);
+                let wrote = machine.tab(&tab, |t| {
+                    let Some(s) = t.session.as_mut() else { return false };
+                    let mut wrote = false;
+                    for text in std::mem::take(&mut t.held) {
+                        if s.write(&paste(&text)).is_ok() {
+                            (t.turn_pending, t.typed_at) = (Some(Instant::now()), None);
+                            wrote = true;
+                        }
                     }
-                    (!held.is_empty(), held.iter().fold(false, |unknown, text| t.note_session_command(typed_command(text)) || unknown))
+                    wrote
                 });
-                let (wrote, mode_unknown) = typed.unwrap_or_default();
-                if mode_unknown {
-                    machine.save_sessions();
-                    machine.emit_tabs();
-                }
-                if wrote {
+                if wrote == Ok(true) {
                     machine.arm_delegate_pass();
                 }
                 return;
@@ -3533,10 +3514,9 @@ impl Machine {
             if submitted {
                 t.note_submit(t.draft.sent_local);
             }
-            let command = t.draft.command.take();
-            let mut mode_unknown = t.note_session_command(command);
-            if t.account.provider.spec().harness && !t.permission_unknown && data.windows(3).any(|window| window == b"\x1b[Z") {
-                (t.permission_unknown, mode_unknown) = (true, true);
+            let mode_unknown = t.account.provider.spec().harness && !t.permission_unknown && data.windows(3).any(|window| window == b"\x1b[Z");
+            if mode_unknown {
+                t.permission_unknown = true;
             }
             match t.session.as_mut() {
                 // A session that woke takes the terminal a moment later: typed now, the pty would
@@ -5570,7 +5550,7 @@ impl Machine {
         // Read under the screen lock alone: held across the write, a paste larger than the pty's
         // free input would block it, and the reader thread would wait on the lock for good.
         let blocker = self.blocker(tab);
-        let (wrote, mode_unknown) = self.tab(tab, |t| match t.session.as_mut() {
+        let wrote = self.tab(tab, |t| match t.session.as_mut() {
             Some(s) if s.raw() => {
                 if let Some(blocker) = blocker {
                     return Err(NotTyped::Blocked(blocker));
@@ -5579,34 +5559,28 @@ impl Machine {
                 if !t.keys.is_empty() {
                     s.write(&std::mem::take(&mut t.keys)).map_err(failed)?;
                 }
-                let held = std::mem::take(&mut t.held);
-                for held in &held {
-                    s.write(&paste(held)).map_err(failed)?;
+                for held in std::mem::take(&mut t.held) {
+                    s.write(&paste(&held)).map_err(failed)?;
                     (t.turn_pending, t.typed_at) = (Some(Instant::now()), None);
                 }
                 s.write(&paste(text)).map_err(failed)?;
-                let mode_unknown = held.iter().map(String::as_str).chain([text]).fold(false, |unknown, text| t.note_session_command(typed_command(text)) || unknown);
                 // The user's local command from the app starts no turn, as one typed in the terminal.
-                let local = user && is_local(typed_command(text)) && !t.prompt_pending();
+                let local = user && local_command(text) && !t.prompt_pending();
                 let now = Instant::now();
                 (t.turn_pending, t.typed_at) = (Some(now), local.then_some(now));
-                Ok((true, mode_unknown))
+                Ok(true)
             }
             Some(_) => {
                 t.held.push(text.to_owned());
-                Ok((false, false))
+                Ok(false)
             }
             // A start under way has given it no process yet.
             None if t.starting => {
                 t.held.push(text.to_owned());
-                Ok((false, false))
+                Ok(false)
             }
             None => Err(NotTyped::Failed(format!("tab {tab} has no running session"))),
         }).map_err(NotTyped::Failed)??;
-        if mode_unknown {
-            self.save_sessions();
-            self.emit_tabs();
-        }
         if wrote {
             self.arm_delegate_pass();
         }
@@ -5851,6 +5825,10 @@ impl Machine {
                 }
                 Message::Compacting { tab, compacting } => {
                     machine.record_compacting(&tab, compacting);
+                    Ok(String::new())
+                }
+                Message::Cleared { tab } => {
+                    let _ = machine.tab(&tab, |t| t.cleared = true);
                     Ok(String::new())
                 }
                 Message::Usage { usage, account } => {
@@ -8063,7 +8041,7 @@ impl Machine {
             t.status = Some(event.status);
             t.owes_turn &= event.status == AgentStatus::NeedsInput;
             // The turn that starts may end the shells an earlier one left, and its end says which still run.
-            // Its conversation goes on, whatever the session was told before.
+            // Its conversation goes on, as one does that `/resume` brought back after `/clear`.
             if event.status == AgentStatus::Working {
                 (t.shells_left, t.cleared) = (false, false);
             }
@@ -8631,12 +8609,10 @@ struct Draft {
     chars: usize,
     /// Up or down put an earlier prompt in the line. Its length is unknown, so backspace cannot empty it.
     recalled: bool,
-    /// How far the line's first word matches a built-in command.
+    /// How far the line's first word matches `LOCAL_COMMANDS`.
     head: Head,
     /// The line the last Enter submitted was one of `LOCAL_COMMANDS`.
     sent_local: bool,
-    /// The last of `SESSION_COMMANDS` an Enter submitted, until the tab notes it.
-    command: Option<&'static str>,
     /// A local command's panel, such as `/model`'s picker, may be open: its Enters, with only arrow
     /// keys between, start no turn either. A printable key, Backspace, Ctrl-C and Ctrl-U end it.
     panel: bool,
@@ -8660,7 +8636,7 @@ impl Draft {
     }
 
     fn clear(&mut self) {
-        *self = Draft { sent_local: self.sent_local, command: self.command, panel: self.panel, ..Draft::default() };
+        *self = Draft { sent_local: self.sent_local, panel: self.panel, ..Draft::default() };
     }
 
     /// A key that edits the line in a way the head cannot follow, which an empty line has nothing to lose to.
@@ -8671,8 +8647,7 @@ impl Draft {
     }
 }
 
-/// The line's first word, followed key by key against `LOCAL_COMMANDS` and `SESSION_COMMANDS` without
-/// keeping the text.
+/// The line's first word, followed key by key against `LOCAL_COMMANDS` without keeping the text.
 #[derive(Clone, Copy, Debug, Default)]
 enum Head {
     /// Nothing yet.
@@ -8680,8 +8655,8 @@ enum Head {
     Blank,
     /// A slash and `len` characters, with which the commands set in `could_be` begin.
     Command { could_be: u32, len: usize },
-    /// `command` and a space, which the line holds while it keeps `chars` characters.
-    Whole { command: &'static str, chars: usize },
+    /// A local command and a space, which the line holds while it keeps `chars` characters.
+    Local { chars: usize },
     /// Anything else, or a line edited in a way the keys cannot follow.
     Other,
 }
@@ -8690,13 +8665,13 @@ impl Head {
     /// The head once `byte` is added and the line has `chars` characters.
     fn push(self, byte: u8, chars: usize) -> Head {
         match (self, byte) {
-            (Head::Blank, b'/') => Head::Command { could_be: u32::MAX, len: 0 },
-            (Head::Command { .. }, b' ') => self.command().map_or(Head::Other, |command| Head::Whole { command, chars }),
-            (Head::Command { could_be, len }, _) => {
-                let could_be = built_ins(could_be).filter(|(_, command)| command.as_bytes().get(len) == Some(&byte)).fold(0, |bits, (i, _)| bits | 1 << i);
+            (Head::Blank, b'/') => Head::Command { could_be: (1 << LOCAL_COMMANDS.len()) - 1, len: 0 },
+            (Head::Command { could_be, len }, b' ') if whole_command(could_be, len) => Head::Local { chars },
+            (Head::Command { could_be, len }, _) if byte != b' ' => {
+                let could_be = LOCAL_COMMANDS.iter().enumerate().filter(|(i, command)| could_be & 1 << i != 0 && command.as_bytes().get(len) == Some(&byte)).fold(0, |bits, (i, _)| bits | 1 << i);
                 if could_be == 0 { Head::Other } else { Head::Command { could_be, len: len + 1 } }
             }
-            (Head::Whole { .. }, _) => self,
+            (Head::Local { .. }, _) => self,
             _ => Head::Other,
         }
     }
@@ -8706,34 +8681,28 @@ impl Head {
         match self {
             _ if chars == 0 => Head::Blank,
             Head::Blank => Head::Blank,
-            Head::Whole { chars: kept, .. } if chars >= kept => self,
+            Head::Local { chars: kept } if chars >= kept => self,
             _ => Head::Other,
         }
     }
 
-    /// The built-in command the line's first word is.
-    fn command(self) -> Option<&'static str> {
+    fn local(self) -> bool {
         match self {
-            Head::Command { could_be, len } => built_ins(could_be).map(|(_, command)| command).find(|command| command.len() == len),
-            Head::Whole { command, .. } => Some(command),
-            Head::Blank | Head::Other => None,
+            Head::Command { could_be, len } => whole_command(could_be, len),
+            Head::Local { .. } => true,
+            Head::Blank | Head::Other => false,
         }
     }
 }
 
-/// Those of `LOCAL_COMMANDS` and `SESSION_COMMANDS` whose bit is set in `could_be`.
-fn built_ins(could_be: u32) -> impl Iterator<Item = (usize, &'static str)> {
-    LOCAL_COMMANDS.into_iter().chain(SESSION_COMMANDS).enumerate().filter(move |(i, _)| could_be & 1 << i != 0)
+/// One of the commands set in `could_be` is `len` characters long.
+fn whole_command(could_be: u32, len: usize) -> bool {
+    LOCAL_COMMANDS.iter().enumerate().any(|(i, command)| could_be & 1 << i != 0 && command.len() == len)
 }
 
-/// The built-in command `text` submits: its first word, after a slash.
-fn typed_command(text: &str) -> Option<&'static str> {
-    text.bytes().enumerate().fold(Head::Blank, |head, (i, byte)| head.push(byte, i + 1)).command()
-}
-
-/// `command` is one of `LOCAL_COMMANDS`.
-fn is_local(command: Option<&str>) -> bool {
-    command.is_some_and(|command| LOCAL_COMMANDS.contains(&command))
+/// `text`'s first word is a slash and one of `LOCAL_COMMANDS`.
+fn local_command(text: &str) -> bool {
+    text.bytes().enumerate().fold(Head::Blank, |head, (i, byte)| head.push(byte, i + 1)).local()
 }
 
 /// Follows the terminal's input line. Printable text adds a character, including newlines inside
@@ -8763,9 +8732,7 @@ fn note_draft(draft: &mut Draft, data: &[u8]) -> bool {
             b'\r' => {
                 if !draft.empty() {
                     submitted = true;
-                    let command = draft.head.command().filter(|_| !draft.recalled);
-                    draft.sent_local = is_local(command) || draft.panel;
-                    draft.command = command.filter(|command| SESSION_COMMANDS.contains(command)).or(draft.command);
+                    draft.sent_local = (!draft.recalled && draft.head.local()) || draft.panel;
                     draft.panel = draft.sent_local;
                 }
                 draft.clear();
@@ -11110,7 +11077,7 @@ pub(crate) mod tests {
         let (app, config) = (dir.join("app"), dir.join("config"));
         std::fs::create_dir_all(&app).unwrap();
         let claude = typed_claude(&dir);
-        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(config.clone()), None, |_| {});
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), sock: dir.join("pinned.sock"), ..launch() }, Some(config.clone()), None, |_| {});
         m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
         if said {
             keep_transcript(&config.join("accounts/work"), "s1");
@@ -11422,74 +11389,31 @@ pub(crate) mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn an_ended_conversation_the_person_cleared_stays_gone_and_one_put_in_plan_mode_names_no_old_mode() {
-        // The session runs the conversation s1 in auto mode, `act` is done to it, and it is killed: what the next start adds.
-        let next_start = |name: &str, act: &dyn Fn(&Machine, &str)| {
-            let (m, dir, claude, tab) = killed_mid_turn(&format!("ended-command-{name}"), true);
+    fn an_ended_conversation_that_clear_left_stays_gone_and_the_one_after_it_goes_on() {
+        type Hooks = fn(&str) -> Vec<Message>;
+        let cases: [(&str, Hooks, Option<&str>); 6] = [
+            ("/clear", |tab| vec![Message::Cleared { tab: tab.into() }], None),
+            ("a queued prompt ran before /clear", |tab| vec![Message::Agent(hook(tab, AgentStatus::Working)), Message::Cleared { tab: tab.into() }], None),
+            ("a late notice of the conversation it left", |tab| vec![Message::Cleared { tab: tab.into() }, Message::Agent(hook(tab, AgentStatus::NeedsInput))], None),
+            ("a turn after /clear", |tab| vec![Message::Cleared { tab: tab.into() }, Message::Agent(AgentEvent { session: Some("s2".into()), ..hook(tab, AgentStatus::Working) })], Some("s2")),
+            ("/resume brought it back", |tab| vec![Message::Cleared { tab: tab.into() }, Message::Agent(hook(tab, AgentStatus::Working))], Some("s1")),
+            ("a compaction", |tab| [true, false].map(|compacting| Message::Compacting { tab: tab.into(), compacting }).into(), Some("s1")),
+        ];
+        for (i, (what, hooks, goes_on)) in cases.into_iter().enumerate() {
+            let (m, dir, claude, tab) = killed_mid_turn(&format!("clear-{i}"), true);
+            m.listen(|_| Err("not the machine's".into())).unwrap();
+            keep_transcript(&dir.join("config/accounts/work"), "s2");
             m.start_claude(&tab, 80, 24).unwrap();
             started(&claude, &tab);
-            wait_for("claude to take the terminal", || m.tab(&tab, |t| t.session.as_ref().is_some_and(pty::Session::raw)).unwrap());
-            for status in [AgentStatus::Working, AgentStatus::Done] {
-                m.record_event(AgentEvent { permission_mode: Some("auto".into()), ..hook(&tab, status) });
+            for message in [Message::Agent(hook(&tab, AgentStatus::Done))].into_iter().chain(hooks(&tab)) {
+                assert_eq!(ask(&dir.join("pinned.sock"), &serde_json::to_string(&message).unwrap()), Ok(String::new()), "{what}");
             }
-            act(&m, &tab);
             kill_session(&m, &tab);
             m.start_claude(&tab, 80, 24).unwrap();
-            let args = started(&claude, &tab)[4..].to_vec();
+            let next: Vec<String> = goes_on.into_iter().flat_map(|session| ["--resume".to_owned(), session.to_owned()]).collect();
+            assert_eq!(started(&claude, &tab)[4..], next, "{what}");
             let _ = std::fs::remove_dir_all(dir);
-            args
-        };
-        let compose = |m: &Machine, tab: &str, text: &str| assert_eq!(m.call(Call::Prompt { tab: tab.into(), text: text.into() }), Ok(json!(null)));
-        let new_conversation: [&str; 0] = [];
-        for command in ["clear", "reset", "new"] {
-            let typed = next_start(command, &|m: &Machine, tab: &str| m.write_input(tab, format!("/{command}\r").as_bytes()).unwrap());
-            assert_eq!(typed, new_conversation, "/{command} in the terminal");
         }
-        assert_eq!(next_start("composer", &|m: &Machine, tab: &str| compose(m, tab, "/clear")), new_conversation, "/clear from the composer");
-        let late_notice = next_start("late-notice", &|m: &Machine, tab: &str| {
-            compose(m, tab, "/clear");
-            m.record_event(hook(tab, AgentStatus::NeedsInput));
-        });
-        assert_eq!(late_notice, new_conversation, "a notice of the old conversation came after /clear");
-        let went_on = next_start("next", &|m: &Machine, tab: &str| {
-            compose(m, tab, "/clear");
-            keep_transcript(&m.accounts.home(&m.accounts.get("work").unwrap()), "s2");
-            m.record_event(AgentEvent { session: Some("s2".into()), ..hook(tab, AgentStatus::Done) });
-        });
-        assert_eq!(went_on, ["--resume", "s2", "--permission-mode", "auto"], "the conversation after /clear");
-        assert_eq!(next_start("compact", &|m: &Machine, tab: &str| compose(m, tab, "/compact")), ["--resume", "s1", "--permission-mode", "auto"], "/compact keeps the conversation");
-
-        let planned = |m: &Machine, tab: &str| assert!(m.view(tab).unwrap().read_only, "an unknown mode reads as read-only");
-        let typed = next_start("plan", &|m: &Machine, tab: &str| {
-            m.write_input(tab, b"/plan\r").unwrap();
-            planned(m, tab);
-        });
-        assert_eq!(typed, ["--resume", "s1"], "/plan in the terminal");
-        let composed = next_start("plan-composer", &|m: &Machine, tab: &str| {
-            compose(m, tab, "/plan");
-            planned(m, tab);
-        });
-        assert_eq!(composed, ["--resume", "s1"], "/plan from the composer");
-        let reported = next_start("plan-reported", &|m: &Machine, tab: &str| {
-            compose(m, tab, "/plan");
-            m.record_event(AgentEvent { permission_mode: Some("plan".into()), ..hook(tab, AgentStatus::Done) });
-        });
-        assert_eq!(reported, ["--resume", "s1", "--permission-mode", "plan"], "a hook reported the mode");
-
-        let (m, dir, pinned) = antigravity_machine("ended-command-antigravity");
-        keep_transcript(&dir.join("config/accounts/google"), "s1");
-        for (line, goes_on) in [("/clear\r", false), ("/reset\r", true)] {
-            let tab = m.open_tab(Some(dir.join("app").display().to_string()), false).unwrap();
-            m.start_claude(&tab, 80, 24).unwrap();
-            started(&pinned, &tab);
-            m.record_event(hook(&tab, AgentStatus::Done));
-            m.write_input(&tab, line.as_bytes()).unwrap();
-            kill_session(&m, &tab);
-            m.start_claude(&tab, 80, 24).unwrap();
-            let args = started(&pinned, &tab);
-            assert_eq!(resumes(&args), goes_on, "{line:?} in an Antigravity session, which knows no /reset: {args:?}");
-        }
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The machine asks the hub for its tastes between the two looks a start takes at its tab, which is
@@ -14568,7 +14492,6 @@ exec sleep 30
             assert!(note_draft(&mut draft, keys), "{keys:?} is a submit");
             assert_eq!(draft.sent_local, local, "{keys:?}");
         }
-        let local_command = |text: &str| is_local(typed_command(text));
         assert!(local_command("/model opus") && !local_command(" /effort"));
         assert!(!local_command("/models") && !local_command("/effort\nand more") && !local_command("Run /effort"));
     }

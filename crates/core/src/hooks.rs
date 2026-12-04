@@ -20,6 +20,8 @@ pub const STATUSLINE_SUBCOMMAND: &str = "statusline";
 pub const GUARD_SUBCOMMAND: &str = "guard";
 /// Claude Code's compaction hooks, each with the `hook` arg it runs and whether it marks the session compacting.
 const COMPACTION: [(&str, &str, bool); 2] = [("PreCompact", "compacting", true), ("PostCompact", "compacted", false)];
+/// The `hook` arg of the SessionStart hook Claude Code runs once `/clear` left the conversation.
+const CLEARED: &str = "cleared";
 /// The global orchestrator's own settings file, beside the one every other session loads.
 pub const GLOBAL_SETTINGS: &str = "claude-settings-global.json";
 /// A worker tab's own settings file, beside the shared one: its Bash calls go to the worker guard first.
@@ -92,6 +94,7 @@ pub(crate) fn settings_for(exe: &Path, team_box: bool) -> serde_json::Value {
     for (hook_event, arg, _) in COMPACTION {
         hooks.insert(hook_event.into(), serde_json::json!([{ "hooks": [hook_command(exe, arg)] }]));
     }
+    hooks.insert("SessionStart".into(), serde_json::json!([{ "matcher": "clear", "hooks": [hook_command(exe, CLEARED)] }]));
     if team_box {
         hooks.insert("PreToolUse".into(), serde_json::json!([{ "hooks": [subcommand(exe, &[crate::preauth::team_hook::SUBCOMMAND])] }]));
     }
@@ -176,11 +179,17 @@ pub fn compaction_of(arg: Option<&str>) -> Option<bool> {
 /// forward it to the tab that owns this session, and print what Claude Code should add to a
 /// prompt. Never fails loudly, so it can't disturb the agent.
 pub fn forward(arg: Option<&str>) {
-    if let Some(compacting) = compaction_of(arg) {
+    let compaction = compaction_of(arg);
+    if compaction.is_some() || arg == Some(CLEARED) {
         // The mark needs nothing from the payload, but Claude Code writes it to stdin, so it is read.
+        // Nothing is printed: Claude Code adds what a SessionStart hook prints to the conversation.
         let _ = hook_payload();
         if let (Ok(sock), Ok(tab)) = (std::env::var(SOCK_ENV), std::env::var(TAB_ENV)) {
-            tell(&sock, &Message::Compacting { tab, compacting });
+            let message = match compaction {
+                Some(compacting) => Message::Compacting { tab, compacting },
+                None => Message::Cleared { tab },
+            };
+            tell(&sock, &message);
         }
         return;
     }
@@ -874,6 +883,11 @@ mod tests {
             settings["hooks"]["PostCompact"],
             serde_json::json!([{ "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' hook compacted" }] }]),
             "a compaction that ran clears its tab's mark"
+        );
+        assert_eq!(
+            settings["hooks"]["SessionStart"],
+            serde_json::json!([{ "matcher": "clear", "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' hook cleared" }] }]),
+            "/clear alone, and neither a start, a resume nor a compaction"
         );
         assert_eq!(
             settings["statusLine"],
