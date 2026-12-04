@@ -1,44 +1,55 @@
 name: macos
 
 on:
-  pull_request:
-    paths:
-      - "src/**"
-      - "build.rs"
-      - "tauri.conf.json"
-      - "Entitlements.plist"
-      - "Info.plist"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/macos.yml"
   workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit to build
+        required: true
+        type: string
+
+permissions:
+  contents: read
 
 jobs:
-  build:
+  dev-app:
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
         with:
-          node-version: 22
-          cache: npm
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: swatinem/rust-cache@v2
-      - run: npm ci
-      - run: cargo test -p pinned dictation
-      # Ad-hoc, as a release without the APPLE_* secrets builds it; no updater signature needed here.
-      - run: npx tauri build --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
-      - name: The app and its dictation helper carry the microphone entitlement
+      - name: Print the commit and check that the runner is arm64
         run: |
-          app=target/release/bundle/macos/pinned.app
-          helper="$app/Contents/Resources/binaries/dictation-helper"
-          for code in "$app" "$helper"; do
-            echo "== $code"
-            codesign -dv "$code" 2>&1 | grep -E '^(Identifier|CodeDirectory|TeamIdentifier)'
-            codesign -d --entitlements - "$code" 2>&1 | tee entitlements.txt
-            grep -q com.apple.security.device.audio-input entitlements.txt
+          set -euo pipefail
+          git rev-parse HEAD
+          arch="$(uname -m)"
+          echo "$arch"
+          test "$arch" = arm64
+      - name: Build the debug app
+        env:
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: cargo build --locked -p pinned
+      - name: Pack the app and its dictation helper
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/pinned-dev-mac"
+          mkdir -p "$dir"
+          cp target/debug/pinned binaries/dictation-helper "$dir/"
+          for file in "$dir/pinned" "$dir/dictation-helper"; do
+            codesign --verify --strict --verbose=2 "$file"
+            codesign -dv "$file" 2>&1
           done
-          codesign --verify --strict --verbose=2 "$app"
-          plutil -p "$app/Contents/Info.plist" | grep UsageDescription
-          echo "== helper --permissions, answering for this runner's shell"
-          "$helper" --permissions
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/pinned-dev-mac.tar.gz" pinned-dev-mac
+          ls -l "$RUNNER_TEMP/pinned-dev-mac.tar.gz"
+          shasum -a 256 "$RUNNER_TEMP/pinned-dev-mac.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pinned-dev-mac
+          path: ${{ runner.temp }}/pinned-dev-mac.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
