@@ -40,6 +40,12 @@ impl Tap {
     }
 }
 
+/// Whether a tap of fn reaches the page. With the window in sight it does. Out of sight, it still
+/// does while a dictation runs, so a tap can stop one that a minimised window left going.
+fn reaches_the_page(visible: bool, dictating: bool) -> bool {
+    visible || dictating
+}
+
 #[cfg(target_os = "macos")]
 pub fn watch(app: &AppHandle) {
     use block2::RcBlock;
@@ -61,8 +67,12 @@ pub fn watch(app: &AppHandle) {
         };
         let (next, tapped) = tap.get().feed(key);
         tap.set(next);
-        if tapped && app.get_window("main").is_some_and(|main| main.is_visible().unwrap_or(false)) {
-            let _ = app.emit(EVENT_TOGGLE, ());
+        if tapped {
+            let visible = app.get_window("main").is_some_and(|main| main.is_visible().unwrap_or(false));
+            let dictating = app.state::<std::sync::Arc<crate::dictation::Dictation>>().running();
+            if reaches_the_page(visible, dictating) {
+                let _ = app.emit(EVENT_TOGGLE, ());
+            }
         }
         event.as_ptr()
     });
@@ -134,5 +144,13 @@ mod tests {
     fn a_spoiled_press_does_not_spoil_the_next_tap() {
         let keys = [flags(true, false, 1.0), Key::Down, flags(false, false, 1.2), flags(true, false, 2.0), flags(false, false, 2.1)];
         assert_eq!(run(&keys), [false, false, false, false, true]);
+    }
+
+    #[test]
+    fn a_tap_reaches_a_window_out_of_sight_only_to_stop_a_dictation() {
+        assert!(reaches_the_page(true, true));
+        assert!(reaches_the_page(true, false));
+        assert!(reaches_the_page(false, true));
+        assert!(!reaches_the_page(false, false));
     }
 }
