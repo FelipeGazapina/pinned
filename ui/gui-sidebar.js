@@ -417,7 +417,8 @@ async function askFavicon(tab, key) {
   const url = await callOn(tab.machine, { cmd: "favicon", tab: tab.view.id }).catch(() => was);
   favicons.set(key, { url, at: Date.now() });
   if (url === was || !guiOn()) return;
-  renderSidebar();
+  if (typeof scheduleGuiDraw === "function") scheduleGuiDraw({ sidebar: true });
+  else renderSidebar();
   if (active && !crumbEl.querySelector("input.rename")) crumbEl.innerHTML = crumbHtml(active, subagentShown());
 }
 /** T3 Code's project icon: the project's favicon, or else a monogram of its name. */
@@ -504,10 +505,9 @@ async function openGlobalChat() {
   }
 }
 
-function renderSidebar() {
+function renderSidebar({ repaintThread = true } = {}) {
   if (document.activeElement?.matches("#thread-list input.rename") || rowDrag?.started) return;
-  const perf = globalThis.pinnedPerf;
-  const t0 = perf ? performance.now() : 0;
+  const endRender = globalThis.pinnedPerf?.startRender("renderSidebar");
   try {
     snoozeLimitStops();
     for (const tab of tabs) if (!firstSeen.has(tab.key)) firstSeen.set(tab.key, nowS());
@@ -523,9 +523,9 @@ function renderSidebar() {
     drawSidebarToggle();
     tickDurations();
     scheduleWake();
-    modelChanged();
+    modelChanged({ repaintThread });
   } finally {
-    if (perf) perf.recordRender("renderSidebar", performance.now() - t0);
+    endRender?.();
   }
 }
 

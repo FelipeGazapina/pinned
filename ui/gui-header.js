@@ -103,8 +103,7 @@ let fittingHead = false;
 function fitHead() {
   if (fittingHead || narrow(768) || !chatHeadEl.offsetWidth) return;
   fittingHead = true;
-  const perf = globalThis.pinnedPerf;
-  const t0 = perf ? performance.now() : 0;
+  const endRender = globalThis.pinnedPerf?.startRender("fitHead");
   try {
     chatHeadEl.removeAttribute("data-cut");
     const need = Math.min(crumbNeed(), CRUMB_ROOM);
@@ -123,7 +122,7 @@ function fitHead() {
     chatHeadEl.toggleAttribute("data-cut", overrun());
   } finally {
     fittingHead = false;
-    if (perf) perf.recordRender("fitHead", performance.now() - t0);
+    endRender?.();
   }
 }
 new ResizeObserver(fitHead).observe(chatHeadEl);

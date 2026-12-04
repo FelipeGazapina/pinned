@@ -392,8 +392,14 @@ async function pullSettings() {
 }
 
 async function toggleSettings() {
-  if (settingsOpen()) return active ? activate(active) : delete document.body.dataset.page;
+  if (settingsOpen()) {
+    if (active) activate(active);
+    else delete document.body.dataset.page;
+    if (typeof readFollowedThreads === "function") readFollowedThreads();
+    return;
+  }
   document.body.dataset.page = "settings";
+  if (typeof publishThreadWatch === "function") publishThreadWatch();
   picker.hidden = true;
   renderSettingsNav();
   try {

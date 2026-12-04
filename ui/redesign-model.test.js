@@ -611,6 +611,20 @@ test("workersKey changes when a worker's ask is answered, and modelChanged repai
   assert.notEqual(seen[1], seen[2]);
 });
 
+test("modelChanged with repaintThread false updates drawnWorkers without nesting renderThread", () => {
+  const w = captainWorld();
+  const p = page({ tabs: Object.values(w), active: w.captain });
+  readMenus(p);
+  const seen = [];
+  p.context.seen = seen;
+  p.run("onModelChange(() => seen.push(1))");
+  p.run("modelChanged({ repaintThread: false })");
+  assert.equal(p.calls.thread, 0);
+  assert.equal(seen.length, 1);
+  p.run("modelChanged()");
+  assert.equal(p.calls.thread, 0, "drawnWorkers already matches, so a follow-up modelChanged does not repaint");
+});
+
 test("a worker's new step patches its row instead of repainting the Captain, and one change reads the workers once", () => {
   const w = captainWorld();
   const p = page({ tabs: Object.values(w), active: w.captain });

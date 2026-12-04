@@ -369,15 +369,15 @@ function onModelChange(fn) {
   return () => modelListeners.delete(fn);
 }
 let drawnWorkers = "";
-function modelChanged() {
+function modelChanged({ repaintThread = true } = {}) {
   workersShared = active ? { tab: active, rows: workersOf(active) } : null;
   try {
     const key = active ? workersKey(active) : "";
     const shown = active && guiOn() && !terminalOnly(active) && !threadOf(active).unsupported;
     if (key !== drawnWorkers) {
       drawnWorkers = key;
-      if (shown) renderThread();
-    } else if (shown) patchWorkerSteps(active, workersShared.rows);
+      if (shown && repaintThread) renderThread();
+    } else if (shown && repaintThread) patchWorkerSteps(active, workersShared.rows);
     if (!reviewsAt && tabs.length) fetchReviews();
     for (const fn of modelListeners) fn();
   } finally {

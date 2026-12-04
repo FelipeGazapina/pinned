@@ -278,7 +278,10 @@ impl Observability {
             }
         } else {
             let (title, body, labels) = observability::render_issue(&incident, &decision, ctx, Some(&hub_label))?;
-            let issue = github.create_issue(&title, &body, &labels).await.map_err(|e| format!("GitHub observability issue failed: {}", e.public()))?;
+            let issue = github.create_issue(&title, &body, &labels).await.map_err(|e| {
+                eprintln!("pinned-server: observability create_issue for {sig} failed: {e}");
+                format!("GitHub observability issue failed: {}", e.public())
+            })?;
             self.record_issue_filed(account_id, now);
             eprintln!("pinned-server: observability filed GitHub issue #{} ({sig}, JEV {:.0}%)", issue.number, decision.probability * 100.0);
             TriageResult {

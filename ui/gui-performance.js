@@ -17,7 +17,10 @@ const perfTriage = new Map();
 /** Signature -> `{ count, sentAt }` for client-side deduplication before calling `report_observability`. */
 const perfSigState = new Map();
 const PERF_TRIAGE_COOLDOWN_MS = 15 * 60 * 1000;
+const PERF_TRIAGE_ERROR_BACKOFF_MS = 5 * 60 * 1000;
 let perfTriageUnsupported = false;
+let perfTriageBackoffUntil = 0;
+let perfTriageInFlight = false;
 
 const perfIncidentKey = (inc) => `${inc.at}:${inc.kind}:${inc.label}:${inc.ms}`;
 const perfIncidentSig = (inc) => `${inc.kind}|${inc.workspace}|${inc.page}|${String(inc.label ?? "").split(" (")[0]}`.toLowerCase();
@@ -81,25 +84,31 @@ async function perfClassifyIncident(inc, { manual = false } = {}) {
   const key = perfIncidentKey(inc);
   const sig = perfIncidentSig(inc);
   const now = Date.now();
+  if (!manual && (perfTriageInFlight || now < perfTriageBackoffUntil)) return null;
   const seen = perfSigState.get(sig) ?? { count: 0, sentAt: 0 };
   if (!manual && now - seen.sentAt < PERF_TRIAGE_COOLDOWN_MS) return null;
   seen.sentAt = now;
   perfSigState.set(sig, seen);
 
   perfTriage.set(key, { state: "pending" });
+  if (!manual) perfTriageInFlight = true;
   if (manual) paintPerformance();
   try {
     const snap = globalThis.pinnedPerf?.snapshot?.() ?? perfUi.snap;
     const result = await hub.hub({ cmd: "report_observability", incident: perfIncidentPayload(inc, snap) });
+    perfTriageBackoffUntil = 0;
     perfTriage.set(key, { state: "done", result });
     if (typeof page !== "undefined" && page === "performance" && typeof settingsOpen === "function" && settingsOpen()) paintPerformance();
     return result;
   } catch (error) {
     const msg = String(error?.message ?? error);
     if (/unknown variant|can't answer/i.test(msg)) perfTriageUnsupported = true;
+    else if (!manual) perfTriageBackoffUntil = Date.now() + PERF_TRIAGE_ERROR_BACKOFF_MS;
     perfTriage.set(key, { state: "error", error: msg });
     if (manual) paintPerformance();
     return null;
+  } finally {
+    if (!manual) perfTriageInFlight = false;
   }
 }
 
@@ -109,7 +118,6 @@ function perfShouldAutoTriage(inc) {
   entry.count += 1;
   perfSigState.set(sig, entry);
   if (inc.severity === "critical") return true;
-  if (["navigation", "render-storm", "ipc-sync"].includes(inc.kind)) return true;
   return entry.count >= 2;
 }
 

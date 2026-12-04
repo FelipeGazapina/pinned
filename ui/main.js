@@ -42,6 +42,7 @@ let hub = null;
 const hubUp = () => hub?.online === true;
 
 const tabs = [];
+globalThis.tabs = tabs;
 let active = null;
 
 const keyOf = (machine, id) => `${machine}:${id}`;
@@ -877,9 +878,15 @@ function show(tab) {
     t.el.hidden = t !== tab;
     t.button.classList.toggle("active", t === tab);
   }
-  refit(tab);
-  wakeSession(tab);
-  render();
+  if (guiOn() && document.body.dataset.drawer !== "open") {
+    render();
+    refit(tab);
+    wakeSession(tab);
+  } else {
+    refit(tab);
+    wakeSession(tab);
+    render();
+  }
   // On a phone the prompt's focus raises the keyboard over the thread just picked.
   if (!pickerOpen() && !settingsOpen() && !(guiOn() && touchComposer())) focusInput();
   markSeen(tab);
@@ -935,8 +942,7 @@ function refit(tab) {
 }
 
 function render() {
-  const perf = globalThis.pinnedPerf;
-  const t0 = perf ? performance.now() : 0;
+  const endRender = globalThis.pinnedPerf?.startRender("render");
   try {
     for (const tab of tabs) {
       const remote = tab.machine !== LOCAL;
@@ -972,7 +978,7 @@ function render() {
         ? `limit, continues ${new Date(active.view.resume_at * 1000).toLocaleTimeString(APP_LOCALE, { hour: "2-digit", minute: "2-digit" })}`
         : STATUS_TEXT[statusOf(active)];
   } finally {
-    if (perf) perf.recordRender("render", performance.now() - t0);
+    endRender?.();
   }
 }
 

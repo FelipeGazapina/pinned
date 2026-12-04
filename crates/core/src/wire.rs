@@ -931,6 +931,7 @@ impl Call {
                 | Call::SaveSkill { .. }
                 | Call::Branches { .. }
                 | Call::Checkout { .. }
+                | Call::ListProjects
                 | Call::ListAccounts
                 | Call::AddAccount { .. }
                 | Call::SetAccountKey { .. }
@@ -2937,6 +2938,11 @@ mod tests {
         assert_eq!(older.background, None);
         let reported = MachineView { background: Some(true), ..older };
         assert_eq!(serde_json::to_value(&reported).unwrap()["background"], json!(true));
+    }
+
+    #[test]
+    fn list_projects_runs_off_the_sync_queue() {
+        assert!(Call::ListProjects.may_wait());
     }
 
     #[test]

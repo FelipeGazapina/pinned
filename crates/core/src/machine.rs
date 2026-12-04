@@ -3565,7 +3565,13 @@ impl Machine {
 
     pub fn list_projects(&self) -> Vec<ProjectView> {
         let paths: Vec<PathBuf> = projects::recent(&self.projects.lock().unwrap()).into_iter().map(|p| p.path.clone()).collect();
-        paths.iter().map(|path| self.project_view(path)).collect()
+        if paths.len() <= 1 {
+            return paths.iter().map(|path| self.project_view(path)).collect();
+        }
+        std::thread::scope(|scope| {
+            let views: Vec<_> = paths.iter().map(|path| scope.spawn(move || self.project_view(path))).collect();
+            views.into_iter().map(|h| h.join().unwrap()).collect()
+        })
     }
 
     fn project_view(&self, path: &Path) -> ProjectView {
@@ -10614,6 +10620,25 @@ pub(crate) mod tests {
         let other = m.open_tab(None, false).unwrap();
         assert_eq!(m.call(Call::Workspace { tab: other }).unwrap()["scratch"], false);
         assert_eq!(m.list_projects().iter().map(|p| p.path.clone()).collect::<Vec<_>>(), [project.display().to_string()], "the scratch folder joined the projects");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn list_projects_reads_multiple_projects_in_recent_order() {
+        let dir = temp("list-projects-multi");
+        let (a, b, c) = (dir.join("alpha"), dir.join("beta"), dir.join("gamma"));
+        for (p, slug) in [(&a, "o/alpha"), (&b, "o/beta"), (&c, "o/gamma")] {
+            std::fs::create_dir_all(p).unwrap();
+            assert!(process::command("git").arg("-C").arg(p).args(["init", "-q"]).status().unwrap().success());
+            assert!(process::command("git").arg("-C").arg(p).args(["remote", "add", "origin", &format!("https://github.com/{slug}.git")]).status().unwrap().success());
+        }
+        let m = Machine::new(launch(), Some(dir.clone()), Some(a.clone()), |_| {});
+        m.open_project(b.clone());
+        m.open_project(c.clone());
+        let listed = m.list_projects();
+        assert_eq!(listed.len(), 3);
+        let repos: std::collections::HashSet<_> = listed.iter().filter_map(|p| p.repo.as_deref()).collect();
+        assert_eq!(repos, std::collections::HashSet::from(["github.com/o/alpha", "github.com/o/beta", "github.com/o/gamma"]));
         let _ = std::fs::remove_dir_all(dir);
     }
 

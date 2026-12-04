@@ -191,8 +191,10 @@ function createPerfMonitor(env = globalThis) {
 
   let renders = new Map();
   let renderWindow = [];
+  let renderStack = [];
   let rpcs = new Map();
   let inFlight = new Map();
+  let inFlightByTarget = new Map();
   let inFlightTotal = 0;
   let inFlightPeak = 0;
   let navs = new Map();
@@ -268,9 +270,9 @@ function createPerfMonitor(env = globalThis) {
     }, delay);
   }
 
-  function recordIncident({ severity, kind, label, ms, ctx = readContext(), meta = null }) {
+  function recordIncident({ severity, kind, label, ms, ctx = readContext(), meta = null, cooldownKey = null }) {
     const now = perfClock();
-    const cdKey = `${kind}:${label}`;
+    const cdKey = cooldownKey ?? `${kind}:${label}`;
     const last = cooldowns.get(cdKey) ?? -Infinity;
     if (now - last < COOLDOWN_MS && severity !== "critical") return null;
     cooldowns.set(cdKey, now);
@@ -419,29 +421,49 @@ function createPerfMonitor(env = globalThis) {
         ms: winMs,
         ctx,
         meta: { count: renderWindow.length, top },
+        cooldownKey: "render-storm",
       });
     }
     dirty = true;
   }
 
+  function startRender(name) {
+    const frame = { start: perfClock(), childMs: 0 };
+    renderStack.push(frame);
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      const total = Math.max(0, perfClock() - frame.start);
+      const idx = renderStack.lastIndexOf(frame);
+      if (idx >= 0) renderStack.splice(idx, 1);
+      const parent = renderStack[renderStack.length - 1];
+      if (parent) parent.childMs += total;
+      recordRender(name, Math.max(0, total - frame.childMs));
+    };
+  }
+
   function measureRender(name, fn) {
-    const start = perfClock();
+    const end = startRender(name);
     try {
       return fn();
     } finally {
-      recordRender(name, perfClock() - start);
+      end();
     }
   }
 
-  function startRpc(transport, op) {
+  function startRpc(transport, op, dedupKey = null) {
     const key = `${transport}:${op}`;
+    const targetKey = dedupKey != null ? `${key}:${dedupKey}` : key;
     const start = perfClock();
     const ctx = readContext();
     const activeCount = (inFlight.get(key) ?? 0) + 1;
     inFlight.set(key, activeCount);
+    const activeTargetCount = (inFlightByTarget.get(targetKey) ?? 0) + 1;
+    inFlightByTarget.set(targetKey, activeTargetCount);
     inFlightTotal++;
     if (inFlightTotal > inFlightPeak) inFlightPeak = inFlightTotal;
-    const duplicate = activeCount > 1;
+    const duplicate = activeTargetCount > 1;
     if (activeNav) activeNav.rpcBurst++;
 
     let entry = rpcs.get(key);
@@ -464,6 +486,9 @@ function createPerfMonitor(env = globalThis) {
       const next = (inFlight.get(key) ?? 1) - 1;
       if (next <= 0) inFlight.delete(key);
       else inFlight.set(key, next);
+      const nextTarget = (inFlightByTarget.get(targetKey) ?? 1) - 1;
+      if (nextTarget <= 0) inFlightByTarget.delete(targetKey);
+      else inFlightByTarget.set(targetKey, nextTarget);
       inFlightTotal = Math.max(0, inFlightTotal - 1);
 
       entry.count++;
@@ -851,6 +876,7 @@ function createPerfMonitor(env = globalThis) {
     wsStats = { frames: 0, bytes: 0, maxBytes: 0, totalMs: 0, maxMs: 0, slow: 0, byType: new Map() };
     renders.clear();
     renderWindow = [];
+    renderStack = [];
     rpcs.clear();
     navs.clear();
     trail = [];
@@ -938,6 +964,7 @@ function createPerfMonitor(env = globalThis) {
     recordInteraction,
     recordStall,
     recordRender,
+    startRender,
     measureRender,
     startRpc,
     recordWsFrame,
