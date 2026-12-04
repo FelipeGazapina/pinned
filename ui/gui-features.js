@@ -24,10 +24,13 @@ async function featuresSettingsHtml() {
   const [awake, background, alwaysOnTop] = await Promise.all([invoke("get_keep_awake"), invoke("get_background"), invoke("get_always_on_top")]);
   const row = (key, title, about, control, extra = "") => `<div class="side-setting" data-setting="${key}"><div><label for="feature-${key}">${title}</label><p class="meta">${about}</p>${extra}</div>${control}</div>`;
   const toggle = (key, on, title, about, extra = "") => row(key, title, about, `<label class="switch"><input type="checkbox" id="feature-${key}" aria-label="${title}"${on ? " checked" : ""}><span></span></label>`, extra);
+  // A Linux desktop may have no tray, so this window is the only other place to quit.
+  const quit = dictationPlatform() === "linux" ? row("quit", "Quit pinned", "Closing the window leaves pinned and its sessions running. Quitting ends the sessions and keeps them saved for the next launch.", `<button class="secondary" id="feature-quit">Quit</button>`, `<p class="error" id="quit-error"></p>`) : "";
   return `<section id="features-settings"><h2 class="looks-title">Optional features</h2>
     ${toggle("keepAwake", awake, `Keep this ${COMPUTER} awake`, `While this is on, the ${COMPUTER} and its display don't go to sleep, so sessions keep working when you step away. It turns off when you switch it off or quit pinned.`, `<p class="error" id="awake-error"></p>`)}
     ${toggle("alwaysOnTop", alwaysOnTop.on, "Always on top", `When off, pinned is a normal window. When on, it floats above other apps, even in their full-screen spaces. Switching opens the window again, and files attached but not yet sent and open browser pages are lost.`, `<p class="error" id="always-on-top-error"></p>`)}
-    ${machineBackgroundHtml(LOCAL, { background })}</section>`;
+    ${machineBackgroundHtml(LOCAL, { background })}
+    ${quit}</section>`;
 }
 function bindFeaturesSettings() {
   const awake = document.getElementById("feature-keepAwake");
@@ -39,6 +42,16 @@ function bindFeaturesSettings() {
       } catch (err) {
         awake.checked = !awake.checked;
         document.getElementById("awake-error").textContent = err;
+      }
+    };
+  }
+  const quitButton = document.getElementById("feature-quit");
+  if (quitButton) {
+    quitButton.onclick = async () => {
+      try {
+        await invoke("quit_app");
+      } catch (err) {
+        document.getElementById("quit-error").textContent = err;
       }
     };
   }

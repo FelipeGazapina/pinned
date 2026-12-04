@@ -6,19 +6,25 @@ import vm from "node:vm";
 const read = (name) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
 const gui = read("gui.js");
 const launch = gui.slice(gui.indexOf("// The window opens at the terminal's size"), gui.indexOf('document.body.dataset.panel = "closed"'));
+const dictation = read("gui-dictation.js");
+const platformStart = dictation.indexOf("function dictationPlatform()");
+const platform = dictation.slice(platformStart, dictation.indexOf("\n}\n", platformStart) + 3);
 
 /** gui-features.js runs in the page, and then gui.js sizes the window: the window is asked through invoke, and an older choice waits in localStorage. */
-function loadFeatures({ inApp = true, windowKind = "app", stored = null, appChoice = { on: false, chosen: false }, fail = {}, fit = async () => {} } = {}) {
+function loadFeatures({ inApp = true, windowKind = "app", stored = null, appChoice = { on: false, chosen: false }, fail = {}, fit = async () => {}, os = "mac" } = {}) {
   const calls = [];
   const saved = {};
   const warnings = [];
   const box = { checked: true, onchange: null };
   const errorLine = { textContent: "" };
+  const quitButton = { onclick: null };
+  const quitError = { textContent: "" };
   const context = {
     window: windowKind ? { __PINNED_WINDOW: windowKind } : {},
     TAURI: inApp ? { window: {} } : null,
     COMPUTER: "Mac",
-    IS_MAC: true,
+    IS_MAC: os === "mac",
+    navigator: { platform: { mac: "MacIntel", windows: "Win32", linux: "Linux x86_64" }[os] },
     LOCAL: "local",
     machineBackgroundHtml: () => "",
     guiOn: () => true,
@@ -35,13 +41,14 @@ function loadFeatures({ inApp = true, windowKind = "app", stored = null, appChoi
     },
     console: { warn: (...args) => warnings.push(args) },
     document: {
-      getElementById: (id) => ({ "feature-alwaysOnTop": box, "always-on-top-error": errorLine })[id] ?? null,
+      getElementById: (id) => ({ "feature-alwaysOnTop": box, "always-on-top-error": errorLine, "feature-quit": quitButton, "quit-error": quitError })[id] ?? null,
     },
   };
   vm.createContext(context);
   vm.runInContext(read("gui-features.js"), context);
+  vm.runInContext(platform, context);
   vm.runInContext(launch, context);
-  return { context, calls, saved, box, errorLine, warnings };
+  return { context, calls, saved, box, errorLine, warnings, quitButton, quitError };
 }
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -154,4 +161,37 @@ test("a refused save puts the switch back and says why under it", async () => {
   await box.onchange();
   assert.equal(box.checked, true);
   assert.equal(errorLine.textContent, "the window could not be replaced");
+});
+
+test("Optional features offers Quit in the app on Linux, and on no other platform", async () => {
+  const { context } = loadFeatures({ os: "linux" });
+  const html = await context.featuresSettingsHtml();
+  assert.ok(html.includes('<label for="feature-quit">Quit pinned</label>'));
+  assert.ok(html.includes("Closing the window leaves pinned and its sessions running. Quitting ends the sessions and keeps them saved for the next launch."));
+  assert.ok(html.includes('<button class="secondary" id="feature-quit">Quit</button>'));
+  assert.ok(html.includes('<p class="error" id="quit-error"></p>'));
+  for (const os of ["mac", "windows"]) {
+    const { context: other } = loadFeatures({ os });
+    assert.equal((await other.featuresSettingsHtml()).includes("feature-quit"), false);
+  }
+  const { context: web } = loadFeatures({ inApp: false, windowKind: null, os: "linux" });
+  assert.equal(await web.featuresSettingsHtml(), "");
+});
+
+test("Quit calls quit_app once and shows no error when the app quits", async () => {
+  const { context, calls, quitButton, quitError } = loadFeatures({ os: "linux" });
+  await settle();
+  calls.length = 0;
+  context.bindFeaturesSettings();
+  await quitButton.onclick();
+  assert.deepEqual(plain(calls), [["quit_app"]]);
+  assert.equal(quitError.textContent, "");
+});
+
+test("a Quit the app refuses says why under its button", async () => {
+  const { context, quitButton, quitError } = loadFeatures({ os: "linux", fail: { quit_app: "the sessions could not be saved" } });
+  await settle();
+  context.bindFeaturesSettings();
+  await quitButton.onclick();
+  assert.equal(quitError.textContent, "the sessions could not be saved");
 });

@@ -370,6 +370,12 @@ fn close_window(app: AppHandle) {
     close_main(&app);
 }
 
+/// Settings › General's Quit, for a Linux desktop that may have no tray to quit from.
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    quit(&app);
+}
+
 /// Ends the sessions, keeping them saved for the next launch, and the app.
 fn quit(app: &AppHandle) {
     app.state::<Arc<Machine>>().quit();
@@ -680,6 +686,7 @@ fn main() {
             focus_panel,
             close_tab,
             close_window,
+            quit_app,
             get_always_on_top,
             set_always_on_top,
             awake::get_keep_awake,
