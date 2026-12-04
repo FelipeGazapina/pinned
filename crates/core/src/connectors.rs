@@ -23668,4 +23668,5 @@ mod tests {
 
     mod change_tests;
     mod multi_trigger_tests;
+    mod post_in_channel_tests;
 }

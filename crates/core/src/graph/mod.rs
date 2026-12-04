@@ -956,6 +956,42 @@ mod tests {
     }
 
     #[test]
+    fn a_post_in_a_channel_needs_no_thread_and_no_issue_from_any_trigger() {
+        let step = node("post", "Post", NodeKind::PostInChannel { channel: "engg-chat".into(), text: "hi".into() });
+        let by = By::Anyone;
+        let scope = LinearScope::default;
+        let watches = [
+            Watch::LinearLabel { label: "bug".into() },
+            Watch::SlackMention { channel: "support".into() },
+            Watch::SlackMessage { channel: "support".into(), apps: false },
+            Watch::Called,
+            Watch::Manual,
+            Watch::LinearStatus { from: String::new(), to: "Done".into(), scope: scope(), by: by.clone() },
+            Watch::LinearAssigned { to: crate::connectors::Assignee::Anyone, scope: scope(), by },
+            Watch::Schedule { schedule: crate::schedule::Schedule::Cron { expr: "0 9 * * *".into() }, tz: "UTC".into() },
+            Watch::Observability { source: ObservabilitySource::Posthog { project: String::new() } },
+            Watch::GithubIssue { repo: "acme/app".into(), label: String::new() },
+            Watch::GithubPr { repo: "acme/app".into(), on: crate::github::PrEvent::ChecksFailed, base: String::new(), label: String::new(), drafts: false, forks: false },
+        ];
+        for watch in watches {
+            let trigger = node("trigger", "Start", NodeKind::Trigger { watch: watch.clone() });
+            let graph = Graph { nodes: vec![trigger, step.clone()], edges: vec![edge("trigger", "out", "post")] };
+            assert_eq!(graph.validate(&|_| false, &BTreeSet::new()), Ok(()), "{watch:?}");
+        }
+    }
+
+    #[test]
+    fn a_post_in_a_channel_reads_and_writes_its_two_fields() {
+        let json = serde_json::json!({ "type": "post-in-channel", "channel": "#engg-chat", "text": "{{vars.slack_message}}" });
+        let kind = NodeKind::PostInChannel { channel: "#engg-chat".into(), text: "{{vars.slack_message}}".into() };
+        assert_eq!(serde_json::from_value::<NodeKind>(json.clone()).unwrap(), kind);
+        assert_eq!(serde_json::to_value(&kind).unwrap(), json);
+        let blank: NodeKind = serde_json::from_value(serde_json::json!({ "type": "post-in-channel" })).unwrap();
+        assert_eq!(blank, NodeKind::PostInChannel { channel: String::new(), text: String::new() });
+        assert_eq!(blank.ports(), vec![Port { id: PortId("out".into()), label: "out".into() }]);
+    }
+
+    #[test]
     fn a_github_issue_trigger_refuses_linear_and_slack_steps_and_accepts_classify_switch_session() {
         let trigger = node("trigger", "Start", NodeKind::Trigger { watch: Watch::GithubIssue { repo: "acme/app".into(), label: "bug".into() } });
         let ask = node("ask", "Ask", classify(None, &[("yes", "Yes"), ("no", "No")], Gate::Direct, Fallback::None));

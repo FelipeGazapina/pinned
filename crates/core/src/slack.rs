@@ -859,6 +859,36 @@ mod tests {
         DateTime::parse_from_rfc3339(rfc3339).unwrap().into()
     }
 
+    #[test]
+    fn outside_text_shows_letter_by_letter_and_is_escaped_once() {
+        let shown = |value: &str| {
+            let mut out = String::new();
+            push_plain(&mut out, value);
+            out
+        };
+        assert_eq!(shown("if a < b && <!channel>"), "if a &lt; b &amp;&amp; &lt;!channel&gt;");
+        assert_eq!(shown("if a &lt; b &amp;&amp; <!channel>"), "if a &lt; b &amp;&amp; &lt;!channel&gt;", "as Slack hands it over");
+        assert_eq!(shown("&amp;lt;!channel&amp;gt;"), "&amp;lt;!channel&amp;gt;", "escaped twice by its author, live in neither reading");
+    }
+
+    #[test]
+    fn a_value_completes_a_link_the_step_opened_and_no_mention() {
+        let filled = |before: &str, value: &str, after: &str| {
+            let mut out = before.to_owned();
+            push_plain(&mut out, value);
+            out.push_str(after);
+            out
+        };
+        assert_eq!(filled("<", "https://x.example/?a=1&b=2", "|open>"), "<https://x.example/?a=1&amp;b=2|open>");
+        assert_eq!(filled("<https://x.example/", "7", "|open>"), "<https://x.example/7|open>");
+        assert_eq!(filled("<", "https://evil.example|https://x.example", ">"), "<https://evil.example%7Chttps://x.example>");
+        assert_eq!(filled("<https://x.example|", "a|b>", ">"), "<https://x.example|a|b&gt;>");
+        assert_eq!(filled("<", "!channel", ">"), "&lt;!channel>");
+        assert_eq!(filled("<!", "channel", ">"), "&lt;!channel>");
+        assert_eq!(filled("<@", "U123", ">"), "&lt;@U123>");
+        assert_eq!(filled("<!subteam^S1> ", "U123", ""), "<!subteam^S1> U123");
+    }
+
     /// A channel as `conversations.history` and `conversations.replies` return it: an old thread
     /// with a fresh reply, a new thread that mentions the bot, the bot's own reply, and chatter.
     fn fixture() -> (Value, Value) {
