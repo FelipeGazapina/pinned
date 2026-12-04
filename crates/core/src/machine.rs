@@ -846,7 +846,8 @@ struct Tab {
     /// `permission_mode` is the mode the running session is in: a hook reported it, or the start
     /// asked for it. A bare resume starts in the default mode whatever was recorded before.
     mode_live: bool,
-    /// The permission mode the last start named.
+    /// The permission mode the last non-wake start named, kept across a wake from sleep only when
+    /// the wake names the same mode.
     started_mode: Option<String>,
     /// The effort the running session was started at, when its start named one. A resume starts
     /// at the default effort whatever the conversation ran at before.
@@ -2930,8 +2931,9 @@ impl Machine {
                 }
             }
             let named = |flag: &str| args.iter().position(|a| a == flag).and_then(|at| args.get(at + 1).cloned());
-            t.started_mode = named("--permission-mode");
-            t.mode_live = t.started_mode.is_some();
+            let mode = named("--permission-mode");
+            t.mode_live = mode.is_some();
+            t.started_mode = if slept { mode.filter(|mode| t.started_mode.as_ref() == Some(mode)) } else { mode };
             t.effort = named("--effort");
             let keeps_model = t.account.provider == Provider::Antigravity && args.iter().any(|a| a == "--resume");
             if let Some(model) = t.model.clone().filter(|_| !keeps_model && !args.iter().any(|a| a == "--model")) {
@@ -11349,6 +11351,33 @@ pub(crate) mod tests {
                 m.start_claude(&tab, 80, 24).unwrap();
                 assert_eq!(started(&claude, &tab)[4..], *next, "opened with {opened:?}, reported {reported}, Shift+Tab {shift_tab}, after the {end} end");
             }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_mode_switched_to_during_a_conversation_does_not_come_back_after_sleep_and_end() {
+        let (m, dir, claude, _tab) = killed_mid_turn("ended-modes-sleep", true);
+        let auto: &[&str] = &["--permission-mode", "auto"];
+        let cases: [(&[&str], &[&str]); 2] = [
+            (&[], &["--resume", "s1"]),
+            (auto, &["--resume", "s1", "--permission-mode", "auto"]),
+        ];
+        for (opened, next) in cases {
+            let tab = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), opened.iter().map(|arg| arg.to_string()).collect(), vec![], false, None);
+            m.start_claude(&tab, 80, 24).unwrap();
+            started(&claude, &tab);
+            m.record_event(AgentEvent { permission_mode: Some("auto".into()), ..hook(&tab, AgentStatus::Done) });
+            for wake in ["first", "second"] {
+                m.rest(&tab, true, SystemTime::now() + REST_AFTER);
+                assert!(m.tab(&tab, |t| t.asleep).unwrap(), "opened with {opened:?}, {wake} sleep");
+                m.wake(&tab, 80, 24).unwrap();
+                assert_eq!(started(&claude, &tab)[4..], ["--resume", "s1", "--permission-mode", "auto"], "opened with {opened:?}, {wake} wake");
+            }
+            kill_session(&m, &tab);
+            m.start_claude(&tab, 80, 24).unwrap();
+            assert_eq!(started(&claude, &tab)[4..], *next, "opened with {opened:?}, after sleep and end");
         }
         let _ = std::fs::remove_dir_all(dir);
     }
