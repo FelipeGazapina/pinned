@@ -73,9 +73,9 @@ fn project_folder(cwd: &Path) -> String {
     cwd.display().to_string().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
-/// The effort that `session`, kept in the account home `home`, resumes at when its start names none.
-pub fn kept_effort(home: &Path, session: &str) -> Option<String> {
-    Transcript::open(home, Path::new(""), session).chosen().1
+/// The model and the effort that `session`, kept in the account home `home`, resumes with when its start names none.
+pub fn kept_choice(home: &Path, session: &str) -> (Option<String>, Option<String>) {
+    Transcript::open(home, Path::new(""), session).chosen()
 }
 
 impl Transcript {
