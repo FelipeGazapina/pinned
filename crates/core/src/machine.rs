@@ -11593,7 +11593,7 @@ pub(crate) mod tests {
             ("a queued prompt ran before /clear", |tab| vec![Message::Agent(hook(tab, AgentStatus::Working)), Message::Cleared { tab: tab.into() }], None),
             ("a late notice of the conversation it left", |tab| vec![Message::Cleared { tab: tab.into() }, Message::Agent(hook(tab, AgentStatus::NeedsInput))], None),
             ("a turn after /clear", |tab| vec![Message::Cleared { tab: tab.into() }, Message::Agent(AgentEvent { session: Some("s2".into()), ..hook(tab, AgentStatus::Working) })], Some("s2")),
-            ("/resume brought it back", |tab| vec![Message::Cleared { tab: tab.into() }, Message::Agent(hook(tab, AgentStatus::Working))], Some("s1")),
+            ("a turn's start in the conversation it left", |tab| vec![Message::Cleared { tab: tab.into() }, Message::Agent(hook(tab, AgentStatus::Working))], Some("s1")),
             ("a compaction", |tab| [true, false].map(|compacting| Message::Compacting { tab: tab.into(), compacting }).into(), Some("s1")),
         ];
         for (i, (what, hooks, goes_on)) in cases.into_iter().enumerate() {
