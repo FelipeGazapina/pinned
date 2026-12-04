@@ -23,7 +23,7 @@ use pinned_core::wire::{Call, MachineEvent, TabId, UpdateStatus};
 use pinned_core::taste::{TasteField, TastePatch, TasteScope, Tastes};
 use pinned_core::{agent, connectors, reminders, uploads};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, Submenu};
@@ -50,8 +50,9 @@ struct Panel {
     mode: Mutex<Mode>,
     /// Set while a retired window is on its way out and another takes its place.
     replacement: Mutex<Option<Replacement>>,
-    /// Set while a closed window leaves full screen. Opening the app again calls the close off.
-    closing: AtomicBool,
+    /// Opening the app again calls off the close that waits here.
+    #[cfg(target_os = "macos")]
+    full_screen: Mutex<background::FullScreen>,
 }
 
 /// Where the new window opens; None is where a first launch puts it.
@@ -88,10 +89,9 @@ fn fate(app: &AppHandle, moment: Moment) -> Fate {
 /// Closes the main window as its close button does. Every lookup here asks for the window and not
 /// the webview window, which tauri says is gone while a browser page is open in it.
 fn close_main(app: &AppHandle) {
-    let Some(window) = app.get_window("main") else { return };
-    // tao calls the window out of full screen as soon as it starts to leave.
-    let full_screen = app.state::<Panel>().closing.load(Ordering::SeqCst) || window.is_fullscreen().unwrap_or(false);
-    settle(app, Moment::Closed { full_screen });
+    if app.get_window("main").is_some() {
+        settle(app, Moment::Closed { full_screen: fills_screen(app) });
+    }
 }
 
 /// Puts the main window out of sight and keeps its page, so the same screen comes back.
@@ -105,7 +105,8 @@ fn hide_main(app: &AppHandle) {
 /// and focus. The tray icon, the Dock icon and Cmd-Tab all land here, so a window buried under
 /// other apps is never lost.
 fn open_main(app: &AppHandle) -> tauri::Result<()> {
-    app.state::<Panel>().closing.store(false, Ordering::SeqCst);
+    #[cfg(target_os = "macos")]
+    app.state::<Panel>().full_screen.lock().unwrap().call_off();
     if let Some(window) = app.get_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
@@ -129,8 +130,12 @@ fn make_main(app: &AppHandle, spot: Option<Spot>) -> tauri::Result<()> {
     window.set_min_size(Some(EXPANDED_MIN))?;
     browser::watch_keys(app);
     match mode {
-        // The panel it may replace took the keyboard without making the app the active one.
-        Mode::App => window.set_focus()?,
+        Mode::App => {
+            #[cfg(target_os = "macos")]
+            watch_full_screen(app);
+            // The panel it may replace took the keyboard without making the app the active one.
+            window.set_focus()?;
+        }
         Mode::Panel => {
             #[cfg(target_os = "macos")]
             pin_above_fullscreen(&window)?;
@@ -170,6 +175,7 @@ fn retire_main(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     {
         use tauri_nspanel::ManagerExt;
+        app.state::<Panel>().full_screen.lock().unwrap().call_off();
         // Back to the window class tao made, which tao then closes and releases as its own.
         if let Ok(panel) = app.get_webview_panel("main") {
             panel.to_window();
@@ -731,7 +737,8 @@ fn main() {
                 opacity: AtomicU8::new(saved_opacity(config.clone())),
                 mode: Mutex::new(app.state::<AlwaysOnTop>().mode()),
                 replacement: Mutex::new(None),
-                closing: AtomicBool::new(false),
+                #[cfg(target_os = "macos")]
+                full_screen: Mutex::default(),
             });
             app.manage(awake::Awake::load(config.clone()));
             app.manage(reminders::Reminders::load(config));
@@ -877,30 +884,101 @@ fn raise_open_panels(app: &AppHandle) {
     });
 }
 
-/// Takes the main window out of full screen and closes it once the animation has ended: hidden
-/// before that, it would leave its empty Space behind.
+/// Follows a new main window into and out of full screen. The observers are set once and serve
+/// every window the app makes.
 #[cfg(target_os = "macos")]
-fn leave_full_screen(app: &AppHandle) {
-    use objc2_app_kit::NSWindowDidExitFullScreenNotification;
+fn watch_full_screen(app: &AppHandle) {
+    use background::Passage;
+    use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
+    use objc2::{ffi, sel};
+    use objc2_app_kit::{
+        NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification, NSWindowWillEnterFullScreenNotification,
+        NSWindowWillExitFullScreenNotification,
+    };
     use objc2_foundation::{NSNotification, NSNotificationCenter};
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let app = app.clone();
-        let left = block2::RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
-            if app.state::<Panel>().closing.swap(false, Ordering::SeqCst) {
-                // From another thread it runs after tao has heard the same news.
-                let app = app.clone();
-                std::thread::spawn(move || settle(&app, Moment::Closed { full_screen: false }));
-            }
-        });
-        let observer = unsafe {
-            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(Some(NSWindowDidExitFullScreenNotification), None, None, &left)
-        };
-        std::mem::forget(observer);
+    *app.state::<Panel>().full_screen.lock().unwrap() = Default::default();
+    ONCE.call_once(|| unsafe {
+        for (name, passage) in [
+            (NSWindowWillEnterFullScreenNotification, Passage::Starts),
+            (NSWindowWillExitFullScreenNotification, Passage::Starts),
+            (NSWindowDidEnterFullScreenNotification, Passage::Ends),
+            (NSWindowDidExitFullScreenNotification, Passage::Ends),
+        ] {
+            let app = app.clone();
+            let heard = block2::RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| full_screen_passes(&app, passage));
+            let observer = NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(Some(name), None, None, &heard);
+            std::mem::forget(observer);
+        }
+        // AppKit tells a failure to the window's delegate alone, which is tao's, and tao has no
+        // method for a failure to leave. AppKit looks these two up when it calls them, so the class
+        // can learn them after its first window is made.
+        let Some(delegate) = AnyClass::get(c"TaoWindowDelegate") else { return };
+        type Failed = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
+        for (name, passage) in [(sel!(windowDidFailToEnterFullScreen:), Passage::Ends), (sel!(windowDidFailToExitFullScreen:), Passage::FailsToLeave)] {
+            let tao = delegate.instance_method(name).map(|method| std::mem::transmute::<Imp, Failed>(method.implementation()));
+            let app = app.clone();
+            let heard = block2::RcBlock::new(move |this: *mut AnyObject, window: *mut AnyObject| {
+                if let Some(tao) = tao {
+                    tao(this, name, window);
+                }
+                full_screen_passes(&app, passage);
+            });
+            let imp = ffi::imp_implementationWithBlock(block2::RcBlock::as_ptr(&heard).cast());
+            ffi::class_replaceMethod(delegate as *const _ as *mut _, name, imp, c"v@:@".as_ptr());
+        }
     });
-    let Some(window) = app.get_window("main") else { return };
-    app.state::<Panel>().closing.store(true, Ordering::SeqCst);
-    let _ = window.set_fullscreen(false);
+}
+
+#[cfg(target_os = "macos")]
+fn full_screen_passes(app: &AppHandle, passage: background::Passage) {
+    if app.state::<Panel>().full_screen.lock().unwrap().passes(passage) {
+        // From another thread it runs after tao has heard the same news.
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let main = app.clone();
+            let _ = app.run_on_main_thread(move || close_main(&main));
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn main_ns_window(app: &AppHandle) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    let window = app.get_window("main")?.ns_window().ok()?;
+    unsafe { objc2::rc::Retained::retain(window.cast()) }
+}
+
+/// Whether the main window is in full screen, or on its way in or out, when hiding it would leave
+/// an empty Space behind.
+#[cfg(target_os = "macos")]
+fn fills_screen(app: &AppHandle) -> bool {
+    let moving = app.state::<Panel>().full_screen.lock().unwrap().is_moving();
+    moving || main_ns_window(app).is_some_and(|main| main.styleMask().contains(objc2_app_kit::NSWindowStyleMask::FullScreen))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn fills_screen(app: &AppHandle) -> bool {
+    app.get_window("main").is_some_and(|main| main.is_fullscreen().unwrap_or(false))
+}
+
+/// Takes the main window out of full screen, and `full_screen_passes` closes it once the animation
+/// has ended. tao's `set_fullscreen` counts the window as out at once, so after a failure it would
+/// never try again.
+#[cfg(target_os = "macos")]
+fn leave_full_screen(app: &AppHandle) {
+    app.state::<Panel>().full_screen.lock().unwrap().close();
+    let app = app.clone();
+    let leave = block2::RcBlock::new(move || {
+        let must_leave = app.state::<Panel>().full_screen.lock().unwrap().must_leave();
+        if must_leave && fills_screen(&app) {
+            if let Some(main) = main_ns_window(&app) {
+                main.toggleFullScreen(None);
+            }
+        }
+    });
+    // After the event this runs in: the animation may draw the window, and tao hangs when one draws
+    // while it hands out an event.
+    unsafe { objc2_foundation::NSOperationQueue::mainQueue().addOperationWithBlock(&leave) };
 }
 
 /// Only macOS animates a window out of full screen, so here it closes at once.

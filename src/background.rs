@@ -45,7 +45,7 @@ impl Background {
 pub enum Moment {
     /// A launch, or the setting changed: the setting decides.
     Settle,
-    /// The user closed the window, with its button or the menu, and it fills the screen or not.
+    /// The user closed the window, with its button or the menu. `full_screen` is also true on the way in or out.
     Closed { full_screen: bool },
     /// The user opened the app again while it runs, from Finder, Spotlight, the Dock or the menu bar icon.
     Reopen,
@@ -74,6 +74,53 @@ pub fn fate(moment: Moment, mode: Mode, on: bool, signed_in: bool) -> Fate {
         _ if on && signed_in => Fate::Gone,
         (Moment::Closed { .. }, Mode::App) => Fate::Hidden,
         _ => Fate::Shown,
+    }
+}
+
+/// What macOS says of a window that goes into or out of full screen, which it animates.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, PartialEq)]
+pub enum Passage {
+    Starts,
+    /// The window is in or out, or it failed to enter and is out.
+    Ends,
+    /// The window is still in full screen.
+    FailsToLeave,
+}
+
+/// The main window's passage into or out of full screen, and the close that waits for its end.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+pub struct FullScreen {
+    moving: bool,
+    closing: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl FullScreen {
+    pub fn is_moving(&self) -> bool {
+        self.moving
+    }
+
+    /// The user closed the window, which must be out of full screen first.
+    pub fn close(&mut self) {
+        self.closing = true;
+    }
+
+    pub fn call_off(&mut self) {
+        self.closing = false;
+    }
+
+    /// Whether to tell the window to leave full screen now. macOS takes no such order during a passage.
+    pub fn must_leave(&self) -> bool {
+        self.closing && !self.moving
+    }
+
+    /// Whether to close the window again, now that its passage is over. A failure to leave drops the
+    /// close, so the user's next way out of full screen does not hide the window.
+    pub fn passes(&mut self, passage: Passage) -> bool {
+        self.moving = passage == Passage::Starts;
+        !self.moving && std::mem::take(&mut self.closing) && passage == Passage::Ends
     }
 }
 
@@ -144,5 +191,60 @@ mod tests {
         for full_screen in [false, true] {
             assert_eq!(fates(Moment::Closed { full_screen }, Mode::Panel), [Fate::Shown, Fate::Shown, Fate::Shown, Fate::Gone]);
         }
+    }
+
+    /// Whether the main window is closed again after each of `passages`.
+    fn closes<const N: usize>(main: &mut FullScreen, passages: [Passage; N]) -> [bool; N] {
+        passages.map(|passage| main.passes(passage))
+    }
+
+    /// A window in full screen that was closed and is on its way out.
+    fn leaving() -> FullScreen {
+        let mut main = FullScreen::default();
+        main.close();
+        assert!(main.must_leave());
+        assert_eq!(closes(&mut main, [Passage::Starts]), [false]);
+        main
+    }
+
+    #[test]
+    fn a_window_closed_twice_on_its_way_out_closes_once_at_the_end() {
+        let mut main = leaving();
+        main.close();
+        assert!(!main.must_leave(), "it is leaving already");
+        assert_eq!(closes(&mut main, [Passage::Ends, Passage::Ends]), [true, false]);
+    }
+
+    #[test]
+    fn a_close_after_a_failure_to_leave_tries_again() {
+        let mut main = leaving();
+        assert_eq!(closes(&mut main, [Passage::FailsToLeave]), [false]);
+        assert!(!main.is_moving());
+        main.close();
+        assert!(main.must_leave());
+        assert_eq!(closes(&mut main, [Passage::Starts, Passage::Ends]), [false, true]);
+    }
+
+    #[test]
+    fn leaving_by_the_green_button_after_a_failure_does_not_close_the_window() {
+        assert_eq!(closes(&mut leaving(), [Passage::FailsToLeave, Passage::Starts, Passage::Ends]), [false; 3]);
+    }
+
+    #[test]
+    fn a_close_on_the_way_in_waits_for_the_end_and_is_not_kept_after_it() {
+        let mut main = FullScreen::default();
+        assert_eq!(closes(&mut main, [Passage::Starts]), [false]);
+        assert!(main.is_moving());
+        main.close();
+        assert!(!main.must_leave(), "macOS would not take the order yet");
+        assert_eq!(closes(&mut main, [Passage::Ends]), [true], "from full screen, or from a failure to enter it");
+        assert_eq!(closes(&mut main, [Passage::Starts, Passage::Ends]), [false; 2]);
+    }
+
+    #[test]
+    fn opening_the_app_calls_the_close_off() {
+        let mut main = leaving();
+        main.call_off();
+        assert_eq!(closes(&mut main, [Passage::Ends]), [false]);
     }
 }
