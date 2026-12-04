@@ -138,6 +138,8 @@ struct Hashed {
     size: u64,
     modified: u64,
     sha: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    oversized: bool,
 }
 
 fn read(file: &Path) -> Result<State, String> {
@@ -228,10 +230,25 @@ impl State {
         if let Some(h) = self.hashes.get(file).filter(|h| h.size == meta.len() && h.modified == modified) {
             return Some((h.sha.clone(), modified));
         }
-        let sha = sha(&std::fs::read(file).ok()?);
-        self.hashes.insert(file.to_owned(), Hashed { size: meta.len(), modified, sha: sha.clone() });
+        let sha = sha_file(file).ok()?;
+        self.hashes.insert(file.to_owned(), Hashed { size: meta.len(), modified, sha: sha.clone(), oversized: false });
         self.dirty = true;
         Some((sha, modified))
+    }
+
+    fn is_oversized(&self, file: &Path) -> bool {
+        let Ok(meta) = std::fs::metadata(file) else { return false };
+        let Ok(modified) = meta.modified().map(millis) else { return false };
+        self.hashes.get(file).is_some_and(|h| h.oversized && h.size == meta.len() && h.modified == modified)
+    }
+
+    fn mark_oversized(&mut self, file: &Path) {
+        if let Some(h) = self.hashes.get_mut(file) {
+            if !h.oversized {
+                h.oversized = true;
+                self.dirty = true;
+            }
+        }
     }
 }
 
@@ -239,6 +256,7 @@ impl State {
 thread_local! {
     static CRASH_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static SAVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PACK_FILE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn write_state(out: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
@@ -447,11 +465,13 @@ fn exchange(
                         continue;
                     }
                     let Some((sha, modified)) = state.hash(&target) else { continue };
-                    let bytes = std::fs::read(&target).map_err(|e| e.to_string())?;
-                    let data = pack(&bytes);
-                    if data.len() as u64 > FILE_LIMIT {
+                    if state.is_oversized(&target) {
                         continue;
                     }
+                    let Some(data) = pack_file(&target, FILE_LIMIT)? else {
+                        state.mark_oversized(&target);
+                        continue;
+                    };
                     let mode = if key == PLUGINS_KEY {
                         heal_owner_execute(&target)?;
                         executable(&target)?
@@ -1209,8 +1229,70 @@ fn set_owner_execute(path: &Path) -> Result<(), String> {
     std::fs::set_permissions(path, perms).map_err(|e| e.to_string())
 }
 
+const STREAM_BUF: usize = 64 << 10;
+
 pub fn sha(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn sha_file(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; STREAM_BUF];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+struct LimitedWriter<'a> {
+    out: Vec<u8>,
+    limit: usize,
+    exceeded: &'a std::cell::Cell<bool>,
+}
+
+impl Write for LimitedWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.out.len().saturating_add(buf.len()) > self.limit {
+            self.exceeded.set(true);
+            return Err(std::io::Error::other("exceeded limit"));
+        }
+        self.out.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Streams `path` through gzip, aborting once compressed output passes `limit` so oversized files
+/// never allocate their full uncompressed or compressed size in memory.
+fn pack_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
+    #[cfg(test)]
+    PACK_FILE_CALLS.with(|n| n.set(n.get() + 1));
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let exceeded = std::cell::Cell::new(false);
+    let mut gz = GzEncoder::new(LimitedWriter { out: vec![], limit: limit as usize, exceeded: &exceeded }, flate2::Compression::default());
+    let mut buf = vec![0u8; STREAM_BUF];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        if let Err(e) = gz.write_all(&buf[..n]) {
+            return if exceeded.get() { Ok(None) } else { Err(e.to_string()) };
+        }
+    }
+    match gz.finish() {
+        Ok(writer) => Ok(Some(writer.out)),
+        Err(_) if exceeded.get() => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 fn pack(bytes: &[u8]) -> Vec<u8> {
@@ -2098,6 +2180,68 @@ mod tests {
         assert!(synced.pushed.iter().any(|path| path.ends_with("SKILL.md")));
         assert!(synced.pushed.iter().all(|path| !path.contains("blob.bin")), "a file over the limit left the machine");
         assert!(hub.0.borrow().keys().all(|path| !path.contains("blob.bin")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_oversized_file_is_remembered_across_cycles_and_syncs_again_once_shrunk() {
+        let root = root("oversized-cache");
+        let hub = MemHub::default();
+        let home = root.join("mac");
+        let install = home.join("plugins/toy");
+        put(&install.join(".claude-plugin/plugin.json"), r#"{"name":"toy"}"#);
+        let big = install.join("skills/greet/blob.bin");
+        let mut blob = vec![0u8; FILE_LIMIT as usize + (1 << 20)];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for byte in &mut blob {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *byte = seed as u8;
+        }
+        std::fs::create_dir_all(big.parent().unwrap()).unwrap();
+        std::fs::write(&big, &blob).unwrap();
+        enable(&home, "toy@demo", &install, "1.2.3", "abc123");
+        let share = PluginShare { claude_home: home.join(".claude"), dir: root.join("synced") };
+        let state_file = root.join("sync.json");
+        let mut state = State::load(&state_file, &share.claude_home).unwrap();
+
+        PACK_FILE_CALLS.with(|n| n.set(0));
+        let first = sync_plugins(&hub, &mut state, &share, SystemTime::now()).unwrap();
+        assert!(first.pushed.iter().all(|p| !p.contains("blob.bin")));
+        state.flush().unwrap();
+        let calls_after_first = PACK_FILE_CALLS.with(|n| n.get());
+        assert!(calls_after_first >= 1);
+
+        let mut reloaded = State::load(&state_file, &share.claude_home).unwrap();
+        PACK_FILE_CALLS.with(|n| n.set(0));
+        let second = sync_plugins(&hub, &mut reloaded, &share, SystemTime::now()).unwrap();
+        assert!(second.pushed.is_empty());
+        assert_eq!(PACK_FILE_CALLS.with(|n| n.get()), 0, "an unchanged oversized file must not be repacked on later sync cycles");
+
+        std::fs::write(&big, b"now small").unwrap();
+        let third = sync_plugins(&hub, &mut reloaded, &share, SystemTime::now()).unwrap();
+        assert!(third.pushed.iter().any(|p| p.contains("blob.bin")), "once shrunk below the limit it syncs");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn streaming_sha_and_pack_match_in_memory_helpers_and_stop_past_limit() {
+        let root = root("stream-helpers");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("sample.bin");
+        let mut data = vec![0u8; 200 << 10];
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for byte in &mut data {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *byte = seed as u8;
+        }
+        std::fs::write(&file, &data).unwrap();
+        assert_eq!(sha_file(&file).unwrap(), sha(&data));
+        assert_eq!(pack_file(&file, 1 << 20).unwrap().unwrap(), pack(&data));
+        assert_eq!(pack_file(&file, 64 << 10).unwrap(), None);
         let _ = std::fs::remove_dir_all(root);
     }
 
