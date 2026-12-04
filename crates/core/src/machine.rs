@@ -846,6 +846,8 @@ struct Tab {
     /// `permission_mode` is the mode the running session is in: a hook reported it, or the start
     /// asked for it. A bare resume starts in the default mode whatever was recorded before.
     mode_live: bool,
+    /// The permission mode the last start named.
+    started_mode: Option<String>,
     /// The effort the running session was started at, when its start named one. A resume starts
     /// at the default effort whatever the conversation ran at before.
     effort: Option<String>,
@@ -997,8 +999,13 @@ impl Tab {
     fn resume_as_it_ran(&self, session: &str) -> Vec<String> {
         let mut args = crate::delegate::resume_args(self.account.provider, session);
         // A resume starts in the default mode, and one of claude's at the default effort, and this session may have left both.
-        let harness = self.account.provider.spec().harness;
-        let mode = self.permission_mode.clone().filter(|mode| harness && self.mode_live && !self.bypass && !self.permission_unknown && matches!(mode.as_str(), "acceptEdits" | "auto" | "dontAsk" | "plan"));
+        let known = self.account.provider.spec().harness && self.mode_live && !self.bypass && !self.permission_unknown;
+        let mode = self.permission_mode.clone().filter(|mode| match mode.as_str() {
+            "dontAsk" | "plan" => known,
+            // A session that ended comes back in a mode that asks less only when it was started in it.
+            "acceptEdits" | "auto" => known && (!self.ended || self.started_mode.as_ref() == Some(mode)),
+            _ => false,
+        });
         // A read-only worker resumes with the same tools refused as when it started.
         if self.read_only && mode.as_deref() == Some(crate::delegate::READ_ONLY_MODE) {
             args.extend(crate::delegate::claude_read_only_args());
@@ -2922,8 +2929,10 @@ impl Machine {
                     args.extend(["--effort".to_owned(), effort.clone()]);
                 }
             }
-            t.mode_live = args.iter().any(|a| a == "--permission-mode");
-            t.effort = args.iter().position(|a| a == "--effort").and_then(|at| args.get(at + 1).cloned());
+            let named = |flag: &str| args.iter().position(|a| a == flag).and_then(|at| args.get(at + 1).cloned());
+            t.started_mode = named("--permission-mode");
+            t.mode_live = t.started_mode.is_some();
+            t.effort = named("--effort");
             let keeps_model = t.account.provider == Provider::Antigravity && args.iter().any(|a| a == "--resume");
             if let Some(model) = t.model.clone().filter(|_| !keeps_model && !args.iter().any(|a| a == "--model")) {
                 args.extend(["--model".to_owned(), model]);
@@ -7699,6 +7708,7 @@ impl Machine {
             bare: false,
             waking: false,
             mode_live: false,
+            started_mode: None,
             effort: None,
             shells_left: false,
             env,
@@ -11286,6 +11296,41 @@ pub(crate) mod tests {
         assert_eq!(enqueue(&m, &path, "Where are we?", "r-1"), Ok(json!({ "outcome": "iniciado", "tab": captain })));
         let (args, resumed) = (started(&claude, &captain), [&as_it_ran[..], &["[Orchestrator] Where are we?"]].concat());
         assert!(args.windows(resumed.len()).any(|flags| flags == resumed), "a message to a Captain: {args:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_ended_conversation_comes_back_in_a_mode_that_asks_less_only_when_its_session_started_in_it() {
+        let (m, dir, claude, _tab) = killed_mid_turn("ended-modes", true);
+        let reports = |tab: &str, mode: &str| m.record_event(AgentEvent { permission_mode: Some(mode.into()), ..hook(tab, AgentStatus::Done) });
+        let auto: &[&str] = &["--permission-mode", "auto"];
+        let edits: &[&str] = &["--permission-mode", "acceptEdits"];
+        // What the tab opened with, whether it has Full access, the mode a hook reported, whether
+        // Shift+Tab came after it, and what both next starts add.
+        let cases: [(&[&str], bool, &str, bool, &[&str]); 7] = [
+            (auto, false, "auto", false, &["--resume", "s1", "--permission-mode", "auto"]),
+            (edits, false, "acceptEdits", false, &["--resume", "s1", "--permission-mode", "acceptEdits"]),
+            (&[], false, "auto", false, &["--resume", "s1"]),
+            (edits, false, "auto", false, &["--resume", "s1"]),
+            (auto, false, "plan", false, &["--resume", "s1", "--permission-mode", "plan"]),
+            (auto, false, "auto", true, &["--resume", "s1"]),
+            (&[], true, "bypassPermissions", false, &["--dangerously-skip-permissions", "--resume", "s1"]),
+        ];
+        for (opened, bypass, reported, shift_tab, next) in cases {
+            let tab = m.add_tab(dir.join("app"), m.accounts.get("work").unwrap(), opened.iter().map(|arg| arg.to_string()).collect(), vec![], bypass, None);
+            m.start_claude(&tab, 80, 24).unwrap();
+            started(&claude, &tab);
+            reports(&tab, reported);
+            if shift_tab {
+                m.write_input(&tab, b"\x1b[Z").unwrap();
+            }
+            for end in ["first", "second"] {
+                kill_session(&m, &tab);
+                m.start_claude(&tab, 80, 24).unwrap();
+                assert_eq!(started(&claude, &tab)[4..], *next, "opened with {opened:?}, reported {reported}, Shift+Tab {shift_tab}, after the {end} end");
+            }
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
