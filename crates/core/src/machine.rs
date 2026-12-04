@@ -1005,19 +1005,11 @@ impl Tab {
         args
     }
 
-    /// Gives the tab back the conversation of the session that ended in it, and returns that
-    /// conversation. A hook may have reported the tab's session again since.
-    fn take_back_ended(&mut self) -> Option<String> {
-        let ended = self.ended_session.take().filter(|ended| self.claude_session.as_ref().is_none_or(|held| held == ended))?;
-        self.claude_session = Some(ended.clone());
-        Some(ended)
-    }
-
     /// Makes the next start resume the tab's conversation, if it has one. `model` is one just picked:
     /// an Antigravity conversation goes on with the one it keeps unless it is told another.
     fn reopen(&mut self, model: Option<&str>) {
-        if let Some(ended) = self.take_back_ended() {
-            self.launch = self.resume_as_it_ran(&ended);
+        if let Some(ended) = &self.ended_session {
+            self.launch = self.resume_as_it_ran(ended);
         } else {
             let Some(saved) = self.saved() else { return };
             (self.launch, self.resume_at) = saved.reopen(unix_now(), self.account.provider);
@@ -2860,12 +2852,6 @@ impl Machine {
         // its project's default model and effort when it names neither. The tastes are read outside
         // the tabs lock, once, for those defaults and for the orchestrators' prompts below.
         let starting = self.tab(tab, |t| {
-            // A restart that names no conversation asks for a new one.
-            if !replace && t.launch.is_empty() && !idle(t) {
-                if let Some(ended) = t.take_back_ended() {
-                    t.launch = t.resume_as_it_ran(&ended);
-                }
-            }
             let fresh = t.program == Program::Agent && t.account.provider.spec().harness && !global::is_global(&t.env) && !t.launch.iter().any(|a| a == "--resume");
             (!idle(t)).then(|| (fresh.then(|| (t.account.clone(), t.cwd.clone())), global::is_global(&t.env) || role_of(&t.env).is_some_and(|(role, _)| role == Role::Orchestrator)))
         })?;
@@ -2890,10 +2876,20 @@ impl Machine {
                 t.held.clear();
                 t.keys.clear();
             }
+            // The conversation that ended here becomes the tab's again only now that the start is this
+            // one's alone. A restart that names no conversation asks for a new one.
+            let ended = t.ended_session.take();
+            if let Some(ended) = ended.as_ref().filter(|_| !replace && t.launch.is_empty()) {
+                t.launch = t.resume_as_it_ran(ended);
+            }
+            let resumed = ended.clone().filter(|ended| t.launch.contains(ended));
+            if resumed.is_some() {
+                t.claude_session.clone_from(&resumed);
+            }
             // Without launch arguments this is a fresh conversation, not the one recorded before.
             if t.launch.is_empty() {
                 dropped = t.drop_tally();
-                t.left_session = t.claude_session.take().or(t.ended_session.take()).or(t.left_session.take());
+                t.left_session = t.claude_session.take().or(ended).or(t.left_session.take());
             }
             let mut args = std::mem::take(&mut t.launch);
             t.owes_turn = t.claude_session.is_none() && !args.is_empty();
@@ -2919,10 +2915,10 @@ impl Machine {
                 args.extend(["--model".to_owned(), model]);
             }
             let unread = t.claude_session.is_some() && t.tally == Tally::default();
-            Some((t.cwd.clone(), t.account.clone(), t.program, args, t.env.clone(), t.bypass, asked, slept, unread))
+            Some((t.cwd.clone(), t.account.clone(), t.program, args, t.env.clone(), t.bypass, asked, slept, unread, resumed))
         })?;
         self.save_dropped(dropped);
-        let Some((cwd, account, program, args, env, bypass, asked, slept, unread)) = prepared else {
+        let Some((cwd, account, program, args, env, bypass, asked, slept, unread, resumed)) = prepared else {
             return self.tab(tab, |t| t.cwd.display().to_string());
         };
         let mut args = args;
@@ -2979,7 +2975,15 @@ impl Machine {
         if let Err(error) = self.spawn_with(tab, cmd, pty::size(cols, rows), (mcp, own_settings)) {
             // The next start asks for the same again: with its arguments gone it would open a new
             // conversation in place of this one.
-            let _ = self.tab(tab, |t| (t.starting, t.waking, t.launch, t.asleep) = (false, false, asked, slept));
+            let _ = self.tab(tab, |t| {
+                (t.starting, t.waking, t.launch, t.asleep) = (false, false, asked, slept);
+                // A conversation that ended waits for the person again, and not for the next launch.
+                if resumed.is_some() && t.claude_session == resumed {
+                    t.launch.clear();
+                    t.ended_session = t.claude_session.take();
+                }
+            });
+            self.save_sessions();
             return Err(error);
         }
         if first_run {
@@ -3922,8 +3926,8 @@ impl Machine {
         match ready {
             Ready::Stopped | Ready::Fresh => {
                 self.tab(tab, |t| {
-                    let mut args = match t.take_back_ended() {
-                        Some(ended) => t.resume_as_it_ran(&ended),
+                    let mut args = match &t.ended_session {
+                        Some(ended) => t.resume_as_it_ran(ended),
                         None => t.claude_session.as_deref().map(|session| crate::delegate::resume_args(t.account.provider, session)).unwrap_or_default(),
                     };
                     args.push(if line.starts_with('-') { format!("\n{line}") } else { line.to_owned() });
@@ -11241,6 +11245,75 @@ pub(crate) mod tests {
         assert_eq!(enqueue(&m, &path, "Where are we?", "r-1"), Ok(json!({ "outcome": "iniciado", "tab": captain })));
         let (args, resumed) = (started(&claude, &captain), [&as_it_ran[..], &["[Orchestrator] Where are we?"]].concat());
         assert!(args.windows(resumed.len()).any(|flags| flags == resumed), "a message to a Captain: {args:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The machine asks the hub for its tastes between the two looks a start takes at its tab, which is
+    /// where the other start runs here.
+    #[test]
+    #[cfg(unix)]
+    fn of_two_starts_at_once_in_an_ended_tab_one_runs_and_on_the_conversation_it_asked_for() {
+        type Start = fn(&Machine, &str) -> Result<String, String>;
+        let others: [(&str, Start, bool); 2] = [("new", |m, tab| m.relaunch(tab, 80, 24), false), ("same", |m, tab| m.start_claude(tab, 80, 24), true)];
+        for (name, other, goes_on) in others {
+            let dir = temp(&format!("ended-two-starts-{name}"));
+            let (project, config, home) = (dir.join("site"), dir.join("config"), dir.join(".claude"));
+            captains_may_edit(&config);
+            std::fs::create_dir_all(&project).unwrap();
+            let claude = recording_claude(&dir);
+            let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), claude_home: Some(home.clone()), ..launch() }, Some(config.clone()), None, |_| {});
+            let tab = m.open_orchestrator(&project.display().to_string()).unwrap();
+            m.start_claude(&tab, 80, 24).unwrap();
+            started(&claude, &tab);
+            keep_transcript(&home, "s1");
+            m.record_event(hook(&tab, AgentStatus::Done));
+            kill_session(&m, &tab);
+
+            let (machine, between, first) = (Arc::downgrade(&m), tab.clone(), AtomicBool::new(true));
+            m.set_hub(Arc::new(move |call| {
+                if matches!(call, HubCall::GetTastes) && first.swap(false, Ordering::SeqCst) {
+                    other(&machine.upgrade().unwrap(), &between).unwrap();
+                }
+                Err("not this test's".into())
+            }));
+            m.start_claude(&tab, 80, 24).unwrap();
+            let args = started(&claude, &tab);
+            assert_eq!(args.windows(2).any(|flags| flags == ["--resume", "s1"]), goes_on, "{name}: {args:?}");
+            let held: Option<String> = goes_on.then(|| "s1".into());
+            assert_eq!(m.tab(&tab, |t| (t.claude_session.clone(), t.ended_session.clone())).unwrap(), (held.clone(), None), "{name}");
+            let saved: Vec<String> = sessions::load(&config.join("sessions.json")).into_iter().map(|s| s.session).collect();
+            assert_eq!(saved, Vec::from_iter(held), "{name}");
+            assert!(!PathBuf::from(format!("{}.{tab}", claude.display())).exists(), "{name}: the other start ran a session too");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_ended_conversation_whose_start_fails_waits_as_it_did_before() {
+        let (m, dir, claude, tab) = killed_mid_turn("ended-start-fails", true);
+        let saved = || sessions::load(&dir.join("config/sessions.json")).into_iter().map(|s| s.session).collect::<Vec<_>>();
+        m.tab(&tab, |t| (t.permission_mode, t.mode_live) = (Some("plan".into()), true)).unwrap();
+        std::fs::remove_file(&claude).unwrap();
+        assert!(m.start_claude(&tab, 80, 24).is_err() && m.restart_claude(&tab, 80, 24).is_err(), "claude is gone");
+        assert!(saved().is_empty(), "it does not open by itself at the next launch: {:?}", saved());
+        typed_claude(&dir);
+        m.start_claude(&tab, 80, 24).unwrap();
+        assert_eq!(started(&claude, &tab)[4..], ["--resume", "s1", "--permission-mode", "plan"]);
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (m, dir, captain, task, child, _) = captain_with_thread_child("ended-start-fails-worker");
+        let claude = dir.join("claude");
+        let _ = started(&claude, &child);
+        m.record_event(AgentEvent { session: Some("s-child".into()), ..hook(&child, AgentStatus::Working) });
+        m.call(Call::CancelTask { tab: captain.clone(), task }).unwrap();
+        wait_for("the worker's session to end", || !m.view(&child).unwrap().running);
+        std::fs::remove_file(&claude).unwrap();
+        assert!(m.start_claude(&child, 80, 24).is_err(), "claude is gone");
+        thread_claude(&dir);
+        m.call(Call::ActFor { caller: captain, call: json!({ "cmd": "start_claude", "tab": child, "cols": 80, "rows": 24 }) }).unwrap();
+        let args = started(&claude, &child);
+        assert!(!resumes(&args), "the new task would count the cancelled one's cost again: {args:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
