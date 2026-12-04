@@ -4636,11 +4636,12 @@ impl Machine {
             // A Captain with no conversation starts a fresh one on the project's defaults, which the
             // limits see. One with a conversation resumes it on neither, and one whose session ended
             // on the effort claude is told again or the model and effort an Antigravity conversation keeps.
+            // One that keeps no model the account still offers runs on Google's default, not the tab's.
             let (model, effort) = match (ended, account.provider) {
                 (Some(_), Provider::Claude) => (model, effort),
                 (Some(ended), Provider::Antigravity) => {
                     let (kept_model, kept_effort) = crate::antigravity::kept_choice(&self.accounts.home(&account), &ended);
-                    (kept_model.filter(|m| !m.is_empty()).or(model), kept_effort)
+                    (kept_model.filter(|kept| self.require_listed(&account, Some(kept)).is_ok()), kept_effort)
                 }
                 (Some(_), _) => (model, None),
                 (None, _) if resumes => (model, None),
@@ -11545,6 +11546,36 @@ pub(crate) mod tests {
             assert!(resumes(&args) && !args.iter().any(|arg| arg == "--model"), "it goes on on the model it keeps: {args:?}");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_agents_message_does_not_start_an_ended_antigravity_captain_on_googles_default_under_a_tier() {
+        for (name, kept) in [("gone", Some("gemini-2.5-flash")), ("none", None)] {
+            let (m, dir, pinned) = antigravity_machine(&format!("ended-model-{name}"));
+            let path = dir.join("app").display().to_string();
+            let allow = |tier: taste::Tier| m.set_local_taste(&TasteScope::Captains, TastePatch { tier: Some(tier), default_model: Some(named("gemini-3.8-flash")), ..TastePatch::default() }).unwrap();
+            allow(taste::Tier::Mid);
+            let captain = m.open_orchestrator(&path).unwrap();
+            m.start_claude(&captain, 80, 24).unwrap();
+            assert!(started(&pinned, &captain).windows(2).any(|flags| flags == ["--model", "gemini-3.8-flash"]));
+            let transcript = keep_transcript(&dir.join("config/accounts/google"), "s1");
+            if let Some(model) = kept {
+                append(&transcript, &[json!({ "type": "agent-session", "sessionId": "s1", "agentSession": "acp-1", "owner": "s1", "model": model, "effort": null })]);
+            }
+            m.record_event(hook(&captain, AgentStatus::Done));
+            kill_session(&m, &captain);
+
+            let caller = m.open_tab(Some(path.clone()), false).unwrap();
+            let send = |request: &str| m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request }) });
+            assert_eq!(send("r-1"), Err("name a model: this project allows models up to the mid tier, and a worker without one runs on its account's default. Pick a mid model from orchestrator_capabilities, or raise Tier in Settings › Way of working".into()), "{name}");
+            assert!(!m.view(&captain).unwrap().running, "a refused message starts nothing");
+            allow(taste::Tier::High);
+            assert_eq!(send("r-2"), Ok(json!({ "outcome": "iniciado", "tab": captain })), "{name}");
+            let args = started(&pinned, &captain);
+            assert!(resumes(&args) && !args.iter().any(|arg| arg == "--model"), "{name}: {args:?}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
