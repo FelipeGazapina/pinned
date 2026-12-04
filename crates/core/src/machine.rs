@@ -3339,7 +3339,7 @@ impl Machine {
                 }
             },
         )?;
-        self.tab(tab, |t| {
+        let moved = self.tab(tab, |t| {
             t.session = Some(pty);
             (t.mcp, t.own_settings) = own;
             (t.starting, t.ended) = (false, false);
@@ -3349,7 +3349,15 @@ impl Machine {
             (t.turn_pending, t.typed_at) = (None, None);
             t.shells_left = false;
             t.draft = Draft::default();
+            // The session this one replaces may have ended by itself while this one was on its way.
+            let ended = t.ended_session.take();
+            let moved = ended.is_some();
+            t.claude_session = t.claude_session.take().or(ended);
+            moved
         })?;
+        if moved {
+            self.save_sessions();
+        }
         self.type_held_once_raw(tab, session);
         if !self.rest_looked_for.swap(true, Ordering::Relaxed) {
             self.every(REST_LOOK_EVERY, |machine| machine.rest_sessions(SystemTime::now()));
@@ -11533,6 +11541,34 @@ pub(crate) mod tests {
             assert!(!PathBuf::from(format!("{}.{tab}", claude.display())).exists(), "{name}: the other start ran a session too");
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// A start reads the global orchestrator's settings between its last look at the tab and its
+    /// process, which is where the test holds the restart.
+    #[test]
+    #[cfg(unix)]
+    fn a_session_that_ends_while_its_restart_is_on_its_way_leaves_the_conversation_on_the_tab() {
+        let (m, dir, claude, tab) = killed_mid_turn("ended-in-restart", true);
+        m.start_claude(&tab, 80, 24).unwrap();
+        started(&claude, &tab);
+        let pid = m.tab(&tab, |t| t.session.as_ref().and_then(pty::Session::pid)).unwrap().unwrap() as i32;
+
+        let held = m.global.lock().unwrap();
+        let (machine, restarted) = (m.clone(), tab.clone());
+        let restart = std::thread::spawn(move || machine.restart_claude(&restarted, 80, 24));
+        wait_for("the restart to take the tab", || m.tab(&tab, |t| t.starting).unwrap());
+        // SAFETY: the pid is the fake agent's, which this test started and has not reaped.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        wait_for("the old session to end", || m.tab(&tab, |t| t.session.is_none()).unwrap());
+        assert_eq!(m.tab(&tab, |t| t.ended_session.clone()).unwrap().as_deref(), Some("s1"));
+        drop(held);
+
+        restart.join().unwrap().unwrap();
+        assert!(resumes(&started(&claude, &tab)));
+        assert_eq!(m.tab(&tab, |t| (t.claude_session.clone(), t.ended_session.clone())).unwrap(), (Some("s1".into()), None));
+        let saved: Vec<String> = sessions::load(&dir.join("config/sessions.json")).into_iter().map(|s| s.session).collect();
+        assert_eq!(saved, ["s1"], "it opens at the next launch, as any conversation of a live tab");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
