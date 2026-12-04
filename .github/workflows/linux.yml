@@ -62,6 +62,7 @@ jobs:
           path: crates/core/wire-contract/current.json
       - name: layout
         run: cargo run --locked -p pinned-layout
+      - run: npm ci --ignore-scripts
       - name: cargo test -p pinned-server --lib
         run: |
           mkdir -p /tmp/x/h
