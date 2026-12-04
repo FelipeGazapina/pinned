@@ -6,18 +6,19 @@
 //! keeps them in a window of its own.
 
 use objc2::rc::Retained;
-use objc2::{define_class, msg_send, MainThreadOnly};
-use objc2_app_kit::{NSAutoresizingMaskOptions, NSView, NSWindow, NSWindowButton, NSWindowOrderingMode, NSWindowStyleMask};
-use objc2_foundation::NSPoint;
+use objc2::{define_class, msg_send, sel, MainThreadOnly};
+use objc2_app_kit::{NSView, NSWindow, NSWindowButton, NSWindowDidResizeNotification, NSWindowOrderingMode, NSWindowStyleMask};
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSPoint};
 
-/// From the window's left edge to the first light.
-const LEFT: f64 = 14.0;
-/// From the window's top edge to the middle of the lights, in a top bar of 49 points.
+/// The middle of the first light, from the window's left edge.
+const FIRST: f64 = 22.0;
+/// The middle of every light, from the window's top edge, in a top bar of 49 points.
 const MIDDLE: f64 = 24.0;
 
 define_class!(
-    /// Lies behind the page and draws nothing. AppKit asks it to draw after laying out a window that
-    /// is new, was resized or changed its theme, which is when the lights are back in AppKit's place.
+    /// Lies behind the page and draws nothing. AppKit puts the lights back in its own place when it
+    /// lays the window out, and draws after that, so this view places them when it is told to draw.
+    /// AppKit tells it in a new window and after a change of theme, but not after a resize.
     #[unsafe(super(NSView))]
     struct Keeper;
 
@@ -34,6 +35,11 @@ define_class!(
                 place(&window);
             }
         }
+
+        #[unsafe(method(windowDidResize:))]
+        fn window_did_resize(&self, _: &NSNotification) {
+            self.setNeedsDisplay(true);
+        }
     }
 );
 
@@ -42,8 +48,16 @@ pub fn keep(window: &NSWindow) {
     let Some(content) = window.contentView() else { return };
     let keeper = Keeper::alloc(window.mtm()).set_ivars(());
     let keeper: Retained<Keeper> = unsafe { msg_send![super(keeper), initWithFrame: content.bounds()] };
-    keeper.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
     content.addSubview_positioned_relativeTo(&keeper, NSWindowOrderingMode::Below, None);
+    // The notification center forgets the view when it dies, with its window.
+    unsafe {
+        NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+            &keeper,
+            sel!(windowDidResize:),
+            Some(NSWindowDidResizeNotification),
+            Some(window),
+        );
+    }
 }
 
 /// Does nothing in full screen.
@@ -64,8 +78,8 @@ pub fn place(window: &NSWindow) {
     bar.size.height = MIDDLE + first.size.height;
     bar.origin.y = window.frame().size.height - bar.size.height;
     title_bar.setFrame(bar);
-    let step = second.origin.x - first.origin.x;
-    for (light, x) in [(close, LEFT), (minimize, LEFT + step), (zoom, LEFT + 2.0 * step)] {
+    let (left, step) = (FIRST - first.size.width / 2.0, second.origin.x - first.origin.x);
+    for (light, x) in [(close, left), (minimize, left + step), (zoom, left + 2.0 * step)] {
         light.setFrameOrigin(NSPoint::new(x, first.size.height / 2.0));
     }
 }
