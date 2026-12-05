@@ -8,6 +8,7 @@
 use crate::hub::{Account, Hub, Unanswered};
 use futures_util::future::join_all;
 use pinned_core::agent::Role;
+use pinned_core::escalation::Decider;
 use pinned_core::global_orchestrator::{self as global, MachineSnapshot, RelayTo};
 use pinned_core::link::is_unknown_command;
 use pinned_core::reading;
@@ -69,6 +70,53 @@ async fn relay(hub: &Arc<Hub>, account: &Arc<Account>, from: Source<'_>, request
             (report.machine, report.machine_name) = (from, name);
             let (host, _) = host(hub, account).await?;
             call(hub, account, &host, Call::OrchestratorReport { request_id, report }).await
+        }
+        RelayTo::Escalation { mut escalation } => {
+            let from = match from {
+                Source::Machine(from) => from.to_owned(),
+                Source::Client => escalation.origin_machine.clone(),
+            };
+            let name = account.name_of(&from).ok_or_else(|| format!("machine {from} is offline"))?;
+            if account.tab(&from, &escalation.origin_tab).is_none() {
+                return Err(format!("tab {} is not open on {name}", escalation.origin_tab));
+            }
+            (escalation.origin_machine, escalation.origin_machine_name) = (from, name);
+            match escalation.target_tier {
+                Decider::Orchestrator => {
+                    let (host, _) = host(hub, account).await?;
+                    call(hub, account, &host, Call::EscalationRequest { escalation }).await
+                }
+                Decider::Captain => {
+                    let Some(target_machine) = escalation.target_machine.clone() else {
+                        return Err("Captain escalation requires target_machine".into());
+                    };
+                    if account.dedicated(&target_machine) {
+                        return Err("a box cannot act as an escalation Captain".into());
+                    }
+                    let Some(target_tab) = escalation.target_tab.as_deref() else {
+                        return Err("Captain escalation requires target_tab".into());
+                    };
+                    if account.tab(&target_machine, target_tab).is_none() {
+                        return Err(format!("Captain tab {target_tab} is not open on target machine"));
+                    }
+                    call(hub, account, &target_machine, Call::EscalationRequest { escalation }).await
+                }
+                Decider::Auto => Err("invalid escalation tier".into()),
+            }
+        }
+        RelayTo::EscalationDecision { machine, id, tier, decision } => {
+            match tier {
+                Decider::Orchestrator => only_host(hub, account, &from, "decide an orchestrated permission escalation").await?,
+                Decider::Captain => {
+                    if let Source::Machine(m) = from {
+                        if account.dedicated(m) {
+                            return Err("a box cannot decide a relayed escalation".into());
+                        }
+                    }
+                }
+                Decider::Auto => return Err("invalid escalation tier".into()),
+            }
+            call(hub, account, &machine, Call::EscalationDecision { id, tier, decision }).await
         }
     }
 }

@@ -291,6 +291,7 @@ enum Audience {
     Everyone,
     GlobalOrchestrator,
     Captains,
+    Approvers,
     /// A thread the Way of working page opened to adjust the account's tastes.
     TasteChat,
 }
@@ -306,6 +307,7 @@ fn tool_definitions(reminders: bool, child: bool, seat: Seat) -> Value {
         Audience::Everyone => true,
         Audience::GlobalOrchestrator => global,
         Audience::Captains => seat == Seat::Captain,
+        Audience::Approvers => seat == Seat::Captain || global,
         Audience::TasteChat => seat == Seat::TasteChat,
     };
     let mut tools = if reminders { reminder_tools() } else { vec![] };
@@ -497,7 +499,7 @@ fn reminder_tools() -> Vec<Value> {
 
 /// Each project tool, named as `ProjectTool` tags it, and who is offered it. Every session gets the
 /// memory tools; one outside a project is told it has no memory.
-fn project_tools() -> [(Audience, serde_json::Value); 25] {
+fn project_tools() -> [(Audience, serde_json::Value); 26] {
     let no_args = serde_json::json!({ "type": "object", "properties": {} });
     let project = serde_json::json!({ "type": "string", "description": "The project's key from projects, its folder on this machine, or <machine>:<folder> for a folder on another machine." });
     let machine = serde_json::json!({ "type": "string", "description": "The machine's id or name from projects, with or without @. Pass it whenever projects lists the project on more than one machine." });
@@ -842,6 +844,20 @@ fn project_tools() -> [(Audience, serde_json::Value); 25] {
                 "required": ["plan", "reason"],
             },
         })),
+        (Audience::Approvers, serde_json::json!({
+            "name": "decide_permission",
+            "description": "Decides a pending permission, startup trust, or question escalation from a worker or Captain. Pass id from the escalation notice, decision (allow, deny, answer, or escalate), reason (required for deny, optional note for escalate/allow), and answer (required when decision is answer for a worker question).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "The escalation id from the notice." },
+                    "decision": { "type": "string", "enum": ["allow", "deny", "answer", "escalate"] },
+                    "reason": { "type": "string", "description": "Why (required for deny, optional note for escalate or allow)." },
+                    "answer": { "type": "string", "description": "Your answer text when decision is answer for an open question." },
+                },
+                "required": ["id", "decision"],
+            },
+        })),
     ]
 }
 
@@ -1057,6 +1073,7 @@ fn send(message: &Message) -> Result<String, String> {
                 | ProjectTool::RepoRead { .. }
                 | ProjectTool::RepoSearch { .. }
                 | ProjectTool::TellOrchestrator { .. }
+                | ProjectTool::DecidePermission { .. }
                 | ProjectTool::TasteGet { .. }
                 | ProjectTool::TasteSet { .. }
                 | ProjectTool::TasteReset { .. }
@@ -1500,6 +1517,7 @@ fn restore_var(name: &str, value: Option<String>) {
                 "mcp__pinned__plan_step",
                 "mcp__pinned__plan_fix",
                 "mcp__pinned__plan_close",
+                "mcp__pinned__decide_permission",
                 "mcp__pinned__convex_tables",
                 "mcp__pinned__convex_data",
                 "mcp__pinned__convex_run",
@@ -1525,7 +1543,7 @@ fn restore_var(name: &str, value: Option<String>) {
         assert_eq!(ask("memory_forget", serde_json::json!({"id": 3}), Some("tab-2")), Ok(r#"{"kind":"project","tab":"tab-2","tool":{"name":"memory_forget","id":3}}"#.into()));
         assert_eq!(ask("memory_set_weight", serde_json::json!({"id": 3, "weight": 2}), Some("tab-2")), Ok(r#"{"kind":"project","tab":"tab-2","tool":{"name":"memory_set_weight","id":3,"weight":2.0}}"#.into()));
         assert_eq!(ask("memory_save", serde_json::json!({"title": "Deploys"}), Some("tab-2")), Err("memory_save: missing field `text`".into()));
-        assert_eq!(ask("delegate", serde_json::json!({ "task": "Fix it." }), Some("tab-2")), Err("delegate: unknown variant `delegate`, expected one of `agents`, `work_cost`, `memory_search`, `memory_save`, `memory_forget`, `memory_set_weight`, `projects`, `send_to_captain`, `read_captain`, `waiting`, `sessions`, `read_session`, `repo_overview`, `repo_read`, `repo_search`, `tell_orchestrator`, `plan_set`, `plan_step`, `plan_fix`, `plan_close`, `taste_get`, `taste_set`, `taste_reset`, `actions`, `convex`, `act`".into()));
+        assert_eq!(ask("delegate", serde_json::json!({ "task": "Fix it." }), Some("tab-2")), Err("delegate: unknown variant `delegate`, expected one of `agents`, `work_cost`, `memory_search`, `memory_save`, `memory_forget`, `memory_set_weight`, `projects`, `send_to_captain`, `read_captain`, `waiting`, `sessions`, `read_session`, `repo_overview`, `repo_read`, `repo_search`, `tell_orchestrator`, `decide_permission`, `plan_set`, `plan_step`, `plan_fix`, `plan_close`, `taste_get`, `taste_set`, `taste_reset`, `actions`, `convex`, `act`".into()));
         assert_eq!(ask("agents", serde_json::json!({}), Some("")), Err("PINNED_TAB is not set: run this inside a pinned tab".into()));
         assert_eq!(
             ask("act", serde_json::json!({ "action": "rename_machine", "args": { "name": "Mini", "id": "m1" }, "request_id": "r-1" }), Some("tab-2")),
@@ -1732,7 +1750,7 @@ fn restore_var(name: &str, value: Option<String>) {
         assert_eq!(offered(None, None), today, "a plain thread sees what it saw before the global orchestrator");
         assert_eq!(offered(Some("worker"), None), [&today[..], &TEAM_WORKER].concat());
         assert_eq!(offered(Some("orchestrator"), None), [&today[..], &CAPTAIN_TOOLS, &TEAM_CAPTAIN].concat());
-        assert_eq!(offered(Some("global-orchestrator"), None), [&reminders[..], &["delegation_stats"], &memory, &["projects", "send_to_captain", "read_captain", "waiting", "sessions", "read_session", "repo_overview", "repo_read", "repo_search"]].concat());
+        assert_eq!(offered(Some("global-orchestrator"), None), [&reminders[..], &["delegation_stats"], &memory, &["projects", "send_to_captain", "read_captain", "waiting", "sessions", "read_session", "repo_overview", "repo_read", "repo_search", "decide_permission"]].concat());
         assert_eq!(offered(Some("taste-chat"), None), [&today[..], &["taste_get", "taste_set", "taste_reset"]].concat(), "only a taste chat may change the way of working");
         assert_eq!(offered(Some("taste-chat"), Some("task-1")), [&reminders[..], &["orchestrator_capabilities", "task_status", "task_cancel"], &memory, &TEAM_WORKER].concat(), "a taste chat's delegated child can't");
         assert_eq!(offered(Some("global-orchestrator"), Some("task-1")), [&reminders[..], &["orchestrator_capabilities", "task_status", "task_cancel"], &memory, &TEAM_WORKER].concat(), "a delegated child plays no role");
@@ -1758,7 +1776,7 @@ fn restore_var(name: &str, value: Option<String>) {
     }
 
     /// What a Captain is offered on top of what a plain thread is.
-    const CAPTAIN_TOOLS: [&str; 5] = ["tell_orchestrator", "plan_set", "plan_step", "plan_fix", "plan_close"];
+    const CAPTAIN_TOOLS: [&str; 6] = ["tell_orchestrator", "plan_set", "plan_step", "plan_fix", "plan_close", "decide_permission"];
     /// Team tools a worker is offered, after the project tools: the board's, and a room seat's.
     const TEAM_WORKER: [&str; 5] = ["board_note", "board_read", "room_post", "room_read", "room_done"];
     /// Team tools a project's Captain is offered. `room_done` is a seat's.

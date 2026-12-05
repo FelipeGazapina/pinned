@@ -56,7 +56,7 @@ const START_WAIT: Duration = Duration::from_secs(5);
 const REST_AFTER: Duration = Duration::from_secs(2 * 60);
 const REST_LOOK_EVERY: Duration = Duration::from_secs(15);
 /// About when a parent should hear that its worker can't start without the user.
-const FIRST_RUN_WAIT: Duration = Duration::from_secs(60);
+const FIRST_RUN_WAIT: Duration = Duration::from_secs(10);
 /// How long a headless `claude -p` may take: under the hub's wait for a machine's answer, so the
 /// caller hears why instead of the hub giving up.
 pub const HEADLESS_WAIT: Duration = Duration::from_secs(240);
@@ -194,6 +194,7 @@ impl Launch {
         hooks::write_settings(&settings, exe)?;
         hooks::write_global_settings(&files.join(hooks::GLOBAL_SETTINGS), exe)?;
         hooks::write_worker_settings(&files.join(hooks::WORKER_SETTINGS), exe)?;
+        hooks::write_captain_settings(&files.join(hooks::CAPTAIN_SETTINGS), exe)?;
         let mcp_config = files.join("claude-mcp.json");
         reminders::write_mcp_config(&mcp_config, exe, true)?;
         let plugin_dir = files.join("plugin");
@@ -242,6 +243,8 @@ impl Launch {
             self.settings.with_file_name(hooks::GLOBAL_SETTINGS)
         } else if env.iter().any(|(k, v)| k == ROLE_ENV && Role::parse(v) == Some(Role::Worker)) {
             self.settings.with_file_name(hooks::WORKER_SETTINGS)
+        } else if env.iter().any(|(k, v)| k == ROLE_ENV && Role::parse(v) == Some(Role::Orchestrator)) {
+            self.settings.with_file_name(hooks::CAPTAIN_SETTINGS)
         } else {
             self.settings.clone()
         }
@@ -1002,13 +1005,18 @@ impl Tab {
         (self.permission_mode, self.read_only, self.bypass) = (Some(crate::delegate::READ_ONLY_MODE.into()), true, false);
     }
 
+    /// Whether this tab runs with full access, either by bypass flag or by reporting `bypassPermissions`.
+    fn has_full_access(&self) -> bool {
+        !self.permission_unknown && !self.reads_only() && (self.bypass || self.permission_mode.as_deref() == Some("bypassPermissions"))
+    }
+
     /// What a child of this tab may do. Shift+Tab leaves the mode unknown until a hook reports it,
     /// and an unknown mode is read-only.
     fn child_access(&self) -> crate::delegate::Access {
         if self.permission_unknown || self.reads_only() {
             crate::delegate::Access::ReadOnly
         } else {
-            crate::delegate::Access::derive(self.bypass, false)
+            crate::delegate::Access::derive(self.has_full_access(), false)
         }
     }
 
@@ -1302,6 +1310,7 @@ pub struct Machine {
     mcp_loaded: Mutex<Option<Vec<mcp::Load>>>,
     /// A session start already waited for the link to load the MCP servers.
     mcp_waited: AtomicBool,
+    escalations: Arc<crate::escalation::EscalationStore>,
     global: Mutex<global::Settings>,
     /// When this machine archives a finished session on its own.
     auto_archive: Mutex<crate::auto_archive::Settings>,
@@ -1529,6 +1538,7 @@ impl Machine {
             tastes_shared: Arc::default(),
             mcp_loaded: Mutex::default(),
             mcp_waited: AtomicBool::new(false),
+            escalations: Arc::new(crate::escalation::EscalationStore::new()),
             global: Mutex::new(global::Settings::load(dir.as_deref())),
             auto_archive: Mutex::new(crate::auto_archive::Settings::load(dir.as_deref())),
             auto_archive_kept: Mutex::default(),
@@ -1831,6 +1841,8 @@ impl Machine {
             Call::OpenOrchestrator { path } => json(self.open_orchestrator(&path)?),
             Call::Enqueue { path, text, request_id, sender, busy } => json(self.enqueue_to_captain(&path, &text, &request_id, &sender, busy)?),
             Call::OrchestratorReport { request_id, report } => json(self.deliver_report(&request_id, &report)?),
+            Call::EscalationRequest { escalation } => json(self.receive_escalation(escalation)?),
+            Call::EscalationDecision { id, tier, decision } => json(self.receive_escalation_decision(&id, tier, decision)?),
             Call::OpenGlobalOrchestrator => json(self.open_global_orchestrator()?),
             Call::OpenTasteChat { scope, path } => json(self.open_taste_chat(&scope, path.as_deref())?),
             Call::Delegate { origin, request, repo, token } => self.start_for_origin(origin, *request, repo, token).and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string())),
@@ -2006,6 +2018,9 @@ impl Machine {
             Call::OpenTask { tab, task } => json(self.open_delegated(&tab, &task)?),
             Call::DeliverTask { tab, task } => json(self.deliver_task(&tab, &task)?),
             Call::CancelTask { tab, task } => {
+                if let Some(child_tab) = self.delegates.get(&task).and_then(|t| t.thread).map(|t| t.tab) {
+                    self.escalations.cancel_for_tab(&child_tab);
+                }
                 let path = self.launch.path_env.clone();
                 json(self.delegates.cancel(
                     &crate::delegate::Caller { tab: Some(tab), task: None },
@@ -2573,7 +2588,8 @@ impl Machine {
         if account.provider == Provider::Antigravity && resumed.as_ref().is_some_and(|session| self.find_transcript(&account, session).is_none()) {
             return Err("No conversation found".into());
         }
-        let id = self.add_tab(cwd, account, args, run.env.clone(), false, resumed);
+        let bypass = flag("--permission-mode").as_deref() == Some("bypassPermissions");
+        let id = self.add_tab(cwd, account, args, run.env.clone(), bypass, resumed);
         self.emit_tabs();
         Ok(id)
     }
@@ -2962,11 +2978,29 @@ impl Machine {
         }
     }
 
+    fn trusts_folder(&self, cwd: &Path) -> bool {
+        let real_path = |p: &Path| dunce::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+        let canon = real_path(cwd);
+        if self.made_folders.covers(cwd) || canon == self.global_folder() || canon == real_path(&self.scratch) {
+            return true;
+        }
+        let harness_accounts: Vec<Account> = self.accounts.list().into_iter().filter(|a| a.provider.spec().harness).collect();
+        if harness_accounts.iter().any(|a| crate::first_run::trusted(&self.claude_config(a), cwd)) {
+            return true;
+        }
+        if let Some(main) = crate::mcp::main_checkout(cwd) {
+            if self.made_folders.covers(&main) || harness_accounts.iter().any(|a| crate::first_run::trusted(&self.claude_config(a), &main)) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Answers Claude Code's first-run screens in `account`'s config before the session would show
-    /// them: onboarding and a theme, and trust when pinned made `cwd`. The settings every session
+    /// them: onboarding and a theme, and trust when pinned trusts `cwd`. The settings every session
     /// loads skip the bypass warning.
     fn seed_first_run(&self, account: &Account, cwd: &Path) {
-        let trust = self.made_folders.covers(cwd).then_some(cwd);
+        let trust = self.trusts_folder(cwd).then_some(cwd);
         if let Err(e) = crate::first_run::seed(&self.claude_config(account), trust) {
             eprintln!("pinned: {e}");
         }
@@ -2978,7 +3012,7 @@ impl Machine {
     fn watch_first_run(&self, tab: &str) {
         let Ok(screen) = self.tab(tab, |t| t.screen.clone()) else { return };
         let session = screen.lock().unwrap().session;
-        let (me, tab, wait, limit) = (self.me.clone(), tab.to_owned(), self.launch.first_run_wait, self.launch.starting_limit);
+        let (me, tab, wait, mut limit) = (self.me.clone(), tab.to_owned(), self.launch.first_run_wait, self.launch.starting_limit);
         let begun = Instant::now();
         std::thread::spawn(move || {
             let mut answered = vec![];
@@ -2994,11 +3028,12 @@ impl Machine {
                     return;
                 }
                 let Ok(Some((cwd, bypass, agent))) = machine.tab(&tab, |t| (t.session.is_some() && (t.status.is_none() || t.owes_turn)).then(|| (t.cwd.clone(), t.bypass, t.account.provider.spec().name))) else { return };
-                let Some(found) = crate::first_run::showing(&machine.screen_text(&tab)) else { continue };
+                let screen_text = machine.screen_text(&tab);
+                let Some(found) = crate::first_run::showing(&screen_text) else { continue };
                 if answered.contains(&found) {
                     continue;
                 }
-                match crate::first_run::answer(found, agent, &cwd, machine.made_folders.covers(&cwd), bypass) {
+                match crate::first_run::answer(found, agent, &cwd, machine.trusts_folder(&cwd), bypass) {
                     Ok(keys) => {
                         for (i, key) in keys.iter().enumerate() {
                             // Each key alone, or the TUI takes them as one paste.
@@ -3011,7 +3046,52 @@ impl Machine {
                         // The next screen follows at once.
                         pause = wait.min(Duration::from_secs(2));
                     }
-                    Err(reason) => return machine.end_start(&tab, reason),
+                    Err(reason) => {
+                        if matches!(found, crate::first_run::Screen::Trust | crate::first_run::Screen::McpApproval | crate::first_run::Screen::DocsServer) {
+                            if let Ok((account, Some((Role::Worker | Role::Orchestrator, _)))) = machine.tab(&tab, |t| (t.account.clone(), role_of(&t.env))) {
+                                let startup = match found {
+                                    crate::first_run::Screen::Trust => crate::escalation::StartupKind::Trust,
+                                    crate::first_run::Screen::McpApproval => crate::escalation::StartupKind::McpApproval,
+                                    crate::first_run::Screen::DocsServer => crate::escalation::StartupKind::DocsServer,
+                                    _ => unreachable!(),
+                                };
+                                let subject = crate::escalation::Subject::StartupScreen {
+                                    screen: startup,
+                                    folder: cwd.display().to_string(),
+                                    detail: reason.clone(),
+                                };
+                                let esc_started = Instant::now();
+                                let outcome = machine.escalate(&tab, subject);
+                                limit += esc_started.elapsed();
+                                match outcome {
+                                    crate::escalation::Outcome::Allow { .. } => {
+                                        if screen.lock().unwrap().session != session {
+                                            return;
+                                        }
+                                        if found == crate::first_run::Screen::Trust {
+                                            let _ = crate::first_run::seed(&machine.claude_config(&account), Some(&cwd));
+                                        }
+                                        if let Some(keys) = crate::first_run::accept_keys(found, &screen_text) {
+                                            for (i, key) in keys.iter().enumerate() {
+                                                if i > 0 {
+                                                    std::thread::sleep(Duration::from_millis(300));
+                                                }
+                                                let _ = machine.tab(&tab, |t| t.session.as_mut().map(|s| s.write(key.as_bytes())));
+                                            }
+                                            answered.push(found);
+                                            pause = wait.min(Duration::from_secs(2));
+                                            continue;
+                                        }
+                                    }
+                                    crate::escalation::Outcome::Deny { by, reason: why } => {
+                                        return machine.end_start(&tab, format!("Denied by {}: {why}", by.label()));
+                                    }
+                                    crate::escalation::Outcome::AskHuman { .. } | crate::escalation::Outcome::Answer { .. } => {}
+                                }
+                            }
+                        }
+                        return machine.end_start(&tab, reason);
+                    }
                 }
             }
             // A fresh start that never reported, or whose first prompt never started a turn, at its
@@ -3506,6 +3586,7 @@ impl Machine {
 
     /// Ends the tab's session and forgets it. Answers whether no tab is left.
     pub fn close_tab(&self, tab: &str) -> bool {
+        self.escalations.cancel_for_tab(tab);
         let path = self.launch.path_env.clone();
         for id in self.delegates.running_under(tab) {
             let _ = self.delegates.cancel_tree(&id, "the parent tab closed", path.as_deref());
@@ -3872,6 +3953,18 @@ impl Machine {
     /// the tab's other news, or answers busy under `BusyPolicy::Refuse`. Starting with the prompt
     /// instead of typing it keeps a startup dialog from taking its Enter.
     fn hand_to(&self, tab: &str, line: &str, request_id: &str, busy: BusyPolicy, sent: &global::Ledger) -> Result<Handoff, String> {
+        self.hand_to_inner(tab, line, request_id, busy, sent.started(tab), sent.queued_on(tab))
+    }
+
+    fn deliver_escalation_notice(&self, tab: &str, line: &str, request_id: &str) -> Result<Handoff, String> {
+        let (ours, queued) = {
+            let sent = self.sent.lock().unwrap();
+            (sent.started(tab), sent.queued_on(tab))
+        };
+        self.hand_to_inner(tab, line, request_id, BusyPolicy::Queue, ours, queued)
+    }
+
+    fn hand_to_inner(&self, tab: &str, line: &str, request_id: &str, busy: BusyPolicy, ours: bool, queued_on: usize) -> Result<Handoff, String> {
         #[derive(PartialEq)]
         enum Ready {
             Stopped,
@@ -3880,7 +3973,6 @@ impl Machine {
             Idle,
             Busy,
         }
-        let ours = sent.started(tab);
         let ready = self.tab(tab, |t| match &t.session {
             None if t.starting => Ready::Busy,
             None => Ready::Stopped,
@@ -3910,9 +4002,251 @@ impl Machine {
                 self.delegates.queue_request(tab, session, line.to_owned(), request_id.to_owned());
                 self.arm_delegate_pass();
                 self.emit_tabs();
-                Ok(Handoff::Queued { position: sent.queued_on(tab) + 1, tab: id })
+                Ok(Handoff::Queued { position: queued_on + 1, tab: id })
             }
         }
+    }
+
+    /// Resolves a permission, startup screen, or open question through Tier 0 (auto) -> Tier 1
+    /// (Captain) -> Tier 2 (Global Orchestrator) -> Tier 3 (`AskHuman`).
+    pub fn escalate(&self, tab: &str, subject: crate::escalation::Subject) -> crate::escalation::Outcome {
+        use crate::escalation::{authority, fast_path, format_notice, Authority, Decider, Outcome, RelayEscalation, StartupKind, Subject, TierWait};
+
+        let Ok((role_and_project, cwd, title, spawned_by, origin, is_global)) = self.tab(tab, |t| {
+            (role_of(&t.env), t.cwd.clone(), t.title.clone(), t.spawned_by.clone(), t.origin.clone(), global::is_global(&t.env))
+        }) else {
+            return Outcome::AskHuman { reason: "session not found".into() };
+        };
+        if is_global {
+            return Outcome::AskHuman { reason: "global orchestrator does not escalate".into() };
+        }
+        let Some((role, project)) = role_and_project else {
+            return Outcome::AskHuman { reason: "only workers and Captains escalate".into() };
+        };
+        if !matches!(role, Role::Worker | Role::Orchestrator) {
+            return Outcome::AskHuman { reason: "only workers and Captains escalate".into() };
+        }
+        if matches!(&subject, Subject::StartupScreen { screen: StartupKind::Trust, .. }) && self.trusts_folder(&cwd) {
+            return Outcome::Allow { by: Decider::Auto, note: Some("folder already trusted".into()) };
+        }
+        let requester_is_worker = role == Role::Worker;
+        let requester_is_captain = role == Role::Orchestrator;
+        let project_str = project.display().to_string();
+        let from_label = title.unwrap_or_else(|| if requester_is_captain { "Captain".into() } else { "Worker".into() });
+
+        let local_captain = if requester_is_worker {
+            spawned_by
+                .filter(|id| id != tab && self.tab(id, |t| matches!(role_of(&t.env), Some((Role::Orchestrator, _)))).unwrap_or(false))
+                .or_else(|| self.live_tab(&role_env(Role::Orchestrator, &project)))
+                .or_else(|| self.find_tab(&role_env(Role::Orchestrator, &project)))
+        } else {
+            None
+        };
+        if let Some(cap_tab) = &local_captain {
+            let cap_full = self.tab(cap_tab, |t| t.has_full_access()).unwrap_or(false);
+            if let Some(out) = fast_path(requester_is_worker, cap_full, &subject) {
+                return out;
+            }
+        }
+
+        let (id, _guard) = self.escalations.open_local(tab, subject.clone(), Decider::Captain, None);
+        let mut captain_note: Option<String> = None;
+
+        if requester_is_worker {
+            if let Some(cap_tab) = local_captain {
+                let (cap_full, cap_ro) = self.tab(&cap_tab, |t| (t.has_full_access(), t.reads_only())).unwrap_or((false, true));
+                if authority(Decider::Captain, cap_full, cap_ro, &subject) != Authority::MustSkip {
+                    self.escalations.set_waiting(&id, Decider::Captain, Some(cap_tab.clone()));
+                    let notice = format_notice(&id, Decider::Captain, cap_full, &from_label, &project_str, &subject, None);
+                    if self.deliver_escalation_notice(&cap_tab, &notice, &id).is_ok() {
+                        match self.escalations.wait_tier(&id, Decider::Captain) {
+                            TierWait::Resolved(out) => return out,
+                            TierWait::Escalate { note } => captain_note = note,
+                        }
+                    }
+                }
+            } else if let Some(origin) = origin {
+                self.escalations.set_waiting(&id, Decider::Captain, None);
+                let escalation = RelayEscalation {
+                    id: id.clone(),
+                    origin_machine: String::new(),
+                    origin_machine_name: String::new(),
+                    origin_tab: tab.to_owned(),
+                    project: project_str.clone(),
+                    requester_title: from_label.clone(),
+                    requester_is_captain: false,
+                    target_tier: Decider::Captain,
+                    target_machine: Some(origin.machine),
+                    target_tab: Some(origin.tab),
+                    subject: subject.clone(),
+                    captain_note: None,
+                };
+                match self.call_hub(HubCall::Relay { request_id: format!("esc-cap:{id}"), to: global::RelayTo::Escalation { escalation } }) {
+                    Ok(val) if val.as_str() == Some("auto-approved") => {
+                        return Outcome::Allow { by: Decider::Auto, note: Some("auto-approved: Captain has Full access".into()) };
+                    }
+                    Ok(_) => match self.escalations.wait_tier(&id, Decider::Captain) {
+                        TierWait::Resolved(out) => return out,
+                        TierWait::Escalate { note } => captain_note = note,
+                    },
+                    Err(_) => {}
+                }
+            }
+        }
+
+        if self.global_settings().host {
+            let existing_tab = self.find_tab(&global::env());
+            let orch_full = existing_tab.as_deref().and_then(|t| self.tab(t, |tab| tab.has_full_access()).ok()).unwrap_or(false);
+            if authority(Decider::Orchestrator, orch_full, false, &subject) == Authority::MustSkip {
+                return Outcome::AskHuman { reason: "Global Orchestrator does not have Full access".into() };
+            }
+            let global_tab = match existing_tab {
+                Some(t) => t,
+                None => match self.open_global_orchestrator() {
+                    Ok(t) => t,
+                    Err(e) => return Outcome::AskHuman { reason: e },
+                },
+            };
+            self.escalations.set_waiting(&id, Decider::Orchestrator, Some(global_tab.clone()));
+            let notice = format_notice(&id, Decider::Orchestrator, orch_full, &from_label, &project_str, &subject, captain_note.as_deref());
+            if let Err(e) = self.deliver_escalation_notice(&global_tab, &notice, &format!("orch:{id}")) {
+                return Outcome::AskHuman { reason: e };
+            }
+            match self.escalations.wait_tier(&id, Decider::Orchestrator) {
+                TierWait::Resolved(out) => out,
+                TierWait::Escalate { note } => Outcome::AskHuman {
+                    reason: note.unwrap_or_else(|| "escalated by Global Orchestrator".into()),
+                },
+            }
+        } else {
+            self.escalations.set_waiting(&id, Decider::Orchestrator, None);
+            let escalation = RelayEscalation {
+                id: id.clone(),
+                origin_machine: String::new(),
+                origin_machine_name: String::new(),
+                origin_tab: tab.to_owned(),
+                project: project_str,
+                requester_title: from_label,
+                requester_is_captain,
+                target_tier: Decider::Orchestrator,
+                target_machine: None,
+                target_tab: None,
+                subject,
+                captain_note,
+            };
+            if let Err(e) = self.call_hub(HubCall::Relay { request_id: format!("esc-orch:{id}"), to: global::RelayTo::Escalation { escalation } }) {
+                return Outcome::AskHuman { reason: e };
+            }
+            match self.escalations.wait_tier(&id, Decider::Orchestrator) {
+                TierWait::Resolved(out) => out,
+                TierWait::Escalate { note } => Outcome::AskHuman {
+                    reason: note.unwrap_or_else(|| "escalated by Global Orchestrator".into()),
+                },
+            }
+        }
+    }
+
+    pub fn receive_escalation(&self, esc: crate::escalation::RelayEscalation) -> Result<String, String> {
+        use crate::escalation::{authority, format_notice, Authority, Decider, RemoteEntry};
+
+        let from_label = if esc.origin_machine_name.is_empty() {
+            esc.requester_title.clone()
+        } else {
+            format!("{} (on {})", esc.requester_title, esc.origin_machine_name)
+        };
+        match esc.target_tier {
+            Decider::Orchestrator => {
+                if !self.global_settings().host {
+                    return Err("this machine does not host the Global Orchestrator".into());
+                }
+                let existing_tab = self.find_tab(&global::env());
+                let orch_full = existing_tab.as_deref().and_then(|t| self.tab(t, |tab| tab.has_full_access()).ok()).unwrap_or(false);
+                if authority(Decider::Orchestrator, orch_full, false, &esc.subject) == Authority::MustSkip {
+                    return Err("Global Orchestrator does not have Full access".into());
+                }
+                let global_tab = match existing_tab {
+                    Some(t) => t,
+                    None => self.open_global_orchestrator()?,
+                };
+                self.escalations.register_remote(RemoteEntry {
+                    id: esc.id.clone(),
+                    origin_machine: esc.origin_machine.clone(),
+                    origin_tab: esc.origin_tab.clone(),
+                    target_tier: Decider::Orchestrator,
+                    target_tab: Some(global_tab.clone()),
+                    subject: esc.subject.clone(),
+                    created_at: Instant::now(),
+                });
+                let notice = format_notice(&esc.id, Decider::Orchestrator, orch_full, &from_label, &esc.project, &esc.subject, esc.captain_note.as_deref());
+                self.deliver_escalation_notice(&global_tab, &notice, &format!("remote-orch:{}", esc.id))?;
+                Ok("delivered".into())
+            }
+            Decider::Captain => {
+                let target_tab = esc.target_tab.clone().ok_or("missing target Captain tab")?;
+                let (cap_full, cap_ro, is_captain) = self.tab(&target_tab, |t| {
+                    (t.has_full_access(), t.reads_only(), matches!(role_of(&t.env), Some((Role::Orchestrator, _))))
+                })?;
+                if !is_captain {
+                    return Err("target tab is not a Captain".into());
+                }
+                if crate::escalation::fast_path(!esc.requester_is_captain, cap_full, &esc.subject).is_some() {
+                    return Ok("auto-approved".into());
+                }
+                if authority(Decider::Captain, cap_full, cap_ro, &esc.subject) == Authority::MustSkip {
+                    return Err("Captain cannot handle this escalation".into());
+                }
+                self.escalations.register_remote(RemoteEntry {
+                    id: esc.id.clone(),
+                    origin_machine: esc.origin_machine.clone(),
+                    origin_tab: esc.origin_tab.clone(),
+                    target_tier: Decider::Captain,
+                    target_tab: Some(target_tab.clone()),
+                    subject: esc.subject.clone(),
+                    created_at: Instant::now(),
+                });
+                let notice = format_notice(&esc.id, Decider::Captain, cap_full, &from_label, &esc.project, &esc.subject, esc.captain_note.as_deref());
+                self.deliver_escalation_notice(&target_tab, &notice, &format!("remote-cap:{}", esc.id))?;
+                Ok("delivered".into())
+            }
+            Decider::Auto => Err("invalid escalation tier".into()),
+        }
+    }
+
+    pub fn decide_permission(&self, tab: &str, id: &str, decision: &str, reason: Option<String>, answer: Option<String>) -> Result<String, String> {
+        use crate::escalation::{ApplyResult, Decider, Decision};
+
+        let (is_global, role, full_access, read_only) = self.tab(tab, |t| {
+            (global::is_global(&t.env), role_of(&t.env), t.has_full_access(), t.reads_only())
+        })?;
+        let actor = if is_global {
+            Decider::Orchestrator
+        } else if matches!(role, Some((Role::Orchestrator, _))) {
+            Decider::Captain
+        } else {
+            return Err("only a Captain or the Global Orchestrator may call decide_permission".into());
+        };
+        let parsed = match decision {
+            "allow" => Decision::Allow { note: reason },
+            "deny" => Decision::Deny { reason: reason.unwrap_or_default() },
+            "answer" => Decision::Answer { text: answer.unwrap_or_default() },
+            "escalate" => Decision::Escalate { reason },
+            other => return Err(format!("unknown decision {other:?}: use allow, deny, answer, or escalate")),
+        };
+        match self.escalations.apply_decision(id, actor, tab, full_access, read_only, parsed)? {
+            ApplyResult::Local(summary) => Ok(summary),
+            ApplyResult::RelayBack { origin_machine, id, decision, summary } => {
+                self.call_hub(HubCall::Relay {
+                    request_id: format!("esc-dec:{id}"),
+                    to: global::RelayTo::EscalationDecision { machine: origin_machine, id, tier: actor, decision },
+                })?;
+                Ok(summary)
+            }
+        }
+    }
+
+    pub fn receive_escalation_decision(&self, id: &str, tier: crate::escalation::Decider, decision: crate::escalation::Decision) -> Result<String, String> {
+        self.escalations.apply_remote_decision(id, tier, decision)?;
+        Ok("recorded".into())
     }
 
     /// Hands `message` to `project`'s Capitão: on this machine when the project is here and
@@ -4420,6 +4754,9 @@ impl Machine {
                 Some((Role::Orchestrator, project)) => text_json(self.report_up(tab, &project, text, vec![])?),
                 _ => Err("only a project's Capitão reports to the global orchestrator".into()),
             },
+            ProjectTool::DecidePermission { id, decision, reason, answer } => {
+                self.decide_permission(tab, &id, &decision, reason, answer)
+            }
             ProjectTool::MemorySearch { query, limit } => {
                 let found = self.memories.search(&self.project_of_tab(tab)?, &query, limit.unwrap_or(SEARCH_LIMIT))?;
                 if found.is_empty() {
@@ -5787,6 +6124,7 @@ impl Machine {
                 Message::Team { tab, task, tool } => machine.team_tool(tab.as_deref(), task.as_deref(), tool),
                 Message::Bunny { tab, task, call } => machine.bunny(tab.as_deref(), task.as_deref(), call),
                 Message::Guard { tab, tool, input } => machine.guard(&tab, &tool, &input),
+                Message::Escalate { tab, subject } => serde_json::to_string(&machine.escalate(&tab, subject)).map_err(|e| e.to_string()),
                 message => other(message),
             };
             reply.into()
@@ -5819,6 +6157,7 @@ impl Machine {
             (ids, owned)
         };
         for tab in &tabs {
+            self.escalations.cancel_for_tab(tab);
             self.delegates.drop_kept_worktrees(tab, &owned, path.as_deref());
         }
         // The hub socket is still up. Clients drop these ids before a call can land on a cleared map.
@@ -5989,6 +6328,9 @@ impl Machine {
 
     fn task_cancel(&self, tab: Option<String>, task: Option<String>, id: &str, reason: &str) -> Result<String, String> {
         let caller = Self::require_caller(tab, task)?;
+        if let Some(child_tab) = self.delegates.get(id).and_then(|t| t.thread).map(|t| t.tab) {
+            self.escalations.cancel_for_tab(&child_tab);
+        }
         let remote = self.delegates.get(id).filter(|t| !t.state.terminal()).and_then(|t| t.remote);
         let mut note = None;
         if let (Some(remote), Some(tab)) = (remote, caller.tab.as_deref()) {
@@ -7144,10 +7486,15 @@ impl Machine {
             let asking = tabs.values().filter(|t| t.status == Some(AgentStatus::NeedsInput) && t.interrupted).filter_map(|t| t.task.clone()).collect();
             (asking, tabs.iter().filter_map(|(id, t)| Some((id.clone(), t.task.clone()?))).collect())
         };
-        // Open questions wait on the user however the session's hooks report it.
+        // Open questions and active escalations wait on a decision however the session's hooks report it.
         {
             let questions = self.questions.lock().unwrap();
-            waiting.extend(tasks.into_iter().filter(|(tab, _)| questions.open_on(tab).is_some()).map(|(_, task)| task));
+            waiting.extend(
+                tasks
+                    .into_iter()
+                    .filter(|(tab, _)| questions.open_on(tab).is_some() || self.escalations.has_pending_for_tab(tab))
+                    .map(|(_, task)| task),
+            );
             waiting.extend(questions.waiting_tasks().map(str::to_owned));
         }
         self.delegates.note_user_waits(&waiting, now);
@@ -11690,6 +12037,7 @@ pub(crate) mod tests {
         let shared = root.join("claude-settings.json");
         hooks::write_settings(&shared, Path::new("/opt/pinned/bin/pinned")).unwrap();
         hooks::write_worker_settings(&shared.with_file_name(hooks::WORKER_SETTINGS), Path::new("/opt/pinned/bin/pinned")).unwrap();
+        hooks::write_captain_settings(&shared.with_file_name(hooks::CAPTAIN_SETTINGS), Path::new("/opt/pinned/bin/pinned")).unwrap();
         let claude = claude_keeping_settings(root);
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), settings: shared.clone(), ..launch() }, Some(root.join("config")), None, |_| {});
         (m, shared)
@@ -11753,7 +12101,7 @@ pub(crate) mod tests {
         let app = Path::new("/work/app");
         let file = |env: Vec<(String, String)>| launch.shared_settings(&env).file_name().unwrap().to_string_lossy().into_owned();
         assert_eq!(file(role_env(Role::Worker, app)), hooks::WORKER_SETTINGS);
-        assert_eq!(file(role_env(Role::Orchestrator, app)), "claude-settings.json", "a Captain");
+        assert_eq!(file(role_env(Role::Orchestrator, app)), hooks::CAPTAIN_SETTINGS, "a Captain");
         assert_eq!(file(role_env(Role::Reviewer, app)), "claude-settings.json", "a reviewer");
         assert_eq!(file(vec![]), "claude-settings.json", "a plain thread");
         assert_eq!(file(global::env()), hooks::GLOBAL_SETTINGS);
@@ -12269,7 +12617,7 @@ pub(crate) mod tests {
         let captain = m.open_orchestrator(&app).unwrap();
         m.start_claude(&captain, 80, 24).unwrap();
         let args = started(&pinned, &captain);
-        assert_eq!(args[..7], [home.as_str(), "antigravity", agy.as_str(), "--settings", "s", "--plugin-dir", "p"]);
+        assert_eq!(args[..7], [home.as_str(), "antigravity", agy.as_str(), "--settings", hooks::CAPTAIN_SETTINGS, "--plugin-dir", "p"]);
         assert!(args.iter().any(|a| a == "--append-system-prompt"), "the Captain knows its role: {args:?}");
 
         let target = json!({ "providerInstanceId": "google", "model": "gemini-3.8-flash", "options": { "effort": "low" } });
@@ -14837,7 +15185,7 @@ while True:
         let opened = enqueue(&m, &path, "Ship the form.", "r-1").unwrap();
         let tab = opened["tab"].as_str().unwrap().to_owned();
         assert_eq!(opened, json!({ "outcome": "iniciado", "tab": tab }), "the project had no Capitão");
-        assert_eq!(started(&claude, &tab), [&path, "orchestrator", &path, "--settings", "s", "--plugin-dir", "p", "[Orchestrator] Ship the form.", "--append-system-prompt", &capitao]);
+        assert_eq!(started(&claude, &tab), [&path, "orchestrator", &path, "--settings", hooks::CAPTAIN_SETTINGS, "--plugin-dir", "p", "[Orchestrator] Ship the form.", "--append-system-prompt", &capitao]);
         assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })), "the message it started on was not taken yet");
 
         let api = dir.join("api");
@@ -15778,7 +16126,7 @@ while True:
         let tab = m.call(Call::OpenOrchestrator { path: path.clone() }).unwrap().as_str().unwrap().to_owned();
         m.start_claude(&tab, 80, 24).unwrap();
         let capitao = format!("{}\n\n{}\n\n{}\n\n{}\n\n{approval}", Role::Orchestrator.prompt(), taste::Taste::default().brief(), taste::Taste::default().limits().hint(), global::captain_prompt("Orchestrator", global::ReportPolicy::Auto));
-        assert_eq!(started(&claude, &tab), [&path, "orchestrator", &path, "--settings", "s", "--plugin-dir", "p", "--append-system-prompt", &capitao], "the approval text follows the Capitão's own");
+        assert_eq!(started(&claude, &tab), [&path, "orchestrator", &path, "--settings", hooks::CAPTAIN_SETTINGS, "--plugin-dir", "p", "--append-system-prompt", &capitao], "the approval text follows the Capitão's own");
 
         let global_tab = m.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
         m.start_claude(&global_tab, 80, 24).unwrap();
@@ -15846,7 +16194,7 @@ while True:
         m.start_claude(&tab, 80, 24).unwrap();
         let args = started(&claude, &tab);
         let prompt = format!("{}\n\n{}\n\n{}\n\n{}\n\n{}", crate::device::AGENT_PROMPT, Role::Orchestrator.prompt(), taste::Taste::default().brief(), taste::Taste::default().limits().hint(), global::captain_prompt("Orchestrator", global::ReportPolicy::Auto));
-        assert_eq!(args, [&path, "orchestrator", &path, "--settings", "s", "--plugin-dir", "p", "--append-system-prompt", &prompt]);
+        assert_eq!(args, [&path, "orchestrator", &path, "--settings", hooks::CAPTAIN_SETTINGS, "--plugin-dir", "p", "--append-system-prompt", &prompt]);
         assert_eq!(m.view(&tab).unwrap().role, Some(Role::Orchestrator));
         let review = project.join(".claude/worktrees/pinned-1/src").display().to_string();
         m.record_event(AgentEvent { status: AgentStatus::Working, cwd: Some(review), message: None, tab: Some(tab.clone()), session: Some("s1".into()), title: None, resume_at: None, prompt: None, snapshot: None, permission_mode: None, hook_feedback: false, reply: None });
@@ -15889,7 +16237,7 @@ Review each worker's diff before you accept its work.
 Deploys go through the VPS.";
         let cap = "pinned enforces these delegation limits on delegate_task: at most 4 workers at once, models up to the mid tier, effort up to max, 480 minutes per worker, US$ 2.00 per worker. A call past them is refused, and a worker past its time or budget is stopped; if a limit blocks you, tell the user to raise it in Settings › Way of working rather than working around it. The tier covers the model each worker runs on, not the models it picks for its own subagents.";
         let capitao = format!("{}\n\n{site_brief}\n\n{cap}\n\n{}", Role::Orchestrator.prompt(), global::captain_prompt("Orchestrator", global::ReportPolicy::Auto));
-        assert_eq!(started(&claude, &tab), [&path, "orchestrator", &path, "--settings", "s", "--plugin-dir", "p", "--append-system-prompt", &capitao]);
+        assert_eq!(started(&claude, &tab), [&path, "orchestrator", &path, "--settings", hooks::CAPTAIN_SETTINGS, "--plugin-dir", "p", "--append-system-prompt", &capitao]);
         assert_eq!(asked.load(Ordering::SeqCst), 1, "the Capitão's start asked the hub once");
         let kept: Value = serde_json::from_slice(&std::fs::read(config.join("taste.json")).unwrap()).unwrap();
         assert_eq!(kept["projects"], account["projects"], "the hub's answer is kept for when it can't answer");
@@ -16325,7 +16673,7 @@ Have another model review a risky change before it goes ahead.";
         let tabs = m.restore_tabs();
         m.start_claude(&tabs[0], 80, 24).unwrap();
         let prompt = format!("{}\n\n{}\n\n{}\n\n{}", Role::Orchestrator.prompt(), taste::Taste::default().brief(), taste::Taste::default().limits().hint(), global::captain_prompt("Orchestrator", global::ReportPolicy::Auto));
-        assert_eq!(started(&claude, &tabs[0]), [&path, "orchestrator", &path, "--settings", "s", "--plugin-dir", "p", "--resume", "s1", "--append-system-prompt", prompt.as_str()]);
+        assert_eq!(started(&claude, &tabs[0]), [&path, "orchestrator", &path, "--settings", hooks::CAPTAIN_SETTINGS, "--plugin-dir", "p", "--resume", "s1", "--append-system-prompt", prompt.as_str()]);
         assert_eq!(m.call(Call::OpenOrchestrator { path }), Ok(json!(tabs[0])), "the restored orchestrator is not the project's");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -22345,6 +22693,302 @@ Have another model review a risky change before it goes ahead.";
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(ask_as(json!({ "name": "plan_step", "step": "s1", "state": "running" })), Ok("p1 rev 2: Ship the form\nl1 Build: s1 running".into()));
         assert_eq!(saved(), before, "the file was not written again");
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn extract_escalation_ids(text: &str) -> Vec<String> {
+        const PREFIX: &str = "[pinned] Escalation ";
+        let mut ids = vec![];
+        let mut rest = text;
+        while let Some(pos) = rest.find(PREFIX) {
+            let after = &rest[pos + PREFIX.len()..];
+            if let Some(id) = after.split_whitespace().next() {
+                ids.push(id.to_owned());
+            }
+            rest = after;
+        }
+        ids
+    }
+
+    #[cfg(unix)]
+    fn wait_escalation_id(inbox: &Path, index: usize) -> String {
+        wait_for("escalation notice", || {
+            let text = read_pty(inbox);
+            extract_escalation_ids(&text).len() > index && text.matches("\x1b[201~").count() > index
+        });
+        extract_escalation_ids(&read_pty(inbox))[index].clone()
+    }
+
+    #[cfg(unix)]
+    fn idle_global(m: &Machine, file: &Path) -> TabId {
+        let global = m.open_global_orchestrator().unwrap();
+        let (seen, sink) = viewer();
+        m.spawn(&global, sh(&format!("stty raw -echo; echo ready; exec cat > '{}'", file.display())), pty::size(80, 24)).unwrap();
+        m.attach(&global, "test".into(), sink).unwrap();
+        wait_for("global stty", || text(&seen).contains("ready"));
+        m.record_event(AgentEvent { session: Some("g1".into()), ..hook(&global, AgentStatus::Done) });
+        global
+    }
+
+    #[cfg(unix)]
+    fn add_worker_for(m: &Machine, project: &Path, captain: &str) -> TabId {
+        let worker = m.add_tab(project.to_owned(), Account::builtin(Provider::Claude), vec![], role_env(Role::Worker, project), false, Some("w1".into()));
+        m.tab(&worker, |t| t.spawned_by = Some(captain.to_owned())).unwrap();
+        worker
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn escalation_tier0_tier1_and_tier2_resolve_permissions_without_premature_needs_input() {
+        use crate::escalation::{Decider, Outcome, Subject};
+        let dir = temp("escalation-tiers");
+        let project = dir.join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        let (claude, sock) = (recording_claude(&dir), dir.join("pinned.sock"));
+        let m = work_machine(&dir, &claude, &sock);
+        m.set_global_settings(global::Settings { host: true, ..global::Settings::default() }).unwrap();
+        let path = m.open_project(project.clone()).display().to_string();
+        m.set_project_account(&path, Some("work".into())).unwrap();
+        let (cap_inbox, global_inbox) = (dir.join("cap.bin"), dir.join("global.bin"));
+        let captain = idle_captain(&m, &path, &cap_inbox);
+        let global = idle_global(&m, &global_inbox);
+        let worker = add_worker_for(&m, &project, &captain);
+
+        // Tier 0: Full access Captain auto-allows worker ToolPermission without waking Captain.
+        m.tab(&captain, |t| t.bypass = true).unwrap();
+        let bash = || Subject::ToolPermission { tool: "Bash".into(), input: json!({ "command": "cargo check" }), detail: "cargo check".into() };
+        assert_eq!(
+            m.escalate(&worker, bash()),
+            Outcome::Allow { by: Decider::Auto, note: Some("Captain has Full access".into()) }
+        );
+        assert!(read_pty(&cap_inbox).is_empty(), "Tier 0 must not message the Captain");
+
+        // Tier 1: non-bypass Captain decides allow & deny via decide_permission; note_user_waits tracks pending.
+        m.tab(&captain, |t| t.bypass = false).unwrap();
+        let ask = crate::delegate::NewTask {
+            parent: crate::delegate::Parent::Tab(captain.clone()),
+            tool: None,
+            title: "Worker task".into(),
+            account: "work".into(),
+            provider: Provider::Claude,
+            model: None,
+            cwd: project.clone(),
+            mode: crate::delegate::Mode::Async,
+            access: crate::delegate::Access::Auto,
+            isolated: false,
+            caller_key: format!("tab:{captain}"),
+            client_request_id: None,
+            role: None,
+        };
+        let crate::delegate::Claim::Fresh(task) = m.delegates.claim(ask, None) else { panic!("fresh task") };
+        m.tab(&worker, |t| t.task = Some(task.id.clone())).unwrap();
+
+        let (m1, w1) = (m.clone(), worker.clone());
+        let h1 = std::thread::spawn(move || m1.escalate(&w1, bash()));
+        let id1 = wait_escalation_id(&cap_inbox, 0);
+        assert!(m.escalations.has_pending_for_tab(&worker));
+        assert_eq!(m.tab(&worker, |t| t.status).unwrap(), None, "worker status must stay free of NeedsInput while escalating");
+        m.note_user_waits(Instant::now());
+        assert_eq!(m.decide_permission(&captain, &id1, "allow", Some("safe test".into()), None), Ok("Approved by Captain.".into()));
+        assert_eq!(h1.join().unwrap(), Outcome::Allow { by: Decider::Captain, note: Some("safe test".into()) });
+        m.record_event(hook(&captain, AgentStatus::Done));
+
+        let (m2, w2) = (m.clone(), worker.clone());
+        let h2 = std::thread::spawn(move || m2.escalate(&w2, bash()));
+        let id2 = wait_escalation_id(&cap_inbox, 1);
+        assert_eq!(m.decide_permission(&captain, &id2, "deny", Some("use git status".into()), None), Ok("Denied by Captain: use git status".into()));
+        assert_eq!(h2.join().unwrap(), Outcome::Deny { by: Decider::Captain, reason: "use git status".into() });
+        m.record_event(hook(&captain, AgentStatus::Done));
+
+        // Tier 1 -> Tier 2: GuardedCommand cannot be allowed by Captain, escalates with note to Full access Global Orchestrator.
+        m.tab(&captain, |t| t.bypass = true).unwrap();
+        m.tab(&global, |t| t.bypass = true).unwrap();
+        let guarded = || Subject::GuardedCommand { command: "git push --force origin feat".into(), label: "force-push".into() };
+        let (m3, w3) = (m.clone(), worker.clone());
+        let h3 = std::thread::spawn(move || m3.escalate(&w3, guarded()));
+        let id3 = wait_escalation_id(&cap_inbox, 2);
+        assert!(m.decide_permission(&captain, &id3, "allow", None, None).unwrap_err().contains("escalate"));
+        assert_eq!(
+            m.decide_permission(&captain, &id3, "escalate", Some("needed for cleanup".into()), None),
+            Ok("Escalated to Global Orchestrator.".into())
+        );
+        let gid3 = wait_escalation_id(&global_inbox, 0);
+        assert_eq!(gid3, id3);
+        assert!(read_pty(&global_inbox).contains("Captain note: \"needed for cleanup\""));
+        assert_eq!(m.decide_permission(&global, &id3, "allow", Some("approved cleanup".into()), None), Ok("Approved by Global Orchestrator.".into()));
+        assert_eq!(h3.join().unwrap(), Outcome::Allow { by: Decider::Orchestrator, note: Some("approved cleanup".into()) });
+        m.record_event(hook(&captain, AgentStatus::Done));
+        m.record_event(hook(&global, AgentStatus::Done));
+
+        // Tier 2 without Full access skips Orchestrator immediately -> AskHuman; explicit Orchestrator escalate -> AskHuman.
+        m.tab(&global, |t| t.bypass = false).unwrap();
+        let (m4, w4) = (m.clone(), worker.clone());
+        let h4 = std::thread::spawn(move || m4.escalate(&w4, guarded()));
+        let id4 = wait_escalation_id(&cap_inbox, 3);
+        m.decide_permission(&captain, &id4, "escalate", None, None).unwrap();
+        assert!(matches!(h4.join().unwrap(), Outcome::AskHuman { .. }));
+        assert_eq!(extract_escalation_ids(&read_pty(&global_inbox)).len(), 1, "non-bypass Orchestrator must be skipped");
+        m.record_event(hook(&captain, AgentStatus::Done));
+
+        m.tab(&global, |t| t.bypass = true).unwrap();
+        let (m5, w5) = (m.clone(), worker.clone());
+        let h5 = std::thread::spawn(move || m5.escalate(&w5, guarded()));
+        let id5 = wait_escalation_id(&cap_inbox, 4);
+        m.decide_permission(&captain, &id5, "escalate", None, None).unwrap();
+        let gid5 = wait_escalation_id(&global_inbox, 1);
+        assert_eq!(gid5, id5);
+        assert_eq!(m.decide_permission(&global, &id5, "escalate", Some("human check".into()), None), Ok("Escalated to user.".into()));
+        assert_eq!(h5.join().unwrap(), Outcome::AskHuman { reason: "human check".into() });
+
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn escalation_answers_open_questions_routes_captain_to_orchestrator_and_handles_timeouts_or_close() {
+        use crate::escalation::{Decider, Outcome, Subject};
+        let dir = temp("escalation-questions-timeouts");
+        let project = dir.join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        let (claude, sock) = (recording_claude(&dir), dir.join("pinned.sock"));
+        let m = work_machine(&dir, &claude, &sock);
+        m.set_global_settings(global::Settings { host: true, ..global::Settings::default() }).unwrap();
+        let path = m.open_project(project.clone()).display().to_string();
+        m.set_project_account(&path, Some("work".into())).unwrap();
+        let (cap_inbox, global_inbox) = (dir.join("cap.bin"), dir.join("global.bin"));
+        let captain = idle_captain(&m, &path, &cap_inbox);
+        let global = idle_global(&m, &global_inbox);
+        let worker = add_worker_for(&m, &project, &captain);
+
+        let q = || Subject::Question {
+            questions: json!([{ "question": "SQLite or Postgres?" }]),
+            summary: "SQLite or Postgres?".into(),
+        };
+
+        // Question answered by Captain, and escalated question answered by Global Orchestrator.
+        let (m1, w1) = (m.clone(), worker.clone());
+        let h1 = std::thread::spawn(move || m1.escalate(&w1, q()));
+        let qid1 = wait_escalation_id(&cap_inbox, 0);
+        assert_eq!(m.decide_permission(&captain, &qid1, "answer", None, Some("use postgres".into())), Ok("Answered by Captain.".into()));
+        assert_eq!(h1.join().unwrap(), Outcome::Answer { by: Decider::Captain, text: "use postgres".into() });
+        m.record_event(hook(&captain, AgentStatus::Done));
+
+        let (m2, w2) = (m.clone(), worker.clone());
+        let h2 = std::thread::spawn(move || m2.escalate(&w2, q()));
+        let qid2 = wait_escalation_id(&cap_inbox, 1);
+        m.decide_permission(&captain, &qid2, "escalate", Some("architecture choice".into()), None).unwrap();
+        let gqid2 = wait_escalation_id(&global_inbox, 0);
+        assert_eq!(gqid2, qid2);
+        assert_eq!(m.decide_permission(&global, &qid2, "answer", None, Some("use sqlite".into())), Ok("Answered by Global Orchestrator.".into()));
+        assert_eq!(h2.join().unwrap(), Outcome::Answer { by: Decider::Orchestrator, text: "use sqlite".into() });
+        m.record_event(hook(&captain, AgentStatus::Done));
+        m.record_event(hook(&global, AgentStatus::Done));
+
+        // Captain as requester skips Tier 1 and goes straight to Global Orchestrator.
+        let (mc, ctab) = (m.clone(), captain.clone());
+        let cap_req = Subject::ToolPermission { tool: "Bash".into(), input: json!({ "command": "cargo test" }), detail: "cargo test".into() };
+        let hc = std::thread::spawn(move || mc.escalate(&ctab, cap_req));
+        let gcid = wait_escalation_id(&global_inbox, 1);
+        assert_eq!(extract_escalation_ids(&read_pty(&cap_inbox)).len(), 2, "Captain requester must skip Tier 1");
+        assert_eq!(m.decide_permission(&global, &gcid, "allow", None, None), Ok("Approved by Global Orchestrator.".into()));
+        assert_eq!(hc.join().unwrap(), Outcome::Allow { by: Decider::Orchestrator, note: None });
+        m.record_event(hook(&global, AgentStatus::Done));
+
+        // Closing requester tab cancels active escalation immediately.
+        let (mx, wx) = (m.clone(), worker.clone());
+        let hx = std::thread::spawn(move || mx.escalate(&wx, q()));
+        let _xid = wait_escalation_id(&cap_inbox, 2);
+        let started_close = Instant::now();
+        m.close_tab(&worker);
+        assert_eq!(hx.join().unwrap(), Outcome::AskHuman { reason: "session closed".into() });
+        assert!(started_close.elapsed() < Duration::from_secs(2), "close_tab must unblock immediately");
+        m.record_event(hook(&captain, AgentStatus::Done));
+
+        // Timeouts advance Captain -> Global Orchestrator -> AskHuman.
+        let worker2 = add_worker_for(&m, &project, &captain);
+        m.escalations.set_waits(Duration::from_millis(120), Duration::from_millis(120));
+        let timed = m.escalate(&worker2, q());
+        assert!(matches!(timed, Outcome::AskHuman { .. }), "expected timeout AskHuman, got {timed:?}");
+        assert!(extract_escalation_ids(&read_pty(&cap_inbox)).len() >= 4);
+        assert!(extract_escalation_ids(&read_pty(&global_inbox)).len() >= 3);
+
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn trusts_folder_covers_cross_account_worktrees_orchestrator_and_symlinked_made_folders() {
+        let dir = temp("trusts-folder");
+        let config = dir.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("accounts.json"), r#"[{"id":"work","provider":"claude","name":"Work"},{"id":"personal","provider":"claude","name":"Personal"}]"#).unwrap();
+        let m = Machine::new(launch(), Some(config.clone()), None, |_| {});
+
+        assert!(m.trusts_folder(&m.global_folder()), "global orchestrator folder must be trusted");
+        assert!(m.trusts_folder(&m.scratch), "scratch folder must be trusted");
+
+        // Folder trusted only in another harness account's .claude.json is trusted by the machine.
+        let other_acc_dir = dir.join("other-account-project");
+        std::fs::create_dir_all(&other_acc_dir).unwrap();
+        let personal = m.accounts.get("personal").unwrap();
+        crate::first_run::seed(&m.claude_config(&personal), Some(&other_acc_dir)).unwrap();
+        assert!(m.trusts_folder(&other_acc_dir));
+
+        // Git worktree whose main checkout is trusted is also trusted.
+        let main_repo = dir.join("main-repo");
+        let worktree = dir.join("worktree-repo");
+        std::fs::create_dir_all(&main_repo).unwrap();
+        git(&main_repo, &["init"]);
+        git(&main_repo, &["config", "user.email", "test@example.com"]);
+        git(&main_repo, &["config", "user.name", "Tester"]);
+        git(&main_repo, &["commit", "--allow-empty", "-m", "init"]);
+        git(&main_repo, &["worktree", "add", worktree.to_str().unwrap(), "-b", "feat"]);
+        let work = m.accounts.get("work").unwrap();
+        crate::first_run::seed(&m.claude_config(&work), Some(&main_repo)).unwrap();
+        assert!(m.trusts_folder(&worktree), "worktree of trusted main checkout must be trusted");
+
+        // Symlink to a folder created by pinned matches made_folders via canonicalization.
+        let real_made = dir.join("real-made");
+        let sym_made = dir.join("sym-made");
+        std::fs::create_dir_all(&real_made).unwrap();
+        m.made_folders.add(&real_made);
+        std::os::unix::fs::symlink(&real_made, &sym_made).unwrap();
+        assert!(m.trusts_folder(&sym_made));
+
+        let untrusted = dir.join("stranger");
+        std::fs::create_dir_all(&untrusted).unwrap();
+        assert!(!m.trusts_folder(&untrusted));
+
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tab_child_access_recognizes_bypass_permissions_mode() {
+        let dir = temp("child-access-mode");
+        let project = dir.join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let tab = m.open_tab(Some(project.display().to_string()), false).unwrap();
+
+        assert_eq!(m.tab(&tab, |t| (t.has_full_access(), t.child_access())).unwrap(), (false, crate::delegate::Access::Auto));
+
+        m.tab(&tab, |t| t.permission_mode = Some("bypassPermissions".into())).unwrap();
+        assert_eq!(m.tab(&tab, |t| (t.has_full_access(), t.child_access())).unwrap(), (true, crate::delegate::Access::Full));
+
+        m.tab(&tab, |t| t.permission_mode = Some("plan".into())).unwrap();
+        assert_eq!(m.tab(&tab, |t| (t.has_full_access(), t.child_access())).unwrap(), (false, crate::delegate::Access::ReadOnly));
+
+        m.tab(&tab, |t| {
+            t.permission_mode = Some("bypassPermissions".into());
+            t.permission_unknown = true;
+        })
+        .unwrap();
+        assert_eq!(m.tab(&tab, |t| (t.has_full_access(), t.child_access())).unwrap(), (false, crate::delegate::Access::ReadOnly));
+
         m.quit();
         let _ = std::fs::remove_dir_all(dir);
     }
