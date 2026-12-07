@@ -30,6 +30,9 @@ Prefer GitHub's own auto-merge (`gh pr merge --auto`), so the repository's requi
 These always need a human review: releases, deploys, database migrations, auth, secrets or credentials, payments or billing, wire-contract or API breaks, anything the repo's AGENTS.md or CLAUDE.md reserves for the owner, and any change you are unsure about.";
 const SETTINGS_FILE: &str = "global-orchestrator.json";
 const LEDGER_FILE: &str = "captain-requests.json";
+/// The messages taken back by `unqueue`. They live apart from `LEDGER_FILE` because an app from
+/// before `unqueue` drops that whole file when one of its entries is `cancelado`.
+const CANCELLED_FILE: &str = "captain-requests-cancelled.json";
 /// Enough to answer any retry of a recent request; older ones fall off first.
 const LEDGER_KEEP: usize = 500;
 
@@ -214,8 +217,6 @@ pub enum Progress {
     InFlight,
     /// The turn it started ended.
     Answered,
-    /// Taken back from the queue before it was typed.
-    Cancelled,
 }
 
 /// One message handed on this machine, kept so a repeat of its `request_id` answers the same
@@ -239,8 +240,11 @@ pub type Turns = Arc<Mutex<HashSet<PathBuf>>>;
 
 /// Every message handed on this machine, newest last, saved with each change.
 pub struct Ledger {
-    file: Option<PathBuf>,
+    dir: Option<PathBuf>,
     sent: Vec<Sent>,
+    /// The messages taken back from a queue, each `Handoff::Cancelled` with the progress it had,
+    /// newest last. Saved to `CANCELLED_FILE`, never to `LEDGER_FILE`.
+    cancelled: Vec<Sent>,
     /// What `sent` holds in flight, shared so a tab's view reads it without the ledger's lock,
     /// which a hand-off holds while it starts the tab.
     turns: Turns,
@@ -248,9 +252,8 @@ pub struct Ledger {
 
 impl Ledger {
     pub fn load(dir: Option<&Path>) -> Self {
-        let file = dir.map(|d| d.join(LEDGER_FILE));
-        let sent = file.as_ref().and_then(|f| std::fs::read(f).ok()).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
-        let ledger = Ledger { file, sent, turns: Turns::default() };
+        let read = |name| dir.map(|d| read_entries(&d.join(name))).unwrap_or_default();
+        let ledger = Ledger { dir: dir.map(Path::to_path_buf), sent: read(LEDGER_FILE), cancelled: read(CANCELLED_FILE), turns: Turns::default() };
         ledger.count_turns();
         ledger
     }
@@ -259,15 +262,14 @@ impl Ledger {
         self.turns.clone()
     }
 
+    /// The message `request_id`. One an older app handed after this app took it back is found as
+    /// what that app made of it.
     pub fn find(&self, request_id: &str) -> Option<&Sent> {
-        self.sent.iter().find(|s| s.request_id == request_id)
+        self.sent.iter().chain(&self.cancelled).find(|s| s.request_id == request_id)
     }
 
     pub fn record(&mut self, sent: Sent) {
-        self.sent.push(sent);
-        if self.sent.len() > LEDGER_KEEP {
-            self.sent.drain(..self.sent.len() - LEDGER_KEEP);
-        }
+        push_kept(&mut self.sent, sent);
         self.changed();
     }
 
@@ -287,10 +289,11 @@ impl Ledger {
 
     /// Marks the queued message `request_id` taken back, and answers what a repeat answers.
     pub fn cancel(&mut self, request_id: &str) -> Option<Handoff> {
-        let sent = self.sent.iter_mut().find(|s| s.request_id == request_id && s.progress == Progress::Queued)?;
-        sent.progress = Progress::Cancelled;
+        let index = self.sent.iter().position(|s| s.request_id == request_id && s.progress == Progress::Queued)?;
+        let mut sent = self.sent.remove(index);
         sent.handoff = Handoff::Cancelled { tab: sent.handoff.tab().to_owned() };
         let handoff = sent.handoff.clone();
+        push_kept(&mut self.cancelled, sent);
         self.changed();
         Some(handoff)
     }
@@ -340,15 +343,41 @@ impl Ledger {
     }
 
     fn save(&self) {
-        let Some(file) = &self.file else { return };
-        if let Some(dir) = file.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        let Some(dir) = &self.dir else { return };
+        let _ = std::fs::create_dir_all(dir);
+        write_entries(&dir.join(LEDGER_FILE), &self.sent);
+        if !self.cancelled.is_empty() {
+            write_entries(&dir.join(CANCELLED_FILE), &self.cancelled);
         }
-        let Ok(bytes) = serde_json::to_vec_pretty(&self.sent) else { return };
-        let tmp = file.with_extension("json.tmp");
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, file);
-        }
+    }
+}
+
+fn push_kept(entries: &mut Vec<Sent>, sent: Sent) {
+    entries.push(sent);
+    if entries.len() > LEDGER_KEEP {
+        entries.drain(..entries.len() - LEDGER_KEEP);
+    }
+}
+
+/// The entries of a ledger file. An entry this app cannot read, such as one a newer app wrote, is
+/// left out and logged, and the rest load. A file that is missing or not a JSON array reads as
+/// empty, and the next save replaces it.
+fn read_entries(file: &Path) -> Vec<Sent> {
+    let Some(entries) = std::fs::read(file).ok().and_then(|bytes| serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).ok()) else { return vec![] };
+    entries
+        .into_iter()
+        .filter_map(|entry| {
+            let request_id = entry.get("request_id").and_then(serde_json::Value::as_str).unwrap_or("?").to_owned();
+            serde_json::from_value(entry).map_err(|e| eprintln!("pinned: skipped request {request_id} in {}: {e}", file.display())).ok()
+        })
+        .collect()
+}
+
+fn write_entries(file: &Path, entries: &[Sent]) {
+    let Ok(bytes) = serde_json::to_vec_pretty(entries) else { return };
+    let tmp = file.with_extension("json.tmp");
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, file);
     }
 }
 
@@ -1694,6 +1723,113 @@ mod tests {
         assert!(turns.lock().unwrap().is_empty(), "the answered turn is over");
         assert_eq!(ledger.answer(Path::new("/p")).len(), 0, "an answered message reports once");
         assert_eq!(ledger.find("r1").map(|s| s.progress), Some(Progress::Answered));
+    }
+
+    #[test]
+    fn a_ledger_entry_this_app_cannot_read_is_skipped_and_the_rest_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries = serde_json::json!([
+            { "request_id": "r1", "sender": "Orquestrador", "project": "/p", "handoff": { "outcome": "entregue", "tab": "t" }, "progress": "answered", "at": 1 },
+            { "request_id": "r2", "sender": "Orquestrador", "project": "/p", "handoff": { "kind": "teleported" }, "progress": "answered", "at": 2 },
+            { "request_id": "r3", "sender": "Orquestrador", "project": "/p", "handoff": { "outcome": "na_fila", "tab": "t", "position": 1 }, "progress": "queued", "at": 3 },
+        ]);
+        std::fs::write(dir.path().join(LEDGER_FILE), entries.to_string()).unwrap();
+
+        let ledger = Ledger::load(Some(dir.path()));
+        assert_eq!(ledger.sent.iter().map(|s| s.request_id.as_str()).collect::<Vec<_>>(), ["r1", "r3"]);
+        assert_eq!(ledger.find("r3").map(|s| s.handoff.clone()), Some(Handoff::Queued { tab: "t".into(), position: 1 }));
+        assert_eq!(ledger.queued_on("t"), 1);
+    }
+
+    /// What `Ledger::load` parsed before `unqueue` (origin/main at e77afea4): the file is a bare array
+    /// of `Sent`, with these names and serde attributes.
+    mod before_unqueue {
+        use serde::Deserialize;
+        use std::path::PathBuf;
+
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(transparent)]
+        pub struct OldLedger {
+            pub sent: Vec<Sent>,
+        }
+
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "outcome")]
+        pub enum Handoff {
+            #[serde(rename = "entregue")]
+            Delivered { tab: String },
+            #[serde(rename = "na_fila")]
+            Queued { tab: String, position: usize },
+            #[serde(rename = "iniciado")]
+            Started { tab: String },
+            #[serde(rename = "ocupado")]
+            Busy { tab: String },
+        }
+
+        #[derive(Deserialize, Debug, Default, PartialEq)]
+        #[serde(rename_all = "snake_case")]
+        pub enum Progress {
+            #[default]
+            Queued,
+            InFlight,
+            Answered,
+        }
+
+        #[derive(Deserialize, Debug, PartialEq)]
+        pub struct Sent {
+            pub request_id: String,
+            #[serde(default)]
+            pub sender: String,
+            pub project: PathBuf,
+            pub handoff: Handoff,
+            #[serde(default)]
+            pub progress: Progress,
+            pub at: u64,
+        }
+    }
+
+    #[test]
+    fn a_ledger_written_after_a_cancel_reads_in_the_app_from_before_unqueue_and_still_answers_cancelado_after_a_reload() {
+        use before_unqueue as old;
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::load(Some(dir.path()));
+        let sent = |id: &str, handoff, progress| Sent { request_id: id.into(), sender: "Orquestrador".into(), project: "/p".into(), handoff, progress, at: 7 };
+        ledger.record(sent("r1", Handoff::Delivered { tab: "t".into() }, Progress::InFlight));
+        ledger.record(sent("r2", Handoff::Queued { tab: "t".into(), position: 1 }, Progress::Queued));
+        ledger.record(sent("r3", Handoff::Queued { tab: "t".into(), position: 2 }, Progress::Queued));
+        assert_eq!(ledger.cancel("r2"), Some(Handoff::Cancelled { tab: "t".into() }));
+        assert_eq!(ledger.cancel("r2"), None, "r2 is no longer queued");
+
+        let written = std::fs::read_to_string(dir.path().join(LEDGER_FILE)).unwrap();
+        let old_sent = |id: &str, handoff, progress| old::Sent { request_id: id.into(), sender: "Orquestrador".into(), project: "/p".into(), handoff, progress, at: 7 };
+        assert_eq!(
+            serde_json::from_str::<old::OldLedger>(&written).map_err(|e| e.to_string()),
+            Ok(old::OldLedger {
+                sent: vec![
+                    old_sent("r1", old::Handoff::Delivered { tab: "t".into() }, old::Progress::InFlight),
+                    old_sent("r3", old::Handoff::Queued { tab: "t".into(), position: 2 }, old::Progress::Queued),
+                ]
+            })
+        );
+
+        let mut ledger = Ledger::load(Some(dir.path()));
+        assert_eq!(ledger.find("r2").map(|s| s.handoff.clone()), Some(Handoff::Cancelled { tab: "t".into() }));
+        assert_eq!(ledger.queued_on("t"), 1);
+        assert_eq!(ledger.typed(&["r2".into(), "r3".into()]), true);
+        assert_eq!(ledger.in_flight(Path::new("/p")).iter().map(|s| s.request_id.as_str()).collect::<Vec<_>>(), ["r1", "r3"]);
+    }
+
+    #[test]
+    fn a_cancelled_request_that_an_older_app_then_typed_answers_what_that_app_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::load(Some(dir.path()));
+        ledger.record(Sent { request_id: "r2".into(), sender: "Orquestrador".into(), project: "/p".into(), handoff: Handoff::Queued { tab: "t".into(), position: 1 }, progress: Progress::Queued, at: 7 });
+        ledger.cancel("r2");
+        let older = serde_json::json!([{ "request_id": "r2", "sender": "Orquestrador", "project": "/p", "handoff": { "outcome": "entregue", "tab": "t" }, "progress": "in_flight", "at": 9 }]);
+        std::fs::write(dir.path().join(LEDGER_FILE), older.to_string()).unwrap();
+
+        let ledger = Ledger::load(Some(dir.path()));
+        assert_eq!(ledger.find("r2").map(|s| (s.handoff.clone(), s.progress)), Some((Handoff::Delivered { tab: "t".into() }, Progress::InFlight)));
     }
 
     #[test]

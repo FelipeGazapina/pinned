@@ -4041,7 +4041,7 @@ impl Machine {
             return Err(format!("{request_id} is no message of yours waiting for the Capitão of {path}: only your own messages leave the queue"));
         };
         let (tab, progress, handoff) = (earlier.handoff.tab().to_owned(), earlier.progress, earlier.handoff.clone());
-        if progress == Progress::Cancelled {
+        if matches!(handoff, Handoff::Cancelled { .. }) {
             return Ok(handoff);
         }
         if progress != Progress::Queued || !self.delegates.unqueue_request(&tab, request_id) {
@@ -15692,7 +15692,12 @@ while True:
         m.record_event(AgentEvent { reply: Some("Shipped.".into()), ..hook(&tab, AgentStatus::Done) });
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(std::fs::read(&file).unwrap(), SHIP_THE_FORM, "a cancelled message was typed");
-        assert_eq!(m.sent.lock().unwrap().find("r-2").map(|s| s.progress), Some(Progress::Cancelled));
+        assert_eq!(m.sent.lock().unwrap().find("r-2").map(|s| s.handoff.clone()), Some(Handoff::Cancelled { tab: tab.clone() }));
+
+        let reloaded = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        assert_eq!(enqueue(&reloaded, &path, "Then the footer.", "r-2"), cancelled, "the same request_id sent after a restart");
+        assert_eq!(unqueue(&reloaded, &path, "r-2"), cancelled, "an unqueue repeated after a restart");
+        assert_eq!(std::fs::read(&file).unwrap(), SHIP_THE_FORM, "a cancelled message was typed after a restart");
         let _ = std::fs::remove_dir_all(dir);
     }
 
