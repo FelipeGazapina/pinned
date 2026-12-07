@@ -17,7 +17,7 @@ const openTabs = ["m-mini/tab-7"];
 
 /** The page in a vm: `answer(cmd, args)` plays the backend, and each control is found in the HTML
  * the page last drew, so a click only reaches what a user could see. */
-function page({ answer = () => tastesWith(), projects = {}, machineViews = null, skills = {}, chat = async () => "tab-1", stats = () => noStats(7) } = {}) {
+function page({ answer = () => tastesWith(), projects = {}, machineViews = null, skills = {}, chat = async () => "tab-1", stats = () => noStats(7), tabs = [] } = {}) {
   const listeners = {};
   const threads = [];
   const drawn = [];
@@ -38,6 +38,7 @@ function page({ answer = () => tastesWith(), projects = {}, machineViews = null,
       return answer(cmd, args);
     },
     tabByKey: (key) => (openTabs.includes(key) ? { key } : null),
+    tabs,
     keyOf: (machine, tab) => `${machine}/${tab}`,
     tell: () => {},
     onlineMachines: () => Object.keys(projects),
@@ -1016,6 +1017,32 @@ test("a project tab marks Manage only changed here, and Reset inherits it again"
   p.calls.length = 0;
   await p.click(/data-act="save"/);
   assert.deepEqual(p.calls, [["reset_taste_field", { scope: { kind: "project", repo: SITE }, field: "manage_only" }]]);
+});
+
+test("moving Manage only while a Captain it reaches runs says the change waits for that Captain's next start", async () => {
+  const MANAGE_ONLY_WAITS = '<p class="taste-quiet" role="status">Manage only changed; it applies the next time this Captain starts.</p>';
+  const captain = (machine, cwd, alive = true) => ({ key: `${machine}/tab-1`, machine, view: { id: "tab-1", role: "orchestrator", cwd, alive } });
+  const projects = { mm: [{ path: "/p/site", name: "site", repo: SITE }, { path: "/p/api", name: "api", repo: "github.com/acme/api" }] };
+  const p = page({ answer: () => managing(), projects, tabs: [captain("mm", "/p/site")] });
+  await p.show();
+  assert.ok(!paceSection(p.html()).includes(MANAGE_ONLY_WAITS), "nothing moved yet");
+  await p.click(/data-field="manage_only"/);
+  const section = paceSection(p.html());
+  assert.ok(section.indexOf('data-field="manage_only"') < section.indexOf(MANAGE_ONLY_WAITS), `under the switch: ${section}`);
+  await p.click(/data-act="discard"/);
+  assert.ok(!paceSection(p.html()).includes(MANAGE_ONLY_WAITS), "a discard takes it back");
+
+  for (const [tabs, why] of [
+    [[], "no Captain runs"],
+    [[captain("mm", "/p/site", false)], "the Captain's session is not running"],
+    [[captain("mm", "/p/api")], "the running Captain is another project's"],
+  ]) {
+    const other = page({ answer: () => managing(), projects, tabs });
+    await other.show();
+    await other.click(/data-act="scope" data-kind="project" data-repo="github.com\/acme\/site"/);
+    await other.click(/data-field="manage_only"/);
+    assert.ok(!paceSection(other.html()).includes(MANAGE_ONLY_WAITS), why);
+  }
 });
 
 test("a hub that predates Manage only draws no switch for it", async () => {

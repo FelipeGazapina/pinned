@@ -863,6 +863,9 @@ struct Tab {
     /// The way of working a running Captain or global orchestrator was last given: its launch
     /// prompt's, or the latest notice's. None for any other tab.
     taste_said: Option<String>,
+    /// The Manage only a running Captain was last given: its launch's, which fixed its tools, or
+    /// the latest notice's. None for any other tab.
+    manage_only_said: Option<bool>,
     /// The session's last turn left background shells that run on under its process, such as a
     /// dev server.
     shells_left: bool,
@@ -1322,6 +1325,8 @@ pub struct Machine {
     /// When the delegate pass last read the account's tastes for the running Captains and global
     /// orchestrator.
     tastes_followed: Mutex<Option<Instant>>,
+    /// That read still waits on the hub, so the pass starts no other.
+    tastes_following: Arc<AtomicBool>,
     /// A thread is asking after the tasks this machine delegated elsewhere.
     checking_remotes: Arc<AtomicBool>,
     sending_records: AtomicBool,
@@ -1571,6 +1576,7 @@ impl Machine {
             quitting: AtomicBool::new(false),
             delegate_pass_armed: AtomicBool::new(false),
             tastes_followed: Mutex::new(None),
+            tastes_following: Arc::default(),
             checking_remotes: Arc::default(),
             sending_records: AtomicBool::new(false),
             team_box: AtomicBool::new(crate::team_call::in_team_box()),
@@ -2979,6 +2985,7 @@ impl Machine {
         let mut args = args;
         let taste_said = tastes.as_ref().and_then(|tastes| seat_taste(tastes, &env, &cwd));
         let mut prompt = vec![];
+        let mut manage_only_said = None;
         if self.device_agents.as_ref().is_some_and(|f| f.exists()) {
             prompt.push(crate::device::AGENT_PROMPT.to_owned());
         }
@@ -3003,6 +3010,7 @@ impl Machine {
             }
             prompt.push(if manage_only { crate::agent::manage_only_prompt() } else { role.prompt().to_owned() });
             if role == Role::Orchestrator {
+                manage_only_said = Some(manage_only);
                 prompt.extend(taste_said.clone());
                 prompt.push(global::captain_prompt(&settings.name, settings.reports));
                 prompt.extend(global::captain_approval_prompt(&settings));
@@ -3012,7 +3020,7 @@ impl Machine {
             args.extend(["--append-system-prompt".to_owned(), prompt.join("\n\n")]);
         }
         let follows = taste_said.is_some();
-        let _ = self.tab(tab, |t| t.taste_said = taste_said);
+        let _ = self.tab(tab, |t| (t.taste_said, t.manage_only_said) = (taste_said, manage_only_said));
         if follows {
             self.arm_delegate_pass();
         }
@@ -3904,12 +3912,21 @@ impl Machine {
     /// Queues, for each running Captain and global orchestrator, the way of working a session of
     /// its seat now gets at launch, when it differs from the one it was last given. Typed once it
     /// is idle, with its other news. A sleeping or stopped one is not woken: it reads the new one
-    /// in its launch prompt.
+    /// in its launch prompt. A Captain whose Manage only changed hears that it waits for its next
+    /// start, since its tools were fixed at this one.
     fn tell_taste_change(&self, tastes: &Tastes) {
-        let seats: Vec<(TabId, Vec<(String, String)>, PathBuf)> =
-            self.tabs.lock().unwrap().iter().filter(|(_, t)| t.session.is_some() && t.taste_said.is_some()).map(|(tab, t)| (tab.clone(), t.env.clone(), t.cwd.clone())).collect();
-        let id = format!("taste-{}", unix_millis());
-        for (tab, env, cwd) in seats {
+        let seats: Vec<_> =
+            self.tabs.lock().unwrap().iter().filter(|(_, t)| t.session.is_some() && t.taste_said.is_some()).map(|(tab, t)| (tab.clone(), t.env.clone(), t.cwd.clone(), t.manage_only_said.is_some())).collect();
+        let at = unix_millis();
+        let id = format!("taste-{at}");
+        for (tab, env, cwd, captain) in seats {
+            if captain {
+                let manage_only = tastes.resolve(&captain_scope(&cwd)).manage_only;
+                let changed = self.tab(&tab, |t| t.manage_only_said.replace(manage_only).is_some_and(|said| said != manage_only));
+                if changed == Ok(true) {
+                    self.notice(&tab, None, MANAGE_ONLY_CHANGED.to_owned(), &format!("manage-only-{at}"));
+                }
+            }
             let Some(now) = seat_taste(tastes, &env, &cwd) else { continue };
             let changed = self.tab(&tab, |t| match t.taste_said.as_mut() {
                 Some(said) if *said != now => {
@@ -3925,22 +3942,23 @@ impl Machine {
     }
 
     /// Every `TASTE_FOLLOW` while a Captain or the global orchestrator runs here, reads the
-    /// account's tastes on a thread of its own and tells those sessions what changed.
+    /// account's tastes on a thread of its own and tells those sessions what changed. A read whose
+    /// hub has not answered yet holds back the next, so a silent hub gets one call at a time.
     fn follow_tastes(&self, now: Instant) {
         if !self.tabs.lock().unwrap().values().any(|t| t.session.is_some() && t.taste_said.is_some()) {
             return;
         }
         {
             let mut followed = self.tastes_followed.lock().unwrap();
-            if followed.is_some_and(|at| now.duration_since(at) < TASTE_FOLLOW) {
+            if followed.is_some_and(|at| now.duration_since(at) < TASTE_FOLLOW) || self.tastes_following.swap(true, Ordering::SeqCst) {
                 return;
             }
             *followed = Some(now);
         }
-        let me = self.me.clone();
+        let (me, following) = (self.me.clone(), Following(self.tastes_following.clone()));
         std::thread::spawn(move || {
             if let Some(machine) = me.upgrade() {
-                let tastes = machine.tastes();
+                let tastes = machine.tastes_holding(following);
                 machine.tell_taste_change(&tastes);
             }
         });
@@ -6165,12 +6183,18 @@ impl Machine {
     /// when the hub can't answer, or else this machine's own. Waits at most `TASTE_WAIT` for the
     /// hub; an answer that comes later still lands in `taste.json` for the next start.
     fn tastes(&self) -> Tastes {
+        self.tastes_holding(())
+    }
+
+    /// `tastes`, keeping `held` until the hub answers, which may be after the wait gave up on it.
+    fn tastes_holding(&self, held: impl Send + 'static) -> Tastes {
         let dir = self.orchestration_dir.clone();
         let hub = self.hub.lock().unwrap().clone();
         if let Some(hub) = hub {
             let (shared, kept) = (self.tastes_shared.clone(), dir.clone());
             let (answer, answered) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
+                let _held = held;
                 share_tastes(&*hub, &shared, kept.as_deref());
                 let read = hub(HubCall::GetTastes).and_then(|value| serde_json::from_value::<Tastes>(value).map_err(|e| e.to_string()));
                 if let Ok(tastes) = &read {
@@ -8154,6 +8178,7 @@ impl Machine {
             started_mode: None,
             effort: None,
             taste_said: None,
+            manage_only_said: None,
             shells_left: false,
             env,
             bypass,
@@ -9295,6 +9320,18 @@ fn claude_memory_on(tastes: &Tastes, env: &[(String, String)], cwd: &Path) -> bo
         Some((Role::Orchestrator, _)) => tastes.resolve(&captain_scope(cwd)).claude_memory,
         Some((Role::Worker | Role::Reviewer, project)) => tastes.resolve(&captain_scope(&project)).worker_claude_memory,
         None => true,
+    }
+}
+
+/// What a running Captain hears when its Manage only changes: its tools were fixed at its start.
+const MANAGE_ONLY_CHANGED: &str = "[pinned] Manage only changed; it applies the next time this Captain starts.";
+
+/// Ends the delegate pass's read of the tastes when dropped, by its hub's answer or a panic.
+struct Following(Arc<AtomicBool>);
+
+impl Drop for Following {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -17328,6 +17365,110 @@ Review each worker's diff before you accept its work.";
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    #[cfg(unix)]
+    fn a_running_captain_hears_that_a_manage_only_change_waits_for_its_next_start() {
+        let dir = temp("manage-only-told");
+        let site = dir.join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        git(&site, &["init", "-q"]);
+        git(&site, &["remote", "add", "origin", "git@github.com:acme/site.git"]);
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let answer = Arc::new(Mutex::new(json!({ "captains": { "manage_only": true } })));
+        let current = answer.clone();
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::GetTastes => Ok(current.lock().unwrap().clone()),
+            _ => Err("not this test's".into()),
+        }));
+        let captain = m.call(Call::OpenOrchestrator { path: site.display().to_string() }).unwrap().as_str().unwrap().to_owned();
+        let global_tab = m.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
+        for tab in [&captain, &global_tab] {
+            m.start_claude(tab, 80, 24).unwrap();
+            started(&claude, tab);
+        }
+        let heard = |tab: &str| {
+            m.delegates.claim_news(tab).map(|(text, _, claim)| {
+                m.delegates.confirm_claim(claim);
+                text
+            })
+        };
+
+        *answer.lock().unwrap() = json!({ "captains": { "manage_only": false } });
+        wait_for("the Captain to hear it", || m.delegates.has_news(&captain));
+        assert_eq!(heard(&captain).as_deref(), Some("[pinned] Manage only changed; it applies the next time this Captain starts."));
+        std::thread::sleep(TASTE_FOLLOW * 4);
+        assert_eq!([&captain, &global_tab].map(|tab| heard(tab)), [None, None], "told once, and the global orchestrator has no Manage only");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_hub_slower_than_the_taste_wait_gets_no_second_read_until_the_first_returns() {
+        let dir = temp("taste-follow-slow");
+        let site = dir.join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let (reads, slow) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let (counted, slowed) = (reads.clone(), slow.clone());
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::GetTastes => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                if slowed.load(Ordering::SeqCst) {
+                    let _ = released.lock().unwrap().recv_timeout(Duration::from_secs(20));
+                }
+                Ok(json!({}))
+            }
+            _ => Err("not this test's".into()),
+        }));
+        let captain = m.call(Call::OpenOrchestrator { path: site.display().to_string() }).unwrap().as_str().unwrap().to_owned();
+        m.start_claude(&captain, 80, 24).unwrap();
+        started(&claude, &captain);
+
+        slow.store(true, Ordering::SeqCst);
+        let before = reads.load(Ordering::SeqCst);
+        let until = Instant::now() + TASTE_WAIT * 3;
+        while Instant::now() < until {
+            m.follow_tastes(Instant::now());
+            std::thread::sleep(TASTE_FOLLOW / 2);
+        }
+        assert_eq!(reads.load(Ordering::SeqCst) - before, 1, "one read waits on the hub, long past TASTE_WAIT");
+
+        slow.store(false, Ordering::SeqCst);
+        release.send(()).unwrap();
+        wait_for("the next read once the first returned", || {
+            m.follow_tastes(Instant::now());
+            reads.load(Ordering::SeqCst) - before == 2
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Takes `key` out of this process's environment, which every session inherits, and puts it
+    /// back when dropped.
+    struct Unset {
+        key: &'static str,
+        was: Option<std::ffi::OsString>,
+    }
+
+    impl Unset {
+        fn new(key: &'static str) -> Unset {
+            let was = std::env::var_os(key);
+            std::env::remove_var(key);
+            Unset { key, was }
+        }
+    }
+
+    impl Drop for Unset {
+        fn drop(&mut self) {
+            if let Some(was) = &self.was {
+                std::env::set_var(self.key, was);
+            }
+        }
+    }
+
     /// A `claude` that writes whether `CLAUDE_CODE_DISABLE_AUTO_MEMORY` reached it, to a file named for its tab.
     #[cfg(unix)]
     fn memory_claude(dir: &Path) -> PathBuf {
@@ -17351,6 +17492,8 @@ Review each worker's diff before you accept its work.";
     #[test]
     #[cfg(unix)]
     fn a_session_starts_without_claude_codes_memory_when_its_roles_switch_is_off() {
+        // A user who turned Claude Code's memory off for themselves would hand it to every session.
+        let _unset = Unset::new("CLAUDE_CODE_DISABLE_AUTO_MEMORY");
         let dir = temp("claude-memory");
         let (site, api) = (dir.join("site"), dir.join("api"));
         for (repo, name) in [(&site, "site"), (&api, "api")] {

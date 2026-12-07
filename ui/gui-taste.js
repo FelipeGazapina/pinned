@@ -6,8 +6,9 @@
  * every online machine's project list, each project with its `machine`, null until it arrives.
  * `skills` holds the skills those machines list, by name. `flash` holds the brief lines the last
  * edit changed, drawn highlighted by the next render only. `note` is the note being typed, `area`
- * the escalation area being typed, and `adding` whether the add-skill form is open. */
-const tasteUi = { saved: null, draft: null, scope: { kind: "captains" }, projects: null, skills: new Map(), error: null, saving: false, toast: false, flash: new Set(), note: "", area: "", adding: false, chatting: false };
+ * the escalation area being typed, and `adding` whether the add-skill form is open. `manageOnly`
+ * holds the scopes, "captains" or a repo, whose Manage only switch the user moved. */
+const tasteUi = { saved: null, draft: null, scope: { kind: "captains" }, projects: null, skills: new Map(), error: null, saving: false, toast: false, flash: new Set(), note: "", area: "", adding: false, chatting: false, manageOnly: new Set() };
 let tasteToastTimer = 0;
 
 const TASTE_TIER_ABOUT = { low: "Haiku and flash models", mid: "Sonnet, GLM and the like", high: "Opus and pro models" };
@@ -313,6 +314,18 @@ function tastePlacementHtml() {
       <p class="taste-quiet">A machine with under 10 GB of disk free takes no heavy worker.</p></div>`);
 }
 
+const tasteScopeKey = (scope) => (scope.kind === "project" ? scope.repo : "captains");
+
+/** Whether a running Captain takes its Manage only from `scope`: its tools were fixed at its start. */
+function tasteCaptainRuns(scope) {
+  const repoOf = (tab) => tasteUi.projects?.find((p) => p.machine === tab.machine && p.path === tab.view.cwd)?.repo;
+  const follows = (repo) => (scope.kind === "project" ? repo === scope.repo : tasteUi.draft.projects?.[repo]?.manage_only == null);
+  return tabs.some((tab) => tab.view.role === "orchestrator" && tab.view.alive && follows(repoOf(tab)));
+}
+
+const tasteManageOnlyNoteHtml = () =>
+  tasteUi.manageOnly.has(tasteScopeKey(tasteUi.scope)) && tasteCaptainRuns(tasteUi.scope) ? `<p class="taste-quiet" role="status">Manage only changed; it applies the next time this Captain starts.</p>` : "";
+
 /** A switch row for a yes-or-no field, with its tag on a project tab. */
 const tasteToggleHtml = (t, field, title, about) => `<div class="taste-switch-row">
     <button type="button" class="taste-switch" role="switch" aria-checked="${t[field]}" aria-label="${title}" data-act="toggle" data-field="${field}"><span></span></button>
@@ -324,7 +337,7 @@ function tastePaceHtml(t) {
     <div class="taste-field">${tasteLabelHtml("autonomy")}<div class="taste-seg" role="group" aria-label="Autonomy">${autonomies}</div></div>
     ${tasteToggleHtml(t, "review_diffs", "Review each diff before accepting", "The Captain reads the worker's diff before merging it in.")}
     ${tasteToggleHtml(t, "second_opinion", "Second opinion on risky changes", "Another model reviews the change before it goes ahead.")}
-    ${t.manage_only != null ? tasteToggleHtml(t, "manage_only", "Manage only", "The Captain starts without Claude Code's Edit, Write and NotebookEdit tools and hands every change to a worker. On by default. Applies from its next start. Bash stays, for reading and checking.") : ""}
+    ${t.manage_only != null ? tasteToggleHtml(t, "manage_only", "Manage only", "The Captain starts without Claude Code's Edit, Write and NotebookEdit tools and hands every change to a worker. On by default. Applies from its next start. Bash stays, for reading and checking.") + tasteManageOnlyNoteHtml() : ""}
     ${t.claude_memory != null ? tasteToggleHtml(t, "claude_memory", TASTE_FIELD_LABELS.claude_memory, tasteUi.scope.kind === "project" ? "The Captain loads Claude Code's own memory (MEMORY.md) and may write to it. Off saves tokens; pinned's project memory stays. Applies from its next start." : "The Orchestrator and every Captain load Claude Code's own memory (MEMORY.md) and may write to it. Off saves tokens; pinned's project memory stays. Applies from each one's next start.") : ""}
     ${t.worker_claude_memory != null ? tasteToggleHtml(t, "worker_claude_memory", TASTE_FIELD_LABELS.worker_claude_memory, "Workers load Claude Code's own memory (MEMORY.md). Off saves tokens; pinned's project memory stays. Applies to workers started after the change.") : ""}
   </section>`;
@@ -441,6 +454,8 @@ function tasteRender() {
   back?.focus({ preventScroll: true });
 }
 
+const tasteMoved = (field) => field === "manage_only" && tasteUi.manageOnly.add(tasteScopeKey(tasteUi.scope));
+
 const TASTE_ACTS = {
   scope: (b) => {
     tasteUi.scope = b.dataset.kind === "project" ? { kind: "project", repo: b.dataset.repo } : { kind: b.dataset.kind };
@@ -448,8 +463,8 @@ const TASTE_ACTS = {
   },
   profile: (b) => tasteEdit(tasteApplyProfile(tasteUi.draft, tasteUi.scope, b.dataset.profile)),
   set: (b) => tasteEditField(b.dataset.field, b.dataset.value),
-  toggle: (b) => tasteEditField(b.dataset.field, !tasteShown()[b.dataset.field]),
-  reset: (b) => tasteEdit(tasteResetField(tasteUi.draft, tasteUi.scope, b.dataset.field)),
+  toggle: (b) => (tasteMoved(b.dataset.field), tasteEditField(b.dataset.field, !tasteShown()[b.dataset.field])),
+  reset: (b) => (tasteMoved(b.dataset.field), tasteEdit(tasteResetField(tasteUi.draft, tasteUi.scope, b.dataset.field))),
   step: (b) => tasteEditField(b.dataset.field, Number(b.dataset.value)),
   up: (b) => tasteMoveRung(b.dataset.rung, -1),
   down: (b) => tasteMoveRung(b.dataset.rung, 1),
@@ -471,6 +486,7 @@ const TASTE_ACTS = {
   chat: () => tasteChat(),
   discard: () => {
     tasteUi.draft = tasteUi.saved;
+    tasteUi.manageOnly.clear();
     tasteUi.error = null;
     tasteRender();
   },
