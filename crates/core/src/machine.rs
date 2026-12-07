@@ -15698,6 +15698,24 @@ while True:
 
     #[test]
     #[cfg(unix)]
+    fn unqueue_refuses_another_projects_path_and_a_request_id_that_was_never_sent() {
+        let (m, dir, path, tab, _file) = busy_captain_with_two_waiting("unqueue-unknown");
+        let elsewhere = dir.join("other").display().to_string();
+
+        assert_eq!(
+            unqueue(&m, &elsewhere, "r-2"),
+            Err(format!("r-2 is no message of yours waiting for the Capitão of {elsewhere}: only your own messages leave the queue"))
+        );
+        assert_eq!(
+            unqueue(&m, &path, "r-never"),
+            Err(format!("r-never is no message of yours waiting for the Capitão of {path}: only your own messages leave the queue"))
+        );
+        assert_eq!(m.view(&tab).unwrap().queued, 2, "a refused unqueue took a message out");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn an_escalation_notice_or_another_senders_message_never_leaves_the_queue() {
         let (m, dir, path, tab, _file) = busy_captain_with_two_waiting("unqueue-notice");
         assert_eq!(m.deliver_escalation_notice(&tab, "[pinned] Escalation esc-1: may the worker run Bash?", "remote-cap:esc-1"), Ok(Handoff::Queued { tab: tab.clone(), position: 3 }));
@@ -16366,6 +16384,8 @@ while True:
 
         let plain = m.open_tab(Some(path.clone()), false).unwrap();
         assert_eq!(tool(&plain, &send.replace("r-1", "r-3")), Err("only the global orchestrator has this tool".into()));
+        assert_eq!(tool(&plain, &format!(r#""name":"captain_queue","project":"{path}""#)), Err("only the global orchestrator has this tool".into()));
+        assert_eq!(tool(&plain, &format!(r#""name":"unqueue","project":"{path}","request_id":"r-1""#)), Err("only the global orchestrator has this tool".into()));
         assert_eq!(tool(&plain, r#""name":"tell_orchestrator","text":"Halfway.""#), Err("only a project's Capitão reports to the global orchestrator".into()));
         let capitao = sent["tab"].as_str().unwrap();
         assert_eq!(tool(capitao, r#""name":"tell_orchestrator","text":"Halfway.""#), Err("this machine is not linked to a hub".into()), "a machine that hosts no orchestrator reports through the hub");

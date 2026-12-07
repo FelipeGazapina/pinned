@@ -4961,6 +4961,8 @@ fn the_global_orchestrator_reaches_a_capitao_on_another_machine_and_hears_back()
     assert_eq!(unqueue("r-2"), Ok(json!({ "outcome": "cancelado", "tab": capitao })), "a repeat answers the same");
     assert_eq!(unqueue("r-1"), Err("r-1 was already delivered; send a correction".into()));
     assert_eq!(queue(), Ok(vec![json!([1, "r-phone", "[Orchestrator] From the phone."])]));
+    let look = HubCall::Relay { request_id: String::new(), to: RelayTo::CaptainQueue { machine: mac.clone(), path: fleet.site.clone() } };
+    assert_eq!(mac_link.call_hub(look), Err("mac does not host the global orchestrator (mini does), so it can't read a Capitão's queue".into()));
     let take_back = HubCall::Relay { request_id: "r-phone".into(), to: RelayTo::Unqueue { machine: mac.clone(), path: fleet.site.clone(), sender: "Orchestrator".into() } };
     assert_eq!(mac_link.call_hub(take_back), Err("mac does not host the global orchestrator (mini does), so it can't take a message back from a Capitão's queue".into()));
 
@@ -7594,6 +7596,8 @@ fn a_client_cannot_send_a_call_only_the_hub_sends_and_a_locked_login_still_needs
         json!({ "cmd": "remote_asked", "from": machine.id, "tab": "tab-1", "task": "task-1" }),
         json!({ "cmd": "repo_look", "path": "/w/site", "look": { "look": "overview" } }),
         json!({ "cmd": "enqueue", "path": "/w/site", "text": "Ship it.", "request_id": "r-1", "sender": "Orchestrator" }),
+        json!({ "cmd": "captain_queue", "path": "/w/site" }),
+        json!({ "cmd": "unqueue", "path": "/w/site", "request_id": "r-1", "sender": "Orchestrator" }),
         json!({ "cmd": "cancel_setup_token", "account": "work" }),
     ];
     for call in &hub_only {

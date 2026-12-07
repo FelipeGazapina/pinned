@@ -3062,6 +3062,8 @@ mod tests {
             json!({ "cmd": "remote_asked", "from": "m2", "tab": "tab-1", "task": "task-1" }),
             json!({ "cmd": "repo_look", "path": "/w/site", "look": { "look": "overview" } }),
             json!({ "cmd": "enqueue", "path": "/w/site", "text": "Ship it.", "request_id": "r-1", "sender": "Orchestrator" }),
+            json!({ "cmd": "captain_queue", "path": "/w/site" }),
+            json!({ "cmd": "unqueue", "path": "/w/site", "request_id": "r-1", "sender": "Orchestrator" }),
             json!({ "cmd": "cancel_setup_token", "account": "work" }),
             json!({ "cmd": "escalation_request", "escalation": { "id": "esc-1", "origin_tab": "tab-1", "project": "/w/site", "requester_title": "Fix", "requester_is_captain": false, "target_tier": "orchestrator", "subject": { "kind": "guarded_command", "command": "dropdb app", "label": "drop a database" } } }),
             json!({ "cmd": "escalation_decision", "id": "esc-1", "tier": "orchestrator", "decision": { "kind": "allow" } }),

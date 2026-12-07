@@ -601,7 +601,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::GlobalOrchestrator, serde_json::json!({
             "name": "send_to_captain",
-            "description": "Hand a message to a project's Capitão. It opens the Capitão when the project has none and starts it when it is stopped, and while it works the message waits in its queue, so it is never typed over its work. Returns JSON whose outcome is entregue (typed now), na_fila (queued, with its position), iniciado (started with the message) or ocupado (busy, and the settings refuse: try again later with the same request_id). The same request_id never delivers twice.",
+            "description": "Hand a message to a project's Capitão. It opens the Capitão when the project has none and starts it when it is stopped, and while it works the message waits in its queue, so it is never typed over its work. Returns JSON whose outcome is entregue (typed now), na_fila (queued, with its position), iniciado (started with the message) or ocupado (busy, and the settings refuse: try again later with the same request_id). The same request_id never delivers twice, and a repeat of a request you took back with unqueue answers cancelado.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
