@@ -276,7 +276,11 @@ function openWorkersSheet(tab, first = null) {
   paintWorkersSheet();
   if (first) sheet.el.querySelector(`[data-ws-card="${CSS.escape(first)}"]`)?.scrollIntoView({ block: "nearest" });
   sheet.el.addEventListener("click", (e) => onWorkersSheetClick(e, tab));
-  sheet.el.querySelector(".ws-say").addEventListener("submit", (e) => {
+  const sayForm = sheet.el.querySelector(".ws-say");
+  sayForm.addEventListener("mousedown", (e) => {
+    if (e.button === 0 && e.target.closest("button")) e.preventDefault();
+  });
+  sayForm.addEventListener("submit", (e) => {
     e.preventDefault();
     messageAllWorkers(tab, e.currentTarget.querySelector("input"));
   });

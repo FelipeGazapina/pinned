@@ -103,7 +103,7 @@ function enterNeedsMod(shortcut, text) {
 }
 const needsMod = (text) => enterNeedsMod(sendShortcut, text);
 function touchComposer(mq = matchMedia) {
-  return mq("(pointer: coarse)").matches && !mq("(any-pointer: fine)").matches;
+  return mq("(pointer: coarse)").matches || (mq("(any-pointer: coarse)").matches && mq("(max-width: 768px)").matches);
 }
 function platformEnterMod(e, isMac) {
   return isMac ? e.metaKey : e.ctrlKey;
@@ -211,7 +211,7 @@ function renderComposer(tab) {
   const compacting = tab && compactOffer(tab) && !t.keepHistory;
   const keyHint = keys ? ` (${keys})` : "";
   send.title = blocked || (composer.dataset.sending === "true" ? "Submitting message" : compacting ? `Summarize ${formatTokens(compactOffer(tab))} tokens of history, then send` : working ? `Queue message${keyHint}` : `Send${keyHint}`);
-  prompt.enterKeyHint = touch ? "enter" : "send";
+  prompt.enterKeyHint = touch || needsMod(prompt.value) ? "enter" : "send";
   send.setAttribute("aria-label", send.title);
   renderApproval(tab);
   composer.dataset.asking = !approval.hidden && approval.dataset.kind === "approval";
@@ -1219,6 +1219,10 @@ prompt.addEventListener("keydown", (e) => {
 });
 document.getElementById("send").onclick = () => send();
 document.getElementById("stop").onclick = () => stop();
+// Keeping focus in the prompt on button press stops a phone keyboard from closing and moving the button out from under the tap before click fires.
+composer.querySelector(".tools").addEventListener("mousedown", (e) => {
+  if (e.button === 0 && e.target.closest("button")) e.preventDefault();
+});
 
 /** The thread's prompts, oldest first, without a prompt repeated right after itself. */
 const recallable = (tab) => threadOf(tab).items.filter((i) => i.kind === "user" && i.text.trim()).map((i) => i.text).filter((text, i, all) => text !== all[i - 1]);

@@ -3,9 +3,18 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 
-function mq(coarse, fine) {
+function mq(coarse, fine, { anyCoarse = coarse, narrow = false } = {}) {
   return (query) => ({
-    matches: query === "(pointer: coarse)" ? coarse : query === "(any-pointer: fine)" ? fine : false,
+    matches:
+      query === "(pointer: coarse)"
+        ? coarse
+        : query === "(any-pointer: fine)"
+          ? fine
+          : query === "(any-pointer: coarse)"
+            ? anyCoarse
+            : query === "(max-width: 768px)"
+              ? narrow
+              : false,
   });
 }
 
@@ -43,10 +52,13 @@ function loadTriggerKey() {
   return { triggerKey: context.triggerKey, picks, composerMenu };
 }
 
-test("touch without a fine pointer treats Enter as a newline, not send", () => {
+test("touch devices including phones reporting a fine pointer treat Enter as a newline, not send", () => {
   const { touchComposer, composerEnterIntent } = loadComposerEnter();
   assert.equal(touchComposer(mq(true, false)), true);
-  assert.equal(touchComposer(mq(true, true)), false);
+  assert.equal(touchComposer(mq(true, true)), true);
+  assert.equal(touchComposer(mq(false, true, { anyCoarse: true, narrow: true })), true);
+  assert.equal(touchComposer(mq(false, true, { anyCoarse: true, narrow: false })), false);
+  assert.equal(touchComposer(mq(false, true, { anyCoarse: false, narrow: true })), false);
   const enter = { key: "Enter", shiftKey: false, isComposing: false, metaKey: false, ctrlKey: false };
   assert.equal(composerEnterIntent(enter, { promptText: "hi", shortcut: "enter", touch: true, isMac: true }), "newline");
   assert.equal(composerEnterIntent(enter, { promptText: "hi", shortcut: "enter", touch: false, isMac: true }), "send");
@@ -507,17 +519,18 @@ test("keyCode 229 does not send", () => {
   assert.equal(enter.defaultPrevented, false);
 });
 
-function loadSendChrome({ coarse, fine, isMac }) {
+function loadSendChrome({ coarse, fine, isMac, shortcut = "enter", promptValue = "hello", anyCoarse = coarse, narrow = false }) {
   const src = readFileSync(new URL("./gui-composer.js", import.meta.url), "utf8");
   const head = src.slice(src.indexOf("function enterNeedsMod"), src.indexOf("function bindSendShortcut"));
   const titleStart = src.indexOf("  const touch = touchComposer();");
   const titleEnd = src.indexOf('  send.setAttribute("aria-label", send.title);');
   const send = {};
+  const prompt = { value: promptValue, enterKeyHint: "" };
   const context = {
-    matchMedia: mq(coarse, fine),
+    matchMedia: mq(coarse, fine, { anyCoarse, narrow }),
     IS_MAC: isMac,
-    sendShortcut: "enter",
-    prompt: { value: "hello" },
+    sendShortcut: shortcut,
+    prompt,
     tab: null,
     blocked: false,
     working: false,
@@ -530,23 +543,69 @@ function loadSendChrome({ coarse, fine, isMac }) {
     `${head}\n${src.slice(titleStart, titleEnd)}\nglobalThis.sendShortcutHtml = sendShortcutHtml;`,
     context,
   );
-  return { title: send.title, html: context.sendShortcutHtml() };
+  return { title: send.title, enterKeyHint: prompt.enterKeyHint, html: context.sendShortcutHtml() };
 }
 
 test("touch send copy names the hardware-keyboard chord", () => {
   const mac = loadSendChrome({ coarse: true, fine: false, isMac: true });
   assert.equal(mac.title, "Send (⌘Enter)");
+  assert.equal(mac.enterKeyHint, "enter");
   assert.equal(
     mac.html,
     `<div class="look"><label>Send shortcut</label><p class="meta">Enter adds a new line here. ⌘ + Enter on a hardware keyboard sends, and the send button does too.</p></div>`,
   );
+  const stylusPhone = loadSendChrome({ coarse: true, fine: true, isMac: false });
+  assert.equal(stylusPhone.enterKeyHint, "enter");
   const win = loadSendChrome({ coarse: true, fine: false, isMac: false });
   assert.equal(win.title, "Send (CtrlEnter)");
+  assert.equal(win.enterKeyHint, "enter");
   assert.equal(
     win.html,
     `<div class="look"><label>Send shortcut</label><p class="meta">Enter adds a new line here. Ctrl + Enter on a hardware keyboard sends, and the send button does too.</p></div>`,
   );
   const desk = loadSendChrome({ coarse: false, fine: true, isMac: true });
   assert.equal(desk.title, "Send (Enter)");
+  assert.equal(desk.enterKeyHint, "send");
   assert.match(desk.html, /id="send-shortcut"/);
+  const deskMod = loadSendChrome({ coarse: false, fine: true, isMac: true, shortcut: "mod-enter" });
+  assert.equal(deskMod.enterKeyHint, "enter");
+});
+
+test("prompt HTML defaults enterkeyhint to enter and composer tool buttons prevent mousedown blur", () => {
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  assert.match(html, /<textarea[^>]*id="prompt"[^>]*enterkeyhint="enter"/);
+
+  const src = readFileSync(new URL("./gui-composer.js", import.meta.url), "utf8");
+  const start = src.indexOf('document.getElementById("send").onclick');
+  const end = src.indexOf("/** The thread's prompts", start);
+  const sendBtn = { onclick: null };
+  const stopBtn = { onclick: null };
+  const tools = new EventTarget();
+  const sent = [];
+  const context = {
+    document: { getElementById: (id) => (id === "send" ? sendBtn : id === "stop" ? stopBtn : null) },
+    composer: { querySelector: (sel) => (sel === ".tools" ? tools : null) },
+    send: () => sent.push("send"),
+    stop: () => sent.push("stop"),
+  };
+  vm.createContext(context);
+  vm.runInContext(src.slice(start, end), context);
+
+  const primary = new Event("mousedown", { cancelable: true });
+  Object.defineProperty(primary, "button", { value: 0 });
+  Object.defineProperty(primary, "target", { value: { closest: (sel) => (sel === "button" ? sendBtn : null) } });
+  tools.dispatchEvent(primary);
+  assert.equal(primary.defaultPrevented, true, "tapping Send keeps focus in #prompt until click fires");
+
+  const secondary = new Event("mousedown", { cancelable: true });
+  Object.defineProperty(secondary, "button", { value: 2 });
+  Object.defineProperty(secondary, "target", { value: { closest: (sel) => (sel === "button" ? sendBtn : null) } });
+  tools.dispatchEvent(secondary);
+  assert.equal(secondary.defaultPrevented, false, "right-click keeps default behavior");
+
+  const emptySpace = new Event("mousedown", { cancelable: true });
+  Object.defineProperty(emptySpace, "button", { value: 0 });
+  Object.defineProperty(emptySpace, "target", { value: { closest: () => null } });
+  tools.dispatchEvent(emptySpace);
+  assert.equal(emptySpace.defaultPrevented, false, "non-button space in .tools is untouched");
 });
