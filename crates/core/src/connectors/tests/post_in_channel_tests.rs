@@ -116,12 +116,21 @@ fn on_label(steps: Vec<Node>) -> Connector {
 }
 
 fn error_subject() -> Subject {
-    Subject::LinearIssue { issue: "posthog:12345:0193abcd".into() }
+    observed_subject("0193abcd")
+}
+
+fn observed_subject(id: &str) -> Subject {
+    Subject::LinearIssue { issue: format!("posthog:12345:{id}") }
 }
 
 fn start_error(connectors: &Connectors, title: &str) {
+    start_observed(connectors, "0193abcd", title);
+}
+
+/// Starts "Resolve" (c1) on the PostHog error `id` of project 12345.
+fn start_observed(connectors: &Connectors, id: &str, title: &str) {
     let issue = posthog::Issue {
-        id: "0193abcd".into(),
+        id: id.into(),
         title: title.into(),
         description: None,
         occurrences: 3,
@@ -129,8 +138,8 @@ fn start_error(connectors: &Connectors, title: &str) {
         last_seen: "2026-10-19T10:00:50Z".into(),
         status: "active".into(),
     };
-    let found = Found::Observed { project: "12345".into(), url: "https://us.posthog.com/e/0193abcd".into(), issue };
-    connectors.begin("c1".into(), error_subject(), found.trigger(checked_at()).unwrap(), "2026-10-29T12:00:00Z").unwrap();
+    let found = Found::Observed { project: "12345".into(), url: format!("https://us.posthog.com/e/{id}"), issue };
+    connectors.begin("c1".into(), observed_subject(id), found.trigger(checked_at()).unwrap(), "2026-10-29T12:00:00Z").unwrap();
 }
 
 fn go(connectors: &Connectors) {
@@ -573,7 +582,7 @@ fn a_post_that_only_run_now_or_a_schedule_starts_is_refused_on_and_saves_off() {
 }
 
 /// A stand-in for Linear whose workspace has the team Bloom (BLO) and the label TRIAGE. It keeps
-/// the input of each issue it creates, and files every one as BLO-7.
+/// the input of each issue it creates, and files them as BLO-7, BLO-8 and on.
 struct FakeLinear {
     created: Arc<Mutex<Vec<Value>>>,
     _restore: RestoreLinear,
@@ -594,8 +603,11 @@ impl FakeLinear {
                 let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                 let answer = match body["query"].as_str().unwrap_or_default().contains("issueCreate") {
                     true => {
-                        shared.lock().unwrap().push(body["variables"]["input"].clone());
-                        let issue = json!({ "id": "lin-7", "identifier": "BLO-7", "title": "t", "description": "d", "url": FakeLinear::URL });
+                        let mut created = shared.lock().unwrap();
+                        created.push(body["variables"]["input"].clone());
+                        let number = 6 + created.len();
+                        let url = format!("https://linear.app/acme/issue/BLO-{number}");
+                        let issue = json!({ "id": format!("lin-{number}"), "identifier": format!("BLO-{number}"), "title": "t", "description": "d", "url": url });
                         json!({ "data": { "issueCreate": { "success": true, "issue": issue } } })
                     }
                     false => json!({ "data": {
@@ -707,6 +719,37 @@ fn a_posthog_error_files_one_issue_at_its_priority_and_posts_its_link() {
     assert_eq!(status(&connectors), Status::Done);
     assert_eq!(connectors.runs.lock().unwrap()[0].context["issue"]["url"], FakeLinear::URL);
     assert_eq!(slack.texts(), [format!("New urgent error: {}", FakeLinear::URL), format!("New urgent error: {}", FakeLinear::URL)]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_second_posthog_error_files_its_own_issue() {
+    let slack = FakeSlack::serve();
+    let linear = FakeLinear::serve();
+    let _model = TestReply::set(r#"{"severity":"high"}"#.into());
+    let (connectors, dir) = two_bots("file-two-errors", vec![triage_errors()]);
+    connect_posthog(&connectors);
+    connectors.storage.write_key(LINEAR_KEY, "lin_test").unwrap();
+    connectors.storage.write_key(VERCEL_KEY, "vck_test").unwrap();
+
+    for (id, title) in [("0193abcd", "Checkout crashes on EU cards"), ("0193ef01", "Search returns nothing for accents")] {
+        connectors.runs.lock().unwrap().clear();
+        start_observed(&connectors, id, "TypeError");
+        go(&connectors);
+        connectors.run_set("c1", &observed_subject(id), "issue_title", title).unwrap();
+        end_turn(&connectors);
+        go(&connectors);
+        assert_eq!(status(&connectors), Status::Done, "{id}");
+    }
+    let titles: Vec<Value> = linear.created().iter().map(|input| input["title"].clone()).collect();
+    assert_eq!(titles, [json!("Checkout crashes on EU cards"), json!("Search returns nothing for accents")]);
+    let created = connectors.store.lock().unwrap().connectors[0].created.clone();
+    assert_eq!(created["posthog:12345:0193abcd"].identifier, "BLO-7");
+    assert_eq!(created["posthog:12345:0193ef01"].identifier, "BLO-8");
+    assert_eq!(
+        slack.texts(),
+        ["New urgent error: https://linear.app/acme/issue/BLO-7", "New urgent error: https://linear.app/acme/issue/BLO-8"]
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -21054,9 +21054,9 @@ mod tests {
         root
     }
 
-    /// Case B with the ticket router's file-issue set to `title` and `description`: a mention
-    /// `mention` in a month-old thread nothing follows. Answers the issueCreate inputs Linear got.
-    fn file_on_a_mention_in_an_old_thread(title: &str, description: &str, mention: &str) -> Vec<Value> {
+    /// Case B with the ticket router's file-issue set to `title`, `description` and `priority`: a
+    /// mention `mention` in a month-old thread nothing follows. Answers the issueCreate inputs Linear got.
+    fn file_on_a_mention_in_an_old_thread(title: &str, description: &str, mention: &str, priority: Option<linear::Priority>) -> Vec<Value> {
         let _api = slack::lock_api();
         let _restore = (RestoreSlack, RestoreLinear);
         let _model = TestReply::set(r#"{"kind":"ticket-request"}"#.into());
@@ -21078,8 +21078,8 @@ mod tests {
         let mut router = ticket_router();
         router.since = (now - chrono::Duration::minutes(10)).to_rfc3339();
         for node in &mut router.graph.as_mut().unwrap().nodes {
-            if let NodeKind::FileIssue { title: t, description: d, .. } = &mut node.kind {
-                (*t, *d) = (title.into(), description.into());
+            if let NodeKind::FileIssue { title: t, description: d, priority: p, .. } = &mut node.kind {
+                (*t, *d, *p) = (title.into(), description.into(), priority);
             }
         }
         let (connectors, dir) = stored("old-thread-mention-title", vec![router]);
@@ -21104,14 +21104,14 @@ mod tests {
 
     #[test]
     fn a_trigger_mention_title_is_the_mention_not_the_thread() {
-        let filed = file_on_a_mention_in_an_old_thread("{{trigger.mention}}", "Asked for in Slack.", "<@UBOT> please create a ticket for this");
+        let filed = file_on_a_mention_in_an_old_thread("{{trigger.mention}}", "Asked for in Slack.", "<@UBOT> please create a ticket for this", None);
         assert_eq!(filed.len(), 1, "{filed:?}");
         assert_eq!(filed[0]["title"], "@pinned please create a ticket for this");
     }
 
     #[test]
     fn an_empty_issue_title_falls_back_to_the_mentions_first_line() {
-        let filed = file_on_a_mention_in_an_old_thread("", "", "<@UBOT> please create a ticket for this");
+        let filed = file_on_a_mention_in_an_old_thread("", "", "<@UBOT> please create a ticket for this", None);
         assert_eq!(filed.len(), 1, "{filed:?}");
         assert_eq!(filed[0]["title"], "please create a ticket for this");
         assert_eq!(
@@ -21119,9 +21119,17 @@ mod tests {
             "@pinned please create a ticket for this\n\nSlack thread: https://slack.example/archives/C0123ABCD/p1792400050000200"
         );
 
-        let filed = file_on_a_mention_in_an_old_thread("  ", "", "<@UBOT> checkout drops the coupon  \nsteps: add one, pay\nexpected: 10% off");
+        let filed = file_on_a_mention_in_an_old_thread("  ", "", "<@UBOT> checkout drops the coupon  \nsteps: add one, pay\nexpected: 10% off", None);
         assert_eq!(filed.len(), 1, "{filed:?}");
         assert_eq!(filed[0]["title"], "checkout drops the coupon");
+    }
+
+    #[test]
+    fn a_thread_issue_filed_at_high_reaches_linear_at_priority_2() {
+        let filed = file_on_a_mention_in_an_old_thread("", "", "<@UBOT> please create a ticket for this", Some(linear::Priority::High));
+        assert_eq!(filed.len(), 1, "{filed:?}");
+        assert_eq!(filed[0]["title"], "please create a ticket for this");
+        assert_eq!(filed[0]["priority"], 2);
     }
 
     #[test]
