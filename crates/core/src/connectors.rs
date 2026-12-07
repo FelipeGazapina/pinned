@@ -19458,6 +19458,149 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Hands a classify its run's session pages, one per read; the last page repeats.
+    struct Pages {
+        pages: Mutex<Vec<Value>>,
+        asked: Mutex<Vec<(String, String)>>,
+    }
+
+    impl SessionReader for Pages {
+        fn read(&self, machine: String, tab: String) -> Pending<Result<Value, String>> {
+            self.asked.lock().unwrap().push((machine, tab));
+            let mut pages = self.pages.lock().unwrap();
+            let page = if pages.len() > 1 { pages.remove(0) } else { pages.last().cloned().unwrap_or_default() };
+            Box::pin(async move { Ok(page) })
+        }
+    }
+
+    /// A session page whose turn ended on `text`.
+    fn replied(text: &str) -> Value {
+        json!({ "items": [
+            { "kind": "user", "id": "u1", "at": "t", "text": "Investigate the outage.", "images": 0 },
+            { "kind": "text", "id": "a1", "at": "t", "text": text },
+        ], "next": 0, "reset": false })
+    }
+
+    /// A session page whose turn ended on a tool call, with no reply.
+    fn no_reply() -> Value {
+        json!({ "items": [
+            { "kind": "user", "id": "u1", "at": "t", "text": "Investigate the outage.", "images": 0 },
+            { "kind": "tool", "id": "a1", "at": "t", "name": "Bash", "summary": "logs", "detail": "" },
+        ], "next": 0, "reset": false })
+    }
+
+    struct Sorted {
+        passes: Vec<Result<(), String>>,
+        run: runner::Run,
+        prompts: Vec<String>,
+        model_read: Vec<String>,
+        asked: Vec<(String, String)>,
+    }
+
+    /// Trigger → Investigate (talk) → "Classify severity" (ports urgent, high, medium, low; reads
+    /// the session when `reads`) → on `high`, a talk typing "Fix it this week.". The model answers
+    /// `high`. Opens the session, ends its turn, then drives `more` passes, keeping every result.
+    fn sort_after_investigate(name: &str, reads: bool, pages: Vec<Value>, more: usize) -> Sorted {
+        let _model = TestReply::set(r#"{"severity":"high"}"#.into());
+        crate::vercel::take_test_inputs();
+        let choices = ["urgent", "high", "medium", "low"].map(|label| crate::graph::Choice { id: PortId(label.into()), label: label.into(), description: String::new() });
+        let classify = crate::graph::Classify {
+            model: "typesafe-ai/jev".into(),
+            instructions: "Rate the outage the session found.".into(),
+            questions: vec![crate::graph::Question { name: "severity".into(), ask: "How severe is it?".into(), choices: choices.to_vec() }],
+            branch_on: Some("severity".into()),
+            gate: Gate::Direct,
+            fallback: crate::graph::Fallback::None,
+            reads_session: reads,
+        };
+        let mut graph = talks(&["Investigate the outage."]);
+        graph.nodes.push(node("sort", "Classify severity", NodeKind::Classify(classify)));
+        graph.nodes.push(node("fix", "Fix", NodeKind::Talk { prompt: "Fix it this week.".into() }));
+        graph.edges.extend([edge("talk-0", "out", "sort"), edge("sort", "high", "fix")]);
+        let mut connector = linear_connector();
+        connector.graph = Some(graph);
+        let (connectors, dir) = stored(name, vec![connector]);
+        std::fs::write(dir.join("vercel-key"), "vck-test").unwrap();
+        let reader = std::sync::Arc::new(Pages { pages: Mutex::new(pages), asked: Mutex::new(vec![]) });
+        connectors.set_session_reader(reader.clone());
+        connectors.begin("c1".into(), Subject::LinearIssue { issue: "uuid".into() }, issue_trigger(), "2026-12-07T09:00:00Z").unwrap();
+        let prompts = Mutex::new(Vec::<String>::new());
+        let open = |work: Work| {
+            if let Work::Prompt { text, .. } = &work {
+                prompts.lock().unwrap().push(text.clone());
+            }
+            placed(work)
+        };
+        let mut passes = vec![block_on(connectors.drive(&open))];
+        let done = session_tab(Some(AgentStatus::Done), Some("claude-1"));
+        passes.push(block_on(connectors.on_tabs("m1", unix_millis(), std::slice::from_ref(&done), &open)));
+        for _ in 0..more {
+            passes.push(block_on(connectors.drive(&open)));
+        }
+        let run = connectors.runs.lock().unwrap()[0].clone();
+        let _ = std::fs::remove_dir_all(dir);
+        let asked = reader.asked.lock().unwrap().clone();
+        Sorted { passes, run, prompts: prompts.into_inner().unwrap(), model_read: crate::vercel::take_test_inputs(), asked }
+    }
+
+    const OUTAGE: &str = "Checkout returns 500 for every user since 09:12.";
+
+    #[test]
+    fn a_classify_that_reads_the_session_gets_its_reply_framed_and_takes_the_answered_port() {
+        let sorted = sort_after_investigate("reads-session", true, vec![replied(OUTAGE)], 0);
+        assert_eq!(sorted.passes, [Ok(()), Ok(())]);
+        assert_eq!(sorted.asked, [("m1".to_owned(), "tab-1".to_owned())], "the session's own tab is read");
+        let trigger = "ENG-7: Broken button\nhttps://linear.app/x/issue/ENG-7\n\n(no description)";
+        let framed = crate::untrusted::frame(crate::untrusted::SESSION_REPLY, OUTAGE);
+        assert_eq!(sorted.model_read, [format!("{trigger}\n\n{framed}")]);
+        assert!(framed.starts_with("The text below came from the reply of this run's session, outside pinned."), "{framed}");
+        assert_eq!(sorted.prompts, ["Fix it this week."], "the high port ran");
+        assert_eq!(sorted.run.status, Status::Waiting, "the Fix talk waits for its turn");
+    }
+
+    #[test]
+    fn a_session_reply_longer_than_8000_characters_keeps_its_end() {
+        let end = "y".repeat(8_000);
+        let sorted = sort_after_investigate("reads-session-long", true, vec![replied(&format!("DROPPED{end}"))], 0);
+        assert_eq!(sorted.passes, [Ok(()), Ok(())]);
+        assert_eq!(sorted.model_read.len(), 1);
+        let cut = crate::untrusted::frame(crate::untrusted::SESSION_REPLY, &format!("… [start cut]\n{end}"));
+        assert!(sorted.model_read[0].ends_with(&format!("\n\n{cut}")), "{}", sorted.model_read[0]);
+        assert!(!sorted.model_read[0].contains("DROPPED"));
+    }
+
+    #[test]
+    fn a_missing_session_reply_is_read_once_more_then_fails_the_step() {
+        let sorted = sort_after_investigate("reads-session-missing", true, vec![no_reply()], 1);
+        assert_eq!(
+            sorted.passes,
+            [
+                Ok(()),
+                Err("\"Classify severity\" found no reply from the session yet; the next check reads it again".to_owned()),
+                Err("\"Classify severity\" found no reply from the session to read".to_owned()),
+            ]
+        );
+        assert_eq!(sorted.run.status, Status::Failed { why: "\"Classify severity\" found no reply from the session to read".into() });
+        assert_eq!(sorted.asked.len(), 2);
+        assert!(sorted.model_read.is_empty(), "no model was asked: {:?}", sorted.model_read);
+        assert!(sorted.prompts.is_empty(), "{:?}", sorted.prompts);
+
+        let later = sort_after_investigate("reads-session-later", true, vec![no_reply(), replied(OUTAGE)], 1);
+        assert_eq!(later.passes[2], Ok(()), "the second read finds the reply");
+        assert_eq!(later.asked.len(), 2);
+        assert!(later.model_read[0].ends_with(&crate::untrusted::frame(crate::untrusted::SESSION_REPLY, OUTAGE)));
+        assert_eq!(later.prompts, ["Fix it this week."]);
+    }
+
+    #[test]
+    fn a_classify_that_does_not_read_the_session_reads_only_the_trigger() {
+        let sorted = sort_after_investigate("reads-trigger-only", false, vec![replied(OUTAGE)], 0);
+        assert_eq!(sorted.passes, [Ok(()), Ok(())]);
+        assert!(sorted.asked.is_empty(), "the session is not read");
+        assert_eq!(sorted.model_read, ["ENG-7: Broken button\nhttps://linear.app/x/issue/ENG-7\n\n(no description)"]);
+        assert_eq!(sorted.prompts, ["Fix it this week."]);
+    }
+
     /// The second talk's Type step, woken by the first session's Done tab, answers `refusal` on its
     /// first try and is typed on the next. Returns the stored run after the refused wake and after
     /// the next pass, and every prompt `open` was handed.
