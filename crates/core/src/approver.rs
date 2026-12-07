@@ -559,6 +559,12 @@ mod tests {
     }
 
     #[test]
+    fn the_apps_default_approver_profile_is_this_one() {
+        let line = format!("const TASTE_DEFAULT_APPROVER = {};", serde_json::to_string(&default_profile()).unwrap());
+        assert!(include_str!("../../../ui/taste.js").contains(&line), "ui/taste.js must hold: {line}");
+    }
+
+    #[test]
     fn records_keep_the_latest_per_pull_request() {
         let dir = std::env::temp_dir().join(format!("approver-records-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

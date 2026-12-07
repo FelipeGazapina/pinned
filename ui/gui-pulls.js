@@ -292,10 +292,12 @@ function pullRowHtml(r) {
   const machine = openProjects().size > 1 ? `<span class="machine">${esc(machineName(r.machine))}</span>` : "";
   const stack = r.stack ? `<span class="stack" role="button" tabindex="0" data-stack title="View stack #${r.stack.number}, layer ${r.stack.position} of ${r.stack.size}" aria-label="Stack ${r.stack.number}, layer ${r.stack.position} of ${r.stack.size}">${icon("layers-2")}${r.stack.position}/${r.stack.size}</span>` : "";
   const stat = prSize(r) ? `<span class="stat" tabindex="0" data-breakdown role="group" aria-label="${r.additions} additions, ${r.deletions} deletions"><span class="add">+${prCount.format(r.additions)}</span> <span class="del">-${prCount.format(r.deletions)}</span></span>` : "";
+  const badge = approverBadge(r.approval);
+  const approver = badge ? `<span class="approver" data-merge="${badge.merge}" title="${esc(badge.why || badge.text)}">${esc(badge.text)}</span>` : "";
   const conflict = r.state === "open" && r.conflicting ? `<span class="conflict" title="Conflicts with ${esc(r.base)}">${icon("triangle-alert")}</span>` : "";
   return `<div class="pr-row${panelPull() === r.url ? " selected" : ""}${closeSweep.keys.includes(r.url) ? " sweeping" : ""}" role="button" tabindex="0" data-url="${esc(r.url)}" data-state="${r.state}"${busy ? " data-busy" : ""}>
     <span class="main"><span class="state pr-tone" data-state="${r.state}" title="${stateLabel}">${icon(stateIcon)}${conflict}</span>
-    <span class="body"><span class="line1"><span class="num">#${r.number}</span><span class="title">${esc(r.title)}</span>${checks ? `<span class="checks" role="button" tabindex="0" data-checks="${r.checks}" title="${checks[1]}" aria-label="Checks: ${checks[2]}">${icon(checks[0])}</span>` : ""}${review ? `<span class="review" data-review="${r.review}" title="${review[1]}">${icon(review[0])}</span>` : ""}
+    <span class="body"><span class="line1"><span class="num">#${r.number}</span><span class="title">${esc(r.title)}</span>${checks ? `<span class="checks" role="button" tabindex="0" data-checks="${r.checks}" title="${checks[1]}" aria-label="Checks: ${checks[2]}">${icon(checks[0])}</span>` : ""}${review ? `<span class="review" data-review="${r.review}" title="${review[1]}">${icon(review[0])}</span>` : ""}${approver}
       <span class="right">${stack}${stat}</span></span>
     <span class="line2">${matched}${host}${pullAuthorHtml(r)}<span class="repo">${esc(r.repo)}</span>${machine}${pullLabelsHtml(r.labels)}<span class="when">${agoLong(unixOfIso(r.updated_at))}</span></span></span></span>
     ${quick ? `<span class="quick" role="group" aria-label="Quick actions for pull request #${r.number}">${quick}</span>` : ""}</div>`;

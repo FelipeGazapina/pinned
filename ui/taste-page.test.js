@@ -899,6 +899,35 @@ test("Add profile, the form and Done add a profile, and Save sends it", async ()
   assert.doesNotMatch(p.html(), /taste-foot/);
 });
 
+test("an account without an Approver profile can edit pinned's own, and Save makes it the account's", async () => {
+  const p = page({ answer: profileHub({ account: [scout], projects: {} }) });
+  await p.show();
+  assert.match(profilesSection(p.html()), /<p class="taste-quiet">pinned's own Approver judges every finished pull request while Auto-merge is on\. <button type="button" class="outline" data-act="wpapprover">Edit the Approver<\/button><\/p>/);
+  await p.click(/data-act="wpapprover"/);
+  const form = profilesSection(p.html());
+  assert.match(form, /data-wp-field="name" value="Approver"/);
+  assert.match(form, /<option value="read_only" selected>Read-only<\/option>/);
+  assert.match(form, /<textarea data-wp-field="prompt"[^>]*>You are pinned&#39;s Approver\. You judge one act: merging one pull request now, as it is\./);
+  p.fill("model", "claude-sonnet-5-5");
+  await p.submitProfile();
+  assert.doesNotMatch(profilesSection(p.html()), /data-act="wpapprover"/, "the account's own Approver replaces pinned's");
+  await p.click(/data-act="save"/);
+  const [[, sent]] = p.calls.filter(([cmd]) => cmd === "set_worker_profiles");
+  const approver = sent.profiles[1];
+  assert.deepEqual([sent.profiles.map((x) => x.name), approver.model, approver.access, approver.tools, approver.delivers, approver.prompt.startsWith("You are pinned's Approver.")], [["scout", "Approver"], { model: "claude-sonnet-5-5" }, "read_only", ["Read", "Grep", "Glob"], "A scored verdict on merging one pull request.", true]);
+});
+
+test("a project tab and an account with its own Approver offer no default Approver", async () => {
+  const own = { ...scout, name: " approver " };
+  const p = page({ answer: profileHub({ account: [own], projects: {} }), projects: { mm: [{ path: "/p/site", name: "site", repo: SITE }] } });
+  await p.show();
+  assert.doesNotMatch(profilesSection(p.html()), /wpapprover/);
+  const bare = page({ answer: profileHub({ account: [], projects: {} }), projects: { mm: [{ path: "/p/site", name: "site", repo: SITE }] } });
+  await bare.show();
+  await bare.click(/data-act="scope" data-kind="project"/);
+  assert.doesNotMatch(profilesSection(bare.html()), /wpapprover/);
+});
+
 test("editing a profile keeps its skills and a model outside the catalog, and Cancel changes nothing", async () => {
   const grok = { ...scout, name: "critic", model: { provider: "cursor", model: "grok-4.7" } };
   const p = page({ answer: profileHub({ account: [fixer, grok], projects: {} }) });
