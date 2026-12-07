@@ -125,7 +125,7 @@ impl TestHub {
         std::fs::create_dir_all(dir.join("downloads")).unwrap();
         std::fs::write(dir.join("downloads/pinned-server-x86_64-unknown-linux-musl"), "ELF").unwrap();
         let boxes = FakeBoxes::new(dir.join("boxes"));
-        let mut hub = TestHub { runtime: tokio::runtime::Runtime::new().unwrap(), running: None, url: String::new(), database, dir, boxes, policy, learning, signup, access, team_policy, reports, telemetry: None, sync_limits };
+        let mut hub = TestHub { runtime: runtime(), running: None, url: String::new(), database, dir, boxes, policy, learning, signup, access, team_policy, reports, telemetry: None, sync_limits };
         hub.serve(listen);
         hub
     }
@@ -147,7 +147,7 @@ impl TestHub {
     /// A second hub on this hub's database, key and boxes, as another replica: its runtime and
     /// what it runs. Dropping the runtime stops it.
     fn twin(&self) -> (tokio::runtime::Runtime, pinned_server::Running) {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let runtime = runtime();
         let running = runtime.block_on(pinned_server::start(self.config("127.0.0.1:0"))).unwrap();
         (runtime, running)
     }
@@ -183,7 +183,7 @@ impl TestHub {
     /// Kills the hub mid-whatever, as a deploy does; answers its address for the next (`serve`).
     fn stop(&mut self) -> String {
         let addr = self.running.take().unwrap().addr;
-        let old = std::mem::replace(&mut self.runtime, tokio::runtime::Runtime::new().unwrap());
+        let old = std::mem::replace(&mut self.runtime, runtime());
         old.shutdown_background();
         addr.to_string()
     }
@@ -204,6 +204,10 @@ impl Drop for TestHub {
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap()
 }
 
 fn admin(sql: &str) {
@@ -10735,7 +10739,7 @@ struct StallingPostgres {
 
 impl StallingPostgres {
     fn start() -> StallingPostgres {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let runtime = runtime();
         let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
         let port = listener.local_addr().unwrap().port();
         let stalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
