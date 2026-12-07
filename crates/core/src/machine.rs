@@ -2582,6 +2582,7 @@ impl Machine {
     /// report gets an answer asked after the change.
     fn sign_in_changed(&self, id: &str) {
         self.statuses.forget(id);
+        self.delegates.limits().signed_in_again(id);
         if let Some(account) = self.accounts.get(id) {
             self.refresh_status(account, Duration::ZERO);
         }
@@ -7867,7 +7868,7 @@ impl Machine {
             .collect();
         if let Some(resume_at) = full.iter().map(|(_, window)| window.resets_at).max() {
             let names: Vec<String> = full.iter().map(|(name, window)| format!("{name} usage at {}%", window.used_percentage.round())).collect();
-            return Some((crate::delegate::Limit { reason: names.join(", "), since: 0, resume_at: Some(resume_at), strikes: 0, retry_at: resume_at, trial: None }, true));
+            return Some((crate::delegate::Limit { reason: names.join(", "), since: 0, resume_at: Some(resume_at), strikes: 0, retry_at: resume_at, trial: None, plan: false }, true));
         }
         limits.standing(&account.id)
     }
@@ -7977,7 +7978,7 @@ impl Machine {
             constraints.push(if *blocked { limit.note() } else { format!("{} A task may try it now.", limit.note()) });
         }
         let limited = standing.as_ref().is_some_and(|(_, blocked)| *blocked);
-        let limit = standing.filter(|(_, blocked)| *blocked).map(|(limit, _)| LimitNote { reason: limit.reason, resume_at: limit.resume_at, retry_at: Some(limit.retry_at).filter(|_| limit.resume_at.is_none()) });
+        let limit = standing.filter(|(_, blocked)| *blocked).map(|(limit, _)| LimitNote { reason: limit.reason, resume_at: limit.resume_at, retry_at: Some(limit.retry_at).filter(|_| limit.resume_at.is_none() && !limit.plan) });
         Some(ListedAccount { id: account.id, provider: account.provider, name: account.name, signed_in: status.signed_in, bin_found: found, limited, limit, models, constraints })
     }
 
@@ -22409,6 +22410,42 @@ Have another model review a risky change before it goes ahead.";
         m.call(Call::AddAccount { provider: Provider::Claude, name: "Spare".into(), auth: None, key: None }).unwrap();
         m.delegates.limits().mark("claude", "You've hit your monthly spend limit", Some(unix_now() + 7 * 86_400));
         (m, dir, captain)
+    }
+
+    const CURSOR_FREE: &str = "ActionRequiredError: Model unavailable on Free Free includes Grok 4.7, Grok 4.6, and Auto with fixed settings. Switch to an included model to continue.";
+
+    /// A headless Cursor task on the built-in `cursor` account whose CLI exits 1 printing `stderr`.
+    #[cfg(unix)]
+    fn cursor_task_fails(m: &Machine, stderr: &str) {
+        use crate::delegate::{ChildEvent, Mode, NewTask, Parent};
+        let task = m.delegates.begin(NewTask { parent: Parent::Tab("tab-1".into()), tool: None, title: "Parser".into(), account: "cursor".into(), provider: Provider::Cursor, model: Some("claude-opus-5-5".into()), cwd: std::env::temp_dir(), mode: Mode::Async, access: crate::delegate::Access::Auto, isolated: false, caller_key: "tab:tab-1".into(), client_request_id: None, role: None });
+        m.delegates.apply(&task.id, ChildEvent::Exited { code: Some(1), stderr: stderr.into() }, None);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_cursor_task_refused_by_the_free_plan_limits_the_account_until_it_is_signed_in_again() {
+        let dir = temp("plan-refused");
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        cursor_task_fails(&m, "error[E0425]: cannot find value `x` in this scope");
+        cursor_task_fails(&m, "ActionRequiredError: Model unavailable on Pro Pro includes Composer 2.5. Switch to an included model to continue.");
+        let cursor = provider(&caps(&m), "cursor").clone();
+        assert_eq!((cursor["limited"].clone(), cursor["limit"].clone()), (json!(false), Value::Null), "a compile error and one model a paid plan leaves out mark nothing: {cursor}");
+
+        cursor_task_fails(&m, CURSOR_FREE);
+        let note = format!("the provider refused this account's plan: {CURSOR_FREE}. pinned sends it no task until it is signed in again.");
+        let cursor = provider(&caps(&m), "cursor").clone();
+        assert_eq!((cursor["limited"].clone(), cursor["limit"].clone()), (json!(true), json!({ "reason": CURSOR_FREE, "resumeAt": null, "retryAt": null })), "{cursor}");
+        assert!(cursor["constraints"].as_array().unwrap().contains(&json!(note)), "{cursor}");
+        let shown = m.list_accounts().into_iter().find(|a| a.account.id == "cursor").unwrap();
+        assert_eq!((shown.limited, shown.limit_reason.as_deref(), shown.limit_resume_at), (true, Some(CURSOR_FREE), None));
+
+        m.delegates.limits().set_clock(|| (unix_now() + 30 * 86_400) * 1000);
+        assert_eq!(provider(&caps(&m), "cursor")["limited"], json!(true), "a month later no backoff has let a trial in");
+        m.sign_in_changed("cursor");
+        let cursor = provider(&caps(&m), "cursor").clone();
+        assert_eq!((cursor["limited"].clone(), cursor["limit"].clone()), (json!(false), Value::Null), "signing in again clears it: {cursor}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

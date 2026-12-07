@@ -11,6 +11,10 @@
 //! the rest route around. A trial that succeeds clears the mark. One that fails with a limit error
 //! marks it again with the next step. The trial is a real task, so the probe spends no quota of its
 //! own.
+//!
+//! A provider that refuses the account's plan, as Cursor does once its subscription lapses to Free,
+//! marks it too, with no reset time and no trial: every task would fail the same way. A success
+//! that began after it, or a new sign-in to the account, clears it.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -28,6 +32,13 @@ const REASON_CHARS: usize = 200;
 pub fn is_limit_error(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     ["usage limit", "spend limit", "hit your limit", "too many requests", "rate_limit"].iter().any(|mark| lower.contains(mark)) || has_status_429(&lower)
+}
+
+/// Whether `text` says the provider refused the account's plan rather than one model: Cursor's
+/// "Model unavailable on Free … Switch to an included model". A model a paid plan leaves out
+/// ("Model unavailable on Pro") is one model's refusal, and the account's other models still run.
+pub fn is_plan_refusal(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("model unavailable on free")
 }
 
 fn has_status_429(text: &str) -> bool {
@@ -54,15 +65,36 @@ fn looks_secret(word: &str) -> bool {
     word.starts_with("sk-") || word.starts_with("oc_sk_") || word.starts_with("Bearer")
 }
 
-/// The reset time an old Claude usage error carries after a pipe: `... limit reached|1792400000`.
-pub fn resume_from(text: &str) -> Option<u64> {
-    let (_, tail) = text.split_once('|')?;
-    let digits: String = tail.trim().chars().take_while(char::is_ascii_digit).collect();
-    if digits.len() == 10 {
-        digits.parse().ok()
-    } else {
-        None
+/// The reset time a usage error carries, in Unix seconds: after a pipe in an old Claude error,
+/// `... limit reached|1792400000`, or counted from `now` in OpenCode Go's `resets in 6d 13h`.
+pub fn resume_from(text: &str, now: u64) -> Option<u64> {
+    if let Some((_, tail)) = text.split_once('|') {
+        let digits: String = tail.trim().chars().take_while(char::is_ascii_digit).collect();
+        if digits.len() == 10 {
+            return digits.parse().ok();
+        }
     }
+    resets_in(text).map(|secs| now + secs)
+}
+
+fn resets_in(text: &str) -> Option<u64> {
+    let lower = text.to_ascii_lowercase();
+    let (_, tail) = lower.split_once("resets in ")?;
+    let mut secs = 0;
+    for word in tail.split_whitespace() {
+        let word = word.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+        let Some(cut) = word.find(|c: char| !c.is_ascii_digit()) else { break };
+        let Ok(count) = word[..cut].parse::<u64>() else { break };
+        let unit = match &word[cut..] {
+            "d" => 86_400,
+            "h" => 3_600,
+            "m" | "min" => 60,
+            "s" => 1,
+            _ => break,
+        };
+        secs += count * unit;
+    }
+    (secs > 0).then_some(secs)
 }
 
 fn backoff_secs(strikes: u32) -> u64 {
@@ -87,16 +119,26 @@ pub struct Limit {
     /// Unix seconds when the running trial started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial: Option<u64>,
+    /// The provider refused the account's plan. It blocks with no backoff and no trial.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plan: bool,
 }
 
 impl Limit {
     /// What `orchestrator_capabilities` and a failed delegation tell the agent.
     pub fn note(&self) -> String {
+        if self.plan {
+            return format!("the provider refused this account's plan: {}. pinned sends it no task until it is signed in again.", self.reason);
+        }
         let when = chrono::DateTime::from_timestamp(i64::try_from(self.retry_at).unwrap_or(i64::MAX), 0).map_or_else(|| self.retry_at.to_string(), |at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
         match self.resume_at {
             Some(_) => format!("a usage limit stopped this account: {}. It resumes at {when}.", self.reason),
             None => format!("a usage limit stopped this account: {}. pinned lets one task try it again at {when}.", self.reason),
         }
+    }
+
+    fn blocks(&self, now: u64) -> bool {
+        self.plan || self.retry_at > now || self.trial.is_some_and(|at| now < at + TRIAL_STALE_SECS)
     }
 }
 
@@ -160,12 +202,20 @@ impl ProviderLimits {
         state.len() != before
     }
 
-    /// Marks `account` limited when `error` says a limit stopped it. False for any other error.
+    /// Marks `account` limited when `error` says a limit stopped it or the provider refused its
+    /// plan. False for any other error.
     pub fn mark(&self, account: &str, error: &str, resume_at: Option<u64>) -> bool {
+        if is_plan_refusal(error) {
+            let (since, retry_at) = (self.now_ms(), self.now());
+            let mut state = self.state.lock().unwrap();
+            state.insert(account.to_owned(), Limit { reason: reason_of(error), since, resume_at: None, strikes: 1, retry_at, trial: None, plan: true });
+            self.persist(&state);
+            return true;
+        }
         if !is_limit_error(error) {
             return false;
         }
-        self.mark_reason(account, reason_of(error), resume_at.or_else(|| resume_from(error)));
+        self.mark_reason(account, reason_of(error), resume_at.or_else(|| resume_from(error, self.now())));
         true
     }
 
@@ -173,6 +223,10 @@ impl ProviderLimits {
         let (now_ms, now) = (self.now_ms(), self.now());
         let mut state = self.state.lock().unwrap();
         Self::lifted(&mut state, now);
+        // A refused plan outlasts a usage limit from a child that began before it.
+        if state.get(account).is_some_and(|old| old.plan) {
+            return;
+        }
         let resume_at = resume_at.filter(|&at| at > now);
         let strikes = match state.get(account) {
             // A burst of children that started before the first failure counts once.
@@ -181,8 +235,17 @@ impl ProviderLimits {
             None => 1,
         };
         let retry_at = resume_at.unwrap_or(now + backoff_secs(strikes));
-        state.insert(account.to_owned(), Limit { reason, since: now_ms, resume_at, strikes, retry_at, trial: None });
+        state.insert(account.to_owned(), Limit { reason, since: now_ms, resume_at, strikes, retry_at, trial: None, plan: false });
         self.persist(&state);
+    }
+
+    /// The account was signed in again, which may bring back the plan the provider refused.
+    pub fn signed_in_again(&self, account: &str) {
+        let mut state = self.state.lock().unwrap();
+        if state.get(account).is_some_and(|limit| limit.plan) {
+            state.remove(account);
+            self.persist(&state);
+        }
     }
 
     /// A run on `account` that started at `started_ms` succeeded. It clears the mark when it
@@ -205,7 +268,7 @@ impl ProviderLimits {
             self.persist(&state);
         }
         let limit = state.get(account)?.clone();
-        let blocked = limit.retry_at > now || limit.trial.is_some_and(|at| now < at + TRIAL_STALE_SECS);
+        let blocked = limit.blocks(now);
         Some((limit, blocked))
     }
 
@@ -217,7 +280,7 @@ impl ProviderLimits {
             self.persist(&state);
         }
         let Some(limit) = state.get_mut(account) else { return Admit::Open };
-        if limit.retry_at > now || limit.trial.is_some_and(|at| now < at + TRIAL_STALE_SECS) {
+        if limit.blocks(now) {
             return Admit::Blocked(limit.clone());
         }
         limit.trial = Some(now);
@@ -261,8 +324,8 @@ mod tests {
         assert_eq!(reason_of(&format!("\n  {GO_429}\nsecond line")), GO_429);
         assert_eq!(reason_of("429 Bearer abc sk-live-123 and oc_sk_9"), "429 … abc … and …");
         assert_eq!(reason_of(&"x".repeat(500)).chars().count(), REASON_CHARS + 1);
-        assert_eq!(resume_from("Claude AI usage limit reached|1792400000"), Some(1792400000));
-        assert_eq!(resume_from(GO_429), None);
+        assert_eq!(resume_from("Claude AI usage limit reached|1792400000", 0), Some(1792400000));
+        assert_eq!(resume_from(GO_429, 0), None);
     }
 
     #[test]
@@ -324,6 +387,56 @@ mod tests {
         assert_eq!(limits.admit("personal"), Admit::Open);
         limits.mark("personal", GO_429, None);
         assert_eq!(limits.standing("personal").unwrap().0.strikes, 1, "a success reset the count");
+    }
+
+    const CURSOR_FREE: &str = "ActionRequiredError: Model unavailable on Free Free includes Grok 4.7, Grok 4.6, and Auto with fixed settings. Switch to an included model to continue.";
+    const GO_MONTHLY: &str = "API Error: Request rejected (429) · OpenCode Go usage limit reached (monthly, resets in 6d 13h)";
+
+    #[test]
+    fn a_plan_refusal_blocks_with_no_trial_until_a_new_sign_in_or_a_later_success() {
+        let limits = ProviderLimits::default();
+        let ms = Arc::new(AtomicU64::new(1_000_000_000_000));
+        at(&limits, ms.clone());
+        assert!(!limits.mark("cursor", "ActionRequiredError: Model unavailable on Pro Pro includes Composer 2.5. Switch to an included model to continue.", None), "one model a paid plan leaves out");
+        assert!(!limits.mark("cursor", "error[E0425]: cannot find value `x` in this scope", None));
+        assert_eq!(limits.standing("cursor"), None);
+
+        assert!(limits.mark("cursor", CURSOR_FREE, None));
+        let (limit, blocked) = limits.standing("cursor").unwrap();
+        assert_eq!((limit.reason.as_str(), limit.resume_at, limit.plan, blocked), (CURSOR_FREE, None, true, true));
+        assert_eq!(limit.note(), format!("the provider refused this account's plan: {CURSOR_FREE}. pinned sends it no task until it is signed in again."));
+        ms.store(1_000_000_000_000 + 30 * 86_400_000, Ordering::SeqCst);
+        assert!(matches!(limits.admit("cursor"), Admit::Blocked(_)), "a month later no trial runs");
+        limits.mark("cursor", GO_429, None);
+        assert!(limits.standing("cursor").unwrap().0.plan, "a usage limit from an older child keeps the plan mark");
+
+        limits.signed_in_again("cursor");
+        assert_eq!(limits.admit("cursor"), Admit::Open);
+
+        limits.mark("cursor", CURSOR_FREE, None);
+        assert!(!limits.clear("cursor", 1_000_000_000_000), "a run that began before the refusal");
+        assert!(limits.clear("cursor", 1_000_000_000_000 + 30 * 86_400_000));
+        assert_eq!(limits.admit("cursor"), Admit::Open);
+
+        limits.mark("personal", GO_429, None);
+        limits.signed_in_again("personal");
+        assert!(limits.standing("personal").is_some(), "a new sign-in leaves a usage limit alone");
+    }
+
+    #[test]
+    fn opencode_go_s_resets_in_is_the_reset_time_so_the_monthly_limit_holds_until_then() {
+        let limits = ProviderLimits::default();
+        let ms = Arc::new(AtomicU64::new(1_000_000_000_000));
+        at(&limits, ms.clone());
+        assert!(limits.mark("personal", GO_MONTHLY, None));
+        let reset = 1_000_000_000 + 6 * 86_400 + 13 * 3_600;
+        let (limit, blocked) = limits.standing("personal").unwrap();
+        assert_eq!((limit.resume_at, limit.retry_at, blocked), (Some(reset), reset, true));
+        ms.store((1_000_000_000 + 2 * 3_600) * 1000, Ordering::SeqCst);
+        assert!(matches!(limits.admit("personal"), Admit::Blocked(_)), "past the 5 to 60 minute backoff it still blocks");
+        ms.store(reset * 1000, Ordering::SeqCst);
+        assert_eq!((limits.standing("personal"), limits.admit("personal")), (None, Admit::Open));
+        assert_eq!(resume_from("Go usage limit reached (resets in 45m)", 100), Some(100 + 2_700));
     }
 
     #[test]
