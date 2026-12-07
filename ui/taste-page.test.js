@@ -1045,6 +1045,60 @@ test("moving Manage only while a Captain it reaches runs says the change waits f
   }
 });
 
+test("saving clears the Manage only notice, and a failed save keeps it", async () => {
+  const MANAGE_ONLY_WAITS = '<p class="taste-quiet" role="status">Manage only changed; it applies the next time this Captain starts.</p>';
+  const captain = { key: "mm/tab-1", machine: "mm", view: { id: "tab-1", role: "orchestrator", cwd: "/p/site", alive: true } };
+  const projects = { mm: [{ path: "/p/site", name: "site", repo: SITE }] };
+  let failSave = true;
+  let stored = managing();
+  const p = page({
+    answer: (cmd, args) => {
+      if (cmd === "get_tastes") return stored;
+      if (failSave) throw new Error("hub unreachable");
+      stored = managing({ captains: { ...balanced, manage_only: false, ...args.patch } });
+      return stored;
+    },
+    projects,
+    tabs: [captain],
+  });
+  await p.show();
+  await p.click(/data-field="manage_only"/);
+  assert.ok(paceSection(p.html()).includes(MANAGE_ONLY_WAITS), "toggling shows the notice");
+  await p.click(/data-act="save"/);
+  assert.ok(paceSection(p.html()).includes(MANAGE_ONLY_WAITS), "a failed save keeps the notice");
+  failSave = false;
+  await p.click(/data-act="save"/);
+  assert.ok(!paceSection(p.html()).includes(MANAGE_ONLY_WAITS), "a successful save clears the notice");
+});
+
+test("the orchestrator header's Way of working button opens the Base rule tab pressed", async () => {
+  const p = page({ projects: { mm: [{ path: "/p/site", name: "site", repo: SITE }] } });
+  let crumbClick = null;
+  const openedPages = [];
+  Object.assign(p.context, {
+    crumbEl: { addEventListener: (type, fn) => { if (type === "click") crumbClick = fn; }, querySelectorAll: () => [] },
+    active: null,
+    visibleInterval: () => 0,
+    openPage: (name) => {
+      openedPages.push(name);
+      if (name === "taste") p.context.SHELL_PAGES.taste.show();
+    },
+    MutationObserver: class { observe() {} },
+    ResizeObserver: class { observe() {} },
+    matchMedia: () => ({ addEventListener() {} }),
+  });
+  p.context.document.getElementById = () => ({});
+  vm.runInContext(read("gui-header.js"), p.context);
+  await p.show();
+  await p.click(/data-act="scope" data-kind="project"/);
+  assert.match(p.html(), /data-act="scope" data-kind="captains" aria-pressed="false">Base rule</);
+  crumbClick({ target: { closest: (sel) => (sel === "[data-orchestrator-taste]" ? {} : null) } });
+  await p.settle();
+  assert.deepEqual(openedPages, ["taste"]);
+  assert.match(p.html(), /data-act="scope" data-kind="captains" aria-pressed="true">Base rule</);
+  assert.match(p.html(), /data-act="scope" data-kind="project"[^>]*aria-pressed="false">Captain site</);
+});
+
 test("a hub that predates Manage only draws no switch for it", async () => {
   const old = page({ answer: () => tastesWith({ projects: { [SITE]: { parallel: 4 } } }) });
   await old.show();

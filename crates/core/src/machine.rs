@@ -17298,6 +17298,20 @@ Review each worker's diff before you accept its work.";
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
+    fn follow_tastes_again(m: &Machine, reads: &std::sync::atomic::AtomicUsize, passes: usize) {
+        for _ in 0..passes {
+            wait_for("previous taste read to finish", || !m.tastes_following.load(Ordering::SeqCst));
+            let before = reads.load(Ordering::SeqCst);
+            std::thread::sleep(TASTE_FOLLOW);
+            wait_for("hub taste read", || {
+                m.follow_tastes(Instant::now());
+                reads.load(Ordering::SeqCst) > before && !m.tastes_following.load(Ordering::SeqCst)
+            });
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
     #[test]
     #[cfg(unix)]
     fn a_base_rule_change_on_the_hub_reaches_the_running_captains_it_applies_to_and_the_global_orchestrator() {
@@ -17310,10 +17324,14 @@ Review each worker's diff before you accept its work.";
         }
         let claude = recording_claude(&dir);
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let answer = Arc::new(Mutex::new(json!({ "captains": { "parallel": 3 }, "projects": { "github.com/acme/site": { "parallel": 6 } } })));
-        let current = answer.clone();
+        let (counted, current) = (reads.clone(), answer.clone());
         m.set_hub(Arc::new(move |call| match call {
-            HubCall::GetTastes => Ok(current.lock().unwrap().clone()),
+            HubCall::GetTastes => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(current.lock().unwrap().clone())
+            }
             _ => Err("not this test's".into()),
         }));
         let open = |repo: &Path| m.call(Call::OpenOrchestrator { path: repo.display().to_string() }).unwrap().as_str().unwrap().to_owned();
@@ -17342,7 +17360,7 @@ Review each worker's diff before you accept its work.";
         let told = heard(&global_tab).unwrap();
         assert!(told.starts_with("[pinned] The way of working changed. This replaces the one in your system prompt:\n\nRun up to 10 workers at once.\n"), "{told}");
         assert!(!told.contains("pinned enforces"), "the global orchestrator starts with no delegation limits: {told}");
-        std::thread::sleep(TASTE_FOLLOW * 4);
+        follow_tastes_again(&m, &reads, 3);
         assert_eq!([&site_captain, &worker].map(|tab| heard(tab)), [None, None], "a project that sets its own and a worker hear nothing");
         assert_eq!([&api_captain, &global_tab].map(|tab| heard(tab)), [None, None], "a change is told once");
         let _ = std::fs::remove_dir_all(dir);
@@ -17375,10 +17393,14 @@ Review each worker's diff before you accept its work.";
         git(&site, &["remote", "add", "origin", "git@github.com:acme/site.git"]);
         let claude = recording_claude(&dir);
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let answer = Arc::new(Mutex::new(json!({ "captains": { "manage_only": true } })));
-        let current = answer.clone();
+        let (counted, current) = (reads.clone(), answer.clone());
         m.set_hub(Arc::new(move |call| match call {
-            HubCall::GetTastes => Ok(current.lock().unwrap().clone()),
+            HubCall::GetTastes => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(current.lock().unwrap().clone())
+            }
             _ => Err("not this test's".into()),
         }));
         let captain = m.call(Call::OpenOrchestrator { path: site.display().to_string() }).unwrap().as_str().unwrap().to_owned();
@@ -17397,7 +17419,7 @@ Review each worker's diff before you accept its work.";
         *answer.lock().unwrap() = json!({ "captains": { "manage_only": false } });
         wait_for("the Captain to hear it", || m.delegates.has_news(&captain));
         assert_eq!(heard(&captain).as_deref(), Some("[pinned] Manage only changed; it applies the next time this Captain starts."));
-        std::thread::sleep(TASTE_FOLLOW * 4);
+        follow_tastes_again(&m, &reads, 3);
         assert_eq!([&captain, &global_tab].map(|tab| heard(tab)), [None, None], "told once, and the global orchestrator has no Manage only");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -17443,6 +17465,86 @@ Review each worker's diff before you accept its work.";
             m.follow_tastes(Instant::now());
             reads.load(Ordering::SeqCst) - before == 2
         });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn follow_tastes_reads_the_hub_once_within_its_interval_and_again_once_it_passes() {
+        let dir = temp("taste-follow-throttle");
+        let site = dir.join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = reads.clone();
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::GetTastes => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({}))
+            }
+            _ => Err("not this test's".into()),
+        }));
+        let captain = m.call(Call::OpenOrchestrator { path: site.display().to_string() }).unwrap().as_str().unwrap().to_owned();
+        m.start_claude(&captain, 80, 24).unwrap();
+        started(&claude, &captain);
+        wait_for("start read to settle", || !m.tastes_following.load(Ordering::SeqCst));
+
+        let before = reads.load(Ordering::SeqCst);
+        let t0 = Instant::now() + Duration::from_secs(60);
+        m.follow_tastes(t0);
+        wait_for("the first follow read", || reads.load(Ordering::SeqCst) == before + 1 && !m.tastes_following.load(Ordering::SeqCst));
+
+        for step in [Duration::ZERO, TASTE_FOLLOW / 4, TASTE_FOLLOW / 2, TASTE_FOLLOW - Duration::from_millis(1)] {
+            m.follow_tastes(t0 + step);
+            std::thread::sleep(Duration::from_millis(20));
+            wait_for("follow tick to settle", || !m.tastes_following.load(Ordering::SeqCst));
+        }
+        assert_eq!(reads.load(Ordering::SeqCst) - before, 1, "ticks within TASTE_FOLLOW do not read the hub again");
+
+        m.follow_tastes(t0 + TASTE_FOLLOW);
+        wait_for("the read once TASTE_FOLLOW passed", || reads.load(Ordering::SeqCst) - before == 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_stopped_captain_tab_triggers_no_taste_follow_and_gets_no_queued_notice() {
+        let dir = temp("taste-stopped-captain");
+        let site = dir.join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        git(&site, &["init", "-q"]);
+        git(&site, &["remote", "add", "origin", "git@github.com:acme/site.git"]);
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let answer = Arc::new(Mutex::new(json!({ "captains": { "parallel": 3, "manage_only": true } })));
+        let (counted, current) = (reads.clone(), answer.clone());
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::GetTastes => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(current.lock().unwrap().clone())
+            }
+            _ => Err("not this test's".into()),
+        }));
+        let captain = m.call(Call::OpenOrchestrator { path: site.display().to_string() }).unwrap().as_str().unwrap().to_owned();
+        m.start_claude(&captain, 80, 24).unwrap();
+        started(&claude, &captain);
+        kill_session(&m, &captain);
+        assert!(m.tab(&captain, |t| t.session.is_none() && t.taste_said.is_some() && t.manage_only_said.is_some()).unwrap());
+
+        *answer.lock().unwrap() = json!({ "captains": { "parallel": 10, "manage_only": false } });
+        wait_for("in-flight taste read to settle", || !m.tastes_following.load(Ordering::SeqCst));
+        let before = reads.load(Ordering::SeqCst);
+        m.follow_tastes(Instant::now() + Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(50));
+        wait_for("follow tick to settle", || !m.tastes_following.load(Ordering::SeqCst));
+        assert_eq!(reads.load(Ordering::SeqCst), before, "a stopped Captain does not trigger hub taste reads");
+        assert!(!m.delegates.has_news(&captain), "no notice queued from follow_tastes");
+
+        let changed: Tastes = serde_json::from_value(answer.lock().unwrap().clone()).unwrap();
+        m.tell_taste_change(&changed);
+        assert!(!m.delegates.has_news(&captain), "tell_taste_change queues no notice on a stopped Captain");
         let _ = std::fs::remove_dir_all(dir);
     }
 

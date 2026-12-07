@@ -53,7 +53,7 @@ crumbEl.addEventListener("click", (e) => {
   if (parent) activate(parent);
   if (e.target.closest("[data-orchestrator-memory]") && active) addSurface(active, { id: "memory", kind: "memory" });
   if (e.target.closest("[data-orchestrator-taste]")) {
-    tasteUi.scope = { kind: "orchestrator" };
+    tasteUi.scope = { kind: "captains" };
     openPage("taste");
   }
 });

@@ -92,6 +92,7 @@ async function tasteSave() {
   tasteUi.saving = false;
   if (!tasteUi.error) {
     if (tasteUi.draft === sent) tasteUi.draft = tasteUi.saved;
+    tasteUi.manageOnly.clear();
     tasteUi.toast = true;
     clearTimeout(tasteToastTimer);
     tasteToastTimer = setTimeout(() => {
