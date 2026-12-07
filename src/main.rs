@@ -477,15 +477,16 @@ fn add_tray(app: &tauri::App) -> tauri::Result<()> {
         .collect::<tauri::Result<Vec<_>>>()?;
     let level_refs: Vec<&dyn tauri::menu::IsMenuItem<_>> = levels.iter().map(|i| i as _).collect();
     let opacity = Submenu::with_items(app, "Opacity", true, &level_refs)?;
+    let restart = MenuItem::with_id(app, "restart", "Restart pinned", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit pinned", true, None::<&str>)?;
     // Linux tray icons only open their menu and never report a click, so the menu carries what
     // the click does elsewhere.
     #[cfg(not(target_os = "macos"))]
     let show = MenuItem::with_id(app, "show", "Show pinned", true, None::<&str>)?;
     #[cfg(not(target_os = "macos"))]
-    let items: [&dyn tauri::menu::IsMenuItem<_>; 3] = [&show, &opacity, &quit];
+    let items: [&dyn tauri::menu::IsMenuItem<_>; 4] = [&show, &opacity, &restart, &quit];
     #[cfg(target_os = "macos")]
-    let items: [&dyn tauri::menu::IsMenuItem<_>; 2] = [&opacity, &quit];
+    let items: [&dyn tauri::menu::IsMenuItem<_>; 3] = [&opacity, &restart, &quit];
     TrayIconBuilder::new()
         .icon(app.default_window_icon().unwrap().clone())
         .menu(&Menu::with_items(app, &items)?)
@@ -498,6 +499,10 @@ fn add_tray(app: &tauri::App) -> tauri::Result<()> {
             if e.id() == "show" {
                 settle(app, Moment::Reopen);
                 return;
+            }
+            if e.id() == "restart" {
+                app.state::<Arc<Machine>>().quit();
+                app.restart();
             }
             if e.id() == "quit" {
                 app.state::<Arc<Machine>>().quit();
