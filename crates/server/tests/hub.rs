@@ -4951,6 +4951,19 @@ fn the_global_orchestrator_reaches_a_capitao_on_another_machine_and_hears_back()
         Err("mac does not host the global orchestrator (mini does), so it can't send to a Capitão".into())
     );
 
+    let queue = || {
+        let queue = session_tool(&mini_dir, &fleet.global, json!({ "name": "captain_queue", "project": project }))?;
+        Ok::<_, String>(queue["queue"].as_array().unwrap().iter().map(|q| json!([q["position"], q["request_id"], q["first_line"]])).collect::<Vec<_>>())
+    };
+    let unqueue = |id: &str| session_tool(&mini_dir, &fleet.global, json!({ "name": "unqueue", "project": project, "request_id": id }));
+    assert_eq!(queue(), Ok(vec![json!([1, "r-2", "[Orchestrator] Also the footer."]), json!([2, "r-phone", "[Orchestrator] From the phone."])]));
+    assert_eq!(unqueue("r-2"), Ok(json!({ "outcome": "cancelado", "tab": capitao })));
+    assert_eq!(unqueue("r-2"), Ok(json!({ "outcome": "cancelado", "tab": capitao })), "a repeat answers the same");
+    assert_eq!(unqueue("r-1"), Err("r-1 was already delivered; send a correction".into()));
+    assert_eq!(queue(), Ok(vec![json!([1, "r-phone", "[Orchestrator] From the phone."])]));
+    let take_back = HubCall::Relay { request_id: "r-phone".into(), to: RelayTo::Unqueue { machine: mac.clone(), path: fleet.site.clone(), sender: "Orchestrator".into() } };
+    assert_eq!(mac_link.call_hub(take_back), Err("mac does not host the global orchestrator (mini does), so it can't take a message back from a Capitão's queue".into()));
+
     fleet.client.wait("mac's Capitão on the hub", |f| {
         f["type"] == "event" && f["machine"] == mac && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == capitao && t["role"] == "orchestrator")
     });
