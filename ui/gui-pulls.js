@@ -1078,13 +1078,16 @@ function quickMergeMethod(url) {
   if (!allowed.length) throw new Error("No merge method is available for this repository.");
   return allowed.includes(mergeMethod()) ? mergeMethod() : allowed[0];
 }
+/** Runs a row's quick `action`. Its merge names the head commit the row shows, so a push the list
+ * has not shown yet is never merged. */
 async function quickPull(url, action) {
   const tab = pullTab(url);
   if (!tab) return openOutside(url);
+  const head = action === "merge" ? pulls.rows?.find((r) => r.url === url)?.head_oid : undefined;
   pulls.acting.set(url, action);
   renderPullsPage();
   try {
-    await callOn(tab.machine, { cmd: "pr_action", tab: tab.view.id, pr: url, action: action === "merge" ? quickMergeMethod(url) : action });
+    await callOn(tab.machine, { cmd: "pr_action", tab: tab.view.id, pr: url, action: action === "merge" ? quickMergeMethod(url) : action, ...(head ? { head } : {}) });
     overrideState(url, action);
     flash(QUICK_DONE[action]);
     fetchPulls();

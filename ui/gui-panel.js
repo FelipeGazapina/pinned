@@ -2204,23 +2204,23 @@ const DONE = { ready: "Marked ready for review", draft: "Converted to draft", cl
 
 const MERGES = [...Object.keys(MERGE_METHODS), ...Object.values(AUTO)];
 
-/** Runs `action` on the pull request. A merge, now or auto, names the head commit the panel shows,
- * so a push the user has not seen is never merged. */
-async function prAct(s, action) {
+/** Runs `action` on the pull request. A merge, now or auto, names `shown`, the head commit the user
+ * confirmed, else the one the panel shows, so a push the user has not seen is never merged. */
+async function prAct(s, action, shown) {
   const tab = active;
-  const key = `${tab.key}:${s.url}`;
-  const entry = prCache.get(key);
-  const head = MERGES.includes(action) ? entry.data?.headRefOid : undefined;
-  entry.busy = action;
+  const entry = prCache.get(`${tab.key}:${s.url}`);
+  const head = MERGES.includes(action) ? shown ?? entry?.data?.headRefOid : undefined;
+  if (entry) entry.busy = action;
   renderPanel();
   try {
     await callOn(tab.machine, { cmd: "pr_action", tab: tab.view.id, pr: s.url, action, ...(head ? { head } : {}) });
     flash(DONE[action] ?? "Merged");
-    entry.busy = null;
-    entry.failed = null;
+    if (entry) Object.assign(entry, { busy: null, failed: null });
     await loadPr(tab, s.url, true);
   } catch (e) {
-    Object.assign(entry, { busy: null, failed: String(e).replace(/^gh: /, "") });
+    const failed = String(e).replace(/^gh: /, "");
+    if (entry) Object.assign(entry, { busy: null, failed });
+    else flash(failed);
   }
   renderPanel();
 }
@@ -2250,12 +2250,13 @@ function prPrimary(b) {
   if (p.action === "resolve") return askAgent(s, d, "resolve");
   if (p.confirm && prArmed?.button !== p.action) {
     clearTimeout(prArmed?.timer);
-    prArmed = { button: p.action, timer: setTimeout(() => ((prArmed = null), renderPanel()), 4000) };
+    prArmed = { button: p.action, head: d.headRefOid, timer: setTimeout(() => ((prArmed = null), renderPanel()), 4000) };
     return renderPanel();
   }
   clearTimeout(prArmed?.timer);
+  const head = prArmed?.head;
   prArmed = null;
-  prAct(s, p.action);
+  prAct(s, p.action, head);
 }
 
 /** What the agent is asked about a pull request, typed into the thread as a prompt. */

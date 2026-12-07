@@ -593,9 +593,9 @@ function prMenu(s) {
     "-",
     ...(state === "open" || state === "draft" ? [
       ...(state === "draft" && primary?.action === "ready" ? [] : [{ label: state === "draft" ? "Ready for review" : "Convert to draft", icon: state === "draft" ? "git-pull-request" : "git-pull-request-draft", run: () => prAct(s, state === "draft" ? "ready" : "draft") }]),
-      ...(state === "open" ? [{ label: "Merge now", icon: "git-merge", confirm: "Confirm merge?", run: () => prAct(s, method) }] : []),
+      ...(state === "open" ? [{ label: "Merge now", icon: "git-merge", confirm: "Confirm merge?", run: () => prAct(s, method, d.headRefOid) }] : []),
       ...(d.autoMergeRequest ? [{ label: "Disable auto-merge", icon: "git-merge", run: () => prAct(s, "disable_auto") }]
-        : state === "open" ? [{ label: "Enable auto-merge", icon: "git-merge", confirm: "Confirm auto-merge?", run: () => prAct(s, AUTO[method]) }] : []),
+        : state === "open" ? [{ label: "Enable auto-merge", icon: "git-merge", confirm: "Confirm auto-merge?", run: () => prAct(s, AUTO[method], d.headRefOid) }] : []),
       "-",
       ...Object.entries(MERGE_METHODS).map(([m, label]) => ({ label, icon: "git-merge", radio: true, checked: m === method, run: () => (save("gui-merge-method", m), renderPanel()) })),
       "-",
