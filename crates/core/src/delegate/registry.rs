@@ -66,8 +66,8 @@ struct Report {
 /// One piece of news `claim_each` takes for a tab.
 pub struct News {
     pub text: String,
-    /// The task whose finish it announces.
-    pub finished: Option<String>,
+    /// The task whose end it announces, and the state it ended in.
+    pub ended: Option<(String, WorkState)>,
 }
 
 struct Agent {
@@ -1175,7 +1175,7 @@ impl Delegates {
         if ready.is_empty() && pending.is_empty() {
             return None;
         }
-        let mut news: Vec<News> = ready.iter().map(|index| News { text: notice_line(&tasks[*index]), finished: Some(tasks[*index].id.clone()) }).collect();
+        let mut news: Vec<News> = ready.iter().map(|index| News { text: notice_line(&tasks[*index]), ended: Some((tasks[*index].id.clone(), tasks[*index].state)) }).collect();
         let ids: Vec<String> = ready.iter().map(|index| tasks[*index].id.clone()).collect();
         for index in &ready {
             tasks[*index].claim();
@@ -1184,7 +1184,7 @@ impl Delegates {
         for index in pending {
             reports[index].claimed = true;
             reports[index].claim = claim;
-            news.push(News { text: reports[index].text.clone(), finished: None });
+            news.push(News { text: reports[index].text.clone(), ended: None });
         }
         drop(reports);
         drop(tasks);

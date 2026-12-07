@@ -141,13 +141,18 @@ struct Taken {
     pending: Option<Instant>,
 }
 
-/// One piece of news as the pause hook hands it over: a task's finish headed with its id. Every other
-/// piece starts with a header of its own, as an orchestrator's message does with `orchestrator_message`.
+/// One piece of news as the pause hook hands it over: a task's end headed with its id and how it
+/// ended. Every other piece starts with a header of its own, as an orchestrator's message does with
+/// `orchestrator_message`.
 fn news_block(news: &crate::delegate::News) -> String {
-    match &news.finished {
-        Some(task) => format!("[Worker {task} finished]\n{}", news.text),
-        None => news.text.clone(),
-    }
+    use crate::delegate::WorkState;
+    let Some((task, state)) = &news.ended else { return news.text.clone() };
+    let how = match state {
+        WorkState::Failed => "failed",
+        WorkState::Cancelled => "cancelled",
+        WorkState::ResultAvailable | WorkState::Working | WorkState::WaitingForChildren => "finished",
+    };
+    format!("[Worker {task} {how}]\n{}", news.text)
 }
 
 /// A message from the global orchestrator `sender` as a Captain reads it, typed, as its first prompt
@@ -14985,7 +14990,14 @@ exec sleep 30
 
     #[cfg(unix)]
     fn finish_task(m: &Machine, parent: crate::delegate::Parent, title: &str) -> String {
-        use crate::delegate::{ChildEvent, Mode, NewTask};
+        let task = begin_task(m, parent, title);
+        m.delegates.apply(&task, crate::delegate::ChildEvent::Line(json!({"type":"result","result":"DONE"}).to_string()), None);
+        task
+    }
+
+    /// A Cursor task of `parent` that still works.
+    fn begin_task(m: &Machine, parent: crate::delegate::Parent, title: &str) -> String {
+        use crate::delegate::{Mode, NewTask};
         let task = m.delegates.begin(NewTask {
             parent,
             tool: None,
@@ -15001,7 +15013,6 @@ exec sleep 30
             client_request_id: None,
             role: None,
         });
-        m.delegates.apply(&task.id, ChildEvent::Line(json!({"type":"result","result":"DONE"}).to_string()), None);
         task.id
     }
 
@@ -16064,6 +16075,22 @@ while True:
         assert_eq!(ask(&sock, &pause(&tab)), Ok(String::new()), "a repeat delivered again");
         assert_eq!(m.view(&tab).unwrap().queued, 0);
         assert_eq!(std::fs::read(&file).unwrap(), b"", "a message was typed into the running turn");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_pause_heads_a_workers_news_with_how_its_task_ended() {
+        let (m, dir, _, sock, _, tab) = working_captain("pause-ended");
+        let parent = || crate::delegate::Parent::Tab(tab.clone());
+        let done = finish_task(&m, parent(), "Footer");
+        let failed = begin_task(&m, parent(), "Header");
+        m.delegates.fail(&failed, "boom".into(), None);
+        let cancelled = begin_task(&m, parent(), "Sidebar");
+        m.delegates.stop_for_limit(&cancelled, "time", "over its time limit", None);
+        let read = ask(&sock, &pause(&tab)).unwrap();
+        let headers: Vec<&str> = read.lines().filter(|line| line.starts_with("[Worker ")).collect();
+        assert_eq!(headers, [format!("[Worker {done} finished]"), format!("[Worker {failed} failed]"), format!("[Worker {cancelled} cancelled]")], "{read}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
