@@ -257,7 +257,7 @@ fn run_check(connectors: &Connectors) -> (Vec<Run>, Option<String>) {
     (opened.into_inner().unwrap(), check.error)
 }
 
-fn build_connector(id: &str, graph: Graph, since: DateTime<Utc>) -> Connector {
+pub(super) fn build_connector(id: &str, graph: Graph, since: DateTime<Utc>) -> Connector {
     let mut trigger_since = BTreeMap::new();
     for n in graph.triggers() {
         trigger_since.insert(n.id.0.clone(), since.to_rfc3339());
@@ -276,7 +276,7 @@ fn build_connector(id: &str, graph: Graph, since: DateTime<Utc>) -> Connector {
     }
 }
 
-fn setup_connectors(dir: PathBuf, workflows: Vec<Connector>, key_suffix: &str) -> Connectors {
+pub(super) fn setup_connectors(dir: PathBuf, workflows: Vec<Connector>, key_suffix: &str) -> Connectors {
     let bot = slack::Bot {
         id: "UBOT".into(),
         team_id: "T1".into(),

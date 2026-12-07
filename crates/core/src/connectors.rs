@@ -20144,10 +20144,11 @@ mod tests {
     }
 
     #[test]
-    fn a_claim_another_workflow_holds_ends_without_a_session() {
+    fn a_ticket_another_workflow_handled_opens_a_session_and_a_thread_it_handled_holds() {
+        let thread = Subject::SlackThread { channel: "C0123ABCD".into(), thread: "1792400050.000200".into() };
         let mut first = linear_connector();
         first.name = "Resolve".into();
-        first.handled = vec!["uuid".into()];
+        first.handled = vec!["uuid".into(), subject_key(&thread)];
         first.graph = Some(talks(&["one"]));
         let mut second = linear_connector();
         second.id = "c2".into();
@@ -20163,8 +20164,13 @@ mod tests {
         };
         connectors.begin("c2".into(), Subject::LinearIssue { issue: "uuid".into() }, issue_trigger(), "2026-10-29T12:00:00Z").unwrap();
         block_on(connectors.drive(&open)).unwrap();
-        assert_eq!(*opened.lock().unwrap(), 0);
-        let run = connectors.runs.lock().unwrap()[0].clone();
+        assert_eq!(*opened.lock().unwrap(), 1, "a ticket Resolve handled is Other's to take too");
+        assert_eq!(connectors.store.lock().unwrap().connectors[1].handled, ["uuid"]);
+
+        connectors.begin("c2".into(), thread.clone(), slack_trigger(None), "2026-10-29T12:00:00Z").unwrap();
+        block_on(connectors.drive(&open)).unwrap();
+        assert_eq!(*opened.lock().unwrap(), 1, "a Slack thread Resolve handled stays Resolve's");
+        let run = connectors.runs.lock().unwrap().iter().find(|run| run.subject == thread).unwrap().clone();
         assert!(matches!(run.status, Status::Done));
         assert!(matches!(run.session, Session::None));
         let log = serde_json::to_string(&run.log).unwrap();
@@ -23725,4 +23731,5 @@ mod tests {
     mod change_tests;
     mod multi_trigger_tests;
     mod post_in_channel_tests;
+    mod ticket_per_workflow_tests;
 }
