@@ -4056,7 +4056,7 @@ impl Machine {
         if approval.outcome == Outcome::Merge {
             let methods = [workspace::PrAction::AutoSquash, workspace::PrAction::AutoMerge, workspace::PrAction::AutoRebase];
             let mut refused = String::new();
-            let merged = methods.into_iter().any(|method| match workspace::auto_merge_at(&live.cwd, &live.pr.url, method, &live.pr.head, path) {
+            let merged = methods.into_iter().any(|method| match workspace::merge_at(&live.cwd, &live.pr.url, method, &live.pr.head, path) {
                 Ok(()) => true,
                 Err(error) => {
                     refused = error;

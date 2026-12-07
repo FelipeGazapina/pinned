@@ -165,16 +165,16 @@ pub enum PrAction {
     DeleteBranch,
 }
 
-/// Runs `action` on the pull request `pr`. An auto-merge holds to `head`, the commit the user saw,
-/// or without one to the head gh reads just before it: `auto_merge_at`.
+/// Runs `action` on the pull request `pr`. A merge, now or auto, holds to `head`, the commit the user
+/// saw, or without one to the head gh reads just before it: `merge_at`.
 pub fn pr_action(cwd: &Path, pr: &str, action: PrAction, head: Option<&str>, path: Option<&str>) -> Result<(), String> {
     check_pr(pr)?;
-    if matches!(action, PrAction::AutoMerge | PrAction::AutoSquash | PrAction::AutoRebase) {
+    if merge_flags(action).is_some() {
         let head = match head {
             Some(head) => head.to_owned(),
             None => head_now(cwd, pr, path)?,
         };
-        return auto_merge_at(cwd, pr, action, &head, path);
+        return merge_at(cwd, pr, action, &head, path);
     }
     if action == PrAction::DeleteBranch {
         let view: Value = serde_json::from_str(&gh(cwd, path, &["pr", "view", "--json", "headRefName,headRepository,headRepositoryOwner", "--", pr])?).map_err(|e| format!("gh sent a bad answer: {e}"))?;
@@ -185,41 +185,47 @@ pub fn pr_action(cwd: &Path, pr: &str, action: PrAction, head: Option<&str>, pat
         return gh(cwd, path, &["api", "-X", "DELETE", &format!("repos/{owner}/{repo}/git/refs/heads/{branch}")]).map(drop);
     }
     let args: &[&str] = match action {
-        PrAction::Merge => &["pr", "merge", "--merge", "--", pr],
-        PrAction::Squash => &["pr", "merge", "--squash", "--", pr],
-        PrAction::Rebase => &["pr", "merge", "--rebase", "--", pr],
         PrAction::Ready => &["pr", "ready", "--", pr],
         PrAction::Draft => &["pr", "ready", "--undo", "--", pr],
         PrAction::Close => &["pr", "close", "--", pr],
         PrAction::Reopen => &["pr", "reopen", "--", pr],
         PrAction::Revert => &["pr", "revert", "--", pr],
         PrAction::DisableAuto => &["pr", "merge", "--disable-auto", "--", pr],
-        PrAction::AutoMerge | PrAction::AutoSquash | PrAction::AutoRebase | PrAction::DeleteBranch => unreachable!("answered above"),
+        PrAction::Merge | PrAction::Squash | PrAction::Rebase | PrAction::AutoMerge | PrAction::AutoSquash | PrAction::AutoRebase | PrAction::DeleteBranch => unreachable!("answered above"),
     };
     gh(cwd, path, args).map(drop)
 }
 
 /// The commit at the head of the pull request `pr` now, as gh reads it.
 fn head_now(cwd: &Path, pr: &str, path: Option<&str>) -> Result<String, String> {
-    let refused = |why: String| format!("auto-merge is still off: pinned could not read the pull request's head commit ({why})");
+    let refused = |why: String| format!("pinned did not merge: it could not read the pull request's head commit ({why})");
     let view: Value = serde_json::from_str(&gh(cwd, path, &["pr", "view", "--json", "headRefOid", "--", pr]).map_err(refused)?).map_err(|e| refused(format!("gh sent a bad answer: {e}")))?;
     view["headRefOid"].as_str().filter(|head| !head.is_empty()).map(str::to_owned).ok_or_else(|| refused("gh named no commit".into()))
 }
 
-/// Turns on GitHub auto-merge of the pull request `pr` by `method` (one of the `Auto…` actions),
-/// only while its head is the commit `head`: a push after that leaves it unmerged.
-pub fn auto_merge_at(cwd: &Path, pr: &str, method: PrAction, head: &str, path: Option<&str>) -> Result<(), String> {
+/// The `gh pr merge` flags of `action`, when it merges.
+fn merge_flags(action: PrAction) -> Option<&'static [&'static str]> {
+    Some(match action {
+        PrAction::Merge => &["--merge"],
+        PrAction::Squash => &["--squash"],
+        PrAction::Rebase => &["--rebase"],
+        PrAction::AutoMerge => &["--auto", "--merge"],
+        PrAction::AutoSquash => &["--auto", "--squash"],
+        PrAction::AutoRebase => &["--auto", "--rebase"],
+        PrAction::Ready | PrAction::Draft | PrAction::Close | PrAction::Reopen | PrAction::Revert | PrAction::DisableAuto | PrAction::DeleteBranch => return None,
+    })
+}
+
+/// Merges the pull request `pr` by `method`, now or by GitHub auto-merge, only while its head is the
+/// commit `head`: a push after that leaves it unmerged. Every merge pinned runs is built here.
+pub fn merge_at(cwd: &Path, pr: &str, method: PrAction, head: &str, path: Option<&str>) -> Result<(), String> {
     check_pr(pr)?;
     if head.is_empty() || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("{head:?} is not a commit"));
     }
-    let how = match method {
-        PrAction::AutoMerge => "--merge",
-        PrAction::AutoSquash => "--squash",
-        PrAction::AutoRebase => "--rebase",
-        other => return Err(format!("{other:?} is not an auto-merge method")),
-    };
-    gh(cwd, path, &["pr", "merge", "--auto", how, "--match-head-commit", head, "--", pr]).map(drop)
+    let flags = merge_flags(method).ok_or_else(|| format!("{method:?} does not merge"))?;
+    let args: Vec<&str> = ["pr", "merge"].into_iter().chain(flags.iter().copied()).chain(["--match-head-commit", head, "--", pr]).collect();
+    gh(cwd, path, &args).map(drop)
 }
 
 fn check_pr(pr: &str) -> Result<(), String> {
@@ -677,25 +683,35 @@ mod tests {
         (dir, log, path)
     }
 
+    /// Each merge action and the `gh pr merge` flags it runs, the immediate ones first.
+    const MERGES: [(PrAction, &str); 6] = [
+        (PrAction::Merge, "--merge"),
+        (PrAction::Squash, "--squash"),
+        (PrAction::Rebase, "--rebase"),
+        (PrAction::AutoMerge, "--auto --merge"),
+        (PrAction::AutoSquash, "--auto --squash"),
+        (PrAction::AutoRebase, "--auto --rebase"),
+    ];
+
     #[cfg(unix)]
     #[test]
-    fn each_auto_merge_method_holds_to_the_head_the_app_showed() {
-        for (action, how) in [(PrAction::AutoMerge, "--merge"), (PrAction::AutoSquash, "--squash"), (PrAction::AutoRebase, "--rebase")] {
+    fn each_merge_now_or_auto_holds_to_the_head_the_app_showed() {
+        for (action, how) in MERGES {
             let (dir, log, path) = fake_gh("echo '{\"headRefOid\":\"0000000\"}'");
             pr_action(dir.path(), "12", action, Some("9f2c1ab"), Some(&path)).unwrap();
-            assert_eq!(std::fs::read_to_string(&log).unwrap(), format!("pr merge --auto {how} --match-head-commit 9f2c1ab -- 12\n"), "{action:?}");
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), format!("pr merge {how} --match-head-commit 9f2c1ab -- 12\n"), "{action:?}");
         }
     }
 
     #[cfg(unix)]
     #[test]
-    fn an_auto_merge_with_no_head_holds_to_the_head_gh_reads_just_before() {
-        for (action, how) in [(PrAction::AutoMerge, "--merge"), (PrAction::AutoSquash, "--squash"), (PrAction::AutoRebase, "--rebase")] {
+    fn a_merge_with_no_head_holds_to_the_head_gh_reads_just_before() {
+        for (action, how) in MERGES {
             let (dir, log, path) = fake_gh("echo '{\"headRefOid\":\"4e7d0c2\"}'");
             pr_action(dir.path(), "https://github.com/acme/site/pull/12", action, None, Some(&path)).unwrap();
             assert_eq!(
                 std::fs::read_to_string(&log).unwrap(),
-                format!("pr view --json headRefOid -- https://github.com/acme/site/pull/12\npr merge --auto {how} --match-head-commit 4e7d0c2 -- https://github.com/acme/site/pull/12\n"),
+                format!("pr view --json headRefOid -- https://github.com/acme/site/pull/12\npr merge {how} --match-head-commit 4e7d0c2 -- https://github.com/acme/site/pull/12\n"),
                 "{action:?}"
             );
         }
@@ -703,15 +719,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_auto_merge_whose_head_gh_cannot_read_is_refused_and_never_merges() {
-        for (view, why) in [
-            ("echo 'HTTP 502: Bad Gateway' >&2; exit 1", "auto-merge is still off: pinned could not read the pull request's head commit (gh: HTTP 502: Bad Gateway)"),
-            ("echo '{}'", "auto-merge is still off: pinned could not read the pull request's head commit (gh named no commit)"),
-            ("echo '{\"headRefOid\":\"\"}'", "auto-merge is still off: pinned could not read the pull request's head commit (gh named no commit)"),
-        ] {
-            let (dir, log, path) = fake_gh(view);
-            assert_eq!(pr_action(dir.path(), "12", PrAction::AutoSquash, None, Some(&path)), Err(why.to_owned()), "{view}");
-            assert_eq!(std::fs::read_to_string(&log).unwrap(), "pr view --json headRefOid -- 12\n", "{view}");
+    fn a_merge_whose_head_gh_cannot_read_is_refused_and_never_merges() {
+        for (action, _) in MERGES {
+            for (view, why) in [
+                ("echo 'HTTP 502: Bad Gateway' >&2; exit 1", "pinned did not merge: it could not read the pull request's head commit (gh: HTTP 502: Bad Gateway)"),
+                ("echo '{}'", "pinned did not merge: it could not read the pull request's head commit (gh named no commit)"),
+                ("echo '{\"headRefOid\":\"\"}'", "pinned did not merge: it could not read the pull request's head commit (gh named no commit)"),
+            ] {
+                let (dir, log, path) = fake_gh(view);
+                assert_eq!(pr_action(dir.path(), "12", action, None, Some(&path)), Err(why.to_owned()), "{action:?} {view}");
+                assert_eq!(std::fs::read_to_string(&log).unwrap(), "pr view --json headRefOid -- 12\n", "{action:?} {view}");
+            }
         }
     }
 

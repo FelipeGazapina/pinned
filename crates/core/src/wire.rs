@@ -554,7 +554,7 @@ pub enum Call {
     RegenerateTitle { tab: TabId, previous: String, thread: String },
     /// What `gh pr list` answers in the tab's folder: number, title, state, isDraft, url, headRefName.
     PrList { tab: TabId },
-    /// `null`. Merges `pr`, or marks it ready, through gh in the tab's folder. An auto-merge holds to
+    /// `null`. Merges `pr`, or marks it ready, through gh in the tab's folder. Every merge holds to
     /// `head`, the commit the app showed, or with none to the head gh reads just before it.
     PrAction {
         tab: TabId,
