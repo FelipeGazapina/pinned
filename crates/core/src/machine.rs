@@ -955,6 +955,17 @@ struct Tab {
 }
 
 impl Tab {
+    /// What the session is, as far as the memory it reaches goes: a worker in a worktree of its
+    /// own is heavy, as placement counts it.
+    fn warmup(&self) -> crate::load::Warmup {
+        use crate::load::Warmup;
+        match role_of(&self.env) {
+            Some((Role::Worker, _)) if history::project_of(&self.cwd) != self.cwd => Warmup::HeavyWorker,
+            Some((Role::Worker | Role::Reviewer, _)) => Warmup::LightWorker,
+            _ => Warmup::Captain,
+        }
+    }
+
     /// Whether claude is compacting: its PreCompact mark holds until PostCompact, the turn's end, or
     /// the time COMPACT_WAIT lapses.
     fn compacting(&self) -> bool {
@@ -1346,6 +1357,8 @@ pub struct Machine {
     meter_rates: Mutex<MeterRates>,
     /// Where a team box gets the price list: downloaded, held in memory only.
     list_rates: Mutex<Arc<dyn Fn() -> usage::RateTable + Send + Sync>>,
+    /// Reads this machine's memory for `memory_short`.
+    memory: Mutex<Arc<dyn Fn() -> crate::load::Memory + Send + Sync>>,
     /// Whether the hub has seen this machine's own tastes since the link last connected, so the
     /// account can take them.
     tastes_shared: Arc<AtomicBool>,
@@ -1579,6 +1592,7 @@ impl Machine {
             worker_unpriced: Mutex::default(),
             meter_rates: Mutex::default(),
             list_rates: Mutex::new(team_box_rates(LIST_DOWNLOAD)),
+            memory: Mutex::new(Arc::new(crate::load::memory)),
             tastes_shared: Arc::default(),
             mcp_loaded: Mutex::default(),
             mcp_waited: AtomicBool::new(false),
@@ -4424,24 +4438,42 @@ impl Machine {
     }
 
     /// This machine's id and name on the hub, each its hostname until the hub's hello.
-    /// Why this machine starts no worker, Captain or workflow run now: it has less memory free than
-    /// Keep memory free holds back, by the account's tastes as last kept on disk, once the sessions
-    /// that are still warming up take theirs. Workers at once counts each project on its own, so
+    /// Why this machine starts no worker, Captain or workflow run now: its OS rates memory pressure
+    /// critical, or it has less memory free than Keep memory free holds back, by the account's
+    /// tastes as last kept on disk, once the sessions that are still warming up take theirs. Workers at once counts each project on its own, so
     /// this is what holds the machine as a whole.
     fn memory_short(&self) -> Option<String> {
-        let (_, name) = self.machine_ids();
-        let percent = self.local_tastes().keep_free_memory;
-        let load = crate::load::sample(&home());
-        let warming = self.warming_sessions();
-        // The process table is read only once memory is short, to say how much of it is pinned's.
-        crate::load::memory_short(&name, &load, None, percent, warming)?;
-        crate::load::memory_short(&name, &load, crate::load::pinned_mb(), percent, warming)
+        self.memory_short_of(&self.memory_now())
     }
 
-    /// How many sessions here started within `load::WARMING`, whose memory may not show yet.
-    fn warming_sessions(&self) -> usize {
-        let warm = |started: SystemTime| started.elapsed().is_ok_and(|age| age < crate::load::WARMING);
-        self.tabs.lock().unwrap().values().filter(|t| t.session.is_some() && t.started.is_some_and(warm)).count()
+    fn memory_now(&self) -> crate::load::Memory {
+        let read = self.memory.lock().unwrap().clone();
+        read()
+    }
+
+    /// `memory_short` on `memory`, read once by a caller that also looks at its pressure.
+    fn memory_short_of(&self, memory: &crate::load::Memory) -> Option<String> {
+        let (_, name) = self.machine_ids();
+        let percent = self.local_tastes().keep_free_memory;
+        let warming = self.warming();
+        // The process table is read only once memory is short, to say how much of it is pinned's.
+        crate::load::memory_short(&name, memory, None, percent, &warming)?;
+        crate::load::memory_short(&name, memory, crate::load::pinned_mb(), percent, &warming)
+    }
+
+    /// What each session here that started within `load::WARMING` still takes before its memory
+    /// shows: the rest of its kind's peak over what its process tree holds now.
+    fn warming(&self) -> Vec<u64> {
+        let warm: Vec<_> = {
+            let young = |t: &Tab| t.started?.elapsed().ok().filter(|age| *age < crate::load::WARMING);
+            let tabs = self.tabs.lock().unwrap();
+            tabs.values().filter_map(|t| Some((t.warmup(), young(t)?, t.session.as_ref()?.pid()))).collect()
+        };
+        if warm.is_empty() {
+            return vec![];
+        }
+        let rss = crate::load::trees_mb(&warm.iter().map(|(_, _, pid)| *pid).collect::<Vec<_>>());
+        warm.iter().zip(rss).map(|((kind, age, _), rss)| crate::load::warming_mb(*kind, *age, rss)).collect()
     }
 
     fn machine_ids(&self) -> (String, String) {
@@ -4916,7 +4948,7 @@ impl Machine {
             }
         }
         if let Call::Enqueue { path, text, request_id, busy, .. } = call {
-            return json(self.enqueue_for(caller, &path, &text, &request_id, busy)?);
+            return self.enqueue_for(caller, &path, &text, &request_id, busy);
         }
         if let Call::RunNow { run, title } = call {
             return json(self.run_now(&run, &title, Some(caller))?);
@@ -4965,7 +4997,9 @@ impl Machine {
     /// own role, never the orchestrator's name; the `sender` it sent is ignored. A Captain that is not running starts on it, which is
     /// a session start: it must pass the project's tier and effort limits, and the project must run
     /// fewer than its workers-at-once. A Captain that runs takes the message with no new session.
-    fn enqueue_for(&self, caller: &str, path: &str, text: &str, request_id: &str, busy: Option<BusyPolicy>) -> Result<Handoff, String> {
+    /// Memory holds such a start only under critical pressure, which opens the Captain in a box
+    /// instead when the account allows it.
+    fn enqueue_for(&self, caller: &str, path: &str, text: &str, request_id: &str, busy: Option<BusyPolicy>) -> Result<Value, String> {
         let project = canonical(path);
         let tab = self.open_orchestrator(path)?;
         if tab == caller {
@@ -4999,11 +5033,37 @@ impl Machine {
             if working >= limits.parallel as usize {
                 return Err(workers_full(working));
             }
-            if let Some(short) = self.memory_short() {
-                return Err(short);
+            let memory = self.memory_now();
+            match memory.pressure {
+                Some(crate::load::Pressure::Normal | crate::load::Pressure::Warn) => {}
+                Some(crate::load::Pressure::Critical) => return self.captain_box(path, text, request_id, caller, busy, &memory),
+                None => {
+                    if let Some(short) = self.memory_short_of(&memory) {
+                        return Err(short);
+                    }
+                }
             }
         }
-        self.enqueue_to_captain(path, text, request_id, &self.sender_of(caller), busy)
+        json(self.enqueue_to_captain(path, text, request_id, &self.sender_of(caller), busy)?)
+    }
+
+    /// The Captain of `path` opened in a box on `text`, as `send_to_captain` with `box` opens it,
+    /// because `memory`'s pressure is critical. When no box opens, the memory refusal says why.
+    fn captain_box(&self, path: &str, text: &str, request_id: &str, caller: &str, busy: Option<BusyPolicy>, memory: &crate::load::Memory) -> Result<Value, String> {
+        let short = self.memory_short_of(memory).unwrap_or_default();
+        let opened = git_remote(Path::new(path)).ok_or_else(|| format!("{path} has no git origin, so no box can clone it")).and_then(|repo| {
+            let to = global::RelayTo::CaptainBox { repo, size: None, text: text.to_owned(), sender: self.sender_of(caller), busy };
+            self.call_hub(HubCall::Relay { request_id: request_id.to_owned(), to }).map_err(needs_update)
+        });
+        match opened {
+            Ok(mut answer) => {
+                if let Some(answer) = answer.as_object_mut() {
+                    answer.insert("reason".into(), Value::String(format!("{} memory pressure is critical, so this Captain opened in a box", memory.os)));
+                }
+                Ok(answer)
+            }
+            Err(why) => Err(format!("{short} It could not open in a box instead: {why}")),
+        }
     }
 
     /// Who the agent in `caller` is, as the stamp on what it types into another session reads:
@@ -9866,12 +9926,12 @@ pub(crate) mod tests {
         let fresh = m.add_tab(app.clone(), m.account_for(None, &app).unwrap(), vec![], vec![], false, None);
         let old = m.add_tab(app.clone(), m.account_for(None, &app).unwrap(), vec![], vec![], false, None);
         let idle = m.add_tab(app.clone(), m.account_for(None, &app).unwrap(), vec![], vec![], false, None);
-        assert_eq!(m.warming_sessions(), 0, "a tab with no session is not warming");
+        assert_eq!(m.warming().len(), 0, "a tab with no session is not warming");
         m.start_claude(&fresh, 80, 24).unwrap();
         m.start_claude(&old, 80, 24).unwrap();
-        assert_eq!(m.warming_sessions(), 2);
+        assert_eq!(m.warming().len(), 2);
         m.tab(&old, |t| t.started = Some(SystemTime::now() - crate::load::WARMING - Duration::from_secs(1))).unwrap();
-        assert_eq!(m.warming_sessions(), 1, "a session past the window shows its own memory");
+        assert_eq!(m.warming().len(), 1, "a session past the window shows its own memory");
         assert!(m.tab(&idle, |t| t.session.is_none()).unwrap(), "{idle} was never started");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -11891,6 +11951,60 @@ pub(crate) mod tests {
             let args = started(&pinned, &captain);
             assert!(resumes(&args) && !args.iter().any(|arg| arg == "--effort"), "it goes on at the effort it keeps: {args:?}");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_captain_is_not_held_by_the_memory_floor_and_opens_in_a_box_under_critical_pressure() {
+        use crate::load::{Memory, Pressure};
+        let reads = |m: &Machine, pressure: Pressure| {
+            let memory = Memory { total_mb: Some(32_768), available_mb: Some(1_024), pressure: Some(pressure), os: "macOS" };
+            *m.memory.lock().unwrap() = Arc::new(move || memory);
+        };
+        let send = |m: &Machine, caller: &str, path: &str| m.call(Call::ActFor { caller: caller.to_owned(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": "r-1" }) });
+
+        let (m, dir, captain) = limited_captain("captain-warn", TastePatch::default());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        let caller = m.open_tab(Some(path.clone()), false).unwrap();
+        reads(&m, Pressure::Warn);
+        assert!(m.memory_short().unwrap().contains(crate::load::HELD_FOR_MEMORY), "1 GB free is under Keep memory free, which holds a worker");
+        assert_eq!(send(&m, &caller, &path), Ok(json!({ "outcome": "iniciado", "tab": captain })));
+        assert!(m.view(&captain).unwrap().running);
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (m, dir, captain) = limited_captain("captain-critical", TastePatch::default());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/acme/app.git"]] {
+            assert!(process::command("git").arg("-C").arg(&path).args(args).status().unwrap().success());
+        }
+        let caller = m.open_tab(Some(path.clone()), false).unwrap();
+        reads(&m, Pressure::Critical);
+        let asked = Arc::new(Mutex::new(vec![]));
+        let (seen, box_on) = (asked.clone(), Arc::new(AtomicBool::new(true)));
+        let allowed = box_on.clone();
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::Relay { request_id, to: global::RelayTo::CaptainBox { repo, text, .. } } => {
+                seen.lock().unwrap().push((request_id, repo, text));
+                match allowed.load(Ordering::SeqCst) {
+                    true => Ok(json!({ "outcome": "iniciado", "machine": "m-box", "machineName": "Box · app", "box": "b1" })),
+                    false => Err("Upstash Box is off for Captains: choose a box permission for Captains in Connectors settings".into()),
+                }
+            }
+            _ => Err("not this test's".into()),
+        }));
+        assert_eq!(
+            send(&m, &caller, &path),
+            Ok(json!({ "outcome": "iniciado", "machine": "m-box", "machineName": "Box · app", "box": "b1", "reason": "macOS memory pressure is critical, so this Captain opened in a box" }))
+        );
+        assert_eq!(*asked.lock().unwrap(), [("r-1".to_owned(), "https://github.com/acme/app.git".to_owned(), "Ship it.".to_owned())]);
+        assert!(!m.view(&captain).unwrap().running, "the Captain here does not start");
+
+        box_on.store(false, Ordering::SeqCst);
+        let refused = send(&m, &caller, &path).unwrap_err();
+        assert!(refused.starts_with("macOS memory pressure is critical on "), "{refused}");
+        assert!(refused.ends_with(". It could not open in a box instead: Upstash Box is off for Captains: choose a box permission for Captains in Connectors settings"), "{refused}");
+        assert!(!m.view(&captain).unwrap().running);
         let _ = std::fs::remove_dir_all(dir);
     }
 

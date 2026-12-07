@@ -33219,7 +33219,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -45991,7 +45991,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -64946,7 +64946,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -65245,7 +65245,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -66311,7 +66311,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -66944,7 +66944,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -67707,7 +67707,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -68030,7 +68030,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -68772,7 +68772,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -69086,7 +69086,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -82423,7 +82423,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -88197,7 +88197,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -93746,7 +93746,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -99801,7 +99801,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
