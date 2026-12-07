@@ -129,6 +129,19 @@ impl AppWindow for DesktopWindow {
     }
 }
 
+/// Reads a run's session for a classify that reads its reply: the tab's newest turns, from this
+/// machine, where the app runs its workflows' sessions.
+struct DesktopSessionReader {
+    machine: Arc<Machine>,
+}
+
+impl connectors::SessionReader for DesktopSessionReader {
+    fn read(&self, _machine: String, tab: String) -> connectors::Pending<Result<serde_json::Value, String>> {
+        let page = self.machine.thread_page(&tab, 0, Some(40), None).and_then(|page| serde_json::to_value(page).map_err(|e| e.to_string()));
+        Box::pin(async move { page })
+    }
+}
+
 /// None where the app can't run without its window, so its settings show no switch.
 #[tauri::command]
 fn get_background(machine: State<Arc<Machine>>) -> Option<bool> {
@@ -655,7 +668,9 @@ fn main() {
             app.manage(reminders::Reminders::load(config));
             watch_reminders(app.handle().clone());
             let storage = connectors::FileStorage::new(app.path().app_config_dir()?);
-            app.manage(Arc::new(connectors::Connectors::new(storage, exe.display().to_string())));
+            let workflows = Arc::new(connectors::Connectors::new(storage, exe.display().to_string()));
+            workflows.set_session_reader(Arc::new(DesktopSessionReader { machine: machine.clone() }));
+            app.manage(workflows);
             app.manage(account::Account::start(app.handle(), app.path().app_config_dir()?, machine.clone(), exe.display().to_string()));
             app.manage(std::sync::Arc::new(dictation::Dictation::new(app.handle().clone())));
             fn_key::watch(app.handle());

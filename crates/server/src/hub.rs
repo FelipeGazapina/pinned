@@ -5,7 +5,7 @@ use pinned_core::account::Signup;
 use pinned_core::accounts::AccountId;
 use pinned_core::agent::{AgentStatus, Stage, Subject, Usage, CONNECTOR_ENV};
 use pinned_core::schedule::{self, Actor, SaveAnswer, Task};
-use pinned_core::connectors::{Connectors, Delivery, Keys, Placement, Run, RunsOn, Storage, Work};
+use pinned_core::connectors::{Connectors, Delivery, Keys, Placement, Run, RunsOn, SessionReader, Storage, Work};
 use pinned_core::convex::client::Http as ConvexHttp;
 use pinned_core::ideas::{Idea, IdeaStatus};
 use pinned_core::delegate::{RunTarget, TaskRecord};
@@ -39,6 +39,8 @@ const MACHINE_CALL_WAIT: Duration = Duration::from_secs(300);
 const MINT_WAIT: Duration = Duration::from_secs(pinned_core::setup_token::WAIT.as_secs() + 30);
 /// How long importing an MCP server waits for the machine to read its account's config.
 const MCP_IMPORT_WAIT: Duration = Duration::from_secs(20);
+/// How long a classify that reads its run's session waits for the machine to read the tab.
+const SESSION_READ_WAIT: Duration = Duration::from_secs(20);
 const MAX_RECORDS_PER_CALL: usize = 500;
 /// Why `open_placed` refuses a run on a team's account.
 pub const TEAM_RUNS: &str = "a team's runs start only through its bots";
@@ -49,6 +51,25 @@ const NOT_AN_ORCHESTRATOR: &str = "only a Captain or the global orchestrator pro
 const UNLOCK_FOR: Duration = Duration::from_secs(12 * 60 * 60);
 /// A run may clone a large repository before its session starts.
 pub(crate) const RUN_WAIT: Duration = Duration::from_secs(30 * 60);
+
+/// Reads a run's session for a classify that reads its reply: the tab's newest turns, from the
+/// machine that runs it.
+struct HubSessionReader {
+    hub: std::sync::Weak<Hub>,
+    account: Uuid,
+}
+
+impl SessionReader for HubSessionReader {
+    fn read(&self, machine: String, tab: String) -> pinned_core::connectors::Pending<Result<Value, String>> {
+        let (hub, account) = (self.hub.upgrade(), self.account);
+        Box::pin(async move {
+            let hub = hub.ok_or("the hub is stopping")?;
+            let account = hub.account(account).await?;
+            let call = Call::Thread { tab, from: 0, limit: Some(40), before: None };
+            Ok(hub.call_machine(&account, &machine, call, SESSION_READ_WAIT).await?)
+        })
+    }
+}
 
 /// Why a call to a machine has no answer.
 pub enum Unanswered {
@@ -739,6 +760,7 @@ impl Hub {
                 if account.team {
                     connectors.set_admission(Arc::new(crate::teams::triggers::TeamAdmission { hub: self.me.clone(), team: account.id }));
                 }
+                connectors.set_session_reader(Arc::new(HubSessionReader { hub: self.me.clone(), account: account.id }));
                 Ok::<_, String>(connectors)
             })
             .await?;
