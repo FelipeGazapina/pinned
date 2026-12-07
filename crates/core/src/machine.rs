@@ -22414,12 +22414,23 @@ Have another model review a risky change before it goes ahead.";
 
     const CURSOR_FREE: &str = "ActionRequiredError: Model unavailable on Free Free includes Grok 4.7, Grok 4.6, and Auto with fixed settings. Switch to an included model to continue.";
 
-    /// A headless Cursor task on the built-in `cursor` account whose CLI exits 1 printing `stderr`.
+    /// Starts a headless Cursor task on the built-in `cursor` account and returns its id.
+    #[cfg(unix)]
+    fn cursor_task_starts(m: &Machine) -> String {
+        use crate::delegate::{Mode, NewTask, Parent};
+        m.delegates.begin(NewTask { parent: Parent::Tab("tab-1".into()), tool: None, title: "Parser".into(), account: "cursor".into(), provider: Provider::Cursor, model: Some("claude-opus-5-5".into()), cwd: std::env::temp_dir(), mode: Mode::Async, access: crate::delegate::Access::Auto, isolated: false, caller_key: "tab:tab-1".into(), client_request_id: None, role: None }).id
+    }
+
+    /// The Cursor CLI of task `id` exits 1 printing `stderr`.
+    #[cfg(unix)]
+    fn cursor_task_exits(m: &Machine, id: &str, stderr: &str) {
+        m.delegates.apply(id, crate::delegate::ChildEvent::Exited { code: Some(1), stderr: stderr.into() }, None);
+    }
+
     #[cfg(unix)]
     fn cursor_task_fails(m: &Machine, stderr: &str) {
-        use crate::delegate::{ChildEvent, Mode, NewTask, Parent};
-        let task = m.delegates.begin(NewTask { parent: Parent::Tab("tab-1".into()), tool: None, title: "Parser".into(), account: "cursor".into(), provider: Provider::Cursor, model: Some("claude-opus-5-5".into()), cwd: std::env::temp_dir(), mode: Mode::Async, access: crate::delegate::Access::Auto, isolated: false, caller_key: "tab:tab-1".into(), client_request_id: None, role: None });
-        m.delegates.apply(&task.id, ChildEvent::Exited { code: Some(1), stderr: stderr.into() }, None);
+        let id = cursor_task_starts(m);
+        cursor_task_exits(m, &id, stderr);
     }
 
     #[test]
@@ -22445,6 +22456,27 @@ Have another model review a risky change before it goes ahead.";
         m.sign_in_changed("cursor");
         let cursor = provider(&caps(&m), "cursor").clone();
         assert_eq!((cursor["limited"].clone(), cursor["limit"].clone()), (json!(false), Value::Null), "signing in again clears it: {cursor}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_plan_refusal_from_a_cursor_task_started_before_a_sign_in_is_ignored_and_one_started_after_it_limits_the_account() {
+        let dir = temp("plan-refused-after-sign-in");
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let before = cursor_task_starts(&m);
+        std::thread::sleep(Duration::from_millis(5));
+        m.sign_in_changed("cursor");
+        cursor_task_exits(&m, &before, CURSOR_FREE);
+        let cursor = provider(&caps(&m), "cursor").clone();
+        assert_eq!((cursor["limited"].clone(), cursor["limit"].clone()), (json!(false), Value::Null), "a task that began before the sign-in says nothing about the plan signed in: {cursor}");
+
+        std::thread::sleep(Duration::from_millis(5));
+        cursor_task_fails(&m, CURSOR_FREE);
+        let cursor = provider(&caps(&m), "cursor").clone();
+        assert_eq!((cursor["limited"].clone(), cursor["limit"].clone()), (json!(true), json!({ "reason": CURSOR_FREE, "resumeAt": null, "retryAt": null })), "a task that began after the sign-in limits it: {cursor}");
+        let shown = m.list_accounts().into_iter().find(|a| a.account.id == "cursor").unwrap();
+        assert_eq!((shown.limited, shown.limit_reason.as_deref(), shown.limit_resume_at, shown.limit_plan), (true, Some(CURSOR_FREE), None, true));
         let _ = std::fs::remove_dir_all(dir);
     }
 
