@@ -1,6 +1,7 @@
 //! How the user wants the agents to work: which model a worker starts on and climbs to, how many
-//! run at once, and what they decide alone. The global orchestrator and the Capitães each have a
-//! `Taste`; a project changes some of the Capitães' knobs with a `TastePatch`. The hub keeps an
+//! run at once, and what they decide alone. One base rule, a `Taste`, holds for the account: the
+//! global orchestrator, every Capitão and every project use it, and a project changes some of its
+//! knobs with a `TastePatch`. The hub keeps an
 //! account's `Tastes`; a machine keeps the last ones it read in `taste.json`, and a signed-out app
 //! keeps its own there.
 //!
@@ -166,10 +167,9 @@ pub struct Taste {
     pub time_limit_min: u32,
     /// A box's budget in US cents: the default and the ceiling of its `budget_usd`. 0 sets neither.
     pub box_budget_cents: u32,
-    /// The size of a box opened with none named: the Captains' is the account's default, a
-    /// project's overrides it. None is the built-in default, small. The orchestrator's is never
-    /// set, since every box belongs to a project. Always written, null included, so a page tells a
-    /// hub that has it from one that predates it.
+    /// The size of a box opened with none named: the base rule's is the account's default, a
+    /// project's overrides it. None is the built-in default, small. Always written, null included,
+    /// so a page tells a hub that has it from one that predates it.
     pub box_size: Option<BoxSize>,
     /// Escalate to the user a change that breaks an older version.
     pub escalate_breaking_change: bool,
@@ -181,16 +181,16 @@ pub struct Taste {
     /// Areas whose changes always go to the user, as free text.
     pub escalate_areas: Vec<String>,
     /// The Captain starts without the file-editing tools and hands every change to a worker. On by
-    /// default. Only the Captains' and a project's scope use it.
+    /// default. Only a Captain reads it; the global orchestrator never does.
     pub manage_only: bool,
     /// Whether the scope's own session loads Claude Code's auto-memory (`MEMORY.md`) and may
-    /// write to it. Off sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY` on its Claude Code process. The
-    /// orchestrator's scope holds the Orchestrator's, the Captains' and a project's the Captain's.
+    /// write to it. Off sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY` on its Claude Code process. The base
+    /// rule's reaches the Orchestrator and every Captain, a project's its own Captain.
     /// pinned's own project memory is a different thing and stays. Only the user sets it.
     #[serde(default = "claude_memory_on")]
     pub claude_memory: bool,
     /// The same for the project's workers, resolved from its project scope like its other worker
-    /// limits. Only the Captains' and a project's scope use it. Only the user sets it.
+    /// limits. Only the user sets it.
     #[serde(default = "claude_memory_on")]
     pub worker_claude_memory: bool,
 }
@@ -235,7 +235,7 @@ pub struct TastePatch {
     pub context: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<Tier>,
-    /// A project's default model over the Captains'. A patch can set it but not clear it;
+    /// A project's default model over the base rule's. A patch can set it but not clear it;
     /// resetting the field clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<ModelRef>,
@@ -254,16 +254,16 @@ pub struct TastePatch {
     /// the field clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub box_size: Option<BoxSize>,
-    /// The account's placement policy. Only the Captains' and the orchestrator's scope take it:
-    /// it belongs to the account, and a project's own comes later.
+    /// The account's placement policy. Only the base rule takes it: it belongs to the account, and
+    /// a project's own comes later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<crate::placement::Placement>,
-    /// The account's Boxes at once. Only the Captains' and the orchestrator's scope take it, and
-    /// only the user's own app sets it.
+    /// The account's Boxes at once. Only the base rule takes it, and only the user's own app sets
+    /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boxes_at_once: Option<u32>,
-    /// The account's Keep memory free, a percent. Only the Captains' and the orchestrator's scope
-    /// take it, and only the user's own app sets it.
+    /// The account's Keep memory free, a percent. Only the base rule takes it, and only the user's
+    /// own app sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_free_memory: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -285,9 +285,9 @@ pub struct TastePatch {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TasteScope {
-    /// The global orchestrator.
+    /// The base rule, as an older app names its global orchestrator's own: the same as `Captains`.
     Orchestrator,
-    /// Every project's Capitão.
+    /// The account's base rule, which the global orchestrator, every Capitão and every project use.
     Captains,
     /// One project's Capitão, by its repo as in `github.com/acme/site`.
     Project { repo: String },
@@ -375,13 +375,16 @@ pub fn patch_without_user_only<'de, D: serde::Deserializer<'de>>(de: D) -> Resul
     serde_json::from_value(value).map_err(D::Error::custom)
 }
 
-/// An account's tastes.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, schemars::JsonSchema)]
+/// An account's tastes. A saved `orchestrator` from before the one base rule is discarded on read,
+/// and `Serialize` writes the base rule there too, for an older app that reads its orchestrator's
+/// own settings from it.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(default)]
+#[schemars(transform = older_orchestrator_reads_the_base)]
 pub struct Tastes {
-    pub orchestrator: Taste,
+    /// The base rule: the global orchestrator, every Capitão and every project use it.
     pub captains: Taste,
-    /// Each project's changes over `captains`, by repo.
+    /// Each project's changes over the base rule, by repo.
     pub projects: BTreeMap<String, TastePatch>,
     /// Where the account's heavy delegated work runs.
     pub placement: crate::placement::Placement,
@@ -404,6 +407,34 @@ pub struct Tastes {
     pub keep_free_memory: u32,
 }
 
+impl Serialize for Tastes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut tastes = serializer.serialize_struct("Tastes", 9)?;
+        tastes.serialize_field("orchestrator", &self.captains)?;
+        tastes.serialize_field("captains", &self.captains)?;
+        tastes.serialize_field("projects", &self.projects)?;
+        tastes.serialize_field("placement", &self.placement)?;
+        tastes.serialize_field("reviewer", &self.reviewer)?;
+        tastes.serialize_field("worker_profiles", &self.worker_profiles)?;
+        tastes.serialize_field("boxes_at_once", &self.boxes_at_once)?;
+        tastes.serialize_field("box_cap", &self.box_cap)?;
+        tastes.serialize_field("keep_free_memory", &self.keep_free_memory)?;
+        tastes.end()
+    }
+}
+
+/// The wire schema of `Tastes` names the `orchestrator` its `Serialize` writes, first as it always was.
+fn older_orchestrator_reads_the_base(schema: &mut schemars::Schema) {
+    let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) else { return };
+    let Some(mut base) = properties.get("captains").cloned() else { return };
+    base["description"] = "The base rule again, where an older app reads its global orchestrator's own settings.".into();
+    *properties = std::iter::once(("orchestrator".to_owned(), base)).chain(std::mem::take(properties)).collect();
+    if let Some(Value::Array(required)) = schema.get_mut("required") {
+        required.insert(0, "orchestrator".into());
+    }
+}
+
 /// Keep memory free of an account that never set it.
 pub const DEFAULT_KEEP_FREE_MEMORY: u32 = 15;
 /// The most Keep memory free can be.
@@ -415,7 +446,6 @@ pub const DEFAULT_BOXES_AT_ONCE: u32 = 8;
 impl Default for Tastes {
     fn default() -> Tastes {
         Tastes {
-            orchestrator: Taste::default(),
             captains: Taste::default(),
             projects: BTreeMap::new(),
             placement: crate::placement::Placement::default(),
@@ -990,7 +1020,6 @@ impl Tastes {
     /// project patch that set only the old default over its preset's base inherits the base
     /// again. A knob the account really chose stays as it is.
     pub fn take_raised_defaults(&mut self) {
-        self.orchestrator.raise_parallel();
         self.captains.raise_parallel();
         let base = self.captains.profile();
         self.projects.retain(|_, patch| !patch.sets_only_old_parallel(base));
@@ -998,8 +1027,7 @@ impl Tastes {
 
     pub fn resolve(&self, scope: &TasteScope) -> Taste {
         match scope {
-            TasteScope::Orchestrator => self.orchestrator.clone(),
-            TasteScope::Captains => self.captains.clone(),
+            TasteScope::Orchestrator | TasteScope::Captains => self.captains.clone(),
             TasteScope::Project { repo } => {
                 let mut taste = self.captains.clone();
                 if let Some(patch) = self.projects.get(repo) {
@@ -1011,7 +1039,7 @@ impl Tastes {
     }
 
     /// Applies `patch` to the scope, or changes nothing when the result fails `Taste::check`. A
-    /// project's patch keeps only the fields that differ from the Capitães'. Each escalation area is
+    /// project's patch keeps only the fields that differ from the base rule's. Each escalation area is
     /// trimmed, and a blank one dropped.
     pub fn set(&mut self, scope: &TasteScope, mut patch: TastePatch) -> Result<(), String> {
         if let Some(areas) = &mut patch.escalate_areas {
@@ -1019,7 +1047,7 @@ impl Tastes {
         }
         if let Some(percent) = patch.keep_free_memory.take() {
             if matches!(scope, TasteScope::Project { .. }) {
-                return Err("Keep memory free belongs to the account: set it for Captains (all), not for one project".into());
+                return Err("Keep memory free belongs to the account: set it in the base rule, not for one project".into());
             }
             if percent > MAX_KEEP_FREE_MEMORY {
                 return Err(format!("Keep memory free goes from 0 to {MAX_KEEP_FREE_MEMORY}%"));
@@ -1033,7 +1061,7 @@ impl Tastes {
         }
         if let Some(boxes) = patch.boxes_at_once.take() {
             if matches!(scope, TasteScope::Project { .. }) {
-                return Err("Boxes at once belongs to the account: set it for Captains (all), not for one project".into());
+                return Err("Boxes at once belongs to the account: set it in the base rule, not for one project".into());
             }
             let mut changed = Tastes { boxes_at_once: boxes, ..self.clone() };
             if !patch.is_empty() {
@@ -1044,7 +1072,7 @@ impl Tastes {
         }
         if let Some(placement) = patch.placement.take() {
             if matches!(scope, TasteScope::Project { .. }) {
-                return Err("placement belongs to the account: set it for Captains (all), not for one project".into());
+                return Err("placement belongs to the account: set it in the base rule, not for one project".into());
             }
             placement.check()?;
             if patch.is_empty() {
@@ -1057,18 +1085,13 @@ impl Tastes {
             *self = changed;
             return Ok(());
         }
-        if patch.box_size.is_some() && *scope == TasteScope::Orchestrator {
-            return Err("the box size belongs to the projects: set the account's for Captains (all), or one project's".into());
+        if let TasteScope::Project { repo } = scope {
+            return self.set_project(repo, patch);
         }
-        let taste = match scope {
-            TasteScope::Orchestrator => &mut self.orchestrator,
-            TasteScope::Captains => &mut self.captains,
-            TasteScope::Project { repo } => return self.set_project(repo, patch),
-        };
-        let mut changed = taste.clone();
+        let mut changed = self.captains.clone();
         patch.apply(&mut changed);
         changed.check()?;
-        *taste = changed;
+        self.captains = changed;
         Ok(())
     }
 
@@ -1090,7 +1113,7 @@ impl Tastes {
         Ok(())
     }
 
-    /// A project inherits the field again; the orchestrator and the Capitães get its default back.
+    /// A project inherits the field again; the base rule gets its default back.
     pub fn reset(&mut self, scope: &TasteScope, field: TasteField) {
         if field == TasteField::Placement && !matches!(scope, TasteScope::Project { .. }) {
             self.placement = crate::placement::Placement::default();
@@ -1105,8 +1128,7 @@ impl Tastes {
             return;
         }
         match scope {
-            TasteScope::Orchestrator => self.orchestrator.reset(field),
-            TasteScope::Captains => self.captains.reset(field),
+            TasteScope::Orchestrator | TasteScope::Captains => self.captains.reset(field),
             TasteScope::Project { repo } => {
                 if let Some(patch) = self.projects.get_mut(repo) {
                     patch.clear(field);
@@ -1121,7 +1143,6 @@ impl Tastes {
     /// Whether every scope, each project resolved, passes `Taste::check`, the Reviewer passes
     /// `Reviewer::check`, and every list of worker profiles passes the checks of its own write.
     pub fn check(&self) -> Result<(), String> {
-        self.orchestrator.check()?;
         self.captains.check()?;
         self.placement.check()?;
         self.projects.keys().try_for_each(|repo| self.resolve(&TasteScope::Project { repo: repo.clone() }).check())?;
@@ -1189,7 +1210,7 @@ pub enum BoxSizeSource {
     Call,
     /// The project's Way of working.
     Project,
-    /// The account's Way of working, under Captains (all).
+    /// The account's base rule on the Way of working page.
     Account,
     /// Nothing named one: small.
     BuiltIn,
@@ -1236,7 +1257,7 @@ impl TasteScope {
             "captains" => Ok(TasteScope::Captains),
             other => match other.strip_prefix("project:").map(str::trim) {
                 Some(repo) if !repo.is_empty() => Ok(TasteScope::Project { repo: repo.to_owned() }),
-                _ => Err(format!("unknown scope {other:?}: use orchestrator, captains or project:<repo>, as in project:github.com/acme/site")),
+                _ => Err(format!("unknown scope {other:?}: use captains, the base rule, or project:<repo>, as in project:github.com/acme/site")),
             },
         }
     }
@@ -1252,8 +1273,7 @@ impl TasteScope {
     /// Who the scope's sessions are, as the Way of working page names its tab.
     pub fn label(&self) -> String {
         match self {
-            TasteScope::Orchestrator => "the global orchestrator".into(),
-            TasteScope::Captains => "every project's Captain (Captains (all))".into(),
+            TasteScope::Orchestrator | TasteScope::Captains => "everyone: the base rule the global orchestrator, every Captain and every project use".into(),
             TasteScope::Project { repo } => format!("the Captain of the project {repo}"),
         }
     }
@@ -1282,8 +1302,7 @@ impl Tastes {
     pub fn view(&self, scope: &TasteScope) -> ScopeView {
         let effective = self.resolve(scope);
         let own = match scope {
-            TasteScope::Orchestrator => serde_json::to_value(&self.orchestrator),
-            TasteScope::Captains => serde_json::to_value(&self.captains),
+            TasteScope::Orchestrator | TasteScope::Captains => serde_json::to_value(&self.captains),
             TasteScope::Project { repo } => serde_json::to_value(self.projects.get(repo).cloned().unwrap_or_default()),
         }
         .unwrap_or_default();
@@ -1318,7 +1337,7 @@ pub fn chat_prompt(scope: &TasteScope) -> String {
     format!(
         "Help me adjust the way of working of {who} in pinned (scope {name}).
 
-You have three tools for it. taste_get(scope) reads a scope: the settings its sessions get (effective), what the scope sets itself (own), and the brief text they start with. taste_set(scope, patch) changes the fields the patch names and keeps the rest; a project's field set to the Captains' value goes back to inheriting it. taste_reset(scope, field) makes a project inherit the field again, or gives the orchestrator and the Captains its default back. A scope is orchestrator, captains, or project: followed by the project's repo, as in project:github.com/acme/site. The fields are strategy (cheap_with_guidance, escalate_on_failure or strongest_first), ladder (models, cheapest first), hard_model, parallel (workers at once, 1 to 100), autonomy (ask_first, decide_and_tell or report_at_end), skills ({{name, enabled}}), context (notes every turn carries) and default_model (a model, with its provider when that matters: the model new sessions start on when they name none, on a Claude Code or OpenCode Go account that lists it), and the delegation limits pinned enforces: tier (low, mid or high), default_effort and max_effort (low, medium, high, xhigh or max; default_effort is the effort of a worker whose call names none and of new sessions that name none), budget_cents (per worker, 0 for no cap), time_limit_min (1 to 10080) and box_budget_cents (per box, 0 for none), and box_size (small, medium or large: the size of a box opened with none named; captains holds the account's, a project overrides it, small when neither does). Leave review_diffs, second_opinion, boxes_at_once, keep_free_memory, manage_only, claude_memory, worker_claude_memory and the escalation settings (escalate_breaking_change, escalate_process_failure, escalate_over_lines and escalate_areas) alone: taste_set and taste_reset refuse them, and only the user sets them, on the Way of working page. The Way of working page shows each change as soon as it lands, and new sessions start with it.
+You have three tools for it. taste_get(scope) reads a scope: the settings its sessions get (effective), what the scope sets itself (own), and the brief text they start with. taste_set(scope, patch) changes the fields the patch names and keeps the rest; a project's field set to the base rule's value goes back to inheriting it. taste_reset(scope, field) makes a project inherit the field again, or gives the base rule its default back. A scope is captains, the base rule the global orchestrator, every Captain and every project use (orchestrator names it too), or project: followed by the project's repo, as in project:github.com/acme/site. The fields are strategy (cheap_with_guidance, escalate_on_failure or strongest_first), ladder (models, cheapest first), hard_model, parallel (workers at once, 1 to 100), autonomy (ask_first, decide_and_tell or report_at_end), skills ({{name, enabled}}), context (notes every turn carries) and default_model (a model, with its provider when that matters: the model new sessions start on when they name none, on a Claude Code or OpenCode Go account that lists it), and the delegation limits pinned enforces: tier (low, mid or high), default_effort and max_effort (low, medium, high, xhigh or max; default_effort is the effort of a worker whose call names none and of new sessions that name none), budget_cents (per worker, 0 for no cap), time_limit_min (1 to 10080) and box_budget_cents (per box, 0 for none), and box_size (small, medium or large: the size of a box opened with none named; the base rule holds the account's, a project overrides it, small when neither does). Leave review_diffs, second_opinion, boxes_at_once, keep_free_memory, manage_only, claude_memory, worker_claude_memory and the escalation settings (escalate_breaking_change, escalate_process_failure, escalate_over_lines and escalate_areas) alone: taste_set and taste_reset refuse them, and only the user sets them, on the Way of working page. The Way of working page shows each change as soon as it lands, and new sessions start with it.
 
 Start with taste_get(\"{name}\"). Then interview me: one short question at a time, each with two or three answers to pick from, and change nothing yet. When you know what to change, list the changes in plain words, apply them with taste_set or taste_reset once I agree, and read the scope again to show me the new brief.",
         who = scope.label(),
@@ -1326,7 +1345,7 @@ Start with taste_get(\"{name}\"). Then interview me: one short question at a tim
 }
 
 /// The tastes in `dir`'s `taste.json`, read as what they were saved as on the current parallel
-/// defaults. Without one, an `orchestration.json` from before tastes existed seeds the Capitães
+/// defaults. Without one, an `orchestration.json` from before tastes existed seeds the base rule
 /// with its cost style's preset, written to `taste.json` so the seed outlives the style. None when
 /// neither is there, or when `taste.json` can't be read, which the seed must not overwrite.
 pub fn load(dir: Option<&Path>) -> Option<Tastes> {
@@ -1373,9 +1392,7 @@ pub fn migrate_worker_cap(dir: Option<&Path>) {
     let cap = serde_json::from_slice::<serde_json::Value>(&bytes).ok().and_then(|old| old["max_workers"].as_u64()).map(|cap| cap.clamp(1, u64::from(MAX_PARALLEL)) as u32);
     if let Some(cap) = cap.filter(|cap| *cap < MAX_PARALLEL) {
         let lowered = change(Some(dir), |tastes| {
-            for taste in [&mut tastes.orchestrator, &mut tastes.captains] {
-                taste.parallel = taste.parallel.min(cap);
-            }
+            tastes.captains.parallel = tastes.captains.parallel.min(cap);
             for patch in tastes.projects.values_mut() {
                 patch.parallel = patch.parallel.map(|parallel| parallel.min(cap));
             }
@@ -1412,18 +1429,16 @@ pub fn save(tastes: &Tastes, dir: Option<&Path>) -> Result<(), String> {
 }
 
 impl Tastes {
-    /// One item per orchestrator and Captains field, per project patch, plus placement, the
-    /// Reviewer and the worker profiles. An empty project patch is absent: the project inherits.
+    /// One item per field of the base rule, per project patch, plus placement, the Reviewer and the
+    /// worker profiles. An empty project patch is absent: the project inherits.
     pub fn copy_items(&self) -> BTreeMap<crate::account_copy::Item, crate::account_copy::Version> {
         use crate::account_copy::{Item, Version};
         let mut items = BTreeMap::new();
         let bare = |value: Value| Version { value, secrets: BTreeMap::new() };
-        for (scope, taste) in [("orchestrator", &self.orchestrator), ("captains", &self.captains)] {
-            let Ok(value) = serde_json::to_value(taste) else { continue };
-            let Some(object) = value.as_object() else { continue };
+        if let Some(object) = serde_json::to_value(&self.captains).ok().as_ref().and_then(Value::as_object) {
             for field in crate::account_copy::TASTE_FIELDS {
                 if let Some(field_value) = object.get(*field) {
-                    items.insert(Item::taste(&format!("{scope}/{field}")), bare(field_value.clone()));
+                    items.insert(Item::taste(&format!("captains/{field}")), bare(field_value.clone()));
                 }
             }
         }
@@ -1447,19 +1462,17 @@ impl Tastes {
         items
     }
 
-    /// Writes each taste item onto this account. Items that are not tastes are left alone. A project
-    /// whose patch is empty is removed, so it inherits again.
+    /// Writes each taste item onto this account. Items that are not tastes are left alone, and so
+    /// is an orchestrator field a copy from before the one base rule carries. A project whose patch
+    /// is empty is removed, so it inherits again.
     pub fn apply_copy_items(&mut self, items: &BTreeMap<crate::account_copy::Item, crate::account_copy::Version>) -> Result<(), String> {
-        let mut orchestrator = serde_json::to_value(&self.orchestrator).map_err(|e| e.to_string())?;
         let mut captains = serde_json::to_value(&self.captains).map_err(|e| e.to_string())?;
         for (item, version) in items {
             if !item.is_taste() {
                 continue;
             }
             let path = item.as_str().trim_start_matches("taste/");
-            if let Some(field) = path.strip_prefix("orchestrator/") {
-                set_taste_field(&mut orchestrator, field, version.value.clone())?;
-            } else if let Some(field) = path.strip_prefix("captains/") {
+            if let Some(field) = path.strip_prefix("captains/") {
                 set_taste_field(&mut captains, field, version.value.clone())?;
             } else if let Some(repo) = path.strip_prefix("project/") {
                 let patch: TastePatch = serde_json::from_value(version.value.clone()).map_err(|e| e.to_string())?;
@@ -1476,7 +1489,6 @@ impl Tastes {
                 self.worker_profiles = serde_json::from_value(version.value.clone()).map_err(|e| e.to_string())?;
             }
         }
-        self.orchestrator = serde_json::from_value(orchestrator).map_err(|e| e.to_string())?;
         self.captains = serde_json::from_value(captains).map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -1605,8 +1617,57 @@ mod tests {
             worker_claude_memory: true,
         };
         assert_eq!(tastes.resolve(&site()), expected);
-        assert_eq!(tastes.resolve(&TasteScope::Project { repo: "github.com/acme/api".into() }).parallel, 2, "a project with no patch is the Capitães'");
-        assert_eq!(tastes.resolve(&TasteScope::Orchestrator).parallel, 5);
+        assert_eq!(tastes.resolve(&TasteScope::Project { repo: "github.com/acme/api".into() }).parallel, 2, "a project with no patch is the base rule");
+        assert_eq!(tastes.resolve(&TasteScope::Orchestrator), preset(Profile::Economical), "the global orchestrator is the base rule");
+    }
+
+    #[test]
+    fn the_orchestrator_every_captain_and_every_project_start_from_the_one_base_rule() {
+        let mut tastes = Tastes::default();
+        tastes.set(&site(), TastePatch { tier: Some(Tier::Mid), ..TastePatch::default() }).unwrap();
+        tastes.set(&TasteScope::Captains, TastePatch { parallel: Some(4), ..TastePatch::default() }).unwrap();
+        let api = TasteScope::Project { repo: "github.com/acme/api".into() };
+        for scope in [TasteScope::Orchestrator, TasteScope::Captains, api.clone(), site()] {
+            assert!(tastes.view(&scope).brief.starts_with("Run up to 4 workers at once.\n"), "{}: {}", scope.name(), tastes.view(&scope).brief);
+        }
+        assert_eq!((tastes.resolve(&site()).tier, tastes.resolve(&api).tier, tastes.resolve(&TasteScope::Orchestrator).tier), (Tier::Mid, Tier::High, Tier::High), "a project with a tier patch keeps its tier");
+        assert_eq!(tastes.view(&TasteScope::Orchestrator).own, tastes.view(&TasteScope::Captains).own, "the orchestrator has no settings of its own");
+
+        tastes.set(&TasteScope::Orchestrator, TastePatch { parallel: Some(6), ..TastePatch::default() }).unwrap();
+        assert_eq!((tastes.captains.parallel, tastes.resolve(&api).parallel), (6, 6), "an older app's set_taste on the orchestrator changes the base rule");
+        tastes.reset(&TasteScope::Orchestrator, TasteField::Parallel);
+        assert_eq!(tastes.resolve(&api).parallel, 5, "and its reset gives the base rule the default back");
+        assert_eq!(serde_json::to_value(&tastes.projects).unwrap(), json!({ "github.com/acme/site": { "tier": "mid" } }));
+    }
+
+    #[test]
+    fn a_taste_json_with_its_own_orchestrator_loads_with_the_base_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let captains = Taste {
+            strategy: Strategy::EscalateOnFailure,
+            ladder: vec![ModelRef::named("gemini-4-neon"), ModelRef::named(OPUS), ModelRef::named("claude-sonnet-5-5"), ModelRef::named("claude-haiku-5-5")],
+            parallel: 3,
+            tier: Tier::Mid,
+            default_effort: Some(Effort::High),
+            max_effort: Effort::High,
+            time_limit_min: 120,
+            context: vec!["Heavy builds run on the build server.".into()],
+            ..Taste::default()
+        };
+        let orchestrator = Taste {
+            strategy: Strategy::CheapWithGuidance,
+            ladder: vec![ModelRef::named("claude-haiku-5-5"), ModelRef::named("claude-sonnet-5-5"), ModelRef::named(OPUS)],
+            parallel: 1,
+            time_limit_min: 480,
+            ..Taste::default()
+        };
+        let stored = json!({ "orchestrator": orchestrator, "captains": captains, "projects": { "github.com/acme/site": { "tier": "high" } } });
+        std::fs::write(dir.path().join("taste.json"), serde_json::to_vec(&stored).unwrap()).unwrap();
+        let loaded = load(Some(dir.path())).unwrap();
+        assert_eq!(loaded.resolve(&TasteScope::Orchestrator), captains, "the orchestrator's own entry is discarded");
+        assert_eq!((loaded.resolve(&site()).tier, loaded.resolve(&site()).parallel), (Tier::High, 3), "a project keeps its patch over the base rule");
+        assert!(loaded.view(&TasteScope::Orchestrator).brief.starts_with("Run up to 3 workers at once.\nStart each worker on gemini-4-neon"), "{}", loaded.view(&TasteScope::Orchestrator).brief);
+        assert_eq!(serde_json::to_value(&loaded).unwrap()["orchestrator"], serde_json::to_value(&captains).unwrap(), "an older app reads the base rule as its orchestrator's");
     }
 
     #[test]
@@ -1632,7 +1693,7 @@ mod tests {
         let effort = TastePatch { default_effort: Some(Effort::Max), max_effort: Some(Effort::High), ..TastePatch::default() };
         assert_eq!(tastes.set(&site(), effort), Err("the default effort is above the most effort allowed".into()));
         assert_eq!(tastes.set(&TasteScope::Captains, TastePatch { time_limit_min: Some(0), ..TastePatch::default() }), Err("the time limit goes from 1 to 10080 minutes".into()));
-        assert_eq!(tastes.set(&TasteScope::Orchestrator, TastePatch { ladder: Some(vec![]), ..TastePatch::default() }), Err("the model ladder needs at least one model".into()));
+        assert_eq!(tastes.set(&TasteScope::Orchestrator, TastePatch { ladder: Some(vec![]), ..TastePatch::default() }), Err("the model ladder needs at least one model".into()), "the orchestrator scope is the base rule, checked the same");
         assert_eq!(tastes.set(&TasteScope::Project { repo: " ".into() }, TastePatch::default()), Err("a project's taste needs the project's repo".into()));
         assert_eq!(tastes, before);
     }
@@ -1708,24 +1769,19 @@ Deploys go through the VPS."
     #[test]
     fn tastes_travel_as_json_with_a_project_naming_only_its_own_fields() {
         let patch = TastePatch { parallel: Some(4), hard_model: Some(ModelRef { provider: Some("cursor".into()), model: "grok-4.7".into() }), ..TastePatch::default() };
-        let tastes = Tastes { orchestrator: preset(Profile::Aggressive), projects: BTreeMap::from([(SITE.to_owned(), patch)]), ..Tastes::default() };
+        let tastes = Tastes { captains: preset(Profile::Aggressive), projects: BTreeMap::from([(SITE.to_owned(), patch)]), ..Tastes::default() };
         let opus = json!({ "model": "claude-opus-5-5" });
         let areas = json!(["Release and version bumps", "CI and deploy config", "Sign-in, tokens and secrets"]);
+        let base = json!({
+            "strategy": "strongest_first", "ladder": [opus], "hard_model": opus, "parallel": 8, "autonomy": "report_at_end",
+            "review_diffs": false, "second_opinion": true, "skills": [], "context": [],
+            "tier": "high", "default_model": null, "default_effort": null, "max_effort": "max", "budget_cents": 0, "time_limit_min": 480, "box_budget_cents": 0,
+            "box_size": null, "escalate_breaking_change": true, "escalate_process_failure": true, "escalate_over_lines": 500, "escalate_areas": areas,
+            "manage_only": true, "claude_memory": true, "worker_claude_memory": true,
+        });
         let json = json!({
-            "orchestrator": {
-                "strategy": "strongest_first", "ladder": [opus], "hard_model": opus, "parallel": 8, "autonomy": "report_at_end",
-                "review_diffs": false, "second_opinion": true, "skills": [], "context": [],
-                "tier": "high", "default_model": null, "default_effort": null, "max_effort": "max", "budget_cents": 0, "time_limit_min": 480, "box_budget_cents": 0,
-                "box_size": null, "escalate_breaking_change": true, "escalate_process_failure": true, "escalate_over_lines": 500, "escalate_areas": areas,
-                "manage_only": true, "claude_memory": true, "worker_claude_memory": true,
-            },
-            "captains": {
-                "strategy": "escalate_on_failure", "ladder": [{ "model": "glm-5.3" }, { "model": "claude-sonnet-5-5" }, opus], "hard_model": opus,
-                "parallel": 5, "autonomy": "decide_and_tell", "review_diffs": true, "second_opinion": false, "skills": [], "context": [],
-                "tier": "high", "default_model": null, "default_effort": null, "max_effort": "max", "budget_cents": 0, "time_limit_min": 480, "box_budget_cents": 0,
-                "box_size": null, "escalate_breaking_change": true, "escalate_process_failure": true, "escalate_over_lines": 500, "escalate_areas": areas,
-                "manage_only": true, "claude_memory": true, "worker_claude_memory": true,
-            },
+            "orchestrator": base,
+            "captains": base,
             "projects": { "github.com/acme/site": { "hard_model": { "provider": "cursor", "model": "grok-4.7" }, "parallel": 4 } },
             "placement": { "prefer": [], "avoid": [], "heavy": "worktree" },
             "reviewer": { "model": null, "rounds": 2, "rules": [], "projects": {} },
@@ -1738,7 +1794,10 @@ Deploys go through the VPS."
         let mut before_the_team = json.clone();
         before_the_team.as_object_mut().unwrap().retain(|field, _| !USER_ONLY.contains(&field.as_str()));
         assert_eq!(serde_json::from_value::<Tastes>(before_the_team).unwrap(), tastes, "a taste.json from before the team reads with the defaults");
-        assert_eq!(serde_json::from_value::<Tastes>(json).unwrap(), tastes);
+        assert_eq!(serde_json::from_value::<Tastes>(json.clone()).unwrap(), tastes);
+        let mut own_orchestrator = json;
+        own_orchestrator["orchestrator"] = serde_json::to_value(preset(Profile::Economical)).unwrap();
+        assert_eq!(serde_json::from_value::<Tastes>(own_orchestrator).unwrap(), tastes, "an orchestrator of its own is discarded");
         assert_eq!(serde_json::from_value::<Tastes>(json!({})).unwrap(), Tastes::default());
         let no_hard_model = Taste { hard_model: None, ..Taste::default() };
         assert_eq!(serde_json::from_value::<Taste>(serde_json::to_value(&no_hard_model).unwrap()).unwrap(), no_hard_model, "a null hard model is not the default one");
@@ -1777,7 +1836,7 @@ Deploys go through the VPS."
         assert_eq!(load(Some(dir.path())), None);
         std::fs::write(dir.path().join("orchestration.json"), r#"{"style":"quality","max_workers":3}"#).unwrap();
         let seeded = load(Some(dir.path())).unwrap();
-        assert_eq!((seeded.captains.profile(), seeded.orchestrator.profile(), seeded.projects.len()), (Profile::Aggressive, Profile::Balanced, 0));
+        assert_eq!((seeded.captains.profile(), seeded.resolve(&TasteScope::Orchestrator).profile(), seeded.projects.len()), (Profile::Aggressive, Profile::Aggressive, 0));
         let written: Tastes = serde_json::from_slice(&std::fs::read(dir.path().join("taste.json")).unwrap()).unwrap();
         assert_eq!(written, seeded);
 
@@ -1795,17 +1854,14 @@ Deploys go through the VPS."
     #[test]
     fn a_taste_stored_on_the_old_parallel_defaults_loads_as_its_preset_again() {
         let dir = tempfile::tempdir().unwrap();
-        let stored = Tastes {
-            orchestrator: Taste { parallel: 6, ..preset(Profile::Aggressive) },
-            captains: Taste { parallel: 3, ..preset(Profile::Balanced) },
-            ..Tastes::default()
-        };
-        save(&stored, Some(dir.path())).unwrap();
-        let loaded = load(Some(dir.path())).unwrap();
-        assert_eq!((loaded.orchestrator.profile(), loaded.orchestrator.parallel), (Profile::Aggressive, 8));
-        assert_eq!((loaded.captains.profile(), loaded.captains.parallel), (Profile::Balanced, 5));
-        let written: Tastes = serde_json::from_slice(&std::fs::read(dir.path().join("taste.json")).unwrap()).unwrap();
-        assert_eq!(written, stored, "the upgrade reads, it does not rewrite");
+        for (profile, old, new) in [(Profile::Aggressive, 6, 8), (Profile::Balanced, 3, 5)] {
+            let stored = Tastes { captains: Taste { parallel: old, ..preset(profile) }, ..Tastes::default() };
+            save(&stored, Some(dir.path())).unwrap();
+            let loaded = load(Some(dir.path())).unwrap();
+            assert_eq!((loaded.captains.profile(), loaded.captains.parallel), (profile, new));
+            let written: Tastes = serde_json::from_slice(&std::fs::read(dir.path().join("taste.json")).unwrap()).unwrap();
+            assert_eq!(written, stored, "the upgrade reads, it does not rewrite");
+        }
 
         let chosen = Taste { parallel: 4, ..preset(Profile::Balanced) };
         save(&Tastes { captains: chosen.clone(), ..Tastes::default() }, Some(dir.path())).unwrap();
@@ -2037,7 +2093,7 @@ Deploys go through the VPS."
         std::fs::write(dir.path().join("orchestration.json"), r#"{"max_workers":2}"#).unwrap();
         migrate_worker_cap(Some(dir.path()));
         let moved = load(Some(dir.path())).unwrap();
-        assert_eq!((moved.orchestrator.parallel, moved.captains.parallel), (2, 2));
+        assert_eq!((moved.resolve(&TasteScope::Orchestrator).parallel, moved.captains.parallel), (2, 2));
         assert_eq!(serde_json::to_value(&moved.projects).unwrap(), json!({ "github.com/acme/api": { "parallel": 1 }, "github.com/acme/site": { "parallel": 2 } }));
         assert!(!dir.path().join("orchestration.json").exists(), "the old file is gone, so the cap moves once");
 
@@ -2057,7 +2113,7 @@ Deploys go through the VPS."
         assert_eq!((&tastes.placement, tastes.captains.parallel), (&policy, 4), "a patch with other knobs sets both");
         assert_eq!(
             tastes.set(&site(), TastePatch { placement: Some(Placement::default()), ..TastePatch::default() }),
-            Err("placement belongs to the account: set it for Captains (all), not for one project".into())
+            Err("placement belongs to the account: set it in the base rule, not for one project".into())
         );
         let both = Placement { avoid: vec!["m-mini".into()], ..policy.clone() };
         assert_eq!(tastes.set(&TasteScope::Captains, TastePatch { placement: Some(both), ..TastePatch::default() }), Err("machine m-mini is in both Prefer and Avoid; keep it in one".into()));
@@ -2112,15 +2168,11 @@ Deploys go through the VPS."
     }
 
     #[test]
-    fn the_orchestrator_takes_no_box_size() {
+    fn the_orchestrator_scope_sets_the_accounts_box_size() {
         let mut tastes = Tastes::default();
-        let before = tastes.clone();
-        assert_eq!(
-            tastes.set(&TasteScope::Orchestrator, TastePatch { box_size: Some(BoxSize::Large), ..TastePatch::default() }),
-            Err("the box size belongs to the projects: set the account's for Captains (all), or one project's".into())
-        );
-        assert_eq!(tastes, before);
-        assert_eq!(sized(&tastes, Some(SITE), None), (BoxSize::Small, BoxSizeSource::BuiltIn));
+        tastes.set(&TasteScope::Orchestrator, TastePatch { box_size: Some(BoxSize::Large), ..TastePatch::default() }).unwrap();
+        assert_eq!(tastes.captains.box_size, Some(BoxSize::Large));
+        assert_eq!(sized(&tastes, Some(SITE), None), (BoxSize::Large, BoxSizeSource::Account));
     }
 
     #[test]
@@ -2144,7 +2196,7 @@ Deploys go through the VPS."
             "projects": { "github.com/acme/site": { "parallel": 2 } }
         });
         let tastes: Tastes = serde_json::from_value(older).unwrap();
-        assert_eq!((tastes.captains.box_size, tastes.orchestrator.box_size, tastes.projects[SITE].box_size), (None, None, None));
+        assert_eq!((tastes.captains.box_size, tastes.projects[SITE].box_size), (None, None));
         assert_eq!(sized(&tastes, Some(SITE), None), (BoxSize::Small, BoxSizeSource::BuiltIn));
         assert_eq!(serde_json::to_value(&tastes.captains).unwrap()["box_size"], Value::Null, "the account's is written, null included");
         assert!(serde_json::to_value(&tastes.projects[SITE]).unwrap().get("box_size").is_none(), "a project's patch leaves it out");
@@ -2164,7 +2216,7 @@ Deploys go through the VPS."
 
         let mut tastes = Tastes::default();
         let set = |n: u32| TastePatch { boxes_at_once: Some(n), ..TastePatch::default() };
-        assert_eq!(tastes.set(&TasteScope::Project { repo: SITE.into() }, set(2)), Err("Boxes at once belongs to the account: set it for Captains (all), not for one project".into()));
+        assert_eq!(tastes.set(&TasteScope::Project { repo: SITE.into() }, set(2)), Err("Boxes at once belongs to the account: set it in the base rule, not for one project".into()));
         tastes.set(&TasteScope::Captains, set(20)).unwrap();
         assert_eq!((tastes.boxes_at_once, tastes.boxes_limit()), (20, 8));
         tastes.set(&TasteScope::Captains, TastePatch { parallel: Some(2), boxes_at_once: Some(0), ..TastePatch::default() }).unwrap();
@@ -2178,7 +2230,7 @@ Deploys go through the VPS."
         let set = |n: u32| TastePatch { keep_free_memory: Some(n), ..TastePatch::default() };
         let mut tastes: Tastes = serde_json::from_value(json!({})).unwrap();
         assert_eq!(tastes.keep_free_memory, DEFAULT_KEEP_FREE_MEMORY, "tastes saved before it hold memory back too");
-        assert_eq!(tastes.set(&TasteScope::Project { repo: SITE.into() }, set(20)), Err("Keep memory free belongs to the account: set it for Captains (all), not for one project".into()));
+        assert_eq!(tastes.set(&TasteScope::Project { repo: SITE.into() }, set(20)), Err("Keep memory free belongs to the account: set it in the base rule, not for one project".into()));
         assert_eq!(tastes.set(&TasteScope::Captains, set(51)), Err("Keep memory free goes from 0 to 50%".into()));
         tastes.set(&TasteScope::Captains, TastePatch { parallel: Some(2), keep_free_memory: Some(0), ..TastePatch::default() }).unwrap();
         assert_eq!((tastes.keep_free_memory, tastes.captains.parallel), (0, 2), "with another field in the same patch");
@@ -2218,7 +2270,7 @@ Deploys go through the VPS."
             assert_eq!((taste.escalate_breaking_change, taste.escalate_process_failure, taste.escalate_over_lines, taste.escalate_areas), defaults.clone());
         }
         let old: Tastes = serde_json::from_value(json!({ "captains": { "parallel": 3 }, "projects": { "github.com/acme/site": { "parallel": 2 } } })).unwrap();
-        assert_eq!((old.captains.escalate_over_lines, old.orchestrator.escalate_areas.len()), (500, 3), "tastes from before the fields");
+        assert_eq!((old.captains.escalate_over_lines, old.resolve(&TasteScope::Orchestrator).escalate_areas.len()), (500, 3), "tastes from before the fields");
         assert_eq!(old.resolve(&site()).escalate_over_lines, 500);
         let patch: TastePatch = serde_json::from_value(json!({ "parallel": 2 })).unwrap();
         assert_eq!((patch.escalate_breaking_change, patch.escalate_process_failure, patch.escalate_over_lines, patch.escalate_areas), (None, None, None, None), "an old app's patch leaves them alone");
@@ -2335,7 +2387,7 @@ Deploys go through the VPS."
         let back = stored.with_copy_items(&edited.copy_items()).unwrap();
         assert_eq!(back.captains.parallel, 2, "the copy's edit lands");
         assert_eq!((back.captains.escalate_breaking_change, back.captains.escalate_over_lines, back.captains.escalate_areas.clone()), (false, 90, areas(&["Billing"])));
-        assert_eq!((back.orchestrator.escalate_over_lines, back.boxes_at_once), (90, 3), "what the copy does not carry keeps its stored value");
+        assert_eq!((back.resolve(&TasteScope::Orchestrator).escalate_over_lines, back.boxes_at_once), (90, 3), "what the copy does not carry keeps its stored value");
         assert!(back.projects.is_empty(), "a project the copy does not name is gone");
     }
 
@@ -2362,14 +2414,15 @@ Deploys go through the VPS."
         assert_eq!((tastes.resolve(&site()).manage_only, tastes.resolve(&api).manage_only), (false, false), "a project without its own inherits the Captains'");
         tastes.reset(&TasteScope::Captains, TasteField::ManageOnly);
         assert!(tastes.captains.manage_only, "a reset gives the Captains on back");
-        assert_eq!(tastes.set(&TasteScope::Orchestrator, TastePatch { manage_only: Some(true), ..TastePatch::default() }), Ok(()), "the orchestrator's scope takes it and nothing reads it");
+        tastes.set(&TasteScope::Orchestrator, TastePatch { manage_only: Some(false), ..TastePatch::default() }).unwrap();
+        assert_eq!((tastes.captains.manage_only, tastes.resolve(&api).manage_only), (false, false), "the orchestrator scope is the base rule");
     }
 
     #[test]
     fn claude_memory_is_on_by_default_and_a_project_sets_inherits_and_resets_each_switch() {
         assert!(Taste::default().claude_memory && Taste::default().worker_claude_memory);
         let old: Tastes = serde_json::from_value(json!({ "captains": { "parallel": 3 }, "projects": { "github.com/acme/site": { "parallel": 2 } } })).unwrap();
-        for scope in [&old.orchestrator, &old.captains, &old.resolve(&site())] {
+        for scope in [&old.resolve(&TasteScope::Orchestrator), &old.captains, &old.resolve(&site())] {
             assert_eq!((scope.claude_memory, scope.worker_claude_memory), (true, true), "tastes from before the fields");
         }
         let old_orchestrator: Taste = serde_json::from_value(json!({ "parallel": 3 })).unwrap();
@@ -2394,9 +2447,9 @@ Deploys go through the VPS."
         assert!(tastes.captains.worker_claude_memory, "a reset gives the Captains on back");
 
         tastes.set(&TasteScope::Orchestrator, TastePatch { claude_memory: Some(false), ..TastePatch::default() }).unwrap();
-        assert_eq!((tastes.resolve(&TasteScope::Orchestrator).claude_memory, tastes.captains.claude_memory), (false, true), "the orchestrator's switch is its own");
+        assert_eq!((tastes.resolve(&TasteScope::Orchestrator).claude_memory, tastes.captains.claude_memory, resolved(&tastes, &api).0), (false, false, false), "the orchestrator's switch is the base rule's");
         tastes.reset(&TasteScope::Orchestrator, TasteField::ClaudeMemory);
-        assert!(tastes.orchestrator.claude_memory);
+        assert!(tastes.resolve(&TasteScope::Orchestrator).claude_memory && tastes.captains.claude_memory);
     }
 
     #[test]

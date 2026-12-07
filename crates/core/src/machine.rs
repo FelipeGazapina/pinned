@@ -9086,18 +9086,18 @@ fn names_account(model: &taste::ModelRef, account: &Account) -> bool {
     go || wanted == account.id.to_ascii_lowercase() || wanted == account.name.to_ascii_lowercase() || (wanted == driver && account.auth != Auth::OpenCodeGo)
 }
 
-/// The taste a Capitão in `folder` follows: its project's, or every Capitão's when the folder has
+/// The taste a Capitão in `folder` follows: its project's, or the base rule when the folder has
 /// no origin to name the project by.
 /// The variable that turns Claude Code's own auto-memory off: its `MEMORY.md` index and the
 /// section of its system prompt that carries it. pinned never sets it to anything but 1.
 const AUTO_MEMORY_OFF: (&str, &str) = ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
 
 /// Whether a Claude Code session with `env` in `cwd` keeps Claude Code's auto-memory, by the
-/// switch of its role: the global Orchestrator's own scope, a Captain's project, or the project
-/// of a worker or reviewer. A session with no role keeps it.
+/// switch of its role: the base rule for the global Orchestrator, a Captain's project, or the
+/// project of a worker or reviewer. A session with no role keeps it.
 fn claude_memory_on(tastes: &Tastes, env: &[(String, String)], cwd: &Path) -> bool {
     if global::is_global(env) {
-        return tastes.orchestrator.claude_memory;
+        return tastes.resolve(&TasteScope::Orchestrator).claude_memory;
     }
     match role_of(env) {
         Some((Role::Orchestrator, _)) => tastes.resolve(&captain_scope(cwd)).claude_memory,
@@ -16204,17 +16204,19 @@ while True:
 
     #[test]
     #[cfg(unix)]
-    fn a_capitao_starts_with_its_projects_taste_and_the_global_orchestrator_with_its_own() {
+    fn a_capitao_starts_with_its_projects_taste_and_the_global_orchestrator_with_the_base_rule() {
         let dir = temp("taste-brief");
-        let (site, config) = (dir.join("site"), dir.join("config"));
-        std::fs::create_dir_all(&site).unwrap();
-        git(&site, &["init", "-q"]);
-        git(&site, &["remote", "add", "origin", "git@github.com:acme/site.git"]);
+        let (site, api, config) = (dir.join("site"), dir.join("api"), dir.join("config"));
+        for (repo, name) in [(&site, "site"), (&api, "api")] {
+            std::fs::create_dir_all(repo).unwrap();
+            git(repo, &["init", "-q"]);
+            git(repo, &["remote", "add", "origin", &format!("git@github.com:acme/{name}.git")]);
+        }
         let claude = recording_claude(&dir);
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(config.clone()), None, |_| {});
         let account = json!({
-            "orchestrator": { "strategy": "strongest_first", "ladder": [{ "model": "claude-opus-5-5" }], "parallel": 6, "autonomy": "report_at_end", "review_diffs": false, "second_opinion": true },
-            "captains": { "manage_only": false },
+            "orchestrator": { "strategy": "strongest_first", "ladder": [{ "model": "claude-opus-5-5" }], "parallel": 1, "autonomy": "report_at_end", "review_diffs": false, "second_opinion": true },
+            "captains": { "manage_only": false, "parallel": 4 },
             "projects": { "github.com/acme/site": { "parallel": 4, "autonomy": "report_at_end", "context": ["Deploys go through the VPS."], "tier": "mid", "budget_cents": 200 } },
         });
         let asked = Arc::new(AtomicU32::new(0));
@@ -16248,13 +16250,18 @@ Deploys go through the VPS.";
 
         let global_tab = m.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
         m.start_claude(&global_tab, 80, 24).unwrap();
-        let orchestrator_brief = "Run up to 8 workers at once.
-Start each worker on claude-opus-5-5 directly, without trying a cheaper model first.
+        let base_brief = "Run up to 4 workers at once.
+Start each worker on glm-5.3, and when it fails twice move it one rung up the ladder: claude-sonnet-5-5, then claude-opus-5-5.
 Send hard work, such as architecture calls or a bug whose cause is unknown, straight to claude-opus-5-5.
-Tell the user only at the end, with the result.
-Have another model review a risky change before it goes ahead.";
-        let global_prompt = format!("{}\n\n{orchestrator_brief}", global::prompt("Orchestrator", &crate::account::hostname(), 8));
-        assert_eq!(started(&claude, &global_tab).last(), Some(&global_prompt));
+Decide on your own and tell the user what you decided.
+Review each worker's diff before you accept its work.";
+        let global_prompt = format!("{}\n\n{base_brief}", global::prompt("Orchestrator", &crate::account::hostname(), 8));
+        assert_eq!(started(&claude, &global_tab).last(), Some(&global_prompt), "the global orchestrator starts with the base rule, and the old orchestrator entry is discarded");
+
+        let api_tab = m.call(Call::OpenOrchestrator { path: api.display().to_string() }).unwrap().as_str().unwrap().to_owned();
+        m.start_claude(&api_tab, 80, 24).unwrap();
+        let api_prompt = started(&claude, &api_tab).last().unwrap().clone();
+        assert!(api_prompt.starts_with(&format!("{}\n\n{base_brief}\n\n", Role::Orchestrator.prompt())), "a project with no patch starts with the base rule: {api_prompt}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -16296,9 +16303,9 @@ Have another model review a risky change before it goes ahead.";
         assert!(!args.iter().any(|a| a == "--disallowedTools"), "{args:?}");
         assert!(args.last().unwrap().contains(step_in) && !args.last().unwrap().contains(line), "{args:?}");
 
-        // Captains (all) on reaches a project that sets nothing, and never the global orchestrator.
+        // The base rule's Manage only reaches a project that sets nothing, and never the global orchestrator.
         let on = serde_json::to_value(taste::Taste { manage_only: true, ..taste::Taste::default() }).unwrap();
-        *answer.lock().unwrap() = json!({ "orchestrator": on, "captains": on });
+        *answer.lock().unwrap() = json!({ "captains": on });
         m.relaunch(&api_tab, 80, 24).unwrap();
         let args = started(&claude, &api_tab);
         assert!(refuses(&args) && args.last().unwrap().contains(line), "{args:?}");
@@ -16371,14 +16378,14 @@ Have another model review a risky change before it goes ahead.";
         *answer.lock().unwrap() = json!({ "projects": { "github.com/acme/site": { "worker_claude_memory": false } } });
         assert_eq!([var(&worker(&site)), var(&worker(&api)), var(&site_captain)], ["1", "unset", "unset"]);
 
-        // Captains (all) reaches a project that sets nothing, a project's own value beats it, and
-        // neither is the global Orchestrator's.
+        // The base rule reaches the global Orchestrator and a project that sets nothing, and a
+        // project's own value beats it.
         *answer.lock().unwrap() = json!({ "captains": { "claude_memory": false, "worker_claude_memory": false }, "projects": { "github.com/acme/site": { "claude_memory": true, "worker_claude_memory": true } } });
-        assert_eq!([var(&api_captain), var(&worker(&api)), var(&site_captain), var(&worker(&site)), var(&global)], ["1", "1", "unset", "unset", "unset"]);
+        assert_eq!([var(&api_captain), var(&worker(&api)), var(&site_captain), var(&worker(&site)), var(&global)], ["1", "1", "unset", "unset", "1"]);
 
-        // The orchestrator's scope is the global Orchestrator's own.
+        // An orchestrator entry of its own, from before the one base rule, is discarded.
         *answer.lock().unwrap() = json!({ "orchestrator": { "claude_memory": false } });
-        assert_eq!([var(&global), var(&api_captain), var(&worker(&api))], ["1", "unset", "unset"]);
+        assert_eq!([var(&global), var(&api_captain), var(&worker(&api))], ["unset", "unset", "unset"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -16431,9 +16438,9 @@ Have another model review a risky change before it goes ahead.";
         let config = dir.join("config");
         std::fs::create_dir_all(&config).unwrap();
         let m = Machine::new(launch(), Some(config.clone()), None, |_| {});
-        let kept = Tastes { orchestrator: taste::Profile::Economical.preset().unwrap(), ..Tastes::default() };
+        let kept = Tastes { captains: taste::Profile::Economical.preset().unwrap(), ..Tastes::default() };
         taste::save(&kept, Some(&config)).unwrap();
-        let late = Tastes { orchestrator: taste::Profile::Aggressive.preset().unwrap(), ..Tastes::default() };
+        let late = Tastes { captains: taste::Profile::Aggressive.preset().unwrap(), ..Tastes::default() };
         let answer = serde_json::to_value(&late).unwrap();
         m.set_hub(Arc::new(move |call| match call {
             HubCall::GetTastes => {
@@ -16456,7 +16463,7 @@ Have another model review a risky change before it goes ahead.";
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(config.join("orchestration.json"), r#"{"style":"economical","max_workers":4}"#).unwrap();
         let m = Machine::new(launch(), Some(config.clone()), None, |_| {});
-        assert_eq!(m.local_tastes().captains.profile(), taste::Profile::Economical, "the old cost style seeded the Capitães");
+        assert_eq!(m.local_tastes().captains.profile(), taste::Profile::Economical, "the old cost style seeded the base rule");
         let site = TasteScope::Project { repo: "github.com/acme/site".into() };
         let set = m.set_local_taste(&site, TastePatch { parallel: Some(5), review_diffs: Some(false), ..TastePatch::default() }).unwrap();
         assert_eq!(serde_json::to_value(&set.projects).unwrap(), json!({ "github.com/acme/site": { "parallel": 5, "review_diffs": false } }));
@@ -16505,7 +16512,7 @@ Have another model review a risky change before it goes ahead.";
         let reset: Value = serde_json::from_str(&tool(&chat, r#""name":"taste_reset","scope":"project:github.com/acme/site","field":"parallel""#).unwrap()).unwrap();
         assert_eq!((&reset["own"], &reset["effective"]["parallel"]), (&json!({}), &json!(5)));
         assert_eq!(tool(&chat, r#""name":"taste_set","scope":"captains","patch":{"parallel":101}"#), Err("parallel workers go from 1 to 100".into()));
-        assert_eq!(tool(&chat, r#""name":"taste_get","scope":"site""#), Err("unknown scope \"site\": use orchestrator, captains or project:<repo>, as in project:github.com/acme/site".into()));
+        assert_eq!(tool(&chat, r#""name":"taste_get","scope":"site""#), Err("unknown scope \"site\": use captains, the base rule, or project:<repo>, as in project:github.com/acme/site".into()));
 
         let plain = m.open_tab(Some(path.clone()), false).unwrap();
         assert_eq!(tool(&plain, r#""name":"taste_set","scope":"captains","patch":{"parallel":1}"#), Err("only a thread opened with Chat to adjust on the Way of working page has this tool".into()));
