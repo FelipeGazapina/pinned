@@ -154,6 +154,7 @@ pub fn signed_out(connectors: &Connectors, message: Message) -> SignedOut {
         Message::AskPeople { .. } | Message::CardReport { .. } => SignedOut::Done(Err(NEEDS_THE_HUB.into())),
         Message::Agent(_)
         | Message::Compacting { .. }
+        | Message::Cleared { .. }
         | Message::Team { .. }
         | Message::Bunny { .. }
         | Message::Remind { .. }
@@ -221,7 +222,7 @@ impl LocalHub<'_> {
             HubCall::Classify { text, categories, question, instructions, model, unsure_below, sure_at } => {
                 done(self.connectors.agent_classify(crate::classify::Ask { text, categories, question, instructions, model, unsure_below, sure_at }).await)
             }
-            HubCall::SaveConnector { connector } => done(self.connectors.save_connector(connector)),
+            HubCall::SaveConnector { connector } => done(self.connectors.save_workflow(connector).await),
             HubCall::DeleteConnector { id } => done(self.connectors.delete_connector(&id)),
             HubCall::SetRepoInsight { settings } => done(self.connectors.set_repo_insight(settings)),
             HubCall::RunWorkflow { id } => {
@@ -710,6 +711,55 @@ mod tests {
         let signed_in_place = LocalHub { connectors: &connectors, machine: &machine, place_as: "macbook", taste_dir: None, account: Some(&Kept(std::sync::Mutex::new(vec![]))) };
         let refused = drive(&signed_in_place, HubCall::RunWorkflow { id: saved.id });
         assert_eq!(refused, Answer::Done(Err(BOX_OFF.into())));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The app's own save, as an app signed out of the hub makes it, reads the bot's channels first.
+    #[test]
+    fn saving_a_workflow_that_posts_where_the_bot_is_not_is_refused() {
+        use std::io::{Read, Write};
+        refuse_real_home();
+        let _api = crate::slack::lock_api();
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = scratch("post-in-channel");
+        std::fs::create_dir_all(dir.join("store")).unwrap();
+        std::fs::write(dir.join("store/slack-key"), "xoxb-test").unwrap();
+        let connectors = Arc::new(Connectors::new(FileStorage::new(dir.join("store")), "/bin/pinned".into()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        crate::slack::set_api_root(Some(format!("http://{}/", listener.local_addr().unwrap())));
+        let slack = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let read = stream.read(&mut request).unwrap();
+            let body = r#"{"ok":true,"channels":[{"id":"C0OPS00001","name":"ops","is_member":false}]}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            String::from_utf8_lossy(&request[..read]).starts_with("GET /conversations.list?")
+        });
+        let workflow = serde_json::json!({
+            "name": "Nightly",
+            "enabled": true,
+            "trigger": {"kind": "linear-label", "label": "bug"},
+            "folder": "/work",
+            "model": "",
+            "effort": "medium",
+            "permissionMode": "acceptEdits",
+            "worktree": false,
+            "instructions": "",
+            "graph": {
+                "nodes": [
+                    {"id": "t", "name": "Trigger", "position": [0, 0], "type": "trigger", "watch": {"kind": "linear-label", "label": "bug"}},
+                    {"id": "p", "name": "Tell ops", "position": [1, 0], "type": "post-in-channel", "channel": "#ops", "text": "hi"}
+                ],
+                "edges": [{"from": "t", "port": "out", "to": "p"}]
+            }
+        });
+        let machine = machine_in(&dir);
+        let hub = LocalHub { connectors: &connectors, machine: &machine, place_as: "local", taste_dir: None, account: None };
+        let answer = drive(&hub, HubCall::SaveConnector { connector: serde_json::from_value(workflow).unwrap() });
+        crate::slack::set_api_root(None);
+        assert_eq!(answer, Answer::Done(Err("\"Tell ops\" cannot post in #ops: the bot is not in that channel. Invite it there, or pick another channel in the step".into())));
+        assert!(slack.join().unwrap());
+        assert!(connectors.get_settings().connectors.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

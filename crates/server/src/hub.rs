@@ -1081,7 +1081,7 @@ impl Hub {
             HubCall::ConnectSlack { token } => (json(c().await?.connect_slack(&token).await?), true),
             HubCall::DisconnectSlack { bot } => (json(c().await?.disconnect_slack(&bot)?), true),
             HubCall::SlackSuggestions { bot } => (json(c().await?.slack_suggestions(&bot).await?), false),
-            HubCall::SaveConnector { connector } => (json(c().await?.save_connector(connector)?), true),
+            HubCall::SaveConnector { connector } => (json(c().await?.save_workflow(connector).await?), true),
             HubCall::DeleteConnector { id } => (json(c().await?.delete_connector(&id)?), true),
             call @ (HubCall::ListSchedules | HubCall::SaveSchedule { .. } | HubCall::PauseSchedule { .. } | HubCall::DeleteSchedule { .. } | HubCall::ScheduleRuns { .. }) => return self.schedule_call(account, call, Actor::User).await,
             // Only an app reaches this, unlocked (`surface::owner_only`): no agent action and no machine call sets it.

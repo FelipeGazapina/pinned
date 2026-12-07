@@ -18,7 +18,7 @@ struct MultiFake {
     slack_posts: Vec<String>,
 }
 
-fn read_http_request(stream: &mut std::net::TcpStream) -> (String, String) {
+pub(super) fn read_http_request(stream: &mut std::net::TcpStream) -> (String, String) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
@@ -161,11 +161,11 @@ fn slack_ts(at: DateTime<Utc>) -> String {
     format!("{}.000100", at.timestamp())
 }
 
-fn node(id: &str, name: &str, kind: NodeKind) -> Node {
+pub(super) fn node(id: &str, name: &str, kind: NodeKind) -> Node {
     Node { id: NodeId(id.into()), name: name.into(), position: [0, 0], group_name: None, kind }
 }
 
-fn edge(from: &str, port: &str, to: &str) -> Edge {
+pub(super) fn edge(from: &str, port: &str, to: &str) -> Edge {
     Edge { from: NodeId(from.into()), port: PortId(port.into()), to: NodeId(to.into()) }
 }
 
