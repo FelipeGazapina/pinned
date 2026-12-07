@@ -208,7 +208,8 @@ function tasteWithPatch(tastes, repo, patch) {
 }
 
 /** The tastes with `fields` set on the scope, as Rust's `Tastes::set`: a project keeps only what
- * differs from the base rule, and a change to the base rule leaves every project's own fields alone. */
+ * differs from the base rule, and a change to the base rule leaves every project's own fields
+ * alone. */
 function tasteSetFields(tastes, scope, fields) {
   if (scope.kind === "project") return tasteWithPatch(tastes, scope.repo, tastePrune({ ...tastes.projects?.[scope.repo], ...fields }, tastes.captains));
   return { ...tastes, captains: { ...tastes.captains, ...fields } };
@@ -260,10 +261,11 @@ function tasteSetProfiles(tastes, repo, profiles) {
   return { ...tastes, worker_profiles: { ...lists, projects } };
 }
 
-/** The calls that turn `saved` into `draft`, in order: the base rule, then each project, whose dropped fields reset before its changed ones are set, then the worker profiles
- * that changed, the account's before each project's. Each sends only the fields the draft
- * changed, so a change made elsewhere to another field stands. A hub that predates worker
- * profiles sends none, so none are saved. */
+/** The calls that turn `saved` into `draft`, in order: the base rule, then each project, whose
+ * dropped fields reset before its changed ones are set, then the worker profiles that changed,
+ * the account's before each project's. Each sends only the fields the draft changed, so a change
+ * made elsewhere to another field stands. A hub that predates worker profiles sends none, so none
+ * are saved. */
 function tasteSaveCalls(saved, draft) {
   const calls = [];
   const base = { kind: "captains" };
@@ -441,10 +443,11 @@ function tasteValueText(field, value) {
 }
 
 /** An agent's `set_taste` or `reset_taste_field` as its card shows it: the scope in words ("the
- * base rule", which an older app's orchestrator scope is too, or "Captain <the repo's last segment>"), null when `args.scope`
- * is missing or unknown, and one row per field, `{ field, label, now, next }`, with the scope's
- * current value and the proposed one in the page's words. `tastes` is get_tastes' answer, or null
- * before it arrives. Args it can't read give no rows. */
+ * base rule", which an older app's orchestrator scope is too, or "Captain <the repo's last
+ * segment>"), null when `args.scope` is missing or unknown, and one row per field,
+ * `{ field, label, now, next }`, with the scope's current value and the proposed one in the page's
+ * words. `tastes` is get_tastes' answer, or null before it arrives. Args it can't read give no
+ * rows. */
 function tasteProposal(tastes, action, args) {
   const at = args?.scope;
   const name = at?.kind === "project" && typeof at.repo === "string" ? at.repo.split("/").pop() : "";

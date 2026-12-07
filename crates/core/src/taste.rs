@@ -410,24 +410,25 @@ pub struct Tastes {
 impl Serialize for Tastes {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
+        let Tastes { captains, projects, placement, reviewer, worker_profiles, boxes_at_once, box_cap, keep_free_memory } = self;
         let mut tastes = serializer.serialize_struct("Tastes", 9)?;
-        tastes.serialize_field("orchestrator", &self.captains)?;
-        tastes.serialize_field("captains", &self.captains)?;
-        tastes.serialize_field("projects", &self.projects)?;
-        tastes.serialize_field("placement", &self.placement)?;
-        tastes.serialize_field("reviewer", &self.reviewer)?;
-        tastes.serialize_field("worker_profiles", &self.worker_profiles)?;
-        tastes.serialize_field("boxes_at_once", &self.boxes_at_once)?;
-        tastes.serialize_field("box_cap", &self.box_cap)?;
-        tastes.serialize_field("keep_free_memory", &self.keep_free_memory)?;
+        tastes.serialize_field("orchestrator", captains)?;
+        tastes.serialize_field("captains", captains)?;
+        tastes.serialize_field("projects", projects)?;
+        tastes.serialize_field("placement", placement)?;
+        tastes.serialize_field("reviewer", reviewer)?;
+        tastes.serialize_field("worker_profiles", worker_profiles)?;
+        tastes.serialize_field("boxes_at_once", boxes_at_once)?;
+        tastes.serialize_field("box_cap", box_cap)?;
+        tastes.serialize_field("keep_free_memory", keep_free_memory)?;
         tastes.end()
     }
 }
 
 /// The wire schema of `Tastes` names the `orchestrator` its `Serialize` writes, first as it always was.
 fn older_orchestrator_reads_the_base(schema: &mut schemars::Schema) {
-    let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) else { return };
-    let Some(mut base) = properties.get("captains").cloned() else { return };
+    let properties = schema.get_mut("properties").and_then(Value::as_object_mut).expect("the Tastes schema has properties");
+    let mut base = properties.get("captains").cloned().expect("Tastes keeps its base rule under captains");
     base["description"] = "The base rule again, where an older app reads its global orchestrator's own settings.".into();
     *properties = std::iter::once(("orchestrator".to_owned(), base)).chain(std::mem::take(properties)).collect();
     if let Some(Value::Array(required)) = schema.get_mut("required") {
@@ -1548,6 +1549,24 @@ mod tests {
         assert_eq!(Tastes::from_copy_items(&items).unwrap(), tastes);
         let broken = crate::account_copy::Version { value: json!("nope"), secrets: BTreeMap::new() };
         assert_eq!(Tastes::normalize_copy_item(&captains, &broken).value, json!("nope"));
+    }
+
+    #[test]
+    fn a_copy_from_before_the_one_base_rule_keeps_its_base_and_drops_the_orchestrator_field() {
+        let item = |name: &str, value: Value| (crate::account_copy::Item::try_from(name.to_owned()).unwrap(), crate::account_copy::Version { value, secrets: BTreeMap::new() });
+        let items = BTreeMap::from([item("taste/orchestrator/parallel", json!(7)), item("taste/captains/parallel", json!(3))]);
+        let mut tastes = Tastes::default();
+        assert_eq!(tastes.apply_copy_items(&items), Ok(()));
+        assert_eq!(tastes.captains.parallel, 3);
+        assert_eq!(tastes.resolve(&TasteScope::Orchestrator).parallel, 3);
+    }
+
+    #[test]
+    fn the_wire_schema_names_the_base_rule_as_the_older_apps_orchestrator_first() {
+        let schema = serde_json::to_value(schemars::schema_for!(Tastes)).unwrap();
+        let properties = schema["properties"].as_object().unwrap();
+        assert_eq!(properties.keys().take(2).collect::<Vec<_>>(), ["orchestrator", "captains"]);
+        assert_eq!(properties["orchestrator"]["description"], json!("The base rule again, where an older app reads its global orchestrator's own settings."));
     }
 
     fn site() -> TasteScope {

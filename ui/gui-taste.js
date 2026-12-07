@@ -1,6 +1,6 @@
-/** The Way of working page: the one base rule the orchestrator, every Captain and every project use
- * to split work, pick models and ask for input, and each project's changes over it. It edits a draft of the account's tastes and saves what
- * changed; the logic lives in taste.js. */
+/** The Way of working page: the one base rule the orchestrator, every Captain and every project
+ * use to split work, pick models and ask for input, and each project's changes over it. It edits
+ * a draft of the account's tastes and saves what changed; the logic lives in taste.js. */
 
 /** `saved` is the backend's last answer and `draft` the page's edits over it. `projects` holds
  * every online machine's project list, each project with its `machine`, null until it arrives.
@@ -119,7 +119,8 @@ function tasteMoveRung(key, step) {
   tasteEditField("ladder", ladder);
 }
 
-/** On a project tab, whether the field is the project's own or the base rule's, and the way back. */
+/** On a project tab, whether the field is the project's own or the base rule's, and the way
+ * back. */
 function tasteTagHtml(field) {
   if (tasteUi.scope.kind !== "project" || tasteUi.draft.projects?.[tasteUi.scope.repo]?.[field] == null) return "";
   const back = `Inherit ${TASTE_FIELD_LABELS[field].toLowerCase()} from the base rule`;
