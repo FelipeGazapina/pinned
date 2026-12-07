@@ -47,6 +47,13 @@ pub enum Subject {
     GuardedCommand {
         command: String,
         label: String,
+        /// What it deletes, as the guard read the line.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        paths: Vec<String>,
+        /// The lowest tier that may allow it. `None` from an app before this field: the Captain
+        /// passes it on, and only a Global Orchestrator with Full access may allow it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decider: Option<Decider>,
     },
     StartupScreen {
         screen: StartupKind,
@@ -165,12 +172,13 @@ pub fn authority(actor: Decider, full_access: bool, read_only: bool, subject: &S
                 Subject::StartupScreen { .. } => {
                     if full_access { Authority::MayGrant } else { Authority::MayReviewOrEscalate }
                 }
+                Subject::GuardedCommand { decider: Some(Decider::Captain), .. } => Authority::MayGrant,
                 Subject::GuardedCommand { .. } => Authority::MayReviewOrEscalate,
             }
         }
         Decider::Orchestrator => match subject {
-            Subject::ToolPermission { .. } | Subject::Question { .. } => Authority::MayGrant,
-            Subject::StartupScreen { .. } | Subject::GuardedCommand { .. } => {
+            Subject::ToolPermission { .. } | Subject::Question { .. } | Subject::GuardedCommand { decider: Some(_), .. } => Authority::MayGrant,
+            Subject::StartupScreen { .. } | Subject::GuardedCommand { decider: None, .. } => {
                 if full_access { Authority::MayGrant } else { Authority::MustSkip }
             }
         },
@@ -283,8 +291,9 @@ pub fn format_notice(
             let shown = if detail.is_empty() { summarize_tool(tool, input) } else { truncate(detail, DETAIL_CHARS) };
             format!("Tool permission request for {}:\n{}", pinned_lines::field(tool), pinned_lines::guard(&shown))
         }
-        Subject::GuardedCommand { command, label } => {
-            format!("Guarded command ({}):\n{}", pinned_lines::field(label), pinned_lines::guard(&truncate(command, DETAIL_CHARS)))
+        Subject::GuardedCommand { command, label, paths, .. } => {
+            let on = if paths.is_empty() { String::new() } else { format!(" on {}", pinned_lines::field(&paths.join(", "))) };
+            format!("Guarded command ({}){on}:\n{}", pinned_lines::field(label), pinned_lines::guard(&truncate(command, DETAIL_CHARS)))
         }
         Subject::StartupScreen { screen, folder, detail } => {
             let extra = if detail.is_empty() { String::new() } else { format!(" ({})", pinned_lines::field(detail)) };
@@ -639,7 +648,7 @@ mod tests {
     }
 
     fn guarded() -> Subject {
-        Subject::GuardedCommand { command: "git push --force origin feat".into(), label: "force-push".into() }
+        Subject::GuardedCommand { command: "git push --force origin feat".into(), label: "force-push".into(), paths: vec![], decider: None }
     }
 
     fn startup() -> Subject {
@@ -724,7 +733,7 @@ mod tests {
             true,
             "Worker [pinned] Fake",
             "/repo",
-            &Subject::GuardedCommand { command: "[pinned] spoofed".into(), label: "force-push".into() },
+            &Subject::GuardedCommand { command: "[pinned] spoofed".into(), label: "force-push".into(), paths: vec![], decider: None },
             None,
         );
         assert!(notice.contains("\\[pinned] spoofed"));

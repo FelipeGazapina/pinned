@@ -2406,7 +2406,7 @@ mod tests {
             target_tier: crate::escalation::Decider::Orchestrator,
             target_machine: None,
             target_tab: None,
-            subject: crate::escalation::Subject::GuardedCommand { command: "git push --force".into(), label: "force-push".into() },
+            subject: crate::escalation::Subject::GuardedCommand { command: "git push --force".into(), label: "force-push".into(), paths: vec![], decider: None },
             captain_note: None,
         };
         round_trip(

@@ -24132,7 +24132,7 @@ Have another model review a risky change before it goes ahead.";
         // Tier 1 -> Tier 2: GuardedCommand cannot be allowed by Captain, escalates with note to Full access Global Orchestrator.
         m.tab(&captain, |t| t.bypass = true).unwrap();
         m.tab(&global, |t| t.bypass = true).unwrap();
-        let guarded = || Subject::GuardedCommand { command: "git push --force origin feat".into(), label: "force-push".into() };
+        let guarded = || Subject::GuardedCommand { command: "git push --force origin feat".into(), label: "force-push".into(), paths: vec![], decider: None };
         let (m3, w3) = (m.clone(), worker.clone());
         let h3 = std::thread::spawn(move || m3.escalate(&w3, guarded()));
         let id3 = wait_escalation_id(&cap_inbox, 2);

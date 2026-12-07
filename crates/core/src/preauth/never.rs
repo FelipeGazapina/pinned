@@ -105,10 +105,21 @@ pub struct NeverHit {
     pub item: NeverItem,
     /// Short, for the audit row: "git push --force".
     pub why: String,
+    /// For a delete: the path it removes, or the folder whose entries its glob removes, when the
+    /// line names one.
+    pub target: Option<PathBuf>,
+    /// For a delete: the word names `target` with nothing left to the shell: an absolute path with
+    /// no variable, no `..`, and a glob in its last part only.
+    pub literal: bool,
 }
 
 /// Whether only the user may approve `ask`, and why.
 pub fn never(ctx: &AskCtx, ask: &Ask) -> Option<NeverHit> {
+    hits(ctx, ask).into_iter().min_by_key(|h| h.item)
+}
+
+/// Every item of the never list `ask` hits, in the order the scan finds them.
+pub fn hits(ctx: &AskCtx, ask: &Ask) -> Vec<NeverHit> {
     let mut scan = Scan::new(ctx);
     match ask {
         Ask::Bash { command } => {
@@ -126,7 +137,7 @@ pub fn never(ctx: &AskCtx, ask: &Ask) -> Option<NeverHit> {
         }
         Ask::Mcp { name, args } => scan.mcp(name, args),
     }
-    scan.hits.into_iter().min_by_key(|h| h.item)
+    scan.hits
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -194,7 +205,7 @@ fn comps(text: &str) -> Vec<String> {
     text.split(['/', '\\']).filter(|c| !c.is_empty() && *c != ".").map(str::to_ascii_lowercase).collect()
 }
 
-fn path_comps(p: &Path) -> Vec<String> {
+pub(crate) fn path_comps(p: &Path) -> Vec<String> {
     p.components().filter_map(|c| match c {
         Component::Normal(n) => Some(n.to_string_lossy().to_ascii_lowercase()),
         _ => None,
@@ -202,7 +213,7 @@ fn path_comps(p: &Path) -> Vec<String> {
 }
 
 /// Whether the components name a credential: reading one is on the never list.
-fn secret(c: &[String]) -> Option<&'static str> {
+pub(crate) fn secret(c: &[String]) -> Option<&'static str> {
     for (i, s) in c.iter().enumerate() {
         let next = c.get(i + 1).map(String::as_str);
         match s.as_str() {
@@ -1316,7 +1327,7 @@ impl<'c, 'a> Scan<'c, 'a> {
     }
 
     fn hit(&mut self, item: NeverItem, why: impl Into<String>) {
-        self.hits.push(NeverHit { item, why: why.into() });
+        self.hits.push(NeverHit { item, why: why.into(), target: None, literal: false });
     }
 
     fn outside(&self, p: &Path) -> bool {
@@ -1571,7 +1582,13 @@ impl<'c, 'a> Scan<'c, 'a> {
                 Some(p) => self.outside(p) || (risky && w.var_at.is_none() && w.glob_at.is_none() && *p == self.work),
             };
             if bad {
-                self.hit(NeverItem::DeleteOutside, format!("{what} {}", short(&w.text)));
+                let text = w.text.as_str();
+                let literal = !t.top_var
+                    && w.var_at.is_none()
+                    && text.starts_with('/')
+                    && !text.split('/').any(|c| c == "..")
+                    && w.glob_at.is_none_or(|g| !text[g..].contains('/'));
+                self.hits.push(NeverHit { item: NeverItem::DeleteOutside, why: format!("{what} {}", short(text)), target: t.path, literal });
             }
         }
     }
