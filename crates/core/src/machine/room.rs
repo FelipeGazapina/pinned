@@ -554,7 +554,7 @@ mod tests {
         m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
         m.set_local_taste(&TasteScope::Captains, TastePatch { tier: Some(Tier::High), parallel: Some(2), ..TastePatch::default() }).unwrap();
         let path = m.open_project(project).display().to_string();
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
         let open = |brief: &str| {
             let tool = crate::team_tools::request("room_open", &json!({ "brief": brief, "seats": [{ "name": "Ana" }, { "name": "Beto" }] })).unwrap();
             m.team_tool(Some(&captain), None, tool)
@@ -647,7 +647,7 @@ mod tests {
     #[cfg(unix)]
     fn captain_on(m: &Machine, dir: &Path, app: &str) -> (String, String) {
         let path = m.open_project(dir.join(app)).display().to_string();
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
         (captain, path)
     }
 
@@ -776,7 +776,7 @@ mod tests {
         assert!(m.rooms.lock().unwrap().unacked_keys().contains(&key), "the wake stays owed");
 
         // the Captain returns on a new tab and the rooms reopen onto it
-        let back = m.open_orchestrator(&path).unwrap();
+        let back = m.open_orchestrator(&path, true).unwrap();
         m.reopen_rooms();
         assert_eq!(m.rooms.lock().unwrap().get(&id).unwrap().owner_tab, back);
         assert!(m.delegates.queued().get(&back).copied().unwrap_or(0) > 0, "the waiting post reaches the Captain's new tab");

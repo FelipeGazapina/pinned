@@ -1888,7 +1888,7 @@ impl Machine {
                 json(removed)
             }
             Call::SetProjectAccount { path, account } => json(self.set_project_account(&path, account)?),
-            Call::OpenOrchestrator { path } => json(self.open_orchestrator(&path)?),
+            Call::OpenOrchestrator { path } => json(self.open_orchestrator(&path, true)?),
             Call::Enqueue { path, text, request_id, sender, busy } => json(self.enqueue_to_captain(&path, &text, &request_id, &sender, busy)?),
             Call::OrchestratorReport { request_id, report } => json(self.deliver_report(&request_id, &report)?),
             Call::EscalationRequest { escalation } => json(self.receive_escalation(escalation)?),
@@ -2080,7 +2080,7 @@ impl Machine {
                 )?)
             }
             Call::Rewind { tab, before, files, cols, rows } => json(self.rewind(&tab, &before, files, cols, rows)?),
-            Call::Fork { tab, through } => json(self.fork(&tab, &through)?),
+            Call::Fork { tab, through } => json(self.fork(&tab, &through, true)?),
             Call::SaveFile { tab, path, text } => json(save_file(&self.tab(&tab, |t| t.cwd.clone())?, &path, &text)?),
             Call::WatchThreads { tabs } => {
                 self.set_watched_threads(LOCAL_VIEWER, &tabs);
@@ -2223,11 +2223,12 @@ impl Machine {
     }
 
     /// Opens a tab beside `tab` whose claude resumes its conversation through the message `through`, as
-    /// T3 Code's "Fork from this response" does, and returns the new tab's id.
-    pub fn fork(&self, tab: &str, through: &str) -> Result<TabId, String> {
-        let (cwd, account, env, bypass, read_only) = self.tab(tab, |t| (t.cwd.clone(), t.account.clone(), t.env.clone(), t.bypass, t.read_only))?;
+    /// T3 Code's "Fork from this response" does, and returns the new tab's id. The copy keeps the
+    /// tab's Full access only when `bypass`.
+    pub fn fork(&self, tab: &str, through: &str, bypass: bool) -> Result<TabId, String> {
+        let (cwd, account, env, kept, read_only) = self.tab(tab, |t| (t.cwd.clone(), t.account.clone(), t.env.clone(), t.bypass, t.read_only))?;
         let new = self.fork_session(tab, thread::Cut::Through(through), true)?.ok_or("there is nothing to fork before this message")?;
-        let id = self.add_tab(cwd, account, vec!["--resume".into(), new.clone()], env, bypass, Some(new));
+        let id = self.add_tab(cwd, account, vec!["--resume".into(), new.clone()], env, bypass && kept, Some(new));
         if read_only {
             let _ = self.tab(&id, Tab::make_read_only);
         }
@@ -3767,8 +3768,9 @@ impl Machine {
         Ok(self.project_view(&path))
     }
 
-    /// The project's orchestrator tab: the one already open, else a new one, not yet started.
-    pub fn open_orchestrator(&self, path: &str) -> Result<TabId, String> {
+    /// The project's orchestrator tab: the one already open, in its own mode, else a new one, not
+    /// yet started, in Full access when `bypass`.
+    pub fn open_orchestrator(&self, path: &str, bypass: bool) -> Result<TabId, String> {
         if !Path::new(path).is_dir() {
             return Err(format!("{path} is not a folder on this machine"));
         }
@@ -3782,7 +3784,7 @@ impl Machine {
         if !account.provider.spec().harness {
             return Err(format!("account {} runs {}, which can't be a project's orchestrator", account.id, account.provider.spec().name));
         }
-        let id = self.add_tab(project.clone(), account, vec![], role_env(Role::Orchestrator, &project), true, None);
+        let id = self.add_tab(project.clone(), account, vec![], role_env(Role::Orchestrator, &project), bypass, None);
         self.emit_tabs();
         Ok(id)
     }
@@ -3997,7 +3999,7 @@ impl Machine {
         if let Some(earlier) = sent.find(request_id) {
             return if earlier.project == canonical(path) { Ok(earlier.handoff.clone()) } else { Err(format!("request_id {request_id} was already used for another message")) };
         }
-        let tab = self.open_orchestrator(path)?;
+        let tab = self.open_orchestrator(path, true)?;
         let project = canonical(path);
         let sender = if sender.trim().is_empty() { settings.name } else { global::Settings { name: sender.to_owned(), ..global::Settings::default() }.cleaned().name };
         let handoff = self.hand_to(&tab, &format!("[{sender}] {}", pinned_lines::guard(text)), request_id, busy.unwrap_or(settings.busy), &sent)?;
@@ -4925,6 +4927,15 @@ impl Machine {
         if matches!(call, Call::OpenGlobalOrchestrator) && !self.tab(caller, |t| global::is_global(&t.env)).unwrap_or(false) {
             return Err("open_global_orchestrator is for the global orchestrator's own session".into());
         }
+        // Full access is a Captain's or the global orchestrator's to hand on. A caller on another
+        // machine names no tab here: the hub sends the call of one that may hand it on bare.
+        let full = self.tab(caller, |t| t.child_access()).is_ok_and(|access| access == crate::delegate::Access::Full);
+        match call {
+            Call::OpenTab { bypass: true, .. } | Call::OpenScratch { bypass: true } if !full => return Err(format!("{} with bypass opens a session that skips its permission prompts, and only a Captain or the global orchestrator in Full access may open one", surface::cmd_of(&call))),
+            Call::OpenOrchestrator { path } => return json(self.open_orchestrator(&path, full)?),
+            Call::Fork { tab, through } => return json(self.fork(&tab, &through, full)?),
+            _ => {}
+        }
         let cmd = surface::cmd_of(&call);
         if matches!(call, Call::ActFor { .. }) || surface::of_cmd(surface::Side::Node, &cmd).is_some_and(|action| action.starts_work) {
             return Err(format!("{cmd} starts work, and nothing holds it to the limits yet"));
@@ -4963,7 +4974,9 @@ impl Machine {
     /// fewer than its workers-at-once. A Captain that runs takes the message with no new session.
     fn enqueue_for(&self, caller: &str, path: &str, text: &str, request_id: &str, busy: Option<BusyPolicy>) -> Result<Handoff, String> {
         let project = canonical(path);
-        let tab = self.open_orchestrator(path)?;
+        // A caller on another machine names no tab here, and gets no wider than auto.
+        let ceiling = self.tab(caller, |t| t.child_access()).unwrap_or(crate::delegate::Access::Auto);
+        let tab = self.open_orchestrator(path, ceiling == crate::delegate::Access::Full)?;
         if tab == caller {
             return Err("enqueue hands a message to a Captain; your own session is the one reading this".into());
         }
@@ -4971,8 +4984,6 @@ impl Machine {
             (t.live() || t.starting, t.bypass, t.model.clone(), t.account.clone(), t.cwd.clone(), t.claude_session.is_some(), t.ended_session.clone(), t.effort.clone())
         })?;
         if !running {
-            // A caller on another machine names no tab here, and gets no wider than auto.
-            let ceiling = self.tab(caller, |t| t.child_access()).unwrap_or(crate::delegate::Access::Auto);
             if bypass && ceiling != crate::delegate::Access::Full {
                 return Err(format!("{tab} is a Captain in Full access that is not running, and your session may not start a session in Full access: the user, a Captain or the global orchestrator in Full access starts it"));
             }
@@ -9660,7 +9671,7 @@ pub(crate) mod tests {
         let m = Machine::new(Launch { sock: sock.clone(), bins: BTreeMap::from([(Provider::Claude, thread_claude(&dir))]), ..launch() }, Some(dir.join("config")), None, |_| {});
         m.listen(|_| Err("not the machine's".into())).unwrap();
         let path = m.open_project(project).display().to_string();
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
         m.tab(&captain, |t| t.tally.costs.insert(1, 0.84)).unwrap();
         let start = |parent: Parent, title: &str, provider: Provider, model: &str| {
             m.delegates
@@ -11873,7 +11884,7 @@ pub(crate) mod tests {
         let path = dir.join("app").display().to_string();
         let allow = |max: taste::Effort| m.set_local_taste(&TasteScope::Captains, TastePatch { default_effort: Some(taste::Effort::Low), max_effort: Some(max), ..TastePatch::default() }).unwrap();
         allow(taste::Effort::Medium);
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
         m.tab(&captain, |t| t.bypass = false).unwrap();
         m.start_claude(&captain, 80, 24).unwrap();
         assert!(started(&pinned, &captain).windows(2).any(|flags| flags == ["--effort", "low"]));
@@ -11924,7 +11935,7 @@ pub(crate) mod tests {
         let path = dir.join("app").display().to_string();
         let allow = |tier: taste::Tier| m.set_local_taste(&TasteScope::Captains, TastePatch { tier: Some(tier), default_model: Some(named("gemini-3.8-flash")), ..TastePatch::default() }).unwrap();
         allow(taste::Tier::Mid);
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
         m.tab(&captain, |t| t.bypass = false).unwrap();
         m.start_claude(&captain, 80, 24).unwrap();
         assert!(started(&pinned, &captain).windows(2).any(|flags| flags == ["--model", "gemini-3.8-flash"]));
@@ -11958,7 +11969,7 @@ pub(crate) mod tests {
             let path = dir.join("app").display().to_string();
             let allow = |tier: taste::Tier| m.set_local_taste(&TasteScope::Captains, TastePatch { tier: Some(tier), default_model: Some(named("gemini-3.8-flash")), ..TastePatch::default() }).unwrap();
             allow(taste::Tier::Mid);
-            let captain = m.open_orchestrator(&path).unwrap();
+            let captain = m.open_orchestrator(&path, true).unwrap();
             m.tab(&captain, |t| t.bypass = false).unwrap();
             m.start_claude(&captain, 80, 24).unwrap();
             assert!(started(&pinned, &captain).windows(2).any(|flags| flags == ["--model", "gemini-3.8-flash"]));
@@ -12024,7 +12035,7 @@ pub(crate) mod tests {
             std::fs::create_dir_all(&project).unwrap();
             let claude = recording_claude(&dir);
             let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), claude_home: Some(home.clone()), ..launch() }, Some(config.clone()), None, |_| {});
-            let tab = m.open_orchestrator(&project.display().to_string()).unwrap();
+            let tab = m.open_orchestrator(&project.display().to_string(), true).unwrap();
             m.start_claude(&tab, 80, 24).unwrap();
             started(&claude, &tab);
             keep_transcript(&home, "s1");
@@ -12203,7 +12214,7 @@ pub(crate) mod tests {
     #[cfg(unix)]
     fn a_cancelled_antigravity_workers_thread_goes_on_with_its_conversation() {
         let (m, dir, pinned) = antigravity_machine("antigravity-cancel-resume");
-        let captain = m.open_orchestrator(&dir.join("app").display().to_string()).unwrap();
+        let captain = m.open_orchestrator(&dir.join("app").display().to_string(), true).unwrap();
         let target = json!({ "providerInstanceId": "google", "model": "gemini-3.8-flash" });
         let worker = delegate_task(&m, &captain, json!({ "title": "Fix the form", "task": "Fix the form.", "mode": "async", "runtimeMode": "auto", "target": target }));
         let (task, tab) = (worker["taskId"].as_str().unwrap().to_owned(), worker["tabId"].as_str().unwrap().to_owned());
@@ -13485,7 +13496,7 @@ pub(crate) mod tests {
     fn an_antigravity_session_its_sign_in_and_its_workers_run_through_pinned() {
         let (m, dir, pinned) = antigravity_machine("antigravity-sessions");
         let (home, agy, app) = (dir.join("config/accounts/google").display().to_string(), dir.join("agy").display().to_string(), dir.join("app").display().to_string());
-        let captain = m.open_orchestrator(&app).unwrap();
+        let captain = m.open_orchestrator(&app, true).unwrap();
         m.start_claude(&captain, 80, 24).unwrap();
         let args = started(&pinned, &captain);
         assert_eq!(args[..7], [home.as_str(), "antigravity", agy.as_str(), "--settings", hooks::CAPTAIN_SETTINGS, "--plugin-dir", "p"]);
@@ -13575,7 +13586,7 @@ pub(crate) mod tests {
         assert_eq!(run("google", &["--resume", "s1"]), Err("No conversation found".into()));
         assert!(m.tabs().is_empty(), "a refused run left a tab");
 
-        let captain = m.open_orchestrator(&app).unwrap();
+        let captain = m.open_orchestrator(&app, true).unwrap();
         let request = crate::delegate::parse_request(&work_on("google", Some("opus"))).unwrap();
         assert_eq!(m.start_delegate(Some(captain), None, None, request), Err(not_offered.into()));
 
@@ -13595,7 +13606,7 @@ pub(crate) mod tests {
     fn an_antigravity_conversation_goes_on_with_the_model_and_effort_it_keeps_until_another_is_picked() {
         let (m, dir, pinned) = antigravity_machine("antigravity-resume");
         std::fs::write(dir.join("config/usage-model-rates.json"), r#"{"gemini-3.8-flash": {"input_cost_per_token": 3e-7, "output_cost_per_token": 2.5e-6}}"#).unwrap();
-        let captain = m.open_orchestrator(&dir.join("app").display().to_string()).unwrap();
+        let captain = m.open_orchestrator(&dir.join("app").display().to_string(), true).unwrap();
         let target = json!({ "providerInstanceId": "google", "model": "gemini-3.8-flash", "options": { "effort": "low" } });
         let worker = delegate_task(&m, &captain, json!({ "title": "Fix the form", "task": "Fix the form.", "mode": "async", "runtimeMode": "auto", "target": target }));
         let tab = worker["tabId"].as_str().unwrap().to_owned();
@@ -15580,7 +15591,7 @@ while True:
     /// to `file`, and which has finished a turn: idle.
     #[cfg(unix)]
     fn idle_captain(m: &Machine, path: &str, file: &Path) -> TabId {
-        let tab = m.open_orchestrator(path).unwrap();
+        let tab = m.open_orchestrator(path, true).unwrap();
         let (seen, sink) = viewer();
         m.spawn(&tab, sh(&format!("stty raw -echo; echo ready; exec cat > '{}'", file.display())), pty::size(80, 24)).unwrap();
         m.attach(&tab, "test".into(), sink).unwrap();
@@ -16144,7 +16155,7 @@ while True:
         let api = dir.join("api");
         std::fs::create_dir_all(&api).unwrap();
         let api_path = api.display().to_string();
-        let fresh = m.open_orchestrator(&api_path).unwrap();
+        let fresh = m.open_orchestrator(&api_path, true).unwrap();
         m.start_claude(&fresh, 80, 24).unwrap();
         started(&claude, &fresh);
         assert_eq!(enqueue(&m, &api_path, "- Fix the README.", "r-3"), Ok(json!({ "outcome": "iniciado", "tab": fresh })));
@@ -16182,7 +16193,7 @@ while True:
         let claude = recording_claude(&dir);
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), claude_home: Some(home.clone()), ..launch() }, Some(config), None, |_| {});
         let path = project.display().to_string();
-        let tab = m.open_orchestrator(&path).unwrap();
+        let tab = m.open_orchestrator(&path, true).unwrap();
         m.start_claude(&tab, 80, 24).unwrap();
         started(&claude, &tab);
         keep_transcript(&home, "s1");
@@ -17686,7 +17697,7 @@ Have another model review a risky change before it goes ahead.";
         m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
         m.set_local_taste(&TasteScope::Captains, limits).unwrap();
         let path = m.open_project(project).display().to_string();
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
         (m, dir, captain)
     }
 
@@ -19994,7 +20005,7 @@ Have another model review a risky change before it goes ahead.";
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(config.clone()), None, |_| {});
         m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
         let path = m.open_project(project.clone()).display().to_string();
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
 
         let reply = delegate_task(&m, &captain, json!({
             "task": "Add a --json flag to the CLI.",
@@ -20088,7 +20099,7 @@ Have another model review a risky change before it goes ahead.";
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), ..launch() }, Some(config.clone()), None, |_| {});
         m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
         let path = m.open_project(project).display().to_string();
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
         let mut call = json!({ "task": "Compare the screens with the boards.", "title": "Board check" });
         call.as_object_mut().unwrap().extend(asked.as_object().unwrap().clone());
         let reply = delegate_task(&m, &captain, call);
@@ -20113,7 +20124,7 @@ Have another model review a risky change before it goes ahead.";
 
         let path = dir.join("app").display().to_string();
         m.tab(&captain, |t| t.bypass = false).unwrap();
-        assert_eq!(m.open_orchestrator(&path), Ok(captain.clone()));
+        assert_eq!(m.open_orchestrator(&path, true), Ok(captain.clone()));
         assert!(!m.tab(&captain, |t| t.bypass).unwrap(), "an open Captain keeps the mode it has");
         let _ = std::fs::remove_dir_all(dir);
 
@@ -20250,7 +20261,7 @@ Have another model review a risky change before it goes ahead.";
     #[cfg(unix)]
     fn a_forked_read_only_worker_stays_read_only() {
         let (m, dir, child, claude) = read_only_thread_child("fork-read-only", json!({ "providerInstanceId": "work" }), "dontAsk");
-        let forked = m.fork(&child, "a1").unwrap();
+        let forked = m.fork(&child, "a1", true).unwrap();
         assert_eq!(m.tab(&forked, |t| (t.bypass, t.read_only, t.child_access())).unwrap(), (false, true, crate::delegate::Access::ReadOnly));
         let session = session_of(&m, &forked);
         m.start_claude(&forked, 80, 24).unwrap();
@@ -20418,7 +20429,7 @@ Have another model review a risky change before it goes ahead.";
         git(&project, &["remote", "add", "origin", "git@github.com:Acme/Site.git"]);
         let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
         let path = m.open_project(project.clone()).display().to_string();
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
         let global = m.open_global_orchestrator().unwrap();
         let plain = m.add_tab(project.clone(), Account::builtin(Provider::Claude), vec![], vec![], false, None);
         let of = |tab: &str| {
@@ -21254,7 +21265,7 @@ Have another model review a risky change before it goes ahead.";
         let claude = thread_claude(&dir);
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
         let path = m.open_project(project.clone()).display().to_string();
-        let orchestrator = m.open_orchestrator(&path).unwrap();
+        let orchestrator = m.open_orchestrator(&path, true).unwrap();
         let plain = m.open_tab(Some(path.clone()), false).unwrap();
         let child = |from: &str, args: Value| delegate_task(&m, from, args)["tabId"].as_str().unwrap().to_owned();
 
@@ -22602,7 +22613,7 @@ Have another model review a risky change before it goes ahead.";
         let rung = |provider: &str, model: &str| taste::ModelRef { provider: Some(provider.into()), model: model.into() };
         m.set_local_taste(&TasteScope::Captains, TastePatch { ladder: Some(vec![rung("work", "claude-sonnet-5-5"), rung("side", "gpt-6-luna")]), ..TastePatch::default() }).unwrap();
         let path = m.open_project(dir.join("app")).display().to_string();
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
         m.delegates.limits().mark("work", GO_429, None);
         let moved = delegate_task(&m, &captain, work_on("work", Some("claude-sonnet-5-5")));
         assert_eq!((moved["providerInstanceId"].as_str(), moved["model"].as_str()), (Some("side"), Some("gpt-6-luna")), "{moved}");
@@ -23497,7 +23508,7 @@ Have another model review a risky change before it goes ahead.";
         let m = Machine::new(Launch { sock: sock.clone(), bins: BTreeMap::from([(Provider::Claude, thread_claude(dir))]), claude_home: Some(dir.join(".claude")), ..launch() }, Some(dir.join("config")), None, |_| {});
         m.listen(|_| Err("not the machine's".into())).unwrap();
         let path = m.open_project(project.clone()).display().to_string();
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
         let thread = m.open_tab(Some(path), false).unwrap();
         m.tab(&captain, |t| t.claude_session = Some("cap-1".into())).unwrap();
         m.tab(&thread, |t| t.claude_session = Some("plain-1".into())).unwrap();

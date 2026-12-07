@@ -167,7 +167,7 @@ mod tests {
             .map(|project| {
                 std::fs::create_dir_all(dir.join(project)).unwrap();
                 let path = m.open_project(dir.join(project)).display().to_string();
-                m.open_orchestrator(&path).unwrap()
+                m.open_orchestrator(&path, true).unwrap()
             })
             .collect();
         (m, dir, captains)

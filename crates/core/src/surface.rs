@@ -130,7 +130,7 @@ const SYNC: &str = "machines keep their projects in step with the hub by themsel
 pub const ACTIONS: &[Action] = &[
     // Sessions on a machine.
     n("tabs", Read, "Every session on the machine as JSON: id, folder, agent account, title, status, role, Claude session id and who started it.").wired(),
-    n("open_tab", Write, "Opens a new session tab in the folder path (null: the machine's default folder), not started, and answers its id. Start it with start_claude. bypass runs it with permissions skipped.").wired(),
+    n("open_tab", Write, "Opens a new session tab in the folder path (null: the machine's default folder), not started, and answers its id. Start it with start_claude. bypass runs it with permissions skipped, which only a Captain or the global orchestrator in Full access may ask for.").wired(),
     n("open_scratch", Write, "Opens a new session tab in the folder for threads without a project, not started, and answers its id.").wired(),
     n("auto_resume", Excluded, "a thread's own switch for continuing after a usage limit, which the user sets"),
     n("start_claude", Write, "Starts the session in tab and answers its folder. It becomes your worker: it counts against its project's workers-at-once limit, is held to the time limit and budget, its first finished turn ends it as a task, and you get its notice. cols and rows size its terminal; 120 and 32 suit.").wired().starts_work().quiet(),
@@ -166,7 +166,7 @@ pub const ACTIONS: &[Action] = &[
     n("set_account_key", Confirm, "Replaces an agent account's API key. The user enters it in the app.").wired().asks(&["key"]),
     n("remove_account", Confirm, "Removes an agent account from the machine; its projects fall back to the default account.").wired(),
     n("set_project_account", Write, "Runs the project at path under another agent account, or the default one with null.").wired(),
-    n("open_orchestrator", Write, "Opens the Captain tab of the project at path, not started, and answers its id.").wired(),
+    n("open_orchestrator", Write, "Opens the Captain tab of the project at path, not started, and answers its id. A new one opens in Full access only for a Captain or the global orchestrator in Full access.").wired(),
     n("enqueue", Write, "Hands text to the Captain of the project at path: typed when it is idle, its first prompt when stopped, else queued. It is signed with your own role. Starting a stopped Captain is held to the project's tier, effort and workers-at-once limits.").wired().starts_work(),
     n("orchestrator_report", Excluded, "a Captain's report to the global orchestrator: a Captain calls tell_orchestrator"),
     n("open_global_orchestrator", Write, "Opens this machine's global orchestrator tab, not started, and answers its id. Only the global orchestrator's own session may call it.").wired(),
@@ -250,7 +250,7 @@ pub const ACTIONS: &[Action] = &[
     n("device", Write, "Runs op against the machine's simulators and emulators.").wired().quiet(),
     n("subagent", Read, "The conversation of the subagent a session's Agent tool call tool started.").wired(),
     n("rewind", Write, "Restarts a session on a copy of its conversation that stops before the prompt before, optionally putting its files back as they were.").wired(),
-    n("fork", Write, "Opens a new tab, not started, that resumes a copy of a session's conversation through the message through.").wired(),
+    n("fork", Write, "Opens a new tab, not started, that resumes a copy of a session's conversation through the message through. The copy keeps Full access only for a Captain or the global orchestrator in Full access.").wired(),
     n("save_file", Excluded, FILES),
     n("open_task", Write, "Opens a tab, not started, that resumes a delegated task's conversation."),
     n("cancel_task", Write, "Stops a delegated task that the session in tab owns."),

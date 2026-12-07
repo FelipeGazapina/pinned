@@ -7261,8 +7261,8 @@ fn an_agents_workflow_step_whose_permission_the_runner_would_read_as_bypass_is_r
     assert!(error.starts_with("\"Fix\"") && error.contains("permission"), "the owner's own save names the step and the field: {error}");
     assert_eq!(count(&mut ana.client), 0);
 
-    // A session that skips its own prompts passes the agent check, and the save itself refuses the step.
-    let wide = ana.node.machine.open_tab(Some(folder.clone()), true).unwrap();
+    // A Captain that skips its own prompts passes the agent check, and the save itself refuses the step.
+    let wide = ana.node.machine.open_orchestrator(&folder, true).unwrap();
     ana.client.wait("the bypass tab at the hub", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == wide.as_str() && t["bypass"] == true));
     let failed = act(&ana.dir, &wide, "save_connector", workflow(" bypassPermissions ")).unwrap_err();
     assert!(failed.starts_with("\"Fix\"") && failed.contains("permission"), "{failed}");
@@ -7275,6 +7275,57 @@ fn an_agents_workflow_step_whose_permission_the_runner_would_read_as_bypass_is_r
         [(wide.as_str(), "save_connector", "failed", failed.as_str()), (ana.tab.as_str(), "save_connector", "refused", refused.as_str()), (ana.tab.as_str(), "save_connector", "refused", refused.as_str())],
         "both refusals of the session that asks for prompts, and the failed save of the one that skips them, are on the trail"
     );
+}
+
+/// A workflow whose session skips its permission prompts hands on Full access, which is a Captain's
+/// or the global orchestrator's: a worker in Full access neither saves one nor turns a stored one on.
+#[test]
+fn a_worker_in_full_access_saves_no_workflow_whose_session_skips_its_prompts() {
+    let hub = TestHub::start("worker_bypass");
+    let url = hub.url.clone();
+    let (token, _, mut app) = signed_in(&url, "ana@acme.dev");
+    let tab = |id: &str, role: &str| json!({ "id": id, "cwd": "/a/site", "bypass": true, "running": true, "opened": 1, "role": role });
+    let (_, machine_token) = account::register_machine(&url, &token, "ana-mac", "linux").unwrap();
+    let raw = RawMachine::start_with(&url, &machine_token, vec![json!({ "kind": "tabs", "tabs": [tab("tab-w", "worker"), tab("tab-c", "orchestrator")] })], |_| RawReply::Ok(Value::Null));
+    app.wait("the machine's tabs", |f| f["type"] == "event" && f["event"]["kind"] == "tabs");
+    let workflow = |id: Option<&str>, label: &str, graph: bool| {
+        let mut connector = json!({
+            "name": label, "enabled": true, "trigger": { "kind": "linear-label", "label": label },
+            "folder": "/a/site", "model": "claude-sonnet-5-5", "effort": "medium", "permissionMode": "acceptEdits", "worktree": false, "instructions": "Fix it.",
+        });
+        if graph {
+            connector["graph"] = json!({
+                "nodes": [
+                    { "id": "t", "name": "Trigger", "position": [0, 0], "type": "trigger", "watch": { "kind": "linear-label", "label": label } },
+                    { "id": "s", "name": "Fix", "position": [1, 0], "type": "session", "permission": "bypassPermissions" },
+                ],
+                "edges": [{ "from": "t", "port": "out", "to": "s" }],
+            });
+        }
+        if let Some(id) = id {
+            connector["id"] = json!(id);
+        }
+        json!({ "connector": connector })
+    };
+    let save = |agent: &str, args: Value| raw.ask(json!({ "cmd": "act", "act": { "tab": agent, "action": "save_connector", "args": args } }));
+    let mut own = workflow(None, "stored", false);
+    own["connector"]["enabled"] = json!(false);
+    own["connector"]["graph"] = workflow(None, "stored", true)["connector"]["graph"].clone();
+    own["cmd"] = json!("save_connector");
+    let stored = app.hub(own).unwrap()["id"].as_str().unwrap().to_owned();
+    let labels = |app: &mut Client| {
+        let settings = app.hub(json!({ "cmd": "get_settings" })).unwrap();
+        let mut labels: Vec<String> = settings["connectors"].as_array().unwrap().iter().map(|c| format!("{}:{}", c["enabled"], c["trigger"]["label"].as_str().unwrap())).collect();
+        labels.sort();
+        labels
+    };
+
+    assert_eq!(save("tab-w", workflow(None, "worker", true)), Err("save_connector would run a session that skips its permission prompts, and your own session asks for them".into()));
+    assert_eq!(save("tab-w", workflow(Some(&stored), "worker", false)), Err("save_connector would keep this workflow's session that skips its permission prompts, and your own session asks for them".into()));
+    assert_eq!(labels(&mut app), ["false:stored"], "the worker saved nothing");
+
+    assert_eq!(save("tab-c", workflow(None, "captain", true)).unwrap()["outcome"], "done", "a Captain in Full access saves one");
+    assert_eq!(labels(&mut app), ["false:stored", "true:captain"]);
 }
 
 #[test]
@@ -7376,7 +7427,7 @@ fn an_agents_save_that_calls_a_stored_workflow_whose_session_skips_prompts_is_re
         names
     };
     let before = names(&mut owner.client);
-    let wide = owner.node.machine.open_tab(Some(folder.clone()), true).unwrap();
+    let wide = owner.node.machine.open_orchestrator(&folder, true).unwrap();
     owner.client.wait("the bypass tab at the hub", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == wide.as_str() && t["bypass"] == true));
 
     let refused = "save_connector would call a workflow whose session skips its permission prompts, or one pinned cannot read, and your own session asks for them";
@@ -7498,7 +7549,7 @@ fn a_session_that_skips_prompts_in_plan_mode_is_refused_a_workflow_that_skips_th
         labels
     };
 
-    let wide = owner.node.machine.open_tab(Some(folder.clone()), true).unwrap();
+    let wide = owner.node.machine.open_orchestrator(&folder, true).unwrap();
     owner.client.wait("the bypass tab at the hub", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == wide.as_str() && t["bypass"] == true));
     report_mode(&owner.dir, &wide, "plan");
     owner.client.wait("plan mode at the hub", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == wide.as_str() && t["read_only"] == true));
@@ -7844,7 +7895,9 @@ fn an_agent_acts_as_its_own_account_audited_and_a_confirm_runs_once_its_owner_ap
     assert_eq!(keyed(&global, "machines"), "done", "another session's request_id is its own");
     assert_eq!(keyed(&ana.tab, "confirmations"), "done", "and so is another action's");
 
-    assert_eq!(act(&ana.dir, &ana.tab, "open_tab", json!({ "path": docs, "bypass": true })).unwrap()["outcome"], "done");
+    let refused = "open_tab with bypass opens a session that skips its permission prompts, and only a Captain or the global orchestrator in Full access may open one";
+    assert_eq!(act(&ana.dir, &ana.tab, "open_tab", json!({ "path": docs, "bypass": true })), Err(refused.into()), "a session in auto");
+    assert_eq!(act(&ana.dir, &global, "open_tab", json!({ "path": docs, "bypass": true })).unwrap()["outcome"], "done");
     let latest = &ana.client.hub(json!({ "cmd": "agent_audit", "limit": 1 })).unwrap()[0];
     assert_eq!((&latest["action"], &latest["detail"]), (&json!("open_tab"), &json!(format!("loosened permissions: the new tab in {docs} skips its permission prompts"))));
     assert_eq!(act(&ana.dir, &ana.tab, "session_marks", json!({})).unwrap(), json!({ "outcome": "done", "result": [] }), "a hub read runs as the app's call");
@@ -8281,6 +8334,67 @@ fn an_agents_enqueue_to_another_machine_never_carries_a_sender_it_chose() {
     }
 }
 
+/// Full access is a Captain's or the global orchestrator's to hand on, through `act` as through
+/// `delegate_task`: a session in auto opens no tab in Full access, on its own machine or another
+/// machine of its account, while a Captain in Full access still opens one on either.
+#[test]
+fn a_session_in_auto_opens_no_tab_in_full_access_through_act_on_any_machine_of_its_account() {
+    let hub = TestHub::start("act_bypass");
+    let url = hub.url.clone();
+    let (token, _) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
+    let mut a = agent_of(&url, &token, "ana@acme.dev", "act-bypass-a");
+    let b_dir = node_dir("surface-act-bypass-b");
+    let (b_machine, b_token) = account::register_machine(&url, &token, "act-bypass-b", "linux").unwrap();
+    let creds = Credentials { hub: url.clone(), email: "ana@acme.dev".into(), user_token: token.clone(), machine_id: b_machine.id.clone(), machine_token: b_token };
+    creds.save(&b_dir).unwrap();
+    let b = Node::start(&b_dir, creds);
+    b.machine.listen(|_| Err("unexpected".into())).unwrap();
+    for project in ["site", "docs"] {
+        std::fs::create_dir_all(b_dir.join(project)).unwrap();
+    }
+    a.client.wait_machines(&[("act-bypass-a", true), ("act-bypass-b", true)]);
+    let folder = |dir: &Path, project: &str| dir.join(project).canonicalize().unwrap().display().to_string();
+    // A Captain the user opened in Full access, whose conversation has a message to fork through.
+    let captain_of = |dir: &Path, machine: &str, client: &mut Client| {
+        let captain = client.call(machine, json!({ "cmd": "open_orchestrator", "path": folder(dir, "docs") })).unwrap().as_str().unwrap().to_owned();
+        let transcripts = dir.join(".claude/projects/docs");
+        std::fs::create_dir_all(&transcripts).unwrap();
+        std::fs::write(transcripts.join(format!("s-{captain}.jsonl")), assistant_line("a1")).unwrap();
+        hook(dir, json!({ "kind": "agent", "status": "done", "tab": captain, "session": format!("s-{captain}") }));
+        client.wait("the Captain at the hub", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == captain.as_str() && t["bypass"] == true));
+        captain
+    };
+    let a_captain = captain_of(&a.dir, &a.machine, &mut a.client);
+    let b_captain = captain_of(&b_dir, &b_machine.id, &mut a.client);
+    let bypass_of = |node: &Node, answer: Result<Value, String>| node.machine.view(ran(answer).as_str().unwrap()).unwrap().bypass;
+    let on = |machine: Option<&str>, tab: &str, action: &str, args: Value| match machine {
+        Some(machine) => act_on(&a.dir, tab, machine, action, args),
+        None => act(&a.dir, tab, action, args),
+    };
+
+    for (machine, node, dir, captain) in [(None, &a.node, &a.dir, &a_captain), (Some("act-bypass-b"), &b, &b_dir, &b_captain)] {
+        let tabs = node.machine.tabs().len();
+        for (action, args) in [("open_tab", json!({ "path": folder(dir, "site"), "bypass": true })), ("open_scratch", json!({ "bypass": true }))] {
+            let refused = format!("{action} with bypass opens a session that skips its permission prompts, and only a Captain or the global orchestrator in Full access may open one");
+            assert_eq!(on(machine, &a.tab, action, args), Err(refused), "{action} on {machine:?}");
+        }
+        assert_eq!(node.machine.tabs().len(), tabs, "a refused open leaves no tab on {machine:?}");
+        assert!(!bypass_of(node, on(machine, &a.tab, "open_tab", json!({ "path": folder(dir, "site"), "bypass": false }))), "{machine:?}");
+        assert!(!bypass_of(node, on(machine, &a.tab, "open_orchestrator", json!({ "path": folder(dir, "site") }))), "a new Captain opens in auto on {machine:?}");
+        assert!(bypass_of(node, on(machine, &a.tab, "open_orchestrator", json!({ "path": folder(dir, "docs") }))), "an open Captain keeps its own mode on {machine:?}");
+        assert!(!bypass_of(node, on(machine, &a.tab, "fork", json!({ "tab": captain, "through": "a1" }))), "a Captain's copy opens in auto on {machine:?}");
+
+        assert!(bypass_of(node, on(machine, &a_captain, "open_tab", json!({ "path": folder(dir, "site"), "bypass": true }))), "a Captain in Full access hands it on, on {machine:?}");
+        assert!(bypass_of(node, on(machine, &a_captain, "fork", json!({ "tab": captain, "through": "a1" }))), "{machine:?}");
+    }
+
+    // An enqueue that opens the project's Captain opens it in auto too.
+    std::fs::create_dir_all(a.dir.join("shop")).unwrap();
+    let _ = act(&a.dir, &a.tab, "enqueue", json!({ "path": folder(&a.dir, "shop"), "text": "Ship it.", "request_id": "r-1" }));
+    let shop = a.node.machine.tabs().into_iter().find(|t| t.role == Some(Role::Orchestrator) && t.cwd == folder(&a.dir, "shop")).unwrap();
+    assert!(!shop.bypass, "{shop:?}");
+}
+
 /// What `act` ran and answered, which must have run.
 fn ran(answer: Result<Value, String>) -> Value {
     let answer = answer.unwrap();
@@ -8464,7 +8578,7 @@ fn an_agent_manages_its_accounts_workflows_projects_sessions_settings_and_usage_
     let scratch = ran(act(&ana.dir, &ana.tab, "open_scratch", json!({ "bypass": false })));
     assert!(scratch.as_str().is_some_and(|tab| ana.node.machine.view(tab).is_ok()));
     let captain = ran(act(&ana.dir, &ana.tab, "open_orchestrator", json!({ "path": docs })));
-    assert!(ana.node.machine.view(captain.as_str().unwrap()).is_ok_and(|view| !view.running));
+    assert!(ana.node.machine.view(captain.as_str().unwrap()).is_ok_and(|view| !view.running && !view.bypass), "a session in auto opens the Captain in auto");
     assert_eq!(act(&ana.dir, &ana.tab, "prompt", json!({ "tab": ana.tab, "text": "hi" })), Err("prompt types into another session; your own session is the one reading this".into()));
     assert_eq!(act(&ana.dir, &ana.tab, "prompt", json!({ "tab": captain, "text": "hi" })), Err(format!("{} is a Captain: enqueue hands it a message when it is idle", captain.as_str().unwrap())));
     assert_eq!(act(&ana.dir, &ana.tab, "open_global_orchestrator", json!({})), Err("open_global_orchestrator is for the global orchestrator's own session".into()));
