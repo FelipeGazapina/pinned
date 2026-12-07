@@ -168,7 +168,8 @@ pub fn signed_out(connectors: &Connectors, message: Message) -> SignedOut {
         | Message::TaskCancel { .. }
         | Message::Capabilities { .. }
         | Message::TaskReview { .. }
-        | Message::DelegationStats { .. } => SignedOut::Done(Err(
+        | Message::DelegationStats { .. }
+        | Message::Escalate { .. } => SignedOut::Done(Err(
             "only a workflow session's callbacks go to the hub".into(),
         )),
     }

@@ -138,6 +138,8 @@ struct Hashed {
     size: u64,
     modified: u64,
     sha: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    oversized: bool,
 }
 
 fn read(file: &Path) -> Result<State, String> {
@@ -174,6 +176,9 @@ impl State {
                 state.dirty = true;
             }
         }
+        let hashes_before = state.hashes.len();
+        state.hashes.retain(|path, _| !path.components().any(|c| matches!(c, Component::Normal(part) if part.to_str().is_some_and(local_runtime))));
+        state.dirty |= state.hashes.len() != hashes_before;
         state.loaded_from = Some(file.to_owned());
         state.dirty |= !file.exists();
         Ok(state)
@@ -228,10 +233,25 @@ impl State {
         if let Some(h) = self.hashes.get(file).filter(|h| h.size == meta.len() && h.modified == modified) {
             return Some((h.sha.clone(), modified));
         }
-        let sha = sha(&std::fs::read(file).ok()?);
-        self.hashes.insert(file.to_owned(), Hashed { size: meta.len(), modified, sha: sha.clone() });
+        let sha = sha_file(file).ok()?;
+        self.hashes.insert(file.to_owned(), Hashed { size: meta.len(), modified, sha: sha.clone(), oversized: false });
         self.dirty = true;
         Some((sha, modified))
+    }
+
+    fn is_oversized(&self, file: &Path) -> bool {
+        let Ok(meta) = std::fs::metadata(file) else { return false };
+        let Ok(modified) = meta.modified().map(millis) else { return false };
+        self.hashes.get(file).is_some_and(|h| h.oversized && h.size == meta.len() && h.modified == modified)
+    }
+
+    fn mark_oversized(&mut self, file: &Path) {
+        if let Some(h) = self.hashes.get_mut(file) {
+            if !h.oversized {
+                h.oversized = true;
+                self.dirty = true;
+            }
+        }
     }
 }
 
@@ -239,6 +259,7 @@ impl State {
 thread_local! {
     static CRASH_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static SAVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PACK_FILE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn write_state(out: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
@@ -309,6 +330,7 @@ fn sync_checkout(hub: &impl Hub, state: &mut State, checkout: &Checkout, now: Sy
     }
     let agreed_key = format!("{key} {}", checkout.path.display());
     let mut agreed = state.agreed.get(&agreed_key).cloned().unwrap_or_default();
+    agreed.retain(|path, _| path.strip_prefix("skills/").is_none_or(syncable_project_skill));
     if let Some(home) = &checkout.claude_home {
         let before = state.claude_homes.insert(agreed_key.clone(), home.clone());
         state.dirty |= before.as_ref() != Some(home);
@@ -447,11 +469,13 @@ fn exchange(
                         continue;
                     }
                     let Some((sha, modified)) = state.hash(&target) else { continue };
-                    let bytes = std::fs::read(&target).map_err(|e| e.to_string())?;
-                    let data = pack(&bytes);
-                    if data.len() as u64 > FILE_LIMIT {
+                    if state.is_oversized(&target) {
                         continue;
                     }
+                    let Some(data) = pack_file(&target, FILE_LIMIT)? else {
+                        state.mark_oversized(&target);
+                        continue;
+                    };
                     let mode = if key == PLUGINS_KEY {
                         heal_owner_execute(&target)?;
                         executable(&target)?
@@ -666,7 +690,7 @@ impl Roots {
             walk(&claude.join("memory"), "claude/memory", &mut files);
         }
         if let Some(skills) = &self.skills {
-            walk(skills, "skills", &mut files);
+            walk_project_skills(skills, "skills", true, &mut files);
         }
         if let Some(history) = self.history.as_ref().filter(|h| h.is_file()) {
             files.push((HISTORY.into(), history.clone()));
@@ -682,6 +706,9 @@ impl Roots {
         let (root, rest, claude) = if let Some(rest) = path.strip_prefix("claude/") {
             (self.claude.as_ref()?, rest, true)
         } else if let Some(rest) = path.strip_prefix("skills/") {
+            if !syncable_project_skill(rest) {
+                return None;
+            }
             (self.skills.as_ref()?, rest, false)
         } else {
             return None;
@@ -776,6 +803,7 @@ fn sync_plugin_share(hub: &impl Hub, state: &mut State, share: &PluginShare, now
     }
     let agreed_key = format!("{PLUGINS_KEY} {}", share.claude_home.display());
     let mut agreed = state.agreed.get(&agreed_key).cloned().unwrap_or_default();
+    agreed.retain(|path, _| syncable_plugin_path(path));
     let keep = conflicting_user_skills(&local, &agreed, &hub.list(PLUGINS_KEY)?);
     let synced = exchange(hub, state, PLUGINS_KEY, &agreed_key, &mut agreed, &local, &|path| if keep.contains(path) { None } else { plugin_local(share, path) }, now, false, shrinking)?;
     state.keep_agreed(agreed_key, agreed);
@@ -829,6 +857,7 @@ fn conflicting_user_skills(local: &BTreeMap<String, (String, u64)>, agreed: &BTr
 
 const DENY_FILE: &[&str] = &["settings.json", "settings.local.json", ".claude.json", "installed_plugins.json", ".env", "credentials.json", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
 const SKIP_DIR: &[&str] = &["node_modules", ".git", "secrets", ".secrets", "target", "dist", "build", "vendor"];
+const LOCAL_RUNTIME: &[&str] = &[".in_use", ".orphaned_at", ".trash", ".ds_store"];
 
 pub(crate) fn blocked(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
@@ -838,6 +867,34 @@ pub(crate) fn blocked(name: &str) -> bool {
         || name.ends_with(".pem")
         || name.ends_with(".key")
         || name.starts_with(crate::fsx::TEMP_PREFIX)
+}
+
+pub(crate) fn local_runtime(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    LOCAL_RUNTIME.iter().any(|item| *item == name)
+}
+
+fn syncable_plugin_path(path: &str) -> bool {
+    if !plugin_path(path) {
+        return false;
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.iter().any(|part| local_runtime(part)) {
+        return false;
+    }
+    match parts.as_slice() {
+        ["user-skills", first, ..] => !first.starts_with('.'),
+        _ => true,
+    }
+}
+
+fn syncable_project_skill(rest: &str) -> bool {
+    let mut parts = rest.split('/');
+    let Some(first) = parts.next() else { return false };
+    if first.is_empty() || first.starts_with('.') || blocked(first) || local_runtime(first) {
+        return false;
+    }
+    parts.all(|part| !part.is_empty() && !blocked(part) && !local_runtime(part))
 }
 
 fn is_symlink(path: &Path) -> bool {
@@ -918,7 +975,7 @@ fn copy_tree(src: &Path, dest: &Path, id: &str, rel: &Path) -> Result<(), String
     let Ok(entries) = std::fs::read_dir(src) else { return Ok(()) };
     for entry in entries.flatten() {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
-        if blocked(&name) {
+        if blocked(&name) || local_runtime(&name) {
             continue;
         }
         let rel = rel.join(&name);
@@ -931,7 +988,7 @@ fn copy_tree(src: &Path, dest: &Path, id: &str, rel: &Path) -> Result<(), String
             copy_tree(&src_path, dest, id, &rel)?;
         } else if meta.is_file() {
             let Some(hub_path) = hub_join(&format!("plugins/{id}"), &rel) else { continue };
-            if accepts(PLUGINS_KEY, &hub_path) {
+            if syncable_plugin_path(&hub_path) {
                 heal_owner_execute(&src_path)?;
                 let Ok(meta) = std::fs::symlink_metadata(&src_path) else { continue };
                 copy_newer(&src_path, &dest.join(&rel), &meta)?;
@@ -1027,10 +1084,10 @@ fn walk_shared(dir: &Path, prefix: &str, skills: bool, files: &mut Vec<(String, 
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for entry in entries.flatten() {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
-            if blocked(&name) {
+            if blocked(&name) || local_runtime(&name) {
                 continue;
             }
-            if skills && rel.as_os_str().is_empty() && name.eq_ignore_ascii_case("synced") {
+            if skills && rel.as_os_str().is_empty() && (name.eq_ignore_ascii_case("synced") || name.starts_with('.')) {
                 continue;
             }
             let rel = rel.join(&name);
@@ -1042,7 +1099,7 @@ fn walk_shared(dir: &Path, prefix: &str, skills: bool, files: &mut Vec<(String, 
             }
             if meta.is_dir() {
                 rec(&path, prefix, &rel, skills, files);
-            } else if meta.is_file() && accepts(PLUGINS_KEY, &hub_path) {
+            } else if meta.is_file() && syncable_plugin_path(&hub_path) {
                 files.push((hub_path, path));
             }
         }
@@ -1062,7 +1119,7 @@ fn hub_join(prefix: &str, rel: &Path) -> Option<String> {
 }
 
 fn plugin_local(share: &PluginShare, path: &str) -> Option<PathBuf> {
-    if !accepts(PLUGINS_KEY, path) {
+    if !syncable_plugin_path(path) {
         return None;
     }
     if let Some(rest) = path.strip_prefix("plugins/") {
@@ -1110,6 +1167,21 @@ fn walk(dir: &Path, prefix: &str, files: &mut Vec<(String, PathBuf)>) {
         let path = entry.path();
         if path.is_dir() {
             walk(&path, &format!("{prefix}/{name}"), files);
+        } else if path.is_file() {
+            files.push((format!("{prefix}/{name}"), path));
+        }
+    }
+}
+
+fn walk_project_skills(dir: &Path, prefix: &str, top: bool, files: &mut Vec<(String, PathBuf)>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(crate::fsx::TEMP_PREFIX) || blocked(&name) || local_runtime(&name) || (top && name.starts_with('.')) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            walk_project_skills(&path, &format!("{prefix}/{name}"), false, files);
         } else if path.is_file() {
             files.push((format!("{prefix}/{name}"), path));
         }
@@ -1209,8 +1281,70 @@ fn set_owner_execute(path: &Path) -> Result<(), String> {
     std::fs::set_permissions(path, perms).map_err(|e| e.to_string())
 }
 
+const STREAM_BUF: usize = 64 << 10;
+
 pub fn sha(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn sha_file(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; STREAM_BUF];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+struct LimitedWriter<'a> {
+    out: Vec<u8>,
+    limit: usize,
+    exceeded: &'a std::cell::Cell<bool>,
+}
+
+impl Write for LimitedWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.out.len().saturating_add(buf.len()) > self.limit {
+            self.exceeded.set(true);
+            return Err(std::io::Error::other("exceeded limit"));
+        }
+        self.out.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Streams `path` through gzip, aborting once compressed output passes `limit` so oversized files
+/// never allocate their full uncompressed or compressed size in memory.
+fn pack_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
+    #[cfg(test)]
+    PACK_FILE_CALLS.with(|n| n.set(n.get() + 1));
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let exceeded = std::cell::Cell::new(false);
+    let mut gz = GzEncoder::new(LimitedWriter { out: vec![], limit: limit as usize, exceeded: &exceeded }, flate2::Compression::default());
+    let mut buf = vec![0u8; STREAM_BUF];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        if let Err(e) = gz.write_all(&buf[..n]) {
+            return if exceeded.get() { Ok(None) } else { Err(e.to_string()) };
+        }
+    }
+    match gz.finish() {
+        Ok(writer) => Ok(Some(writer.out)),
+        Err(_) if exceeded.get() => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 fn pack(bytes: &[u8]) -> Vec<u8> {
@@ -2098,6 +2232,68 @@ mod tests {
         assert!(synced.pushed.iter().any(|path| path.ends_with("SKILL.md")));
         assert!(synced.pushed.iter().all(|path| !path.contains("blob.bin")), "a file over the limit left the machine");
         assert!(hub.0.borrow().keys().all(|path| !path.contains("blob.bin")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_oversized_file_is_remembered_across_cycles_and_syncs_again_once_shrunk() {
+        let root = root("oversized-cache");
+        let hub = MemHub::default();
+        let home = root.join("mac");
+        let install = home.join("plugins/toy");
+        put(&install.join(".claude-plugin/plugin.json"), r#"{"name":"toy"}"#);
+        let big = install.join("skills/greet/blob.bin");
+        let mut blob = vec![0u8; FILE_LIMIT as usize + (1 << 20)];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for byte in &mut blob {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *byte = seed as u8;
+        }
+        std::fs::create_dir_all(big.parent().unwrap()).unwrap();
+        std::fs::write(&big, &blob).unwrap();
+        enable(&home, "toy@demo", &install, "1.2.3", "abc123");
+        let share = PluginShare { claude_home: home.join(".claude"), dir: root.join("synced") };
+        let state_file = root.join("sync.json");
+        let mut state = State::load(&state_file, &share.claude_home).unwrap();
+
+        PACK_FILE_CALLS.with(|n| n.set(0));
+        let first = sync_plugins(&hub, &mut state, &share, SystemTime::now()).unwrap();
+        assert!(first.pushed.iter().all(|p| !p.contains("blob.bin")));
+        state.flush().unwrap();
+        let calls_after_first = PACK_FILE_CALLS.with(|n| n.get());
+        assert!(calls_after_first >= 1);
+
+        let mut reloaded = State::load(&state_file, &share.claude_home).unwrap();
+        PACK_FILE_CALLS.with(|n| n.set(0));
+        let second = sync_plugins(&hub, &mut reloaded, &share, SystemTime::now()).unwrap();
+        assert!(second.pushed.is_empty());
+        assert_eq!(PACK_FILE_CALLS.with(|n| n.get()), 0, "an unchanged oversized file must not be repacked on later sync cycles");
+
+        std::fs::write(&big, b"now small").unwrap();
+        let third = sync_plugins(&hub, &mut reloaded, &share, SystemTime::now()).unwrap();
+        assert!(third.pushed.iter().any(|p| p.contains("blob.bin")), "once shrunk below the limit it syncs");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn streaming_sha_and_pack_match_in_memory_helpers_and_stop_past_limit() {
+        let root = root("stream-helpers");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("sample.bin");
+        let mut data = vec![0u8; 200 << 10];
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for byte in &mut data {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *byte = seed as u8;
+        }
+        std::fs::write(&file, &data).unwrap();
+        assert_eq!(sha_file(&file).unwrap(), sha(&data));
+        assert_eq!(pack_file(&file, 1 << 20).unwrap().unwrap(), pack(&data));
+        assert_eq!(pack_file(&file, 64 << 10).unwrap(), None);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -3668,6 +3864,152 @@ mod tests {
         assert_eq!((held.push, held.pushed), (Push::Done, vec![]), "the history grows the hub's copy, so it waits for a probe");
         assert_eq!(*hub.pushes.borrow(), Vec::<Vec<(String, bool)>>::new(), "a shrinking cycle sends nothing");
         assert_eq!(std::fs::read_to_string(mac.checkout.history.as_ref().unwrap()).unwrap(), turn("mac", 1), "the hub's turns are not merged in while the hold lasts");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn runtime_files_and_trashed_skills_are_never_mirrored_pushed_or_pulled_and_prune_old_state() {
+        let root = root("runtime-skip");
+        let hub = MemHub::default();
+        let (mac_home, mini_home) = (root.join("mac"), root.join("mini"));
+        let mac = PluginShare { claude_home: mac_home.join(".claude"), dir: root.join("mac-synced") };
+        let mini = PluginShare { claude_home: mini_home.join(".claude"), dir: root.join("mini-synced") };
+        let install = mac_home.join("plugins/toy");
+        put(&install.join(".claude-plugin/plugin.json"), r#"{"name":"toy"}"#);
+        put(&install.join("skills/greet/SKILL.md"), "greet");
+        put(&install.join("skills/.trash/old/SKILL.md"), "trashed plugin skill");
+        put(&install.join(".in_use/12345"), r#"{"pid":12345}"#);
+        put(&install.join(".orphaned_at"), "1796420000000");
+        put(&install.join(".DS_Store"), "finder");
+        enable(&mac_home, "toy@demo", &install, "1.2.3", "abc123");
+        put(&mac.claude_home.join("skills/ship/SKILL.md"), "ship");
+        put(&mac.claude_home.join("skills/ship/.DS_Store"), "finder");
+        put(&mac.claude_home.join("skills/.trash/123-abc/foo/SKILL.md"), "trashed user skill");
+        put(&mac.claude_home.join("skills/.hidden/SKILL.md"), "hidden");
+        put(&mac.claude_home.join("skills/.DS_Store"), "finder");
+        // Simulate stale runtime files mirrored into `synced-plugins` by an older client.
+        put(&mac.dir.join("plugins/toy@demo/.in_use/stale"), "stale");
+        put(&mac.dir.join("plugins/toy@demo/.orphaned_at"), "stale");
+
+        let legacy = |path: &str, body: &[u8]| File {
+            entry: Entry { path: path.into(), sha: sha(body), modified: 1, size: pack(body).len() as u64, executable: None },
+            data: Some(base64::engine::general_purpose::STANDARD.encode(pack(body))),
+            agreed: None,
+            base: None,
+        };
+        let legacy_paths = [
+            "user-skills/.trash/legacy/bar/SKILL.md",
+            "user-skills/.DS_Store",
+            "plugins/toy@demo/.in_use/99999",
+            "plugins/toy@demo/.orphaned_at",
+            "plugins/toy@demo/.DS_Store",
+        ];
+        for path in legacy_paths {
+            assert!(accepts(PLUGINS_KEY, path), "hub keeps accepting legacy {path}");
+            hub.0.borrow_mut().insert(path.into(), legacy(path, b"legacy"));
+        }
+
+        let state_file = root.join("sync.json");
+        let mut mac_state = State::default();
+        for p in [
+            mac.claude_home.join("skills/.trash/123-abc/foo/SKILL.md"),
+            mac.claude_home.join("skills/.DS_Store"),
+            install.join(".in_use/12345"),
+            install.join(".orphaned_at"),
+        ] {
+            mac_state.hash(&p);
+        }
+        let agreed_key = format!("{PLUGINS_KEY} {}", mac.claude_home.display());
+        mac_state.agreed.insert(
+            agreed_key.clone(),
+            legacy_paths.iter().map(|p| ((*p).to_owned(), "oldsha".to_owned())).collect(),
+        );
+        mac_state.save(&state_file).unwrap();
+
+        let mut reloaded = State::load(&state_file, &mac.claude_home).unwrap();
+        assert!(reloaded.dirty, "stale runtime hashes are pruned on load");
+        assert!(reloaded.hashes.is_empty());
+
+        let mac_done = sync_plugins(&hub, &mut reloaded, &mac, SystemTime::now()).unwrap();
+        assert_eq!(mac_done.pulled, Vec::<String>::new());
+        assert_eq!(
+            mac_done.pushed.iter().collect::<BTreeSet<_>>(),
+            [
+                "plugins/toy@demo/.claude-plugin/plugin.json",
+                "plugins/toy@demo/.pinned-plugin.json",
+                "plugins/toy@demo/skills/greet/SKILL.md",
+                "user-skills/ship/SKILL.md",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+            .iter()
+            .collect::<BTreeSet<_>>()
+        );
+        assert!(!mac.dir.join("plugins/toy@demo/.in_use/12345").exists());
+        assert!(!mac.dir.join("plugins/toy@demo/.DS_Store").exists());
+        assert!(!mac.dir.join("plugins/toy@demo/skills/.trash").exists());
+        for p in legacy_paths {
+            assert!(!reloaded.agreed[&agreed_key].contains_key(p), "pruned {p} from agreed");
+        }
+
+        let mut mini_state = State::default();
+        let mini_done = sync_plugins(&hub, &mut mini_state, &mini, SystemTime::now()).unwrap();
+        assert_eq!(
+            mini_done.pulled.iter().collect::<BTreeSet<_>>(),
+            [
+                "plugins/toy@demo/.claude-plugin/plugin.json",
+                "plugins/toy@demo/.pinned-plugin.json",
+                "plugins/toy@demo/skills/greet/SKILL.md",
+                "user-skills/ship/SKILL.md",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+            .iter()
+            .collect::<BTreeSet<_>>()
+        );
+        assert!(!mini.claude_home.join("skills/.trash").exists());
+        assert!(!mini.claude_home.join("skills/.DS_Store").exists());
+        assert!(!mini.dir.join("plugins/toy@demo/.in_use").exists());
+        assert!(!mini.dir.join("plugins/toy@demo/.orphaned_at").exists());
+        assert!(!mini.dir.join("plugins/toy@demo/.DS_Store").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn project_sync_ignores_trashed_and_runtime_skill_files() {
+        let root = root("project-runtime-skip");
+        let hub = MemHub::default();
+        let (mut mac, mut mini) = (Side::new(&root, "mac", "app"), Side::new(&root, "mini", "app"));
+        put(&mac.checkout.path.join(".claude/skills/deploy/SKILL.md"), "deploy");
+        put(&mac.checkout.path.join(".claude/skills/deploy/.DS_Store"), "finder");
+        put(&mac.checkout.path.join(".claude/skills/.trash/123/old/SKILL.md"), "trashed");
+        put(&mac.checkout.path.join(".claude/skills/.DS_Store"), "finder");
+
+        for legacy in ["skills/.trash/legacy/x/SKILL.md", "skills/.DS_Store"] {
+            assert!(accepts(&mac.checkout.project.key, legacy), "hub keeps accepting legacy {legacy}");
+            let data = pack(b"legacy");
+            hub.0.borrow_mut().insert(
+                legacy.into(),
+                File {
+                    entry: Entry { path: legacy.into(), sha: sha(b"legacy"), modified: 1, size: data.len() as u64, executable: None },
+                    data: Some(base64::engine::general_purpose::STANDARD.encode(data)),
+                    agreed: None,
+                    base: None,
+                },
+            );
+        }
+
+        let mac_done = mac.sync(&hub);
+        assert_eq!(mac_done.pushed, vec!["skills/deploy/SKILL.md"]);
+        assert_eq!(mac_done.pulled, Vec::<String>::new());
+
+        let mini_done = mini.sync(&hub);
+        assert_eq!(mini_done.pulled, vec!["skills/deploy/SKILL.md"]);
+        assert!(!mini.checkout.path.join(".claude/skills/.trash").exists());
+        assert!(!mini.checkout.path.join(".claude/skills/.DS_Store").exists());
+        assert!(!mini.checkout.path.join(".claude/skills/deploy/.DS_Store").exists());
         let _ = std::fs::remove_dir_all(root);
     }
 }

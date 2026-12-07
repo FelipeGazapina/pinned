@@ -99,7 +99,7 @@ pub fn box_may_send(call: &HubCall) -> Result<(), String> {
         HubCall::ElevenlabsVoices | HubCall::Speak { .. } => return Err("a box may not spend the account's ElevenLabs key".into()),
         // A Capitão's report on its own work, and a worker it hands to another box, which is held
         // to this gate as this box is.
-        HubCall::Relay { to: RelayTo::Orchestrator { .. }, .. } => return Ok(()),
+        HubCall::Relay { to: RelayTo::Orchestrator { .. } | RelayTo::Escalation { .. }, .. } => return Ok(()),
         HubCall::Delegate { request, .. } if request.target.boxed.is_some() => return Ok(()),
         // Writes: what the account's other machines load or run, and what its clients read.
         // The account's synced files, refused as the size limit is (`SYNC_REFUSAL`).
@@ -359,5 +359,39 @@ mod tests {
         }
         assert_eq!(box_may_act(BOX, &acted("update_bunny", serde_json::json!({ "zone": "media", "make_default": true })), true, false), settings);
         assert_eq!(box_may_act(BOX, &acted("disconnect_bunny", serde_json::json!({ "zone": "media" })), true, false), settings);
+    }
+
+    #[test]
+    fn a_box_may_send_an_escalation_request_but_never_an_escalation_decision() {
+        let escalation = serde_json::json!({
+            "id": "esc-1",
+            "origin_machine": "",
+            "origin_machine_name": "",
+            "origin_tab": "tab-1",
+            "project": "/w/site",
+            "requester_title": "Worker",
+            "requester_is_captain": false,
+            "target_tier": "orchestrator",
+            "subject": { "kind": "tool_permission", "tool": "Bash", "input": {}, "detail": "make" },
+        });
+        let relay_esc = call(serde_json::json!({
+            "cmd": "relay",
+            "request_id": "req-esc-1",
+            "to": { "kind": "escalation", "escalation": escalation }
+        }));
+        assert_eq!(box_may_send(&relay_esc), Ok(()));
+
+        let relay_dec = call(serde_json::json!({
+            "cmd": "relay",
+            "request_id": "req-dec-1",
+            "to": {
+                "kind": "escalation_decision",
+                "machine": MAC,
+                "id": "esc-1",
+                "tier": "captain",
+                "decision": { "kind": "allow" }
+            }
+        }));
+        assert_eq!(box_may_send(&relay_dec), Err(refusal("sessions on its other machines")));
     }
 }

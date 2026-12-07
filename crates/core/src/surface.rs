@@ -267,6 +267,8 @@ pub const ACTIONS: &[Action] = &[
     n("state", Excluded, "the hub's way to read a machine's load and accounts before it refuses a delegation: call orchestrator_capabilities"),
     n("act_for", Excluded, "the hub's way to run an agent's act on its machine"),
     n("notice", Excluded, "the hub's way to tell a session what the user decided"),
+    n("escalation_request", Excluded, "the hub's way to pass a permission escalation to another machine"),
+    n("escalation_decision", Excluded, "the hub's way to return a permission escalation decision"),
     // The account, on the hub.
     h("get_settings", Read, "The account's integrations (who is connected to Linear, Slack with its bots by workspace, GitHub, Vercel, Upstash and Convex, never a key), its workflows, their last check, and box access.").wired(),
     h("connect_linear", Confirm, "Connects Linear. The user enters the key in the app; an agent never sends one.").wired().asks(&["key"]),

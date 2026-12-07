@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.18.20 (2026-12-07)
+
+### Added
+
+- Permissions and open questions in Claude Code and Antigravity sessions now escalate through a four-tier chain (Worker, Captain, Global Orchestrator, and then Needs you), resolving routine prompts, trusted folders, startup checks, and guarded commands before notifying you.
+- Idle workflow sessions and Captain workers auto-settle on their own after the timeout set in Settings › Organization (30 minutes by default).
+
+### Fixed
+
+- On phones, Enter inserts a new line instead of becoming Send on devices that also report a fine pointer, and tapping the send button submits on the first tap without the closing keyboard eating the click.
+- The composer tag hint no longer overlaps controls when space is tight, and local files dropped into a chat thread upload so the agent can read them.
+- Project listing runs off the main thread, GUI redraws coalesce to keep the interface responsive, telemetry reporting is fixed, and skill sync streams hashes and gzip archives within memory bounds.
+- Skill sync and `/reload-skills` ignore Claude Code and OS runtime artifacts (`.trash`, `.in_use`, `.orphaned_at`, `.DS_Store`, and dot-prefixed entries under `skills/`).
+
 ## 0.18.19 (2026-12-04)
 
 ### Fixed

@@ -67,17 +67,32 @@ impl GuardEnv {
     }
 }
 
-/// Runs inside the hook process. Prints an ask or a deny, or nothing so the call runs as before.
+/// Runs inside the hook process. Escalates matched commands to Captain / Global Orchestrator
+/// before falling back to `ask` or `deny`.
 pub fn run(first: Option<&str>) {
+    let payload = crate::hooks::hook_payload();
     let env = GuardEnv::from_process(first == Some(HEADLESS));
-    if let Some(output) = decide(&crate::hooks::hook_payload(), &env) {
-        println!("{output}");
+    let Some((command, label, prompts)) = classify(&payload, &env) else { return };
+    if !crate::team_call::in_team_box() {
+        let subject = crate::escalation::Subject::GuardedCommand {
+            command: command.clone(),
+            label: label.to_owned(),
+        };
+        if let Some(output) = crate::hooks::ask_escalation(subject).and_then(|out| crate::escalation::render_guarded_command(&out)) {
+            println!("{output}");
+            return;
+        }
     }
+    println!("{}", fallback_output(&command, label, prompts));
 }
 
-/// The hook's stdout for one PreToolUse payload: `None` for any call but a Bash command in one of
-/// the three classes, else an ask or a deny.
-pub fn decide(payload: &str, env: &GuardEnv) -> Option<String> {
+/// Whether `payload` is a Bash call that `worker-guard` intercepts on its own `PreToolUse` pass.
+pub fn handles_bash(payload: &str) -> bool {
+    let env = GuardEnv::from_process(false);
+    classify(payload, &env).is_some()
+}
+
+fn classify(payload: &str, env: &GuardEnv) -> Option<(String, &'static str, bool)> {
     let hook: Value = serde_json::from_str(payload).ok()?;
     if hook["tool_name"] != "Bash" {
         return None;
@@ -97,6 +112,10 @@ pub fn decide(payload: &str, env: &GuardEnv) -> Option<String> {
         _ => return None,
     };
     let prompts = !env.headless && hook["permission_mode"].as_str().is_some_and(|mode| PROMPTING.contains(&mode));
+    Some((command.to_owned(), label, prompts))
+}
+
+fn fallback_output(command: &str, label: &str, prompts: bool) -> String {
     let (decision, reason) = if prompts {
         ("ask", format!("pinned holds this command for the owner ({label})."))
     } else {
@@ -106,7 +125,14 @@ pub fn decide(payload: &str, env: &GuardEnv) -> Option<String> {
         );
         ("deny", reason)
     };
-    Some(json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": decision, "permissionDecisionReason": reason } }).to_string())
+    json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": decision, "permissionDecisionReason": reason } }).to_string()
+}
+
+/// The hook's stdout for one PreToolUse payload: `None` for any call but a Bash command in one of
+/// the three classes, else an ask or a deny.
+pub fn decide(payload: &str, env: &GuardEnv) -> Option<String> {
+    let (command, label, prompts) = classify(payload, env)?;
+    Some(fallback_output(&command, label, prompts))
 }
 
 /// `command` as written, cut to its first `SHOWN_CHARS` characters with `…` when it is longer.
@@ -290,5 +316,19 @@ mod tests {
         let exact = format!("dropdb {}", "a".repeat(293));
         let (_, reason) = held(decide(&bash(&f, &exact, Some("default")), &f.env)).unwrap();
         assert!(reason.contains(&format!("{exact}\n")), "300 characters stay whole");
+    }
+
+    #[test]
+    fn guarded_outcome_renders_allow_deny_and_falls_back_on_ask_human() {
+        use crate::escalation::{render_guarded_command, Decider, Outcome};
+        let allow = render_guarded_command(&Outcome::Allow { by: Decider::Orchestrator, note: None }).unwrap();
+        let allow_json: Value = serde_json::from_str(&allow).unwrap();
+        assert_eq!(allow_json["hookSpecificOutput"]["permissionDecision"], "allow");
+
+        let deny = render_guarded_command(&Outcome::Deny { by: Decider::Captain, reason: "no force push".into() }).unwrap();
+        let deny_json: Value = serde_json::from_str(&deny).unwrap();
+        assert_eq!(deny_json["hookSpecificOutput"]["permissionDecision"], "deny");
+
+        assert_eq!(render_guarded_command(&Outcome::AskHuman { reason: "timeout".into() }), None);
     }
 }

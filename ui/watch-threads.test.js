@@ -8,7 +8,7 @@ function publishThreadWatch() {
   const start = src.indexOf("const followed =");
   const end = src.indexOf("visibleInterval(() => {", start);
   const calls = [];
-  const state = { gui: true, hidden: false, tabs: [], active: null };
+  const state = { gui: true, hidden: false, page: "", tabs: [], active: null };
   const sandbox = {
     calls,
     machines: new Map([["m", {}]]),
@@ -21,7 +21,9 @@ function publishThreadWatch() {
       return Promise.resolve();
     },
   };
-  Object.defineProperty(sandbox, "document", { get: () => ({ hidden: state.hidden }) });
+  Object.defineProperty(sandbox, "document", {
+    get: () => ({ hidden: state.hidden, body: { dataset: state.page ? { page: state.page } : {} } }),
+  });
   Object.defineProperty(sandbox, "tabs", { get: () => state.tabs, set: (value) => { state.tabs = value; } });
   Object.defineProperty(sandbox, "active", { get: () => state.active, set: (value) => { state.active = value; } });
   vm.createContext(sandbox);
@@ -42,6 +44,60 @@ test("a background tab is not watched, and a hidden page watches nothing", () =>
   assert.deepEqual(calls[1], { machine: "m", tabs: [] });
   sandbox.publishThreadWatch();
   assert.equal(calls.length, 2);
+});
+
+test("settings page suspends thread watch and background thread polling", () => {
+  const { sandbox, state, calls } = publishThreadWatch();
+  const polled = [];
+  sandbox.fetchThread = (tab) => polled.push(tab.view.id);
+  const active = { machine: "m", view: { id: "tab-1", program: "agent" }, phase: "working" };
+  state.tabs.push(active);
+  state.active = active;
+  sandbox.publishThreadWatch();
+  sandbox.readFollowedThreads();
+  assert.deepEqual(calls, [{ machine: "m", tabs: ["tab-1"] }]);
+  assert.deepEqual(polled, ["tab-1"]);
+
+  state.page = "settings";
+  sandbox.publishThreadWatch();
+  sandbox.readFollowedThreads();
+  assert.deepEqual(calls[1], { machine: "m", tabs: [] });
+  assert.deepEqual(polled, ["tab-1"]);
+});
+
+test("scheduleGuiDraw coalesces a burst of async sidebar and thread draws into one animation frame", () => {
+  const src = readFileSync(new URL("./gui.js", import.meta.url), "utf8");
+  const start = src.indexOf("let pendingGui = null;");
+  const end = src.indexOf("function renderGui()", start);
+  const rafs = [];
+  const drawn = [];
+  const activeTab = { key: "m:1", view: { id: "1", program: "agent" } };
+  const sandbox = {
+    active: activeTab,
+    guiOn: () => true,
+    terminalOnly: () => false,
+    threadOf: () => ({ unsupported: false }),
+    renderSidebar: (opts) => drawn.push(["sidebar", Boolean(opts?.repaintThread)]),
+    renderThread: () => drawn.push(["thread"]),
+    renderTerminalOnly: () => drawn.push(["terminal"]),
+    renderUnsupported: () => drawn.push(["unsupported"]),
+    requestAnimationFrame: (fn) => {
+      rafs.push(fn);
+      return rafs.length;
+    },
+    cancelAnimationFrame: () => {},
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(src.slice(start, end), sandbox);
+
+  for (let i = 0; i < 10; i++) sandbox.scheduleGuiDraw({ sidebar: true, thread: i === 3 });
+  assert.equal(rafs.length, 1);
+  assert.equal(drawn.length, 0);
+  rafs[0]();
+  assert.deepEqual(drawn, [
+    ["sidebar", false],
+    ["thread"],
+  ]);
 });
 
 test("a hub hello sends the current watch again", () => {

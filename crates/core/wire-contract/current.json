@@ -1044,6 +1044,48 @@
                 ]
               },
               {
+                "description": "Delivers a relayed permission, startup trust, or question escalation to this machine's\nCaptain or global orchestrator. From the hub only.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "escalation_request"
+                  },
+                  "escalation": {
+                    "$ref": "#/$defs/RelayEscalation"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "escalation"
+                ]
+              },
+              {
+                "description": "Delivers a Captain or global orchestrator's escalation decision back to the requesting\nsession's machine. From the hub only.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "escalation_decision"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "tier": {
+                    "$ref": "#/$defs/Decider"
+                  },
+                  "decision": {
+                    "$ref": "#/$defs/Decision"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "id",
+                  "tier",
+                  "decision"
+                ]
+              },
+              {
                 "description": "The id of this machine's global orchestrator tab: the one already open, else a new one, not\nyet started, in `~/.pinned/orquestrador`, made when missing and never listed as a project.",
                 "type": "object",
                 "properties": {
@@ -3722,6 +3764,255 @@
               "text"
             ]
           },
+          "RelayEscalation": {
+            "description": "Cross-machine escalation request forwarded through the hub relay.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "origin_machine": {
+                "type": "string",
+                "default": ""
+              },
+              "origin_machine_name": {
+                "type": "string",
+                "default": ""
+              },
+              "origin_tab": {
+                "type": "string"
+              },
+              "project": {
+                "type": "string"
+              },
+              "requester_title": {
+                "type": "string"
+              },
+              "requester_is_captain": {
+                "type": "boolean"
+              },
+              "target_tier": {
+                "$ref": "#/$defs/Decider"
+              },
+              "target_machine": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target_tab": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "captain_note": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "origin_machine",
+              "origin_machine_name",
+              "origin_tab",
+              "project",
+              "requester_title",
+              "requester_is_captain",
+              "target_tier",
+              "subject"
+            ]
+          },
+          "Decider": {
+            "description": "Which tier owns or decided an escalation.",
+            "type": "string",
+            "enum": [
+              "auto",
+              "captain",
+              "orchestrator"
+            ]
+          },
+          "Subject": {
+            "description": "What a worker or Captain asks permission or an answer for.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "tool_permission"
+                  },
+                  "tool": {
+                    "type": "string"
+                  },
+                  "input": {
+                    "default": null
+                  },
+                  "detail": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "tool",
+                  "input",
+                  "detail"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "guarded_command"
+                  },
+                  "command": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "command",
+                  "label"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "startup_screen"
+                  },
+                  "screen": {
+                    "$ref": "#/$defs/StartupKind"
+                  },
+                  "folder": {
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "screen",
+                  "folder",
+                  "detail"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "question"
+                  },
+                  "questions": true,
+                  "summary": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "questions",
+                  "summary"
+                ]
+              }
+            ]
+          },
+          "StartupKind": {
+            "description": "First-run startup dialog kinds that may be escalated when a folder or MCP server is untrusted.",
+            "type": "string",
+            "enum": [
+              "trust",
+              "mcp_approval",
+              "docs_server"
+            ]
+          },
+          "Decision": {
+            "description": "Decision sent by a Captain or Global Orchestrator via `decide_permission`.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "allow"
+                  },
+                  "note": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "deny"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "reason"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "answer"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "text"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "escalate"
+                  },
+                  "reason": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
           "TasteScope": {
             "oneOf": [
               {
@@ -5309,7 +5600,7 @@
                     "type": "string"
                   },
                   "decision": {
-                    "$ref": "#/$defs/Decision"
+                    "$ref": "#/$defs/Decision2"
                   },
                   "appId": {
                     "type": "string"
@@ -5425,7 +5716,7 @@
               "landscape_right"
             ]
           },
-          "Decision": {
+          "Decision2": {
             "type": "string",
             "enum": [
               "grant",
@@ -9349,7 +9640,7 @@
                 "type": "string"
               },
               "subject": {
-                "$ref": "#/$defs/Subject"
+                "$ref": "#/$defs/Subject2"
               },
               "input": true,
               "entry": {
@@ -9387,7 +9678,7 @@
               "queuedAt"
             ]
           },
-          "Subject": {
+          "Subject2": {
             "description": "What a connector's session works on, which its callbacks into pinned report against.\nUntagged, so a stage message from a Linear session reads `\"issue\": \"<id>\"` as it always has.",
             "anyOf": [
               {
@@ -11273,6 +11564,52 @@
                   "repo",
                   "text",
                   "sender"
+                ]
+              },
+              {
+                "description": "A permission, startup trust, or open question escalation routed between machines.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "escalation"
+                  },
+                  "escalation": {
+                    "$ref": "#/$defs/RelayEscalation"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "escalation"
+                ]
+              },
+              {
+                "description": "A Captain or Global Orchestrator decision sent back to the origin machine.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "escalation_decision"
+                  },
+                  "machine": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "tier": {
+                    "$ref": "#/$defs/Decider"
+                  },
+                  "decision": {
+                    "$ref": "#/$defs/Decision"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine",
+                  "id",
+                  "tier",
+                  "decision"
                 ]
               }
             ]
@@ -14654,7 +14991,7 @@
                     "type": "string"
                   },
                   "subject": {
-                    "$ref": "#/$defs/Subject"
+                    "$ref": "#/$defs/Subject2"
                   },
                   "usd": {
                     "type": "number",
@@ -16738,6 +17075,48 @@
                   "cmd",
                   "request_id",
                   "report"
+                ]
+              },
+              {
+                "description": "Delivers a relayed permission, startup trust, or question escalation to this machine's\nCaptain or global orchestrator. From the hub only.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "escalation_request"
+                  },
+                  "escalation": {
+                    "$ref": "#/$defs/RelayEscalation"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "escalation"
+                ]
+              },
+              {
+                "description": "Delivers a Captain or global orchestrator's escalation decision back to the requesting\nsession's machine. From the hub only.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "escalation_decision"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "tier": {
+                    "$ref": "#/$defs/Decider"
+                  },
+                  "decision": {
+                    "$ref": "#/$defs/Decision"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "id",
+                  "tier",
+                  "decision"
                 ]
               },
               {
@@ -19395,6 +19774,249 @@
               "text"
             ]
           },
+          "RelayEscalation": {
+            "description": "Cross-machine escalation request forwarded through the hub relay.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "origin_machine": {
+                "type": "string",
+                "default": ""
+              },
+              "origin_machine_name": {
+                "type": "string",
+                "default": ""
+              },
+              "origin_tab": {
+                "type": "string"
+              },
+              "project": {
+                "type": "string"
+              },
+              "requester_title": {
+                "type": "string"
+              },
+              "requester_is_captain": {
+                "type": "boolean"
+              },
+              "target_tier": {
+                "$ref": "#/$defs/Decider"
+              },
+              "target_machine": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target_tab": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "captain_note": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "origin_tab",
+              "project",
+              "requester_title",
+              "requester_is_captain",
+              "target_tier",
+              "subject"
+            ]
+          },
+          "Decider": {
+            "description": "Which tier owns or decided an escalation.",
+            "type": "string",
+            "enum": [
+              "auto",
+              "captain",
+              "orchestrator"
+            ]
+          },
+          "Subject": {
+            "description": "What a worker or Captain asks permission or an answer for.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "tool_permission"
+                  },
+                  "tool": {
+                    "type": "string"
+                  },
+                  "input": {
+                    "default": null
+                  },
+                  "detail": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "tool"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "guarded_command"
+                  },
+                  "command": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "command",
+                  "label"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "startup_screen"
+                  },
+                  "screen": {
+                    "$ref": "#/$defs/StartupKind"
+                  },
+                  "folder": {
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "screen",
+                  "folder"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "question"
+                  },
+                  "questions": true,
+                  "summary": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "questions"
+                ]
+              }
+            ]
+          },
+          "StartupKind": {
+            "description": "First-run startup dialog kinds that may be escalated when a folder or MCP server is untrusted.",
+            "type": "string",
+            "enum": [
+              "trust",
+              "mcp_approval",
+              "docs_server"
+            ]
+          },
+          "Decision": {
+            "description": "Decision sent by a Captain or Global Orchestrator via `decide_permission`.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "allow"
+                  },
+                  "note": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "deny"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "reason"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "answer"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "text"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "escalate"
+                  },
+                  "reason": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
           "TasteScope": {
             "oneOf": [
               {
@@ -20933,7 +21555,7 @@
                     "type": "string"
                   },
                   "decision": {
-                    "$ref": "#/$defs/Decision"
+                    "$ref": "#/$defs/Decision2"
                   },
                   "appId": {
                     "type": "string"
@@ -21049,7 +21671,7 @@
               "landscape_right"
             ]
           },
-          "Decision": {
+          "Decision2": {
             "type": "string",
             "enum": [
               "grant",
@@ -24899,7 +25521,7 @@
                 "type": "string"
               },
               "subject": {
-                "$ref": "#/$defs/Subject"
+                "$ref": "#/$defs/Subject2"
               },
               "input": true,
               "entry": {
@@ -24937,7 +25559,7 @@
               "queuedAt"
             ]
           },
-          "Subject": {
+          "Subject2": {
             "description": "What a connector's session works on, which its callbacks into pinned report against.\nUntagged, so a stage message from a Linear session reads `\"issue\": \"<id>\"` as it always has.",
             "anyOf": [
               {
@@ -26755,6 +27377,52 @@
                   "kind",
                   "repo",
                   "text"
+                ]
+              },
+              {
+                "description": "A permission, startup trust, or open question escalation routed between machines.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "escalation"
+                  },
+                  "escalation": {
+                    "$ref": "#/$defs/RelayEscalation"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "escalation"
+                ]
+              },
+              {
+                "description": "A Captain or Global Orchestrator decision sent back to the origin machine.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "escalation_decision"
+                  },
+                  "machine": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "tier": {
+                    "$ref": "#/$defs/Decider"
+                  },
+                  "decision": {
+                    "$ref": "#/$defs/Decision"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine",
+                  "id",
+                  "tier",
+                  "decision"
                 ]
               }
             ]
@@ -29982,7 +30650,7 @@
                     "type": "string"
                   },
                   "subject": {
-                    "$ref": "#/$defs/Subject"
+                    "$ref": "#/$defs/Subject2"
                   },
                   "usd": {
                     "type": "number",
@@ -38429,6 +39097,52 @@
                   "text",
                   "sender"
                 ]
+              },
+              {
+                "description": "A permission, startup trust, or open question escalation routed between machines.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "escalation"
+                  },
+                  "escalation": {
+                    "$ref": "#/$defs/RelayEscalation"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "escalation"
+                ]
+              },
+              {
+                "description": "A Captain or Global Orchestrator decision sent back to the origin machine.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "escalation_decision"
+                  },
+                  "machine": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "tier": {
+                    "$ref": "#/$defs/Decider"
+                  },
+                  "decision": {
+                    "$ref": "#/$defs/Decision"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine",
+                  "id",
+                  "tier",
+                  "decision"
+                ]
               }
             ]
           },
@@ -38490,6 +39204,255 @@
               "path",
               "tab",
               "text"
+            ]
+          },
+          "RelayEscalation": {
+            "description": "Cross-machine escalation request forwarded through the hub relay.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "origin_machine": {
+                "type": "string",
+                "default": ""
+              },
+              "origin_machine_name": {
+                "type": "string",
+                "default": ""
+              },
+              "origin_tab": {
+                "type": "string"
+              },
+              "project": {
+                "type": "string"
+              },
+              "requester_title": {
+                "type": "string"
+              },
+              "requester_is_captain": {
+                "type": "boolean"
+              },
+              "target_tier": {
+                "$ref": "#/$defs/Decider"
+              },
+              "target_machine": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target_tab": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject2"
+              },
+              "captain_note": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "origin_machine",
+              "origin_machine_name",
+              "origin_tab",
+              "project",
+              "requester_title",
+              "requester_is_captain",
+              "target_tier",
+              "subject"
+            ]
+          },
+          "Decider": {
+            "description": "Which tier owns or decided an escalation.",
+            "type": "string",
+            "enum": [
+              "auto",
+              "captain",
+              "orchestrator"
+            ]
+          },
+          "Subject2": {
+            "description": "What a worker or Captain asks permission or an answer for.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "tool_permission"
+                  },
+                  "tool": {
+                    "type": "string"
+                  },
+                  "input": {
+                    "default": null
+                  },
+                  "detail": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "tool",
+                  "input",
+                  "detail"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "guarded_command"
+                  },
+                  "command": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "command",
+                  "label"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "startup_screen"
+                  },
+                  "screen": {
+                    "$ref": "#/$defs/StartupKind"
+                  },
+                  "folder": {
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "screen",
+                  "folder",
+                  "detail"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "question"
+                  },
+                  "questions": true,
+                  "summary": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "questions",
+                  "summary"
+                ]
+              }
+            ]
+          },
+          "StartupKind": {
+            "description": "First-run startup dialog kinds that may be escalated when a folder or MCP server is untrusted.",
+            "type": "string",
+            "enum": [
+              "trust",
+              "mcp_approval",
+              "docs_server"
+            ]
+          },
+          "Decision": {
+            "description": "Decision sent by a Captain or Global Orchestrator via `decide_permission`.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "allow"
+                  },
+                  "note": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "deny"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "reason"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "answer"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "text"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "escalate"
+                  },
+                  "reason": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
             ]
           },
           "TasteScope": {
@@ -50763,6 +51726,52 @@
                   "repo",
                   "text"
                 ]
+              },
+              {
+                "description": "A permission, startup trust, or open question escalation routed between machines.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "escalation"
+                  },
+                  "escalation": {
+                    "$ref": "#/$defs/RelayEscalation"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "escalation"
+                ]
+              },
+              {
+                "description": "A Captain or Global Orchestrator decision sent back to the origin machine.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "escalation_decision"
+                  },
+                  "machine": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "tier": {
+                    "$ref": "#/$defs/Decider"
+                  },
+                  "decision": {
+                    "$ref": "#/$defs/Decision"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine",
+                  "id",
+                  "tier",
+                  "decision"
+                ]
               }
             ]
           },
@@ -50822,6 +51831,249 @@
               "path",
               "tab",
               "text"
+            ]
+          },
+          "RelayEscalation": {
+            "description": "Cross-machine escalation request forwarded through the hub relay.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "origin_machine": {
+                "type": "string",
+                "default": ""
+              },
+              "origin_machine_name": {
+                "type": "string",
+                "default": ""
+              },
+              "origin_tab": {
+                "type": "string"
+              },
+              "project": {
+                "type": "string"
+              },
+              "requester_title": {
+                "type": "string"
+              },
+              "requester_is_captain": {
+                "type": "boolean"
+              },
+              "target_tier": {
+                "$ref": "#/$defs/Decider"
+              },
+              "target_machine": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target_tab": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject2"
+              },
+              "captain_note": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "origin_tab",
+              "project",
+              "requester_title",
+              "requester_is_captain",
+              "target_tier",
+              "subject"
+            ]
+          },
+          "Decider": {
+            "description": "Which tier owns or decided an escalation.",
+            "type": "string",
+            "enum": [
+              "auto",
+              "captain",
+              "orchestrator"
+            ]
+          },
+          "Subject2": {
+            "description": "What a worker or Captain asks permission or an answer for.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "tool_permission"
+                  },
+                  "tool": {
+                    "type": "string"
+                  },
+                  "input": {
+                    "default": null
+                  },
+                  "detail": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "tool"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "guarded_command"
+                  },
+                  "command": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "command",
+                  "label"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "startup_screen"
+                  },
+                  "screen": {
+                    "$ref": "#/$defs/StartupKind"
+                  },
+                  "folder": {
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "screen",
+                  "folder"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "question"
+                  },
+                  "questions": true,
+                  "summary": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "questions"
+                ]
+              }
+            ]
+          },
+          "StartupKind": {
+            "description": "First-run startup dialog kinds that may be escalated when a folder or MCP server is untrusted.",
+            "type": "string",
+            "enum": [
+              "trust",
+              "mcp_approval",
+              "docs_server"
+            ]
+          },
+          "Decision": {
+            "description": "Decision sent by a Captain or Global Orchestrator via `decide_permission`.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "allow"
+                  },
+                  "note": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "deny"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "reason"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "answer"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "text"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "escalate"
+                  },
+                  "reason": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
             ]
           },
           "TasteScope": {
@@ -93458,6 +94710,48 @@
                 ]
               },
               {
+                "description": "Delivers a relayed permission, startup trust, or question escalation to this machine's\nCaptain or global orchestrator. From the hub only.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "escalation_request"
+                  },
+                  "escalation": {
+                    "$ref": "#/$defs/RelayEscalation"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "escalation"
+                ]
+              },
+              {
+                "description": "Delivers a Captain or global orchestrator's escalation decision back to the requesting\nsession's machine. From the hub only.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "escalation_decision"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "tier": {
+                    "$ref": "#/$defs/Decider"
+                  },
+                  "decision": {
+                    "$ref": "#/$defs/Decision"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "id",
+                  "tier",
+                  "decision"
+                ]
+              },
+              {
                 "description": "The id of this machine's global orchestrator tab: the one already open, else a new one, not\nyet started, in `~/.pinned/orquestrador`, made when missing and never listed as a project.",
                 "type": "object",
                 "properties": {
@@ -96136,6 +97430,255 @@
               "text"
             ]
           },
+          "RelayEscalation": {
+            "description": "Cross-machine escalation request forwarded through the hub relay.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "origin_machine": {
+                "type": "string",
+                "default": ""
+              },
+              "origin_machine_name": {
+                "type": "string",
+                "default": ""
+              },
+              "origin_tab": {
+                "type": "string"
+              },
+              "project": {
+                "type": "string"
+              },
+              "requester_title": {
+                "type": "string"
+              },
+              "requester_is_captain": {
+                "type": "boolean"
+              },
+              "target_tier": {
+                "$ref": "#/$defs/Decider"
+              },
+              "target_machine": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target_tab": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "captain_note": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "origin_machine",
+              "origin_machine_name",
+              "origin_tab",
+              "project",
+              "requester_title",
+              "requester_is_captain",
+              "target_tier",
+              "subject"
+            ]
+          },
+          "Decider": {
+            "description": "Which tier owns or decided an escalation.",
+            "type": "string",
+            "enum": [
+              "auto",
+              "captain",
+              "orchestrator"
+            ]
+          },
+          "Subject": {
+            "description": "What a worker or Captain asks permission or an answer for.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "tool_permission"
+                  },
+                  "tool": {
+                    "type": "string"
+                  },
+                  "input": {
+                    "default": null
+                  },
+                  "detail": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "tool",
+                  "input",
+                  "detail"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "guarded_command"
+                  },
+                  "command": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "command",
+                  "label"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "startup_screen"
+                  },
+                  "screen": {
+                    "$ref": "#/$defs/StartupKind"
+                  },
+                  "folder": {
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "screen",
+                  "folder",
+                  "detail"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "question"
+                  },
+                  "questions": true,
+                  "summary": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "questions",
+                  "summary"
+                ]
+              }
+            ]
+          },
+          "StartupKind": {
+            "description": "First-run startup dialog kinds that may be escalated when a folder or MCP server is untrusted.",
+            "type": "string",
+            "enum": [
+              "trust",
+              "mcp_approval",
+              "docs_server"
+            ]
+          },
+          "Decision": {
+            "description": "Decision sent by a Captain or Global Orchestrator via `decide_permission`.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "allow"
+                  },
+                  "note": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "deny"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "reason"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "answer"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "text"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "escalate"
+                  },
+                  "reason": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
           "TasteScope": {
             "oneOf": [
               {
@@ -97723,7 +99266,7 @@
                     "type": "string"
                   },
                   "decision": {
-                    "$ref": "#/$defs/Decision"
+                    "$ref": "#/$defs/Decision2"
                   },
                   "appId": {
                     "type": "string"
@@ -97839,7 +99382,7 @@
               "landscape_right"
             ]
           },
-          "Decision": {
+          "Decision2": {
             "type": "string",
             "enum": [
               "grant",
@@ -99215,6 +100758,48 @@
                   "cmd",
                   "request_id",
                   "report"
+                ]
+              },
+              {
+                "description": "Delivers a relayed permission, startup trust, or question escalation to this machine's\nCaptain or global orchestrator. From the hub only.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "escalation_request"
+                  },
+                  "escalation": {
+                    "$ref": "#/$defs/RelayEscalation"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "escalation"
+                ]
+              },
+              {
+                "description": "Delivers a Captain or global orchestrator's escalation decision back to the requesting\nsession's machine. From the hub only.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "escalation_decision"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "tier": {
+                    "$ref": "#/$defs/Decider"
+                  },
+                  "decision": {
+                    "$ref": "#/$defs/Decision"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "id",
+                  "tier",
+                  "decision"
                 ]
               },
               {
@@ -101872,6 +103457,249 @@
               "text"
             ]
           },
+          "RelayEscalation": {
+            "description": "Cross-machine escalation request forwarded through the hub relay.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "origin_machine": {
+                "type": "string",
+                "default": ""
+              },
+              "origin_machine_name": {
+                "type": "string",
+                "default": ""
+              },
+              "origin_tab": {
+                "type": "string"
+              },
+              "project": {
+                "type": "string"
+              },
+              "requester_title": {
+                "type": "string"
+              },
+              "requester_is_captain": {
+                "type": "boolean"
+              },
+              "target_tier": {
+                "$ref": "#/$defs/Decider"
+              },
+              "target_machine": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target_tab": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "subject": {
+                "$ref": "#/$defs/Subject"
+              },
+              "captain_note": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "origin_tab",
+              "project",
+              "requester_title",
+              "requester_is_captain",
+              "target_tier",
+              "subject"
+            ]
+          },
+          "Decider": {
+            "description": "Which tier owns or decided an escalation.",
+            "type": "string",
+            "enum": [
+              "auto",
+              "captain",
+              "orchestrator"
+            ]
+          },
+          "Subject": {
+            "description": "What a worker or Captain asks permission or an answer for.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "tool_permission"
+                  },
+                  "tool": {
+                    "type": "string"
+                  },
+                  "input": {
+                    "default": null
+                  },
+                  "detail": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "tool"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "guarded_command"
+                  },
+                  "command": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "command",
+                  "label"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "startup_screen"
+                  },
+                  "screen": {
+                    "$ref": "#/$defs/StartupKind"
+                  },
+                  "folder": {
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "screen",
+                  "folder"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "question"
+                  },
+                  "questions": true,
+                  "summary": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "questions"
+                ]
+              }
+            ]
+          },
+          "StartupKind": {
+            "description": "First-run startup dialog kinds that may be escalated when a folder or MCP server is untrusted.",
+            "type": "string",
+            "enum": [
+              "trust",
+              "mcp_approval",
+              "docs_server"
+            ]
+          },
+          "Decision": {
+            "description": "Decision sent by a Captain or Global Orchestrator via `decide_permission`.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "allow"
+                  },
+                  "note": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "deny"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "reason"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "answer"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "text"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "escalate"
+                  },
+                  "reason": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            ]
+          },
           "TasteScope": {
             "oneOf": [
               {
@@ -103410,7 +105238,7 @@
                     "type": "string"
                   },
                   "decision": {
-                    "$ref": "#/$defs/Decision"
+                    "$ref": "#/$defs/Decision2"
                   },
                   "appId": {
                     "type": "string"
@@ -103526,7 +105354,7 @@
               "landscape_right"
             ]
           },
-          "Decision": {
+          "Decision2": {
             "type": "string",
             "enum": [
               "grant",

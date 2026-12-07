@@ -212,7 +212,8 @@ body.resizing-rows { cursor: row-resize; user-select: none; }
 #composer-footer .controls .sep { height: 14px; }
 #composer-footer .controls #model-button .name { display: inline; }
 
-#composer .controls { display: flex; align-items: center; gap: 4px; min-width: 0; margin-left: -10px; }
+#composer .controls { display: flex; flex: none; align-items: center; gap: 4px; margin-left: -10px; }
+#composer .tools > :not(#tag-hint, .spacer) { flex: none; }
 #composer .controls .block { display: flex; align-items: center; gap: 4px; }
 #composer .controls .block[hidden] { display: none; }
 #composer .controls .sep { width: 1px; height: 16px; margin: 0 2px; background: var(--g-border); flex: none; }

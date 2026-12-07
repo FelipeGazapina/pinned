@@ -101,7 +101,15 @@ impl Settings {
 
     /// Whether a rule or a hook may refuse a call, so none may run unseen.
     pub fn guards(&self) -> bool {
-        !self.deny.is_empty() || !self.ask.is_empty() || self.tools.is_some() || self.hooks.iter().any(|h| h.event == "PreToolUse")
+        !self.deny.is_empty()
+            || !self.ask.is_empty()
+            || self.tools.is_some()
+            || self.hooks.iter().any(|h| h.event == "PreToolUse" && h.matcher != "AskUserQuestion")
+    }
+
+    /// Whether any hook is configured for `event` matching `about`.
+    pub fn has_hook_for(&self, event: &str, about: &str) -> bool {
+        self.hooks.iter().any(|h| h.event == event && matches(&h.matcher, about))
     }
 
     pub fn read_freely<'a>(&mut self, dirs: impl Iterator<Item = &'a Path>) {
@@ -196,9 +204,24 @@ impl Said {
         self.permission == Some(Verdict::Ask)
     }
 
+    /// A hook explicitly allowed the call.
+    pub fn allows(&self) -> bool {
+        self.permission == Some(Verdict::Allow)
+    }
+
     fn take(&mut self, answer: Value, input: &Value) {
         let output = &answer["hookSpecificOutput"];
         self.context.extend(output["additionalContext"].as_str().filter(|text| !text.is_empty()).map(str::to_owned));
+        if output["hookEventName"] == "PermissionRequest" {
+            let decision = &output["decision"];
+            if decision["behavior"] == "deny" {
+                let message = decision["message"].as_str().filter(|s| !s.is_empty()).unwrap_or("A hook refused it.").to_owned();
+                self.block = Some(message);
+            } else if decision["behavior"] == "allow" && self.permission.is_none() {
+                self.permission = Some(Verdict::Allow);
+            }
+            return;
+        }
         let reason = || output["permissionDecisionReason"].as_str().or(answer["reason"].as_str()).unwrap_or("A hook refused it.").to_owned();
         if output["permissionDecision"] == "deny" || answer["decision"] == "block" {
             self.block = Some(reason());
@@ -648,5 +671,40 @@ mod tests {
         assert_eq!(Settings::read(dir.path(), dir.path(), false, &off).run("UserPromptSubmit", &json!({})), Said::default());
         let failed = vec!["The Stop hook `exit 1` failed: it ended with code 1".to_owned()];
         assert_eq!(settings.run("Stop", &json!({})), Said { failed, ..Said::default() }, "a hook that only prints changes nothing, and one that fails is named");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_request_hooks_allow_deny_or_fall_back_and_ask_user_hook_does_not_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook = |matcher: &str, command: &str| json!({ "matcher": matcher, "hooks": [{ "type": "command", "command": command }] });
+        let ask_only = Flags {
+            settings: vec![json!({ "hooks": { "PreToolUse": [hook("AskUserQuestion", "true")] } })],
+            ..Flags::default()
+        };
+        let ask_settings = Settings::read(dir.path(), dir.path(), false, &ask_only);
+        assert!(!ask_settings.guards(), "AskUserQuestion hook alone must not disable Mode::Auto");
+        assert!(ask_settings.has_hook_for("PreToolUse", "AskUserQuestion"));
+        assert!(!ask_settings.has_hook_for("PreToolUse", "Bash"));
+
+        let guarded = Flags {
+            settings: vec![json!({ "hooks": {
+                "PreToolUse": [hook("Bash", "true")],
+                "PermissionRequest": [
+                    hook("Read", r#"printf '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}'"#),
+                    hook("Bash", r#"printf '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"blocked by Captain"}}}'"#),
+                    hook("Write", "true"),
+                ]
+            } })],
+            ..Flags::default()
+        };
+        let settings = Settings::read(dir.path(), dir.path(), false, &guarded);
+        assert!(settings.guards());
+        let read_said = settings.run("PermissionRequest", &json!({ "tool_name": "Read", "tool_input": {} }));
+        assert!(read_said.allows() && read_said.block.is_none());
+        let bash_said = settings.run("PermissionRequest", &json!({ "tool_name": "Bash", "tool_input": {} }));
+        assert_eq!(bash_said.block.as_deref(), Some("blocked by Captain"));
+        let write_said = settings.run("PermissionRequest", &json!({ "tool_name": "Write", "tool_input": {} }));
+        assert!(!write_said.allows() && write_said.block.is_none());
     }
 }

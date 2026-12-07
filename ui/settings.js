@@ -392,8 +392,14 @@ async function pullSettings() {
 }
 
 async function toggleSettings() {
-  if (settingsOpen()) return active ? activate(active) : delete document.body.dataset.page;
+  if (settingsOpen()) {
+    if (active) activate(active);
+    else delete document.body.dataset.page;
+    if (typeof readFollowedThreads === "function") readFollowedThreads();
+    return;
+  }
   document.body.dataset.page = "settings";
+  if (typeof publishThreadWatch === "function") publishThreadWatch();
   picker.hidden = true;
   renderSettingsNav();
   try {
@@ -3728,7 +3734,7 @@ settingsSection({ page: "general", label: "General", icon: "settings", show: () 
   { title: "Global orchestrator", terms: ["global orchestrator orquestrador orchestrator admiral commander host machine busy queue refuse reports memory name auto-merge auto merge automerge approval profile pull request review"] },
   { title: "Always on top", terms: ["optional features always on top pin window acima topo funcionalidades opcionais"] },
   { title: "Run in the background", terms: ["no window background memory ram web app dock hidden segundo plano"] },
-  { title: "Organization", terms: ["sidebar working section auto settle merged inactive threads pull request"] },
+  { title: "Organization", terms: ["sidebar working section auto settle merged inactive threads pull request workflow workflows worker workers idle"] },
   { title: "Send shortcut", terms: ["enter new line multiline cmd ctrl composer"] },
   { title: "Compaction", terms: ["compact context tokens threshold summarize history cache composer never"] },
 ] });

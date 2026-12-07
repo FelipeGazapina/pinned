@@ -103,7 +103,7 @@ function enterNeedsMod(shortcut, text) {
 }
 const needsMod = (text) => enterNeedsMod(sendShortcut, text);
 function touchComposer(mq = matchMedia) {
-  return mq("(pointer: coarse)").matches && !mq("(any-pointer: fine)").matches;
+  return mq("(pointer: coarse)").matches || (mq("(any-pointer: coarse)").matches && mq("(max-width: 768px)").matches);
 }
 function platformEnterMod(e, isMac) {
   return isMac ? e.metaKey : e.ctrlKey;
@@ -211,7 +211,7 @@ function renderComposer(tab) {
   const compacting = tab && compactOffer(tab) && !t.keepHistory;
   const keyHint = keys ? ` (${keys})` : "";
   send.title = blocked || (composer.dataset.sending === "true" ? "Submitting message" : compacting ? `Summarize ${formatTokens(compactOffer(tab))} tokens of history, then send` : working ? `Queue message${keyHint}` : `Send${keyHint}`);
-  prompt.enterKeyHint = touch ? "enter" : "send";
+  prompt.enterKeyHint = touch || needsMod(prompt.value) ? "enter" : "send";
   send.setAttribute("aria-label", send.title);
   renderApproval(tab);
   composer.dataset.asking = !approval.hidden && approval.dataset.kind === "approval";
@@ -1219,6 +1219,10 @@ prompt.addEventListener("keydown", (e) => {
 });
 document.getElementById("send").onclick = () => send();
 document.getElementById("stop").onclick = () => stop();
+// Keeping focus in the prompt on button press stops a phone keyboard from closing and moving the button out from under the tap before click fires.
+composer.querySelector(".tools").addEventListener("mousedown", (e) => {
+  if (e.button === 0 && e.target.closest("button")) e.preventDefault();
+});
 
 /** The thread's prompts, oldest first, without a prompt repeated right after itself. */
 const recallable = (tab) => threadOf(tab).items.filter((i) => i.kind === "user" && i.text.trim()).map((i) => i.text).filter((text, i, all) => text !== all[i - 1]);
@@ -1430,10 +1434,11 @@ async function stop(tab = active) {
 
 const escapePath = (p) => p.replace(/[^\w@%+=:,./-]/g, "\\$&");
 
-/** Files attached to the active thread show above the prompt and go out as escaped paths with it,
+/** Files attached to the thread show above the prompt and go out as escaped paths with it,
  * which claude reads as attachments. */
-function insertPaths(paths, files = []) {
-  const t = threadOf(active);
+function insertPaths(paths, files = [], tab = active) {
+  if (!tab) return;
+  const t = threadOf(tab);
   t.attachments = [...(t.attachments ?? []), ...paths.map((path, i) => ({
     path,
     name: files[i]?.name ?? path.split(/[\\/]/).pop(),
@@ -1441,9 +1446,11 @@ function insertPaths(paths, files = []) {
     size: files[i]?.size ?? null,
     file: files[i] ?? null,
   }))];
-  renderComposer(active);
+  if (tab === active) {
+    renderComposer(active);
+    prompt.focus();
+  }
   renderSidebar();
-  prompt.focus();
 }
 document.getElementById("composer-attach").onclick = () => document.getElementById("attach").click();
 // A picture pasted into the composer joins the strip above it, on this machine too, where the

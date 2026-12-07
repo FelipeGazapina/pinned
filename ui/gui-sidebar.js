@@ -125,7 +125,7 @@ const titling = new Set();
 const nowS = () => Date.now() / 1000;
 const unixOf = (iso) => Date.parse(iso) / 1000 || 0;
 const lastPrompt = (tab) => [...threadOf(tab).items].reverse().find((i) => i.kind === "user");
-const latestUserAt = (tab) => unixOf(lastPrompt(tab)?.at) || tab.view.updated || 0;
+const latestUserAt = (tab) => unixOf(lastPrompt(tab)?.at) || tab.view.updated || tab.view.last_message_at || 0;
 const isPinned = (tab) => sideMarks.pins.includes(threadKey(tab));
 const canSnooze = (tab) => !["asking", "input"].includes(phaseOf(tab));
 const raisedHand = (tab) => {
@@ -136,26 +136,35 @@ const snoozedNow = (tab) => !!sideMarks.snoozed[threadKey(tab)] && sideMarks.sno
 const wokeNow = (tab) => !!sideMarks.snoozed[threadKey(tab)] && !snoozedNow(tab);
 /** The sidebar's settings, as T3 Code's: how projects group and sort, limited threads, the Working
  * shelf, when threads settle on their own, and which thread actions ask first. */
-const sideSettings = { grouping: true, projectOrder: "updated_at", snoozeLimited: false, working: false, onMerge: true, days: 3, keepPrs: false, confirmUnpin: false, confirmArchive: false, confirmDelete: true };
+const sideSettings = { grouping: true, projectOrder: "updated_at", snoozeLimited: false, working: false, onMerge: true, days: 3, keepPrs: false, automatedMinutes: AUTO_SETTLE_DEFAULT_MINUTES, confirmUnpin: false, confirmArchive: false, confirmDelete: true };
 const PROJECT_ORDERS = [["updated_at", "Last user message"], ["created_at", "Created at"], ["manual", "Manual"]];
 try {
   Object.assign(sideSettings, JSON.parse(load("gui-sidebar-settings")));
 } catch {}
-/** A manual settle holds until the next prompt. Auto-settle, as T3 Code's ThreadSettlementService, takes
- * a thread whose pull request closed, or merged, since its last prompt, or one idle for the set days,
- * but not a pinned or live one, one with a PR still open, nor one un-settled since. */
+/** A manual settle holds until the next prompt. Auto-settle delegates to evaluateSettlement in auto-settle.js. */
 function settled(tab) {
-  const at = sideMarks.settled[threadKey(tab)];
-  if (at) return at >= unixOf(lastPrompt(tab)?.at);
-  if (isPinned(tab) || sideMarks.noAutoSettle[threadKey(tab)] || !tab.view.updated || turnLive(tab)) return false;
-  const statuses = prsOf(tab).map((pr) => prStatus(tab, pr));
-  if (statuses.some((s) => !s || s.state === "open" || s.state === "draft")) return false;
-  const unsettledAt = sideMarks.unsettled[threadKey(tab)] ?? 0;
-  const ended = (s) => unixOf(s.state === "merged" ? s.merged_at : s.closed_at);
-  const last = statuses.reduce((a, b) => (!a || ended(b) > ended(a) ? b : a), null);
-  if (last && (last.state === "closed" || sideSettings.onMerge) && ended(last) >= Math.max(latestUserAt(tab), unsettledAt)) return true;
-  if ((sideSettings.keepPrs && statuses.length) || !sideSettings.days) return false;
-  return nowS() - Math.max(tab.view.updated, unsettledAt) > sideSettings.days * 86400;
+  const key = threadKey(tab);
+  const phase = phaseOf(tab);
+  const lastAgentAt = typeof agentsOf === "function" ? Math.max(0, ...agentsOf(tab).map((a) => unixOf(a.updated))) : 0;
+  const starting = typeof turnRuns === "function" ? turnRuns(tab) : false;
+  const waiting = (typeof waitingKindOf === "function" && !!waitingKindOf(tab.view)) || phase === "failed";
+  return evaluateSettlement(
+    {
+      view: tab.view,
+      now: nowS(),
+      manualSettledAt: sideMarks.settled[key],
+      unsettledAt: sideMarks.unsettled[key] ?? 0,
+      pinned: isPinned(tab),
+      noAutoSettle: !!sideMarks.noAutoSettle[key],
+      turnLive: turnLive(tab) || starting || !!tab.view.compacting || (tab.view.queued ?? 0) > 0 || !!tab.view.interrupted,
+      delegating: phase === "delegating",
+      waiting,
+      lastPromptAt: unixOf(lastPrompt(tab)?.at),
+      lastAgentAt,
+      prStatuses: prsOf(tab).map((pr) => prStatus(tab, pr)),
+    },
+    sideSettings,
+  ).settled;
 }
 const saveSideSettings = () => save("gui-sidebar-settings", JSON.stringify(sideSettings));
 /** The settings page's Organization section, T3 Code's labels and limits. */
@@ -171,6 +180,7 @@ function sidebarSettingsHtml() {
     ${toggle("inactive", !!sideSettings.days, "Auto-settle inactive threads", "Sidebar threads with no activity for this long settle automatically.")}
     ${sideSettings.days ? row("days", "Days of inactivity before auto-settle", "Any new activity un-settles a thread automatically.", `<input type="number" id="side-days" min="1" max="90" value="${sideSettings.days}" aria-label="Days of inactivity before auto-settle">`) : ""}
     ${sideSettings.days ? toggle("keepPrs", sideSettings.keepPrs, "Keep threads with a PR", "Inactivity does not settle threads with a pull request. Merge and close still do.") : ""}
+    ${row("automatedMinutes", "Auto-settle idle workflows and workers", "Settle finished workflow sessions and delegated workers after this long idle. New activity brings them back.", `<select id="side-automatedMinutes" aria-label="Auto-settle idle workflows and workers">${autoSettleOptions(sideSettings.automatedMinutes)}</select>`)}
     <h2 class="looks-title">Confirmations</h2>
     ${toggle("confirmUnpin", sideSettings.confirmUnpin, "Unpin confirmation", "Ask before unpinning a thread from the pinned section.")}
     ${toggle("confirmArchive", sideSettings.confirmArchive, "Archive confirmation", "Ask before archiving a thread.")}
@@ -284,6 +294,7 @@ function bindSidebarSettings() {
   const on = (key) => root.querySelector(`#side-${key}`);
   for (const key of ["grouping", "snoozeLimited", "working", "onMerge", "confirmUnpin", "confirmArchive", "confirmDelete"]) on(key).onchange = (e) => change(() => (sideSettings[key] = e.target.checked));
   on("projectOrder").onchange = (e) => change(() => (sideSettings.projectOrder = e.target.value));
+  on("automatedMinutes").onchange = (e) => change(() => (sideSettings.automatedMinutes = autoSettleMinutes(e.target.value)));
   on("inactive").onchange = (e) => {
     change(() => (sideSettings.days = e.target.checked ? 3 : null));
     rebuild();
@@ -417,7 +428,8 @@ async function askFavicon(tab, key) {
   const url = await callOn(tab.machine, { cmd: "favicon", tab: tab.view.id }).catch(() => was);
   favicons.set(key, { url, at: Date.now() });
   if (url === was || !guiOn()) return;
-  renderSidebar();
+  if (typeof scheduleGuiDraw === "function") scheduleGuiDraw({ sidebar: true });
+  else renderSidebar();
   if (active && !crumbEl.querySelector("input.rename")) crumbEl.innerHTML = crumbHtml(active, subagentShown());
 }
 /** T3 Code's project icon: the project's favicon, or else a monogram of its name. */
@@ -504,10 +516,9 @@ async function openGlobalChat() {
   }
 }
 
-function renderSidebar() {
+function renderSidebar({ repaintThread = true } = {}) {
   if (document.activeElement?.matches("#thread-list input.rename") || rowDrag?.started) return;
-  const perf = globalThis.pinnedPerf;
-  const t0 = perf ? performance.now() : 0;
+  const endRender = globalThis.pinnedPerf?.startRender("renderSidebar");
   try {
     snoozeLimitStops();
     for (const tab of tabs) if (!firstSeen.has(tab.key)) firstSeen.set(tab.key, nowS());
@@ -523,9 +534,9 @@ function renderSidebar() {
     drawSidebarToggle();
     tickDurations();
     scheduleWake();
-    modelChanged();
+    modelChanged({ repaintThread });
   } finally {
-    if (perf) perf.recordRender("renderSidebar", performance.now() - t0);
+    endRender?.();
   }
 }
 
@@ -678,9 +689,10 @@ function finishedHead(of, count, depth) {
 /** The sidebar's spawnRows: a worker is finished when its turn ended and nothing under it works. */
 const sideLook = { folded: isFolded, finished: (tab) => threadState(tab) === "done", opened: (tab) => finishedOpen.has(threadKey(tab)), shown: (tab) => tab === active };
 function shelfRows(list) {
-  const { roots, kids } = spawnTree(list);
+  const { live, settled: settledList } = partitionSettled(list, (tab) => sectionOf(tab) === "settled");
+  const { roots, kids } = spawnTree(live);
   const branch = (tab) => spawnRows(tab, kids, sideLook).map(spawnRow);
-  const by = { pinned: [], active: [], working: [], snoozed: [], settled: [] };
+  const by = { pinned: [], active: [], working: [], snoozed: [], settled: settledList };
   for (const tab of roots) by[sectionOf(tab)].push(tab);
   const anchor = (t) => Math.max(firstSeen.get(t.key) ?? 0, sideMarks.unsettled[threadKey(t)] ?? 0, sideSettings.working ? Math.max(latestUserAt(t), returnedAt.get(t.key) ?? 0) : 0);
   by.pinned.sort((a, b) => sideMarks.pins.indexOf(threadKey(a)) - sideMarks.pins.indexOf(threadKey(b)));
@@ -691,7 +703,7 @@ function shelfRows(list) {
   by.active.sort((a, b) => rank(a) - rank(b) || anchor(b) - anchor(a) || b.view.opened - a.view.opened);
   by.working.sort((a, b) => Math.max(firstSeen.get(b.key) ?? 0, latestUserAt(b)) - Math.max(firstSeen.get(a.key) ?? 0, latestUserAt(a)));
   by.snoozed.sort((a, b) => sideMarks.snoozed[threadKey(a)].until - sideMarks.snoozed[threadKey(b)].until);
-  const settledAt = (t) => sideMarks.settled[threadKey(t)] || latestUserAt(t);
+  const settledAt = (t) => sideMarks.settled[threadKey(t)] || autoSettleIdleSince({ updated: t.view.updated, lastMessageAt: t.view.last_message_at, lastPromptAt: unixOf(lastPrompt(t)?.at) });
   by.settled.sort((a, b) => settledAt(b) - settledAt(a));
   for (const shelf of [by.working, by.settled]) shelf.sort((a, b) => isOrchestrator(b) - isOrchestrator(a));
   const rows = [...by.pinned.flatMap(branch), ...projectRows(by.active, kids, branch)];

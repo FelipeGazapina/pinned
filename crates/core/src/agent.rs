@@ -186,6 +186,15 @@ pub enum ProjectTool {
     },
     /// A Capitão's: tells the global orchestrator `text` now, mid-work.
     TellOrchestrator { text: String },
+    /// A Captain's or Global Orchestrator's: decides a pending permission, startup trust, or question escalation.
+    DecidePermission {
+        id: String,
+        decision: String,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        answer: Option<String>,
+    },
     /// A Captain's: `plan::set`, a plan written or rewritten as lists of steps.
     PlanSet(crate::plan::SetCall),
     /// A Captain's: `plan::step`, a report on one step.
@@ -545,6 +554,12 @@ pub enum Message {
     DelegationStats {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         days: Option<u64>,
+    },
+    /// Asks the machine to resolve a permission, startup trust, or open question through the
+    /// escalation ladder before falling back to a human prompt.
+    Escalate {
+        tab: String,
+        subject: crate::escalation::Subject,
     },
 }
 

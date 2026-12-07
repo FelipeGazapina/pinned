@@ -166,6 +166,9 @@ fn files(dir: &Path, depth: usize, want: &dyn Fn(&Path) -> bool) -> Vec<PathBuf>
     let Ok(entries) = std::fs::read_dir(dir) else { return vec![] };
     let mut out = vec![];
     for path in entries.flatten().map(|e| e.path()) {
+        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.')) {
+            continue;
+        }
         if path.is_dir() {
             if depth > 0 {
                 out.extend(files(&path, depth - 1, want));
@@ -253,6 +256,7 @@ mod tests {
         let claude = home.path().join(".claude");
         write(&claude.join("commands/ship.md"), "---\ndescription: \"Ship it\"\n---\nRun the release.");
         write(&claude.join("commands/tools/lint.md"), "# Lint the code\n\nRun the linter.");
+        write(&claude.join("skills/.trash/123/trashed/SKILL.md"), "---\nname: trashed\n---\n");
         write(&home.path().join(".claude.json"), r#"{"oauthAccount":{"organizationUuid":"org","accountUuid":"me"}}"#);
         write(&claude.join("skills/synced/org_me/brainstorm/SKILL.md"), "---\nname: brainstorm\ndescription: >\n  Ideas, many\n  of them\n---\n");
         write(&claude.join("skills/synced/org_before/stale/SKILL.md"), "---\nname: stale\n---\n");
@@ -263,6 +267,7 @@ mod tests {
         write(&synced.join("finance/commands/close.md"), "Close the month");
         write(&project.path().join(".claude/commands/deploy.md"), "Deploy to staging");
         write(&project.path().join(".claude/commands/compact.md"), "Mine, not claude's");
+        write(&project.path().join(".claude/skills/.trash/456/proj-trashed/SKILL.md"), "---\nname: proj-trashed\n---\n");
         let plugin = home.path().join("plugins/kit");
         write(&plugin.join("skills/unslop/SKILL.md"), "---\nname: unslop\ndescription: Cut AI tells\n---\n");
         write(&home.path().join("plugins/off/commands/hidden.md"), "Off");
