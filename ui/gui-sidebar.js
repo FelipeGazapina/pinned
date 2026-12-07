@@ -2174,7 +2174,7 @@ function addProject(machine = active?.machine) {
 document.getElementById("new-thread").onclick = (e) => newThread(e.shiftKey);
 document.getElementById("add-project").onclick = () => addProject();
 
-const closedEntry = (tab) => ({ machine: tab.machine, cwd: tab.view.cwd, session: threadOf(tab).session, title: sideMarks.titles[threadKey(tab)], pinned: isPinned(tab) });
+const closedEntry = (tab) => ({ machine: tab.machine, cwd: tab.view.cwd, session: threadOf(tab).session ?? tab.view.session ?? null, title: sideMarks.titles[threadKey(tab)], pinned: isPinned(tab) });
 /** Called as a tab closes, so ⌘⇧T can bring its conversation back, unless it was archived or deleted. */
 function rememberClosed(tab) {
   if (!tab.forget) pushClosed({ thread: closedEntry(tab) });
@@ -2220,12 +2220,20 @@ function forget(tab) {
   selected.delete(tab.key);
   closeTab(tab);
 }
-/** T3 Code's Archive: the session closes and Settings keeps it, to bring back with Unarchive. */
+/** T3 Code's Archive: the session closes and Settings keeps it, to bring back with Unarchive.
+ * A thread with no conversation yet simply closes without adding an archive entry. */
 async function archiveThread(tab) {
   if (turnLive(tab)) return;
-  if (sideSettings.confirmArchive && !(await confirmAction(`Archive thread "${esc(threadTitle(tab))}"?`, "Settings › Archive keeps it to bring back.", "Archive"))) return;
-  archived.push({ ...closedEntry(tab), name: threadTitle(tab), project: projectName(tab), at: nowS(), created: unixOf(threadOf(tab).items[0]?.at) || undefined });
-  saveArchived();
+  const entry = closedEntry(tab);
+  if (sideSettings.confirmArchive && !(await confirmAction(
+    entry.session ? `Archive thread "${esc(threadTitle(tab))}"?` : `Close thread "${esc(threadTitle(tab))}"?`,
+    entry.session ? "Settings › Archive keeps it to bring back." : "This thread has no conversation to keep in Archive.",
+    entry.session ? "Archive" : "Close",
+  ))) return;
+  if (entry.session) {
+    archived.push({ ...entry, name: threadTitle(tab), project: projectName(tab), at: nowS(), created: unixOf(threadOf(tab).items[0]?.at) || undefined });
+    saveArchived();
+  }
   forget(tab);
 }
 async function deleteThreads(list) {
