@@ -15703,6 +15703,26 @@ while True:
 
     #[test]
     #[cfg(unix)]
+    fn an_unqueue_retried_after_a_crash_between_the_two_ledger_writes_answers_cancelado_and_types_nothing() {
+        let (m, dir, path, tab, file) = busy_captain_with_two_waiting("unqueue-crash");
+        let (ledger, cancelled_file) = (dir.join("config").join("captain-requests.json"), dir.join("config").join("captain-requests-cancelled.json"));
+        let before = std::fs::read(&ledger).unwrap();
+
+        assert_eq!(unqueue(&m, &path, "r-2"), Ok(json!({ "outcome": "cancelado", "tab": tab })));
+        std::fs::write(&ledger, &before).unwrap();
+        let ids = |file: &Path| serde_json::from_slice::<Vec<Value>>(&std::fs::read(file).unwrap()).unwrap().iter().map(|e| e["request_id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!((ids(&ledger), ids(&cancelled_file)), (vec!["r-1".to_owned(), "r-2".into(), "r-3".into()], vec!["r-2".to_owned()]), "the crash left r-2 in both files");
+
+        let reloaded = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        assert_eq!(unqueue(&reloaded, &path, "r-2"), Ok(json!({ "outcome": "cancelado", "tab": tab })), "the unqueue retried after the crash");
+        assert_eq!(enqueue(&reloaded, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "cancelado", "tab": tab })), "the same request_id sent after the crash");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(std::fs::read(&file).unwrap(), SHIP_THE_FORM, "a cancelled message was typed after the crash");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn unqueue_refuses_another_projects_path_and_a_request_id_that_was_never_sent() {
         let (m, dir, path, tab, _file) = busy_captain_with_two_waiting("unqueue-unknown");
         let elsewhere = dir.join("other").display().to_string();

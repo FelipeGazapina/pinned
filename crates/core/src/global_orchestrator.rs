@@ -262,10 +262,10 @@ impl Ledger {
         self.turns.clone()
     }
 
-    /// The message `request_id`. One an older app handed after this app took it back is found as
-    /// what that app made of it.
+    /// The message `request_id`. One taken back is found as cancelled, even while `LEDGER_FILE`
+    /// still holds it, as after a crash mid-`cancel` or a hand-off by an app from before `unqueue`.
     pub fn find(&self, request_id: &str) -> Option<&Sent> {
-        self.sent.iter().chain(&self.cancelled).find(|s| s.request_id == request_id)
+        self.cancelled.iter().chain(&self.sent).find(|s| s.request_id == request_id)
     }
 
     pub fn record(&mut self, sent: Sent) {
@@ -287,13 +287,22 @@ impl Ledger {
         changed
     }
 
-    /// Marks the queued message `request_id` taken back, and answers what a repeat answers.
+    /// Marks the queued message `request_id` taken back, and answers what a repeat answers. It is
+    /// saved to `CANCELLED_FILE` before it leaves `LEDGER_FILE`, so a crash between the two leaves it
+    /// cancelled. None when it is not queued or `CANCELLED_FILE` cannot be written.
     pub fn cancel(&mut self, request_id: &str) -> Option<Handoff> {
         let index = self.sent.iter().position(|s| s.request_id == request_id && s.progress == Progress::Queued)?;
-        let mut sent = self.sent.remove(index);
-        sent.handoff = Handoff::Cancelled { tab: sent.handoff.tab().to_owned() };
-        let handoff = sent.handoff.clone();
-        push_kept(&mut self.cancelled, sent);
+        let mut taken = self.sent[index].clone();
+        taken.handoff = Handoff::Cancelled { tab: taken.handoff.tab().to_owned() };
+        let handoff = taken.handoff.clone();
+        let mut cancelled = self.cancelled.clone();
+        push_kept(&mut cancelled, taken);
+        if let Some(dir) = &self.dir {
+            let _ = std::fs::create_dir_all(dir);
+            write_entries(&dir.join(CANCELLED_FILE), &cancelled).ok()?;
+        }
+        self.cancelled = cancelled;
+        self.sent.remove(index);
         self.changed();
         Some(handoff)
     }
@@ -345,10 +354,7 @@ impl Ledger {
     fn save(&self) {
         let Some(dir) = &self.dir else { return };
         let _ = std::fs::create_dir_all(dir);
-        write_entries(&dir.join(LEDGER_FILE), &self.sent);
-        if !self.cancelled.is_empty() {
-            write_entries(&dir.join(CANCELLED_FILE), &self.cancelled);
-        }
+        let _ = write_entries(&dir.join(LEDGER_FILE), &self.sent);
     }
 }
 
@@ -373,12 +379,11 @@ fn read_entries(file: &Path) -> Vec<Sent> {
         .collect()
 }
 
-fn write_entries(file: &Path, entries: &[Sent]) {
-    let Ok(bytes) = serde_json::to_vec_pretty(entries) else { return };
+fn write_entries(file: &Path, entries: &[Sent]) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(entries)?;
     let tmp = file.with_extension("json.tmp");
-    if std::fs::write(&tmp, bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, file);
-    }
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, file)
 }
 
 /// What a Capitão tells the global orchestrator, at the end of a turn one of its messages started
@@ -1820,7 +1825,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cancelled_request_that_an_older_app_then_typed_answers_what_that_app_did() {
+    fn a_cancelled_request_that_an_older_app_then_typed_still_answers_cancelado() {
         let dir = tempfile::tempdir().unwrap();
         let mut ledger = Ledger::load(Some(dir.path()));
         ledger.record(Sent { request_id: "r2".into(), sender: "Orquestrador".into(), project: "/p".into(), handoff: Handoff::Queued { tab: "t".into(), position: 1 }, progress: Progress::Queued, at: 7 });
@@ -1829,7 +1834,7 @@ mod tests {
         std::fs::write(dir.path().join(LEDGER_FILE), older.to_string()).unwrap();
 
         let ledger = Ledger::load(Some(dir.path()));
-        assert_eq!(ledger.find("r2").map(|s| (s.handoff.clone(), s.progress)), Some((Handoff::Delivered { tab: "t".into() }, Progress::InFlight)));
+        assert_eq!(ledger.find("r2").map(|s| (s.handoff.clone(), s.progress)), Some((Handoff::Cancelled { tab: "t".into() }, Progress::Queued)));
     }
 
     #[test]
