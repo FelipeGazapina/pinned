@@ -10797,6 +10797,10 @@
                 "default": {
                   "kind": "none"
                 }
+              },
+              "readsSession": {
+                "description": "Also reads the last reply of the run's session, framed as untrusted text, besides the\ntrigger. A session step must come before it on every path.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -26642,6 +26646,10 @@
                 "default": {
                   "kind": "none"
                 }
+              },
+              "readsSession": {
+                "description": "Also reads the last reply of the run's session, framed as untrusted text, besides the\ntrigger. A session step must come before it on every path.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -38329,6 +38337,10 @@
                 "default": {
                   "kind": "none"
                 }
+              },
+              "readsSession": {
+                "description": "Also reads the last reply of the run's session, framed as untrusted text, besides the\ntrigger. A session step must come before it on every path.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -50990,6 +51002,10 @@
                 "default": {
                   "kind": "none"
                 }
+              },
+              "readsSession": {
+                "description": "Also reads the last reply of the run's session, framed as untrusted text, besides the\ntrigger. A session step must come before it on every path.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -60736,6 +60752,10 @@
                 "default": {
                   "kind": "none"
                 }
+              },
+              "readsSession": {
+                "description": "Also reads the last reply of the run's session, framed as untrusted text, besides the\ntrigger. A session step must come before it on every path.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -62729,6 +62749,10 @@
                 "default": {
                   "kind": "none"
                 }
+              },
+              "readsSession": {
+                "description": "Also reads the last reply of the run's session, framed as untrusted text, besides the\ntrigger. A session step must come before it on every path.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -71894,6 +71918,10 @@
                 "default": {
                   "kind": "none"
                 }
+              },
+              "readsSession": {
+                "description": "Also reads the last reply of the run's session, framed as untrusted text, besides the\ntrigger. A session step must come before it on every path.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -75001,6 +75029,10 @@
                 "default": {
                   "kind": "none"
                 }
+              },
+              "readsSession": {
+                "description": "Also reads the last reply of the run's session, framed as untrusted text, besides the\ntrigger. A session step must come before it on every path.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -85840,6 +85872,10 @@
                 "default": {
                   "kind": "none"
                 }
+              },
+              "readsSession": {
+                "description": "Also reads the last reply of the run's session, framed as untrusted text, besides the\ntrigger. A session step must come before it on every path.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -91514,6 +91550,10 @@
                 "default": {
                   "kind": "none"
                 }
+              },
+              "readsSession": {
+                "description": "Also reads the last reply of the run's session, framed as untrusted text, besides the\ntrigger. A session step must come before it on every path.",
+                "type": "boolean"
               }
             },
             "required": [
