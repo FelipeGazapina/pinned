@@ -722,6 +722,20 @@ A run on a PostHog error has no Slack thread and no Linear issue, so `pinned sta
 a group**, **File an issue**, **Work an issue**, **Move issue** and **Stage picked** steps. Team
 bots can't use this trigger yet.
 
+**Post in a channel** is the step for these runs. It posts a new message in a Slack channel,
+through the workflow's bot, and it is not a thread reply, so it needs no thread and no Linear
+issue. The channel comes only from the step, by name or id. The message can fill in values from
+the run, such as `{{trigger.title}}` and `{{trigger.url}}`. To post what a session found, the
+workflow's own prompt must tell the session to run `pinned run set slack_message "…"`, and the
+message then reads `{{vars.slack_message}}`. The post waits for the session's turn to end and
+takes the last value the session set. If the variable is empty or was never set, the step posts
+nothing and the run fails and says why. A `{{…}}` the run does not have does the same. The bot
+must be in the channel: invite it with `/invite @your-bot`. A filled value never mentions anyone,
+so only what the step itself says can ping a person or a group. **Run now** and schedules open
+only the first session, so this step never posts for them, and a save refuses a workflow whose
+triggers are only those two. A pinned version without this step reads a workflow that has it as
+empty, so take the step out before you go back to an older app or hub.
+
 ### One session per issue
 
 An issue gets one session across all workflows. A Linear workflow does not start a session
