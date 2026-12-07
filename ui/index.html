@@ -143,7 +143,7 @@
           <div id="dictation-feedback" role="status" hidden></div>
           <div class="box">
             <div id="attachments" hidden></div>
-            <textarea id="prompt" rows="1" placeholder="Ask anything"></textarea>
+            <textarea id="prompt" rows="1" enterkeyhint="enter" placeholder="Ask anything"></textarea>
             <div class="tools">
               <span class="controls"><button type="button" id="model-button" class="pick" title="Model (⇧⌘M)"><i data-icon="claude"></i><span class="name">Default</span><i data-icon="chevron-down"></i></button>
                 <span class="block" id="traits-block" hidden><span class="sep"></span><button type="button" id="traits-button" class="pick" title="Reasoning (⇧⌘E)"></button></span>
@@ -220,6 +220,7 @@
 <script src="vendor/xterm.js"></script>
 <script src="vendor/addon-fit.js"></script>
 <script src="perf.js"></script>
+<script src="telemetry.js"></script>
 <script src="transport.js"></script>
 <script src="connection.js"></script>
 <script src="hub.js"></script>
@@ -249,6 +250,7 @@
 <script src="gui-tooltip.js"></script>
 <script src="gui-appearance.js"></script>
 <script src="global-chat.js"></script>
+<script src="auto-settle.js"></script>
 <script src="gui-sidebar.js"></script>
 <script src="agent-surface.js"></script>
 <script src="link-route.js"></script>

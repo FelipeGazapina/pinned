@@ -68,6 +68,7 @@ impl Hub {
             learning_db: None,
             access: Default::default(),
             reports: None,
+            telemetry: None,
             sync_limits: Default::default(),
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();

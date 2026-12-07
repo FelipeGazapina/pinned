@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.18.20 (2026-12-07)
+
+### Added
+
+- Permissions and open questions in Claude Code and Antigravity sessions now escalate through a four-tier chain (Worker, Captain, Global Orchestrator, and then Needs you), resolving routine prompts, trusted folders, startup checks, and guarded commands before notifying you.
+- Idle workflow sessions and Captain workers auto-settle on their own after the timeout set in Settings › Organization (30 minutes by default).
+
+### Fixed
+
+- On phones, Enter inserts a new line instead of becoming Send on devices that also report a fine pointer, and tapping the send button submits on the first tap without the closing keyboard eating the click.
+- The composer tag hint no longer overlaps controls when space is tight, and local files dropped into a chat thread upload so the agent can read them.
+- Project listing runs off the main thread, GUI redraws coalesce to keep the interface responsive, telemetry reporting is fixed, and skill sync streams hashes and gzip archives within memory bounds.
+- Skill sync and `/reload-skills` ignore Claude Code and OS runtime artifacts (`.trash`, `.in_use`, `.orphaned_at`, `.DS_Store`, and dot-prefixed entries under `skills/`).
+
+## 0.18.19 (2026-12-04)
+
+### Fixed
+
+- The desktop prompt box stays tall enough to click comfortably, focuses when you click anywhere on its open space, and no longer shows scrollbars over the placeholder or short drafts.
+
+## 0.18.18 (2026-12-04)
+
+### Added
+
+- pinned tells its makers which features people use, how long things take and where pinned's own code breaks. It never includes what you type, your code, file or project names, or the text of an error. It is on by default on a hub set up for it. Settings › Account has Share usage and errors, one switch for every device of your account. A hub that isn't set up for it sends nothing and shows no switch.
+- The PostHog card in Connectors opens the pages that have its values: the project's settings for the project id, and the API key form with the query permission already set. The links follow US cloud, EU cloud or your own address.
+
+### Fixed
+
+- A draft with a #project tag, a file or a mention keeps its text on the same lines as the cursor, in the font and size you chose, and stays visible while the composer is small.
+
 ## 0.18.17 (2026-12-03)
 
 ### Fixed

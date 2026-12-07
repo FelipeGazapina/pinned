@@ -42,6 +42,7 @@ let hub = null;
 const hubUp = () => hub?.online === true;
 
 const tabs = [];
+globalThis.tabs = tabs;
 let active = null;
 
 const keyOf = (machine, id) => `${machine}:${id}`;
@@ -828,8 +829,7 @@ function closeTab(tab) {
   removeTab(tab, true);
   render();
   closing.add(tab.key);
-  // The app quits with its last tab while signed out, so the local close goes through its own command.
-  const closed = tab.machine === LOCAL ? invoke("close_tab", { tab: tab.view.id }) : callOn(tab.machine, { cmd: "close_tab", tab: tab.view.id });
+  const closed = tab.machine === LOCAL ? localTransport.close(tab.view.id) : callOn(tab.machine, { cmd: "close_tab", tab: tab.view.id });
   closed.catch(console.warn).finally(() => closing.delete(tab.key));
 }
 
@@ -878,9 +878,15 @@ function show(tab) {
     t.el.hidden = t !== tab;
     t.button.classList.toggle("active", t === tab);
   }
-  refit(tab);
-  wakeSession(tab);
-  render();
+  if (guiOn() && document.body.dataset.drawer !== "open") {
+    render();
+    refit(tab);
+    wakeSession(tab);
+  } else {
+    refit(tab);
+    wakeSession(tab);
+    render();
+  }
   // On a phone the prompt's focus raises the keyboard over the thread just picked.
   if (!pickerOpen() && !settingsOpen() && !(guiOn() && touchComposer())) focusInput();
   markSeen(tab);
@@ -936,8 +942,7 @@ function refit(tab) {
 }
 
 function render() {
-  const perf = globalThis.pinnedPerf;
-  const t0 = perf ? performance.now() : 0;
+  const endRender = globalThis.pinnedPerf?.startRender("render");
   try {
     for (const tab of tabs) {
       const remote = tab.machine !== LOCAL;
@@ -973,7 +978,7 @@ function render() {
         ? `limit, continues ${new Date(active.view.resume_at * 1000).toLocaleTimeString(APP_LOCALE, { hour: "2-digit", minute: "2-digit" })}`
         : STATUS_TEXT[statusOf(active)];
   } finally {
-    if (perf) perf.recordRender("render", performance.now() - t0);
+    endRender?.();
   }
 }
 
@@ -1211,7 +1216,7 @@ function pasteInto(tab, text) {
 
 // Claude Code attaches an image when a file path is pasted, so an attached file becomes a paste of its escaped path.
 function pastePaths(tab, paths, files) {
-  if (guiOn() && tab === active) return insertPaths(paths, files);
+  if (guiOn()) return insertPaths(paths, files, tab);
   pasteInto(tab, paths.map((p) => p.replace(/[^\w@%+=:,./-]/g, "\\$&")).join(" ") + " ");
   tab.term.focus();
 }
@@ -1268,16 +1273,34 @@ attachInput.onchange = () => {
   attachInput.value = "";
 };
 
-TAURI?.webview.getCurrentWebview().onDragDropEvent(async ({ payload }) => {
-  if (payload.type !== "drop" || !active || dialogOpen()) return;
-  const tab = threadAt(payload.position) ?? active;
-  if (tab.machine === LOCAL) return tab.view.running && pastePaths(tab, payload.paths);
+const DROPPED_IMAGE_MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", bmp: "image/bmp", avif: "image/avif" };
+const droppedMime = (name) => {
+  const dot = name.lastIndexOf(".");
+  return dot >= 0 ? DROPPED_IMAGE_MIME[name.slice(dot + 1).toLowerCase()] ?? "" : "";
+};
+
+// In chat UI (and on remote machines) dropped files are saved into the machine's uploads folder
+// immediately: macOS floating screenshots live in a temp directory that disappears shortly after
+// the drop, and the global orchestrator's file tools only read its own uploads folder.
+async function dropPaths(tab, paths) {
+  if (!tab || !paths?.length) return;
+  if (tab.machine === LOCAL && !guiOn()) return tab.view.running && pastePaths(tab, paths);
+  if (!tab.view.running) return showAttachNote(`Start ${agentOf(tab)} in this tab first.`, true);
   try {
-    const files = await Promise.all(payload.paths.map(async (path) => new File([await invoke("read_dropped", { path })], path.split(/[\\/]/).pop())));
+    const files = await Promise.all(paths.map(async (path) => {
+      const name = path.split(/[\\/]/).pop();
+      return new File([await invoke("read_dropped", { path })], name, { type: droppedMime(name) });
+    }));
     await attachFiles(tab, files);
   } catch (e) {
     showAttachNote(String(e), true);
   }
+}
+
+TAURI?.webview.getCurrentWebview().onDragDropEvent(async ({ payload }) => {
+  if (payload.type !== "drop" || !active || dialogOpen()) return;
+  const tab = threadAt(payload.position) ?? active;
+  await dropPaths(tab, payload.paths);
 });
 
 // The app gets drops from Tauri above; a browser gets them here.
@@ -1615,6 +1638,7 @@ function connectHub(signedIn) {
       if (typeof fetchStuckBoxes === "function") fetchStuckBoxes();
       marksHub.hello(frame.account.id).catch(console.warn);
       showAgentConsent();
+      globalThis.pinnedTelemetry?.hello(hub);
     },
     machines: (list, tabs) => showMachines(list, tabs),
     marks: (rows) => marksHub.push(rows),
@@ -1689,6 +1713,7 @@ function disconnectHub() {
   delete machines.get(LOCAL)?.ownView;
   delete machines.get(LOCAL)?.syncStopped;
   resetAgentSurface();
+  globalThis.pinnedTelemetry?.leave();
   render();
 }
 

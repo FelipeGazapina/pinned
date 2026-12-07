@@ -349,3 +349,306 @@ test("the routing strip says where a paragraph goes, and that a missing Captain 
   assert.match(two, /<span class="preview">#pinned sobe<\/span><span class="where">Goes to <b>Captain pinned<\/b> on Mac mini\.<\/span>/);
   assert.match(two, /<div class="route ambiguous" data-index="1">.*<span class="where">site is on 2 machines<\/span><span class="choices"><button type="button" data-machine="macbook">@macbook<\/button>/);
 });
+
+function splitSelectors(header) {
+  const out = [];
+  let depth = 0;
+  let quote = "";
+  let start = 0;
+  for (let i = 0; i < header.length; i++) {
+    const ch = header[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < header.length) i++;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "(" || ch === "[") depth++;
+    else if (ch === ")" || ch === "]") depth = Math.max(0, depth - 1);
+    else if (ch === "," && depth === 0) {
+      const part = header.slice(start, i).trim();
+      if (part) out.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = header.slice(start).trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+function cssRules(source, atRules = []) {
+  const css = source.replace(/\/\*[\s\S]*?\*\//g, "");
+  const rules = [];
+  const len = css.length;
+  let i = 0;
+  while (i < len) {
+    while (i < len && /\s/.test(css[i])) i++;
+    if (i >= len) break;
+    const headerStart = i;
+    let quote = "";
+    let depth = 0;
+    while (i < len) {
+      const ch = css[i];
+      if (quote) {
+        if (ch === "\\" && i + 1 < len) i++;
+        else if (ch === quote) quote = "";
+        i++;
+        continue;
+      }
+      if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === "(" || ch === "[") depth++;
+      else if (ch === ")" || ch === "]") depth = Math.max(0, depth - 1);
+      else if (depth === 0 && (ch === "{" || ch === ";")) break;
+      i++;
+    }
+    if (i >= len) break;
+    const header = css.slice(headerStart, i).trim();
+    if (css[i] === ";") {
+      i++;
+      continue;
+    }
+    i++;
+    const bodyStart = i;
+    let brace = 1;
+    quote = "";
+    while (i < len && brace > 0) {
+      const ch = css[i];
+      if (quote) {
+        if (ch === "\\" && i + 1 < len) i++;
+        else if (ch === quote) quote = "";
+      } else if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === "{") brace++;
+      else if (ch === "}") brace--;
+      i++;
+    }
+    const body = css.slice(bodyStart, i - 1);
+    if (header.startsWith("@")) {
+      if (/^@(?:media|supports|container|layer)\b/i.test(header)) {
+        rules.push(...cssRules(body, [...atRules, header]));
+      }
+      continue;
+    }
+    for (const selector of splitSelectors(header)) {
+      rules.push({ selector, body, atRules });
+    }
+  }
+  return rules;
+}
+
+test("no stylesheet loaded by index.html leaks .pl or .mention rules onto #prompt-mirror", () => {
+  assert.deepEqual(
+    cssRules(`.a { color: red; }\n@media (min-width: 769px) { :is(.x, .pl) { font-size: 13px; } }`).map((r) => r.selector),
+    [".a", ":is(.x, .pl)"],
+  );
+  const index = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  const hrefs = [...index.matchAll(/<link rel="stylesheet" href="([^"]+)">/g)].map((m) => m[1]).filter((h) => !h.startsWith("vendor/"));
+  const leaks = [];
+  const targetsClass = (selector, cls) => new RegExp(`(?:^|[\\s>+~,(])(?:[a-z*][\\w-]*)?\\.${cls}(?=$|[\\s>+~.,:#[)])`, "i").test(selector);
+  for (const href of hrefs) {
+    const css = readFileSync(new URL(`./${href}`, import.meta.url), "utf8");
+    for (const { selector } of cssRules(css)) {
+      if (targetsClass(selector, "pl") && !/^#panel-body\[data-kind="plan"\]\s/.test(selector) && !/^#prompt-mirror\b/.test(selector)) {
+        leaks.push(`${href}: ${selector}`);
+      }
+      if (targetsClass(selector, "mention") && !/^\.md\s/.test(selector) && !/^#prompt-mirror\b/.test(selector)) {
+        leaks.push(`${href}: ${selector}`);
+      }
+    }
+  }
+  assert.deepEqual(leaks, []);
+});
+
+test("#prompt-mirror stays aligned with #prompt across custom fonts, chips, resting/slim and coarse pointers", () => {
+  const composerRules = cssRules(readFileSync(new URL("./gui-composer.css", import.meta.url), "utf8"));
+  const styleRules = cssRules(readFileSync(new URL("./style.css", import.meta.url), "utf8"));
+
+  const baseMirror = composerRules.find((r) => r.selector === "#prompt-mirror" && !r.atRules.length);
+  assert.ok(baseMirror, "standalone #prompt-mirror rule exists");
+  assert.match(baseMirror.body, /var\(--prompt-size,\s*14px\)/);
+  assert.match(baseMirror.body, /var\(--prompt-font,\s*var\(--g-sans\)\)/);
+
+  const chipRule = composerRules.find((r) => r.selector === "#prompt-mirror .chip" && !r.atRules.length);
+  assert.ok(chipRule, "#prompt-mirror .chip rule exists");
+  assert.match(chipRule.body, /\bborder:\s*0\b/);
+  assert.match(chipRule.body, /\bmin-width:\s*0\b/);
+  assert.match(chipRule.body, /\bmin-height:\s*0\b/);
+
+  const transparentPrompt = composerRules.find((r) => r.selector.includes('[data-chips="true"]') && r.selector.endsWith("#prompt"));
+  assert.ok(transparentPrompt, "transparent prompt rule for chips exists");
+  assert.match(transparentPrompt.selector, /:not\(\[data-resting="true"\],\s*\[data-slim="true"\]\)/);
+
+  const coarseTextarea = styleRules.find((r) => r.atRules.some((a) => a.includes("pointer: coarse")) && /\btextarea\b/.test(r.selector));
+  assert.ok(coarseTextarea, "coarse-pointer textarea rule exists");
+  assert.match(coarseTextarea.selector, /textarea:not\(#prompt\)/);
+
+  const coarsePrompt = composerRules.find((r) => r.atRules.some((a) => a.includes("pointer: coarse")) && r.selector === "#prompt");
+  const coarseMirror = composerRules.find((r) => r.atRules.some((a) => a.includes("pointer: coarse")) && r.selector === "#prompt-mirror");
+  assert.ok(coarsePrompt && coarseMirror, "coarse-pointer font-size rule covers both #prompt and #prompt-mirror");
+  assert.match(coarsePrompt.body, /font-size:\s*max\(16px,\s*var\(--prompt-size,\s*16px\)\)/);
+  assert.match(coarseMirror.body, /font-size:\s*max\(16px,\s*var\(--prompt-size,\s*16px\)\)/);
+});
+
+test("desktop #prompt stays easy to click and never shows spurious scrollbars", async () => {
+  const vm = await import("node:vm");
+  const guiRules = cssRules(readFileSync(new URL("./gui.css", import.meta.url), "utf8"));
+  const composerRules = cssRules(readFileSync(new URL("./gui-composer.css", import.meta.url), "utf8"));
+  const composerJs = readFileSync(new URL("./gui-composer.js", import.meta.url), "utf8");
+
+  const baseBox = guiRules.find((r) => r.selector === "#composer .box" && !r.atRules.length);
+  assert.ok(baseBox && /\bcursor:\s*text\b/.test(baseBox.body), "#composer .box advertises text cursor on empty space");
+
+  const basePrompt = guiRules.find((r) => r.selector === "#prompt" && !r.atRules.length);
+  assert.ok(basePrompt, "base #prompt rule exists");
+  assert.match(basePrompt.body, /\boverflow-x:\s*hidden\b/);
+  assert.match(basePrompt.body, /\boverflow-y:\s*hidden\b/);
+
+  const overflowPrompt = guiRules.find((r) => r.selector.includes('#prompt[data-overflow="true"]'));
+  assert.ok(overflowPrompt, "overflow-y auto is gated on data-overflow and expanded state");
+  assert.match(overflowPrompt.selector, /:not\(\[data-resting="true"\],\s*\[data-slim="true"\]\)/);
+  assert.match(overflowPrompt.body, /\boverflow-y:\s*auto\b/);
+
+  const desktop = (r) => r.atRules.some((a) => a.includes("min-width: 769px"));
+  const deskPrompt = composerRules.find((r) => desktop(r) && r.selector === "#composer #prompt" && /\bmin-height:/.test(r.body));
+  assert.ok(deskPrompt, "desktop #prompt sets an explicit min-height");
+  const minHeight = Number(deskPrompt.body.match(/\bmin-height:\s*(\d+)px/)?.[1] ?? 0);
+  assert.ok(minHeight >= 48, `desktop #prompt min-height (${minHeight}px) is large enough to click comfortably`);
+
+  const deskPadding = composerRules.find((r) => desktop(r) && r.selector === "#prompt-mirror" && /\bpadding:/.test(r.body));
+  const deskPromptPad = composerRules.find((r) => desktop(r) && r.selector === "#composer #prompt" && /\bpadding:/.test(r.body));
+  assert.ok(deskPadding && deskPromptPad && deskPadding.body === deskPromptPad.body, "desktop #prompt and #prompt-mirror share padding and line-height");
+
+  const slimPrompt = composerRules.find((r) => desktop(r) && r.selector === '#composer[data-slim="true"] #prompt');
+  const restingPrompt = composerRules.find((r) => !r.atRules.length && r.selector === '#composer[data-resting="true"] #prompt');
+  assert.match(slimPrompt?.body ?? "", /\bmin-height:\s*0\b/);
+  assert.match(restingPrompt?.body ?? "", /\bmin-height:\s*0\b/);
+
+  const start = composerJs.indexOf("const PROMPT_MAX_HEIGHT");
+  const end = composerJs.indexOf("\n\n", start);
+  const ctx = {
+    composer: { dataset: {} },
+    prompt: { dataset: {}, style: {}, scrollHeight: 58 },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(`${composerJs.slice(start, end)}\nglobalThis.fitPrompt = fitPrompt;`, ctx);
+
+  ctx.composer.dataset.resting = "true";
+  ctx.prompt.scrollHeight = 32;
+  ctx.fitPrompt();
+  assert.equal(ctx.prompt.style.height, undefined, "fitPrompt does not measure while resting");
+
+  ctx.composer.dataset.resting = "false";
+  ctx.composer.dataset.slim = "true";
+  ctx.prompt.scrollHeight = 46;
+  ctx.fitPrompt();
+  assert.equal(ctx.prompt.style.height, undefined, "fitPrompt does not measure while slim");
+
+  ctx.composer.dataset.slim = "false";
+  ctx.prompt.scrollHeight = 0;
+  ctx.fitPrompt();
+  assert.equal(ctx.prompt.style.height, "", "hidden prompt clears inline height instead of pinning 0px");
+
+  ctx.prompt.scrollHeight = 58;
+  ctx.fitPrompt();
+  assert.equal(ctx.prompt.style.height, "58px");
+  assert.equal(ctx.prompt.dataset.overflow, undefined);
+
+  ctx.prompt.scrollHeight = 300;
+  ctx.fitPrompt();
+  assert.equal(ctx.prompt.style.height, "208px");
+  assert.equal(ctx.prompt.dataset.overflow, "true");
+
+  ctx.prompt.scrollHeight = 58;
+  ctx.fitPrompt();
+  assert.equal(ctx.prompt.style.height, "58px");
+  assert.equal(ctx.prompt.dataset.overflow, undefined);
+});
+
+test("composer controls do not shrink into #tag-hint, and #tag-hint hides when space is tight", () => {
+  const composerRules = cssRules(readFileSync(new URL("./gui-composer.css", import.meta.url), "utf8"));
+  const orchestratorRules = cssRules(readFileSync(new URL("./gui-orchestrator.css", import.meta.url), "utf8"));
+
+  const controls = composerRules.find((r) => r.selector === "#composer .controls" && !r.atRules.length);
+  assert.ok(controls, "#composer .controls rule exists");
+  assert.match(controls.body, /\bflex:\s*none\b/);
+
+  const hideTagHint = orchestratorRules.find((r) => r.selector.includes("#tag-hint") && r.selector.includes('[data-narrow="true"]'));
+  assert.ok(hideTagHint, "#tag-hint hides in narrow/compact/resting/slim composer states");
+  assert.match(hideTagHint.selector, /\[data-compact="true"\]/);
+  assert.match(hideTagHint.selector, /\[data-resting="true"\]/);
+  assert.match(hideTagHint.selector, /\[data-slim="true"\]/);
+  assert.match(hideTagHint.body, /\bdisplay:\s*none\b/);
+});
+
+test("dropped macOS temp screenshots are uploaded in chat UI on LOCAL so the orchestrator can read them, while terminal mode pastes paths", async () => {
+  const vm = await import("node:vm");
+  const mainJs = readFileSync(new URL("./main.js", import.meta.url), "utf8");
+  const start = mainJs.indexOf("const DROPPED_IMAGE_MIME");
+  const end = mainJs.indexOf("TAURI?.webview.getCurrentWebview().onDragDropEvent", start);
+  assert.ok(start >= 0 && end > start, "dropPaths block exists in ui/main.js");
+
+  const pasteStart = mainJs.indexOf("function pastePaths(");
+  const pasteEnd = mainJs.indexOf("\n\n", pasteStart);
+
+  const tmpShot = "/var/folders/ab/cdef/T/TemporaryItems/NSIRD_screencaptureui_123/Screenshot 2026-12-04 at 16.32.47.png";
+  const state = {
+    gui: true,
+    readCalls: [],
+    attached: [],
+    pasted: [],
+    inserted: [],
+    notes: [],
+  };
+  const ctx = {
+    LOCAL: "local",
+    File,
+    guiOn: () => state.gui,
+    agentOf: () => "Claude",
+    showAttachNote: (text, error) => state.notes.push({ text, error }),
+    invoke: async (cmd, args) => {
+      state.readCalls.push({ cmd, args });
+      return new Uint8Array([0x89, 0x50, 0x4e, 0x47]).buffer;
+    },
+    attachFiles: async (tab, files) => state.attached.push({ tab, files }),
+    insertPaths: (paths, files, tab) => state.inserted.push({ paths, files, tab }),
+    pasteInto: (tab, text) => state.pasted.push({ tab, text }),
+  };
+  vm.createContext(ctx);
+  vm.runInContext(`${mainJs.slice(pasteStart, pasteEnd)}\n${mainJs.slice(start, end)}\nglobalThis.dropPaths = dropPaths;\nglobalThis.pastePaths = pastePaths;`, ctx);
+
+  const localTab = { machine: "local", view: { running: true }, term: { focus() {} } };
+
+  // Chat UI on LOCAL: reads dropped file immediately and uploads via attachFiles with image/png MIME type
+  state.gui = true;
+  await ctx.dropPaths(localTab, [tmpShot]);
+  assert.equal(state.readCalls.length, 1);
+  assert.equal(state.readCalls[0].cmd, "read_dropped");
+  assert.equal(state.readCalls[0].args.path, tmpShot);
+  assert.equal(state.attached.length, 1);
+  assert.equal(state.attached[0].files[0].name, "Screenshot 2026-12-04 at 16.32.47.png");
+  assert.equal(state.attached[0].files[0].type, "image/png");
+  assert.equal(state.attached[0].files[0].size, 4);
+  assert.equal(state.pasted.length, 0);
+
+  // Terminal mode on LOCAL: pastes escaped path directly into terminal without reading/uploading
+  state.gui = false;
+  state.readCalls.length = 0;
+  state.attached.length = 0;
+  await ctx.dropPaths(localTab, [tmpShot]);
+  assert.equal(state.readCalls.length, 0);
+  assert.equal(state.attached.length, 0);
+  assert.equal(state.pasted.length, 1);
+  assert.match(state.pasted[0].text, /Screenshot\\ 2026-12-04\\ at\\ 16\.32\.47\.png /);
+
+  // Stopped tab in chat UI: warns without calling read_dropped
+  state.gui = true;
+  const stoppedTab = { machine: "local", view: { running: false } };
+  await ctx.dropPaths(stoppedTab, [tmpShot]);
+  assert.equal(state.readCalls.length, 0);
+  assert.deepEqual(state.notes, [{ text: "Start Claude in this tab first.", error: true }]);
+
+  // pastePaths in GUI routes to the target tab (not terminal) even when another tab is active
+  const bgTab = { machine: "local", view: { running: true }, term: { focus() {} } };
+  ctx.pastePaths(bgTab, ["/Users/f/Library/Application Support/pinned/uploads/shot.png"], []);
+  assert.equal(state.inserted.length, 1);
+  assert.equal(state.inserted[0].tab, bgTab);
+});

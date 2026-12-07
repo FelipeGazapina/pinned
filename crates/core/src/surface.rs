@@ -57,6 +57,10 @@ pub struct Action {
     /// The fields the user types in the app when approving a credential action. An agent leaves
     /// them out, and `with_entered` adds them to the stored arguments at the decision.
     pub asks: &'static [&'static str],
+    /// No act of a person, though it is no `Read` for an agent: the app sends it by itself (on a
+    /// timer, at start, on a redraw, on a push) or only to read what it shows. Telemetry times it
+    /// and does not record it.
+    pub quiet: bool,
 }
 
 impl Action {
@@ -88,6 +92,10 @@ impl Action {
         Action { asks, ..self }
     }
 
+    const fn quiet(self) -> Action {
+        Action { quiet: true, ..self }
+    }
+
     /// Adds the action's argument check, which `parse` runs on the call it built.
     pub const fn checks(self, check: fn(&Parsed) -> Result<(), String>) -> Action {
         Action { check: Some(check), ..self }
@@ -103,11 +111,11 @@ impl Action {
 }
 
 const fn n(cmd: &'static str, class: Class, about: &'static str) -> Action {
-    Action { name: cmd, side: Side::Node, cmd, class, wired: false, starts_work: false, about, hides: &[], sends: &[], check: None, elsewhere: false, asks: &[] }
+    Action { name: cmd, side: Side::Node, cmd, class, wired: false, starts_work: false, about, hides: &[], sends: &[], check: None, elsewhere: false, asks: &[], quiet: false }
 }
 
 const fn h(cmd: &'static str, class: Class, about: &'static str) -> Action {
-    Action { name: cmd, side: Side::Hub, cmd, class, wired: false, starts_work: false, about, hides: &[], sends: &[], check: None, elsewhere: false, asks: &[] }
+    Action { name: cmd, side: Side::Hub, cmd, class, wired: false, starts_work: false, about, hides: &[], sends: &[], check: None, elsewhere: false, asks: &[], quiet: false }
 }
 
 use Class::{Confirm, Excluded, Read, Write};
@@ -125,21 +133,21 @@ pub const ACTIONS: &[Action] = &[
     n("open_tab", Write, "Opens a new session tab in the folder path (null: the machine's default folder), not started, and answers its id. Start it with start_claude. bypass runs it with permissions skipped.").wired(),
     n("open_scratch", Write, "Opens a new session tab in the folder for threads without a project, not started, and answers its id.").wired(),
     n("auto_resume", Excluded, "a thread's own switch for continuing after a usage limit, which the user sets"),
-    n("start_claude", Write, "Starts the session in tab and answers its folder. It becomes your worker: it counts against its project's workers-at-once limit, is held to the time limit and budget, its first finished turn ends it as a task, and you get its notice. cols and rows size its terminal; 120 and 32 suit.").wired().starts_work(),
+    n("start_claude", Write, "Starts the session in tab and answers its folder. It becomes your worker: it counts against its project's workers-at-once limit, is held to the time limit and budget, its first finished turn ends it as a task, and you get its notice. cols and rows size its terminal; 120 and 32 suit.").wired().starts_work().quiet(),
     n("set_bypass", Write, "Restarts a session with permissions skipped (on: true) or asked (on: false), resuming its conversation.").wired(),
     n("set_model", Write, "Restarts a session's conversation on model, a slug from the models list_accounts gives its Claude Code account, optionally moving it to agent account first. A model above the tier its project allows is refused.").wired(),
     n("restart_claude", Write, "Restarts a session on its conversation, so its skills, plugins and MCP servers load again.").wired(),
-    n("write_input", Excluded, TERMINAL),
-    n("resize_pty", Excluded, TERMINAL),
-    n("wake", Excluded, TERMINAL),
+    n("write_input", Excluded, TERMINAL).quiet(),
+    n("resize_pty", Excluded, TERMINAL).quiet(),
+    n("wake", Excluded, TERMINAL).quiet(),
     n("close_tab", Excluded, "closing a thread loses its place in the sidebar: agents archive it with archive_session, which the user can undo, or ask to delete it with delete_session"),
     n("answer_questions", Excluded, "only the user answers an agent's questions"),
     n("stop_turn", Write, "Stops the turn a session is running, as the app's stop button does. The session stays open for the next prompt.").wired(),
     n("set_folder", Write, "Moves a tab that has not started to another folder.").wired(),
     n("list_projects", Read, "The machine's projects, most recent first: folder, name, repo and the agent account its sessions run under.").wired(),
     n("project_history", Read, "The saved turns of the project at path, newest first, only one Claude session's when session is given.").wired(),
-    n("git_remote", Excluded, GIT),
-    n("browse", Excluded, "the folder picker's typeahead: list folders in your own shell"),
+    n("git_remote", Excluded, GIT).quiet(),
+    n("browse", Excluded, "the folder picker's typeahead: list folders in your own shell").quiet(),
     n("create_project", Write, "Makes a new git repository named after name in ~/pinned, with a first commit, and opens it as a project.").wired(),
     n("publish_project", Write, "Pushes the project at path to a new private GitHub repository and answers its URL.").wired(),
     n("clone", Excluded, "it takes a GitHub token: the hub's clone action adds the account's own").named("node_clone"),
@@ -150,9 +158,9 @@ pub const ACTIONS: &[Action] = &[
     n("deliver", Excluded, "the hub's way into a workflow's session, matched by environment"),
     n("run_now", Excluded, "the hub's way to start a workflow's Run now on a machine under its limits: call run_workflow"),
     n("upload", Excluded, "the app's file upload: you have your own files"),
-    n("read_upload", Excluded, "the app's picture previews"),
-    n("read_image", Excluded, "the app's picture previews"),
-    n("learn_model_menu", Excluded, "the app's reading of claude's /model menu off a tab's screen"),
+    n("read_upload", Excluded, "the app's picture previews").quiet(),
+    n("read_image", Excluded, "the app's picture previews").quiet(),
+    n("learn_model_menu", Excluded, "the app's reading of claude's /model menu off a tab's screen").quiet(),
     n("list_accounts", Read, "The agent accounts on the machine (Claude Code, Codex, Cursor, OpenCode Go), each with whether it is signed in.").wired(),
     n("add_account", Confirm, "Adds an agent account on the machine. The user enters any API key in the app.").wired().asks(&["key"]),
     n("set_account_key", Confirm, "Replaces an agent account's API key. The user enters it in the app.").wired().asks(&["key"]),
@@ -165,7 +173,7 @@ pub const ACTIONS: &[Action] = &[
     n("open_taste_chat", Write, "Opens a thread that adjusts a scope's way of working by talking, not started, and answers its id."),
     n("global_orchestrator_settings", Read, "The machine's global orchestrator settings: its name, whether this machine hosts it, its busy and report policies, and whether auto-merge is on with its approval profile.").wired(),
     n("set_global_orchestrator_settings", Confirm, "Saves the machine's global orchestrator settings, auto-merge and the approval profile included. The user approves it in the app, since auto-merge lets the Captains merge pull requests the profile clears.").wired(),
-    n("auto_archive_settings", Excluded, "the user's own setting for when finished threads archive themselves"),
+    n("auto_archive_settings", Excluded, "the user's own setting for when finished threads archive themselves").quiet(),
     n("set_auto_archive_settings", Excluded, "the user's own setting for when finished threads archive themselves"),
     n("compaction_settings", Read, "The machine's compaction settings: offer_tokens, the context size in tokens from which the app offers to compact a session before the user's next message, or null for never.").wired(),
     n("set_compaction_settings", Write, "Saves the machine's compaction settings and answers them as saved: offer_tokens, the context size in tokens from which the app offers to compact a session before the user's next message, 10000 or more, or null for never.").wired().checks(crate::compaction::agent_check),
@@ -185,61 +193,61 @@ pub const ACTIONS: &[Action] = &[
     n("plan", Read, "A Captain session's plans with their lists and steps, or the one plan given by plan. A session that is not a Captain keeps none.").wired(),
     n("board", Read, "A Captain session's team board: its workers' progress, notes, handoffs, blocks and spend, or only task's part of it.").wired(),
     n("prompt", Write, "Types text into another running session as one prompt and submits it. A Captain takes enqueue instead, and the global orchestrator takes tell_orchestrator.").wired(),
-    n("workspace", Excluded, GIT),
-    n("pull_request", Excluded, GIT),
-    n("pr_status", Excluded, GIT),
-    n("favicon", Excluded, "the sidebar's project icons"),
+    n("workspace", Excluded, GIT).quiet(),
+    n("pull_request", Excluded, GIT).quiet(),
+    n("pr_status", Excluded, GIT).quiet(),
+    n("favicon", Excluded, "the sidebar's project icons").quiet(),
     n("regenerate_title", Write, "Writes a new title for a session's conversation and answers it. An empty thread reads the session's own conversation.").wired(),
-    n("pr_list", Excluded, GIT),
+    n("pr_list", Excluded, GIT).quiet(),
     n("pr_action", Excluded, GIT),
     n("diff", Read, "The diff of the folder of session tab on another machine of the account, against HEAD or the default branch (scope). Not on your own machine: there, run git in your own shell.").wired().elsewhere(),
-    n("ports", Excluded, "the app's browser panel: list ports in your own shell"),
-    n("editors", Excluded, "opens the user's editors on their screen"),
+    n("ports", Excluded, "the app's browser panel: list ports in your own shell").quiet(),
+    n("editors", Excluded, "opens the user's editors on their screen").quiet(),
     n("open_in", Excluded, "opens the user's editors on their screen"),
-    n("commands", Excluded, "the composer's slash-command list"),
+    n("commands", Excluded, "the composer's slash-command list").quiet(),
     n("files", Read, "The files and folders of the folder of session tab on another machine of the account, relative. Not on your own machine: there, use your own shell and files.").wired().elsewhere(),
     n("skills", Read, "Every skill folder on the machine: personal, project and plugin skills, and where each copy lives.").wired(),
     n("read_skill", Read, "The text of file (SKILL.md when left out) in the skill folder dir that skills lists.").wired(),
     n("mcp_servers", Read, "The MCP servers Claude Code sessions on the machine load under agent account account (the project at path's account, else the default one): user and local scope from that account's .claude.json, project scope from path's .mcp.json. Each gives its name, scope, transport, and only its program or its URL's scheme and host, never its arguments, environment or headers. MCP servers that plugins bring are not listed.").wired(),
-    n("mcp_importable", Excluded, "the app's import form, which reads each server's arguments and URL in full: mcp_servers lists them, and import_mcp_server asks to add one"),
+    n("mcp_importable", Excluded, "the app's import form, which reads each server's arguments and URL in full: mcp_servers lists them, and import_mcp_server asks to add one").quiet(),
     n("save_skill", Write, "Writes a skill file to each listed copy unchanged since its read, then reloads the sessions that load it.").wired(),
-    n("branches", Excluded, GIT),
+    n("branches", Excluded, GIT).quiet(),
     n("checkout", Excluded, GIT),
-    n("pull_requests", Excluded, GIT),
-    n("pull_request_stack", Excluded, GIT),
-    n("pull_request_filter_options", Excluded, GIT),
-    n("pull_request_files", Excluded, GIT),
+    n("pull_requests", Excluded, GIT).quiet(),
+    n("pull_request_stack", Excluded, GIT).quiet(),
+    n("pull_request_filter_options", Excluded, GIT).quiet(),
+    n("pull_request_files", Excluded, GIT).quiet(),
     n("token_usage", Read, "The tokens and cost the machine's Claude transcripts record from unix time since on, by quarter hour, model and Claude session id.").wired(),
     n("session_costs", Read, "The cost, turns and active time the machine saved for each Claude session whose last message is at or after unix time since, with its title, project and account.").wired(),
     n("usage_prices", Read, "The model prices and mappings the user set on the machine.").wired(),
     n("set_usage_prices", Write, "Sets or clears model prices and mappings on the machine.").wired(),
     n("usage_limits", Read, "The account and plan limits Claude's own usage check reports.").wired(),
-    n("page_meta", Excluded, "the app's link previews"),
-    n("refs", Excluded, GIT),
+    n("page_meta", Excluded, "the app's link previews").quiet(),
+    n("refs", Excluded, GIT).quiet(),
     n("git", Excluded, GIT),
     n("project_scripts", Read, "The scripts of a session's project, which its header runs.").wired(),
     n("save_project_scripts", Write, "Replaces the scripts of a session's project.").wired(),
     n("checkout_pr", Excluded, GIT),
     n("set_workspace", Write, "Moves a session that is not in a turn to a new worktree of its project (worktree: \"new\"), an existing one, or back to the project's checkout (null), and restarts it there on its conversation.").wired(),
     n("read_file", Read, "The text of path in the folder of session tab on another machine of the account, or in its repository when root, as of git rev when given. Not on your own machine: there, use your own shell and files.").wired().elsewhere(),
-    n("watch_pr", Write, "Starts or stops watching a pull request for a session, which wakes it when the checks finish, someone comments, or its branch conflicts."),
-    n("file_url", Excluded, FILES),
+    n("watch_pr", Write, "Starts or stops watching a pull request for a session, which wakes it when the checks finish, someone comments, or its branch conflicts.").quiet(),
+    n("file_url", Excluded, FILES).quiet(),
     n("write_file", Excluded, FILES),
     n("search", Read, "The lines that hold query in the folder of session tab on another machine of the account. Not on your own machine: there, use your own shell.").wired().elsewhere(),
     n("pr_edit", Excluded, GIT),
     n("pr_comment", Excluded, GIT),
     n("pr_review", Excluded, GIT),
     n("pr_rerun", Excluded, GIT),
-    n("pr_guide", Excluded, GIT),
+    n("pr_guide", Excluded, GIT).quiet(),
     n("pr_change", Excluded, GIT),
-    n("pr_candidates", Excluded, GIT),
+    n("pr_candidates", Excluded, GIT).quiet(),
     n("pr_stack", Excluded, GIT),
-    n("open_shell", Excluded, TERMINAL),
+    n("open_shell", Excluded, TERMINAL).quiet(),
     n("close_shell", Excluded, TERMINAL),
-    n("busy_shells", Excluded, TERMINAL),
-    n("device_hub", Write, "Starts the machine's device hub, which mirrors its simulators and emulators, and answers its address.").wired(),
-    n("device_agents", Write, "Whether new sessions may drive the machine's simulators and emulators, after setting it to allow when given.").wired(),
-    n("device", Write, "Runs op against the machine's simulators and emulators.").wired(),
+    n("busy_shells", Excluded, TERMINAL).quiet(),
+    n("device_hub", Write, "Starts the machine's device hub, which mirrors its simulators and emulators, and answers its address.").wired().quiet(),
+    n("device_agents", Write, "Whether new sessions may drive the machine's simulators and emulators, after setting it to allow when given.").wired().quiet(),
+    n("device", Write, "Runs op against the machine's simulators and emulators.").wired().quiet(),
     n("subagent", Read, "The conversation of the subagent a session's Agent tool call tool started.").wired(),
     n("rewind", Write, "Restarts a session on a copy of its conversation that stops before the prompt before, optionally putting its files back as they were.").wired(),
     n("fork", Write, "Opens a new tab, not started, that resumes a copy of a session's conversation through the message through.").wired(),
@@ -247,7 +255,7 @@ pub const ACTIONS: &[Action] = &[
     n("open_task", Write, "Opens a tab, not started, that resumes a delegated task's conversation."),
     n("cancel_task", Write, "Stops a delegated task that the session in tab owns."),
     n("deliver_task", Excluded, "the app's send-now for a worker's notice: task_status reads it"),
-    n("watch_threads", Excluded, "the app's live transcript updates"),
+    n("watch_threads", Excluded, "the app's live transcript updates").quiet(),
     n("update_self", Confirm, "Updates pinned on the machine to the latest release and restarts it, which stops the sessions it runs.").wired(),
     n("sync_stopped", Read, "Why the machine stopped syncing projects and plugins, or null while it syncs.").wired(),
     n("sync_limit", Read, "The notice that the account's synced projects are at their size limit, or null while sync works.").wired(),
@@ -259,6 +267,8 @@ pub const ACTIONS: &[Action] = &[
     n("state", Excluded, "the hub's way to read a machine's load and accounts before it refuses a delegation: call orchestrator_capabilities"),
     n("act_for", Excluded, "the hub's way to run an agent's act on its machine"),
     n("notice", Excluded, "the hub's way to tell a session what the user decided"),
+    n("escalation_request", Excluded, "the hub's way to pass a permission escalation to another machine"),
+    n("escalation_decision", Excluded, "the hub's way to return a permission escalation decision"),
     // The account, on the hub.
     h("get_settings", Read, "The account's integrations (who is connected to Linear, Slack with its bots by workspace, GitHub, Vercel, Upstash and Convex, never a key), its workflows, their last check, and box access.").wired(),
     h("connect_linear", Confirm, "Connects Linear. The user enters the key in the app; an agent never sends one.").wired().asks(&["key"]),
@@ -276,7 +286,7 @@ pub const ACTIONS: &[Action] = &[
     h("disconnect_posthog", Confirm, "Disconnects one PostHog project: `project` is its id, and empty is the default project.").wired(),
     h("connect_elevenlabs", Excluded, "the user connects ElevenLabs, for Listen, in the app's Connectors settings"),
     h("disconnect_elevenlabs", Excluded, "the user's own Listen setting"),
-    h("elevenlabs_voices", Excluded, "the Connectors card's voice picker"),
+    h("elevenlabs_voices", Excluded, "the Connectors card's voice picker").quiet(),
     h("set_elevenlabs_voice", Excluded, "the user's own Listen setting"),
     h("speak", Excluded, "the app's Listen button, which spends the account's ElevenLabs credits on the user's press"),
     h("vercel_models", Read, "The chat and decision models a workflow may use.").wired(),
@@ -322,7 +332,7 @@ pub const ACTIONS: &[Action] = &[
     h("linear_take", Write, "Ties an existing Linear issue to a Slack thread of the workflow your own session runs.").wired(),
     h("run_set", Excluded, "a value a workflow session sets for its own graph run, which only that session's machine sends"),
     h("external_agents", Read, "The hub's MCP endpoint and the external agents the account let in, with their scopes and projects.").wired(),
-    h("agent_request", Excluded, "the consent page's own read: external_agents lists access"),
+    h("agent_request", Excluded, "the consent page's own read: external_agents lists access").quiet(),
     h("approve_agent", Confirm, "Lets a pending external agent in with scopes on projects. The user's app gets the address that hands the agent its code.").wired().hides(&["redirect"]),
     h("deny_agent", Confirm, "Refuses a pending external agent.").wired().hides(&["redirect"]),
     h("revoke_agent", Confirm, "Ends an external agent's access at once.").wired(),
@@ -356,7 +366,7 @@ pub const ACTIONS: &[Action] = &[
     h("mint_box_claude_token", Confirm, "Has machine run claude setup-token for its Claude account account, and keeps the long-lived token it prints for the boxes that run as that account. The user approves it twice: here, then in the browser that opens on that machine, signed in as that account. The token reaches no agent and no app.").wired(),
     h("cancel_box_claude_token", Write, "Stops a mint_box_claude_token that still waits on machine for account's approval in the browser.").wired(),
     h("session_marks", Read, "How the user filed each conversation of the account, by Claude session id: title (the name shown in place of its own), pin and order (places, lowest first), settled, unsettled and seen (unix seconds; no seen shows a finished turn as unread), snoozed (until and at, unix seconds), no_auto_settle, and archived.").wired(),
-    h("mark_sessions", Write, "Changes marks of conversations, by Claude session id, in order, and answers the rows it touched. Each change is {session, mark}, mark one of {\"title\": \"Fix login\"} or {\"title\": null} to rename, {\"pin\": 0} or {\"pin\": null}, {\"order\": n}, {\"settled\": <unix s>} or null, {\"snoozed\": {\"until\": <unix s>, \"at\": <unix s>}} or null, {\"seen\": null} to mark unread, {\"no_auto_settle\": true}. Every device of the account sees it at once.").wired().checks(crate::marks::agent_check),
+    h("mark_sessions", Write, "Changes marks of conversations, by Claude session id, in order, and answers the rows it touched. Each change is {session, mark}, mark one of {\"title\": \"Fix login\"} or {\"title\": null} to rename, {\"pin\": 0} or {\"pin\": null}, {\"order\": n}, {\"settled\": <unix s>} or null, {\"snoozed\": {\"until\": <unix s>, \"at\": <unix s>}} or null, {\"seen\": null} to mark unread, {\"no_auto_settle\": true}. Every device of the account sees it at once.").wired().checks(crate::marks::agent_check).quiet(),
     h("archive_session", Write, "Archives the conversation in tab on machine: its tab closes, and Settings › Archive keeps it with its name and pin to bring back. Refused while its turn runs: stop_turn first.").wired(),
     h("auto_archive", Excluded, "a machine's own check archives its finished threads; an agent archives with archive_session"),
     h("unarchive_session", Write, "Brings an archived conversation back, by Claude session id: a new tab on its machine with its name and pin back, not started, and answers {machine, tab}. Resume it with start_claude, which holds it to your limits.").wired(),
@@ -375,14 +385,16 @@ pub const ACTIONS: &[Action] = &[
     h("connect_convex", Confirm, "Connects a Convex deployment to repos, the account's projects as repo keys like github.com/owner/repo, whose sessions then read its data. The user pastes the deploy key in the app; an agent never sends one.").wired().asks(&["key"]),
     h("set_convex_repos", Confirm, "Sets the projects, as repo keys, whose sessions read the connected Convex deployment id. A project moves off any other deployment.").wired(),
     h("disconnect_convex", Confirm, "Disconnects the Convex deployment id and forgets its key.").wired(),
-    h("convex_tables", Excluded, "the Read Convex data step's table list in the app: a session reads Convex through its convex_ tools"),
+    h("convex_tables", Excluded, "the Read Convex data step's table list in the app: a session reads Convex through its convex_ tools").quiet(),
     h("list_ideas", Read, "The account's ideas, most recently changed first, or with project (a repository like github.com/owner/repo) only that project's: id, title, text, project, status (open, done or dropped), task, who made it, and times. An idea is something that might be done; it is never recalled into a prompt, and facts go to memory (memory_save) instead.").wired(),
     h("save_idea", Write, "Saves an idea: title, text and an optional project (a repository like github.com/owner/repo), or with id changes that one (status: open, done or dropped). An idea is something that might be done; it is never recalled into a prompt, and facts go to memory (memory_save) instead.").wired(),
     h("delete_idea", Write, "Deletes an idea of the account. An idea is something that might be done; it is never recalled into a prompt, and facts go to memory (memory_save) instead.").wired(),
     h("team", Excluded, "a member's own calls about a team, which only the app sends"),
     h("reports", Write, "Report drafts and the account's reports: op status, similar {title}, list, save_draft, delete_draft. Preview is the app's.").wired().checks(crate::reports::agent_check_reports),
     h("report_issue", Confirm, "Sends a report to pinned's public GitHub issues, only when the user asked you to report. Args: draft {kind (problem|idea), title, happened, expected, repeat, attach {environment}, to_issue (the number of an open issue to add this case to)}. Write no project, file, folder or person names. The user reads the exact public text and approves it in the app.").wired().checks(crate::reports::agent_check_report_issue),
-    h("report_observability", Excluded, "the app's automatic performance incident triage via JEV and GitHub observability issues"),
+    h("report_observability", Excluded, "the app's automatic performance incident triage via JEV and GitHub observability issues").quiet(),
+    h("telemetry", Excluded, "what the app measured of itself, which it sends by itself").quiet(),
+    h("set_telemetry", Excluded, "whether the app tells pinned's makers how it is used, which is the user's own choice"),
     h("convex", Excluded, "a session's Convex read, which its machine sends: call the convex_ tools"),
     h("connect_bunny", Confirm, "Connects a Bunny.net Edge Storage zone. The user enters the zone access key in the app; an agent never sends one.").wired().asks(&["key"]),
     h("update_bunny", Confirm, "Updates a connected Bunny Storage zone's Pull Zone URL or makes it the default zone.").wired(),
@@ -392,8 +404,8 @@ pub const ACTIONS: &[Action] = &[
     h("handback", Excluded, "a signed-in desktop hands its copy's edits back with its login"),
     h("set_offline_runner", Excluded, "which machine runs the account's workflows while the hub is off, which only the owner says, in the app"),
     h("release_workflows", Excluded, "the owner's release, in the app, of a hold that waits for the offline runner to hand back"),
-    h("record_global_orchestrator_save", Excluded, "the settings page's record of a save it wrote to every machine: an agent sets one machine's with set_global_orchestrator_settings"),
-    h("global_orchestrator_save", Excluded, "the settings page's read of its last save: an agent reads a machine's with global_orchestrator_settings"),
+    h("record_global_orchestrator_save", Excluded, "the settings page's record of a save it wrote to every machine: an agent sets one machine's with set_global_orchestrator_settings").quiet(),
+    h("global_orchestrator_save", Excluded, "the settings page's read of its last save: an agent reads a machine's with global_orchestrator_settings").quiet(),
 ];
 
 /// A signed-in client's answer to a call only the account's owner makes, until it unlocks.
@@ -585,13 +597,13 @@ fn hub_schemas() -> &'static BTreeMap<String, Value> {
 /// Each variant of a `cmd`-tagged enum by its `cmd`: the schema of its fields, without `cmd`, with
 /// every `$ref` written out.
 fn variant_schemas<T: JsonSchema>() -> BTreeMap<String, Value> {
-    let root = serde_json::to_value(SchemaSettings::draft2020_12().for_deserialize().into_generator().into_root_schema_for::<T>()).expect("schema");
+    let root = schema_of::<T>();
     let defs = root.get("$defs").and_then(Value::as_object).cloned().unwrap_or_default();
-    let variants = root.get("oneOf").or_else(|| root.get("anyOf")).and_then(Value::as_array).cloned().unwrap_or_default();
-    variants
-        .into_iter()
+    variants_of(&root)
+        .iter()
+        .cloned()
         .filter_map(|variant| {
-            let cmd = tag_of(&variant)?;
+            let cmd = tag_of(&variant, "cmd")?;
             let mut fields = inline(variant, &defs, 0);
             if let Some(object) = fields.as_object_mut() {
                 object.shift_remove("description");
@@ -607,12 +619,25 @@ fn variant_schemas<T: JsonSchema>() -> BTreeMap<String, Value> {
         .collect()
 }
 
-fn tag_of(variant: &Value) -> Option<String> {
-    let cmd = &variant["properties"]["cmd"];
-    if let Some(tag) = cmd["const"].as_str().or_else(|| cmd["enum"][0].as_str()) {
-        return Some(tag.to_owned());
+/// The name each variant of `T` has on the wire, in the field `tag`.
+pub fn tags<T: JsonSchema>(tag: &str) -> Vec<String> {
+    variants_of(&schema_of::<T>()).iter().filter_map(|variant| tag_of(variant, tag)).collect()
+}
+
+fn schema_of<T: JsonSchema>() -> Value {
+    serde_json::to_value(SchemaSettings::draft2020_12().for_deserialize().into_generator().into_root_schema_for::<T>()).expect("schema")
+}
+
+fn variants_of(root: &Value) -> &[Value] {
+    root.get("oneOf").or_else(|| root.get("anyOf")).and_then(Value::as_array).map_or(&[], Vec::as_slice)
+}
+
+fn tag_of(variant: &Value, tag: &str) -> Option<String> {
+    let name = &variant["properties"][tag];
+    if let Some(name) = name["const"].as_str().or_else(|| name["enum"][0].as_str()) {
+        return Some(name.to_owned());
     }
-    ["allOf", "anyOf", "oneOf"].iter().filter_map(|key| variant[key].as_array()).flatten().find_map(tag_of)
+    ["allOf", "anyOf", "oneOf"].iter().filter_map(|key| variant[key].as_array()).flatten().find_map(|variant| tag_of(variant, tag))
 }
 
 fn inline(value: Value, defs: &Map<String, Value>, depth: usize) -> Value {

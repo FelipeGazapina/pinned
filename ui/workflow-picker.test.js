@@ -445,6 +445,43 @@ test("Connect on the PostHog card names the first empty field and sends nothing"
   for (const label of ["PostHog host address", "PostHog project id", "PostHog personal API key"]) assert.match(card, new RegExp(`aria-label="${label}"`));
 });
 
+test("the PostHog card opens the project's settings and a new key's form on the site its form names", () => {
+  const env = load({});
+  const opened = [];
+  env.context.openOutside = (url) => opened.push(url);
+  const card = env.context.posthogCardHtml();
+  assert.ok(card.indexOf('id="posthog-host-choice"') < card.indexOf('data-action="open-posthog-project"'), "the site is picked before a link goes there");
+  const open = () => {
+    opened.length = 0;
+    for (const action of ["open-posthog-project", "open-posthog-keys"]) {
+      assert.match(card, new RegExp(`data-action="${action}"`));
+      env.context.__actions[action]();
+    }
+    return opened;
+  };
+  const pages = (site) => [`${site}/settings/project#variables`, `${site}/settings/user-api-keys?preset=analytics`];
+  assert.deepEqual(open(), pages("https://us.posthog.com"));
+  env.fire("change", { id: "posthog-host-choice", value: "eu", dataset: {} });
+  assert.deepEqual(open(), pages("https://eu.posthog.com"));
+
+  env.fire("change", { id: "posthog-host-choice", value: "self", dataset: {} });
+  const host = env.byId("posthog-host");
+  let focused = 0;
+  host.focus = () => focused++;
+  const said = () => env.byId("posthog-error").textContent;
+  assert.deepEqual(open(), []);
+  assert.equal(said(), "Enter the self-hosted address.");
+  for (const value of ["posthog.example.com", "http://posthog.example.com", "javascript:alert(1)", "https://"]) {
+    host.value = value;
+    assert.deepEqual(open(), [], value);
+    assert.equal(said(), "The self-hosted address starts with https://.", value);
+  }
+  assert.equal(focused, 10);
+  host.value = " https://posthog.example.com/ ";
+  assert.deepEqual(open(), pages("https://posthog.example.com"));
+  assert.equal(said(), "");
+});
+
 test("with PostHog as the only connector, Workflows offers a new workflow, and with none connected it names PostHog", () => {
   const env = load({});
   assert.match(env.context.connectorsHtml(), /Connect Linear, Slack, GitHub or PostHog first\./);

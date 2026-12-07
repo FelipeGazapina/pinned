@@ -64,6 +64,8 @@ enum Step {
     Tell,
     Prompt(Prompt),
     Call { id: Value, call: Call },
+    Permission { id: Value, call: Call, by_hook: bool },
+    Elicitation { id: Value, menu: Questions },
     Stop,
     Compact(String),
 }
@@ -898,9 +900,18 @@ impl Session {
                 });
             }
             "elicitation/create" if self.turn.as_ref().is_none_or(|t| t.stopped.is_some()) => self.agent.reply(&id, json!({ "action": "cancel" })),
-            "elicitation/create" => match Questions::of(&params["requestedSchema"]).filter(|_| matches!(self.front, Front::Terminal(_))) {
-                Some(menu) => self.ask(Ask::Questions { id, menu }),
-                None => self.agent.reply(&id, json!({ "action": "decline" })),
+            "elicitation/create" => match Questions::of(&params["requestedSchema"]) {
+                Some(menu) if self.settings.has_hook_for("PreToolUse", "AskUserQuestion") => {
+                    let input = json!({ "tool_name": "AskUserQuestion", "tool_input": menu.to_claude_input() });
+                    let (settings, payload, events) = (self.settings.clone(), self.payload("PreToolUse", input), self.events.clone());
+                    let stage = self.stage(Step::Elicitation { id, menu });
+                    std::thread::spawn(move || {
+                        let said = settings.run("PreToolUse", &payload);
+                        let _ = events.send(Event::Hooked(Some(stage), said));
+                    });
+                }
+                Some(menu) if matches!(self.front, Front::Terminal(_)) => self.ask(Ask::Questions { id, menu }),
+                _ => self.agent.reply(&id, json!({ "action": "decline" })),
             },
             _ => self.agent.refuse(&id, method),
         }
@@ -1114,9 +1125,40 @@ impl Session {
                 self.tell();
             }
             Step::Call { id, .. } if over => self.agent.reply(&id, json!({ "outcome": { "outcome": "cancelled" } })),
+            Step::Permission { id, .. } if over => self.agent.reply(&id, json!({ "outcome": { "outcome": "cancelled" } })),
+            Step::Elicitation { id, .. } if over => self.agent.reply(&id, json!({ "action": "cancel" })),
             _ if over => {}
             Step::Prompt(prompt) => self.submit(prompt, said),
             Step::Call { id, call } => self.judge(id, call, said),
+            Step::Permission { id, call, by_hook } => {
+                if self.turn.as_ref().is_none_or(|t| t.stopped.is_some()) {
+                    self.agent.reply(&id, json!({ "outcome": { "outcome": "cancelled" } }));
+                } else if let Some(reason) = said.block {
+                    self.refuse(&id, &call, reason);
+                } else if said.allows() {
+                    self.allow(&id, &call.id);
+                } else if matches!(self.front, Front::Terminal(_)) {
+                    self.ask_permission(id, call, by_hook);
+                } else {
+                    self.refuse(&id, &call, format!("Nobody is here to allow {}, so it did not run. Do without it, and say what was left undone.", call.name));
+                }
+            }
+            Step::Elicitation { id, menu } => {
+                if self.turn.as_ref().is_none_or(|t| t.stopped.is_some()) {
+                    self.agent.reply(&id, json!({ "action": "cancel" }));
+                } else if let Some(reason) = said.block {
+                    let turn = self.turn();
+                    if let Some(asked) = turn.calls.iter().rfind(|c| c.name == "AskUserQuestion").map(|c| c.id.clone()) {
+                        turn.answers.insert(asked, Outcome { text: reason.clone(), error: true });
+                    }
+                    turn.refused = Some(turn.refused.take().map_or(reason.clone(), |before| format!("{before}\n{reason}")));
+                    self.agent.reply(&id, json!({ "action": "decline" }));
+                } else if matches!(self.front, Front::Terminal(_)) {
+                    self.ask(Ask::Questions { id, menu });
+                } else {
+                    self.agent.reply(&id, json!({ "action": "decline" }));
+                }
+            }
             Step::Compact(_) if self.turn().stopped.is_some() => self.interrupted(),
             Step::Compact(about) => {
                 if let Some(reason) = said.block {
@@ -1189,14 +1231,25 @@ impl Session {
         let by_hook = said.asks();
         match self.settings.verdict(&call, &self.cwd, self.mode, &self.remembered, said) {
             Verdict::Allow => self.allow(&id, &call.id),
-            Verdict::Ask if matches!(self.front, Front::Terminal(_)) => {
-                let mut menu = Permission::new(&call, &self.cwd);
-                menu.again = menu.again.filter(|again| !by_hook && self.settings.remembers(again, &call, &self.cwd, self.mode));
-                self.ask(Ask::Permission { id, call, menu, by_hook });
+            Verdict::Ask if !by_hook && self.settings.has_hook_for("PermissionRequest", &call.name) => {
+                let input = json!({ "tool_name": call.name, "tool_input": call.input, "tool_use_id": call.id });
+                let (settings, payload, events) = (self.settings.clone(), self.payload("PermissionRequest", input), self.events.clone());
+                let stage = self.stage(Step::Permission { id, call, by_hook });
+                std::thread::spawn(move || {
+                    let said = settings.run("PermissionRequest", &payload);
+                    let _ = events.send(Event::Hooked(Some(stage), said));
+                });
             }
+            Verdict::Ask if matches!(self.front, Front::Terminal(_)) => self.ask_permission(id, call, by_hook),
             Verdict::Ask => self.refuse(&id, &call, format!("Nobody is here to allow {}, so it did not run. Do without it, and say what was left undone.", call.name)),
             Verdict::Deny(reason) => self.refuse(&id, &call, reason),
         }
+    }
+
+    fn ask_permission(&mut self, id: Value, call: Call, by_hook: bool) {
+        let mut menu = Permission::new(&call, &self.cwd);
+        menu.again = menu.again.filter(|again| !by_hook && self.settings.remembers(again, &call, &self.cwd, self.mode));
+        self.ask(Ask::Permission { id, call, menu, by_hook });
     }
 
     fn allow(&mut self, id: &Value, call: &str) {
@@ -2287,5 +2340,113 @@ mod tests {
         agy.says("Not built.");
         agy.ends(&on);
         assert_eq!(agy.run.join().unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    fn hook_settings(entries: Vec<(&str, &str, &str)>) -> String {
+        let mut map = serde_json::Map::new();
+        for (event, matcher, command) in entries {
+            let group = json!({ "matcher": matcher, "hooks": [{ "type": "command", "command": command }] });
+            map.entry(event).or_insert_with(|| json!([])).as_array_mut().unwrap().push(group);
+        }
+        json!({ "hooks": Value::Object(map) }).to_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_request_hook_allows_without_prompt_or_notification() {
+        let settings = hook_settings(vec![
+            ("PermissionRequest", "", r#"printf '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}'"#),
+            ("Notification", "", "touch notified"),
+        ]);
+        let mut agy = Played::new(&["--settings", &settings, "go"]);
+        let prompt = agy.hears("session/prompt");
+        agy.asks_to_run("t1", "make");
+        assert_eq!(agy.hears("ask-t1")["result"]["outcome"]["optionId"], "allow");
+        agy.ends(&prompt);
+        assert!(!agy.dir.path().join("notified").exists(), "resolved hook must not notify");
+        agy.leaves();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_request_hook_denies_and_resumes_without_prompt_or_notification() {
+        let settings = hook_settings(vec![
+            ("PermissionRequest", "", r#"printf '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"Captain said no"}}}'"#),
+            ("Notification", "", "touch notified"),
+        ]);
+        let mut agy = Played::new(&["--settings", &settings, "go"]);
+        let prompt = agy.hears("session/prompt");
+        agy.asks_to_run("t1", "make");
+        assert_eq!(agy.hears("ask-t1")["result"]["outcome"]["optionId"], "deny");
+        agy.ends(&prompt);
+        let on = agy.hears("session/prompt");
+        assert!(text(&on).contains("Captain said no"), "{on}");
+        assert!(!agy.dir.path().join("notified").exists(), "refused hook must not notify");
+        agy.ends(&on);
+        agy.leaves();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_request_empty_falls_back_and_pre_tool_use_ask_skips_permission_request() {
+        let fallback = hook_settings(vec![("PermissionRequest", "", "true"), ("Notification", "", "touch notified")]);
+        let mut agy = Played::new(&["--settings", &fallback, "go"]);
+        let prompt = agy.hears("session/prompt");
+        agy.asks_to_run("t1", "make");
+        agy.shows("Do you want to proceed?");
+        let until = Instant::now() + Duration::from_secs(5);
+        while !agy.dir.path().join("notified").exists() {
+            assert!(Instant::now() < until, "fallback must fire Notification");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        agy.types("1");
+        assert_eq!(agy.hears("ask-t1")["result"]["outcome"]["optionId"], "allow");
+        agy.ends(&prompt);
+        agy.leaves();
+
+        let by_hook = hook_settings(vec![
+            ("PreToolUse", "Bash", r#"printf '{"hookSpecificOutput":{"permissionDecision":"ask"}}'"#),
+            ("PermissionRequest", "", r#"touch perm_called; printf '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}'"#),
+        ]);
+        let mut agy = Played::new(&["--dangerously-skip-permissions", "--settings", &by_hook, "go"]);
+        let prompt = agy.hears("session/prompt");
+        agy.asks_to_run("t1", "make");
+        agy.shows("Do you want to proceed?");
+        assert!(!agy.dir.path().join("perm_called").exists(), "PreToolUse ask must go straight to human");
+        agy.types("1");
+        assert_eq!(agy.hears("ask-t1")["result"]["outcome"]["optionId"], "allow");
+        agy.ends(&prompt);
+        agy.leaves();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn elicitation_create_runs_ask_user_question_hook_and_falls_back_when_empty() {
+        let answered = hook_settings(vec![
+            ("PreToolUse", "AskUserQuestion", r#"grep -q 'Which one?' && printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"The Captain answered: use A"}}'"#),
+            ("Notification", "", "touch notified"),
+        ]);
+        let form = json!({ "properties": { "q": { "type": "string", "title": "Which one?", "oneOf": [{ "const": "a", "title": "A" }] } } });
+        let mut agy = Played::new(&["--settings", &answered, "go"]);
+        let prompt = agy.hears("session/prompt");
+        agy.send(json!({ "id": "q1", "method": "elicitation/create", "params": { "requestedSchema": form } }));
+        assert_eq!(agy.hears("q1")["result"]["action"], "decline");
+        agy.ends(&prompt);
+        let on = agy.hears("session/prompt");
+        assert!(text(&on).contains("The Captain answered: use A"), "{on}");
+        assert!(!agy.dir.path().join("notified").exists(), "answered elicitation must not notify");
+        agy.ends(&on);
+        agy.leaves();
+
+        let empty = hook_settings(vec![("PreToolUse", "AskUserQuestion", "true")]);
+        let mut agy = Played::new(&["--settings", &empty, "go"]);
+        let prompt = agy.hears("session/prompt");
+        agy.send(json!({ "id": "q1", "method": "elicitation/create", "params": { "requestedSchema": form } }));
+        agy.shows("Which one?");
+        agy.types("1");
+        assert_eq!(agy.hears("q1")["result"]["content"]["q"], "a");
+        agy.ends(&prompt);
+        agy.leaves();
     }
 }

@@ -21,6 +21,7 @@ pub mod sync_limits;
 pub mod traffic;
 pub mod surface;
 pub mod teams;
+pub mod telemetry;
 pub mod watchdog;
 
 use std::net::SocketAddr;
@@ -54,6 +55,9 @@ pub struct Config {
     pub access: http::Access,
     /// Where the hub files the issues users report from the app; without it reporting is not available.
     pub reports: Option<reports::Config>,
+    /// The PostHog project that hears how pinned itself is used; without it the hub sends nothing and
+    /// asks no app to measure.
+    pub telemetry: Option<telemetry::Config>,
     /// What synced projects may take on the hub (`sync_limits::from_env`).
     pub sync_limits: sync_limits::SyncLimits,
 }
@@ -83,7 +87,7 @@ pub async fn start(config: Config) -> Result<Running, String> {
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let public_url = config.public_url.unwrap_or_else(|| format!("http://{addr}"));
     let polling = config.reports.clone();
-    let hub = hub::Hub::new(db, public_url, config.signup, config.box_api, config.box_policy, config.team_policy, config.convex_http, config.reports, config.dev).await?;
+    let hub = hub::Hub::new(db, public_url, config.signup, config.box_api, config.box_policy, config.team_policy, config.convex_http, config.reports, config.telemetry, config.dev).await?;
     // Only where reporting is available: no token, or a table that could not be readied, nothing to ask GitHub.
     if let Some(reports) = polling.filter(|_| hub.reports.available()) {
         reports::poller::spawn(&hub, reports);

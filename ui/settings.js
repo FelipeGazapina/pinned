@@ -316,6 +316,10 @@ const GITHUB_TOKENS = "https://github.com/settings/tokens/new?scopes=repo&descri
 const UPSTASH_CONSOLE = "https://console.upstash.com/";
 const VERCEL_KEYS = "https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fapi-keys";
 const ELEVENLABS_KEYS = "https://elevenlabs.io/app/settings/api-keys";
+/** Where PostHog shows the id of the project last opened there. */
+const POSTHOG_PROJECT_PAGE = "/settings/project#variables";
+/** The form of a new key with Query on Read. No preset of PostHog's has Project too and nothing else. */
+const POSTHOG_KEYS_PAGE = "/settings/user-api-keys?preset=analytics";
 const POSTHOG_HOSTS = { us: "US cloud", eu: "EU cloud", self: "Self-hosted" };
 /** The Run on choice that gives each issue or thread its own Upstash Box, as the backend's `RunsOn::FreshBox` stores it. */
 const BOX = "upstash-box";
@@ -388,8 +392,14 @@ async function pullSettings() {
 }
 
 async function toggleSettings() {
-  if (settingsOpen()) return active ? activate(active) : delete document.body.dataset.page;
+  if (settingsOpen()) {
+    if (active) activate(active);
+    else delete document.body.dataset.page;
+    if (typeof readFollowedThreads === "function") readFollowedThreads();
+    return;
+  }
   document.body.dataset.page = "settings";
+  if (typeof publishThreadWatch === "function") publishThreadWatch();
   picker.hidden = true;
   renderSettingsNav();
   try {
@@ -768,6 +778,18 @@ const posthogHostName = (host) => ({ "https://us.posthog.com": POSTHOG_HOSTS.us,
 
 /** The host choice the PostHog form shows; Self-hosted adds its address field. */
 let posthogHost = "us";
+const posthogHostTyped = () => (posthogHost === "self" ? document.getElementById("posthog-host").value.trim() : posthogHost);
+
+/** Opens a page of the PostHog the form names. */
+function openPosthog(path) {
+  const host = posthogHostTyped();
+  const site = posthogHost === "self" ? host.replace(/\/+$/, "") : `https://${host}.posthog.com`;
+  const problem = !host ? "Enter the self-hosted address." : !/^https:\/\/[^/]/i.test(site) ? "The self-hosted address starts with https://." : "";
+  document.getElementById("posthog-error").textContent = problem;
+  if (problem) return document.getElementById("posthog-host").focus();
+  openOutside(site + path);
+}
+
 /** Whether the PostHog card shows its form beside connected projects, after Add a project. */
 let posthogAdding = false;
 
@@ -812,12 +834,14 @@ function posthogCardHtml() {
   const list = projects.map((p, i) => posthogProjectRow(p, i === 0)).join("");
   const body = `${list}${projects.length && !adding ? `<div class="actions"><button class="secondary" data-action="add-posthog-project">Add a project</button></div>` : ""}${adding
     ? `${agentAskingHtml("connect_posthog")}<ol class="steps">
-         <li>Create a personal API key in PostHog's account settings that can read the project and run queries.</li>
-         <li>Pick where your PostHog runs and the project id from the project's settings.
+         <li>Pick where your PostHog runs.
            <div class="row posthog-host"><select id="posthog-host-choice" aria-label="Where PostHog runs">${options(Object.keys(POSTHOG_HOSTS), (h) => POSTHOG_HOSTS[h], posthogHost)}</select>
-           <input id="posthog-host" type="url" aria-label="PostHog host address" placeholder="https://posthog.example.com" autocomplete="off" spellcheck="false"${posthogHost === "self" ? "" : " hidden"}></div>
+           <input id="posthog-host" type="url" aria-label="PostHog host address" placeholder="https://posthog.example.com" autocomplete="off" spellcheck="false"${posthogHost === "self" ? "" : " hidden"}></div></li>
+         <li>Copy the project id from the project's settings.
+           <button class="secondary" data-action="open-posthog-project">Open project settings ↗</button>
            <div class="row"><input id="posthog-project" type="text" inputmode="numeric" aria-label="PostHog project id" placeholder="Project id, as 12345" autocomplete="off" spellcheck="false"></div></li>
-         <li>Paste the key here.
+         <li>Create a personal API key and paste it here. In PostHog's form, choose Projects and pick yours, then set Project to Read. Query is already on Read.
+           <button class="secondary" data-action="open-posthog-keys">Open API keys ↗</button>
            <div class="row"><input id="posthog-key" type="password" aria-label="PostHog personal API key" placeholder="phx_…" autocomplete="off">
            <button class="primary" data-action="connect-posthog">Connect</button></div></li>
        </ol>
@@ -3097,10 +3121,12 @@ const actions = {
     elevenlabsVoices = null;
     showPage("integrations");
   },
+  "open-posthog-project": () => openPosthog(POSTHOG_PROJECT_PAGE),
+  "open-posthog-keys": () => openPosthog(POSTHOG_KEYS_PAGE),
   async "connect-posthog"() {
     const key = document.getElementById("posthog-key").value;
     const project = document.getElementById("posthog-project").value.trim();
-    const host = posthogHost === "self" ? document.getElementById("posthog-host").value.trim() : posthogHost;
+    const host = posthogHostTyped();
     // The first field left empty, in the form's order, is named and focused.
     const missing = [
       [!host, "posthog-host", "Enter the self-hosted address."],
@@ -3708,7 +3734,7 @@ settingsSection({ page: "general", label: "General", icon: "settings", show: () 
   { title: "Global orchestrator", terms: ["global orchestrator orquestrador orchestrator admiral commander host machine busy queue refuse reports memory name auto-merge auto merge automerge approval profile pull request review"] },
   { title: "Always on top", terms: ["optional features always on top pin window acima topo funcionalidades opcionais"] },
   { title: "Run in the background", terms: ["no window background memory ram web app dock hidden segundo plano"] },
-  { title: "Organization", terms: ["sidebar working section auto settle merged inactive threads pull request"] },
+  { title: "Organization", terms: ["sidebar working section auto settle merged inactive threads pull request workflow workflows worker workers idle"] },
   { title: "Send shortcut", terms: ["enter new line multiline cmd ctrl composer"] },
   { title: "Compaction", terms: ["compact context tokens threshold summarize history cache composer never"] },
 ] });
@@ -3731,7 +3757,7 @@ settingsSection({ page: "connectors", label: "Workflows", icon: "workflow", show
     if (page === "connectors") redraw();
   });
 }, search: [{ title: "Workflows", terms: ["linear label status assigned column slack mention github issue issues pr pull request ci checks review merge automation trigger posthog error errors observability"] }] });
-settingsSection({ page: "account", label: "Account", icon: "circle-user", show: () => showAccount(), search: [{ title: "Password", terms: ["account change sign in out email"] }] });
+settingsSection({ page: "account", label: "Account", icon: "circle-user", show: () => showAccount(), search: [{ title: "Password", terms: ["account change sign in out email"] }, { title: "Share usage and errors", terms: ["telemetry analytics privacy diagnostics crashes"], when: () => globalThis.pinnedTelemetry?.standing !== "unavailable" }] });
 settingsSection({ page: "machines", label: "Machines", icon: "server", show: () => showMachinesAndRecheckSync(), search: [{ title: "Machines", terms: ["pair rename remove server node computer run in the background window"] }] });
 settingsSection({ page: "archive", label: "Archive", icon: "archive", show: () => showArchive(), search: [{ title: "Archive", terms: ["archived threads unarchive delete restore"] }] });
 document.getElementById("settings-toggle").onclick = toggleSettings;

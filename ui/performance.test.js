@@ -186,3 +186,25 @@ test("critical lag incidents automatically call report_observability for JEV tri
   const text = app.context.perfReportText(app.context.pinnedPerf.snapshot());
   assert.ok(text.includes("jev=bug issue=#601"), "report text includes JEV classification and issue number");
 });
+
+test("auto-triage backs off after a hub error and skips one-off warn incidents", async () => {
+  const app = loadPerformancePage({
+    hubReply: () => {
+      throw new Error("Vercel AI Gateway: 500");
+    },
+  });
+
+  const slow = app.context.pinnedPerf.startRpc("local-sync", "tabs");
+  app.advance(120);
+  slow(true);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(app.hubCalls.length, 0, "one-off warn ipc-sync skips auto-triage");
+
+  app.context.pinnedPerf.recordInteraction("click:button[team-switch]", 620);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(app.hubCalls.length, 1, "critical incident attempts auto-triage");
+
+  app.context.pinnedPerf.recordInteraction("click:button[other]", 640);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(app.hubCalls.length, 1, "error backoff suppresses subsequent critical auto-triage");
+});

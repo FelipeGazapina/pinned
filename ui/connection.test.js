@@ -582,9 +582,11 @@ function accountPage(state, TAURI = {}) {
     settingsPage: page,
     esc: (text) => String(text),
     repoInsightHtml: () => "",
+    telemetryHtml: () => "",
     notificationsHtml: () => "",
     invitesHtml: () => "",
     bindRepoInsight() {},
+    bindTelemetry() {},
     loadInvites() {},
     invitesUi: {},
   };

@@ -665,6 +665,9 @@ pub enum TeamOp {
     CardReport { report: crate::work_board::Report },
 }
 
+/// The `TeamOp`s that only read, by name. Telemetry records every other one as a person's act.
+pub const READS: &[&str] = &["list", "members", "invites", "projects", "groups", "bots", "bot_workflow", "runs", "calls", "run_log", "board"];
+
 /// The most a run's model cost may be reported as, in USD (`TeamOp::RunModelCost`): the hub
 /// refuses more, and a node sends a larger total as this.
 pub const MAX_RUN_MODEL_USD: f64 = 10_000.0;
@@ -811,6 +814,15 @@ mod tests {
         let tiny = TeamPolicy::default().scaled(100_000);
         assert_eq!((tiny.escalate_after_secs, tiny.give_up_after_secs, tiny.run_minutes, tiny.reservation_limit_secs), (1, 1, 1, 1));
         assert_eq!(TeamPolicy::default().scaled(0), TeamPolicy::default());
+    }
+
+    #[test]
+    fn every_read_is_the_name_of_an_op() {
+        let ops = crate::surface::tags::<TeamOp>("op");
+        assert!(ops.contains(&"add_card".to_owned()));
+        for read in READS {
+            assert!(ops.iter().any(|op| op == read), "{read} is no op");
+        }
     }
 
     #[test]

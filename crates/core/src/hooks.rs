@@ -18,6 +18,9 @@ pub const LINEAR_SUBCOMMAND: &str = "linear";
 pub const RUN_SUBCOMMAND: &str = "run";
 pub const STATUSLINE_SUBCOMMAND: &str = "statusline";
 pub const GUARD_SUBCOMMAND: &str = "guard";
+pub const ESCALATE_SUBCOMMAND: &str = "escalate";
+pub const ESCALATION_HOOK_TIMEOUT_SECS: u64 = 240;
+const ESCALATION_SOCK_WAIT: Duration = Duration::from_secs(235);
 /// Claude Code's compaction hooks, each with the `hook` arg it runs and whether it marks the session compacting.
 const COMPACTION: [(&str, &str, bool); 2] = [("PreCompact", "compacting", true), ("PostCompact", "compacted", false)];
 /// The `hook` arg of the SessionStart hook Claude Code runs once `/clear` left the conversation.
@@ -26,6 +29,8 @@ const CLEARED: &str = "cleared";
 pub const GLOBAL_SETTINGS: &str = "claude-settings-global.json";
 /// A worker tab's own settings file, beside the shared one: its Bash calls go to the worker guard first.
 pub const WORKER_SETTINGS: &str = "claude-settings-worker.json";
+/// A Captain tab's own settings file, beside the shared one: open questions and permission prompts escalate to the global orchestrator.
+pub const CAPTAIN_SETTINGS: &str = "claude-settings-captain.json";
 /// The file tools the global orchestrator keeps, each held to its folders by the guard hook.
 const GUARDED: &str = "Read|Write|Edit|MultiEdit|Grep|Glob|LS";
 
@@ -57,27 +62,61 @@ pub fn write_global_settings(path: &Path, exe: &Path) -> std::io::Result<()> {
     std::fs::write(path, serde_json::to_vec_pretty(&settings)?)
 }
 
-/// A worker tab's settings (`WORKER_SETTINGS`): every session's, with each Bash call sent to the
-/// worker guard, which holds an irreversible command for the owner.
+/// A worker tab's settings (`WORKER_SETTINGS`): every session's, with Bash guarded and permission /
+/// question asks escalated to the Captain and Global Orchestrator.
 pub fn write_worker_settings(path: &Path, exe: &Path) -> std::io::Result<()> {
     std::fs::write(path, serde_json::to_vec_pretty(&with_worker_guard(settings(exe), exe))?)
 }
 
-/// `settings` with the worker guard's Bash entry last in `PreToolUse`, so a team box's hook stays first.
+/// A Captain tab's settings (`CAPTAIN_SETTINGS`): every session's, with open questions and
+/// permission prompts escalated to the Global Orchestrator.
+pub fn write_captain_settings(path: &Path, exe: &Path) -> std::io::Result<()> {
+    std::fs::write(path, serde_json::to_vec_pretty(&with_captain_hooks(settings(exe), exe))?)
+}
+
+fn with_captain_hooks(mut settings: serde_json::Value, exe: &Path) -> serde_json::Value {
+    let question = serde_json::json!({
+        "matcher": "AskUserQuestion",
+        "hooks": [subcommand_timeout(exe, &[ESCALATE_SUBCOMMAND, "question"], ESCALATION_HOOK_TIMEOUT_SECS)],
+    });
+    match settings["hooks"]["PreToolUse"].as_array_mut() {
+        Some(entries) => entries.push(question),
+        None => settings["hooks"]["PreToolUse"] = serde_json::json!([question]),
+    }
+    settings["hooks"]["PermissionRequest"] = serde_json::json!([{
+        "hooks": [subcommand_timeout(exe, &[ESCALATE_SUBCOMMAND, "permission"], ESCALATION_HOOK_TIMEOUT_SECS)],
+    }]);
+    settings
+}
+
+/// `settings` with the worker guard's Bash entry first (after team-guard in a team box), plus
+/// question and permission escalation hooks.
 fn with_worker_guard(mut settings: serde_json::Value, exe: &Path) -> serde_json::Value {
-    let entry = serde_json::json!({ "matcher": "Bash", "hooks": [subcommand(exe, &[crate::preauth::worker_guard::SUBCOMMAND])] });
+    let entry = serde_json::json!({
+        "matcher": "Bash",
+        "hooks": [subcommand_timeout(exe, &[crate::preauth::worker_guard::SUBCOMMAND], ESCALATION_HOOK_TIMEOUT_SECS)],
+    });
     match settings["hooks"]["PreToolUse"].as_array_mut() {
         Some(entries) => entries.push(entry),
         None => settings["hooks"]["PreToolUse"] = serde_json::json!([entry]),
     }
-    settings
+    with_captain_hooks(settings, exe)
 }
 
-/// The inline `--settings` of a headless Claude worker: the worker guard on Bash, told that no
-/// prompt can show, so it refuses what it holds.
+/// The inline `--settings` of a headless Claude worker: the worker guard on Bash and question
+/// escalation, told that no prompt can show.
 pub fn headless_worker_settings(exe: &Path) -> String {
-    let guard = subcommand(exe, &[crate::preauth::worker_guard::SUBCOMMAND, crate::preauth::worker_guard::HEADLESS]);
-    serde_json::json!({ "hooks": { "PreToolUse": [{ "matcher": "Bash", "hooks": [guard] }] } }).to_string()
+    let guard = subcommand_timeout(exe, &[crate::preauth::worker_guard::SUBCOMMAND, crate::preauth::worker_guard::HEADLESS], ESCALATION_HOOK_TIMEOUT_SECS);
+    let question = subcommand_timeout(exe, &[ESCALATE_SUBCOMMAND, "question"], ESCALATION_HOOK_TIMEOUT_SECS);
+    serde_json::json!({
+        "hooks": {
+            "PreToolUse": [
+                { "matcher": "Bash", "hooks": [guard] },
+                { "matcher": "AskUserQuestion", "hooks": [question] }
+            ]
+        }
+    })
+    .to_string()
 }
 
 /// Every session's settings, plus, in a team's box, the hook that asks the team before a step the
@@ -116,6 +155,66 @@ fn subcommand(exe: &Path, args: &[&str]) -> serde_json::Value {
 #[cfg(windows)]
 fn subcommand(exe: &Path, args: &[&str]) -> serde_json::Value {
     serde_json::json!({ "type": "command", "command": exe, "args": args })
+}
+
+fn subcommand_timeout(exe: &Path, args: &[&str], timeout_secs: u64) -> serde_json::Value {
+    let mut entry = subcommand(exe, args);
+    entry["timeout"] = serde_json::json!(timeout_secs);
+    entry
+}
+
+/// Sends an escalation subject to the machine over `PINNED_SOCK` and waits up to
+/// `ESCALATION_SOCK_WAIT` for the resolved `Outcome`. Returns `None` on any error or when not
+/// inside a pinned tab so the caller falls back cleanly to the human prompt.
+pub fn ask_escalation(subject: crate::escalation::Subject) -> Option<crate::escalation::Outcome> {
+    let sock = std::env::var(SOCK_ENV).ok().filter(|s| !s.is_empty())?;
+    let tab = std::env::var(TAB_ENV).ok().filter(|t| !t.is_empty())?;
+    let mut stream = UnixStream::connect(sock).ok()?;
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_read_timeout(Some(ESCALATION_SOCK_WAIT));
+    let msg = Message::Escalate { tab, subject };
+    writeln!(stream, "{}", serde_json::to_string(&msg).ok()?).ok()?;
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply).ok()?;
+    let json_text = serde_json::from_str::<Reply>(&reply).ok()?.ok()?;
+    serde_json::from_str::<crate::escalation::Outcome>(&json_text).ok()
+}
+
+/// CLI entrypoint for `pinned escalate <permission|question>`.
+pub fn escalate_cli(kind: Option<&str>) {
+    if crate::team_call::in_team_box() {
+        return;
+    }
+    let role = std::env::var(crate::agent::ROLE_ENV).ok();
+    if !matches!(role.as_deref(), Some("worker" | "orchestrator")) {
+        return;
+    }
+    let raw = hook_payload();
+    let Ok(payload) = serde_json::from_str::<serde_json::Value>(&raw) else { return };
+    let tool = payload["tool_name"].as_str().unwrap_or_default().to_owned();
+    let input = payload["tool_input"].clone();
+    let output = match kind {
+        Some("permission") => {
+            if tool == "AskUserQuestion" {
+                return;
+            }
+            if role.as_deref() == Some("worker") && tool == "Bash" && crate::preauth::worker_guard::handles_bash(&raw) {
+                return;
+            }
+            let detail = crate::escalation::summarize_tool(&tool, &input);
+            ask_escalation(crate::escalation::Subject::ToolPermission { tool, input, detail })
+                .and_then(|out| crate::escalation::render_permission_request(&out))
+        }
+        Some("question") if tool == "AskUserQuestion" => {
+            let summary = crate::escalation::summarize_questions(&input);
+            ask_escalation(crate::escalation::Subject::Question { questions: input, summary })
+                .and_then(|out| crate::escalation::render_question(&out))
+        }
+        _ => None,
+    };
+    if let Some(output) = output {
+        println!("{output}");
+    }
 }
 
 /// Runs as the global orchestrator's PreToolUse hook: asks the machine whether the tool call
@@ -926,25 +1025,38 @@ mod tests {
     fn a_workers_settings_send_bash_to_the_worker_guard_and_keep_every_other_key() {
         let exe = Path::new("/Applications/pinned.app/Contents/MacOS/pinned");
         let (shared_file, worker_file) = (std::env::temp_dir().join(format!("pinned-shared-settings-{}.json", std::process::id())), std::env::temp_dir().join(format!("pinned-worker-settings-{}.json", std::process::id())));
+        let captain_file = std::env::temp_dir().join(format!("pinned-captain-settings-{}.json", std::process::id()));
         write_settings(&shared_file, exe).unwrap();
         write_worker_settings(&worker_file, exe).unwrap();
+        write_captain_settings(&captain_file, exe).unwrap();
         let read = |file: &Path| serde_json::from_slice::<serde_json::Value>(&std::fs::read(file).unwrap()).unwrap();
-        let (shared, mut worker) = (read(&shared_file), read(&worker_file));
-        let guard = serde_json::json!({ "matcher": "Bash", "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' worker-guard" }] });
-        assert_eq!(worker["hooks"]["PreToolUse"], serde_json::json!([guard]));
+        let (shared, mut worker, mut captain) = (read(&shared_file), read(&worker_file), read(&captain_file));
+        let guard = serde_json::json!({ "matcher": "Bash", "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' worker-guard", "timeout": ESCALATION_HOOK_TIMEOUT_SECS }] });
+        let question = serde_json::json!({ "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' escalate question", "timeout": ESCALATION_HOOK_TIMEOUT_SECS }] });
+        let permission = serde_json::json!([{ "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' escalate permission", "timeout": ESCALATION_HOOK_TIMEOUT_SECS }] }]);
+        assert_eq!(worker["hooks"]["PreToolUse"], serde_json::json!([guard, question]));
+        assert_eq!(worker["hooks"]["PermissionRequest"], permission);
+        assert_eq!(captain["hooks"]["PreToolUse"], serde_json::json!([question]));
+        assert_eq!(captain["hooks"]["PermissionRequest"], permission);
         assert_eq!(shared["hooks"]["PreToolUse"], serde_json::Value::Null, "outside a team box the shared file has no PreToolUse");
-        worker["hooks"].as_object_mut().unwrap().remove("PreToolUse");
+        for obj in [&mut worker, &mut captain] {
+            let hooks = obj["hooks"].as_object_mut().unwrap();
+            hooks.remove("PreToolUse");
+            hooks.remove("PermissionRequest");
+        }
         assert_eq!(worker, shared, "every other key is the shared file's");
+        assert_eq!(captain, shared, "every other key of captain settings is the shared file's");
 
         let team = with_worker_guard(settings_for(exe, true), exe);
         let team_guard = serde_json::json!({ "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' team-guard" }] });
-        assert_eq!(team["hooks"]["PreToolUse"], serde_json::json!([team_guard, guard]), "a team box's hook stays first, unchanged");
+        assert_eq!(team["hooks"]["PreToolUse"], serde_json::json!([team_guard, guard, question]), "a team box's hook stays first, unchanged");
         assert_eq!(
             headless_worker_settings(exe),
-            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"'/Applications/pinned.app/Contents/MacOS/pinned' worker-guard headless"}]}]}}"#
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"'/Applications/pinned.app/Contents/MacOS/pinned' worker-guard headless","timeout":240}]},{"matcher":"AskUserQuestion","hooks":[{"type":"command","command":"'/Applications/pinned.app/Contents/MacOS/pinned' escalate question","timeout":240}]}]}}"#
         );
         let _ = std::fs::remove_file(shared_file);
         let _ = std::fs::remove_file(worker_file);
+        let _ = std::fs::remove_file(captain_file);
     }
 
     #[test]

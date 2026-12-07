@@ -198,3 +198,50 @@ test("persist saves rolling session history and incidents into localStorage and 
   assert.equal(store.has("pinned-perf-v1"), false);
   assert.equal(perf.snapshot().incidents.length, 0);
 });
+
+test("nested startRender records exclusive self time and does not triple-count into a render storm", () => {
+  const { perf, advance } = makeHarness();
+  const endOuter = perf.startRender("render");
+  advance(5);
+  const endMid = perf.startRender("renderSidebar");
+  advance(25);
+  const endInner = perf.startRender("renderThread");
+  advance(120);
+  endInner();
+  advance(5);
+  endMid();
+  advance(5);
+  endOuter();
+
+  const snap = perf.snapshot();
+  const byName = Object.fromEntries(snap.renders.map((r) => [r.name, r.totalMs]));
+  assert.deepEqual(byName, { renderThread: 120, renderSidebar: 30, render: 10 });
+  assert.equal(snap.incidents.filter((i) => i.kind === "render-storm").length, 0);
+});
+
+test("render-storm cooldown deduplicates consecutive renders inside the same 1500ms burst", () => {
+  const { perf, advance } = makeHarness();
+  for (let i = 0; i < 12; i++) {
+    advance(20);
+    perf.recordRender("renderThread", 40);
+  }
+  const storms = perf.snapshot().incidents.filter((i) => i.kind === "render-storm");
+  assert.equal(storms.length, 1);
+});
+
+test("startRpc distinguishes concurrent calls for different targets from true duplicates", () => {
+  const { perf, advance } = makeHarness();
+  const tab1 = perf.startRpc("local-async", "thread", "tab:1");
+  const tab2 = perf.startRpc("local-async", "thread", "tab:2");
+  const tab1Dup = perf.startRpc("local-async", "thread", "tab:1");
+  advance(15);
+  tab1(true);
+  tab2(true);
+  tab1Dup(true);
+
+  const row = perf.snapshot().rpcs.find((r) => r.key === "local-async:thread");
+  assert.equal(row.count, 3);
+  assert.equal(row.peakInFlight, 3);
+  assert.equal(row.duplicates, 1);
+  assert.equal(perf.snapshot().dupRpcTotal, 1);
+});

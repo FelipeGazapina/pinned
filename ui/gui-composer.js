@@ -103,7 +103,7 @@ function enterNeedsMod(shortcut, text) {
 }
 const needsMod = (text) => enterNeedsMod(sendShortcut, text);
 function touchComposer(mq = matchMedia) {
-  return mq("(pointer: coarse)").matches && !mq("(any-pointer: fine)").matches;
+  return mq("(pointer: coarse)").matches || (mq("(any-pointer: coarse)").matches && mq("(max-width: 768px)").matches);
 }
 function platformEnterMod(e, isMac) {
   return isMac ? e.metaKey : e.ctrlKey;
@@ -211,7 +211,7 @@ function renderComposer(tab) {
   const compacting = tab && compactOffer(tab) && !t.keepHistory;
   const keyHint = keys ? ` (${keys})` : "";
   send.title = blocked || (composer.dataset.sending === "true" ? "Submitting message" : compacting ? `Summarize ${formatTokens(compactOffer(tab))} tokens of history, then send` : working ? `Queue message${keyHint}` : `Send${keyHint}`);
-  prompt.enterKeyHint = touch ? "enter" : "send";
+  prompt.enterKeyHint = touch || needsMod(prompt.value) ? "enter" : "send";
   send.setAttribute("aria-label", send.title);
   renderApproval(tab);
   composer.dataset.asking = !approval.hidden && approval.dataset.kind === "approval";
@@ -251,9 +251,18 @@ function renderComposer(tab) {
   if (narrow(768) && !prompt.value) fitPrompt();
 }
 document.addEventListener("teams:changed", () => active && renderComposer(active));
+const PROMPT_MAX_HEIGHT = 208;
 function fitPrompt() {
+  if (composer.dataset.resting === "true" || composer.dataset.slim === "true") return;
+  delete prompt.dataset.overflow;
   prompt.style.height = "auto";
-  prompt.style.height = `${Math.min(prompt.scrollHeight, 208)}px`;
+  const scroll = prompt.scrollHeight;
+  if (!scroll) {
+    prompt.style.height = "";
+    return;
+  }
+  prompt.style.height = `${Math.min(scroll, PROMPT_MAX_HEIGHT)}px`;
+  if (scroll > PROMPT_MAX_HEIGHT) prompt.dataset.overflow = "true";
 }
 
 /** A turn a usage limit stopped continues by itself when it lifts, or now under another signed-in account. */
@@ -1122,10 +1131,27 @@ function rest() {
   // the composer, or a menu open from it, holds the row or the full box, so what it points at stays put.
   const slim = composerPressed || !composerMenu.hidden ? composer.dataset.slim === "true" : !phone && composer.dataset.compact === "true" && !!t && !typing && approval.hidden && !t.attachments?.length && document.getElementById("chat").dataset.hero !== "true";
   const resting = !phone && !slim && !!t && away && !typing && approval.hidden && composerMenu.hidden && !t.attachments?.length;
+  const changed = composer.dataset.slim !== String(slim) || composer.dataset.resting !== String(resting);
   if (composer.dataset.slim !== String(slim)) composer.dataset.slim = slim;
   if (composer.dataset.resting !== String(resting)) composer.dataset.resting = resting;
   hostControls();
+  if (changed && !slim && !resting) {
+    fitPrompt();
+    if (composer.dataset.chips === "true") renderMirror();
+  }
 }
+const BOX_NON_PROMPT = "button, a, input, select, textarea, label, [role='button'], #composer-menu, #tag-popover, #context-card, #attachments, #prompt-blocks";
+const composerBox = composer.querySelector(".box");
+composerBox.addEventListener("mousedown", (e) => {
+  if (e.button !== 0 || e.target === prompt || e.target.closest(BOX_NON_PROMPT)) return;
+  e.preventDefault();
+  prompt.focus();
+});
+composerBox.addEventListener("click", (e) => {
+  if (e.target === prompt || e.target.closest(BOX_NON_PROMPT)) return;
+  if (window.getSelection?.()?.toString()) return;
+  if (document.activeElement !== prompt) prompt.focus();
+});
 let pressTimer;
 const releasePress = (ms) => {
   clearTimeout(pressTimer);
@@ -1193,6 +1219,10 @@ prompt.addEventListener("keydown", (e) => {
 });
 document.getElementById("send").onclick = () => send();
 document.getElementById("stop").onclick = () => stop();
+// Keeping focus in the prompt on button press stops a phone keyboard from closing and moving the button out from under the tap before click fires.
+composer.querySelector(".tools").addEventListener("mousedown", (e) => {
+  if (e.button === 0 && e.target.closest("button")) e.preventDefault();
+});
 
 /** The thread's prompts, oldest first, without a prompt repeated right after itself. */
 const recallable = (tab) => threadOf(tab).items.filter((i) => i.kind === "user" && i.text.trim()).map((i) => i.text).filter((text, i, all) => text !== all[i - 1]);
@@ -1404,10 +1434,11 @@ async function stop(tab = active) {
 
 const escapePath = (p) => p.replace(/[^\w@%+=:,./-]/g, "\\$&");
 
-/** Files attached to the active thread show above the prompt and go out as escaped paths with it,
+/** Files attached to the thread show above the prompt and go out as escaped paths with it,
  * which claude reads as attachments. */
-function insertPaths(paths, files = []) {
-  const t = threadOf(active);
+function insertPaths(paths, files = [], tab = active) {
+  if (!tab) return;
+  const t = threadOf(tab);
   t.attachments = [...(t.attachments ?? []), ...paths.map((path, i) => ({
     path,
     name: files[i]?.name ?? path.split(/[\\/]/).pop(),
@@ -1415,9 +1446,11 @@ function insertPaths(paths, files = []) {
     size: files[i]?.size ?? null,
     file: files[i] ?? null,
   }))];
-  renderComposer(active);
+  if (tab === active) {
+    renderComposer(active);
+    prompt.focus();
+  }
   renderSidebar();
-  prompt.focus();
 }
 document.getElementById("composer-attach").onclick = () => document.getElementById("attach").click();
 // A picture pasted into the composer joins the strip above it, on this machine too, where the
@@ -2028,13 +2061,21 @@ document.getElementById("more-button").onclick = (e) => {
   }
   openMenu(e.currentTarget, entries, "more");
 };
+let lastBoxWidth = 0;
 new ResizeObserver(([entry]) => {
   const width = entry.contentRect.width;
   composer.dataset.compact = width < 620;
   composer.dataset.narrow = width < 640;
   if (active) renderControls(active);
   rest();
-}).observe(composer.querySelector(".box"));
+  if (width !== lastBoxWidth) {
+    lastBoxWidth = width;
+    if (composer.dataset.resting !== "true" && composer.dataset.slim !== "true") {
+      fitPrompt();
+      if (composer.dataset.chips === "true") renderMirror();
+    }
+  }
+}).observe(composerBox);
 
 const formatTokens = (n) => (n < 1000 ? `${Math.round(n)}` : n < 10_000 ? `${(n / 1000).toFixed(1).replace(/\.0$/, "")}k` : n < 999_500 ? `${Math.round(n / 1000)}k` : `${(n / 1e6).toFixed(1).replace(/\.0$/, "")}m`);
 const formatPercent = (p) => (p < 10 ? `${p.toFixed(1).replace(/\.0$/, "")}%` : `${Math.round(p)}%`);
@@ -2443,7 +2484,7 @@ function showTagPopover() {
   tagPopover.innerHTML = composerTagPopoverHtml(token, tagList, tagHi, esc);
   tagPopover.hidden = false;
   tagPopover.querySelectorAll("button").forEach((button, i) => {
-    button.onmousedown = (e) => e.preventDefault();
+    button.onpointerdown = button.onmousedown = (e) => e.preventDefault();
     button.onclick = () => insertComposerTag(tagList[i].slug);
   });
   tagPopover.querySelector(".highlight")?.scrollIntoView({ block: "nearest" });

@@ -369,7 +369,7 @@ fn files(dir: &Path) -> Vec<(String, PathBuf)> {
     fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
-            if crate::sync::blocked(&name) {
+            if crate::sync::blocked(&name) || crate::sync::local_runtime(&name) {
                 continue;
             }
             let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
@@ -392,7 +392,7 @@ pub struct SkillFile(PathBuf);
 impl SkillFile {
     pub fn parse(rel: &str) -> Result<SkillFile, String> {
         let path = Path::new(rel);
-        let plain = path.components().all(|c| matches!(c, Component::Normal(part) if part.to_str().is_some_and(|p| !crate::sync::blocked(p))));
+        let plain = path.components().all(|c| matches!(c, Component::Normal(part) if part.to_str().is_some_and(|p| !crate::sync::blocked(p) && !crate::sync::local_runtime(p))));
         if rel.is_empty() || rel.contains('\\') || !plain {
             return Err(format!("{rel:?} is not a file inside a skill folder"));
         }
@@ -707,15 +707,27 @@ pub fn nudge_if_loaded(place: &Place, session: &Session) -> Option<Nudge> {
     reached.then_some(if session.provider.spec().harness { Nudge::ReloadSkills } else { Nudge::NextStart })
 }
 
+fn skill_subpath(parts: &[&str]) -> bool {
+    parts.len() >= 2
+        && !parts[0].is_empty()
+        && !parts[0].starts_with('.')
+        && parts.iter().all(|part| !part.is_empty() && *part != "." && *part != ".." && !crate::sync::blocked(part) && !crate::sync::local_runtime(part))
+}
+
 pub fn pulled_by_plugin_sync(share: &crate::sync::PluginShare, pulled: &[String]) -> Vec<Place> {
     let mut out: Vec<Place> = vec![];
     for path in pulled {
-        let place = if path.starts_with("user-skills/") {
-            Place::Writable(Writable::ClaudePersonal { home: share.claude_home.clone() })
-        } else if let Some(id) = path.strip_prefix("plugins/").and_then(|rest| rest.split('/').next()) {
-            Place::OwnedElsewhere(OwnedElsewhere::SyncedPlugin { plugin: id.to_owned() })
-        } else {
-            continue;
+        let parts: Vec<&str> = path.split('/').collect();
+        let place = match parts.as_slice() {
+            ["user-skills", rest @ ..] if !rest.first().is_some_and(|dir| dir.eq_ignore_ascii_case("synced")) && skill_subpath(rest) => {
+                Place::Writable(Writable::ClaudePersonal { home: share.claude_home.clone() })
+            }
+            ["plugins", id, "skills", rest @ ..]
+                if !id.is_empty() && !id.starts_with('.') && !crate::sync::blocked(id) && !crate::sync::local_runtime(id) && skill_subpath(rest) =>
+            {
+                Place::OwnedElsewhere(OwnedElsewhere::SyncedPlugin { plugin: (*id).to_owned() })
+            }
+            _ => continue,
         };
         if !out.contains(&place) {
             out.push(place);
@@ -726,7 +738,10 @@ pub fn pulled_by_plugin_sync(share: &crate::sync::PluginShare, pulled: &[String]
 
 pub fn pulled_by_project_sync(checkout: &crate::sync::Checkout, pulled: &[String]) -> Vec<Place> {
     let path = dunce::canonicalize(&checkout.path).unwrap_or_else(|_| checkout.path.clone());
-    let touched = pulled.iter().any(|p| p.starts_with("skills/"));
+    let touched = pulled.iter().any(|p| {
+        let parts: Vec<&str> = p.split('/').collect();
+        matches!(parts.as_slice(), ["skills", rest @ ..] if skill_subpath(rest))
+    });
     touched.then_some(Place::Writable(Writable::ClaudeProject { checkout: path })).into_iter().collect()
 }
 
@@ -1109,14 +1124,32 @@ mod tests {
     #[test]
     fn a_sync_pull_names_the_places_it_changed() {
         let share = crate::sync::PluginShare { claude_home: "/h/.claude".into(), dir: "/c/synced-plugins".into() };
-        let pulled = ["user-skills/a/SKILL.md", "user-skills/b/SKILL.md", "plugins/far@mkt/skills/x/SKILL.md"].map(String::from);
+        let pulled = ["user-skills/a/SKILL.md", "user-skills/b/references/x.md", "plugins/far@mkt/skills/x/SKILL.md"].map(String::from);
         assert_eq!(
             pulled_by_plugin_sync(&share, &pulled),
             [Place::Writable(Writable::ClaudePersonal { home: "/h/.claude".into() }), Place::OwnedElsewhere(OwnedElsewhere::SyncedPlugin { plugin: "far@mkt".into() })]
         );
+        let ignored_plugin_pulls = [
+            "user-skills/.trash/123/foo/SKILL.md",
+            "user-skills/.DS_Store",
+            "user-skills/synced/org/a/SKILL.md",
+            "user-skills/a/.DS_Store",
+            "plugins/far@mkt/.in_use/85689",
+            "plugins/far@mkt/.pinned-plugin.json",
+            "plugins/far@mkt/.orphaned_at",
+            "plugins/far@mkt/LICENSE",
+            "plugins/far@mkt/hooks/session-start.sh",
+            "plugins/far@mkt/skills/.trash/x/SKILL.md",
+        ]
+        .map(String::from);
+        assert_eq!(pulled_by_plugin_sync(&share, &ignored_plugin_pulls), []);
         let project = crate::sync::Project { key: "k".into(), name: "app".into(), repo: "r".into() };
         let checkout = crate::sync::Checkout { project, path: "/nowhere/app".into(), history: None, claude_home: None };
         assert_eq!(pulled_by_project_sync(&checkout, &["claude/memory/x.md".into()]), []);
+        assert_eq!(
+            pulled_by_project_sync(&checkout, &["skills/.trash/123/x/SKILL.md".into(), "skills/.DS_Store".into(), "skills/deploy/.DS_Store".into()]),
+            []
+        );
         assert_eq!(pulled_by_project_sync(&checkout, &["skills/deploy/SKILL.md".into()]), [Place::Writable(Writable::ClaudeProject { checkout: "/nowhere/app".into() })]);
     }
 }

@@ -391,6 +391,16 @@ pub enum Call {
     /// orchestrator, opening it when missing, as `CaptainReport::line`. It never refuses as busy. A
     /// repeat of `request_id` answers the first outcome and types nothing.
     OrchestratorReport { request_id: String, report: CaptainReport },
+    /// Delivers a relayed permission, startup trust, or question escalation to this machine's
+    /// Captain or global orchestrator. From the hub only.
+    EscalationRequest { escalation: crate::escalation::RelayEscalation },
+    /// Delivers a Captain or global orchestrator's escalation decision back to the requesting
+    /// session's machine. From the hub only.
+    EscalationDecision {
+        id: String,
+        tier: crate::escalation::Decider,
+        decision: crate::escalation::Decision,
+    },
     /// The id of this machine's global orchestrator tab: the one already open, else a new one, not
     /// yet started, in `~/.pinned/orquestrador`, made when missing and never listed as a project.
     OpenGlobalOrchestrator,
@@ -887,6 +897,8 @@ impl Call {
                 | Call::OpenRun { .. }
                 | Call::Deliver { .. }
                 | Call::OrchestratorReport { .. }
+                | Call::EscalationRequest { .. }
+                | Call::EscalationDecision { .. }
                 | Call::Delegate { .. }
                 | Call::RemoteTask { .. }
                 | Call::RemoteEnded { .. }
@@ -931,6 +943,7 @@ impl Call {
                 | Call::SaveSkill { .. }
                 | Call::Branches { .. }
                 | Call::Checkout { .. }
+                | Call::ListProjects
                 | Call::ListAccounts
                 | Call::AddAccount { .. }
                 | Call::SetAccountKey { .. }
@@ -982,6 +995,8 @@ impl Call {
                 | Call::UpdateSelf
                 | Call::McpServers { .. }
                 | Call::McpImportable { .. }
+                | Call::EscalationRequest { .. }
+                | Call::EscalationDecision { .. }
         )
     }
 }
@@ -1682,6 +1697,11 @@ pub enum HubCall {
     /// `observability::TriageResult`: classifies a scrubbed performance incident with the hub's JEV
     /// model (from env var) and files a GitHub issue labeled `observability` when classified as a bug.
     ReportObservability { incident: crate::observability::Incident },
+    /// `telemetry::Standing`: takes what the app measured since its last call. An empty batch only
+    /// asks whether to measure.
+    Telemetry { batch: crate::telemetry::Batch },
+    /// `telemetry::Standing`, once the account's "Share usage and errors" is `on`.
+    SetTelemetry { on: bool },
     /// `mcp::Entry`: adds a server, enabled, or with `id` changes that one, keeping its enabled
     /// state. `secrets` holds what the user typed in the app; a name left out or blank keeps the
     /// value the server has, and a new name needs one.
@@ -2346,6 +2366,32 @@ mod tests {
         );
         let bare: Call = serde_json::from_value(json!({ "cmd": "read_session", "tab": "tab-2b-7" })).unwrap();
         assert_eq!(bare, Call::ReadSession { tab: "tab-2b-7".into(), items: None });
+        let esc = crate::escalation::RelayEscalation {
+            id: "esc-1".into(),
+            origin_machine: "m1".into(),
+            origin_machine_name: "MacBook".into(),
+            origin_tab: "tab-1".into(),
+            project: "/w/site".into(),
+            requester_title: "Fix".into(),
+            requester_is_captain: false,
+            target_tier: crate::escalation::Decider::Orchestrator,
+            target_machine: None,
+            target_tab: None,
+            subject: crate::escalation::Subject::GuardedCommand { command: "git push --force".into(), label: "force-push".into() },
+            captain_note: None,
+        };
+        round_trip(
+            Call::EscalationRequest { escalation: esc.clone() },
+            json!({ "cmd": "escalation_request", "escalation": esc }),
+        );
+        round_trip(
+            Call::EscalationDecision {
+                id: "esc-1".into(),
+                tier: crate::escalation::Decider::Orchestrator,
+                decision: crate::escalation::Decision::Allow { note: None },
+            },
+            json!({ "cmd": "escalation_decision", "id": "esc-1", "tier": "orchestrator", "decision": { "kind": "allow" } }),
+        );
     }
 
     #[test]
@@ -2935,6 +2981,11 @@ mod tests {
     }
 
     #[test]
+    fn list_projects_runs_off_the_sync_queue() {
+        assert!(Call::ListProjects.may_wait());
+    }
+
+    #[test]
     fn an_update_status_round_trips_and_an_old_machine_view_still_reads() {
         round_trip(Call::UpdateSelf, json!({ "cmd": "update_self" }));
         assert!(Call::UpdateSelf.may_wait());
@@ -2996,6 +3047,8 @@ mod tests {
             json!({ "cmd": "repo_look", "path": "/w/site", "look": { "look": "overview" } }),
             json!({ "cmd": "enqueue", "path": "/w/site", "text": "Ship it.", "request_id": "r-1", "sender": "Orchestrator" }),
             json!({ "cmd": "cancel_setup_token", "account": "work" }),
+            json!({ "cmd": "escalation_request", "escalation": { "id": "esc-1", "origin_tab": "tab-1", "project": "/w/site", "requester_title": "Fix", "requester_is_captain": false, "target_tier": "orchestrator", "subject": { "kind": "guarded_command", "command": "dropdb app", "label": "drop a database" } } }),
+            json!({ "cmd": "escalation_decision", "id": "esc-1", "tier": "orchestrator", "decision": { "kind": "allow" } }),
         ];
         for call in &hub_only {
             let parsed: Call = serde_json::from_value(call.clone()).unwrap_or_else(|e| panic!("{call}: {e}"));
