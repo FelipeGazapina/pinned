@@ -21,6 +21,9 @@ function tasteProfileRowHtml(p, i, names, open) {
     <button type="button" class="taste-icon" data-act="wpremove" data-wp="${i}" aria-label="Remove ${name}"${open ? " disabled" : ""}>${icon("trash-2")}</button></li>`;
 }
 
+/** Whether a profile named `name` is the Approver's, which runs read-only with Read, Grep and Glob whatever it says. */
+const tasteIsApprover = (name) => name.trim().toLowerCase() === TASTE_DEFAULT_APPROVER.name.toLowerCase();
+
 function tasteProfileFormHtml(f, catalog, names) {
   const model = f.model ? tasteRefOf(f.model) : null;
   const kept = model && (model.provider || !names.has(model.model)) ? `<option value="${esc(f.model)}" selected>${esc(tasteRefLabel(model, names))}</option>` : "";
@@ -33,10 +36,10 @@ function tasteProfileFormHtml(f, catalog, names) {
     ${f.invalid ? `<p class="taste-error" id="wp-name-error" role="alert">Name the profile.</p>` : ""}
     <div class="taste-limit-pair"><label class="taste-label">Model <select data-wp-field="model"><option value=""${f.model ? "" : " selected"}>None</option>${kept}${tasteOptionsHtml(catalog, { selected: f.model })}</select></label>
       <label class="taste-label">Effort <select data-wp-field="effort">${efforts}</select></label>
-      <label class="taste-label">Access <select data-wp-field="access">${access}</select></label></div>
+      ${tasteIsApprover(f.name) ? "" : `<label class="taste-label">Access <select data-wp-field="access">${access}</select></label>`}</div>
     <label class="taste-label">Prompt <textarea data-wp-field="prompt" rows="4" placeholder="Who the worker is. It goes ahead of the task.">${esc(f.prompt)}</textarea></label>
     <label class="taste-label">What it delivers <input type="text" data-wp-field="delivers" value="${esc(f.delivers)}" placeholder="E.g. A list of the files that need changes"></label>
-    <label class="taste-label">Tools <input type="text" data-wp-field="tools" value="${esc(f.tools)}" placeholder="E.g. Read, Grep, Bash"></label>
+    ${tasteIsApprover(f.name) ? `<p class="taste-quiet">The Approver always runs read-only, with Read, Grep and Glob.</p>` : `<label class="taste-label">Tools <input type="text" data-wp-field="tools" value="${esc(f.tools)}" placeholder="E.g. Read, Grep, Bash"></label>`}
     <span class="taste-skill-actions"><button type="submit" class="primary">Done</button><button type="button" class="outline" data-act="wpcancel">Cancel</button></span></form>`;
 }
 
@@ -51,7 +54,7 @@ function tasteProfilesHtml(_t) {
   const open = tasteProfileForm?.repo === repo;
   const hint = repo == null ? "" : `<p class="taste-quiet">The account's profiles, under Captains (all), apply here too. A profile here wins over the account's profile of the same name.</p>`;
   const empty = list.length ? "" : `<p class="taste-quiet">${repo == null ? "No profiles yet." : "This project has no profiles of its own."}</p>`;
-  const ownApprover = list.some((p) => p.name.trim().toLowerCase() === TASTE_DEFAULT_APPROVER.name.toLowerCase());
+  const ownApprover = list.some((p) => tasteIsApprover(p.name));
   const approver = repo == null && !ownApprover ? `<p class="taste-quiet">pinned's own Approver judges every finished pull request while Auto-merge is on. <button type="button" class="outline" data-act="wpapprover"${open ? " disabled" : ""}>Edit the Approver</button></p>` : "";
   const add = `<span class="taste-heading-actions"><button type="button" class="outline" data-act="wpadd"${open ? " disabled" : ""}>Add profile</button></span>`;
   return section(`${hint}<ul class="taste-skills">${list.map((p, i) => tasteProfileRowHtml(p, i, names, open)).join("")}</ul>${empty}${approver}${open ? tasteProfileFormHtml(tasteProfileForm, catalog, names) : ""}`, add);
@@ -94,10 +97,10 @@ function tasteProfileDone() {
     name: f.name.trim(),
     model: f.model ? tasteRefOf(f.model) : undefined,
     effort: f.effort || undefined,
-    access: f.access,
+    access: tasteIsApprover(f.name) ? TASTE_DEFAULT_APPROVER.access : f.access,
     prompt: f.prompt,
     delivers: f.delivers.trim(),
-    tools: f.tools.split(",").map((tool) => tool.trim()).filter(Boolean),
+    tools: tasteIsApprover(f.name) ? TASTE_DEFAULT_APPROVER.tools : f.tools.split(",").map((tool) => tool.trim()).filter(Boolean),
   };
   if (at < 0) list.push(profile);
   else list[at] = profile;

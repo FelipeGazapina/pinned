@@ -2241,22 +2241,25 @@ function prPrimaryAction(d) {
 }
 const prState = (d) => (d.isDraft && (d.state ?? "").toUpperCase() === "OPEN" ? "draft" : (d.state ?? "open").toLowerCase());
 
+/** The primary button the first click armed: its action on one pull request, at one head. */
 let prArmed = null;
+/** Whether `action` is armed on the pull request at `key` showing `head`: another pull request, or a push since, asks again. */
+const prIsArmed = (key, action, head) => prArmed?.key === key && prArmed.button === action && prArmed.head === head;
 function prPrimary(b) {
   const s = shownSurface(active);
-  const d = prCache.get(`${active.key}:${s.url}`)?.data;
+  const key = `${active.key}:${s.url}`;
+  const d = prCache.get(key)?.data;
   const p = d && prPrimaryAction(d);
   if (!p?.action) return;
   if (p.action === "resolve") return askAgent(s, d, "resolve");
-  if (p.confirm && prArmed?.button !== p.action) {
+  if (p.confirm && !prIsArmed(key, p.action, d.headRefOid)) {
     clearTimeout(prArmed?.timer);
-    prArmed = { button: p.action, head: d.headRefOid, timer: setTimeout(() => ((prArmed = null), renderPanel()), 4000) };
+    prArmed = { key, button: p.action, head: d.headRefOid, timer: setTimeout(() => ((prArmed = null), renderPanel()), 4000) };
     return renderPanel();
   }
   clearTimeout(prArmed?.timer);
-  const head = prArmed?.head;
   prArmed = null;
-  prAct(s, p.action, head);
+  prAct(s, p.action, d.headRefOid);
 }
 
 /** What the agent is asked about a pull request, typed into the thread as a prompt. */

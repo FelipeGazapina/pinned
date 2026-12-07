@@ -42,6 +42,8 @@ pub struct Tally {
     pub branch: Option<String>,
     /// The last pull request the conversation opened or worked on.
     pub pr: Option<PrLink>,
+    /// The turn, counted as `turns` was while it ran, whose Bash last ran `git push` or `gh pr create`.
+    pub pushed_in: Option<u32>,
     /// Unix seconds of the conversation's last message.
     pub last_at: Option<u64>,
     /// The first prompt's first line, cut short, which stands in for a title.
@@ -50,8 +52,12 @@ pub struct Tally {
     pub prompted: bool,
 }
 
+/// What marks an assistant line as a push of the conversation's own work: a Bash call that runs
+/// `git push` or `gh pr create`, as Claude Code writes the call. The line is not parsed for them.
+const PUSH_MARKS: [&[u8]; 2] = [b"git push", b"gh pr create"];
+
 /// The fields of a transcript line the tally reads. The rest, such as a message's content, is
-/// skipped unread.
+/// skipped unread, but for `PUSH_MARKS`.
 #[derive(Deserialize)]
 struct Line {
     #[serde(rename = "type")]
@@ -102,6 +108,9 @@ impl Tally {
                 usage::add_line(&mut self.seen, &mut self.tokens, id, (), tokens.counts());
             }
             let Ok(line) = serde_json::from_slice::<Line>(raw) else { continue };
+            if line.kind.as_deref() == Some("assistant") && pushes(raw) {
+                self.pushed_in = Some(self.turns);
+            }
             match (line.kind.as_deref(), line.subtype.as_deref()) {
                 (Some("cost-state"), _) => {
                     if let (Some(start), Some(usd)) = (line.start, line.cost) {
@@ -138,6 +147,13 @@ impl Tally {
         self.offset += whole as u64;
     }
 
+    /// Whether the turn that ended last pushed. Its lines come before its `turn_duration` line, so
+    /// once that line is read (`logged`) it is the turn before `turns`, else the one `turns` counts to.
+    pub fn pushed_last_turn(&self, logged: bool) -> bool {
+        let turn = if logged { self.turns.checked_sub(1) } else { Some(self.turns) };
+        turn.is_some() && self.pushed_in == turn
+    }
+
     pub fn stats(&self) -> ThreadStats {
         ThreadStats {
             active_ms: (self.turns > 0).then_some(self.active_ms),
@@ -150,6 +166,12 @@ impl Tally {
     pub fn tokens(&self) -> Option<(u64, u64)> {
         self.tokens.get(&()).map(|[input, cached, five, hour, output]| (input + cached + five + hour, *output))
     }
+}
+
+/// Whether the assistant line `raw` holds a Bash call with one of `PUSH_MARKS`.
+fn pushes(raw: &[u8]) -> bool {
+    let has = |mark: &[u8]| raw.windows(mark.len()).any(|w| w == mark);
+    has(br#""name":"Bash""#) && PUSH_MARKS.iter().any(|mark| has(mark))
 }
 
 /// The title of the prompt on a user line, as the thread shows that prompt: `None` when the line
@@ -251,6 +273,24 @@ mod tests {
         std::fs::write(file.path(), format!("{COST_A2}\n")).unwrap();
         t.advance(file.path()).unwrap();
         assert_eq!(t.stats(), ThreadStats { active_ms: None, cost_usd: Some(0.5) });
+    }
+
+    #[test]
+    fn a_turn_that_ran_git_push_or_gh_pr_create_pushed_and_one_that_read_did_not() {
+        let call = |command: &str| format!(r#"{{"type":"assistant","isSidechain":false,"message":{{"content":[{{"type":"tool_use","id":"t","name":"Bash","input":{{"command":"{command}"}}}}]}},"timestamp":"2026-11-09T12:00:00.000Z"}}"#);
+        let said = r#"{"type":"assistant","isSidechain":false,"message":{"content":[{"type":"text","text":"Then run git push and gh pr create yourself."}]},"timestamp":"2026-11-09T12:00:00.000Z"}"#;
+        let pr = r#"{"type":"pr-link","prNumber":92,"prUrl":"https://github.com/o/app/pull/92","prRepository":"o/app","timestamp":"2026-11-09T12:05:00.000Z"}"#;
+        let (push, create, view) = (call("git add -A && git commit -m fix && git push -u origin fix"), call("gh pr create --fill"), call("gh pr view 92"));
+        let (push, create, view) = (push.as_str(), create.as_str(), view.as_str());
+        let pushed = tally_of(&[push, pr]);
+        assert!(pushed.pushed_last_turn(false), "under way, its turn_duration not written yet");
+        let ended = tally_of(&[push, pr, TURN_60S]);
+        assert!(ended.pushed_last_turn(true) && !ended.pushed_last_turn(false));
+        assert!(tally_of(&[create, pr, TURN_60S]).pushed_last_turn(true));
+        let later = tally_of(&[push, pr, TURN_60S, view, said, pr, TURN_90S]);
+        assert!(!later.pushed_last_turn(true), "the next turn only read the pull request: {:?}", later.pushed_in);
+        assert!(!tally_of(&[said, pr, TURN_60S]).pushed_last_turn(true), "text that names a push is no push");
+        assert!(!Tally::default().pushed_last_turn(true) && !Tally::default().pushed_last_turn(false));
     }
 
     #[test]

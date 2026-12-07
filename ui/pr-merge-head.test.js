@@ -112,17 +112,81 @@ test("a quick merge on the Pull Requests page sends the head commit its row show
   assert.deepEqual((await quickRow("merge", { url: URL_12, merge_methods: ["merge"] })).sent, [{ machine: "m1", cmd: "pr_action", tab: "tab-1", pr: URL_12, action: "merge" }], "a row from an older machine, with no head");
 });
 
-test("the panel's two-click merge sends the head shown at the first click", async () => {
-  const data = { ...SHOWN };
-  const context = page(data, { shownSurface: () => ({ url: URL_12 }), prPrimaryAction: () => ({ action: "squash", confirm: "Confirm merge?" }), askAgent() {} });
+/** gui-panel.js's prPrimary, the panel's main button, on a page whose tab caches `prs` and shows
+ * the one `shown()` answers. */
+function primaryButton(prs, shown) {
+  const context = page(null, { shownSurface: () => ({ url: shown() }), prPrimaryAction: () => ({ action: "squash", confirm: "Confirm merge?" }), askAgent() {} });
+  for (const data of prs) context.prCache.set(`m1:tab-1:${data.url}`, { data, busy: null, failed: null });
   const panel = source("./gui-panel.js");
-  vm.runInContext(`${panelCode()}\n${line(panel, "let prArmed = ")}\n${fn(panel, "prPrimary")}\nthis.run = prPrimary;`, context);
-  context.run();
-  assert.deepEqual(context.sent, [], "the first click only asks to confirm");
+  vm.runInContext(`${panelCode()}\n${line(panel, "let prArmed = ")}\n${line(panel, "const prIsArmed = ")}\n${fn(panel, "prPrimary")}\nthis.run = prPrimary;\nthis.armed = (url, head) => prIsArmed(\`m1:tab-1:\${url}\`, "squash", head);`, context);
+  const click = async () => {
+    context.run();
+    await new Promise((done) => setImmediate(done));
+    return JSON.parse(JSON.stringify(context.sent.splice(0)));
+  };
+  return { click, armed: context.armed };
+}
+
+test("the panel's two-click merge sends the head both clicks saw, and a push between them asks again", async () => {
+  const data = { ...SHOWN };
+  const button = primaryButton([data], () => URL_12);
+  assert.deepEqual(await button.click(), [], "the first click only asks to confirm");
+  assert.ok(button.armed(URL_12, "9f2c1ab"));
+  assert.deepEqual(await button.click(), [{ machine: "m1", cmd: "pr_action", tab: "tab-1", pr: URL_12, action: "squash", head: "9f2c1ab" }]);
+  assert.deepEqual(await button.click(), [], "a merge sent disarms the button");
   data.headRefOid = "b3c4d5e";
-  context.run();
-  await new Promise((done) => setImmediate(done));
-  assert.deepEqual(JSON.parse(JSON.stringify(context.sent)), [{ machine: "m1", cmd: "pr_action", tab: "tab-1", pr: URL_12, action: "squash", head: "9f2c1ab" }]);
+  assert.ok(!button.armed(URL_12, "b3c4d5e"), "the button shows its label again after a push");
+  assert.deepEqual(await button.click(), [], "the click after a push asks again");
+  assert.deepEqual(await button.click(), [{ machine: "m1", cmd: "pr_action", tab: "tab-1", pr: URL_12, action: "squash", head: "b3c4d5e" }]);
+});
+
+test("a confirm armed on one pull request does not merge another", async () => {
+  const URL_13 = "https://github.com/acme/site/pull/13";
+  let shown = URL_12;
+  const button = primaryButton([{ ...SHOWN }, { url: URL_13, headRefOid: "7e8f901" }], () => shown);
+  assert.deepEqual(await button.click(), [], "armed on #12");
+  shown = URL_13;
+  assert.ok(!button.armed(URL_13, "7e8f901"), "#13's button shows its label, not the confirm");
+  assert.deepEqual(await button.click(), [], "the first click on #13 only asks to confirm");
+  assert.deepEqual(await button.click(), [{ machine: "m1", cmd: "pr_action", tab: "tab-1", pr: URL_13, action: "squash", head: "7e8f901" }], "#13 with its own head");
+});
+
+/** gui-pr.js's prMenu on the pull request `data`, with the merge method `method`: its items by label. */
+function menu(data, method = "squash") {
+  const panel = source("./gui-panel.js");
+  const code = [panelCode(), line(panel, "const prState = "), fn(panel, "prPrimaryAction"), fn(source("./gui-pr.js"), "prMenu")].join("\n");
+  const context = page(data, {
+    mergeMethod: () => method,
+    guides: new Map(),
+    shellPage: () => "thread",
+    linkedPrs: () => [],
+    IS_MAC: true,
+    bindingLabel: () => "",
+  });
+  vm.runInContext(`${code}\nthis.run = prMenu;`, context);
+  const items = context.run({ url: data.url }).filter((item) => typeof item === "object");
+  return { item: (label) => items.find((i) => i.label === label), sent: context.sent, cache: context.prCache };
+}
+
+test("the menu's Merge now and Enable auto-merge send the head the menu showed", async () => {
+  const data = { ...SHOWN, state: "OPEN", mergeable: "MERGEABLE" };
+  const open = menu(data);
+  assert.equal(open.item("Merge now").confirm, "Confirm merge?");
+  assert.equal(open.item("Enable auto-merge").confirm, "Confirm auto-merge?");
+  open.cache.set(`m1:tab-1:${URL_12}`, { data: { ...data, headRefOid: "b3c4d5e" } });
+  await open.item("Merge now").run();
+  await open.item("Enable auto-merge").run();
+  assert.deepEqual(JSON.parse(JSON.stringify(open.sent)), [
+    { machine: "m1", cmd: "pr_action", tab: "tab-1", pr: URL_12, action: "squash", head: "9f2c1ab" },
+    { machine: "m1", cmd: "pr_action", tab: "tab-1", pr: URL_12, action: "auto_squash", head: "9f2c1ab" },
+  ], "a reload after a push, while the menu is open, does not move what it merges");
+  const rebase = menu({ ...SHOWN, state: "OPEN" }, "rebase");
+  await rebase.item("Merge now").run();
+  assert.deepEqual(JSON.parse(JSON.stringify(rebase.sent)), [{ machine: "m1", cmd: "pr_action", tab: "tab-1", pr: URL_12, action: "rebase", head: "9f2c1ab" }]);
+  const armed = menu({ ...SHOWN, state: "OPEN", autoMergeRequest: { mergeMethod: "SQUASH" } });
+  assert.equal(armed.item("Enable auto-merge"), undefined);
+  await armed.item("Disable auto-merge").run();
+  assert.deepEqual(JSON.parse(JSON.stringify(armed.sent)), [{ machine: "m1", cmd: "pr_action", tab: "tab-1", pr: URL_12, action: "disable_auto" }]);
 });
 
 test("an action on a pull request the panel has not cached still runs, and a failure is told", async () => {

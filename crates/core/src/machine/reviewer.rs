@@ -130,10 +130,14 @@ impl Machine {
     }
 
     /// Ends task `task` of the worker thread in `worker` once its review is over, with the worker's
-    /// latest reply, as its turn end would have.
+    /// latest reply, as its turn end would have. A review that passed lets the Approver step run,
+    /// which waited for it.
     pub(super) fn finish_review(&self, task: &str, worker: &str) {
         self.delegates.set_reviewing(task, false);
         let Some(info) = self.delegates.get(task).filter(|info| !info.state.terminal()) else { return };
+        if info.reviews.last().is_some_and(|round| round.state == ReviewState::Passed) {
+            self.approve_in_background(worker);
+        }
         if !self.finish_thread_task(task, worker, info.summary.clone(), None, None) {
             if let Ok(Some((Role::Worker, project))) = self.tab(worker, |t| role_of(&t.env)) {
                 let event = AgentEvent { status: AgentStatus::Done, cwd: None, message: None, tab: Some(worker.to_owned()), session: None, title: None, resume_at: None, prompt: None, snapshot: None, permission_mode: None, hook_feedback: false, reply: info.summary };

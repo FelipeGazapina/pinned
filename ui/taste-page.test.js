@@ -906,7 +906,8 @@ test("an account without an Approver profile can edit pinned's own, and Save mak
   await p.click(/data-act="wpapprover"/);
   const form = profilesSection(p.html());
   assert.match(form, /data-wp-field="name" value="Approver"/);
-  assert.match(form, /<option value="read_only" selected>Read-only<\/option>/);
+  assert.doesNotMatch(form, /data-wp-field="(access|tools)"/, "the Approver runs read-only with its own tools, so the form does not offer them");
+  assert.match(form, /<p class="taste-quiet">The Approver always runs read-only, with Read, Grep and Glob\.<\/p>/);
   assert.match(form, /<textarea data-wp-field="prompt"[^>]*>You are pinned&#39;s Approver\. You judge one act: merging one pull request now, as it is\./);
   p.fill("model", "claude-sonnet-5-5");
   await p.submitProfile();

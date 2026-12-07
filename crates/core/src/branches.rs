@@ -122,9 +122,29 @@ pub fn checkout(cwd: &Path, branch: &str, create: bool, from: Option<&str>, path
 /// has checked out, in the `.claude/worktrees` folder claude's own --worktree uses, which git is
 /// told to leave out of the repository's status.
 pub fn new_worktree(cwd: &Path, path: Option<&str>) -> Result<PathBuf, String> {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
-    let token = format!("{:08x}", (nanos as u64 ^ (u64::from(std::process::id()) << 20)) as u32);
+    let token = token();
     add_worktree(cwd, path, &format!("pinned-{token}"), &format!("pinned/{token}"))
+}
+
+/// A new worktree of the repository holding `cwd` in the folder `new_worktree` uses, with the
+/// commit `commit` checked out on no branch. A commit the repository lacks is fetched from
+/// `origin` first, as GitHub serves the head of any pull request by its commit.
+pub fn detached_worktree(cwd: &Path, commit: &str, path: Option<&str>) -> Result<PathBuf, String> {
+    if commit.len() < 7 || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("{commit:?} is not a commit"));
+    }
+    let git = |args: &[&str]| run(cwd, path, "git", args).map(|out| out.trim().to_owned()).map_err(said);
+    if git(&["cat-file", "-e", &format!("{commit}^{{commit}}")]).is_err() {
+        git(&["fetch", "-q", "origin", commit])?;
+    }
+    let dir = worktrees_of(cwd, path)?.join(format!("pinned-{}", token()));
+    git(&["worktree", "add", "-q", "--detach", &dir.display().to_string(), commit])?;
+    Ok(dir)
+}
+
+fn token() -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+    format!("{:08x}", (nanos as u64 ^ (u64::from(std::process::id()) << 20)) as u32)
 }
 
 /// The worktree `name` in that folder, made as claude's own `--worktree` makes it when there is none,
@@ -138,16 +158,9 @@ pub fn named_worktree(cwd: &Path, name: &str) -> Result<PathBuf, String> {
 
 fn add_worktree(cwd: &Path, path: Option<&str>, name: &str, branch: &str) -> Result<PathBuf, String> {
     let git = |args: &[&str]| run(cwd, path, "git", args).map(|out| out.trim().to_owned()).map_err(said);
-    let root = history::project_of(Path::new(&git(&["rev-parse", "--show-toplevel"])?));
-    let dir = root.join(".claude/worktrees").join(name);
+    let dir = worktrees_of(cwd, path)?.join(name);
     if dir.join(".git").is_file() {
         return Ok(dir);
-    }
-    let exclude = cwd.join(git(&["rev-parse", "--git-common-dir"])?).join("info/exclude");
-    let listed = std::fs::read_to_string(&exclude).unwrap_or_default();
-    if !listed.lines().any(|l| l.trim() == "/.claude/worktrees/") {
-        let _ = std::fs::create_dir_all(exclude.parent().unwrap_or(cwd));
-        let _ = std::fs::write(&exclude, format!("{listed}{}/.claude/worktrees/\n", if listed.is_empty() || listed.ends_with('\n') { "" } else { "\n" }));
     }
     let at = dir.display().to_string();
     if git(&["show-ref", "--verify", "-q", &format!("refs/heads/{branch}")]).is_err() {
@@ -160,8 +173,22 @@ fn add_worktree(cwd: &Path, path: Option<&str>, name: &str, branch: &str) -> Res
     Ok(dir)
 }
 
-/// Removes a worktree `new_worktree` made, and its branch, while nothing was done in them: git
-/// keeps a worktree with changes and a branch with commits of its own.
+/// The `.claude/worktrees` folder of the repository holding `cwd`, which git is told to leave out
+/// of the repository's status.
+fn worktrees_of(cwd: &Path, path: Option<&str>) -> Result<PathBuf, String> {
+    let git = |args: &[&str]| run(cwd, path, "git", args).map(|out| out.trim().to_owned()).map_err(said);
+    let root = history::project_of(Path::new(&git(&["rev-parse", "--show-toplevel"])?));
+    let exclude = cwd.join(git(&["rev-parse", "--git-common-dir"])?).join("info/exclude");
+    let listed = std::fs::read_to_string(&exclude).unwrap_or_default();
+    if !listed.lines().any(|l| l.trim() == "/.claude/worktrees/") {
+        let _ = std::fs::create_dir_all(exclude.parent().unwrap_or(cwd));
+        let _ = std::fs::write(&exclude, format!("{listed}{}/.claude/worktrees/\n", if listed.is_empty() || listed.ends_with('\n') { "" } else { "\n" }));
+    }
+    Ok(root.join(".claude/worktrees"))
+}
+
+/// Removes a worktree `new_worktree` or `detached_worktree` made, and its branch, while nothing
+/// was done in them: git keeps a worktree with changes and a branch with commits of its own.
 pub fn drop_worktree(dir: &Path, path: Option<&str>) {
     let branch = run(dir, path, "git", &["symbolic-ref", "--short", "-q", "HEAD"]).map(|b| b.trim().to_owned()).unwrap_or_default();
     let root = history::project_of(dir);
@@ -304,6 +331,30 @@ mod tests {
         for bad in ["--orphan", "a..b", ""] {
             assert!(checkout(&repo, bad, false, None, None).unwrap_err().contains("not a branch name"), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_detached_worktree_holds_the_commit_asked_for_and_goes_when_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        let head = |d: &Path| run(d, None, "git", &["rev-parse", "HEAD"]).ok().unwrap().trim().to_owned();
+        let first = head(&repo);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "second"]);
+
+        let tree = std::fs::canonicalize(detached_worktree(&repo, &first, None).unwrap()).unwrap();
+        assert_eq!(tree.parent().unwrap(), std::fs::canonicalize(&repo).unwrap().join(".claude/worktrees"));
+        assert_eq!(head(&tree), first, "the commit asked for, not what the checkout has");
+        assert!(of(&tree, None).unwrap().detached);
+        assert!(!of(&repo, None).unwrap().dirty, "the worktree folder stays out of the repository's status");
+        for bad in ["--upload-pack=x", "HEAD", "9f2c", ""] {
+            assert!(detached_worktree(&repo, bad, None).unwrap_err().contains("is not a commit"), "{bad:?}");
+        }
+        assert!(detached_worktree(&repo, "0123456789abcdef0123456789abcdef01234567", None).is_err(), "a commit neither here nor on an origin");
+        drop_worktree(&tree, None);
+        assert!(!tree.exists());
     }
 
     #[test]

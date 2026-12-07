@@ -637,7 +637,7 @@ function renderPrPanel(s) {
   const p = prPrimaryAction(d);
   const primary = !p ? `<span class="state ${state}">${icon(state === "merged" ? "git-merge" : state === "closed" ? "circle-x" : "git-pull-request")}${esc(state[0].toUpperCase() + state.slice(1))}</span>`
     : p.armed ? `<span class="badge info" title="${esc(p.label)}: GitHub merges this on its own once its requirements are met">${icon("git-merge")}${esc(p.label)}</span>`
-    : `<button type="button" class="${prArmed?.button === p.action ? "primary armed" : "outline"}" data-pr-do="${esc(p.action)}"${entry.busy ? " disabled" : ""}>${entry.busy ? "Working…" : prArmed?.button === p.action ? p.confirm : p.label}</button>`;
+    : `<button type="button" class="${prIsArmed(key, p.action, d.headRefOid) ? "primary armed" : "outline"}" data-pr-do="${esc(p.action)}"${entry.busy ? " disabled" : ""}>${entry.busy ? "Working…" : prIsArmed(key, p.action, d.headRefOid) ? p.confirm : p.label}</button>`;
   const st = prStackOf(d, prStackBusy);
   const chained = !st && d.stack && (d.stack.below.length || d.stack.above.length);
   const linked = threadsOn(d.url);
