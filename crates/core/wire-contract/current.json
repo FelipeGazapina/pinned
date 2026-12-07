@@ -3708,12 +3708,12 @@
             "description": "What happens to a message for a Capitão that is busy.",
             "oneOf": [
               {
-                "description": "It waits in the Capitão's queue and is typed once the Capitão is idle.",
+                "description": "A Capitão that works reads it at its next pause, between two tool calls. One that a question,\na menu, a compaction, a start or sleep holds has it wait in its queue, typed once it is idle.",
                 "type": "string",
                 "const": "queue"
               },
               {
-                "description": "It is refused with `ocupado`, and the orchestrator tries again later.",
+                "description": "A Capitão that works, or that a question, a menu, a compaction, a start or sleep holds,\nrefuses it with `ocupado`, and the orchestrator tries again later.",
                 "type": "string",
                 "const": "refuse"
               }
@@ -4625,7 +4625,7 @@
             "type": "object",
             "properties": {
               "name": {
-                "description": "The chat's name, and the prefix of every message it hands a Capitão, as in `[Orchestrator] `.",
+                "description": "The chat's name, which heads every message it hands a Capitão, as in\n`[Message from Orchestrator, request r-7]`.",
                 "type": "string",
                 "default": "Orchestrator"
               },
@@ -19720,12 +19720,12 @@
             "description": "What happens to a message for a Capitão that is busy.",
             "oneOf": [
               {
-                "description": "It waits in the Capitão's queue and is typed once the Capitão is idle.",
+                "description": "A Capitão that works reads it at its next pause, between two tool calls. One that a question,\na menu, a compaction, a start or sleep holds has it wait in its queue, typed once it is idle.",
                 "type": "string",
                 "const": "queue"
               },
               {
-                "description": "It is refused with `ocupado`, and the orchestrator tries again later.",
+                "description": "A Capitão that works, or that a question, a menu, a compaction, a start or sleep holds,\nrefuses it with `ocupado`, and the orchestrator tries again later.",
                 "type": "string",
                 "const": "refuse"
               }
@@ -20618,7 +20618,7 @@
             "type": "object",
             "properties": {
               "name": {
-                "description": "The chat's name, and the prefix of every message it hands a Capitão, as in `[Orchestrator] `.",
+                "description": "The chat's name, which heads every message it hands a Capitão, as in\n`[Message from Orchestrator, request r-7]`.",
                 "type": "string",
                 "default": "Orchestrator"
               },
@@ -39150,12 +39150,12 @@
             "description": "What happens to a message for a Capitão that is busy.",
             "oneOf": [
               {
-                "description": "It waits in the Capitão's queue and is typed once the Capitão is idle.",
+                "description": "A Capitão that works reads it at its next pause, between two tool calls. One that a question,\na menu, a compaction, a start or sleep holds has it wait in its queue, typed once it is idle.",
                 "type": "string",
                 "const": "queue"
               },
               {
-                "description": "It is refused with `ocupado`, and the orchestrator tries again later.",
+                "description": "A Capitão that works, or that a question, a menu, a compaction, a start or sleep holds,\nrefuses it with `ocupado`, and the orchestrator tries again later.",
                 "type": "string",
                 "const": "refuse"
               }
@@ -44534,7 +44534,7 @@
             "type": "object",
             "properties": {
               "name": {
-                "description": "The chat's name, and the prefix of every message it hands a Capitão, as in `[Orchestrator] `.",
+                "description": "The chat's name, which heads every message it hands a Capitão, as in\n`[Message from Orchestrator, request r-7]`.",
                 "type": "string",
                 "default": "Orchestrator"
               },
@@ -51779,12 +51779,12 @@
             "description": "What happens to a message for a Capitão that is busy.",
             "oneOf": [
               {
-                "description": "It waits in the Capitão's queue and is typed once the Capitão is idle.",
+                "description": "A Capitão that works reads it at its next pause, between two tool calls. One that a question,\na menu, a compaction, a start or sleep holds has it wait in its queue, typed once it is idle.",
                 "type": "string",
                 "const": "queue"
               },
               {
-                "description": "It is refused with `ocupado`, and the orchestrator tries again later.",
+                "description": "A Capitão that works, or that a question, a menu, a compaction, a start or sleep holds,\nrefuses it with `ocupado`, and the orchestrator tries again later.",
                 "type": "string",
                 "const": "refuse"
               }
@@ -56944,7 +56944,7 @@
             "type": "object",
             "properties": {
               "name": {
-                "description": "The chat's name, and the prefix of every message it hands a Capitão, as in `[Orchestrator] `.",
+                "description": "The chat's name, which heads every message it hands a Capitão, as in\n`[Message from Orchestrator, request r-7]`.",
                 "type": "string",
                 "default": "Orchestrator"
               },
@@ -63997,7 +63997,7 @@
             "type": "object",
             "properties": {
               "name": {
-                "description": "The chat's name, and the prefix of every message it hands a Capitão, as in `[Orchestrator] `.",
+                "description": "The chat's name, which heads every message it hands a Capitão, as in\n`[Message from Orchestrator, request r-7]`.",
                 "type": "string",
                 "default": "Orchestrator"
               },
@@ -64050,12 +64050,12 @@
             "description": "What happens to a message for a Capitão that is busy.",
             "oneOf": [
               {
-                "description": "It waits in the Capitão's queue and is typed once the Capitão is idle.",
+                "description": "A Capitão that works reads it at its next pause, between two tool calls. One that a question,\na menu, a compaction, a start or sleep holds has it wait in its queue, typed once it is idle.",
                 "type": "string",
                 "const": "queue"
               },
               {
-                "description": "It is refused with `ocupado`, and the orchestrator tries again later.",
+                "description": "A Capitão that works, or that a question, a menu, a compaction, a start or sleep holds,\nrefuses it with `ocupado`, and the orchestrator tries again later.",
                 "type": "string",
                 "const": "refuse"
               }
@@ -64110,7 +64110,7 @@
             "type": "object",
             "properties": {
               "name": {
-                "description": "The chat's name, and the prefix of every message it hands a Capitão, as in `[Orchestrator] `.",
+                "description": "The chat's name, which heads every message it hands a Capitão, as in\n`[Message from Orchestrator, request r-7]`.",
                 "type": "string",
                 "default": "Orchestrator"
               },
@@ -64153,12 +64153,12 @@
             "description": "What happens to a message for a Capitão that is busy.",
             "oneOf": [
               {
-                "description": "It waits in the Capitão's queue and is typed once the Capitão is idle.",
+                "description": "A Capitão that works reads it at its next pause, between two tool calls. One that a question,\na menu, a compaction, a start or sleep holds has it wait in its queue, typed once it is idle.",
                 "type": "string",
                 "const": "queue"
               },
               {
-                "description": "It is refused with `ocupado`, and the orchestrator tries again later.",
+                "description": "A Capitão that works, or that a question, a menu, a compaction, a start or sleep holds,\nrefuses it with `ocupado`, and the orchestrator tries again later.",
                 "type": "string",
                 "const": "refuse"
               }
@@ -64190,7 +64190,7 @@
         "type": "object",
         "properties": {
           "name": {
-            "description": "The chat's name, and the prefix of every message it hands a Capitão, as in `[Orchestrator] `.",
+            "description": "The chat's name, which heads every message it hands a Capitão, as in\n`[Message from Orchestrator, request r-7]`.",
             "type": "string",
             "default": "Orchestrator"
           },
@@ -64243,12 +64243,12 @@
             "description": "What happens to a message for a Capitão that is busy.",
             "oneOf": [
               {
-                "description": "It waits in the Capitão's queue and is typed once the Capitão is idle.",
+                "description": "A Capitão that works reads it at its next pause, between two tool calls. One that a question,\na menu, a compaction, a start or sleep holds has it wait in its queue, typed once it is idle.",
                 "type": "string",
                 "const": "queue"
               },
               {
-                "description": "It is refused with `ocupado`, and the orchestrator tries again later.",
+                "description": "A Capitão that works, or that a question, a menu, a compaction, a start or sleep holds,\nrefuses it with `ocupado`, and the orchestrator tries again later.",
                 "type": "string",
                 "const": "refuse"
               }
@@ -64278,7 +64278,7 @@
         "type": "object",
         "properties": {
           "name": {
-            "description": "The chat's name, and the prefix of every message it hands a Capitão, as in `[Orchestrator] `.",
+            "description": "The chat's name, which heads every message it hands a Capitão, as in\n`[Message from Orchestrator, request r-7]`.",
             "type": "string",
             "default": "Orchestrator"
           },
@@ -64321,12 +64321,12 @@
             "description": "What happens to a message for a Capitão that is busy.",
             "oneOf": [
               {
-                "description": "It waits in the Capitão's queue and is typed once the Capitão is idle.",
+                "description": "A Capitão that works reads it at its next pause, between two tool calls. One that a question,\na menu, a compaction, a start or sleep holds has it wait in its queue, typed once it is idle.",
                 "type": "string",
                 "const": "queue"
               },
               {
-                "description": "It is refused with `ocupado`, and the orchestrator tries again later.",
+                "description": "A Capitão that works, or that a question, a menu, a compaction, a start or sleep holds,\nrefuses it with `ocupado`, and the orchestrator tries again later.",
                 "type": "string",
                 "const": "refuse"
               }
@@ -97374,12 +97374,12 @@
             "description": "What happens to a message for a Capitão that is busy.",
             "oneOf": [
               {
-                "description": "It waits in the Capitão's queue and is typed once the Capitão is idle.",
+                "description": "A Capitão that works reads it at its next pause, between two tool calls. One that a question,\na menu, a compaction, a start or sleep holds has it wait in its queue, typed once it is idle.",
                 "type": "string",
                 "const": "queue"
               },
               {
-                "description": "It is refused with `ocupado`, and the orchestrator tries again later.",
+                "description": "A Capitão that works, or that a question, a menu, a compaction, a start or sleep holds,\nrefuses it with `ocupado`, and the orchestrator tries again later.",
                 "type": "string",
                 "const": "refuse"
               }
@@ -98291,7 +98291,7 @@
             "type": "object",
             "properties": {
               "name": {
-                "description": "The chat's name, and the prefix of every message it hands a Capitão, as in `[Orchestrator] `.",
+                "description": "The chat's name, which heads every message it hands a Capitão, as in\n`[Message from Orchestrator, request r-7]`.",
                 "type": "string",
                 "default": "Orchestrator"
               },
@@ -103403,12 +103403,12 @@
             "description": "What happens to a message for a Capitão that is busy.",
             "oneOf": [
               {
-                "description": "It waits in the Capitão's queue and is typed once the Capitão is idle.",
+                "description": "A Capitão that works reads it at its next pause, between two tool calls. One that a question,\na menu, a compaction, a start or sleep holds has it wait in its queue, typed once it is idle.",
                 "type": "string",
                 "const": "queue"
               },
               {
-                "description": "It is refused with `ocupado`, and the orchestrator tries again later.",
+                "description": "A Capitão that works, or that a question, a menu, a compaction, a start or sleep holds,\nrefuses it with `ocupado`, and the orchestrator tries again later.",
                 "type": "string",
                 "const": "refuse"
               }
@@ -104301,7 +104301,7 @@
             "type": "object",
             "properties": {
               "name": {
-                "description": "The chat's name, and the prefix of every message it hands a Capitão, as in `[Orchestrator] `.",
+                "description": "The chat's name, which heads every message it hands a Capitão, as in\n`[Message from Orchestrator, request r-7]`.",
                 "type": "string",
                 "default": "Orchestrator"
               },
