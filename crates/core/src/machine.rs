@@ -16093,6 +16093,51 @@ while True:
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Enqueues `r-1` while `hold` holds the working Captain, then `r-2` once `free` let it go: the
+    /// first waits in the queue, untyped, and the second is read at the next pause.
+    #[cfg(unix)]
+    fn held_then_read_at_a_pause(name: &str, hold: impl Fn(&Machine, &TabId), free: impl Fn(&Machine, &TabId)) {
+        let (m, dir, path, _, file, tab) = working_captain(name);
+        hold(&m, &tab);
+        assert_eq!(enqueue(&m, &path, "Ship the form.", "r-1"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })));
+        free(&m, &tab);
+        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "entregue", "tab": tab })));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(std::fs::read(&file).unwrap(), b"", "a message was typed into the running turn");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_working_codex_or_cursor_captain_has_no_pause_hook_and_queues() {
+        for provider in [Provider::Codex, Provider::Cursor] {
+            held_then_read_at_a_pause(
+                &format!("pause-{provider:?}"),
+                |m, tab| m.tab(tab, |t| t.account = Account::builtin(provider)).unwrap(),
+                |m, tab| m.tab(tab, |t| t.account = Account::builtin(Provider::Claude)).unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_starting_captain_queues() {
+        held_then_read_at_a_pause("pause-starting", |m, tab| m.tab(tab, |t| t.starting = true).unwrap(), |m, tab| m.tab(tab, |t| t.starting = false).unwrap());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_asleep_captain_queues() {
+        held_then_read_at_a_pause("pause-asleep", |m, tab| m.tab(tab, |t| t.asleep = true).unwrap(), |m, tab| m.tab(tab, |t| t.asleep = false).unwrap());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_captain_behind_a_menu_or_a_dialog_queues() {
+        held_then_read_at_a_pause("pause-menu", |m, tab| show(m, tab, PICKER), |m, tab| show(m, tab, ERASE));
+        held_then_read_at_a_pause("pause-dialog", |m, tab| show(m, tab, &dialog()), |m, tab| show(m, tab, ERASE));
+    }
+
     #[test]
     #[cfg(unix)]
     fn a_captain_held_by_a_question_or_a_compaction_still_queues() {
