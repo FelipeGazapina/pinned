@@ -18164,6 +18164,7 @@ Have another model review a risky change before it goes ahead.";
     #[cfg(unix)]
     fn a_resume_is_held_to_the_tier_without_the_default_model_it_does_not_start_on() {
         let (m, dir, captain) = limited_captain("default-model-resume", TastePatch { tier: Some(taste::Tier::Mid), default_model: Some(named("claude-sonnet-5-5")), ..TastePatch::default() });
+        m.tab(&captain, |t| t.bypass = false).unwrap();
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
         let no_model = "name a model: this project allows models up to the mid tier, and a worker without one runs on its account's default. Pick a mid model from orchestrator_capabilities, or raise Tier in Settings › Way of working";
 
@@ -18244,6 +18245,7 @@ Have another model review a risky change before it goes ahead.";
     #[cfg(unix)]
     fn an_agents_enqueue_starts_a_stopped_captain_only_under_the_projects_limits_and_signs_as_the_caller() {
         let (m, dir, captain) = limited_captain("act-enqueue", TastePatch { tier: Some(taste::Tier::Mid), parallel: Some(1), ..TastePatch::default() });
+        m.tab(&captain, |t| t.bypass = false).unwrap();
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
         let session = m.open_tab(Some(path.clone()), false).unwrap();
         m.tab(&session, |t| t.title = Some("Fix login".into())).unwrap();
