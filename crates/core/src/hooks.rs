@@ -306,7 +306,7 @@ pub fn forward(arg: Option<&str>) {
         let payload: serde_json::Value = serde_json::from_str(&hook_payload()).unwrap_or_default();
         if let (Ok(sock), Ok(tab)) = (std::env::var(SOCK_ENV), std::env::var(TAB_ENV)) {
             let event = payload["hook_event_name"].as_str().unwrap_or(PAUSE_EVENT);
-            if let Some(output) = ask_context(&sock, &Message::Pause { tab }, PAUSE_WAIT, event) {
+            if let Some(output) = pause_of(&payload, tab).and_then(|pause| ask_context(&sock, &pause, PAUSE_WAIT, event)) {
                 println!("{output}");
             }
         }
@@ -408,6 +408,13 @@ fn feed(sock: &str, mut event: AgentEvent, codex_notify: bool, stop_hook_active:
     event.hook_feedback = true;
     let (wait, name) = if stop { (HAND_OVER_WAIT, "Stop") } else { (RECALL_WAIT, "UserPromptSubmit") };
     ask_context(sock, &Message::Agent(event), wait, name)
+}
+
+/// What the pause hook of `tab` asks the machine for, from the hook's input. Inside a subagent the
+/// input names its `agent_id` (Claude Code 2.1.333), and the hook asks for nothing: what waits is
+/// for the Captain's own turn.
+fn pause_of(payload: &serde_json::Value, tab: String) -> Option<Message> {
+    payload["agent_id"].as_str().is_none_or(str::is_empty).then_some(Message::Pause { tab })
 }
 
 /// Sends `message` and waits up to `wait` for the text the machine adds to the session's context,
@@ -919,6 +926,16 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(800), "the prompt waited {:?}", start.elapsed());
         assert_eq!(deliver("/nonexistent/pinned.sock", event(AgentStatus::Working, Some("how do we deploy?"))), None);
         let _ = std::fs::remove_file(sock);
+    }
+
+    #[test]
+    fn a_pause_inside_a_subagent_asks_for_nothing() {
+        let pause = |input: &str| pause_of(&serde_json::from_str(input).unwrap(), "tab-1".into()).map(|message| serde_json::to_string(&message).unwrap());
+        let main = r#"{"session_id":"s1","hook_event_name":"PostToolBatch","agent_type":"general-purpose","tool_calls":[]}"#;
+        assert_eq!(pause(main), Some(r#"{"kind":"pause","tab":"tab-1"}"#.into()), "an --agent session's own turn names a type and no id");
+        let subagent = r#"{"session_id":"s1","hook_event_name":"PostToolBatch","agent_id":"a1b2c3","agent_type":"Explore","tool_calls":[]}"#;
+        assert_eq!(pause(subagent), None);
+        assert_eq!(pause(r#"{"agent_id":""}"#), Some(r#"{"kind":"pause","tab":"tab-1"}"#.into()));
     }
 
     /// A hook that stops waiting between the reply and its newline would drop a reply counted as
