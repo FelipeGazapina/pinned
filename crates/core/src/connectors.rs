@@ -6707,7 +6707,7 @@ impl Connectors {
             Filing::Filed(filed) => return Ok(filed.answer()),
             Filing::New { team, label } => (team, label),
         };
-        self.file_issue(connector, channel, thread, &team, &label, title, description, assignee)
+        self.file_issue(connector, channel, thread, &team, &label, None, title, description, assignee)
             .await
             .map(|filed| filed.answer())
     }
@@ -6716,6 +6716,7 @@ impl Connectors {
     /// An issue the thread already filed is answered, never filed twice, and so is an open issue
     /// the filing connector's decision model says already covers the report. The caller holds
     /// the filing lock.
+    #[allow(clippy::too_many_arguments)]
     async fn file_issue(
         &self,
         connector: &str,
@@ -6723,6 +6724,7 @@ impl Connectors {
         thread: &str,
         team: &str,
         label: &str,
+        priority: Option<linear::Priority>,
         title: &str,
         description: &str,
         assignee: &str,
@@ -6755,7 +6757,7 @@ impl Connectors {
         let token = self.thread_bot(Some(connector), channel, thread)?.token;
         let link = slack::permalink(&token, channel, thread).await?;
         let description = format!("{}\n\nSlack thread: {link}", description.trim());
-        let issue = linear::create_issue(&key, team, title.trim(), &description, label, assignee).await?;
+        let issue = linear::create_issue(&key, team, title.trim(), &description, label, assignee, priority).await?;
         // Whatever status and assignee the new issue got, pinned set them.
         self.wrote(&issue.id, Field::State, None);
         self.wrote(&issue.id, Field::Assignee, None);
@@ -6775,7 +6777,7 @@ impl Connectors {
     /// with its label, linking back to the error, unless the error already filed one. There is no
     /// thread to ask in, so the workflow's `fix` does not gate it. The caller holds the filing lock.
     async fn file_observed(&self, connector: &str, key: &str, title: &str, description: &str, assignee: &str) -> Result<Filed, String> {
-        let (team, label, url) = {
+        let (team, label) = {
             let store = self.store.lock().unwrap();
             let c = store.connector(connector)?;
             if let Some(filed) = c.created.get(key) {
@@ -6789,15 +6791,40 @@ impl Connectors {
             if !observes || !c.handled.iter().any(|handled| handled == key) {
                 return Err(format!("workflow {:?} started no run for that PostHog error", c.name));
             }
-            (c.team.trim().to_owned(), c.label.trim().to_owned(), store.observed_url(key)?)
+            (c.team.trim().to_owned(), c.label.trim().to_owned())
+        };
+        self.file_observed_in(connector, key, &team, &label, None, title, description, assignee).await
+    }
+
+    /// Files a Linear issue for the PostHog error `key` (`observed_key`) in `team` with `label`,
+    /// linking back to the error, unless the error already filed one for `connector`. A run's
+    /// subject names the error, so it is PostHog's. The caller holds the filing lock.
+    #[allow(clippy::too_many_arguments)]
+    async fn file_observed_in(
+        &self,
+        connector: &str,
+        key: &str,
+        team: &str,
+        label: &str,
+        priority: Option<linear::Priority>,
+        title: &str,
+        description: &str,
+        assignee: &str,
+    ) -> Result<Filed, String> {
+        let url = {
+            let store = self.store.lock().unwrap();
+            if let Some(filed) = store.connector(connector)?.created.get(key) {
+                return Ok(filed.clone());
+            }
+            store.observed_url(key)?
         };
         let linear_key = self.key(LINEAR_KEY).ok_or("Linear is not connected: connect it in pinned's Connectors settings")?;
         let description = format!("{}\n\nPostHog issue: {url}", description.trim());
-        let issue = linear::create_issue(&linear_key, &team, title.trim(), &description, &label, assignee).await?;
+        let issue = linear::create_issue(&linear_key, team, title.trim(), &description, label, assignee, priority).await?;
         // Whatever status and assignee the new issue got, pinned set them.
         self.wrote(&issue.id, Field::State, None);
         self.wrote(&issue.id, Field::Assignee, None);
-        self.titles.lock().unwrap().remove(&team);
+        self.titles.lock().unwrap().remove(team);
         let filed = Filed { id: issue.id, identifier: issue.identifier, url: issue.url };
         let mut store = self.store.lock().unwrap();
         // The connector may have been deleted while Linear answered; the issue exists all the same.
@@ -7672,6 +7699,16 @@ fn trigger_mention(input: &TriggerInput) -> String {
             }
             triggers.iter().map(|t| trigger_mention(&t.input)).find(|m| !m.is_empty()).unwrap_or_default()
         }
+        _ => String::new(),
+    }
+}
+
+/// The title of the PostHog error that started a run, for a file-issue step whose own title
+/// renders empty. Empty for any other trigger.
+fn observed_title(input: &TriggerInput) -> String {
+    match input {
+        TriggerInput::Observed { title, .. } => title.clone(),
+        TriggerInput::Joined { primary, .. } => observed_title(primary),
         _ => String::new(),
     }
 }
@@ -9373,8 +9410,8 @@ impl Connectors {
             Effect::Open { owner, prompt, seeded, session } => self.perform_open(run, &owner, &prompt, seeded, &session, library, open).await,
             Effect::Reply { connector, text } => self.perform_reply(run, &connector, &text).await,
             Effect::PostInChannel { channel, text, .. } => self.perform_post_in_channel(run, &runner::step_name(run, library), &channel, &text).await,
-            Effect::FileIssue { connector, team, label, assignee, title, description } => {
-                self.perform_file_issue(run, &connector, &team, &label, &assignee, &title, &description).await
+            Effect::FileIssue { connector, team, label, assignee, title, description, priority } => {
+                self.perform_file_issue(run, &connector, &team, &label, &assignee, &title, &description, priority).await
             }
             Effect::TakeIssue { connector, issue } => self.perform_take_issue(run, &connector, &issue).await,
             Effect::MoveColumn { connector, column } => self.perform_move_column(run, &connector, &column).await,
@@ -9780,7 +9817,9 @@ impl Connectors {
         }
     }
 
-    /// Files a file-issue step's Linear issue for the run's Slack thread.
+    /// Files a file-issue step's Linear issue for the run's Slack thread or PostHog error, and
+    /// keeps it in the run's context as `issue`, so a later step reads `{{issue.url}}`.
+    #[allow(clippy::too_many_arguments)]
     async fn perform_file_issue(
         &self,
         run: &mut runner::Run,
@@ -9790,19 +9829,29 @@ impl Connectors {
         assignee: &str,
         title: &str,
         description: &str,
+        priority: Option<linear::Priority>,
     ) -> Result<Supplied, String> {
-        let Subject::SlackThread { channel, thread } = &run.subject else {
-            return Err("a file-issue step needs the run's Slack thread".into());
+        let thread = match &run.subject {
+            Subject::SlackThread { channel, thread } => Some((channel.clone(), thread.clone())),
+            subject if is_observed(subject) => None,
+            _ => return Err("a file-issue step needs the run's Slack thread or PostHog error".into()),
         };
         if team.trim().is_empty() {
             return Err("a file-issue step needs a Linear team".into());
         }
-        // An empty title or description falls back to the message that mentioned pinned.
-        let mention = trigger_of(run).map(|input| trigger_mention(&input)).unwrap_or_default();
+        // An empty title falls back to the message that mentioned pinned, or to the PostHog
+        // error's title, and an empty description to that message.
+        let trigger = trigger_of(run).ok();
+        let mention = trigger.as_ref().map(trigger_mention).unwrap_or_default();
         let mut title = render_template(title, run);
         if title.trim().is_empty() {
-            let bot = self.store.lock().unwrap().thread_bot(Some(connector), channel, thread).ok().flatten().map(|bot| bot.name);
-            title = fallback_title(&mention, bot.as_deref());
+            title = match &thread {
+                Some((channel, thread)) => {
+                    let bot = self.store.lock().unwrap().thread_bot(Some(connector), channel, thread).ok().flatten().map(|bot| bot.name);
+                    fallback_title(&mention, bot.as_deref())
+                }
+                None => fallback_title(&trigger.as_ref().map(observed_title).unwrap_or_default(), None),
+            };
         }
         if title.trim().is_empty() {
             return Err("a file-issue step needs a title".into());
@@ -9812,8 +9861,12 @@ impl Connectors {
             description = mention;
         }
         let _filing = self.filing.lock().await;
-        let filed = self.file_issue(connector, channel, thread, team.trim(), label.trim(), &title, &description, assignee.trim()).await?;
-        run.context["issue"] = serde_json::json!({ "id": filed.id, "identifier": filed.identifier, "url": filed.url });
+        let (team, label, assignee) = (team.trim(), label.trim(), assignee.trim());
+        let filed = match &thread {
+            Some((channel, thread)) => self.file_issue(connector, channel, thread, team, label, priority, &title, &description, assignee).await?,
+            None => self.file_observed_in(connector, &subject_key(&run.subject), team, label, priority, &title, &description, assignee).await?,
+        };
+        run.context["issue"] = serde_json::json!({ "id": filed.id, "identifier": filed.identifier, "url": filed.url, "title": title.trim() });
         self.persist_run(run)?;
         Ok(Supplied::Done)
     }
@@ -12175,8 +12228,12 @@ mod tests {
         let mut linear = runner::start(&lib, "c2", linear_subject, serde_json::json!({}), "2026-01-01T00:00:00Z");
         assert!(block_on(connectors.perform_reply(&mut run, "c2", "  ")).is_err());
         assert!(block_on(connectors.perform_reply(&mut linear, "c2", "hi")).is_err());
-        assert!(block_on(connectors.perform_file_issue(&mut run, "c2", "", "", "", "T", "D")).is_err());
-        assert!(block_on(connectors.perform_file_issue(&mut run, "c2", "ENG", "", "", "  ", "D")).is_err());
+        assert!(block_on(connectors.perform_file_issue(&mut run, "c2", "", "", "", "T", "D", None)).is_err());
+        assert!(block_on(connectors.perform_file_issue(&mut run, "c2", "ENG", "", "", "  ", "D", None)).is_err());
+        assert_eq!(
+            block_on(connectors.perform_file_issue(&mut linear, "c2", "ENG", "", "", "T", "D", None)).unwrap_err(),
+            "a file-issue step needs the run's Slack thread or PostHog error"
+        );
         assert!(block_on(connectors.perform_take_issue(&mut run, "c2", "")).is_err());
         assert!(block_on(connectors.perform_move_column(&mut run, "c2", "  ")).is_err());
         let _ = std::fs::remove_dir_all(dir);
@@ -12786,7 +12843,7 @@ mod tests {
         assert_eq!(block_on(connectors.perform_reply(&mut retry, "c2", "On it")), Ok(Supplied::Done), "the reply already posted is not posted again");
         assert_eq!(block_on(connectors.slack_reply("c2", "C0123ABCD", THREAD, "On it")), Ok("that reply is already posted by the workflow run".into()));
         assert_eq!(
-            block_on(connectors.perform_file_issue(&mut retry, "c2", "ENG", "", "", "Broken button", "D")),
+            block_on(connectors.perform_file_issue(&mut retry, "c2", "ENG", "", "", "Broken button", "D", None)),
             Ok(Supplied::Done),
             "the issue the first run filed is answered, and Linear gets no second write"
         );
@@ -20865,6 +20922,7 @@ mod tests {
             assignee: String::new(),
             title: "{{trigger.text}}".into(),
             description: "Asked for in Slack.".into(),
+            priority: None,
         };
         let mut connector = slack_connector();
         connector.name = "Route Slack messages".into();

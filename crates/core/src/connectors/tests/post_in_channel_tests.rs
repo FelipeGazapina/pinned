@@ -571,3 +571,144 @@ fn a_post_that_only_run_now_or_a_schedule_starts_is_refused_on_and_saves_off() {
     assert!(connectors.save_connector(on_error(vec![post("engg-chat", "hi")])).is_ok(), "a PostHog error starts it");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A stand-in for Linear whose workspace has the team Bloom (BLO) and the label TRIAGE. It keeps
+/// the input of each issue it creates, and files every one as BLO-7.
+struct FakeLinear {
+    created: Arc<Mutex<Vec<Value>>>,
+    _restore: RestoreLinear,
+}
+
+impl FakeLinear {
+    const URL: &'static str = "https://linear.app/acme/issue/BLO-7";
+
+    fn serve() -> Self {
+        let created = Arc::new(Mutex::new(Vec::new()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        linear::set_api(Some(format!("http://{}/graphql", listener.local_addr().unwrap())));
+        let shared = created.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let (_, body) = read_http_request(&mut stream);
+                let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let answer = match body["query"].as_str().unwrap_or_default().contains("issueCreate") {
+                    true => {
+                        shared.lock().unwrap().push(body["variables"]["input"].clone());
+                        let issue = json!({ "id": "lin-7", "identifier": "BLO-7", "title": "t", "description": "d", "url": FakeLinear::URL });
+                        json!({ "data": { "issueCreate": { "success": true, "issue": issue } } })
+                    }
+                    false => json!({ "data": {
+                        "viewer": { "id": "u-me" },
+                        "users": { "nodes": [] },
+                        "teams": { "nodes": [{ "id": "team-eng", "key": "ENG", "name": "Engineering" }, { "id": "team-bloom", "key": "BLO", "name": "Bloom" }] },
+                        "issueLabels": { "nodes": [{ "id": "label-bug", "name": "bug", "team": null }, { "id": "label-triage", "name": "TRIAGE", "team": null }] },
+                    } }),
+                };
+                let answer = answer.to_string();
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
+                let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+            }
+        });
+        FakeLinear { created, _restore: RestoreLinear }
+    }
+
+    fn created(&self) -> Vec<Value> {
+        self.created.lock().unwrap().clone()
+    }
+}
+
+/// "Resolve" (c1): each new PostHog error is investigated and sorted by severity. An urgent or
+/// high one is filed in Bloom with the label TRIAGE at its priority, under the title the session
+/// set, and the issue's link is posted in #engg-chat.
+fn triage_errors() -> Connector {
+    let classify = crate::graph::Classify {
+        model: "typesafe-ai/jev".into(),
+        instructions: "How bad is the error?".into(),
+        questions: vec![crate::graph::Question {
+            name: "severity".into(),
+            ask: "How severe is it?".into(),
+            choices: ["urgent", "high", "low"].map(|label| crate::graph::Choice { id: PortId(label.into()), label: label.into(), description: String::new() }).to_vec(),
+        }],
+        branch_on: Some("severity".into()),
+        gate: Gate::Direct,
+        fallback: crate::graph::Fallback::None,
+    };
+    let file = |id: &str, priority: linear::Priority| {
+        node(
+            id,
+            "File issue",
+            NodeKind::FileIssue {
+                team: "Bloom".into(),
+                label: "TRIAGE".into(),
+                assignee: String::new(),
+                title: "{{vars.issue_title}}".into(),
+                description: "Found by the Resolve workflow.".into(),
+                priority: Some(priority),
+            },
+        )
+    };
+    let source = ObservabilitySource::Posthog { project: String::new() };
+    let graph = Graph {
+        nodes: vec![
+            node("t", "Trigger", NodeKind::Trigger { watch: Watch::Observability { source: source.clone() } }),
+            node("investigate", "Investigate", NodeKind::Session(SessionSetup::default())),
+            node("classify", "Classify", NodeKind::Classify(classify)),
+            file("urgent", linear::Priority::Urgent),
+            file("high", linear::Priority::High),
+            post("#engg-chat", "New urgent error: {{issue.url}}"),
+        ],
+        edges: vec![
+            edge("t", "out", "investigate"),
+            edge("investigate", "out", "classify"),
+            edge("classify", "urgent", "urgent"),
+            edge("classify", "high", "high"),
+            edge("urgent", "out", "post"),
+            edge("high", "out", "post"),
+        ],
+    };
+    Connector { trigger: Trigger::Observability { source }, graph: Some(graph), ..linear_connector() }
+}
+
+#[test]
+fn a_posthog_error_files_one_issue_at_its_priority_and_posts_its_link() {
+    let slack = FakeSlack::serve();
+    let linear = FakeLinear::serve();
+    let _model = TestReply::set(r#"{"severity":"urgent"}"#.into());
+    let (connectors, dir) = two_bots("file-posthog-error", vec![triage_errors()]);
+    connect_posthog(&connectors);
+    connectors.storage.write_key(LINEAR_KEY, "lin_test").unwrap();
+    connectors.storage.write_key(VERCEL_KEY, "vck_test").unwrap();
+    let error_url = "https://us.posthog.com/project/12345/error_tracking/0193abcd";
+
+    start_error(&connectors, "TypeError: reading 'id'");
+    go(&connectors);
+    connectors.run_set("c1", &error_subject(), "issue_title", "Checkout crashes on EU cards").unwrap();
+    end_turn(&connectors);
+    go(&connectors);
+    assert_eq!(status(&connectors), Status::Done);
+    let created = linear.created();
+    assert_eq!(created.len(), 1, "{created:?}");
+    assert_eq!(created[0]["teamId"], "team-bloom", "the step's team, not the workflow's");
+    assert_eq!(created[0]["labelIds"], json!(["label-triage"]));
+    assert_eq!(created[0]["priority"], 1);
+    assert_eq!(created[0]["title"], "Checkout crashes on EU cards");
+    assert_eq!(created[0]["description"], format!("Found by the Resolve workflow.\n\nPostHog issue: {error_url}"));
+    let issue = connectors.runs.lock().unwrap()[0].context["issue"].clone();
+    assert_eq!(issue["url"], FakeLinear::URL);
+    assert_eq!(issue["identifier"], "BLO-7");
+    assert_eq!(issue["title"], "Checkout crashes on EU cards");
+    assert_eq!(slack.texts(), [format!("New urgent error: {}", FakeLinear::URL)]);
+
+    // A later run on the same error files nothing new, and posts the same issue.
+    connectors.runs.lock().unwrap().clear();
+    start_error(&connectors, "TypeError: reading 'id'");
+    go(&connectors);
+    end_turn(&connectors);
+    go(&connectors);
+    assert_eq!(linear.created().len(), 1, "one issue per PostHog error");
+    assert_eq!(status(&connectors), Status::Done);
+    assert_eq!(connectors.runs.lock().unwrap()[0].context["issue"]["url"], FakeLinear::URL);
+    assert_eq!(slack.texts(), [format!("New urgent error: {}", FakeLinear::URL), format!("New urgent error: {}", FakeLinear::URL)]);
+    let _ = std::fs::remove_dir_all(dir);
+}

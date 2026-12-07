@@ -62,6 +62,30 @@ pub struct Issue {
     pub history_id: Option<String>,
 }
 
+/// How urgent an issue pinned files is, as Linear ranks it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Priority {
+    None,
+    Urgent,
+    High,
+    Medium,
+    Low,
+}
+
+impl Priority {
+    /// Linear's number for it: 0 for none, then 1 (urgent) to 4 (low).
+    fn number(self) -> u8 {
+        match self {
+            Priority::None => 0,
+            Priority::Urgent => 1,
+            Priority::High => 2,
+            Priority::Medium => 3,
+            Priority::Low => 4,
+        }
+    }
+}
+
 /// One open issue's identity, for the decision model that decides whether a report already
 /// exists as an issue.
 #[derive(Deserialize, Debug, Clone, PartialEq)]
@@ -245,10 +269,13 @@ fn assignee(data: &Value, who: &str) -> Result<String, String> {
     id.map(str::to_owned).ok_or_else(|| if who.is_empty() { "Linear did not say who owns the API key".into() } else { format!("Linear has no user named {who:?}") })
 }
 
-fn create_input(team: &str, assignee: &str, title: &str, description: &str, label: Option<&str>) -> Value {
+fn create_input(team: &str, assignee: &str, title: &str, description: &str, label: Option<&str>, priority: Option<Priority>) -> Value {
     let mut input = json!({ "teamId": team, "assigneeId": assignee, "title": title, "description": description });
     if let Some(label) = label {
         input["labelIds"] = json!([label]);
+    }
+    if let Some(priority) = priority {
+        input["priority"] = json!(priority.number());
     }
     input
 }
@@ -262,8 +289,17 @@ fn created(data: &Value) -> Result<Issue, String> {
 }
 
 /// Creates an issue in `team`, a team name or key, with the label called `label` unless it is empty,
-/// assigned to the user `assignee` names, or to the owner of the API key when it is empty.
-pub async fn create_issue(key: &str, team: &str, title: &str, description: &str, label: &str, assignee: &str) -> Result<Issue, String> {
+/// assigned to the user `assignee` names, or to the owner of the API key when it is empty, at
+/// `priority` when there is one, else at Linear's default.
+pub async fn create_issue(
+    key: &str,
+    team: &str,
+    title: &str,
+    description: &str,
+    label: &str,
+    assignee: &str,
+    priority: Option<Priority>,
+) -> Result<Issue, String> {
     let data = query(
         key,
         "{ viewer { id } users(first: 250) { nodes { id name displayName email } } \
@@ -276,7 +312,7 @@ pub async fn create_issue(key: &str, team: &str, title: &str, description: &str,
     let data = query(
         key,
         "mutation($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { id identifier title description url } } }",
-        json!({ "input": create_input(&team, &assignee, title, description, label.as_deref()) }),
+        json!({ "input": create_input(&team, &assignee, title, description, label.as_deref(), priority) }),
     )
     .await?;
     created(&data)
@@ -782,13 +818,27 @@ mod tests {
     #[test]
     fn create_sends_the_label_only_when_there_is_one() {
         assert_eq!(
-            create_input("t-eng", "u-me", "Export 500s", "From Slack", Some("l-bug")),
+            create_input("t-eng", "u-me", "Export 500s", "From Slack", Some("l-bug"), None),
             json!({ "teamId": "t-eng", "assigneeId": "u-me", "title": "Export 500s", "description": "From Slack", "labelIds": ["l-bug"] })
         );
         assert_eq!(
-            create_input("t-eng", "u-me", "Export 500s", "", None),
+            create_input("t-eng", "u-me", "Export 500s", "", None, None),
             json!({ "teamId": "t-eng", "assigneeId": "u-me", "title": "Export 500s", "description": "" })
         );
+    }
+
+    #[test]
+    fn create_sends_the_priority_only_when_there_is_one() {
+        assert_eq!(
+            create_input("t-eng", "u-me", "Export 500s", "From PostHog", None, Some(Priority::High)),
+            json!({ "teamId": "t-eng", "assigneeId": "u-me", "title": "Export 500s", "description": "From PostHog", "priority": 2 })
+        );
+        let numbers = [Priority::None, Priority::Urgent, Priority::High, Priority::Medium, Priority::Low]
+            .map(|priority| create_input("t", "u", "x", "", None, Some(priority))["priority"].clone());
+        assert_eq!(numbers, [json!(0), json!(1), json!(2), json!(3), json!(4)]);
+        assert!(create_input("t-eng", "u-me", "Export 500s", "", None, None).get("priority").is_none());
+        let names = [Priority::None, Priority::Urgent, Priority::High, Priority::Medium, Priority::Low].map(|priority| serde_json::to_value(priority).unwrap());
+        assert_eq!(names, [json!("none"), json!("urgent"), json!("high"), json!("medium"), json!("low")]);
     }
 
     #[test]

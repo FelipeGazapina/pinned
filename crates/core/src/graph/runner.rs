@@ -184,7 +184,7 @@ pub enum Effect {
         channel: String,
         text: String,
     },
-    /// File a Linear issue for the run's Slack thread.
+    /// File a Linear issue for the run's Slack thread or PostHog error.
     FileIssue {
         connector: String,
         team: String,
@@ -192,6 +192,8 @@ pub enum Effect {
         assignee: String,
         title: String,
         description: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<crate::linear::Priority>,
     },
     /// Work the run's Slack thread on an existing issue.
     TakeIssue {
@@ -654,13 +656,14 @@ fn step(run: &mut Run, library: &Library) -> Next {
         NodeKind::StagePicked => Next::Act(Effect::StagePicked { connector }),
         NodeKind::Reply { text } => Next::Act(Effect::Reply { connector, text }),
         NodeKind::PostInChannel { channel, text } => Next::Act(Effect::PostInChannel { connector, channel, text }),
-        NodeKind::FileIssue { team, label, assignee, title, description } => Next::Act(Effect::FileIssue {
+        NodeKind::FileIssue { team, label, assignee, title, description, priority } => Next::Act(Effect::FileIssue {
             connector,
             team,
             label,
             assignee,
             title,
             description,
+            priority,
         }),
         NodeKind::TakeIssue { issue } => Next::Act(Effect::TakeIssue { connector, issue }),
         NodeKind::MoveColumn { column } => Next::Act(Effect::MoveColumn { connector, column }),
@@ -1778,7 +1781,7 @@ mod tests {
             chain(vec![
                 ("t", "Trigger", trigger()),
                 ("r", "Reply", NodeKind::Reply { text: "on it".into() }),
-                ("f", "File", NodeKind::FileIssue { team: "ENG".into(), label: "".into(), assignee: "".into(), title: "Bug".into(), description: "".into() }),
+                ("f", "File", NodeKind::FileIssue { team: "ENG".into(), label: "".into(), assignee: "".into(), title: "Bug".into(), description: "".into(), priority: None }),
                 ("k", "Take", NodeKind::TakeIssue { issue: "ENG-1".into() }),
                 ("m", "Move", NodeKind::MoveColumn { column: "Review".into() }),
                 ("p", "Proof", NodeKind::Proof),
@@ -1794,7 +1797,7 @@ mod tests {
             answers(&[], None),
             vec![
                 Effect::Reply { connector: "c1".into(), text: "on it".into() },
-                Effect::FileIssue { connector: "c1".into(), team: "ENG".into(), label: "".into(), assignee: "".into(), title: "Bug".into(), description: "".into() },
+                Effect::FileIssue { connector: "c1".into(), team: "ENG".into(), label: "".into(), assignee: "".into(), title: "Bug".into(), description: "".into(), priority: None },
                 Effect::TakeIssue { connector: "c1".into(), issue: "ENG-1".into() },
                 Effect::MoveColumn { connector: "c1".into(), column: "Review".into() },
                 // No session step opens a session, so the run claims the subject when it ends.
@@ -3280,6 +3283,7 @@ mod tests {
             assignee: String::new(),
             title: "{{trigger.text}}".into(),
             description: String::new(),
+            priority: None,
         };
         library(vec![(
             "c1",

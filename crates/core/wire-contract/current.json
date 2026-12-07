@@ -10149,7 +10149,7 @@
                 ]
               },
               {
-                "description": "Files a Linear issue for the run's Slack thread, hub-side, linking back to the thread.\nAn issue the thread already filed is answered, never filed twice.",
+                "description": "Files a Linear issue for the run's Slack thread or PostHog error, hub-side, linking back to\nit, at `priority` when set. An issue the thread or error already filed is answered, never\nfiled twice.",
                 "type": "object",
                 "properties": {
                   "type": {
@@ -10175,6 +10175,16 @@
                   "description": {
                     "type": "string",
                     "default": ""
+                  },
+                  "priority": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Priority"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -10907,6 +10917,17 @@
               "account",
               "worktree",
               "instructions"
+            ]
+          },
+          "Priority": {
+            "description": "How urgent an issue pinned files is, as Linear ranks it.",
+            "type": "string",
+            "enum": [
+              "none",
+              "urgent",
+              "high",
+              "medium",
+              "low"
             ]
           },
           "BunnyAccessMode": {
@@ -26023,7 +26044,7 @@
                 ]
               },
               {
-                "description": "Files a Linear issue for the run's Slack thread, hub-side, linking back to the thread.\nAn issue the thread already filed is answered, never filed twice.",
+                "description": "Files a Linear issue for the run's Slack thread or PostHog error, hub-side, linking back to\nit, at `priority` when set. An issue the thread or error already filed is answered, never\nfiled twice.",
                 "type": "object",
                 "properties": {
                   "type": {
@@ -26049,6 +26070,16 @@
                   "description": {
                     "type": "string",
                     "default": ""
+                  },
+                  "priority": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Priority"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -26739,6 +26770,17 @@
                 "default": ""
               }
             }
+          },
+          "Priority": {
+            "description": "How urgent an issue pinned files is, as Linear ranks it.",
+            "type": "string",
+            "enum": [
+              "none",
+              "urgent",
+              "high",
+              "medium",
+              "low"
+            ]
           },
           "BunnyAccessMode": {
             "description": "What a workflow or session may do against a Bunny Storage Zone.",
@@ -37681,7 +37723,7 @@
                 ]
               },
               {
-                "description": "Files a Linear issue for the run's Slack thread, hub-side, linking back to the thread.\nAn issue the thread already filed is answered, never filed twice.",
+                "description": "Files a Linear issue for the run's Slack thread or PostHog error, hub-side, linking back to\nit, at `priority` when set. An issue the thread or error already filed is answered, never\nfiled twice.",
                 "type": "object",
                 "properties": {
                   "type": {
@@ -37707,6 +37749,16 @@
                   "description": {
                     "type": "string",
                     "default": ""
+                  },
+                  "priority": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Priority"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -38439,6 +38491,17 @@
               "account",
               "worktree",
               "instructions"
+            ]
+          },
+          "Priority": {
+            "description": "How urgent an issue pinned files is, as Linear ranks it.",
+            "type": "string",
+            "enum": [
+              "none",
+              "urgent",
+              "high",
+              "medium",
+              "low"
             ]
           },
           "BunnyAccessMode": {
@@ -50371,7 +50434,7 @@
                 ]
               },
               {
-                "description": "Files a Linear issue for the run's Slack thread, hub-side, linking back to the thread.\nAn issue the thread already filed is answered, never filed twice.",
+                "description": "Files a Linear issue for the run's Slack thread or PostHog error, hub-side, linking back to\nit, at `priority` when set. An issue the thread or error already filed is answered, never\nfiled twice.",
                 "type": "object",
                 "properties": {
                   "type": {
@@ -50397,6 +50460,16 @@
                   "description": {
                     "type": "string",
                     "default": ""
+                  },
+                  "priority": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Priority"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -51087,6 +51160,17 @@
                 "default": ""
               }
             }
+          },
+          "Priority": {
+            "description": "How urgent an issue pinned files is, as Linear ranks it.",
+            "type": "string",
+            "enum": [
+              "none",
+              "urgent",
+              "high",
+              "medium",
+              "low"
+            ]
           },
           "BunnyAccessMode": {
             "description": "What a workflow or session may do against a Bunny Storage Zone.",
@@ -60088,7 +60172,7 @@
                 ]
               },
               {
-                "description": "Files a Linear issue for the run's Slack thread, hub-side, linking back to the thread.\nAn issue the thread already filed is answered, never filed twice.",
+                "description": "Files a Linear issue for the run's Slack thread or PostHog error, hub-side, linking back to\nit, at `priority` when set. An issue the thread or error already filed is answered, never\nfiled twice.",
                 "type": "object",
                 "properties": {
                   "type": {
@@ -60114,6 +60198,16 @@
                   "description": {
                     "type": "string",
                     "default": ""
+                  },
+                  "priority": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Priority"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -60846,6 +60940,17 @@
               "account",
               "worktree",
               "instructions"
+            ]
+          },
+          "Priority": {
+            "description": "How urgent an issue pinned files is, as Linear ranks it.",
+            "type": "string",
+            "enum": [
+              "none",
+              "urgent",
+              "high",
+              "medium",
+              "low"
             ]
           },
           "BunnyAccessMode": {
@@ -62110,7 +62215,7 @@
                 ]
               },
               {
-                "description": "Files a Linear issue for the run's Slack thread, hub-side, linking back to the thread.\nAn issue the thread already filed is answered, never filed twice.",
+                "description": "Files a Linear issue for the run's Slack thread or PostHog error, hub-side, linking back to\nit, at `priority` when set. An issue the thread or error already filed is answered, never\nfiled twice.",
                 "type": "object",
                 "properties": {
                   "type": {
@@ -62136,6 +62241,16 @@
                   "description": {
                     "type": "string",
                     "default": ""
+                  },
+                  "priority": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Priority"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -62826,6 +62941,17 @@
                 "default": ""
               }
             }
+          },
+          "Priority": {
+            "description": "How urgent an issue pinned files is, as Linear ranks it.",
+            "type": "string",
+            "enum": [
+              "none",
+              "urgent",
+              "high",
+              "medium",
+              "low"
+            ]
           },
           "BunnyAccessMode": {
             "description": "What a workflow or session may do against a Bunny Storage Zone.",
@@ -71246,7 +71372,7 @@
                 ]
               },
               {
-                "description": "Files a Linear issue for the run's Slack thread, hub-side, linking back to the thread.\nAn issue the thread already filed is answered, never filed twice.",
+                "description": "Files a Linear issue for the run's Slack thread or PostHog error, hub-side, linking back to\nit, at `priority` when set. An issue the thread or error already filed is answered, never\nfiled twice.",
                 "type": "object",
                 "properties": {
                   "type": {
@@ -71272,6 +71398,16 @@
                   "description": {
                     "type": "string",
                     "default": ""
+                  },
+                  "priority": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Priority"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -72004,6 +72140,17 @@
               "account",
               "worktree",
               "instructions"
+            ]
+          },
+          "Priority": {
+            "description": "How urgent an issue pinned files is, as Linear ranks it.",
+            "type": "string",
+            "enum": [
+              "none",
+              "urgent",
+              "high",
+              "medium",
+              "low"
             ]
           },
           "BunnyAccessMode": {
@@ -74382,7 +74529,7 @@
                 ]
               },
               {
-                "description": "Files a Linear issue for the run's Slack thread, hub-side, linking back to the thread.\nAn issue the thread already filed is answered, never filed twice.",
+                "description": "Files a Linear issue for the run's Slack thread or PostHog error, hub-side, linking back to\nit, at `priority` when set. An issue the thread or error already filed is answered, never\nfiled twice.",
                 "type": "object",
                 "properties": {
                   "type": {
@@ -74408,6 +74555,16 @@
                   "description": {
                     "type": "string",
                     "default": ""
+                  },
+                  "priority": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Priority"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -75098,6 +75255,17 @@
                 "default": ""
               }
             }
+          },
+          "Priority": {
+            "description": "How urgent an issue pinned files is, as Linear ranks it.",
+            "type": "string",
+            "enum": [
+              "none",
+              "urgent",
+              "high",
+              "medium",
+              "low"
+            ]
           },
           "BunnyAccessMode": {
             "description": "What a workflow or session may do against a Bunny Storage Zone.",
@@ -85192,7 +85360,7 @@
                 ]
               },
               {
-                "description": "Files a Linear issue for the run's Slack thread, hub-side, linking back to the thread.\nAn issue the thread already filed is answered, never filed twice.",
+                "description": "Files a Linear issue for the run's Slack thread or PostHog error, hub-side, linking back to\nit, at `priority` when set. An issue the thread or error already filed is answered, never\nfiled twice.",
                 "type": "object",
                 "properties": {
                   "type": {
@@ -85218,6 +85386,16 @@
                   "description": {
                     "type": "string",
                     "default": ""
+                  },
+                  "priority": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Priority"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -85950,6 +86128,17 @@
               "account",
               "worktree",
               "instructions"
+            ]
+          },
+          "Priority": {
+            "description": "How urgent an issue pinned files is, as Linear ranks it.",
+            "type": "string",
+            "enum": [
+              "none",
+              "urgent",
+              "high",
+              "medium",
+              "low"
             ]
           },
           "BunnyAccessMode": {
@@ -90895,7 +91084,7 @@
                 ]
               },
               {
-                "description": "Files a Linear issue for the run's Slack thread, hub-side, linking back to the thread.\nAn issue the thread already filed is answered, never filed twice.",
+                "description": "Files a Linear issue for the run's Slack thread or PostHog error, hub-side, linking back to\nit, at `priority` when set. An issue the thread or error already filed is answered, never\nfiled twice.",
                 "type": "object",
                 "properties": {
                   "type": {
@@ -90921,6 +91110,16 @@
                   "description": {
                     "type": "string",
                     "default": ""
+                  },
+                  "priority": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Priority"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -91611,6 +91810,17 @@
                 "default": ""
               }
             }
+          },
+          "Priority": {
+            "description": "How urgent an issue pinned files is, as Linear ranks it.",
+            "type": "string",
+            "enum": [
+              "none",
+              "urgent",
+              "high",
+              "medium",
+              "low"
+            ]
           },
           "BunnyAccessMode": {
             "description": "What a workflow or session may do against a Bunny Storage Zone.",

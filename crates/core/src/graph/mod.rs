@@ -111,8 +111,9 @@ pub enum NodeKind {
         #[serde(default)]
         text: String,
     },
-    /// Files a Linear issue for the run's Slack thread, hub-side, linking back to the thread.
-    /// An issue the thread already filed is answered, never filed twice.
+    /// Files a Linear issue for the run's Slack thread or PostHog error, hub-side, linking back to
+    /// it, at `priority` when set. An issue the thread or error already filed is answered, never
+    /// filed twice.
     FileIssue {
         #[serde(default)]
         team: String,
@@ -124,6 +125,8 @@ pub enum NodeKind {
         title: String,
         #[serde(default)]
         description: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<crate::linear::Priority>,
     },
     /// Works the run's Slack thread on an existing issue: the named identifier, or the issue
     /// the thread already filed when empty.
@@ -274,6 +277,11 @@ impl Watch {
 
     pub fn provides_thread(&self) -> bool {
         self.is_slack()
+    }
+
+    /// Whether its runs are on an observed error, which a file-issue step files for.
+    pub fn provides_error(&self) -> bool {
+        matches!(self, Watch::Observability { .. })
     }
 }
 
@@ -584,7 +592,8 @@ impl Graph {
     /// Page) can still be saved, turned off, or imported without letting another step reuse the id.
     pub fn legacy_thread_steps(&self) -> BTreeSet<(NodeId, &'static str)> {
         let mut legacy = BTreeSet::new();
-        for (root, has_thread, has_issue, _) in self.capability_roots() {
+        // Only a Linear trigger's issue made these steps legal, never one a file-issue step filed.
+        for (root, has_thread, has_issue, _, _) in self.capability_roots().into_iter().filter(|root| root.2) {
             let mut visited: BTreeSet<(NodeId, bool, bool)> = BTreeSet::new();
             let mut stack: Vec<(NodeId, bool, bool)> = self
                 .edges
@@ -623,8 +632,10 @@ impl Graph {
         }
     }
 
-    fn capability_roots(&self) -> Vec<(&NodeId, bool, bool, &'static str)> {
-        let mut roots: Vec<(&NodeId, bool, bool, &'static str)> = Vec::new();
+    /// Each trigger or join a walk starts from, with whether its runs have a Slack thread, a Linear
+    /// issue and an observed error, and how a refusal names it.
+    fn capability_roots(&self) -> Vec<(&NodeId, bool, bool, bool, &'static str)> {
+        let mut roots: Vec<(&NodeId, bool, bool, bool, &'static str)> = Vec::new();
         for node in &self.nodes {
             match &node.kind {
                 NodeKind::Trigger { watch } => {
@@ -632,12 +643,13 @@ impl Graph {
                     if matches!(watch, Watch::Manual | Watch::Schedule { .. }) {
                         continue;
                     }
-                    roots.push((&node.id, watch.provides_thread(), watch.provides_issue(), Self::subjectless_source(watch)));
+                    roots.push((&node.id, watch.provides_thread(), watch.provides_issue(), watch.provides_error(), Self::subjectless_source(watch)));
                 }
                 NodeKind::Join(_) => {
                     let inputs = self.join_inputs(&node.id);
                     let has_thread = inputs.iter().any(|n| matches!(&n.kind, NodeKind::Trigger { watch } if watch.provides_thread()));
                     let has_issue = inputs.iter().any(|n| matches!(&n.kind, NodeKind::Trigger { watch } if watch.provides_issue()));
+                    let has_error = inputs.iter().any(|n| matches!(&n.kind, NodeKind::Trigger { watch } if watch.provides_error()));
                     let mut sources = BTreeSet::new();
                     for n in &inputs {
                         if let NodeKind::Trigger { watch } = &n.kind {
@@ -649,7 +661,7 @@ impl Graph {
                     } else {
                         "a GitHub or observability trigger"
                     };
-                    roots.push((&node.id, has_thread, has_issue, source));
+                    roots.push((&node.id, has_thread, has_issue, has_error, source));
                 }
                 _ => {}
             }
@@ -658,7 +670,7 @@ impl Graph {
     }
 
     fn check_capabilities(&self, allow_legacy_thread_steps: &BTreeSet<(NodeId, &'static str)>) -> Result<(), String> {
-        for (root, has_thread, has_issue, source) in self.capability_roots() {
+        for (root, has_thread, has_issue, has_error, source) in self.capability_roots() {
             let mut visited: BTreeSet<(NodeId, bool, bool)> = BTreeSet::new();
             let mut stack: Vec<(NodeId, bool, bool)> = self
                 .edges
@@ -675,18 +687,23 @@ impl Graph {
                 if matches!(node.kind, NodeKind::Join(_) | NodeKind::Trigger { .. }) {
                     continue;
                 }
-                if !thread {
+                let files_error = has_error && matches!(node.kind, NodeKind::FileIssue { .. });
+                if !thread && !files_error {
+                    let lacks = || match node.kind {
+                        NodeKind::FileIssue { .. } => format!("\"{}\" needs a Slack thread or a PostHog error, which {source} does not give it", node.name),
+                        _ => format!("\"{}\" needs a Slack thread or a Linear issue, which {source} does not give it", node.name),
+                    };
                     if let Some(kind) = node.kind.thread_step_kind() {
                         if !issue {
-                            return Err(format!("\"{}\" needs a Slack thread or a Linear issue, which {source} does not give it", node.name));
+                            return Err(lacks());
                         }
                         if !allow_legacy_thread_steps.contains(&(node.id.clone(), kind)) {
                             return Err(format!("\"{}\" needs a Slack thread on every path into it", node.name));
                         }
                     }
-                }
-                if !thread && !issue && node.kind.needs_thread_or_issue() {
-                    return Err(format!("\"{}\" needs a Slack thread or a Linear issue, which {source} does not give it", node.name));
+                    if !issue && node.kind.needs_thread_or_issue() {
+                        return Err(lacks());
+                    }
                 }
                 let next_issue = issue || matches!(node.kind, NodeKind::FileIssue { .. } | NodeKind::TakeIssue { .. });
                 for edge in self.edges.iter().filter(|e| e.from == id) {
@@ -938,7 +955,6 @@ mod tests {
         let steps = [
             ("Reply", NodeKind::Reply { text: String::new() }),
             ("Page", NodeKind::Page { group: "@oncall".into() }),
-            ("File", NodeKind::FileIssue { team: String::new(), label: String::new(), assignee: String::new(), title: String::new(), description: String::new() }),
             ("Take", NodeKind::TakeIssue { issue: String::new() }),
             ("Move", NodeKind::MoveColumn { column: "Done".into() }),
             ("Picked", NodeKind::StagePicked),
@@ -953,6 +969,39 @@ mod tests {
             let elsewhere = Graph { nodes: vec![manual, node("step", name, kind)], edges: vec![edge("trigger", "out", "step")] };
             assert_eq!(elsewhere.validate(&|_| false, &none), Ok(()), "{name} is fine under another trigger");
         }
+    }
+
+    #[test]
+    fn a_file_issue_needs_a_slack_thread_or_a_posthog_error() {
+        let none = BTreeSet::new();
+        let file = || node("file", "File", NodeKind::FileIssue { team: "Bloom".into(), label: "TRIAGE".into(), assignee: String::new(), title: String::new(), description: String::new(), priority: Some(crate::linear::Priority::Urgent) });
+        let after = |watch: Watch| {
+            let trigger = node("trigger", "Start", NodeKind::Trigger { watch });
+            let investigate = node("investigate", "Investigate", NodeKind::Session(SessionSetup::default()));
+            let post = node("post", "Post", NodeKind::PostInChannel { channel: "engg-chat".into(), text: "{{issue.url}}".into() });
+            Graph {
+                nodes: vec![trigger, investigate, file(), post],
+                edges: vec![edge("trigger", "out", "investigate"), edge("investigate", "out", "file"), edge("file", "out", "post")],
+            }
+            .validate(&|_| false, &none)
+        };
+        let posthog = Watch::Observability { source: ObservabilitySource::Posthog { project: String::new() } };
+        assert_eq!(after(posthog.clone()), Ok(()));
+        assert_eq!(after(Watch::SlackMention { channel: "support".into() }), Ok(()));
+        assert_eq!(
+            after(Watch::GithubIssue { repo: "acme/app".into(), label: String::new() }),
+            Err("\"File\" needs a Slack thread or a PostHog error, which a GitHub issue trigger does not give it".into())
+        );
+        let pr = Watch::GithubPr { repo: "acme/app".into(), on: crate::github::PrEvent::ChecksFailed, base: String::new(), label: String::new(), drafts: false, forks: false };
+        assert_eq!(after(pr), Err("\"File\" needs a Slack thread or a PostHog error, which a GitHub pull request trigger does not give it".into()));
+
+        // The issue it files is no Slack thread: a reply after it is still refused.
+        let trigger = node("trigger", "Start", NodeKind::Trigger { watch: posthog });
+        let reply = node("reply", "Reply", NodeKind::Reply { text: "{{issue.url}}".into() });
+        let graph = Graph { nodes: vec![trigger, file(), reply], edges: vec![edge("trigger", "out", "file"), edge("file", "out", "reply")] };
+        let legacy = graph.legacy_thread_steps();
+        assert!(legacy.is_empty(), "{legacy:?}");
+        assert_eq!(graph.validate(&|_| false, &legacy), Err("\"Reply\" needs a Slack thread on every path into it".into()));
     }
 
     #[test]
@@ -1008,7 +1057,6 @@ mod tests {
         let steps = [
             ("Reply", NodeKind::Reply { text: String::new() }),
             ("Page", NodeKind::Page { group: "@oncall".into() }),
-            ("File", NodeKind::FileIssue { team: String::new(), label: String::new(), assignee: String::new(), title: String::new(), description: String::new() }),
             ("Take", NodeKind::TakeIssue { issue: String::new() }),
             ("Move", NodeKind::MoveColumn { column: "Done".into() }),
             ("Picked", NodeKind::StagePicked),
@@ -1045,7 +1093,6 @@ mod tests {
         let steps = [
             ("Reply", NodeKind::Reply { text: String::new() }),
             ("Page", NodeKind::Page { group: "@oncall".into() }),
-            ("File", NodeKind::FileIssue { team: String::new(), label: String::new(), assignee: String::new(), title: String::new(), description: String::new() }),
             ("Take", NodeKind::TakeIssue { issue: String::new() }),
             ("Move", NodeKind::MoveColumn { column: "Done".into() }),
             ("Picked", NodeKind::StagePicked),
@@ -1260,7 +1307,7 @@ mod tests {
         // Slack OR Linear reaching thread-only steps (Reply, Page, FileIssue, TakeIssue) is rejected,
         // while Join(Slack, Linear) -> Reply is accepted.
         let reply = node("rep", "Reply", NodeKind::Reply { text: "ok".into() });
-        let file = node("fi", "File", NodeKind::FileIssue { team: "ENG".into(), label: String::new(), assignee: String::new(), title: String::new(), description: String::new() });
+        let file = node("fi", "File", NodeKind::FileIssue { team: "ENG".into(), label: String::new(), assignee: String::new(), title: String::new(), description: String::new(), priority: None });
         let take = node("tk", "Take", NodeKind::TakeIssue { issue: String::new() });
         let page = node("pg", "Page", NodeKind::Page { group: "@oncall".into() });
         for (step, label) in [(reply.clone(), "\"Reply\""), (file, "\"File\""), (take, "\"Take\""), (page.clone(), "\"Page\"")] {
