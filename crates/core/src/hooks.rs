@@ -30,6 +30,10 @@ const PAUSE: &str = "pause";
 /// The event the pause hook runs on: once after each batch of tool calls, before the next model
 /// request, with `additionalContext` (probed on Claude Code 2.1.333). The Antigravity bridge runs it too.
 const PAUSE_EVENT: &str = "PostToolBatch";
+/// The first Claude Code that runs `PAUSE_EVENT`.
+const PAUSE_EVENT_SINCE: [u64; 3] = [2, 1, 333];
+/// The event an older Claude Code runs the pause hook on instead: after each tool call.
+const PAUSE_EVENT_BEFORE: &str = "PostToolUse";
 /// How long a pause hook waits for the machine. What it would have handed over stays queued.
 const PAUSE_WAIT: Duration = Duration::from_secs(2);
 /// The global orchestrator's own settings file, beside the one every other session loads.
@@ -77,11 +81,22 @@ pub fn write_worker_settings(path: &Path, exe: &Path) -> std::io::Result<()> {
 
 /// A Captain tab's settings (`CAPTAIN_SETTINGS`): every session's, with open questions and
 /// permission prompts escalated to the Global Orchestrator, and the pause hook that hands the
-/// Captain what reached it while its turn runs.
-pub fn write_captain_settings(path: &Path, exe: &Path) -> std::io::Result<()> {
+/// Captain what reached it while its turn runs, on the event `claude_version` runs it on.
+pub fn write_captain_settings(path: &Path, exe: &Path, claude_version: Option<&str>) -> std::io::Result<()> {
     let mut settings = with_escalation(settings(exe), exe);
-    settings["hooks"][PAUSE_EVENT] = serde_json::json!([{ "hooks": [hook_command(exe, PAUSE)] }]);
+    settings["hooks"][pause_event(claude_version)] = serde_json::json!([{ "hooks": [hook_command(exe, PAUSE)] }]);
     std::fs::write(path, serde_json::to_vec_pretty(&settings)?)
+}
+
+/// The event the pause hook runs on for the Claude Code whose `--version` printed `version`, such
+/// as "2.1.333 (Claude Code)": `PAUSE_EVENT_BEFORE` before 2.1.333, else `PAUSE_EVENT`. A version
+/// that was not read, or does not parse, counts as 2.1.333, the oldest Claude Code pinned supports.
+fn pause_event(version: Option<&str>) -> &'static str {
+    let parts = version.and_then(|version| version.split_whitespace().next()).and_then(|number| number.split('.').map(|part| part.parse::<u64>().ok()).collect::<Option<Vec<u64>>>());
+    match parts {
+        Some(parts) if parts.as_slice() < PAUSE_EVENT_SINCE.as_slice() => PAUSE_EVENT_BEFORE,
+        _ => PAUSE_EVENT,
+    }
 }
 
 fn with_escalation(mut settings: serde_json::Value, exe: &Path) -> serde_json::Value {
@@ -1108,13 +1123,44 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_captains_pause_hook_runs_after_each_tool_call_on_a_claude_code_before_2_1_333() {
+        let exe = Path::new("/Applications/pinned.app/Contents/MacOS/pinned");
+        let file = std::env::temp_dir().join(format!("pinned-captain-pause-{}.json", std::process::id()));
+        let written = |version: Option<&str>| {
+            write_captain_settings(&file, exe, version).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&file).unwrap()).unwrap()
+        };
+        let pause = serde_json::json!([{ "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' hook pause" }] }]);
+        let (batch, each) = ((pause.clone(), serde_json::Value::Null), (serde_json::Value::Null, pause.clone()));
+        for (version, expected) in [
+            (Some("2.1.333 (Claude Code)"), &batch),
+            (Some("2.2.0 (Claude Code)"), &batch),
+            (Some("3.0.1"), &batch),
+            (Some("2.1.332 (Claude Code)"), &each),
+            (Some("2.0.400 (Claude Code)"), &each),
+            (Some("1.0.80 (Claude Code)"), &each),
+            (None, &batch),
+            (Some("Claude Code"), &batch),
+        ] {
+            let captain = written(version);
+            assert_eq!(&(captain["hooks"]["PostToolBatch"].clone(), captain["hooks"]["PostToolUse"].clone()), expected, "{version:?}");
+        }
+        let (mut new, mut old) = (written(Some("2.1.333 (Claude Code)")), written(Some("2.1.332 (Claude Code)")));
+        new["hooks"].as_object_mut().unwrap().remove("PostToolBatch");
+        old["hooks"].as_object_mut().unwrap().remove("PostToolUse");
+        assert_eq!(new, old, "only the pause hook's event differs");
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_workers_settings_send_bash_to_the_worker_guard_and_keep_every_other_key() {
         let exe = Path::new("/Applications/pinned.app/Contents/MacOS/pinned");
         let (shared_file, worker_file) = (std::env::temp_dir().join(format!("pinned-shared-settings-{}.json", std::process::id())), std::env::temp_dir().join(format!("pinned-worker-settings-{}.json", std::process::id())));
         let captain_file = std::env::temp_dir().join(format!("pinned-captain-settings-{}.json", std::process::id()));
         write_settings(&shared_file, exe).unwrap();
         write_worker_settings(&worker_file, exe).unwrap();
-        write_captain_settings(&captain_file, exe).unwrap();
+        write_captain_settings(&captain_file, exe, Some("2.1.333 (Claude Code)")).unwrap();
         let read = |file: &Path| serde_json::from_slice::<serde_json::Value>(&std::fs::read(file).unwrap()).unwrap();
         let (shared, mut worker, mut captain) = (read(&shared_file), read(&worker_file), read(&captain_file));
         let guard = serde_json::json!({ "matcher": "Bash", "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' worker-guard", "timeout": ESCALATION_HOOK_TIMEOUT_SECS }] });

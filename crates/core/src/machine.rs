@@ -121,6 +121,8 @@ const LOCAL_COMMANDS: [&str; 27] = [
 ];
 /// How long a compaction's mark holds when no end comes for it: the tab then reads as it did before.
 const COMPACT_WAIT: Duration = Duration::from_secs(600);
+/// How long the app waits at its start for `claude --version`.
+const CLI_VERSION_WAIT: Duration = Duration::from_secs(5);
 const NO_PROJECT_WORK: &str = "the global orchestrator does no project work: hand it to the project's Capitão with send_to_captain";
 
 pub type Event = MachineEvent;
@@ -214,15 +216,17 @@ impl Launch {
         hooks::write_settings(&settings, exe)?;
         hooks::write_global_settings(&files.join(hooks::GLOBAL_SETTINGS), exe)?;
         hooks::write_worker_settings(&files.join(hooks::WORKER_SETTINGS), exe)?;
-        hooks::write_captain_settings(&files.join(hooks::CAPTAIN_SETTINGS), exe)?;
+        let path_env = login_shell_path().or_else(inherited_path);
+        let bins: BTreeMap<Provider, PathBuf> = Provider::ALL.into_iter().map(|p| (p, find_bin(p.spec().bin, path_env.as_deref()))).collect();
+        let claude_version = cli_version(&bins[&Provider::Claude], path_env.as_deref());
+        hooks::write_captain_settings(&files.join(hooks::CAPTAIN_SETTINGS), exe, claude_version.as_deref())?;
         let mcp_config = files.join("claude-mcp.json");
         reminders::write_mcp_config(&mcp_config, exe, true)?;
         let plugin_dir = files.join("plugin");
         let tutorial_helper = plugin::install(&plugin_dir)?;
-        let path_env = login_shell_path().or_else(inherited_path);
         Ok(Launch {
             exe: exe.to_owned(),
-            bins: Provider::ALL.into_iter().map(|p| (p, find_bin(p.spec().bin, path_env.as_deref()))).collect(),
+            bins,
             path_env,
             settings,
             mcp_config: Some(mcp_config),
@@ -9479,6 +9483,20 @@ fn find_bin(name: &str, path_env: Option<&str>) -> PathBuf {
         .unwrap_or_else(|| home().join(".local").join("bin").join(&names[0]))
 }
 
+/// What `bin --version` prints, such as "2.1.333 (Claude Code)", or None when it does not answer
+/// within `CLI_VERSION_WAIT`.
+fn cli_version(bin: &Path, path_env: Option<&str>) -> Option<String> {
+    let mut cmd = crate::process::command(bin);
+    ChildEnv::none().apply(&mut cmd);
+    cmd.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    if let Some(path) = path_env {
+        cmd.env("PATH", path);
+    }
+    let output = crate::process::output_within(cmd, CLI_VERSION_WAIT)?;
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (output.status.success() && !version.is_empty()).then_some(version)
+}
+
 /// pinned's own PATH, less what an AppImage put on it, for when the login shell gives none.
 fn inherited_path() -> Option<String> {
     match crate::process::fixes_for_children().into_iter().find(|(key, _)| key == "PATH") {
@@ -13008,6 +13026,18 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    #[cfg(unix)]
+    fn the_claude_code_version_is_what_its_version_flag_prints() {
+        let root = temp("cli-version");
+        let claude = root.join("claude");
+        std::fs::write(&claude, "#!/bin/sh\n[ \"$1\" = --version ] && echo '2.1.332 (Claude Code)'\n").unwrap();
+        std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        assert_eq!(cli_version(&claude, None).as_deref(), Some("2.1.332 (Claude Code)"));
+        assert_eq!(cli_version(&root.join("missing"), None), None, "a CLI that is not there");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// A fake `claude` that copies the settings file it was started with to `<root>/settings-got`,
     /// then writes that file's path to `<root>/settings-path`.
     #[cfg(unix)]
@@ -13031,7 +13061,7 @@ pub(crate) mod tests {
         let shared = root.join("claude-settings.json");
         hooks::write_settings(&shared, Path::new("/opt/pinned/bin/pinned")).unwrap();
         hooks::write_worker_settings(&shared.with_file_name(hooks::WORKER_SETTINGS), Path::new("/opt/pinned/bin/pinned")).unwrap();
-        hooks::write_captain_settings(&shared.with_file_name(hooks::CAPTAIN_SETTINGS), Path::new("/opt/pinned/bin/pinned")).unwrap();
+        hooks::write_captain_settings(&shared.with_file_name(hooks::CAPTAIN_SETTINGS), Path::new("/opt/pinned/bin/pinned"), None).unwrap();
         let claude = claude_keeping_settings(root);
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), settings: shared.clone(), ..launch() }, Some(root.join("config")), None, |_| {});
         (m, shared)

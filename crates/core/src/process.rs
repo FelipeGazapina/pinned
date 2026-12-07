@@ -1,6 +1,8 @@
 use std::ffi::OsStr;
+use std::io::Read;
 use std::process::Command;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Every program pinned runs starts here. On Windows a GUI process that starts a console program,
 /// such as git on every prompt, would flash a console window for each one.
@@ -111,6 +113,38 @@ pub fn fix_pty_env(cmd: &mut portable_pty::CommandBuilder) {
             None => cmd.env_remove(key),
         }
     }
+}
+
+/// What `cmd` writes to stdout, once it exits within `limit`. One still running then is killed.
+pub fn output_within(mut cmd: Command, limit: Duration) -> Option<std::process::Output> {
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() > limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => return None,
+        }
+    };
+    // try_wait reaps the child, so the stdout thread is what still holds the bytes.
+    let stdout = reader.join().ok()?;
+    Some(std::process::Output {
+        status,
+        stdout,
+        stderr: vec![],
+    })
 }
 
 #[cfg(test)]

@@ -2058,40 +2058,9 @@ fn list_cursor_text(bin: &Path, path: Option<&str>) -> String {
     if let Some(path) = path {
         cmd.env("PATH", path);
     }
-    output_within(cmd, Duration::from_secs(10))
+    crate::process::output_within(cmd, Duration::from_secs(10))
         .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
         .unwrap_or_default()
-}
-
-fn output_within(mut cmd: std::process::Command, limit: Duration) -> Option<std::process::Output> {
-    let mut child = cmd.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
-    });
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() > limit => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => return None,
-        }
-    };
-    // try_wait reaps the child, so the stdout thread is what still holds the bytes.
-    let stdout = reader.join().ok()?;
-    Some(std::process::Output {
-        status,
-        stdout,
-        stderr: vec![],
-    })
 }
 
 fn fresh(new: NewTask) -> Task {
