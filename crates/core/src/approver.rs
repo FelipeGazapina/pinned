@@ -410,6 +410,14 @@ impl Approval {
         }
     }
 
+    /// The verdict a hold for now was given, for the gate to read again. Such a hold had none of
+    /// the Approver's own holds, so it was a merge that named nothing always-human. None for a
+    /// last word or a hold with no verdict.
+    pub fn verdict(&self) -> Option<Verdict> {
+        let (score, size, severity) = (self.score?, self.size?, self.severity?);
+        self.retry.then(|| Verdict { size, severity, score, decision: Decision::Merge, reasons: self.reasons.clone(), always_human: vec![] })
+    }
+
     /// The Approver's report as pinned posts it on the pull request.
     pub fn comment(&self) -> String {
         let named = |value: Option<String>| value.unwrap_or_else(|| "-".into());

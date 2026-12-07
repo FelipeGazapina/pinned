@@ -3987,7 +3987,7 @@ impl Machine {
             t.make_read_only();
             t.title = Some(title.clone());
             t.model = Some(model.model.clone());
-            t.spawned_by = Some(live.author.clone());
+            t.spawned_by = Some(live.author.clone()).filter(|author| !author.is_empty());
             t.made = Some(tree);
         });
         let url = live.pr.url.clone();
@@ -4193,6 +4193,32 @@ impl Machine {
                 *again = since;
             }
         }
+    }
+
+    /// At boot: a pull request whose last Approver result is a hold for now (`Approval::retry`)
+    /// waited in memory, gone with the last run. With auto-merge on, each one in a repository that
+    /// is a project here waits again, with the verdict its hold kept, and is looked at once now by
+    /// `recheck_approvals`; a hold for now again leaves it to the pull request watch's pass.
+    fn recheck_held_approvals(&self) {
+        if !self.global_settings().auto_merge {
+            return;
+        }
+        let projects: Vec<(PathBuf, String)> = self.projects.lock().unwrap().iter().filter_map(|p| Some((p.path.clone(), repo_key(&git_remote(&p.path)?)?))).collect();
+        let mut seen = HashSet::new();
+        let mut held = false;
+        for approval in approver::records(self.orchestration_dir.as_deref()).into_iter().rev() {
+            if !seen.insert(approval.url.clone()) || !approval.retry {
+                continue;
+            }
+            let Some((project, _)) = projects.iter().find(|(_, key)| approval.url.to_lowercase().starts_with(&format!("https://{key}/pull/"))) else { continue };
+            let author = self.find_tab(&role_env(Role::Orchestrator, project)).unwrap_or_default();
+            let pr = approver::Pr { number: approval.pr, url: approval.url.clone(), head: approval.head.clone(), ..approver::Pr::default() };
+            let live = LiveApproval { tab: String::new(), author, seat: (Role::Orchestrator, project.clone()), cwd: project.clone(), model: None, pr };
+            self.approvals.lock().unwrap().entry(approval.url.clone()).or_insert(Judging::Waiting { live, verdict: approval.verdict(), since: approval.at });
+            held = true;
+        }
+        let Some(machine) = self.me.upgrade().filter(|_| held) else { return };
+        std::thread::spawn(move || machine.recheck_approvals());
     }
 
     /// Queues `global::approval_notice` for each running Captain and the running global
@@ -6370,6 +6396,7 @@ impl Machine {
             self.arm_delegate_pass();
         }
         self.reopen_rooms();
+        self.recheck_held_approvals();
         ids
     }
 
@@ -24464,6 +24491,44 @@ Have another model review a risky change before it goes ahead.";
             assert_eq!((kept.outcome, kept.retry, kept.head), (Outcome::Merge, false, head(&dir)));
             assert!(gh_log(&dir).contains(&format!("pr merge --auto --squash --match-head-commit {} -- {URL}\n", head(&dir))), "{}", gh_log(&dir));
             wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        /// pinned starting again over a folder whose last Approver result on PR #12's head is
+        /// the hold for now `holds` (a last word when empty) of a 99 on a small, low change, with
+        /// the checks now passed. Returns the machine started again and its folder.
+        fn restarted_over(name: &str, holds: &[approver::Hold]) -> (Arc<Machine>, PathBuf) {
+            let (m, dir, _) = captain_before_pr(temp(name), true, &["src/parser.rs"]);
+            git(&dir.join("app"), &["remote", "add", "origin", "https://github.com/acme/site.git"]);
+            let pr = approver::Pr { number: 12, url: URL.into(), head: head(&dir), ..approver::Pr::default() };
+            let given = approver::verdict(&verdict(99, "small", "low"));
+            approver::record(Some(&dir.join("config")), Approval::new(&pr, &given, holds, unix_now())).unwrap();
+            m.quit();
+            drop(m);
+            let path = format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").unwrap_or_default());
+            let after = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, thread_claude(&dir))]), path_env: Some(path), ..launch() }, Some(dir.join("config")), None, |_| {});
+            after.restore_tabs();
+            (after, dir)
+        }
+
+        #[test]
+        fn a_hold_for_now_from_before_a_restart_has_its_gate_checked_once_when_pinned_starts() {
+            let (m, dir) = restarted_over("approver-boot-held", &[approver::Hold::ForNow("checks still running: test".into())]);
+            let kept = settled(&dir);
+            assert_eq!((kept.outcome, kept.retry, kept.score, kept.head), (Outcome::Merge, false, Some(99), head(&dir)), "{:?}", kept.holds);
+            let log = gh_log(&dir);
+            assert_eq!(log.lines().filter(|line| line.starts_with("pr view")).count(), 1, "one look at the gate: {log}");
+            assert!(log.contains(&format!("pr merge --auto --squash --match-head-commit {} -- {URL}\n", head(&dir))) && !log.contains("pr diff"), "the verdict its hold kept, no new Approver: {log}");
+            wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_last_word_from_before_a_restart_is_left_alone_when_pinned_starts() {
+            let (m, dir) = restarted_over("approver-boot-settled", &[approver::Hold::Checks("failing checks: test".into())]);
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!((gh_log(&dir), m.approvals.lock().unwrap().contains_key(URL)), (String::new(), false));
+            assert_eq!(approver::records(Some(&dir.join("config"))).len(), 1);
             let _ = std::fs::remove_dir_all(dir);
         }
 
