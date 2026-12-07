@@ -75,7 +75,8 @@ pub struct Settings {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BusyPolicy {
-    /// It waits in the Capitão's queue and is typed once the Capitão is idle.
+    /// A Capitão that works reads it at its next pause, between two tool calls. One that a question,
+    /// a menu, a compaction, a start or sleep holds has it wait in its queue, typed once it is idle.
     #[default]
     Queue,
     /// It is refused with `ocupado`, and the orchestrator tries again later.
