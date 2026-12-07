@@ -8,6 +8,8 @@ const PERMISSIONS = {
   bypassPermissions: "Bypass all checks",
   plan: "Plan only",
 };
+/** A file-issue step's priority, by the name the hub's `linear::Priority` reads. */
+const PRIORITIES = { none: "No priority", urgent: "Urgent", high: "High", medium: "Medium", low: "Low" };
 const DEFAULT_INSTRUCTIONS = `Resolve the Linear issue below in this repository, end to end, without waiting for me.
 
 1. Read the issue and the code it touches. Create a branch named after the issue identifier.
@@ -1894,7 +1896,7 @@ function graphNodeUi(node, c) {
   if (type === "page") return { tone: "slack", icon: "@", app: "Slack", title: "Page a group", about: "Pings a Slack user group in the run's thread." };
   if (type === "reply") return { tone: "slack", icon: "↩", app: "Slack", title: "Reply in thread", about: "Posts text in the run's Slack thread, hub-side." };
   if (type === "post-in-channel") return { tone: "slack", icon: "#", app: "Slack", title: "Post in a channel", about: "Posts a new message in a Slack channel, whatever started the run." };
-  if (type === "file-issue") return { tone: "linear", icon: "⚑", app: "Linear", title: "File an issue", about: "Files a Linear issue for the run's Slack thread, linking back to it." };
+  if (type === "file-issue") return { tone: "linear", icon: "⚑", app: "Linear", title: "File an issue", about: "Files a Linear issue for the run's Slack thread or PostHog error, linking back to it." };
   if (type === "take-issue") return { tone: "linear", icon: "✓", app: "Linear", title: "Work an issue", about: "Works the thread on an existing Linear issue." };
   if (type === "move-column") return { tone: "linear", icon: "⇥", app: "Linear", title: "Move issue", about: "Moves the run's Linear issue to the named column." };
   if (type === "proof") return { tone: "proof", icon: "▶", app: "Playwright", title: "Proof video", about: "Requires a proof video on the pull request." };
@@ -2004,6 +2006,20 @@ function noSubject(c, node) {
   if (watches.every((w) => w?.kind === "github-pr")) return "This step needs a Slack thread or a Linear issue, which a GitHub pull request trigger does not give it.";
   return false;
 }
+/** What a file-issue step says on a path into it with neither a Slack thread nor a PostHog error. */
+function noThreadOrError(c, node) {
+  if (node && legacyThreadStepsFor(c)?.has(`${node.id}\0file-issue`)) return false;
+  const api = graphApi();
+  if (node && c?.graph && api?.nodeCapabilities) {
+    const caps = api.nodeCapabilities(c.graph, node.id);
+    if (!caps.lacksThreadOrError) return false;
+    if (caps.lacksSubject) return `This step needs a Slack thread or a PostHog error, which ${api.missingSubjectSource?.(c.graph, node.id) ?? "its trigger"} does not give it.`;
+    return "A file-issue step needs a Slack thread on every path into it.";
+  }
+  const watches = connectorWatches(c);
+  if (watches.length > 0 && watches.every((w) => !LINEAR_TRIGGER.has(w?.kind) && !GITHUB_TRIGGER.has(w?.kind))) return false;
+  return "A file-issue step needs a Slack thread or a PostHog error on every path into it.";
+}
 /** A session step's one-line summary: its prompt, or where and how it opens. Empty fields read
  * as the connector's own session settings, so the summary falls back to those. */
 function sessionNodeSummary(node, c) {
@@ -2055,7 +2071,7 @@ function graphNodeIssues(node, c) {
       byHand && "Run now and a schedule open only the first session, so this step would never post. Start the workflow from Slack, Linear, GitHub or PostHog.",
     ].filter(Boolean);
   }
-  if (type === "file-issue") return [noSubject(c, node) || (!slackRun(c, node) && "A file-issue step needs a Slack thread on every path into it."), !(node.team ?? "").trim() && "Name the Linear team.", !(node.title ?? "").trim() && "Name the issue title."].filter(Boolean);
+  if (type === "file-issue") return [noThreadOrError(c, node), !(node.team ?? "").trim() && "Name the Linear team.", !(node.title ?? "").trim() && "Name the issue title."].filter(Boolean);
   if (type === "take-issue") return [noSubject(c, node) || (!slackRun(c, node) && "A take-issue step needs a Slack thread on every path into it.")].filter(Boolean);
   if (type === "move-column") return [noSubject(c, node), !(node.column ?? "").trim() && "Name the column."].filter(Boolean);
   if (type === "stage-picked") return [noSubject(c, node)].filter(Boolean);
@@ -2484,10 +2500,13 @@ function graphNodePanel(c) {
         <label>Team ${input(b("team"), node.team ?? "", 'list="linear-teams" placeholder="Engineering"')}</label>
         <label>Label ${input(b("label"), node.label ?? "", 'list="linear-labels" placeholder="none"')}</label>
       </div>
-      <label>Assignee ${input(b("assignee"), node.assignee ?? "", 'placeholder="Nobody" spellcheck="false"')}</label>
+      <div class="grid">
+        <label>Assignee ${input(b("assignee"), node.assignee ?? "", 'placeholder="Nobody" spellcheck="false"')}</label>
+        <label>Priority ${select(b("priority"), Object.keys(PRIORITIES), (v) => PRIORITIES[v], node.priority ?? "none")}</label>
+      </div>
       <label>Title ${input(b("title"), node.title ?? "", 'placeholder="What broke" spellcheck="false"')}</label>
-      <label>Description<textarea data-bind="${b("description")}" rows="4" placeholder="Links back to the thread on its own">${esc(node.description ?? "")}</textarea></label>
-      <p class="hint">Files a Linear issue for the run's Slack thread. An issue the thread already filed is answered, never filed twice.</p>${hint}`;
+      <label>Description<textarea data-bind="${b("description")}" rows="4" placeholder="Links back to the thread or error on its own">${esc(node.description ?? "")}</textarea></label>
+      <p class="hint">Files a Linear issue for the run's Slack thread or PostHog error. An issue the thread or error already filed is answered, never filed twice. Later steps read its link as {{issue.url}}.</p>${hint}`;
   } else if (type === "take-issue") {
     const i = graphNodeIndex(node.id);
     body = `<label>Issue ${input(`graph.nodes.${i}.issue`, node.issue ?? "", 'placeholder="Filed issue" spellcheck="false"')}</label>

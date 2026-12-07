@@ -583,6 +583,11 @@ function watchProvidesIssue(watch) {
   return LINEAR_WATCH_KINDS.has(watch?.kind);
 }
 
+/** Whether the trigger's runs are on an observed error, which a file-issue step files for. */
+function watchProvidesError(watch) {
+  return watch?.kind === "observability";
+}
+
 function subjectlessLabel(kind) {
   if (kind === "github-issue") return "a GitHub issue trigger";
   if (kind === "github-pr") return "a GitHub pull request trigger";
@@ -596,14 +601,15 @@ function capabilityRoots(graph) {
     const type = nodeKind(node);
     if (type === "trigger") {
       if (node.watch?.kind === "manual" || node.watch?.kind === "schedule") continue;
-      roots.push([node.id, watchProvidesThread(node.watch), watchProvidesIssue(node.watch), node.watch?.kind ?? ""]);
+      roots.push([node.id, watchProvidesThread(node.watch), watchProvidesIssue(node.watch), node.watch?.kind ?? "", watchProvidesError(node.watch)]);
     } else if (type === "join") {
       const inputs = joinInputs(graph, node.id);
       const hasThread = inputs.some((n) => watchProvidesThread(n.watch));
       const hasIssue = inputs.some((n) => watchProvidesIssue(n.watch));
+      const hasError = inputs.some((n) => watchProvidesError(n.watch));
       const kinds = new Set(inputs.map((n) => n.watch?.kind).filter(Boolean));
       const sourceKind = kinds.size === 1 ? [...kinds][0] : "mixed";
-      roots.push([node.id, hasThread, hasIssue, sourceKind]);
+      roots.push([node.id, hasThread, hasIssue, sourceKind, hasError]);
     }
   }
   return roots;
@@ -613,6 +619,8 @@ function capabilityRoots(graph) {
 export function legacyThreadSteps(graph) {
   const legacy = new Set();
   for (const [root, hasThread, hasIssue] of capabilityRoots(graph)) {
+    // Only a Linear trigger's issue made these steps legal, never one a file-issue step filed.
+    if (!hasIssue) continue;
     const visited = new Set();
     const stack = (graph?.edges ?? []).filter((e) => e.from === root).map((e) => [e.to, hasThread, hasIssue]);
     while (stack.length) {
@@ -637,7 +645,7 @@ export function legacyThreadSteps(graph) {
 }
 
 function checkCapabilities(graph, allowLegacyThreadSteps = null) {
-  for (const [root, hasThread, hasIssue, sourceKind] of capabilityRoots(graph)) {
+  for (const [root, hasThread, hasIssue, sourceKind, hasError] of capabilityRoots(graph)) {
     const visited = new Set();
     const stack = graph.edges.filter((e) => e.from === root).map((e) => [e.to, hasThread, hasIssue]);
     while (stack.length) {
@@ -649,10 +657,12 @@ function checkCapabilities(graph, allowLegacyThreadSteps = null) {
       if (!node) continue;
       const type = nodeKind(node);
       if (type === "join" || type === "trigger") continue;
-      if (!thread && !issue && NEEDS_THREAD_OR_ISSUE.has(type)) {
-        return `“${node.name}” needs a Slack thread or a Linear issue, which ${subjectlessLabel(sourceKind)} does not give it.`;
+      const filesError = hasError && type === "file-issue";
+      if (!thread && !issue && !filesError && NEEDS_THREAD_OR_ISSUE.has(type)) {
+        const needs = type === "file-issue" ? "a Slack thread or a PostHog error" : "a Slack thread or a Linear issue";
+        return `“${node.name}” needs ${needs}, which ${subjectlessLabel(sourceKind)} does not give it.`;
       }
-      if (!thread && NEEDS_THREAD.has(type)) {
+      if (!thread && !filesError && NEEDS_THREAD.has(type)) {
         if (!allowLegacyThreadSteps?.has(`${node.id}\0${type}`)) {
           return `“${node.name}” needs a Slack thread on every path into it.`;
         }
@@ -855,15 +865,16 @@ export function nodeCapabilities(graph, nodeId) {
     const type = nodeKind(node);
     if (type === "trigger") {
       if (node.watch?.kind === "manual" || node.watch?.kind === "schedule") {
-        roots.push([node.id, true, true]);
+        roots.push([node.id, true, true, true]);
       } else {
-        roots.push([node.id, watchProvidesThread(node.watch), watchProvidesIssue(node.watch)]);
+        roots.push([node.id, watchProvidesThread(node.watch), watchProvidesIssue(node.watch), watchProvidesError(node.watch)]);
       }
     } else if (type === "join") {
       const inputs = joinInputs(graph, node.id);
       const hasThread = inputs.some((n) => watchProvidesThread(n.watch));
       const hasIssue = inputs.some((n) => watchProvidesIssue(n.watch));
-      roots.push([node.id, hasThread, hasIssue]);
+      const hasError = inputs.some((n) => watchProvidesError(n.watch));
+      roots.push([node.id, hasThread, hasIssue, hasError]);
     }
   }
   let reached = false;
@@ -871,7 +882,8 @@ export function nodeCapabilities(graph, nodeId) {
   let anyIssue = false;
   let lacksSubject = false;
   let lacksThread = false;
-  for (const [root, hasThread, hasIssue] of roots) {
+  let lacksThreadOrError = false;
+  for (const [root, hasThread, hasIssue, hasError] of roots) {
     const visited = new Set();
     const stack = (graph?.edges ?? []).filter((e) => e.from === root).map((e) => [e.to, hasThread, hasIssue]);
     while (stack.length) {
@@ -885,6 +897,7 @@ export function nodeCapabilities(graph, nodeId) {
         if (issue) anyIssue = true;
         if (!thread && !issue) lacksSubject = true;
         if (!thread) lacksThread = true;
+        if (!thread && !hasError) lacksThreadOrError = true;
         continue;
       }
       const node = nodeById(graph, id);
@@ -903,8 +916,9 @@ export function nodeCapabilities(graph, nodeId) {
     anyIssue = anyManual || triggers.some((t) => watchProvidesIssue(t.watch));
     lacksSubject = triggers.length > 0 && !anyThread && !anyIssue;
     lacksThread = triggers.length > 0 && !anyThread;
+    lacksThreadOrError = lacksThread && !triggers.some((t) => watchProvidesError(t.watch));
   }
-  return { hasThread: anyThread, hasIssue: anyIssue, lacksSubject, lacksThread };
+  return { hasThread: anyThread, hasIssue: anyIssue, lacksSubject, lacksThread, lacksThreadOrError };
 }
 
 export function missingSubjectSource(graph, nodeId) {

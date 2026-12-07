@@ -770,7 +770,7 @@ test("validate and nodeCapabilities compute union of capabilities through a join
     ],
   };
   assert.equal(validate(obsPlusLinear, () => true), null);
-  assert.deepEqual(nodeCapabilities(obsPlusLinear, "m1"), { hasThread: false, hasIssue: true, lacksSubject: false, lacksThread: true });
+  assert.deepEqual(nodeCapabilities(obsPlusLinear, "m1"), { hasThread: false, hasIssue: true, lacksSubject: false, lacksThread: true, lacksThreadOrError: false });
 
   const obsPlusSlack = {
     nodes: [obs, slk, j, reply],
@@ -781,7 +781,34 @@ test("validate and nodeCapabilities compute union of capabilities through a join
     ],
   };
   assert.equal(validate(obsPlusSlack, () => true), null);
-  assert.deepEqual(nodeCapabilities(obsPlusSlack, "r1"), { hasThread: true, hasIssue: false, lacksSubject: false, lacksThread: false });
+  assert.deepEqual(nodeCapabilities(obsPlusSlack, "r1"), { hasThread: true, hasIssue: false, lacksSubject: false, lacksThread: false, lacksThreadOrError: false });
+});
+
+test("a file-issue step files for a PostHog error, and needs a Slack thread or one on every path", () => {
+  const posthog = { id: "t", name: "PostHog", position: [0, 0], type: "trigger", watch: { kind: "observability", source: { kind: "posthog", project: "" } } };
+  const github = { id: "t", name: "GitHub", position: [0, 0], type: "trigger", watch: { kind: "github-issue", repo: "acme/app", label: "" } };
+  const investigate = { id: "s1", name: "Investigate", position: [COL, 0], type: "session", prompt: "" };
+  const file = { id: "f1", name: "File", position: [COL * 2, 0], type: "file-issue", team: "Bloom", label: "TRIAGE", assignee: "", title: "{{vars.issue_title}}", description: "", priority: "urgent" };
+  const post = { id: "p1", name: "Post", position: [COL * 3, 0], type: "post-in-channel", channel: "engg-chat", text: "{{issue.url}}" };
+  const chain = (trigger, last) => ({
+    nodes: [trigger, investigate, file, last],
+    edges: [
+      { from: "t", port: OUT, to: "s1" },
+      { from: "s1", port: OUT, to: "f1" },
+      { from: "f1", port: OUT, to: last.id },
+    ],
+  });
+
+  assert.equal(validate(chain(posthog, post), () => true), null);
+  assert.equal(nodeCapabilities(chain(posthog, post), "f1").lacksThreadOrError, false);
+  assert.equal(nodeCapabilities({ nodes: [posthog], edges: [] }, "f1").lacksThreadOrError, false, "not yet wired");
+
+  assert.equal(validate(chain(github, post), () => true), "“File” needs a Slack thread or a PostHog error, which a GitHub issue trigger does not give it.");
+  assert.equal(nodeCapabilities(chain(github, post), "f1").lacksThreadOrError, true);
+
+  const reply = { id: "r1", name: "Reply", position: [COL * 3, 0], type: "reply", text: "{{issue.url}}" };
+  assert.equal(legacyThreadSteps(chain(posthog, reply)).size, 0, "the filed issue makes no thread step legal");
+  assert.equal(validate(chain(posthog, reply), () => true, legacyThreadSteps(chain(posthog, reply))), "“Reply” needs a Slack thread on every path into it.");
 });
 
 test("addTrigger OR from a trigger feeding a Join wires to the Join's downstream target instead of the Join", () => {
@@ -856,7 +883,7 @@ test("validate and nodeCapabilities require a Slack thread on every path into re
         { from: lin.id, port: OUT, to: step.id },
       ],
     };
-    assert.deepEqual(nodeCapabilities(slackOrLinear, step.id), { hasThread: true, hasIssue: true, lacksSubject: false, lacksThread: true }, step.type);
+    assert.deepEqual(nodeCapabilities(slackOrLinear, step.id), { hasThread: true, hasIssue: true, lacksSubject: false, lacksThread: true, lacksThreadOrError: true }, step.type);
     assert.match(validate(slackOrLinear, () => true), /needs a Slack thread on every path into it/, step.type);
 
     const joined = {
@@ -867,7 +894,7 @@ test("validate and nodeCapabilities require a Slack thread on every path into re
         { from: j.id, port: OUT, to: step.id },
       ],
     };
-    assert.deepEqual(nodeCapabilities(joined, step.id), { hasThread: true, hasIssue: true, lacksSubject: false, lacksThread: false }, `join ${step.type}`);
+    assert.deepEqual(nodeCapabilities(joined, step.id), { hasThread: true, hasIssue: true, lacksSubject: false, lacksThread: false, lacksThreadOrError: false }, `join ${step.type}`);
     assert.equal(validate(joined, () => true), null, `join ${step.type}`);
 
     for (const exempt of [manual, sched]) {

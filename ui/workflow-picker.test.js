@@ -335,10 +335,38 @@ test("under an observability trigger, steps that need a thread or an issue say s
   const env = load({});
   const draft = env.context.blank("observability");
   draft.graph = env.context.PinnedGraph.startingGraph(draft);
-  for (const type of ["reply", "page", "file-issue", "take-issue", "move-column", "stage-picked"]) {
+  for (const type of ["reply", "page", "take-issue", "move-column", "stage-picked"]) {
     const issues = env.context.graphNodeIssues({ id: "n", type }, draft);
     assert.ok(issues.includes("This step needs a Slack thread or a Linear issue, which an observability trigger does not give it."), `${type}: ${issues}`);
   }
+  assert.deepEqual(plain(env.context.graphNodeIssues({ id: "n", type: "file-issue" }, draft)), ["Name the Linear team.", "Name the issue title."], "a file-issue step files for the PostHog error");
+});
+
+test("the file-issue panel picks a priority that round-trips, and says it files for a PostHog error too", () => {
+  const env = load({ linear: LINEAR });
+  const trigger = { id: "t", name: "Trigger", position: [0, 0], type: "trigger", watch: POSTHOG_WATCH };
+  const file = { id: "f1", name: "File issue", position: [230, 0], type: "file-issue", team: "Bloom", label: "TRIAGE", assignee: "", title: "{{vars.issue_title}}", description: "" };
+  const draft = { ...env.context.blank("observability"), graph: { nodes: [trigger, file], edges: [{ from: "t", port: "out", to: "f1" }] } };
+  Object.assign(env.state().view, { name: "edit", draft, open: file.id, graphPick: null });
+  const priority = () => env.context.graphNodePanel(env.state().view.draft).match(/<select data-bind="graph\.nodes\.1\.priority">(.*?)<\/select>/)[1];
+
+  assert.equal(
+    priority(),
+    '<option value="none" selected>No priority</option><option value="urgent">Urgent</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option>',
+    "an unset priority shows as none",
+  );
+  assert.equal("priority" in env.state().view.draft.graph.nodes[1], false, "and stays unset until picked");
+  env.fire("input", { dataset: { bind: "graph.nodes.1.priority" }, value: "urgent" });
+  assert.equal(env.state().view.draft.graph.nodes[1].priority, "urgent");
+  assert.match(priority(), /<option value="urgent" selected>Urgent<\/option>/);
+  env.fire("input", { dataset: { bind: "graph.nodes.1.priority" }, value: "high" });
+  assert.equal(env.state().view.draft.graph.nodes[1].priority, "high");
+  assert.match(priority(), /<option value="high" selected>High<\/option>/);
+  assert.doesNotMatch(priority(), /urgent" selected/);
+
+  const panel = env.context.graphNodePanel(env.state().view.draft);
+  assert.match(panel, /Files a Linear issue for the run's Slack thread or PostHog error\. An issue the thread or error already filed is answered, never filed twice\. Later steps read its link as \{\{issue\.url\}\}\./);
+  assert.deepEqual(plain(env.context.graphNodeIssues(file, env.state().view.draft)), []);
 });
 
 const POSTHOG_WATCH = { kind: "observability", source: { kind: "posthog", project: "" } };
@@ -1152,10 +1180,12 @@ test("under a github-issue trigger, steps that need a thread or a Linear issue s
   const env = load({});
   const draft = env.context.blank("github-issue");
   draft.graph = env.context.PinnedGraph.startingGraph(draft);
-  for (const type of ["reply", "page", "file-issue", "take-issue", "move-column", "stage-picked"]) {
+  for (const type of ["reply", "page", "take-issue", "move-column", "stage-picked"]) {
     const issues = env.context.graphNodeIssues({ id: "n", type }, draft);
     assert.ok(issues.includes("This step needs a Slack thread or a Linear issue, which a GitHub issue trigger does not give it."), `${type}: ${issues}`);
   }
+  const fileIssues = env.context.graphNodeIssues({ id: "n", type: "file-issue" }, draft);
+  assert.ok(fileIssues.includes("This step needs a Slack thread or a PostHog error, which a GitHub issue trigger does not give it."), `file-issue: ${fileIssues}`);
 });
 
 test("Settings search finds Workflows by github, issue, pr, checks, review and merge", () => {
@@ -1255,10 +1285,12 @@ test("under a github-pr trigger, steps that need a thread or a Linear issue say 
   const env = load({});
   const draft = env.context.blank("github-pr");
   draft.graph = env.context.PinnedGraph.startingGraph(draft);
-  for (const type of ["reply", "page", "file-issue", "take-issue", "move-column", "stage-picked"]) {
+  for (const type of ["reply", "page", "take-issue", "move-column", "stage-picked"]) {
     const issues = env.context.graphNodeIssues({ id: "n", type }, draft);
     assert.ok(issues.includes("This step needs a Slack thread or a Linear issue, which a GitHub pull request trigger does not give it."), `${type}: ${issues}`);
   }
+  const fileIssues = env.context.graphNodeIssues({ id: "n", type: "file-issue" }, draft);
+  assert.ok(fileIssues.includes("This step needs a Slack thread or a PostHog error, which a GitHub pull request trigger does not give it."), `file-issue: ${fileIssues}`);
 });
 
 test("a GitHub issue trigger beside a Linear one warns about an empty label and keeps the Linear session fields", async () => {
