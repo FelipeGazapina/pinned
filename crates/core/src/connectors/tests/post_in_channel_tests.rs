@@ -514,3 +514,60 @@ fn a_save_asks_slack_only_for_a_workflow_that_is_on_and_posts_with_its_own_bot()
     assert_eq!(slack.heard.lock().unwrap().calls, 0);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+const HELD: &str = "Slack bot @pinned is used by: Resolve. Move or delete those workflows first.";
+const NEVER: &str = "\"Tell the team\" would never post: Run now and a schedule open only this workflow's first session. Start it from Slack, Linear, GitHub or PostHog";
+
+fn connect_posthog(connectors: &Connectors) {
+    connectors.storage.write_key(&posthog_key("12345"), "phx_test").unwrap();
+    connectors.store.lock().unwrap().posthog_projects = vec![posthog::Account {
+        host: posthog::US.into(),
+        project: "12345".into(),
+        project_name: "Web app".into(),
+        key_hint: "…1234".into(),
+    }];
+}
+
+#[test]
+fn a_workflow_that_posts_holds_its_bot_while_it_is_there_and_a_called_one_holds_none() {
+    let off = |slack_bot: &str| Connector { slack_bot: slack_bot.into(), enabled: false, ..on_error(vec![post("engg-chat", "hi")]) };
+    for (bot, removed) in [("", ""), ("UB", "UB")] {
+        let (connectors, dir) = two_bots(&format!("post-holds-{bot}"), vec![off(bot)]);
+        assert_eq!(connectors.disconnect_slack(removed).err().as_deref(), Some(HELD), "removing {removed:?} while {bot:?} posts through it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    let called_posts = Connector { graph: Some(chain(Watch::Called, vec![post("engg-chat", "hi")])), ..called() };
+    let (connectors, dir) = two_bots("post-holds-called", vec![called_posts]);
+    assert!(connectors.disconnect_slack("").is_ok(), "a called workflow holds no bot");
+    let _ = std::fs::remove_dir_all(dir);
+
+    let (connectors, dir) = two_bots("post-holds-gone", vec![off("UB")]);
+    assert_eq!(connectors.disconnect_slack("UB").err().as_deref(), Some(HELD));
+    connectors.delete_connector("c1").unwrap();
+    assert!(connectors.disconnect_slack("UB").is_ok(), "the bot is free once the workflow is gone");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_post_that_only_run_now_or_a_schedule_starts_is_refused_on_and_saves_off() {
+    let (connectors, dir) = two_bots("post-by-hand", vec![]);
+    let off = |c: &Connector| Connector { enabled: false, ..c.clone() };
+    let cron = || schedule::Schedule::Cron { expr: "0 9 * * *".into() };
+    let by_hand = [
+        Connector { trigger: Trigger::Manual, graph: Some(chain(Watch::Manual, vec![post("engg-chat", "hi")])), ..linear_connector() },
+        Connector {
+            trigger: Trigger::Schedule { schedule: cron(), tz: "UTC".into() },
+            graph: Some(chain(Watch::Schedule { schedule: cron(), tz: "UTC".into() }, vec![post("engg-chat", "hi")])),
+            ..linear_connector()
+        },
+    ];
+    for workflow in &by_hand {
+        assert_eq!(connectors.save_connector(workflow.clone()).err().as_deref(), Some(NEVER));
+        assert!(connectors.save_connector(off(workflow)).is_ok(), "a draft saves");
+    }
+    assert!(connectors.save_connector(on_label(vec![post("engg-chat", "hi")])).is_ok(), "a Linear label starts it");
+    connect_posthog(&connectors);
+    assert!(connectors.save_connector(on_error(vec![post("engg-chat", "hi")])).is_ok(), "a PostHog error starts it");
+    let _ = std::fs::remove_dir_all(dir);
+}

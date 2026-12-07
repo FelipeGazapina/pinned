@@ -1648,12 +1648,18 @@ impl Store {
         true
     }
 
-    /// The workflows, paused ones too, that watch Slack with the bot `id` today. A called workflow
+    /// The workflows, paused ones too, that hold the bot `id` today: those that watch Slack with it,
+    /// and those with a step that posts in a channel and are not only called. A called workflow
     /// answers with the bot of each thread it is handed, so it holds no bot.
     fn workflows_on_bot(&self, id: &str) -> Vec<String> {
         self.connectors
             .iter()
-            .filter(|c| c.effective_triggers().iter().any(|(_, _, w)| matches!(w, Watch::SlackMention { .. } | Watch::SlackMessage { .. })))
+            .filter(|c| {
+                let triggers = c.effective_triggers();
+                let watches_slack = triggers.iter().any(|(_, _, w)| matches!(w, Watch::SlackMention { .. } | Watch::SlackMessage { .. }));
+                let posts = channel_posts(&run_graph(c)).next().is_some() && triggers.iter().any(|(_, _, w)| !matches!(w, Watch::Called));
+                watches_slack || posts
+            })
             .filter(|c| self.workflow_bot(c).ok().flatten().is_some_and(|b| b.id == id))
             .map(|c| c.name.clone())
             .collect()
@@ -3168,6 +3174,7 @@ fn channel_name(name: &str) -> &str {
 }
 
 const NO_POST_CHANNEL: &str = "needs a Slack channel to post in";
+const NEVER_POSTS: &str = "would never post: Run now and a schedule open only this workflow's first session. Start it from Slack, Linear, GitHub or PostHog";
 
 /// The name, channel and text of each step of `graph` that posts in a channel.
 fn channel_posts(graph: &Graph) -> impl Iterator<Item = (&str, &str, &str)> {
@@ -9997,8 +10004,8 @@ impl Connectors {
 
     /// Removes the Slack bot `bot` and its token, or the default bot when `bot` is empty, which is
     /// what an app from before several bots means. The next bot becomes the default.
-    /// Refused while a workflow, paused ones too, watches Slack with the bot: by naming it, or by
-    /// naming none while it is the default.
+    /// Refused while a workflow, paused ones too, holds the bot: it watches Slack with it or posts
+    /// through it, by naming it, or by naming none while it is the default.
     pub fn disconnect_slack(&self, bot: &str) -> Result<(), String> {
         self.ensure_store_readable()?;
         let mut store = self.store.lock().unwrap();
@@ -10752,9 +10759,14 @@ impl Connectors {
         Ok(())
     }
 
-    /// Refuses a workflow that is on while a step of it that posts in a channel could only fail.
+    /// Refuses a workflow that is on while a step of it that posts in a channel could only fail:
+    /// no trigger starts it but Run now or a schedule, which open only the first session.
     fn check_channel_posts(&self, store: &Store, connector: &Connector) -> Result<(), String> {
+        let by_hand = connector.effective_triggers().iter().all(|(_, _, watch)| matches!(watch, Watch::Manual | Watch::Schedule { .. }));
         for (step, channel, text) in channel_posts(&run_graph(connector)) {
+            if by_hand {
+                return Err(format!("{step:?} {NEVER_POSTS}"));
+            }
             if channel_name(channel).is_empty() {
                 return Err(format!("{step:?} {NO_POST_CHANNEL}"));
             }
