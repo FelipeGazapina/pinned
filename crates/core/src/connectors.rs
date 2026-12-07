@@ -1648,12 +1648,19 @@ impl Store {
         true
     }
 
-    /// The workflows, paused ones too, that watch Slack with the bot `id` today. A called workflow
-    /// answers with the bot of each thread it is handed, so it holds no bot.
+    /// The workflows, paused ones too, that hold the bot `id` today: those that watch Slack with it,
+    /// and those that post in a channel with it unless only a call starts them. A called workflow
+    /// answers with the bot of each thread it is handed, or posts with the bot of the one that calls
+    /// it, so it holds no bot.
     fn workflows_on_bot(&self, id: &str) -> Vec<String> {
         self.connectors
             .iter()
-            .filter(|c| c.effective_triggers().iter().any(|(_, _, w)| matches!(w, Watch::SlackMention { .. } | Watch::SlackMessage { .. })))
+            .filter(|c| {
+                let triggers = c.effective_triggers();
+                let watches_slack = triggers.iter().any(|(_, _, w)| matches!(w, Watch::SlackMention { .. } | Watch::SlackMessage { .. }));
+                let posts = triggers.iter().any(|(_, _, w)| !matches!(w, Watch::Called)) && channel_posts(&run_graph(c)).next().is_some();
+                watches_slack || posts
+            })
             .filter(|c| self.workflow_bot(c).ok().flatten().is_some_and(|b| b.id == id))
             .map(|c| c.name.clone())
             .collect()
@@ -3168,6 +3175,7 @@ fn channel_name(name: &str) -> &str {
 }
 
 const NO_POST_CHANNEL: &str = "needs a Slack channel to post in";
+const NEVER_POSTS: &str = "would never post: Run now and a schedule open only this workflow's first session. Start it from Slack, Linear, GitHub or PostHog";
 
 /// The name, channel and text of each step of `graph` that posts in a channel.
 fn channel_posts(graph: &Graph) -> impl Iterator<Item = (&str, &str, &str)> {
@@ -10754,7 +10762,11 @@ impl Connectors {
 
     /// Refuses a workflow that is on while a step of it that posts in a channel could only fail.
     fn check_channel_posts(&self, store: &Store, connector: &Connector) -> Result<(), String> {
+        let never_started = connector.effective_triggers().iter().all(|(_, _, w)| matches!(w, Watch::Manual | Watch::Schedule { .. }));
         for (step, channel, text) in channel_posts(&run_graph(connector)) {
+            if never_started {
+                return Err(format!("{step:?} {NEVER_POSTS}"));
+            }
             if channel_name(channel).is_empty() {
                 return Err(format!("{step:?} {NO_POST_CHANNEL}"));
             }

@@ -514,3 +514,57 @@ fn a_save_asks_slack_only_for_a_workflow_that_is_on_and_posts_with_its_own_bot()
     assert_eq!(slack.heard.lock().unwrap().calls, 0);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_workflow_that_posts_holds_its_bot_even_when_off_until_it_is_gone() {
+    let named = |name: &str, bot: &str, enabled: bool| Connector { name: name.into(), slack_bot: bot.into(), enabled, ..on_error(vec![post("engg-chat", "hi")]) };
+    let (connectors, dir) = two_bots("post-holds-bot", vec![named("Default", "", true), named("Named", "UB", false)]);
+    assert_eq!(connectors.disconnect_slack("").err().as_deref(), Some("Slack bot @pinned is used by: Default. Move or delete those workflows first."));
+    assert_eq!(connectors.disconnect_slack("UB").err().as_deref(), Some("Slack bot @pinned is used by: Named. Move or delete those workflows first."));
+    connectors.store.lock().unwrap().connectors.clear();
+    assert!(connectors.disconnect_slack("UB").is_ok());
+    assert!(connectors.disconnect_slack("").is_ok());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_called_workflow_that_posts_holds_no_bot() {
+    let target = Connector { slack_bot: "UB".into(), graph: Some(chain(Watch::Called, vec![post("engg-chat", "hi")])), ..called() };
+    let (connectors, dir) = two_bots("post-called-no-bot", vec![target]);
+    assert!(connectors.disconnect_slack("UB").is_ok());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_workflow_that_posts_is_refused_on_when_only_run_now_or_a_schedule_starts_it() {
+    let never = "\"Tell the team\" would never post: Run now and a schedule open only this workflow's first session. Start it from Slack, Linear, GitHub or PostHog";
+    let cron = schedule::Schedule::Cron { expr: "0 9 * * *".into() };
+    // The check comes before the channel and the text: this step has neither.
+    let by_hand = Connector { trigger: Trigger::Manual, graph: Some(chain(Watch::Manual, vec![post(" # ", " ")])), ..linear_connector() };
+    let every_day = Connector {
+        trigger: Trigger::Schedule { schedule: cron.clone(), tz: "UTC".into() },
+        graph: Some(chain(Watch::Schedule { schedule: cron, tz: "UTC".into() }, vec![post("engg-chat", "hi")])),
+        ..linear_connector()
+    };
+    let (connectors, dir) = two_bots("post-never", vec![]);
+    for workflow in [by_hand, every_day] {
+        assert_eq!(connectors.save_connector(workflow.clone()).err().as_deref(), Some(never));
+        assert!(connectors.save_connector(Connector { enabled: false, ..workflow }).is_ok(), "a draft saves");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_linear_or_posthog_workflow_that_posts_is_turned_on() {
+    let (connectors, dir) = two_bots("post-started", vec![]);
+    assert!(connectors.save_connector(on_label(vec![post("engg-chat", "hi")])).is_ok());
+    connectors.store.lock().unwrap().posthog = Some(posthog::Account {
+        host: posthog::US.into(),
+        project: "12345".into(),
+        project_name: "Web app".into(),
+        key_hint: String::new(),
+    });
+    connectors.storage.write_key(POSTHOG_KEY, "phx_test_key").unwrap();
+    assert!(connectors.save_connector(on_error(vec![post("engg-chat", "hi")])).is_ok());
+    let _ = std::fs::remove_dir_all(dir);
+}

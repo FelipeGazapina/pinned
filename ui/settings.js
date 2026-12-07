@@ -915,10 +915,13 @@ function loadSlackChannels(bot) {
   }, console.warn);
 }
 
-const watchesSlack = (c) => [c.trigger?.kind, ...(c.graph?.nodes ?? []).map((n) => n.watch?.kind)].some((k) => k === "slack-mention" || k === "slack-message");
+/** Whether a workflow holds a Slack bot: it watches Slack, or posts in a channel unless only a call starts it. */
+const holdsSlackBot = (c) =>
+  [c.trigger?.kind, ...(c.graph?.nodes ?? []).map((n) => n.watch?.kind)].some((k) => k === "slack-mention" || k === "slack-message") ||
+  ((c.graph?.nodes ?? []).some((n) => nodeTypeOf(n) === "post-in-channel") && connectorWatches(c).some((w) => w?.kind !== "called"));
 /** The workflows that run through a bot; one with no bot of its own runs through the default. */
 const slackBotUsers = (bot, isDefault) =>
-  (settings.connectors ?? []).filter((c) => (c.slackBot ? c.slackBot === bot.id : isDefault && watchesSlack(c))).map((c) => c.name);
+  (settings.connectors ?? []).filter((c) => (c.slackBot ? c.slackBot === bot.id : isDefault && holdsSlackBot(c))).map((c) => c.name);
 
 /** What the card says about the last connect, and why the last remove was refused, until the next one. */
 let slackNote = "";
@@ -1885,6 +1888,7 @@ function graphNodeUi(node, c) {
   if (type === "session") return { ...agent, title: "Run a session", about: "Opens the run's session with this setup. Later session steps type into it." };
   if (type === "page") return { tone: "slack", icon: "@", app: "Slack", title: "Page a group", about: "Pings a Slack user group in the run's thread." };
   if (type === "reply") return { tone: "slack", icon: "↩", app: "Slack", title: "Reply in thread", about: "Posts text in the run's Slack thread, hub-side." };
+  if (type === "post-in-channel") return { tone: "slack", icon: "#", app: "Slack", title: "Post in a channel", about: "Posts a new message in a Slack channel, whatever started the run." };
   if (type === "file-issue") return { tone: "linear", icon: "⚑", app: "Linear", title: "File an issue", about: "Files a Linear issue for the run's Slack thread, linking back to it." };
   if (type === "take-issue") return { tone: "linear", icon: "✓", app: "Linear", title: "Work an issue", about: "Works the thread on an existing Linear issue." };
   if (type === "move-column") return { tone: "linear", icon: "⇥", app: "Linear", title: "Move issue", about: "Moves the run's Linear issue to the named column." };
@@ -1933,6 +1937,12 @@ function graphNodeSummary(node, c) {
   if (type === "reply") {
     const text = (node.text ?? "").trim();
     return text ? `Post "${text.length > 40 ? `${text.slice(0, 40)}…"` : `${text}"`} in thread` : "Write the reply";
+  }
+  if (type === "post-in-channel") {
+    const channel = (node.channel ?? "").trim().replace(/^#+/, "").trim();
+    if (!channel) return "Name a channel";
+    if (!(node.text ?? "").trim()) return "Write the message";
+    return `Post in ${/^[CG][A-Z0-9]{8,}$/.test(channel) ? "" : "#"}${channel}`;
   }
   if (type === "file-issue") {
     const title = (node.title ?? "").trim();
@@ -2031,7 +2041,16 @@ function graphNodeIssues(node, c) {
   if (type === "session") return sessionNodeIssues(node, c);
   if (type === "page") return [noSubject(c, node) || (!slackRun(c, node) && "A page step needs a Slack thread on every path into it."), !node.group?.trim() && "Name the Slack user group to page."].filter(Boolean);
   if (type === "reply") return [noSubject(c, node) || (!slackRun(c, node) && "A reply step needs a Slack thread on every path into it."), !(node.text ?? "").trim() && "Write the reply text."].filter(Boolean);
-  if (type === "file-issue") return [noSubject(c, node) || (!slackRun(c, node) && "A file-issue step needs a Slack thread on every path into it."), !(node.team ?? "").trim() && "Name the Linear team.", !(node.title ?? "").trim() && "Name the issue title."].filter(Boolean);
+  if (type === "post-in-channel") {
+    const byHand = connectorWatches(c).every((w) => w?.kind === "manual" || w?.kind === "schedule");
+    return [
+      !hasSlack() && "Connect Slack under Connectors.",
+      /^[\s#]*$/.test(node.channel ?? "") && "Name the channel to post in.",
+      !(node.text ?? "").trim() && "Write the message.",
+      byHand && "Run now and a schedule open only the first session, so this step would never post. Start the workflow from Slack, Linear, GitHub or PostHog.",
+    ].filter(Boolean);
+  }
+  if (type === "file-issue") return [noSubject(c, node) || (!slackRun(c, node) && "A file-issue step needs a Slack thread on every path into it."),!(node.team ?? "").trim() && "Name the Linear team.", !(node.title ?? "").trim() && "Name the issue title."].filter(Boolean);
   if (type === "take-issue") return [noSubject(c, node) || (!slackRun(c, node) && "A take-issue step needs a Slack thread on every path into it.")].filter(Boolean);
   if (type === "move-column") return [noSubject(c, node), !(node.column ?? "").trim() && "Name the column."].filter(Boolean);
   if (type === "stage-picked") return [noSubject(c, node)].filter(Boolean);
@@ -2447,6 +2466,13 @@ function graphNodePanel(c) {
     body = `<label>Text<textarea data-bind="graph.nodes.${i}.text" rows="4" placeholder="What the workflow posts in the thread">${esc(node.text ?? "")}</textarea></label>
       ${hint}
       <p class="hint">Posts in the run's Slack thread, hub-side. If the session posts the same text, the second post is skipped, whichever runs first.</p>`;
+  } else if (type === "post-in-channel") {
+    const i = graphNodeIndex(node.id);
+    body = `${slackBotSelect(c)}
+      <label>Channel ${input(`graph.nodes.${i}.channel`, node.channel ?? "", 'list="slack-channels" placeholder="engg-chat" spellcheck="false"')}</label>
+      <label>Message<textarea data-bind="graph.nodes.${i}.text" rows="4" placeholder="What the workflow posts in the channel">${esc(node.text ?? "")}</textarea></label>
+      <p class="hint">Fill values from the run with {{trigger.title}}, {{trigger.url}}, {{trigger.text}}, {{answers.&lt;question&gt;}}, {{issue.url}} and {{vars.&lt;name&gt;}}. A session sets a variable with pinned run set name "value", and {{vars.name}} then holds it. The step posts nothing when a value is missing or empty, and the run says why.</p>
+      <p class="hint">The bot must be in the channel: invite it with /invite @your-bot. Values never mention anyone: only what you type in this step can.</p>`;
   } else if (type === "file-issue") {
     const i = graphNodeIndex(node.id);
     const b = (field) => `graph.nodes.${i}.${field}`;
