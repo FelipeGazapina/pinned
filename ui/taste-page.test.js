@@ -1031,6 +1031,15 @@ test("moving Manage only while a Captain it reaches runs says the change waits f
   assert.ok(section.indexOf('data-field="manage_only"') < section.indexOf(MANAGE_ONLY_WAITS), `under the switch: ${section}`);
   await p.click(/data-act="discard"/);
   assert.ok(!paceSection(p.html()).includes(MANAGE_ONLY_WAITS), "a discard takes it back");
+  await p.click(/data-field="manage_only"/);
+  await p.click(/data-field="manage_only"/);
+  assert.ok(!paceSection(p.html()).includes(MANAGE_ONLY_WAITS), "switching it back to the saved one takes it back");
+
+  const own = page({ answer: () => managing({ projects: { [SITE]: { manage_only: true } } }), projects, tabs: [captain("mm", "/p/site")] });
+  await own.show();
+  await own.click(/data-field="manage_only"/);
+  assert.match(paceSection(own.html()), /aria-checked="true" aria-label="Manage only"/, "the base rule moved");
+  assert.ok(!paceSection(own.html()).includes(MANAGE_ONLY_WAITS), "the only running Captain keeps its project's own Manage only");
 
   for (const [tabs, why] of [
     [[], "no Captain runs"],

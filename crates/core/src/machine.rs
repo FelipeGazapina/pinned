@@ -1327,6 +1327,10 @@ pub struct Machine {
     tastes_followed: Mutex<Option<Instant>>,
     /// That read still waits on the hub, so the pass starts no other.
     tastes_following: Arc<AtomicBool>,
+    /// How many times this machine changed the account's tastes. Held while a change or a read is
+    /// kept in `taste.json` and told, so a read that began before a change, which the hub may have
+    /// answered with the rule from before it, is neither kept nor told.
+    tastes_changes: Arc<Mutex<u64>>,
     /// A thread is asking after the tasks this machine delegated elsewhere.
     checking_remotes: Arc<AtomicBool>,
     sending_records: AtomicBool,
@@ -1577,6 +1581,7 @@ impl Machine {
             delegate_pass_armed: AtomicBool::new(false),
             tastes_followed: Mutex::new(None),
             tastes_following: Arc::default(),
+            tastes_changes: Arc::default(),
             checking_remotes: Arc::default(),
             sending_records: AtomicBool::new(false),
             team_box: AtomicBool::new(crate::team_call::in_team_box()),
@@ -3848,13 +3853,21 @@ impl Machine {
     /// the answer in `taste.json`, or else to `taste.json` itself. An open Way of working page hears of it.
     fn change_tastes(&self, call: HubCall, change: impl FnOnce(&mut Tastes) -> Result<(), String>) -> Result<Tastes, String> {
         let dir = self.orchestration_dir.as_deref();
-        let tastes = match self.hub.lock().unwrap().clone() {
+        let hub = self.hub.lock().unwrap().clone();
+        let answered = match hub {
             Some(hub) => {
                 let answer = hub(call).map_err(|e| match Self::why_no_hub(&e) {
                     Some(why) => format!("{why}, and it keeps the account's way of working, so it can't change until the hub answers"),
                     None => e,
                 })?;
-                let tastes: Tastes = serde_json::from_value(answer).map_err(|e| format!("the hub's answer did not read: {e}"))?;
+                Some(serde_json::from_value::<Tastes>(answer).map_err(|e| format!("the hub's answer did not read: {e}"))?)
+            }
+            None => None,
+        };
+        let mut changes = self.tastes_changes.lock().unwrap();
+        *changes += 1;
+        let tastes = match answered {
+            Some(tastes) => {
                 if let Err(e) = taste::save(&tastes, dir) {
                     eprintln!("pinned: could not keep the account's taste: {e}");
                 }
@@ -3862,8 +3875,9 @@ impl Machine {
             }
             None => taste::change(dir, change)?,
         };
-        self.emit(Event::TastesChanged);
         self.tell_taste_change(&tastes);
+        drop(changes);
+        self.emit(Event::TastesChanged);
         Ok(tastes)
     }
 
@@ -3958,8 +3972,11 @@ impl Machine {
         let (me, following) = (self.me.clone(), Following(self.tastes_following.clone()));
         std::thread::spawn(move || {
             if let Some(machine) = me.upgrade() {
-                let tastes = machine.tastes_holding(following);
-                machine.tell_taste_change(&tastes);
+                let (tastes, read_at) = machine.tastes_holding(following);
+                let changes = machine.tastes_changes.lock().unwrap();
+                if *changes == read_at {
+                    machine.tell_taste_change(&tastes);
+                }
             }
         });
     }
@@ -6183,32 +6200,38 @@ impl Machine {
     /// when the hub can't answer, or else this machine's own. Waits at most `TASTE_WAIT` for the
     /// hub; an answer that comes later still lands in `taste.json` for the next start.
     fn tastes(&self) -> Tastes {
-        self.tastes_holding(())
+        self.tastes_holding(()).0
     }
 
-    /// `tastes`, keeping `held` until the hub answers, which may be after the wait gave up on it.
-    fn tastes_holding(&self, held: impl Send + 'static) -> Tastes {
+    /// `tastes`, keeping `held` until the hub answers, which may be after the wait gave up on it,
+    /// and the count of `tastes_changes` the read began at. An answer that comes after a change
+    /// of this machine's is not kept: the hub may have read its rule from before the change.
+    fn tastes_holding(&self, held: impl Send + 'static) -> (Tastes, u64) {
         let dir = self.orchestration_dir.clone();
+        let read_at = *self.tastes_changes.lock().unwrap();
         let hub = self.hub.lock().unwrap().clone();
         if let Some(hub) = hub {
-            let (shared, kept) = (self.tastes_shared.clone(), dir.clone());
+            let (shared, kept, changes) = (self.tastes_shared.clone(), dir.clone(), self.tastes_changes.clone());
             let (answer, answered) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let _held = held;
                 share_tastes(&*hub, &shared, kept.as_deref());
                 let read = hub(HubCall::GetTastes).and_then(|value| serde_json::from_value::<Tastes>(value).map_err(|e| e.to_string()));
                 if let Ok(tastes) = &read {
-                    if let Err(e) = taste::save(tastes, kept.as_deref()) {
-                        eprintln!("pinned: could not keep the account's taste: {e}");
+                    let changes = changes.lock().unwrap();
+                    if *changes == read_at {
+                        if let Err(e) = taste::save(tastes, kept.as_deref()) {
+                            eprintln!("pinned: could not keep the account's taste: {e}");
+                        }
                     }
                 }
                 let _ = answer.send(read);
             });
             if let Ok(Ok(tastes)) = answered.recv_timeout(TASTE_WAIT) {
-                return tastes;
+                return (tastes, read_at);
             }
         }
-        taste::load(dir.as_deref()).unwrap_or_default()
+        (taste::load(dir.as_deref()).unwrap_or_default(), read_at)
     }
 
     /// The link to the hub is up, maybe for another account than before: offers this machine's
@@ -9303,8 +9326,6 @@ fn names_account(model: &taste::ModelRef, account: &Account) -> bool {
     go || wanted == account.id.to_ascii_lowercase() || wanted == account.name.to_ascii_lowercase() || (wanted == driver && account.auth != Auth::OpenCodeGo)
 }
 
-/// The taste a Capitão in `folder` follows: its project's, or the base rule when the folder has
-/// no origin to name the project by.
 /// The variable that turns Claude Code's own auto-memory off: its `MEMORY.md` index and the
 /// section of its system prompt that carries it. pinned never sets it to anything but 1.
 const AUTO_MEMORY_OFF: (&str, &str) = ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
@@ -9350,6 +9371,8 @@ fn seat_taste(tastes: &Tastes, env: &[(String, String)], cwd: &Path) -> Option<S
     Some(text.join("\n\n"))
 }
 
+/// The taste a Capitão in `folder` follows: its project's, or the base rule when the folder has
+/// no origin to name the project by.
 fn captain_scope(folder: &Path) -> TasteScope {
     git_remote(folder).and_then(|remote| repo_key(&remote)).map_or(TasteScope::Captains, |repo| TasteScope::Project { repo })
 }
@@ -17421,6 +17444,63 @@ Review each worker's diff before you accept its work.";
         assert_eq!(heard(&captain).as_deref(), Some("[pinned] Manage only changed; it applies the next time this Captain starts."));
         follow_tastes_again(&m, &reads, 3);
         assert_eq!([&captain, &global_tab].map(|tab| heard(tab)), [None, None], "told once, and the global orchestrator has no Manage only");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_taste_read_the_hub_answers_with_the_rule_from_before_a_change_is_neither_told_nor_kept() {
+        let dir = temp("taste-read-raced");
+        let api = dir.join("api");
+        std::fs::create_dir_all(&api).unwrap();
+        git(&api, &["init", "-q"]);
+        git(&api, &["remote", "add", "origin", "git@github.com:acme/api.git"]);
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let answer = Arc::new(Mutex::new(json!({ "captains": { "parallel": 3 } })));
+        // The next read takes the hub's answer when it is asked, and returns it once the test lets go.
+        let held = Arc::new(Mutex::new(None::<std::sync::mpsc::Receiver<()>>));
+        let (counted, current, holding) = (reads.clone(), answer.clone(), held.clone());
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::GetTastes => {
+                let read = current.lock().unwrap().clone();
+                counted.fetch_add(1, Ordering::SeqCst);
+                let release = holding.lock().unwrap().take();
+                if let Some(release) = release {
+                    let _ = release.recv_timeout(Duration::from_secs(20));
+                }
+                Ok(read)
+            }
+            HubCall::SetTaste { .. } => {
+                *current.lock().unwrap() = json!({ "captains": { "parallel": 10 } });
+                Ok(current.lock().unwrap().clone())
+            }
+            _ => Err("not this test's".into()),
+        }));
+        let captain = m.call(Call::OpenOrchestrator { path: api.display().to_string() }).unwrap().as_str().unwrap().to_owned();
+        m.start_claude(&captain, 80, 24).unwrap();
+        assert!(started(&claude, &captain).last().unwrap().contains("Run up to 3 workers at once."));
+        wait_for("the start read to settle", || !m.tastes_following.load(Ordering::SeqCst));
+
+        let (release, released) = std::sync::mpsc::channel();
+        *held.lock().unwrap() = Some(released);
+        let before = reads.load(Ordering::SeqCst);
+        std::thread::sleep(TASTE_FOLLOW);
+        wait_for("a follow read to wait on the hub", || {
+            m.follow_tastes(Instant::now());
+            reads.load(Ordering::SeqCst) > before
+        });
+        let patch = TastePatch { parallel: Some(10), ..TastePatch::default() };
+        m.change_tastes(HubCall::SetTaste { scope: TasteScope::Captains, patch: patch.clone() }, |tastes| tastes.set(&TasteScope::Captains, patch)).unwrap();
+        release.send(()).unwrap();
+        wait_for("the held read to return", || !m.tastes_following.load(Ordering::SeqCst));
+        assert_eq!(taste::load(Some(&dir.join("config"))).unwrap().resolve(&TasteScope::Captains).parallel, 10, "taste.json keeps the change");
+
+        follow_tastes_again(&m, &reads, 1);
+        let told = m.delegates.claim_news(&captain).map(|(text, _, _)| text).unwrap_or_default();
+        let rules: Vec<&str> = told.split("This replaces the one in your system prompt:\n\n").skip(1).filter_map(|rest| rest.lines().next()).collect();
+        assert_eq!(rules, ["Run up to 10 workers at once."], "{told}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -6,9 +6,8 @@
  * every online machine's project list, each project with its `machine`, null until it arrives.
  * `skills` holds the skills those machines list, by name. `flash` holds the brief lines the last
  * edit changed, drawn highlighted by the next render only. `note` is the note being typed, `area`
- * the escalation area being typed, and `adding` whether the add-skill form is open. `manageOnly`
- * holds the scopes, "captains" or a repo, whose Manage only switch the user moved. */
-const tasteUi = { saved: null, draft: null, scope: { kind: "captains" }, projects: null, skills: new Map(), error: null, saving: false, toast: false, flash: new Set(), note: "", area: "", adding: false, chatting: false, manageOnly: new Set() };
+ * the escalation area being typed, and `adding` whether the add-skill form is open. */
+const tasteUi = { saved: null, draft: null, scope: { kind: "captains" }, projects: null, skills: new Map(), error: null, saving: false, toast: false, flash: new Set(), note: "", area: "", adding: false, chatting: false };
 let tasteToastTimer = 0;
 
 const TASTE_TIER_ABOUT = { low: "Haiku and flash models", mid: "Sonnet, GLM and the like", high: "Opus and pro models" };
@@ -92,7 +91,6 @@ async function tasteSave() {
   tasteUi.saving = false;
   if (!tasteUi.error) {
     if (tasteUi.draft === sent) tasteUi.draft = tasteUi.saved;
-    tasteUi.manageOnly.clear();
     tasteUi.toast = true;
     clearTimeout(tasteToastTimer);
     tasteToastTimer = setTimeout(() => {
@@ -315,8 +313,6 @@ function tastePlacementHtml() {
       <p class="taste-quiet">A machine with under 10 GB of disk free takes no heavy worker.</p></div>`);
 }
 
-const tasteScopeKey = (scope) => (scope.kind === "project" ? scope.repo : "captains");
-
 /** Whether a running Captain takes its Manage only from `scope`: its tools were fixed at its start. */
 function tasteCaptainRuns(scope) {
   const repoOf = (tab) => tasteUi.projects?.find((p) => p.machine === tab.machine && p.path === tab.view.cwd)?.repo;
@@ -324,8 +320,11 @@ function tasteCaptainRuns(scope) {
   return tabs.some((tab) => tab.view.role === "orchestrator" && tab.view.alive && follows(repoOf(tab)));
 }
 
+/** Whether the draft moves `scope`'s Manage only off the saved one. */
+const tasteManageOnlyMoved = (scope) => tasteUi.saved != null && tasteResolve(tasteUi.draft, scope).manage_only !== tasteResolve(tasteUi.saved, scope).manage_only;
+
 const tasteManageOnlyNoteHtml = () =>
-  tasteUi.manageOnly.has(tasteScopeKey(tasteUi.scope)) && tasteCaptainRuns(tasteUi.scope) ? `<p class="taste-quiet" role="status">Manage only changed; it applies the next time this Captain starts.</p>` : "";
+  tasteManageOnlyMoved(tasteUi.scope) && tasteCaptainRuns(tasteUi.scope) ? `<p class="taste-quiet" role="status">Manage only changed; it applies the next time this Captain starts.</p>` : "";
 
 /** A switch row for a yes-or-no field, with its tag on a project tab. */
 const tasteToggleHtml = (t, field, title, about) => `<div class="taste-switch-row">
@@ -455,8 +454,6 @@ function tasteRender() {
   back?.focus({ preventScroll: true });
 }
 
-const tasteMoved = (field) => field === "manage_only" && tasteUi.manageOnly.add(tasteScopeKey(tasteUi.scope));
-
 const TASTE_ACTS = {
   scope: (b) => {
     tasteUi.scope = b.dataset.kind === "project" ? { kind: "project", repo: b.dataset.repo } : { kind: b.dataset.kind };
@@ -464,8 +461,8 @@ const TASTE_ACTS = {
   },
   profile: (b) => tasteEdit(tasteApplyProfile(tasteUi.draft, tasteUi.scope, b.dataset.profile)),
   set: (b) => tasteEditField(b.dataset.field, b.dataset.value),
-  toggle: (b) => (tasteMoved(b.dataset.field), tasteEditField(b.dataset.field, !tasteShown()[b.dataset.field])),
-  reset: (b) => (tasteMoved(b.dataset.field), tasteEdit(tasteResetField(tasteUi.draft, tasteUi.scope, b.dataset.field))),
+  toggle: (b) => tasteEditField(b.dataset.field, !tasteShown()[b.dataset.field]),
+  reset: (b) => tasteEdit(tasteResetField(tasteUi.draft, tasteUi.scope, b.dataset.field)),
   step: (b) => tasteEditField(b.dataset.field, Number(b.dataset.value)),
   up: (b) => tasteMoveRung(b.dataset.rung, -1),
   down: (b) => tasteMoveRung(b.dataset.rung, 1),
@@ -487,7 +484,6 @@ const TASTE_ACTS = {
   chat: () => tasteChat(),
   discard: () => {
     tasteUi.draft = tasteUi.saved;
-    tasteUi.manageOnly.clear();
     tasteUi.error = null;
     tasteRender();
   },
