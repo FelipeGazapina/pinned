@@ -1010,6 +1010,15 @@ pub enum RelayTo {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         busy: Option<BusyPolicy>,
     },
+    /// A permission, startup trust, or open question escalation routed between machines.
+    Escalation { escalation: crate::escalation::RelayEscalation },
+    /// A Captain or Global Orchestrator decision sent back to the origin machine.
+    EscalationDecision {
+        machine: MachineId,
+        id: String,
+        tier: crate::escalation::Decider,
+        decision: crate::escalation::Decision,
+    },
 }
 
 #[cfg(test)]

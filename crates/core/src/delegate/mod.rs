@@ -822,7 +822,10 @@ mod tests {
     fn each_provider_builds_the_argv_for_its_access() {
         let guard = crate::hooks::headless_worker_settings(Path::new("/bin/pinned"));
         #[cfg(unix)]
-        assert_eq!(guard, r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"'/bin/pinned' worker-guard headless"}]}]}}"#);
+        assert_eq!(
+            guard,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"'/bin/pinned' worker-guard headless","timeout":240}]},{"matcher":"AskUserQuestion","hooks":[{"type":"command","command":"'/bin/pinned' escalate question","timeout":240}]}]}}"#
+        );
         let mut full = spec("do the thing", Access::Full);
         full.model = Some("claude-haiku-5-5");
         full.effort = Some("low");

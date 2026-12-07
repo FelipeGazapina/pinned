@@ -257,21 +257,29 @@ impl Meter {
     }
 
     fn read(&mut self, file: &Path) -> std::io::Result<bool> {
-        use std::io::{Read, Seek, SeekFrom};
+        use std::io::{BufRead, Seek, SeekFrom};
         let mut f = std::fs::File::open(file)?;
         // A rewritten file is read again from the start; `seen` keeps its messages from counting twice.
-        let offset = self.offsets.get(file).copied().filter(|offset| *offset <= f.metadata().map_or(0, |m| m.len())).unwrap_or(0);
+        let mut offset = self.offsets.get(file).copied().filter(|offset| *offset <= f.metadata().map_or(0, |m| m.len())).unwrap_or(0);
         f.seek(SeekFrom::Start(offset))?;
-        let mut bytes = vec![];
-        f.read_to_end(&mut bytes)?;
-        let whole = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        for raw in bytes[..whole].split(|b| *b == b'\n') {
+        let mut reader = BufReader::with_capacity(64 << 10, f);
+        let mut line = vec![];
+        let mut moved = false;
+        loop {
+            line.clear();
+            let n = reader.read_until(b'\n', &mut line)?;
+            if n == 0 || line.last() != Some(&b'\n') {
+                break;
+            }
+            offset += n as u64;
+            moved = true;
+            let raw = &line[..n - 1];
             let Some((id, model, tokens)) = counted_message(raw) else { continue };
             let speed = if tokens.speed.as_deref() == Some("fast") { Speed::Fast } else { Speed::Standard };
             add_line(&mut self.seen, &mut self.sums, id, (model, speed), tokens.counts());
         }
-        self.offsets.insert(file.to_owned(), offset + whole as u64);
-        Ok(whole > 0)
+        self.offsets.insert(file.to_owned(), offset);
+        Ok(moved)
     }
 
     pub fn is_empty(&self) -> bool {

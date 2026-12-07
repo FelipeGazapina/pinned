@@ -452,6 +452,23 @@ impl Questions {
         let pairs: Vec<String> = self.asked.iter().filter(|q| q.answered()).map(|q| format!("\"{}\"=\"{}\"", q.text, q.said())).collect();
         format!("Your questions have been answered: {}. You can now continue with these answers in mind.", pairs.join(", "))
     }
+
+    /// Renders these questions in Claude Code's `AskUserQuestion` `tool_input` schema.
+    pub fn to_claude_input(&self) -> Value {
+        let questions: Vec<Value> = self
+            .asked
+            .iter()
+            .map(|q| {
+                json!({
+                    "question": q.text,
+                    "header": q.header,
+                    "multiSelect": q.multi,
+                    "options": q.options.iter().map(|o| json!({ "label": o.label })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        json!({ "questions": questions })
+    }
 }
 
 #[cfg(test)]

@@ -195,12 +195,16 @@ async function fetchThread(tab) {
       t.loaded = true;
       takeAgents(t, page.agents);
       if ((page.reset || drawnOf(t) !== before) && guiOn()) {
-        if (tab === active) {
-          if (terminalOnly(tab)) renderTerminalOnly();
-          else renderThread();
-          markThreadSeen(tab);
+        if (tab === active) markThreadSeen(tab);
+        if (typeof scheduleGuiDraw === "function") {
+          scheduleGuiDraw({ sidebar: true, thread: tab === active });
+        } else {
+          if (tab === active) {
+            if (terminalOnly(tab)) renderTerminalOnly();
+            else renderThread();
+          }
+          renderSidebar();
         }
-        renderSidebar();
       }
       if (grew && t.session && !t.history && tab === active) fetchHistory(tab);
     } while (t.again);
@@ -251,7 +255,7 @@ function lightenThreads() {
 
 function onThreadEvent(machine, event) {
   const tab = tabByKey(keyOf(machine, event.tab));
-  if (tab && followed(tab) && guiOn() && !document.hidden) fetchThread(tab);
+  if (tab && followed(tab) && guiOn() && !document.hidden && document.body?.dataset?.page !== "settings") fetchThread(tab);
 }
 
 /** Reads the page before the oldest items the thread holds and puts it in front of them, since the
@@ -308,11 +312,12 @@ async function fetchWorkspace(tab) {
   t.workspace = workspace;
   if (!t.workspace) t.workspaceFor = null;
   if (!guiOn()) return;
-  renderSidebar();
-  if (tab === active) {
-    renderThread();
-    if (!t.history) fetchHistory(tab);
+  if (typeof scheduleGuiDraw === "function") scheduleGuiDraw({ sidebar: true, thread: tab === active });
+  else {
+    renderSidebar();
+    if (tab === active) renderThread();
   }
+  if (tab === active && !t.history) fetchHistory(tab);
 }
 
 async function fetchHistory(tab) {
@@ -343,6 +348,44 @@ function screenRead(tab, read) {
     screenTrips.add(tab);
     return null;
   }
+}
+
+let pendingGui = null;
+let pendingGuiRaf = 0;
+
+function clearPendingGuiDraw() {
+  if (pendingGuiRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(pendingGuiRaf);
+  pendingGuiRaf = 0;
+  pendingGui = null;
+}
+
+function scheduleGuiDraw({ sidebar = false, thread = false } = {}) {
+  if (typeof requestAnimationFrame !== "function") {
+    if (sidebar) renderSidebar({ repaintThread: !thread });
+    if (thread && active) {
+      if (terminalOnly(active)) renderTerminalOnly();
+      else if (threadOf(active).unsupported) renderUnsupported();
+      else renderThread();
+    }
+    return;
+  }
+  if (!pendingGui) {
+    pendingGui = { sidebar: false, thread: false };
+    pendingGuiRaf = requestAnimationFrame(() => {
+      const draw = pendingGui;
+      pendingGuiRaf = 0;
+      pendingGui = null;
+      if (!draw || !guiOn()) return;
+      if (draw.sidebar) renderSidebar({ repaintThread: !draw.thread });
+      if (draw.thread && active) {
+        if (terminalOnly(active)) renderTerminalOnly();
+        else if (threadOf(active).unsupported) renderUnsupported();
+        else renderThread();
+      }
+    });
+  }
+  pendingGui.sidebar ||= sidebar;
+  pendingGui.thread ||= thread;
 }
 
 function renderGui() {
@@ -387,7 +430,8 @@ function renderGui() {
   }
   markThreadSeen(active);
   noteVisit();
-  renderSidebar();
+  clearPendingGuiDraw();
+  renderSidebar({ repaintThread: false });
   const only = !!active && terminalOnly(active);
   document.getElementById("chat").dataset.terminalOnly = only;
   if (only) renderTerminalOnly();
@@ -399,13 +443,14 @@ function renderGui() {
 
 const followed = (tab) =>
   !(terminalOnly(tab) && tab.view.program === "sign-in") && (tab === active || turnLive(tab) || phaseOf(tab) === "delegating" || terminalOnly(tab));
+const threadsVisible = () => guiOn() && !document.hidden && document.body?.dataset?.page !== "settings";
 
 const sentWatch = new Map();
 let watchGeneration = 0;
 
 function publishThreadWatch() {
   const wanted = new Map();
-  if (guiOn() && !document.hidden) {
+  if (threadsVisible()) {
     for (const tab of tabs) if (followed(tab)) wanted.set(tab.machine, [...(wanted.get(tab.machine) ?? []), tab.view.id]);
   }
   for (const machine of sentWatch.keys()) if (!machines.has(machine)) sentWatch.delete(machine);
@@ -431,7 +476,7 @@ function forgetThreadWatch() {
 }
 
 function readFollowedThreads() {
-  if (!guiOn() || document.hidden) return;
+  if (!threadsVisible()) return;
   for (const tab of tabs) if (followed(tab)) fetchThread(tab);
 }
 

@@ -82,13 +82,14 @@ impl Made {
             .unwrap_or_default()
             .into_iter()
             .filter(|folder| folder.is_dir())
+            .map(|folder| real(&folder))
             .collect();
         Made { file, folders: Mutex::new(folders) }
     }
 
     pub fn add(&self, folder: &Path) {
         let mut folders = self.folders.lock().unwrap();
-        if !folders.insert(folder.to_owned()) {
+        if !folders.insert(real(folder)) {
             return;
         }
         let Some(file) = &self.file else { return };
@@ -100,7 +101,8 @@ impl Made {
 
     /// Whether `folder` is one pinned made, or inside one.
     pub fn covers(&self, folder: &Path) -> bool {
-        self.folders.lock().unwrap().iter().any(|made| folder.starts_with(made))
+        let canon = real(folder);
+        self.folders.lock().unwrap().iter().any(|made| canon.starts_with(made) || folder.starts_with(made))
     }
 }
 
@@ -162,6 +164,22 @@ pub fn answer(screen: Screen, agent: &str, folder: &Path, made: bool, bypass: bo
         Screen::Login => Err("Claude Code is not signed in for this account; sign in under Settings > Accounts, then start the session again".into()),
         Screen::McpApproval => Err(format!("{agent} is waiting for approval of this project's MCP servers in {}; open the session to answer it", folder.display())),
         Screen::DocsServer => Err("Claude Code is waiting for approval of this folder's docs server in [folder]; open the session to answer it".into()),
+    }
+}
+
+/// The keys that accept `screen` once an escalation decided to allow it, or `None` when the
+/// screen layout cannot be accepted safely by a fixed key sequence.
+pub fn accept_keys(screen: Screen, raw_screen: &str) -> Option<&'static [&'static str]> {
+    const DOWN_ENTER: &[&str] = &["\u{1b}[B", "\r"];
+    match screen {
+        Screen::Trust => Some(DOWN_ENTER),
+        Screen::DocsServer => Some(&["\r"]),
+        Screen::McpApproval => {
+            let f = flat(raw_screen);
+            let single = f.contains("mcpserverfoundinthisproject") && !f.contains("mcpserversfoundinthisproject");
+            (single || f.contains("useinthisproject")).then_some(&["\r"][..])
+        }
+        Screen::Theme | Screen::Bypass | Screen::Login => None,
     }
 }
 
@@ -336,5 +354,34 @@ mod tests {
         let reason: Result<&[&str], String> = Err("Claude Code is waiting for approval of this folder's docs server in [folder]; open the session to answer it".into());
         assert_eq!(answer(Screen::DocsServer, "Claude Code", folder, true, true), reason, "the docs choice is the person's, even with trust and bypass");
         assert_eq!(answer(Screen::DocsServer, "Claude Code", folder, false, false), reason);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn made_canonicalizes_symlinks_when_adding_and_checking_folders() {
+        let dir = temp("made-symlink");
+        let target = dir.join("real");
+        let link = dir.join("link");
+        std::fs::create_dir_all(target.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let made = Made::load(None);
+        made.add(&link);
+        assert!(made.covers(&target));
+        assert!(made.covers(&target.join("sub")));
+        assert!(made.covers(&link.join("sub")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn accept_keys_handles_approved_startup_screens_safely() {
+        assert_eq!(accept_keys(Screen::Trust, ""), Some(&["\u{1b}[B", "\r"][..]));
+        assert_eq!(accept_keys(Screen::DocsServer, ""), Some(&["\r"][..]));
+        let one = " New MCP server found in this project: fs  1. Use this MCP server";
+        assert_eq!(accept_keys(Screen::McpApproval, one), Some(&["\r"][..]));
+        let agy = " 2 new MCP servers found in this project  Use in this project";
+        assert_eq!(accept_keys(Screen::McpApproval, agy), Some(&["\r"][..]));
+        let multi = " 3 new MCP servers found in this project  [x] fs  [ ] db  Enable selected";
+        assert_eq!(accept_keys(Screen::McpApproval, multi), None);
+        assert_eq!(accept_keys(Screen::Login, ""), None);
     }
 }

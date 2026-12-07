@@ -66,8 +66,7 @@ function tcNavHtml(team, page) {
 }
 
 function tcNavDraw() {
-  const perf = globalThis.pinnedPerf;
-  const t0 = perf ? performance.now() : 0;
+  const endRender = globalThis.pinnedPerf?.startRender("tcNavDraw");
   try {
     const team = tcCurrent();
     if (!team) {
@@ -96,7 +95,7 @@ function tcNavDraw() {
       find(tcNavEl)?.focus?.();
     }
   } finally {
-    if (perf) perf.recordRender("tcNavDraw", performance.now() - t0);
+    endRender?.();
   }
 }
 

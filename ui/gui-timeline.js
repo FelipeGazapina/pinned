@@ -1233,8 +1233,7 @@ const resumeHtml = () => `<div class="resume-banner" role="alert">${icon("refres
  * null for a thread left at its end. Coming back to a thread lands there. */
 const leftAt = new Map();
 function renderThread() {
-  const perf = globalThis.pinnedPerf;
-  const t0 = perf ? performance.now() : 0;
+  const endRender = globalThis.pinnedPerf?.startRender("renderThread");
   try {
   const tab = active;
   threadView.toggleAttribute("data-remote", !!tab && tab.machine !== LOCAL);
@@ -1330,7 +1329,7 @@ function renderThread() {
   // Turns that do not fill the screen leave nothing to scroll up by, so the page before them is read now.
   if (!sub && !first && t.start > 0 && !t.olderError && threadView.scrollHeight <= threadView.clientHeight) fetchOlder(tab);
   } finally {
-    if (perf) perf.recordRender("renderThread", performance.now() - t0);
+    endRender?.();
   }
 }
 

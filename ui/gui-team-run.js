@@ -174,8 +174,7 @@ function tcStopRun() {
 }
 function tcDrawRun() {
   if (shellPage() !== "team-run") return tcStopRun();
-  const perf = globalThis.pinnedPerf;
-  const t0 = perf ? performance.now() : 0;
+  const endRender = globalThis.pinnedPerf?.startRender("tcDrawRun");
   try {
     if (tcRunShown && tcStore.runs.some((r) => r.id === tcRunShown) && !tcStore.logs.has(tcRunShown) && !tcLoadingLogs.has(tcRunShown)) {
       tcLoadingLogs.add(tcRunShown);
@@ -184,7 +183,7 @@ function tcDrawRun() {
     const el = pageView.querySelector(".tc-wrap");
     if (el) tcPaint(el, tcRunPageHtml());
   } finally {
-    if (perf) perf.recordRender("tcDrawRun", performance.now() - t0);
+    endRender?.();
   }
 }
 function tcShowRun() {
