@@ -93,7 +93,7 @@ impl Machine {
     }
 
     /// The first account here that runs `rung` in a thread and no limit blocks.
-    fn reviewer_account(&self, rung: &ModelRef) -> Option<crate::accounts::Account> {
+    pub(super) fn reviewer_account(&self, rung: &ModelRef) -> Option<crate::accounts::Account> {
         let open = |account: &crate::accounts::Account| !matches!(self.admit_account(account), crate::delegate::Admit::Blocked(_));
         self.accounts.list().into_iter().find(|account| account.provider.spec().harness && self.rung_runs_on(rung, account) && open(account))
     }

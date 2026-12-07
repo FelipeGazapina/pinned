@@ -96,6 +96,9 @@ pub struct Row {
     pub merge_methods: Vec<MergeMethod>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stack: Option<StackMembership>,
+    /// pinned's Approver's latest result on it, as this machine kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<crate::approver::Approval>,
 }
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, schemars::JsonSchema)]
@@ -374,6 +377,7 @@ fn row(host: &str, node: &Value, viewer: &str, reviewing: &HashSet<String>) -> O
         url,
         group,
         stack,
+        approval: None,
     })
 }
 

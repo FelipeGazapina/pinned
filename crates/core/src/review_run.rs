@@ -76,7 +76,7 @@ pub fn brief(title: &str, rules: &[Rule], change: &Change) -> String {
 }
 
 /// `text` cut to at most `max` bytes, on a character boundary.
-fn cut_at(text: &str, max: usize) -> &str {
+pub(crate) fn cut_at(text: &str, max: usize) -> &str {
     if text.len() <= max {
         return text;
     }
@@ -104,7 +104,7 @@ pub fn findings(reply: &str, rules: &[Rule]) -> Result<Vec<Finding>, String> {
 }
 
 /// What the last fenced code block in `text` holds, without its opening line's language.
-fn last_fenced(text: &str) -> Option<&str> {
+pub(crate) fn last_fenced(text: &str) -> Option<&str> {
     let end = text.rfind("```")?;
     let start = text[..end].rfind("```")? + 3;
     let block = &text[start..end];
