@@ -1023,7 +1023,7 @@ fn the_accounts_taste_lives_on_the_hub_and_a_machines_old_style_seeds_an_empty_a
 
     let site = json!({ "kind": "project", "repo": "github.com/acme/site" });
     let set = client.hub(json!({ "cmd": "set_taste", "scope": site, "patch": { "parallel": 5, "autonomy": "report_at_end" } })).unwrap();
-    assert_eq!(set["projects"], json!({ "github.com/acme/site": { "parallel": 5 } }), "the Capitães already report at the end");
+    assert_eq!(set["projects"], json!({ "github.com/acme/site": { "parallel": 5 } }), "the base rule already reports at the end");
     let set = client.hub(json!({ "cmd": "set_taste", "scope": site, "patch": { "review_diffs": true } })).unwrap();
     assert_eq!(set["projects"], json!({ "github.com/acme/site": { "parallel": 5, "review_diffs": true } }));
     assert_eq!(client.hub(json!({ "cmd": "set_taste", "scope": { "kind": "captains" }, "patch": { "parallel": 101 } })), Err("parallel workers go from 1 to 100".into()));
@@ -1034,7 +1034,10 @@ fn the_accounts_taste_lives_on_the_hub_and_a_machines_old_style_seeds_an_empty_a
     let mut later = Client::connect(&url, &token);
     later.wait("hello", |f| f["type"] == "hello");
     let stored = later.hub(get()).unwrap();
-    assert_eq!((&stored["orchestrator"]["parallel"], &stored["orchestrator"]["context"], &stored["captains"], &stored["projects"]), (&json!(1), &json!(["Releases go out on Fridays."]), &aggressive, &json!({ "github.com/acme/site": { "review_diffs": true } })));
+    let mut base = aggressive.clone();
+    (base["parallel"], base["context"]) = (json!(1), json!(["Releases go out on Fridays."]));
+    assert_eq!((&stored["captains"], &stored["projects"]), (&base, &json!({ "github.com/acme/site": { "review_diffs": true } })), "an older app's set_taste on the orchestrator changes the base rule");
+    assert_eq!(stored["orchestrator"], base, "and the hub writes the base rule where an older app reads its orchestrator's");
 
     let link = node.link.as_ref().unwrap();
     assert_eq!(link.call_hub(HubCall::GetTastes), Ok(stored.clone()), "a machine reads the account's taste");
