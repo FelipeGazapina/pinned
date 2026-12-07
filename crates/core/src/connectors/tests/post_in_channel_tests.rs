@@ -709,7 +709,9 @@ fn a_posthog_error_files_one_issue_at_its_priority_and_posts_its_link() {
     assert_eq!(connectors.runs.lock().unwrap()[0].context["issue"], json!({ "id": "lin-7", "identifier": "BLO-7", "url": FakeLinear::URL }));
     assert_eq!(slack.texts(), [format!("New urgent error: {}", FakeLinear::URL)]);
 
-    // A later run on the same error files nothing new, and posts the same issue.
+    // A second run on the same error files no second issue (`created`), and posts the link again.
+    // A failed run that posted does not cause one: it keeps the error claimed (`keep_posted_claim`),
+    // so only a claim that `unclaim` lets go starts the error again.
     connectors.runs.lock().unwrap().clear();
     start_error(&connectors, "TypeError: reading 'id'");
     go(&connectors);
