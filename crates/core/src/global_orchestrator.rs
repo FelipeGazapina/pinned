@@ -294,24 +294,36 @@ impl Ledger {
         changed
     }
 
-    /// Marks the queued message `request_id` taken back, and answers what a repeat answers. It is
-    /// saved to `CANCELLED_FILE` before it leaves `LEDGER_FILE`, so a crash between the two leaves it
-    /// cancelled. None when it is not queued or `CANCELLED_FILE` cannot be written.
+    /// Saves the queued message `request_id` as taken back to `CANCELLED_FILE`, the first write of
+    /// an unqueue, and answers what a repeat answers. From then on `find` answers it cancelled, and
+    /// `forget_cancelled` drops it from `LEDGER_FILE`. None when it is not queued or
+    /// `CANCELLED_FILE` cannot be written.
     pub fn cancel(&mut self, request_id: &str) -> Option<Handoff> {
-        let index = self.sent.iter().position(|s| s.request_id == request_id && s.progress == Progress::Queued)?;
-        let mut taken = self.sent[index].clone();
+        let mut taken = self.sent.iter().find(|s| s.request_id == request_id && s.progress == Progress::Queued)?.clone();
         taken.handoff = Handoff::Cancelled { tab: taken.handoff.tab().to_owned() };
         let handoff = taken.handoff.clone();
         let mut cancelled = self.cancelled.clone();
         push_kept(&mut cancelled, taken);
-        if let Some(dir) = &self.dir {
-            let _ = std::fs::create_dir_all(dir);
-            write_entries(&dir.join(CANCELLED_FILE), &cancelled).ok()?;
-        }
-        self.cancelled = cancelled;
-        self.sent.remove(index);
-        self.changed();
+        self.save_cancelled(cancelled).ok()?;
         Some(handoff)
+    }
+
+    /// Takes back the `cancel` of a message that was typed before it could leave the queue.
+    pub fn uncancel(&mut self, request_id: &str) {
+        let mut cancelled = self.cancelled.clone();
+        cancelled.retain(|s| s.request_id != request_id);
+        if let Err(e) = self.save_cancelled(cancelled) {
+            eprintln!("pinned: {request_id} was typed, and {CANCELLED_FILE} still says cancelled: {e}");
+        }
+    }
+
+    /// Drops the cancelled message `request_id` from `LEDGER_FILE`, the last write of an unqueue.
+    pub fn forget_cancelled(&mut self, request_id: &str) {
+        let before = self.sent.len();
+        self.sent.retain(|s| s.request_id != request_id || s.progress != Progress::Queued);
+        if self.sent.len() != before {
+            self.changed();
+        }
     }
 
     /// How many messages wait in `tab`'s queue, whether queued or delivered for its next pause.
@@ -357,6 +369,15 @@ impl Ledger {
     fn changed(&self) {
         self.count_turns();
         self.save();
+    }
+
+    fn save_cancelled(&mut self, cancelled: Vec<Sent>) -> std::io::Result<()> {
+        if let Some(dir) = &self.dir {
+            std::fs::create_dir_all(dir)?;
+            write_entries(&dir.join(CANCELLED_FILE), &cancelled)?;
+        }
+        self.cancelled = cancelled;
+        Ok(())
     }
 
     fn save(&self) {
@@ -1811,6 +1832,7 @@ mod tests {
         ledger.record(sent("r2", Handoff::Queued { tab: "t".into(), position: 1 }, Progress::Queued));
         ledger.record(sent("r3", Handoff::Queued { tab: "t".into(), position: 2 }, Progress::Queued));
         assert_eq!(ledger.cancel("r2"), Some(Handoff::Cancelled { tab: "t".into() }));
+        ledger.forget_cancelled("r2");
         assert_eq!(ledger.cancel("r2"), None, "r2 is no longer queued");
 
         let written = std::fs::read_to_string(dir.path().join(LEDGER_FILE)).unwrap();
@@ -1838,6 +1860,7 @@ mod tests {
         let mut ledger = Ledger::load(Some(dir.path()));
         ledger.record(Sent { request_id: "r2".into(), sender: "Orquestrador".into(), project: "/p".into(), handoff: Handoff::Queued { tab: "t".into(), position: 1 }, progress: Progress::Queued, at: 7 });
         ledger.cancel("r2");
+        ledger.forget_cancelled("r2");
         let older = serde_json::json!([{ "request_id": "r2", "sender": "Orquestrador", "project": "/p", "handoff": { "outcome": "entregue", "tab": "t" }, "progress": "in_flight", "at": 9 }]);
         std::fs::write(dir.path().join(LEDGER_FILE), older.to_string()).unwrap();
 

@@ -4030,7 +4030,14 @@ impl Machine {
         let settings = self.global_settings();
         let mut sent = self.sent.lock().unwrap();
         if let Some(earlier) = sent.find(request_id) {
-            return if earlier.project == canonical(path) { Ok(earlier.handoff.clone()) } else { Err(format!("request_id {request_id} was already used for another message")) };
+            if earlier.project != canonical(path) {
+                return Err(format!("request_id {request_id} was already used for another message"));
+            }
+            let handoff = earlier.handoff.clone();
+            if matches!(handoff, Handoff::Cancelled { .. }) {
+                self.finish_unqueue(&mut sent, path, request_id);
+            }
+            return Ok(handoff);
         }
         let tab = self.open_orchestrator(path)?;
         let project = canonical(path);
@@ -4072,6 +4079,9 @@ impl Machine {
     /// the same `request_id` sent again, answers cancelado and types nothing. A message that went out
     /// as delivered stays, though it waits for the pause hook of the Capitão's running turn: the
     /// Orchestrator was told the Capitão reads it, so it sends a correction instead.
+    ///
+    /// It writes the cancel first, then the Capitão's queue, then the ledger. A crash between them
+    /// leaves the message cancelled, and a repeat finishes the rest.
     pub fn unqueue_from_captain(&self, path: &str, request_id: &str, sender: &str) -> Result<Handoff, String> {
         let request_id = request_id.trim();
         let sender = signed_as(sender, self.global_settings().name);
@@ -4079,17 +4089,38 @@ impl Machine {
         let Some(earlier) = sent.find(request_id).filter(|s| s.project == canonical(path) && s.sender == sender) else {
             return Err(format!("{request_id} is no message of yours waiting for the Capitão of {path}: only your own messages leave the queue"));
         };
-        let (tab, progress, handoff) = (earlier.handoff.tab().to_owned(), earlier.progress, earlier.handoff.clone());
-        if matches!(handoff, Handoff::Cancelled { .. }) {
-            return Ok(handoff);
-        }
-        if !matches!(handoff, Handoff::Queued { .. }) || progress != Progress::Queued || !self.delegates.unqueue_request(&tab, request_id) {
-            return Err(format!("{request_id} was already delivered; send a correction"));
-        }
-        let cancelled = sent.cancel(request_id).ok_or_else(|| format!("{request_id} left the ledger"))?;
+        let delivered = || format!("{request_id} was already delivered; send a correction");
+        let handoff = match (earlier.handoff.clone(), earlier.progress) {
+            (cancelled @ Handoff::Cancelled { .. }, _) => cancelled,
+            (Handoff::Queued { .. }, Progress::Queued) => {
+                let cancelled = sent.cancel(request_id).ok_or_else(|| format!("{request_id} could not be saved as cancelled"))?;
+                if !self.unqueue_request(path, request_id) {
+                    sent.uncancel(request_id);
+                    return Err(delivered());
+                }
+                cancelled
+            }
+            _ => return Err(delivered()),
+        };
+        self.finish_unqueue(&mut sent, path, request_id);
         drop(sent);
         self.emit_tabs();
-        Ok(cancelled)
+        Ok(handoff)
+    }
+
+    /// Takes the cancelled message `request_id` out of the queue of the Capitão of `path` and then
+    /// out of the ledger. Each step does nothing once done, so a repeat finishes an unqueue a crash
+    /// cut short.
+    fn finish_unqueue(&self, sent: &mut global::Ledger, path: &str, request_id: &str) {
+        self.unqueue_request(path, request_id);
+        sent.forget_cancelled(request_id);
+    }
+
+    /// Takes `request_id` out of the queue of the Capitão of `path`, found by its role as
+    /// `captain_queue` finds it: a restart gives the Capitão a new tab id and moves its queue there.
+    /// Whether the queue held it.
+    fn unqueue_request(&self, path: &str, request_id: &str) -> bool {
+        self.find_tab(&role_env(Role::Orchestrator, &canonical(path))).is_some_and(|tab| self.delegates.unqueue_request(&tab, request_id))
     }
 
     /// Hands a Capitão's report to this machine's global orchestrator as `CaptainReport::line`,
@@ -15858,7 +15889,7 @@ while True:
         assert_eq!(m.view(&tab).unwrap().queued, 1);
 
         m.record_event(AgentEvent { reply: Some("Shipped.".into()), ..hook(&tab, AgentStatus::Done) });
-        let typed_now = [SHIP_THE_FORM, b"\x1b[200~[Message from Orchestrator, request r-3]\nAnd the docs.\nAll of them.\x1b[201~\r"].concat();
+        let typed_now = [SHIP_THE_FORM, AND_THE_DOCS].concat();
         assert_eq!(typed(&file, &typed_now), typed_now);
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(std::fs::read(&file).unwrap(), typed_now, "the taken-back message was typed");
@@ -15924,24 +15955,63 @@ while True:
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
+    const AND_THE_DOCS: &[u8] = b"\x1b[200~[Message from Orchestrator, request r-3]\nAnd the docs.\nAll of them.\x1b[201~\r";
+
+    /// What the Capitão of `path`, restored by `after`, types once its session is up and idle.
+    #[cfg(unix)]
+    fn typed_after_the_restart(after: &Machine, restored: &str, path: &str, file: &Path) -> Vec<u8> {
+        assert_eq!(idle_captain(after, path, file), restored, "the Capitão that came up is not the restored one");
+        typed(file, AND_THE_DOCS);
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::read(file).unwrap()
+    }
+
     #[test]
     #[cfg(unix)]
-    fn an_unqueue_retried_after_a_crash_between_the_two_ledger_writes_answers_cancelado_and_types_nothing() {
-        let (m, dir, path, tab, file) = busy_captain_with_two_waiting("unqueue-crash");
-        let (ledger, cancelled_file) = (dir.join("config").join("captain-requests.json"), dir.join("config").join("captain-requests-cancelled.json"));
-        let before = std::fs::read(&ledger).unwrap();
+    fn unqueue_takes_back_a_message_queued_before_a_restart_and_the_resumed_capitao_never_types_it() {
+        let (before, dir, path, tab, _file) = busy_captain_with_two_waiting("unqueue-restart");
+        before.quit();
 
-        assert_eq!(unqueue(&m, &path, "r-2"), Ok(json!({ "outcome": "cancelado", "tab": tab })));
-        std::fs::write(&ledger, &before).unwrap();
-        let ids = |file: &Path| serde_json::from_slice::<Vec<Value>>(&std::fs::read(file).unwrap()).unwrap().iter().map(|e| e["request_id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
-        assert_eq!((ids(&ledger), ids(&cancelled_file)), (vec!["r-1".to_owned(), "r-2".into(), "r-3".into()], vec!["r-2".to_owned()]), "the crash left r-2 in both files");
-
-        let reloaded = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
-        assert_eq!(unqueue(&reloaded, &path, "r-2"), Ok(json!({ "outcome": "cancelado", "tab": tab })), "the unqueue retried after the crash");
-        assert_eq!(enqueue(&reloaded, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "cancelado", "tab": tab })), "the same request_id sent after the crash");
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(std::fs::read(&file).unwrap(), SHIP_THE_FORM, "a cancelled message was typed after the crash");
+        let after = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let restored = after.restore_tabs().remove(0);
+        assert_ne!(restored, tab, "the restart kept the Capitão's tab id");
+        assert_eq!(unqueue(&after, &path, "r-2"), Ok(json!({ "outcome": "cancelado", "tab": tab })));
+        let at = after.sent.lock().unwrap().find("r-3").unwrap().at;
+        assert_eq!(
+            after.call(Call::CaptainQueue { path: path.clone() }),
+            Ok(json!({ "project": path, "queue": [{ "position": 1, "request_id": "r-3", "sender": "Orchestrator", "at": at, "first_line": "[Message from Orchestrator, request r-3]" }] }))
+        );
+        assert_eq!(typed_after_the_restart(&after, &restored, &path, &dir.join("resumed.bin")), AND_THE_DOCS, "the resumed Capitão typed the taken-back message");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_unqueue_cut_short_by_a_crash_is_finished_by_a_repeated_unqueue_or_send_after_the_restart() {
+        for (crash, retry) in [("cancel", "unqueue"), ("cancel", "send"), ("queue", "unqueue"), ("queue", "send")] {
+            let (before, dir, path, tab, _file) = busy_captain_with_two_waiting(&format!("unqueue-crash-{crash}-{retry}"));
+            let config = dir.join("config");
+            let (queue, ledger) = (config.join("tasks.json"), config.join("captain-requests.json"));
+            let (queue_before, ledger_before) = (std::fs::read(&queue).unwrap(), std::fs::read(&ledger).unwrap());
+            assert_eq!(unqueue(&before, &path, "r-2"), Ok(json!({ "outcome": "cancelado", "tab": tab })));
+            before.quit();
+            // The crash came after the write of the cancel, or after the Capitão's queue too.
+            if crash == "cancel" {
+                std::fs::write(&queue, &queue_before).unwrap();
+            }
+            std::fs::write(&ledger, &ledger_before).unwrap();
+
+            let after = Machine::new(launch(), Some(config), None, |_| {});
+            let restored = after.restore_tabs().remove(0);
+            let repeated = if retry == "unqueue" { unqueue(&after, &path, "r-2") } else { enqueue(&after, &path, "Then the footer.", "r-2") };
+            assert_eq!(repeated, Ok(json!({ "outcome": "cancelado", "tab": tab })), "{retry} after a crash after the {crash}");
+            let ids = serde_json::from_slice::<Vec<Value>>(&std::fs::read(&ledger).unwrap()).unwrap().iter().map(|e| e["request_id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+            assert_eq!(ids, ["r-1", "r-3"], "{retry} after a crash after the {crash} left r-2 queued in the ledger");
+            assert_eq!(after.view(&restored).unwrap().queued, 1, "{retry} after a crash after the {crash}");
+            assert_eq!(typed_after_the_restart(&after, &restored, &path, &dir.join("resumed.bin")), AND_THE_DOCS, "{retry} after a crash after the {crash} typed r-2");
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
