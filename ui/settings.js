@@ -2021,7 +2021,8 @@ function graphNodeIssues(node, c) {
   }
   if (type === "classify") {
     const pseudo = { ...c, ask: { model: node.model, instructions: node.instructions, questions: (node.questions ?? []).map((q) => ({ ...q, choices: (q.choices ?? []).map((ch) => ch.label ?? ch.id ?? ch) })) } };
-    return STEPS.ask.issues(pseudo);
+    const problem = graphApi()?.classifyProblem?.(c.graph, node);
+    return [...STEPS.ask.issues(pseudo), ...(problem ? [problem] : [])];
   }
   if (type === "switch") {
     const problem = graphApi()?.switchProblem(c.graph, node);
@@ -2238,6 +2239,7 @@ function classifyFields(node, c) {
     .join("");
   return `<label>Model ${input(`${base}.model`, node.model ?? "", 'list="vercel-models" spellcheck="false"')}</label>
     <label>Instructions<textarea data-bind="${base}.instructions" rows="3">${esc(node.instructions ?? "")}</textarea></label>
+    ${check(`${base}.readsSession`, !!node.readsSession, "Also read the session's last reply")}
     ${rows}
     <div class="actions start"><button class="secondary" data-action="graph-add-question">Add question</button></div>
     <label>Branch on ${input(`${base}.branchOn`, node.branchOn ?? "", 'placeholder="kind" spellcheck="false"')}</label>
@@ -3644,6 +3646,7 @@ settingsPage.addEventListener("input", (e) => {
     const node = boundGraphNode(path);
     if (node?.watch) delete node.watch[path.endsWith(".forks") ? "forks" : "drafts"];
   }
+  if (!value && /^graph\.nodes\.\d+\.readsSession$/.test(path)) delete boundGraphNode(path)?.readsSession;
   if (path.startsWith("graph.nodes.") && (path.endsWith(".classify") || path.endsWith(".question") || /\.cases\.\d+\.equals$/.test(path))) {
     const node = boundGraphNode(path);
     if (node && graphNodeKind(node) === "switch") {

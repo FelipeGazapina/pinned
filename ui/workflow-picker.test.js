@@ -1247,3 +1247,59 @@ test("multi-trigger editor supports adding a GitHub PR trigger, editing its watc
   draft.graph.edges.push({ from: joinId, port: "out", to: mv.id });
   assert.deepEqual([...env.context.graphNodeIssues(mv, draft)], []);
 });
+
+test("a classify's session checkbox round-trips readsSession, and with no session step before it the step and the save say so", async () => {
+  const saved = [];
+  const env = load({
+    linear: LINEAR,
+    reply: (call) => {
+      if (call.cmd !== "save_connector") return {};
+      saved.push(plain(call.connector));
+      return { ...call.connector, id: "c-severity" };
+    },
+  });
+  env.context.showPage("connectors");
+  await flush();
+  await openPicker(env);
+  await env.click("linear-label");
+  env.context.__setSettings({ ...env.context.__settings(), vercel: { keyHint: "vck_…test" } });
+  const draft = env.state().view.draft;
+  draft.folder = "/repo";
+  const [trigger, investigate] = draft.graph.nodes;
+  assert.equal(investigate.type, "session");
+  const choices = ["urgent", "high", "medium", "low"].map((label) => ({ id: label, label, description: "" }));
+  const sort = { id: "sort", name: "Classify severity", position: [460, 0], type: "classify", model: "typesafe-ai/jev", instructions: "Rate the outage.", questions: [{ name: "severity", ask: "How severe is it?", choices }], branchOn: "severity", gate: { kind: "direct" }, fallback: { kind: "none" } };
+  draft.graph.nodes.push(sort);
+  draft.graph.edges.push({ from: investigate.id, port: "out", to: "sort" });
+  const box = () => env.html().match(/<input type="checkbox" data-bind="graph\.nodes\.2\.readsSession"[^>]*> Also read the session's last reply/)?.[0];
+
+  env.context.__actions["graph-open-node"]({ dataset: { node: "sort" } });
+  assert.equal(box(), `<input type="checkbox" data-bind="graph.nodes.2.readsSession"> Also read the session's last reply`);
+  env.fire("input", { dataset: { bind: "graph.nodes.2.readsSession" }, type: "checkbox", checked: true });
+  assert.equal(env.state().view.draft.graph.nodes[2].readsSession, true);
+  assert.deepEqual([...env.context.graphNodeIssues(sort, env.state().view.draft)], []);
+  await env.context.__actions["save-connector"]();
+  assert.equal(saved.length, 1, env.byId("editor-error").textContent);
+  assert.equal(saved[0].graph.nodes[2].readsSession, true);
+
+  env.context.__setSettings({ ...env.context.__settings(), connectors: [saved[0]] });
+  env.context.__actions["edit-connector"]({ closest: () => ({ dataset: { index: "0" } }) });
+  env.context.__actions["graph-open-node"]({ dataset: { node: "sort" } });
+  assert.equal(box(), `<input type="checkbox" data-bind="graph.nodes.2.readsSession" checked> Also read the session's last reply`, "the saved choice comes back checked");
+
+  const skipping = env.state().view.draft;
+  skipping.graph.edges = [{ from: trigger.id, port: "out", to: "sort" }];
+  const problem = "“Classify severity” reads the session's reply, so a session step must come before it on every path.";
+  assert.deepEqual([...env.context.graphNodeIssues(skipping.graph.nodes[2], skipping)], [problem]);
+  env.byId("editor-error").textContent = "";
+  await env.context.__actions["save-connector"]();
+  assert.equal(saved.length, 1, "a classify reading a session no step opened does not save");
+  assert.match(env.byId("editor-error").textContent, /reads the session's reply, so a session step must come before it on every path/);
+
+  skipping.graph.edges = [{ from: trigger.id, port: "out", to: investigate.id }, { from: investigate.id, port: "out", to: "sort" }];
+  env.fire("input", { dataset: { bind: "graph.nodes.2.readsSession" }, type: "checkbox", checked: false });
+  assert.equal("readsSession" in env.state().view.draft.graph.nodes[2], false, "unchecked leaves the node as it was");
+  await env.context.__actions["save-connector"]();
+  assert.equal(saved.length, 2, env.byId("editor-error").textContent);
+  assert.equal("readsSession" in saved[1].graph.nodes[2], false);
+});

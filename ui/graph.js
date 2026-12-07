@@ -733,7 +733,7 @@ export function validate(graph, called, allowLegacyThreadSteps = null) {
     if (nodeKind(n) === "call" && n.workflow) {
       if (!called(n.workflow)) return `“${n.name}” calls a missing workflow.`;
     }
-    const problem = switchProblem(graph, n);
+    const problem = switchProblem(graph, n) ?? classifyProblem(graph, n);
     if (problem) return problem;
   }
 
@@ -743,6 +743,25 @@ export function validate(graph, called, allowLegacyThreadSteps = null) {
   }
 
   return checkCapabilities(graph, allowLegacyThreadSteps);
+}
+
+/** A classify that reads the session's reply needs a talk or session step before it on every path from a trigger, as the hub's `check_reads_session` asks. */
+export function classifyProblem(graph, node) {
+  if (nodeKind(node) !== "classify" || !node.readsSession) return null;
+  const reached = new Set();
+  const stack = triggersOf(graph).map((t) => t.id);
+  while (stack.length) {
+    const id = stack.pop();
+    if (reached.has(id)) continue;
+    reached.add(id);
+    if (id === node.id) return `“${node.name}” reads the session's reply, so a session step must come before it on every path.`;
+    const at = nodeById(graph, id);
+    if (at && (nodeKind(at) === "talk" || nodeKind(at) === "session")) continue;
+    for (const e of graph.edges) {
+      if (e.from === id) stack.push(e.to);
+    }
+  }
+  return null;
 }
 
 export function switchProblem(graph, node) {

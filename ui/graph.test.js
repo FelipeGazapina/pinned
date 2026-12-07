@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   addTrigger,
   append,
+  classifyProblem,
   collisions,
   connect,
   disconnect,
@@ -972,4 +973,29 @@ test("validate allows Join(github-pr, linear) -> move-column and Join(github-iss
     validate({ nodes: [iss, slk, rep], edges: [{ from: iss.id, port: OUT, to: rep.id }, { from: slk.id, port: OUT, to: rep.id }] }, () => true),
     /which a GitHub issue trigger does not give it/,
   );
+});
+
+test("a classify that reads the session needs a session step before it on every path", () => {
+  const trigger = { id: "t", name: "Trigger", position: [0, 0], type: "trigger", watch: { kind: "manual" } };
+  const route = { id: "route", name: "Route", position: [0, 0], type: "classify", model: "m", instructions: "", questions: [{ name: "kind", ask: "", choices: [{ id: "a", label: "a" }, { id: "b", label: "b" }] }], branchOn: "kind", gate: { kind: "direct" }, fallback: { kind: "none" } };
+  const look = { id: "look", name: "Investigate", position: [0, 0], type: "session" };
+  const ask = { id: "ask", name: "Ask", position: [0, 0], type: "talk", prompt: "look" };
+  const sort = { id: "sort", name: "Classify severity", position: [0, 0], type: "classify", model: "m", instructions: "", questions: [{ name: "severity", ask: "", choices: [{ id: "urgent", label: "urgent" }] }], branchOn: "severity", gate: { kind: "direct" }, fallback: { kind: "none" }, readsSession: true };
+  const problem = "“Classify severity” reads the session's reply, so a session step must come before it on every path.";
+  const edge = (from, port, to) => ({ from, port, to });
+
+  const straight = { nodes: [trigger, sort], edges: [edge("t", "out", "sort")] };
+  assert.equal(classifyProblem(straight, sort), problem);
+  assert.equal(validate(straight, () => true), problem);
+  const oneBranchSkips = { nodes: [trigger, route, look, sort], edges: [edge("t", "out", "route"), edge("route", "a", "look"), edge("route", "b", "sort"), edge("look", "out", "sort")] };
+  assert.equal(classifyProblem(oneBranchSkips, sort), problem);
+
+  const afterSession = { nodes: [trigger, look, sort], edges: [edge("t", "out", "look"), edge("look", "out", "sort")] };
+  assert.equal(classifyProblem(afterSession, sort), null);
+  assert.equal(validate(afterSession, () => true), null);
+  const eachBranch = { nodes: [trigger, route, look, ask, sort], edges: [edge("t", "out", "route"), edge("route", "a", "look"), edge("route", "b", "ask"), edge("look", "out", "sort"), edge("ask", "error", "sort")] };
+  assert.equal(classifyProblem(eachBranch, sort), null);
+  const { readsSession, ...triggerOnly } = sort;
+  assert.equal(readsSession, true);
+  assert.equal(classifyProblem({ nodes: [trigger, triggerOnly], edges: [edge("t", "out", "sort")] }, triggerOnly), null, "the default reads only the trigger");
 });
