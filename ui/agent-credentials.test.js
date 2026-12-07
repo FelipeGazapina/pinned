@@ -78,6 +78,7 @@ function app({ answer, machines = [] } = {}) {
     save() {},
     listen() {},
     LOCAL: "local",
+    DEFAULT_ACCOUNT: "claude",
     account: { machine_id: "this-mac", email: "ana@acme.dev" },
     machines: new Map([["local", { view: { online: true }, hubView: { name: "MacBook" } }], ...machines]),
     hub: { hub: (call) => (calls.push(call), answer(call)) },

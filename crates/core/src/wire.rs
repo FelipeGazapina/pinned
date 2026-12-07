@@ -350,13 +350,15 @@ pub enum Call {
     /// path. `path` is absolute or starts with `~/`. Refused otherwise, for a file that isn't a
     /// picture, and past 8 MB.
     ReadImage { path: String },
-    /// `Vec<accounts::View>`: the built-in accounts, then the added ones, each as its CLI reports it.
+    /// `Vec<accounts::View>`: the built-in accounts the user did not remove, then the added ones,
+    /// each as its CLI reports it.
     ListAccounts,
     /// `Vec<claude_models::ClaudeModel>`: Claude's models after keeping the rows of claude's
     /// /model menu that `lines`, a tab's screen, shows. Refused when the menu isn't on it.
     LearnModelMenu { lines: Vec<String> },
     /// The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`
-    /// when `key` is an OpenCode Go API key.
+    /// when `key` is an OpenCode Go API key. A login named as the provider's built-in account, or
+    /// any login of Cursor, is that built-in account, back on this machine if it was removed.
     AddAccount {
         provider: Provider,
         name: String,
@@ -367,7 +369,9 @@ pub enum Call {
     },
     /// The account's `accounts::View`. Refused for an account that signs in with a CLI login.
     SetAccountKey { account: AccountId, key: String },
-    /// `null`. Projects that ran under it fall back to the default account.
+    /// `null`. Forgets the account on this machine, built-in ones too, and deletes the Go key and
+    /// box Claude token pinned kept for it. Refused for the default account, and while a tab,
+    /// task, project, workflow or worker profile uses it. A removed built-in account stays removed.
     RemoveAccount { account: AccountId },
     /// The project's `ProjectView`. `account: null` runs it under the default account again.
     SetProjectAccount { path: String, account: Option<AccountId> },

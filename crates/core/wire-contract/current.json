@@ -833,7 +833,7 @@
                 ]
               },
               {
-                "description": "`Vec<accounts::View>`: the built-in accounts, then the added ones, each as its CLI reports it.",
+                "description": "`Vec<accounts::View>`: the built-in accounts the user did not remove, then the added ones,\neach as its CLI reports it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -866,7 +866,7 @@
                 ]
               },
               {
-                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key.",
+                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key. A login named as the provider's built-in account, or\nany login of Cursor, is that built-in account, back on this machine if it was removed.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -924,7 +924,7 @@
                 ]
               },
               {
-                "description": "`null`. Projects that ran under it fall back to the default account.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key and\nbox Claude token pinned kept for it. Refused for the default account, and while a tab,\ntask, project, workflow or worker profile uses it. A removed built-in account stays removed.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -16869,7 +16869,7 @@
                 ]
               },
               {
-                "description": "`Vec<accounts::View>`: the built-in accounts, then the added ones, each as its CLI reports it.",
+                "description": "`Vec<accounts::View>`: the built-in accounts the user did not remove, then the added ones,\neach as its CLI reports it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -16902,7 +16902,7 @@
                 ]
               },
               {
-                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key.",
+                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key. A login named as the provider's built-in account, or\nany login of Cursor, is that built-in account, back on this machine if it was removed.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -16960,7 +16960,7 @@
                 ]
               },
               {
-                "description": "`null`. Projects that ran under it fall back to the default account.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key and\nbox Claude token pinned kept for it. Refused for the default account, and while a tab,\ntask, project, workflow or worker profile uses it. A removed built-in account stays removed.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -94499,7 +94499,7 @@
                 ]
               },
               {
-                "description": "`Vec<accounts::View>`: the built-in accounts, then the added ones, each as its CLI reports it.",
+                "description": "`Vec<accounts::View>`: the built-in accounts the user did not remove, then the added ones,\neach as its CLI reports it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -94532,7 +94532,7 @@
                 ]
               },
               {
-                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key.",
+                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key. A login named as the provider's built-in account, or\nany login of Cursor, is that built-in account, back on this machine if it was removed.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -94590,7 +94590,7 @@
                 ]
               },
               {
-                "description": "`null`. Projects that ran under it fall back to the default account.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key and\nbox Claude token pinned kept for it. Refused for the default account, and while a tab,\ntask, project, workflow or worker profile uses it. A removed built-in account stays removed.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -100552,7 +100552,7 @@
                 ]
               },
               {
-                "description": "`Vec<accounts::View>`: the built-in accounts, then the added ones, each as its CLI reports it.",
+                "description": "`Vec<accounts::View>`: the built-in accounts the user did not remove, then the added ones,\neach as its CLI reports it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -100585,7 +100585,7 @@
                 ]
               },
               {
-                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key.",
+                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key. A login named as the provider's built-in account, or\nany login of Cursor, is that built-in account, back on this machine if it was removed.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -100643,7 +100643,7 @@
                 ]
               },
               {
-                "description": "`null`. Projects that ran under it fall back to the default account.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key and\nbox Claude token pinned kept for it. Refused for the default account, and while a tab,\ntask, project, workflow or worker profile uses it. A removed built-in account stays removed.",
                 "type": "object",
                 "properties": {
                   "cmd": {

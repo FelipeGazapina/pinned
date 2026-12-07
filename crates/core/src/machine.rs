@@ -1873,9 +1873,18 @@ impl Machine {
                 json(self.view_account(account))
             }
             Call::RemoveAccount { account } => {
-                // Its tabs would save sessions under an id the next start can't resume.
-                if self.tabs.lock().unwrap().values().any(|t| t.account.id == account) {
-                    return Err(format!("close the tabs that run under {account} before removing it"));
+                if let Some(gone) = self.accounts.get(&account).filter(|a| a.id != accounts::DEFAULT) {
+                    let settings = match self.call_hub(HubCall::GetSettings) {
+                        Err(e) if e == NOT_LINKED => Value::Null,
+                        read => read.map_err(|e| format!("could not read the workflows that may run on {account}: {e}"))?,
+                    };
+                    let users = self.account_users(&gone, &settings);
+                    if !users.is_empty() {
+                        return Err(format!("{account} is used by: {}. Move or stop those first.", users.join(", ")));
+                    }
+                    if settings["box_claude_tokens"].get(&account).is_some() {
+                        self.call_hub(HubCall::RemoveBoxClaudeToken { name: account.clone() })?;
+                    }
                 }
                 let removed = self.accounts.remove(&account)?;
                 self.statuses.forget(&account);
@@ -2433,6 +2442,29 @@ impl Machine {
             env.push(("PATH".into(), path.clone()));
         }
         self.setup_tokens.run(id, &self.launch.bin(Provider::Claude), &env, crate::setup_token::WAIT)
+    }
+
+    /// What still runs on `account`, so removing it would strand it: its open tabs, whose sessions
+    /// a restart could not resume, its delegated tasks still at work, the projects saved on it,
+    /// whether their Captain runs or not, the workflows in `settings`, the hub's `get_settings`,
+    /// that run a session on it, and the worker profiles that name it.
+    fn account_users(&self, account: &Account, settings: &Value) -> Vec<String> {
+        let id = account.id.as_str();
+        let mut tabs: Vec<TabId> = self.tabs.lock().unwrap().iter().filter(|(_, t)| t.account.id == id).map(|(tab, _)| tab.clone()).collect();
+        tabs.sort_by_key(|tab| tab_number(tab));
+        let mut users: Vec<String> = tabs.into_iter().map(|tab| format!("tab {tab}")).collect();
+        users.extend(self.delegates.running().iter().filter_map(|task| self.delegates.get(task)).filter(|task| task.account == id).map(|task| format!("task {}", task.title)));
+        let projects = self.projects.lock().unwrap().iter().filter(|p| p.account.as_deref() == Some(id)).map(|p| p.path.clone()).collect::<Vec<_>>();
+        users.extend(projects.iter().map(|path| format!("project {}", self.project_view(path).name)));
+        // Read loosely, so a hub newer than this machine still answers.
+        let on = |v: &Value| v["account"].as_str().is_some_and(|a| a.trim() == id);
+        let workflows = settings["connectors"].as_array().into_iter().flatten().filter(|c| on(c) || c["graph"]["nodes"].as_array().into_iter().flatten().any(|n| n["type"] == "session" && on(n)));
+        users.extend(workflows.filter_map(|c| c["name"].as_str()).map(|name| format!("workflow {name}")));
+        let profiles = self.tastes().worker_profiles;
+        let names = |named: &str| named.trim().eq_ignore_ascii_case(id) || named.trim().eq_ignore_ascii_case(&account.name);
+        let naming = profiles.account.iter().chain(profiles.projects.values().flatten()).filter(|p| p.model.as_ref().and_then(|m| m.provider.as_deref()).is_some_and(names));
+        users.extend(naming.map(|p| format!("worker profile {}", p.name)));
+        users
     }
 
     /// Who each account's CLI says is signed in, asked of every account at once.
@@ -13744,9 +13776,11 @@ pub(crate) mod tests {
             m.call(Call::SetProjectAccount { path: "/nonexistent/app".into(), account: None }),
             Err("/nonexistent/app is not a project on this machine".into())
         );
-        assert_eq!(m.call(Call::RemoveAccount { account: "claude".into() }), Err("claude is built in and can't be removed".into()));
+        assert_eq!(m.call(Call::RemoveAccount { account: "claude".into() }), Err("claude is this machine's default account and can't be removed.".into()));
+        assert_eq!(m.call(Call::RemoveAccount { account: "work".into() }), Err("work is used by: project app. Move or stop those first.".into()));
+        m.call(Call::SetProjectAccount { path: path.clone(), account: None }).unwrap();
         assert_eq!(m.call(Call::RemoveAccount { account: "work".into() }), Ok(Value::Null));
-        assert_eq!(m.call(Call::ListProjects), Ok(json!([{ "path": path, "name": "app", "account": "claude" }])), "a project whose account is gone runs under the default one");
+        assert_eq!(m.call(Call::ListProjects), Ok(json!([{ "path": path, "name": "app", "account": "claude" }])));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -13978,11 +14012,125 @@ pub(crate) mod tests {
         assert_eq!(kept[0]["account"], json!("spare"), "a restart resumes it under the new account");
         assert_eq!(
             m.call(Call::RemoveAccount { account: "spare".into() }),
-            Err("close the tabs that run under spare before removing it".into()),
+            Err(format!("spare is used by: tab {tab}. Move or stop those first.")),
             "its saved session would not resume after a restart"
         );
         m.close_tab(&tab);
         assert_eq!(m.call(Call::RemoveAccount { account: "spare".into() }), Ok(Value::Null));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn account_ids(listed: &Value, key: &str) -> Vec<String> {
+        listed.as_array().unwrap().iter().map(|a| a[key].as_str().unwrap().to_owned()).collect()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_removed_built_in_account_leaves_the_listing_the_capabilities_and_the_hub_report_across_a_restart() {
+        let root = temp("remove-cursor");
+        let m = accounts_machine(&root);
+        assert_eq!(m.call(Call::RemoveAccount { account: "claude".into() }), Err("claude is this machine's default account and can't be removed.".into()));
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into() }), Ok(Value::Null));
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into() }), Ok(Value::Null), "removing it again changes nothing");
+        drop(m);
+
+        let m = accounts_machine(&root);
+        assert!(m.launch.bin(Provider::Cursor).is_file(), "the Cursor CLI is still installed");
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "antigravity"]);
+        let capabilities: Value = serde_json::from_str(&m.capabilities(None, None, "").unwrap()).unwrap();
+        assert_eq!(account_ids(&capabilities["providers"], "providerInstanceId"), ["claude", "codex", "antigravity"]);
+        assert!(!capabilities.to_string().contains("\"cursor\""), "{capabilities}");
+        m.warm_statuses();
+        let report = serde_json::to_value(m.report_state()).unwrap();
+        assert_eq!(account_ids(&report["accounts"], "id"), ["claude", "codex", "antigravity"]);
+        assert_eq!(account_ids(&report["accounts"], "driver_kind"), ["claude", "codex", "antigravity"]);
+
+        assert_eq!(m.call(Call::AddAccount { provider: Provider::Cursor, name: "Cursor".into(), auth: None, key: None }).unwrap()["id"], "cursor");
+        assert_eq!(m.call(Call::AddAccount { provider: Provider::Cursor, name: "Cursor".into(), auth: None, key: None }).unwrap()["id"], "cursor", "adding it back again changes nothing");
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "cursor", "antigravity"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_account_is_not_removed_while_a_task_a_project_a_workflow_or_a_worker_profile_uses_it() {
+        let root = temp("remove-in-use");
+        let app = root.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let m = accounts_machine(&root);
+        let owner = m.add_tab("/repo".into(), Account::builtin(Provider::Claude), vec![], vec![], false, None);
+        let task = m.delegates.begin(crate::delegate::NewTask {
+            parent: crate::delegate::Parent::Tab(owner.clone()),
+            tool: None,
+            title: "Fix login".into(),
+            account: "cursor".into(),
+            provider: Provider::Cursor,
+            model: None,
+            cwd: "/repo".into(),
+            mode: crate::delegate::Mode::Async,
+            access: crate::delegate::Access::Auto,
+            isolated: false,
+            caller_key: format!("tab:{owner}"),
+            client_request_id: None,
+            role: None,
+        });
+        // The project's Captain is not running: no tab is open for it.
+        m.open_project(app.clone());
+        m.call(Call::SetProjectAccount { path: app.display().to_string(), account: Some("cursor".into()) }).unwrap();
+        let step = crate::graph::Node {
+            id: crate::graph::NodeId("s".into()),
+            name: "Fix".into(),
+            position: [0, 0],
+            group_name: None,
+            kind: crate::graph::NodeKind::Session(crate::graph::SessionSetup { account: "cursor".into(), ..Default::default() }),
+        };
+        let settings = Arc::new(Mutex::new(json!({ "connectors": [
+            { "name": "Watch A", "account": "", "graph": { "nodes": [step], "edges": [] } },
+            { "name": "Fixer", "account": "cursor", "graph": { "nodes": [], "edges": [] } },
+            { "name": "Other", "account": "codex", "graph": { "nodes": [], "edges": [] } },
+        ] })));
+        let read = settings.clone();
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::GetSettings => Ok(read.lock().unwrap().clone()),
+            _ => Err("not in this test".into()),
+        }));
+        std::fs::write(root.join("config/taste.json"), json!({ "worker_profiles": { "account": [{ "name": "scout", "model": { "provider": "Cursor", "model": "auto" } }] } }).to_string()).unwrap();
+        let remove = || m.call(Call::RemoveAccount { account: "cursor".into() });
+
+        assert_eq!(remove(), Err("cursor is used by: task Fix login, project app, workflow Watch A, workflow Fixer, worker profile scout. Move or stop those first.".into()));
+        m.call(Call::CancelTask { tab: owner.clone(), task: task.id.clone() }).unwrap();
+        assert_eq!(remove(), Err("cursor is used by: project app, workflow Watch A, workflow Fixer, worker profile scout. Move or stop those first.".into()));
+        m.call(Call::SetProjectAccount { path: app.display().to_string(), account: None }).unwrap();
+        assert_eq!(remove(), Err("cursor is used by: workflow Watch A, workflow Fixer, worker profile scout. Move or stop those first.".into()));
+        settings.lock().unwrap()["connectors"].as_array_mut().unwrap().drain(..2);
+        assert_eq!(remove(), Err("cursor is used by: worker profile scout. Move or stop those first.".into()));
+        std::fs::remove_file(root.join("config/taste.json")).unwrap();
+        assert_eq!(remove(), Ok(Value::Null));
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "antigravity"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn removing_an_account_deletes_the_box_claude_token_kept_for_it() {
+        use crate::connectors::{Connectors, FileStorage};
+        let root = temp("remove-box-token");
+        let connectors = Arc::new(Connectors::new(FileStorage::new(root.join("store")), "/bin/pinned".into()));
+        connectors.connect_upstash(&crate::upstash::Keys::parse("box_abcdA1b2", "sk-ant-oat01-default").unwrap()).unwrap();
+        connectors.set_box_claude_token("cursor", "sk-ant-oat01-cc11").unwrap();
+        connectors.set_box_claude_token("codex", "sk-ant-oat01-dd22").unwrap();
+        let m = accounts_machine(&root);
+        let hub = connectors.clone();
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::GetSettings => Ok(serde_json::to_value(hub.get_settings()).unwrap()),
+            HubCall::RemoveBoxClaudeToken { name } => hub.remove_box_claude_token(&name).map(|kept| json!(kept)),
+            _ => Err("not in this test".into()),
+        }));
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into() }), Ok(Value::Null));
+        assert_eq!(connectors.box_claude_token("cursor"), None);
+        assert_eq!(connectors.box_claude_token("codex").as_deref(), Some("sk-ant-oat01-dd22"), "another account's token stays");
+        assert_eq!(connectors.get_settings().box_claude_tokens, BTreeMap::from([("codex".to_owned(), "…dd22".to_owned())]));
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into() }), Ok(Value::Null), "removing it again asks the hub for nothing");
         let _ = std::fs::remove_dir_all(root);
     }
 

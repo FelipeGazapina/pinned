@@ -53,7 +53,7 @@ function drawAccountList() {
   const list = document.getElementById("account-list");
   if (!list) return;
   const accounts = machines.get(accountsUi.machine)?.accounts ?? [];
-  list.innerHTML = `${accounts.map(accountCardHtml).join("")}<p class="error">${esc(accountsUi.error)}</p>`;
+  list.innerHTML = `${accounts.map(accountCardHtml).join("")}${removedBuiltinsHtml(accounts)}<p class="error">${esc(accountsUi.error)}</p>`;
   const input = list.querySelector(`[data-account="${accountsUi.replacing}"] [name=key]`);
   input?.focus();
 }
@@ -64,13 +64,26 @@ function limitText(a) {
   return `Limited: ${a.limit_reason || "a usage limit stopped this account"}${when ? `. Resumes ${when}.` : ". pinned tries it again soon."} Delegated tasks go to the next model on the ladder.`;
 }
 
+/** The built-in accounts the user removed from this machine, each a provider's own id, to add back. */
+function removedBuiltinsHtml(accounts) {
+  if (!accounts.length) return "";
+  const removed = Object.keys(PROVIDERS).filter((p) => p !== "opencode-go" && !accounts.some((a) => a.id === p));
+  return removed.length
+    ? `<div class="card removed-accounts"><div class="hint">Removed from this computer. Add one back to use it here again.</div>
+        <div class="actions start">${removed.map((p) => `<button class="secondary" data-action="add-back-account" data-provider="${p}">Add back ${esc(PROVIDERS[p])}</button>`).join("")}</div></div>`
+    : "";
+}
+
 function accountCardHtml(a) {
   const go = a.auth === "opencode-go";
   const status = !a.signed_in ? "Not signed in" : a.email ? `Signed in as ${[a.email, a.org, a.plan].filter(Boolean).join(" · ")}` : "Signed in";
-  const kept = go ? "Its API key is deleted from the machine." : "Its login stays on the machine, so adding it again finds it signed in.";
+  const kept = go
+    ? "Its API key is deleted from this computer."
+    : `A box Claude token kept for it is deleted. The ${esc(a.provider_name)} CLI's own login stays on this computer, so adding it again finds it signed in.`;
   const confirm =
     accountsUi.removing === a.id
-      ? `<div class="confirm" data-account="${esc(a.id)}">Remove ${esc(a.name)}? Projects that run under it go back to ${esc(accountName(accountsUi.machine, DEFAULT_ACCOUNT))}. ${kept}
+      ? `<div class="confirm" data-account="${esc(a.id)}">Remove ${esc(a.name)} on this computer? Boxes and your other computers keep their own accounts.
+           Running workers and Captains are not stopped: removal is refused while a tab, task, project, workflow or worker profile uses it. ${kept}
            <span class="actions start"><button class="secondary danger" data-action="confirm-remove-account">Remove</button>
            <button class="secondary" data-action="cancel-remove-account">Cancel</button></span></div>`
       : "";
@@ -91,7 +104,7 @@ function accountCardHtml(a) {
       <p>${esc(status)}</p>
       ${limit}
       <div class="actions start">${action}
-        ${a.builtin ? "" : `<button class="secondary danger" data-action="remove-account">Remove</button>`}</div>
+        ${a.id === DEFAULT_ACCOUNT ? "" : `<button class="secondary danger" data-action="remove-account">Remove</button>`}</div>
       ${replace}
     </div>${confirm}`;
 }
@@ -168,6 +181,19 @@ Object.assign(actions, {
       error.textContent = String(e);
       button.disabled = false;
     }
+  },
+  async "add-back-account"(button) {
+    const { machine } = accountsUi;
+    const { provider } = button.dataset;
+    button.disabled = true;
+    accountsUi.error = "";
+    try {
+      const added = await callOn(machine, { cmd: "add_account", provider, name: PROVIDERS[provider] });
+      setAccounts(machine, [...(machines.get(machine).accounts ?? []).filter((a) => a.id !== added.id), added]);
+    } catch (e) {
+      accountsUi.error = String(e);
+    }
+    drawAccountList();
   },
   "remove-account"(button) {
     accountsUi = { ...accountsUi, removing: cardAccount(button), replacing: null };
