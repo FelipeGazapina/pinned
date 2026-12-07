@@ -2008,10 +2008,7 @@ impl Machine {
             Call::PullRequests { paths, state, involvement, query, filters, limit } => {
                 let path = self.launch.path_env.as_deref();
                 let mut list = pulls::list(&home(), path, self.gh_repos(&paths), state, involvement, &query, &filters, limit)?;
-                let records = approver::records(self.orchestration_dir.as_deref());
-                for row in &mut list.rows {
-                    row.approval = approver::latest(&records, &row.url).cloned();
-                }
+                pulls::with_approvals(&mut list.rows, &approver::records(self.orchestration_dir.as_deref()));
                 json(list)
             }
             Call::PullRequestStack { repo, number } => json(pulls::stack(&home(), self.launch.path_env.as_deref(), &repo, number)?),
@@ -3213,6 +3210,7 @@ impl Machine {
             t.message = Some(reason.clone());
             t.updated = Some(unix_now());
         });
+        self.approver_ended_without_verdict(tab, format!("the Approver did not start: {}", pinned_lines::field(&reason)));
         let event = AgentEvent { status: AgentStatus::Failed, cwd: None, message: Some(reason), tab: Some(tab.to_owned()), session: None, title: None, resume_at: None, prompt: None, snapshot: None, permission_mode: None, hook_feedback: false, reply: None };
         self.settle_thread_task(tab, &event);
         self.emit_tabs();
@@ -3685,6 +3683,7 @@ impl Machine {
     /// Ends the tab's session and forgets it. Answers whether no tab is left.
     pub fn close_tab(&self, tab: &str) -> bool {
         self.escalations.cancel_for_tab(tab);
+        self.approver_ended_without_verdict(tab, "the Approver was closed before its verdict".into());
         let path = self.launch.path_env.clone();
         for id in self.delegates.running_under(tab) {
             let _ = self.delegates.cancel_tree(&id, "the parent tab closed", path.as_deref());
@@ -3900,33 +3899,36 @@ impl Machine {
             }
             approvals.insert(link.url.clone(), None);
         }
-        let started = self.start_approver(author, &link.url, &cwd, model, &settings);
+        let started = self.start_approver(author, &link, &cwd, model, &settings);
         if !started {
             self.approvals.lock().unwrap().remove(&link.url);
         }
     }
 
-    /// Reads the pull request at `url` and starts its Approver. False when nothing started: the
+    /// Reads the pull request `link` and starts its Approver. False when nothing started: the
     /// pull request is not open, is a draft, has no head, was judged at this head, or settled at once.
-    fn start_approver(&self, author: &str, url: &str, cwd: &Path, model: Option<String>, settings: &global::Settings) -> bool {
+    fn start_approver(&self, author: &str, link: &crate::stats::PrLink, cwd: &Path, model: Option<String>, settings: &global::Settings) -> bool {
         let path = self.launch.path_env.as_deref();
         let gh = |args: &[&str]| workspace::run(cwd, path, "gh", args).map_err(|e| match e {
             workspace::Failure::Missing => "the GitHub CLI is not installed on this machine".to_owned(),
             workspace::Failure::Said(said) => said,
         });
-        let view = match gh(&["pr", "view", "--json", approver::PR_FIELDS, "--", url]).and_then(|out| serde_json::from_str::<Value>(&out).map_err(|e| e.to_string())) {
+        let view = match gh(&["pr", "view", "--json", approver::PR_FIELDS, "--", &link.url]).and_then(|out| serde_json::from_str::<Value>(&out).map_err(|e| e.to_string())) {
             Ok(view) => view,
             Err(error) => {
-                eprintln!("pinned: the Approver could not read {url}: {error}");
+                let pr = approver::Pr { number: link.number, url: link.url.clone(), ..approver::Pr::default() };
+                let why = format!("pinned could not read the pull request, so the Approver did not score it: {}", pinned_lines::flat(&error, 300));
+                let approval = Approval::new(&pr, &Err(why.clone()), &[approver::Hold::NoVerdict(why)], unix_now());
+                self.report_approval(&LiveApproval { tab: String::new(), author: author.to_owned(), cwd: cwd.to_owned(), pr }, approval);
                 return false;
             }
         };
         let pr = approver::Pr::read(&view);
-        let judged = approver::latest(&approver::records(self.orchestration_dir.as_deref()), &pr.url).is_some_and(|a| a.head == pr.head);
+        let judged = approver::latest(&approver::records(self.orchestration_dir.as_deref()), &pr.url, &pr.head).is_some();
         if !pr.open || pr.draft || pr.head.is_empty() || judged {
             return false;
         }
-        let diff = gh(&["pr", "diff", "--", url]);
+        let diff = gh(&["pr", "diff", "--", &link.url]);
         let tastes = self.tastes();
         let repo = git_remote(cwd).and_then(|remote| repo_key(&remote));
         let taste = tastes.resolve(&captain_scope(&history::project_of(cwd)));
@@ -3947,12 +3949,13 @@ impl Machine {
         };
         let title = format!("Approver: PR #{}", live.pr.number);
         let brief = approver::brief(&approver::prompt(&profile, &settings.approval_profile), &live.pr, &diff, &taste.escalate_areas);
-        let id = self.add_tab(cwd.to_owned(), account, vec!["--name".to_owned(), title.clone(), brief], vec![], false, None);
+        let effort = profile.effort.filter(|_| account.provider == Provider::Claude).into_iter().flat_map(|effort| ["--effort".to_owned(), effort]);
+        let args = ["--name".to_owned(), title.clone()].into_iter().chain(effort).chain([brief]).collect();
+        let id = self.add_tab(cwd.to_owned(), account, args, vec![], false, None);
         let _ = self.tab(&id, |t| {
             t.make_read_only();
             t.title = Some(title.clone());
             t.model = Some(model.model.clone());
-            t.effort = profile.effort.clone();
             t.spawned_by = Some(author.to_owned());
         });
         let url = live.pr.url.clone();
@@ -3982,20 +3985,34 @@ impl Machine {
         self.approvals.lock().unwrap().iter().find(|(_, live)| live.as_ref().is_some_and(|live| live.tab == tab)).map(|(url, _)| url.clone())
     }
 
+    /// Takes the pull request the Approver in `tab` judges off the ones judged now, once.
+    fn take_approval_of(&self, tab: &str) -> Option<LiveApproval> {
+        let mut approvals = self.approvals.lock().unwrap();
+        let url = approvals.iter().find(|(_, live)| live.as_ref().is_some_and(|live| live.tab == tab)).map(|(url, _)| url.clone())?;
+        approvals.remove(&url).flatten()
+    }
+
     /// The Approver in `tab` ended its turn: its reply, read and validated, or why there is none,
     /// settles its pull request once, and its tab closes. A later turn end of the same tab finds
     /// nothing left to settle.
     fn approver_turn_ended(&self, tab: &str, event: &AgentEvent) {
-        let live = {
-            let mut approvals = self.approvals.lock().unwrap();
-            let url = approvals.iter().find(|(_, live)| live.as_ref().is_some_and(|live| live.tab == tab)).map(|(url, _)| url.clone());
-            url.and_then(|url| approvals.remove(&url)).flatten()
-        };
-        let Some(live) = live else { return };
+        let Some(live) = self.take_approval_of(tab) else { return };
         let verdict = match event.status {
             AgentStatus::Failed => Err(format!("the Approver's turn failed: {}", pinned_lines::field(event.message.as_deref().unwrap_or("the turn failed")))),
             _ => approver::verdict(&self.reply_of(tab, event).unwrap_or_default()),
         };
+        self.settle_and_close_approver(live, verdict);
+    }
+
+    /// The Approver in `tab` ends with no verdict, for `why`: its session ended, its start failed or
+    /// it was closed. Its pull request waits for the user, and its tab closes.
+    fn approver_ended_without_verdict(&self, tab: &str, why: String) {
+        if let Some(live) = self.take_approval_of(tab) {
+            self.settle_and_close_approver(live, Err(why));
+        }
+    }
+
+    fn settle_and_close_approver(&self, live: LiveApproval, verdict: Result<approver::Verdict, String>) {
         let Some(machine) = self.me.upgrade() else { return };
         std::thread::spawn(move || {
             let tab = live.tab.clone();
@@ -4004,26 +4021,11 @@ impl Machine {
         });
     }
 
-    /// The delegate pass's step for Approvers: one whose tab was closed before its verdict leaves
-    /// its pull request for the user.
-    fn end_approvals_of_closed_tabs(&self) {
-        let closed: Vec<LiveApproval> = {
-            let tabs = self.tabs.lock().unwrap();
-            let mut approvals = self.approvals.lock().unwrap();
-            let urls: Vec<String> = approvals.iter().filter(|(_, live)| live.as_ref().is_some_and(|live| !tabs.contains_key(&live.tab))).map(|(url, _)| url.clone()).collect();
-            urls.iter().filter_map(|url| approvals.remove(url).flatten()).collect()
-        };
-        for live in closed {
-            self.settle_approval(live, Err("the Approver was closed before its verdict".into()));
-        }
-    }
-
     /// Applies the owner's merge rule to `verdict` on the pull request as GitHub has it now: GitHub
     /// auto-merge on (never past branch protection), and only for the commit the Approver judged,
     /// when nothing holds it, else the pull request waits for the user. Auto-merge switched off, a
     /// push since the Approver read it, or a pull request pinned cannot read again holds it. Either
-    /// way the Approver's report goes on the pull request as one comment, the result is kept for the
-    /// PR list, and the Captain hears it.
+    /// way `report_approval` reports it.
     fn settle_approval(&self, live: LiveApproval, verdict: Result<approver::Verdict, String>) {
         let settings = self.global_settings();
         let taste = self.tastes().resolve(&captain_scope(&history::project_of(&live.cwd)));
@@ -4054,20 +4056,27 @@ impl Machine {
         holds.extend(approver::gate(&verdict, &now, settings.approval_threshold, Some(taste.escalate_over_lines)));
         let mut approval = Approval::new(&live.pr, &verdict, &holds, unix_now());
         if approval.outcome == Outcome::Merge {
-            let methods = [workspace::PrAction::AutoSquash, workspace::PrAction::AutoMerge, workspace::PrAction::AutoRebase];
-            let mut refused = String::new();
-            let merged = methods.into_iter().any(|method| match workspace::merge_at(&live.cwd, &live.pr.url, method, &live.pr.head, path) {
+            let methods = [(workspace::PrAction::AutoSquash, "squash"), (workspace::PrAction::AutoMerge, "merge"), (workspace::PrAction::AutoRebase, "rebase")];
+            let mut refused = vec![];
+            let merged = methods.into_iter().any(|(method, name)| match workspace::merge_at(&live.cwd, &live.pr.url, method, &live.pr.head, path) {
                 Ok(()) => true,
                 Err(error) => {
-                    refused = error;
+                    refused.push(format!("{name}: {}", pinned_lines::flat(&error, 200)));
                     false
                 }
             });
             if !merged {
                 approval.outcome = Outcome::Human;
-                approval.holds.push(format!("GitHub did not take auto-merge: {}", pinned_lines::flat(&refused, 300)));
+                approval.holds.push(format!("GitHub did not take auto-merge: {}", refused.join("; ")));
             }
         }
+        self.report_approval(&live, approval);
+    }
+
+    /// The Approver's report goes on the pull request as one comment, the result is kept for the PR
+    /// list, and the Captain hears it.
+    fn report_approval(&self, live: &LiveApproval, approval: Approval) {
+        let path = self.launch.path_env.as_deref();
         if workspace::run(&live.cwd, path, "gh", &["pr", "comment", "--body", &approval.comment(), "--", &live.pr.url]).is_err() {
             eprintln!("pinned: the Approver's report did not reach {}", live.pr.url);
         }
@@ -8004,7 +8013,6 @@ impl Machine {
                 machine.clear_answered_asks(Instant::now());
                 machine.end_questions_of_ended_tasks();
                 machine.end_reviews_of_ended_tasks();
-                machine.end_approvals_of_closed_tabs();
                 machine.note_user_waits(Instant::now());
                 machine.settle_plans();
                 machine.look_after_remotes(stopped);
@@ -8395,6 +8403,7 @@ impl Machine {
             self.sign_in_changed(&account);
         }
         let reason = stop_reason(task.and_then(|task| self.delegates.get(&task)).as_ref(), code);
+        self.approver_ended_without_verdict(tab, format!("the Approver's session ended before its verdict ({})", code.map_or("killed".to_owned(), |code| format!("exit {code}"))));
         self.end_session(tab, code);
         let _ = self.tab(tab, |t| {
             (t.session, t.background_wait, t.mcp, t.own_settings) = (None, None, None, None);
@@ -24150,7 +24159,7 @@ Have another model review a risky change before it goes ahead.";
         fn captain_with_pr_in(dir: PathBuf, on: bool, files: &[&str]) -> (Arc<Machine>, PathBuf, String) {
             let bin = dir.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
-            let gh = "#!/bin/sh\nhere=$(dirname \"$0\")\nprintf '%s\\n' \"$*\" >> \"$here/gh.log\"\ncase \"$1 $2\" in\n\"pr view\") cat \"$here/pr.json\" ;;\n\"pr diff\") [ -f \"$here/diff.fail\" ] && { echo 'could not find pull request diff' >&2; exit 1; }; printf 'diff --git a/src/parser.rs b/src/parser.rs\\n+fn parse() {}\\n' ;;\nesac\n";
+            let gh = "#!/bin/sh\nhere=$(dirname \"$0\")\nprintf '%s\\n' \"$*\" >> \"$here/gh.log\"\ncase \"$1 $2\" in\n\"pr view\") [ -f \"$here/view.fail\" ] && { echo 'HTTP 502: Bad Gateway' >&2; exit 1; }; cat \"$here/pr.json\" ;;\n\"pr merge\") if [ -f \"$here/merge.fail\" ]; then echo \"refused $4\" >&2; exit 1; fi ;;\n\"pr diff\") [ -f \"$here/diff.fail\" ] && { echo 'could not find pull request diff' >&2; exit 1; }; printf 'diff --git a/src/parser.rs b/src/parser.rs\\n+fn parse() {}\\n' ;;\nesac\n";
             std::fs::write(bin.join("gh"), gh).unwrap();
             std::fs::set_permissions(bin.join("gh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
             let files: Vec<Value> = files.iter().map(|path| json!({ "path": path })).collect();
@@ -24210,7 +24219,104 @@ Have another model review a risky change before it goes ahead.";
         fn settled(dir: &Path) -> Approval {
             wait_for("the report on the pull request", || gh_log(dir).contains("pr comment"));
             wait_for("the record", || !approver::records(Some(&dir.join("config"))).is_empty());
-            approver::latest(&approver::records(Some(&dir.join("config"))), URL).unwrap().clone()
+            approver::records(Some(&dir.join("config"))).pop().unwrap()
+        }
+
+        /// What the Captain in `captain` hears, once it holds `wanted`.
+        fn heard(m: &Machine, captain: &str, wanted: &str) -> String {
+            let told = std::cell::RefCell::new(String::new());
+            wait_for("the Captain hears", || {
+                if let Some((text, _, claim)) = m.delegates.claim_news(captain) {
+                    m.delegates.confirm_claim(claim);
+                    told.borrow_mut().push_str(&text);
+                }
+                told.borrow().contains(wanted)
+            });
+            told.into_inner()
+        }
+
+        /// An Approver that ended with no verdict, in `end`: its pull request waits for the user
+        /// with the one hold `why` accepts, the Captain hears, its tab closes, and the pull request
+        /// is free for the next Approver.
+        fn ended_without_verdict(name: &str, end: impl FnOnce(&Machine, &str), why: impl Fn(&str) -> bool) {
+            let (m, dir, captain) = captain_with_pr(name, true, &["src/parser.rs"]);
+            let approver = approver_tab(&m);
+            end(&m, &approver);
+            let kept = settled(&dir);
+            assert_eq!((kept.score, kept.outcome, kept.holds.len()), (None, Outcome::Human, 1), "{:?}", kept.holds);
+            assert!(why(&kept.holds[0]), "{:?}", kept.holds);
+            assert!(!merged(&gh_log(&dir)), "{}", gh_log(&dir));
+            let told = heard(&m, &captain, "espera sua revisão");
+            assert!(told.contains(&format!("[pinned] Approver on PR #12 ({URL}): no valid verdict, espera sua revisão: {}", kept.holds[0])), "{told}");
+            wait_for("the Approver's tab closed", || !m.tabs.lock().unwrap().contains_key(&approver));
+            assert!(!m.approvals.lock().unwrap().contains_key(URL), "the pull request is free for the next Approver");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn an_approver_whose_session_ends_before_its_verdict_leaves_it_for_the_human() {
+            let kill = |m: &Machine, approver: &str| {
+                let pid = || m.tab(approver, |t| t.session.as_ref().and_then(pty::Session::pid)).unwrap();
+                wait_for("the Approver's session", || pid().is_some());
+                let pid = pid().unwrap() as i32;
+                // SAFETY: the pid is the fake Approver's, which this test started and has not reaped.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            };
+            ended_without_verdict("approver-exited", kill, |why| why.starts_with("the Approver's session ended before its verdict ("));
+        }
+
+        #[test]
+        fn an_approver_closed_before_its_verdict_leaves_it_for_the_human() {
+            ended_without_verdict("approver-closed", |m, approver| assert!(!m.close_tab(approver)), |why| why == "the Approver was closed before its verdict");
+        }
+
+        #[test]
+        fn an_approver_whose_start_fails_leaves_it_for_the_human() {
+            let first_run = |m: &Machine, approver: &str| m.end_start(approver, "claude shows a sign-in screen".into());
+            ended_without_verdict("approver-start-failed", first_run, |why| why == "the Approver did not start: \"claude shows a sign-in screen\"");
+        }
+
+        #[test]
+        fn a_pull_request_pinned_cannot_read_leaves_it_for_the_human_and_the_captain_hears() {
+            let dir = temp("approver-no-view");
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            std::fs::write(dir.join("bin/view.fail"), "").unwrap();
+            let (m, dir, captain) = captain_with_pr_in(dir, true, &["src/parser.rs"]);
+            let kept = settled(&dir);
+            assert_eq!((kept.pr, kept.score, kept.outcome), (12, None, Outcome::Human));
+            assert_eq!(kept.holds, ["pinned could not read the pull request, so the Approver did not score it: HTTP 502: Bad Gateway"]);
+            let told = heard(&m, &captain, "espera sua revisão");
+            assert!(told.contains(&format!("[pinned] Approver on PR #12 ({URL}): no valid verdict, espera sua revisão: pinned could not read the pull request")), "{told}");
+            wait_for("the pull request freed", || !m.approvals.lock().unwrap().contains_key(URL));
+            assert_eq!(m.tabs.lock().unwrap().keys().filter(|id| **id != captain).count(), 0, "no Approver opened");
+            std::fs::remove_file(dir.join("bin/view.fail")).unwrap();
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            approver_tab(&m);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn every_merge_method_github_refuses_is_named() {
+            let refuse = |_: &Machine, dir: &Path| std::fs::write(dir.join("bin/merge.fail"), "").unwrap();
+            let (log, kept) = judged_after("approver-refused", &["src/parser.rs"], &verdict(99, "small", "low"), refuse);
+            assert_eq!(log.lines().filter(|line| line.starts_with("pr merge --auto")).count(), 3, "{log}");
+            assert_eq!((kept.outcome, kept.holds), (Outcome::Human, vec!["GitHub did not take auto-merge: squash: gh: refused --squash; merge: gh: refused --merge; rebase: gh: refused --rebase".to_owned()]));
+        }
+
+        #[test]
+        fn the_approver_profiles_effort_reaches_its_launch() {
+            let dir = temp("approver-effort");
+            let mut tastes = Tastes::default();
+            tastes.set_worker_profiles(None, vec![crate::profiles::WorkerProfile { effort: Some("low".into()), ..approver::default_profile() }]).unwrap();
+            crate::taste::save(&tastes, Some(&dir.join("config"))).unwrap();
+            let (m, dir, _) = captain_with_pr_in(dir, true, &["src/parser.rs"]);
+            let approver = approver_tab(&m);
+            let args = dir.join(format!("claude.{approver}"));
+            wait_for("the Approver's start", || args.exists());
+            let args: Vec<String> = std::fs::read_to_string(args).unwrap().split('\0').map(str::to_owned).collect();
+            assert!(args.windows(2).any(|pair| pair == ["--effort", "low"]), "{args:?}");
+            assert_eq!(m.tab(&approver, |t| t.effort.clone()).unwrap().as_deref(), Some("low"));
+            let _ = std::fs::remove_dir_all(dir);
         }
 
         fn merged(log: &str) -> bool {
@@ -24291,7 +24397,7 @@ Have another model review a risky change before it goes ahead.";
             };
             let (log, kept) = judged_after("approver-running", &["src/parser.rs"], &verdict(99, "small", "low"), running);
             assert!(!merged(&log), "{log}");
-            assert_eq!((kept.outcome, kept.holds), (Outcome::Human, vec!["checks still running: test".to_owned()]));
+            assert_eq!((kept.outcome, kept.holds), (Outcome::Human, vec!["checks still running: test".to_owned(), "no check has passed on it".to_owned()]));
         }
 
         #[test]
@@ -24358,15 +24464,7 @@ Have another model review a risky change before it goes ahead.";
             assert!(args.contains(approver::DEFAULT_PROMPT) && args.contains("<pr>\nChanged files (34 lines):\nsrc/parser.rs") && !args.contains("--resume"), "{args}");
             m.record_event(done(&approver, &verdict(91, "medium", "medium")));
             wait_for("the worker's PR settled", || m.approver_of_url(URL).is_none());
-            let told = std::cell::RefCell::new(String::new());
-            wait_for("the Captain hears", || {
-                if let Some((text, _, claim)) = m.delegates.claim_news(&captain) {
-                    m.delegates.confirm_claim(claim);
-                    told.borrow_mut().push_str(&text);
-                }
-                told.borrow().contains("score 91/100")
-            });
-            let told = told.into_inner();
+            let told = heard(&m, &captain, "score 91/100");
             assert!(told.contains(&format!("[pinned] Approver on PR #12 ({URL}): score 91/100, merge automático.")), "{told}");
             let _ = std::fs::remove_dir_all(dir);
         }

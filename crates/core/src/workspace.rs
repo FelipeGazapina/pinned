@@ -612,13 +612,15 @@ pub(crate) enum Failure {
     Said(String),
 }
 
+/// Runs `program` in `cwd`. `Missing` when the program is not there; a `cwd` that is not there
+/// says so instead.
 pub(crate) fn run(cwd: &Path, path: Option<&str>, program: &str, args: &[&str]) -> Result<String, Failure> {
     let mut command = crate::process::command(program);
     command.args(args).current_dir(cwd).stdin(Stdio::null());
     if let Some(path) = path {
         command.env("PATH", path);
     }
-    let out = command.output().map_err(|_| Failure::Missing)?;
+    let out = command.output().map_err(|_| if cwd.is_dir() { Failure::Missing } else { Failure::Said(format!("the folder {} is not on this machine", cwd.display())) })?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
@@ -731,6 +733,17 @@ mod tests {
                 assert_eq!(std::fs::read_to_string(&log).unwrap(), "pr view --json headRefOid -- 12\n", "{action:?} {view}");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_is_gone_is_not_taken_for_a_missing_gh() {
+        let (dir, log, path) = fake_gh("echo '{\"headRefOid\":\"4e7d0c2\"}'");
+        let gone = dir.path().join("gone");
+        assert_eq!(pr_action(&gone, "12", PrAction::Squash, Some("9f2c1ab"), Some(&path)), Err(format!("gh: the folder {} is not on this machine", gone.display())));
+        assert!(!log.exists(), "gh never ran");
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(pr_action(dir.path(), "12", PrAction::Squash, Some("9f2c1ab"), Some(&empty.path().display().to_string())), Err("the GitHub CLI isn't installed on this machine. Install gh and run `gh auth login`.".to_owned()));
     }
 
     #[test]

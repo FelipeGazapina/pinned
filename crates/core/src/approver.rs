@@ -97,6 +97,8 @@ pub struct Pr {
     pub open: bool,
     pub draft: bool,
     pub conflict: bool,
+    /// GitHub has not worked out yet whether it merges cleanly.
+    pub mergeable_unknown: bool,
     /// The changed files GitHub listed, which may be fewer than `changed`.
     pub files: Vec<String>,
     /// How many files the pull request changes.
@@ -106,6 +108,8 @@ pub struct Pr {
     pub lines: u64,
     /// How many checks reported on the head.
     pub checks: usize,
+    /// How many of them succeeded.
+    pub passed: usize,
     /// The checks that failed, by name.
     pub failed: Vec<String>,
     /// The checks still running, by name.
@@ -120,6 +124,7 @@ impl Pr {
         let failed = |check: &&Value| {
             matches!(check["conclusion"].as_str(), Some("FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE" | "STALE")) || matches!(check["state"].as_str(), Some("FAILURE" | "ERROR"))
         };
+        let passed = |check: &&Value| check["conclusion"] == "SUCCESS" || check["state"] == "SUCCESS";
         let pending = |check: &&Value| match check["state"].as_str() {
             Some(state) => matches!(state, "PENDING" | "EXPECTED"),
             None => check["status"].as_str().is_some_and(|status| status != "COMPLETED"),
@@ -132,11 +137,13 @@ impl Pr {
             open: view["state"] == "OPEN",
             draft: view["isDraft"] == true,
             conflict: view["mergeable"] == "CONFLICTING",
+            mergeable_unknown: !matches!(view["mergeable"].as_str(), Some("MERGEABLE" | "CONFLICTING")),
             files: view["files"].as_array().into_iter().flatten().filter_map(|f| f["path"].as_str().map(str::to_owned)).collect(),
             changed: view["changedFiles"].as_u64().unwrap_or_default(),
             labels: view["labels"].as_array().into_iter().flatten().filter_map(|l| l["name"].as_str().map(str::to_owned)).collect(),
             lines: view["additions"].as_u64().unwrap_or_default() + view["deletions"].as_u64().unwrap_or_default(),
             checks: checks.len(),
+            passed: checks.iter().filter(passed).count(),
             failed: checks.iter().filter(failed).map(name).collect(),
             pending: checks.iter().filter(pending).map(name).collect(),
         }
@@ -146,7 +153,7 @@ impl Pr {
 /// What a changed path always leaves for a person, by the words in its name (`src/auth/login.rs`
 /// and `src/AuthService.ts` are auth, `scripts/release.sh` a release), by a longer word anywhere in
 /// its file name (`loginForm.js`, `userPasswords.ts`), and by where pinned keeps its wire contract
-/// and HTTP routes. A false match only leaves the merge to the user.
+/// and its HTTP API (`crates/server/src/http.rs` holds `ROUTES`). A false match only leaves the merge to the user.
 pub fn always_human(path: &str) -> Option<&'static str> {
     const WORDS: [(&str, &[&str]); 6] = [
         ("release", &["release", "releases", "changelog", "version"]),
@@ -170,7 +177,7 @@ pub fn always_human(path: &str) -> Option<&'static str> {
     if file == "agents.md" || file == "claude.md" {
         return Some("owner rules");
     }
-    if file == "wire.rs" || lower.starts_with("crates/core/wire-contract/") || lower.starts_with("crates/server/src/routes") {
+    if file == "wire.rs" || lower.starts_with("crates/core/wire-contract/") || lower.starts_with("crates/server/src/routes") || lower == "crates/server/src/http.rs" {
         return Some("the wire contract or the HTTP API");
     }
     if lower.starts_with(".github/workflows/") || lower.contains("/.github/workflows/") {
@@ -257,8 +264,8 @@ impl Hold {
 /// The owner's merge rule. No hold merges: the score reaches `threshold`, the change is not both
 /// high severity and big, the Approver does not decline, nothing on the always-human list is
 /// touched (by path, by label or as the Approver named it), GitHub listed every changed file, it is
-/// within `over_lines` when the owner set it, and its checks allow it (some ran, all passed, no
-/// conflict, open and not a draft).
+/// within `over_lines` when the owner set it, and its checks allow it (one succeeded, none failed or
+/// runs, GitHub knows it merges cleanly, open and not a draft).
 pub fn gate(verdict: &Result<Verdict, String>, pr: &Pr, threshold: u8, over_lines: Option<u32>) -> Vec<Hold> {
     let mut holds = vec![];
     match verdict {
@@ -300,12 +307,17 @@ pub fn gate(verdict: &Result<Verdict, String>, pr: &Pr, threshold: u8, over_line
     }
     if pr.checks == 0 {
         holds.push(Hold::Checks("no check has run on it".into()));
+    } else if pr.passed == 0 {
+        holds.push(Hold::Checks("no check has passed on it".into()));
     }
     if !pr.open {
         holds.push(Hold::Checks("it is not open".into()));
     }
     if pr.conflict {
         holds.push(Hold::Checks("it conflicts with its base branch".into()));
+    }
+    if pr.mergeable_unknown {
+        holds.push(Hold::Checks("GitHub has not worked out yet whether it merges cleanly".into()));
     }
     if pr.draft {
         holds.push(Hold::Checks("it is a draft".into()));
@@ -416,9 +428,10 @@ pub fn records(dir: Option<&Path>) -> Vec<Approval> {
     dir.and_then(|d| std::fs::read(d.join(RECORD_FILE)).ok()).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
 }
 
-/// The latest approval of the pull request at `url`.
-pub fn latest<'a>(records: &'a [Approval], url: &str) -> Option<&'a Approval> {
-    records.iter().rev().find(|a| a.url == url)
+/// The latest approval of the pull request at `url` on the commit `head`. One on another commit,
+/// from before a push, judged something else.
+pub fn latest<'a>(records: &'a [Approval], url: &str, head: &str) -> Option<&'a Approval> {
+    records.iter().rev().find(|a| a.url == url && a.head == head)
 }
 
 /// Keeps `approval` in `dir`, dropping the oldest past `RECORD_KEEP`.
@@ -595,11 +608,13 @@ mod tests {
 
     #[test]
     fn the_wire_contract_and_the_http_routes_always_wait_for_the_human() {
-        for path in ["crates/core/src/wire.rs", "crates/core/wire-contract/current.json", "crates/core/wire-contract/v0.18.20.json", "crates/server/src/routes.rs", "crates/server/src/routes/pulls.rs", "other/crate/src/wire.rs"] {
+        for path in ["crates/core/src/wire.rs", "crates/core/wire-contract/current.json", "crates/core/wire-contract/v0.18.20.json", "crates/server/src/http.rs", "crates/server/src/routes.rs", "crates/server/src/routes/pulls.rs", "other/crate/src/wire.rs"] {
             assert_eq!(always_human(path), Some("the wire contract or the HTTP API"), "{path}");
         }
         assert_eq!(outcome(&reply(100, "small", "low"), &["crates/core/src/wire.rs"]), (Outcome::Human, vec!["it touches the wire contract or the HTTP API (crates/core/src/wire.rs), which always needs a person".to_owned()]));
+        assert_eq!(outcome(&reply(100, "small", "low"), &["crates/server/src/http.rs"]), (Outcome::Human, vec!["it touches the wire contract or the HTTP API (crates/server/src/http.rs), which always needs a person".to_owned()]));
         assert_eq!(always_human("crates/core/src/wire_contract_check.rs"), None);
+        assert_eq!(always_human("crates/server/src/http_client.rs"), None);
     }
 
     #[test]
@@ -648,9 +663,23 @@ mod tests {
         let read = Pr::read(&view);
         assert_eq!((read.failed.clone(), read.pending.clone(), read.lines), (vec!["test".to_owned(), "ci/lint".to_owned()], vec!["e2e".to_owned()], 610));
         let holds: Vec<String> = gate(&verdict(&reply(99, "small", "low")), &read, 90, Some(500)).iter().map(Hold::text).collect();
-        assert_eq!(holds, ["it changes 610 lines, over the owner's 500", "failing checks: test, ci/lint", "checks still running: e2e", "it conflicts with its base branch", "it is a draft"]);
-        let running = Pr { failed: vec![], conflict: false, draft: false, ..read };
+        assert_eq!(holds, ["it changes 610 lines, over the owner's 500", "failing checks: test, ci/lint", "checks still running: e2e", "no check has passed on it", "it conflicts with its base branch", "it is a draft"]);
+        let running = Pr { failed: vec![], conflict: false, draft: false, passed: 1, ..read };
         assert_eq!(gate(&verdict(&reply(99, "small", "low")), &running, 90, None).iter().map(Hold::text).collect::<Vec<_>>(), ["checks still running: e2e"], "a check still running holds the merge: the checks must allow it now");
+    }
+
+    #[test]
+    fn a_merge_github_has_not_worked_out_or_checks_that_all_skipped_wait_for_the_human() {
+        let read = |mergeable: &str, checks: Value| {
+            let view = json!({ "number": 12, "url": "u", "state": "OPEN", "headRefOid": "9f2c", "mergeable": mergeable, "changedFiles": 1, "files": [{ "path": "src/parser.rs" }], "statusCheckRollup": checks });
+            gate(&verdict(&reply(99, "small", "low")), &Pr::read(&view), 90, None).iter().map(Hold::text).collect::<Vec<_>>()
+        };
+        let passed = json!([{ "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS" }]);
+        assert_eq!(read("UNKNOWN", passed.clone()), ["GitHub has not worked out yet whether it merges cleanly"]);
+        assert_eq!(read("MERGEABLE", passed), Vec::<String>::new());
+        let skipped = json!([{ "name": "test", "status": "COMPLETED", "conclusion": "SKIPPED" }, { "name": "lint", "status": "COMPLETED", "conclusion": "NEUTRAL" }]);
+        assert_eq!(read("MERGEABLE", skipped), ["no check has passed on it"]);
+        assert_eq!(read("MERGEABLE", json!([{ "context": "ci/build", "state": "SUCCESS" }])), Vec::<String>::new(), "a commit status that succeeded");
     }
 
     #[test]
@@ -711,7 +740,10 @@ mod tests {
         let second = Approval { head: "a1b2".into(), outcome: Outcome::Merge, holds: vec![], ..first.clone() };
         record(Some(&dir), first).unwrap();
         record(Some(&dir), second.clone()).unwrap();
-        assert_eq!(latest(&records(Some(&dir)), "https://github.com/acme/site/pull/12"), Some(&second));
+        let kept = records(Some(&dir));
+        assert_eq!(latest(&kept, "https://github.com/acme/site/pull/12", "a1b2"), Some(&second));
+        assert_eq!(latest(&kept, "https://github.com/acme/site/pull/12", "9f2c").map(|a| a.outcome), Some(Outcome::Human), "the result on the head before the push");
+        assert_eq!(latest(&kept, "https://github.com/acme/site/pull/12", "c5d6"), None, "nothing judged the head after another push");
         assert_eq!(serde_json::to_value(&second).unwrap()["outcome"], "merge");
         let _ = std::fs::remove_dir_all(dir);
     }
