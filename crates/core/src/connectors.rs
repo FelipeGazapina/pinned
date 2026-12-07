@@ -1698,6 +1698,18 @@ impl Store {
         })
     }
 
+    /// Whether `workflow` itself works on the Linear issue `id`: one of its Slack threads filed or
+    /// took it, or its trigger already started on it. A workflow takes a ticket once; another
+    /// workflow whose trigger matches takes it too, after `ticket_busy` lets it.
+    fn works_on(&self, workflow: &str, id: &str) -> bool {
+        self.connectors.iter().find(|c| c.id == workflow).is_some_and(|c| c.created.values().any(|f| f.id == id) || c.handled.iter().any(|h| h == id))
+    }
+
+    /// Every issue a workflow's Slack thread filed or took, as (workflow, thread key, issue id).
+    fn filed(&self) -> Vec<(String, String, String)> {
+        self.connectors.iter().flat_map(|c| c.created.iter().map(|(thread, f)| (c.id.clone(), thread.clone(), f.id.clone()))).collect()
+    }
+
     /// Gives the Slack thread's session the existing `issue` to work on, unless another session
     /// already works on it. The thread asked for the issue, so `Fix::Ask` doesn't wait for a reply.
     fn take(&mut self, connector: &str, channel: &str, thread: &str, issue: &linear::Issue) -> Result<Filed, String> {
@@ -1751,11 +1763,14 @@ impl Store {
         let opening_ids: std::collections::HashSet<String> = found.iter().filter(|(_, f)| f.opens_session()).map(|(id, _)| id.clone()).collect();
         let mut github_starts: HashMap<String, usize> = HashMap::new();
         let mut pending_pr_guards: Vec<(String, String)> = Vec::new();
+        let filed = self.filed();
         for (id, found) in found {
             // Framed as data from outside pinned on a hub's team, and wherever app posts reach.
             let framed = team || self.reads_apps(&id);
+            // A label trigger's watermark stays, so an issue skipped while another workflow's run
+            // works on it is found again at a later check, once that run ended.
             if let Found::Issue(issue) = &found {
-                if self.working_on(&issue.id).is_some_and(|(owner, _)| owner.id != id) {
+                if self.works_on(&id, &issue.id) || ticket_busy(runs, &filed, &id, &issue.id) {
                     continue;
                 }
             }
@@ -1827,7 +1842,9 @@ impl Store {
             let observed = matches!(found, Found::Observed { .. });
             let github_issue = matches!(found, Found::GithubIssue(_));
             if observed || github_issue || (connector.graph.is_some() && matches!(found, Found::Issue(_) | Found::Mention { .. })) {
-                if subject_taken(runs, &key) || self.handled(&key) || settled.starts.iter().any(|start| subject_key(&start.subject) == key) {
+                // An issue another workflow handled is this workflow's to take too (`works_on` above).
+                let handled = !matches!(found, Found::Issue(_)) && self.handled(&key);
+                if subject_taken(runs, &key) || handled || settled.starts.iter().any(|start| subject_key(&start.subject) == key) {
                     continue;
                 }
                 if github_issue && github_starts.get(&id).copied().unwrap_or(0) >= GITHUB_STARTS_PER_CHECK {
@@ -2044,6 +2061,7 @@ impl Store {
     /// starts nothing and comes back in the last list.
     fn fire_changes(&mut self, fires: Vec<Fire>, now: DateTime<Utc>, exe: &str, runs: &[runner::Run]) -> (Vec<GraphStart>, Vec<(Run, ChangeFire)>, Vec<Fire>) {
         let (mut starts, mut work, mut unstarted) = (Vec::<GraphStart>::new(), vec![], vec![]);
+        let filed = self.filed();
         for fire in fires {
             let Some(c) = self.connectors.iter().find(|c| c.id == fire.workflow && c.enabled) else {
                 unstarted.push(fire);
@@ -2053,7 +2071,9 @@ impl Store {
             let subject = found.subject();
             if c.graph.is_some() {
                 let key = subject_key(&subject);
-                let taken = subject_taken(runs, &key) || starts.iter().any(|start| start.connector == c.id && subject_key(&start.subject) == key);
+                let taken = subject_taken(runs, &key)
+                    || ticket_busy(runs, &filed, &c.id, &key)
+                    || starts.iter().any(|start| start.connector == c.id && subject_key(&start.subject) == key);
                 match found.trigger(now) {
                     Some(input) if !taken => starts.push(GraphStart {
                         connector: c.id.clone(),
@@ -2780,9 +2800,10 @@ enum Field {
     Assignee,
 }
 
-/// One Linear write pinned made: the status name or the assignee's id it set, None for any value
-/// (an issue pinned created).
+/// One Linear write a workflow made: the status name or the assignee's id it set, None for any
+/// value (an issue it created).
 struct OwnWrite {
+    workflow: String,
     issue: String,
     field: Field,
     to: Option<String>,
@@ -2816,15 +2837,16 @@ fn within(a: DateTime<Utc>, b: DateTime<Utc>, window: Duration) -> bool {
 }
 
 impl Guards {
-    /// Keeps a write pinned makes to Linear, for `OWN_WRITES_KEPT`.
-    fn wrote(&mut self, issue: &str, field: Field, to: Option<&str>, now: DateTime<Utc>) {
+    /// Keeps a write `workflow` makes to Linear, for `OWN_WRITES_KEPT`.
+    fn wrote(&mut self, workflow: &str, issue: &str, field: Field, to: Option<&str>, now: DateTime<Utc>) {
         self.writes.retain(|w| within(w.at, now, OWN_WRITES_KEPT));
-        self.writes.push(OwnWrite { issue: issue.to_owned(), field, to: to.map(str::to_owned), at: now });
+        self.writes.push(OwnWrite { workflow: workflow.to_owned(), issue: issue.to_owned(), field, to: to.map(str::to_owned), at: now });
     }
 
-    /// Whether `change` sets what pinned wrote to its issue, within `ECHO_WINDOW` of the write.
-    fn echo(&self, change: &linear::Change, at: DateTime<Utc>) -> bool {
-        self.writes.iter().any(|w| {
+    /// Whether `change` sets what `workflow` itself wrote to its issue, within `ECHO_WINDOW` of the
+    /// write. Another workflow's trigger takes the change: that is how one workflow hands a ticket on.
+    fn echo(&self, workflow: &str, change: &linear::Change, at: DateTime<Utc>) -> bool {
+        self.writes.iter().filter(|w| w.workflow == workflow).any(|w| {
             let same = match (w.field, change.kind) {
                 (Field::State, linear::ChangeKind::Status) => {
                     w.to.as_deref().is_none_or(|to| change.to_state.as_deref().is_some_and(|state| fold(state) == fold(to)))
@@ -2842,7 +2864,7 @@ impl Guards {
     /// changes this check's read took, as (workflow, issue, change time), that have not started
     /// yet: they count as starts.
     fn refusal(&self, workflow: &str, change: &linear::Change, at: DateTime<Utc>, pending: &[(String, String, DateTime<Utc>)]) -> Option<Refusal> {
-        if self.echo(change, at) {
+        if self.echo(workflow, change, at) {
             return Some(Refusal::Echo);
         }
         let issue = &change.issue_id;
@@ -4330,7 +4352,7 @@ impl Connectors {
                     *pass.skipped.entry(b.connector.id.clone()).or_default() += 1;
                     continue;
                 }
-                if self.guards.lock().unwrap().echo(&change, at) {
+                if self.guards.lock().unwrap().echo(&b.connector.id, &change, at) {
                     self.refuse(&b.connector.id, &key, &change.issue_id, Refusal::Echo, now);
                     continue;
                 }
@@ -4400,10 +4422,10 @@ impl Connectors {
         }
     }
 
-    /// Keeps a write pinned makes to a Linear issue, so the change it makes is not taken as
-    /// someone else's (`Guards::echo`).
-    fn wrote(&self, issue: &str, field: Field, to: Option<&str>) {
-        self.guards.lock().unwrap().wrote(issue, field, to, Utc::now());
+    /// Keeps a write `workflow` makes to a Linear issue, so the change it makes does not start
+    /// `workflow` again (`Guards::echo`).
+    fn wrote(&self, workflow: &str, issue: &str, field: Field, to: Option<&str>) {
+        self.guards.lock().unwrap().wrote(workflow, issue, field, to, Utc::now());
     }
 
     /// The won fire of `workflow` whose run did not start: the claim is given back, and its change
@@ -4824,14 +4846,15 @@ impl Connectors {
     }
 
     async fn drain_pending_starts(&self, now: DateTime<Utc>, admits: Option<fn(&Connector) -> bool>, errors: &mut Vec<String>) {
-        let queued: Vec<(String, bool, Graph, Vec<PendingStart>)> = {
+        let (queued, filed): (Vec<(String, bool, Graph, Vec<PendingStart>)>, _) = {
             let store = self.store.lock().unwrap();
-            store
+            let queued = store
                 .connectors
                 .iter()
                 .filter(|c| !c.pending_starts.is_empty() && admits.map_or(true, |admit| admit(c)))
                 .map(|c| (c.id.clone(), c.enabled, run_graph(c), c.pending_starts.clone()))
-                .collect()
+                .collect();
+            (queued, store.filed())
         };
         for (wf_id, enabled, graph, items) in queued {
             if !enabled {
@@ -4880,7 +4903,12 @@ impl Connectors {
                             }
                         })
                     });
-                    (same_direct, run_open(&runs, &wf_id, &item.subject))
+                    // Another workflow's run on the ticket goes first: this start waits queued.
+                    let ticket_taken = match &item.subject {
+                        Subject::LinearIssue { issue } if is_ticket(&item.subject) => ticket_busy(&runs, &filed, &wf_id, issue),
+                        _ => false,
+                    };
+                    (same_direct, run_open(&runs, &wf_id, &item.subject) || ticket_taken)
                 };
                 if already_ran_same_direct {
                     self.remove_pending_start(&wf_id, &item.id, errors);
@@ -6120,13 +6148,17 @@ impl Connectors {
                 if !hit.is_linear_change && already_seen {
                     continue;
                 }
+                // One of this workflow's Slack threads works on the issue. Another workflow's ticket
+                // is this one's to take too: its start waits in `pending_starts` while that
+                // workflow's run works on it (`drain_pending_starts`).
                 let issue_owned = match &hit.subject {
                     Subject::LinearIssue { issue } if !hit.is_linear_change && hit.observed_check.is_none() && !is_github_hit => {
-                        store.working_on(issue).is_some_and(|(owner, thread)| owner.id != c.id || thread.is_some())
+                        c.created.values().any(|f| &f.id == issue)
                     }
                     _ => false,
                 };
                 let other_handles_subject = !is_github_pr_hit
+                    && !is_ticket(&hit.subject)
                     && store.connectors.iter().any(|other| other.id != c.id && other.handled.iter().any(|h| h == &raw_key));
                 (graph, seen_key, store.workflow_bot_id(&c.id), c.join_gen, issue_owned, other_handles_subject)
             };
@@ -6673,7 +6705,7 @@ impl Connectors {
         }
         let key = self.key(LINEAR_KEY).ok_or("Linear is not connected")?;
         // Kept before the write, so a check that reads the move while Linear answers knows it.
-        self.wrote(&issue, Field::State, Some(&column));
+        self.wrote(connector, &issue, Field::State, Some(&column));
         linear::move_issue(&key, &issue, &column).await?;
         Ok(format!("moved the issue to {column}"))
     }
@@ -6750,8 +6782,8 @@ impl Connectors {
         let description = format!("{}\n\nSlack thread: {link}", description.trim());
         let issue = linear::create_issue(&key, team, title.trim(), &description, label, assignee).await?;
         // Whatever status and assignee the new issue got, pinned set them.
-        self.wrote(&issue.id, Field::State, None);
-        self.wrote(&issue.id, Field::Assignee, None);
+        self.wrote(connector, &issue.id, Field::State, None);
+        self.wrote(connector, &issue.id, Field::Assignee, None);
         // The next filing's decision model must see the issue this one created.
         self.titles.lock().unwrap().remove(team);
         let filed = Filed { id: issue.id, identifier: issue.identifier, url: issue.url };
@@ -6788,8 +6820,8 @@ impl Connectors {
         let description = format!("{}\n\nPostHog issue: {url}", description.trim());
         let issue = linear::create_issue(&linear_key, &team, title.trim(), &description, &label, assignee).await?;
         // Whatever status and assignee the new issue got, pinned set them.
-        self.wrote(&issue.id, Field::State, None);
-        self.wrote(&issue.id, Field::Assignee, None);
+        self.wrote(connector, &issue.id, Field::State, None);
+        self.wrote(connector, &issue.id, Field::Assignee, None);
         self.titles.lock().unwrap().remove(&team);
         let filed = Filed { id: issue.id, identifier: issue.identifier, url: issue.url };
         let mut store = self.store.lock().unwrap();
@@ -7385,6 +7417,15 @@ fn subject_key(subject: &Subject) -> String {
 
 fn run_open(runs: &[runner::Run], connector: &str, subject: &Subject) -> bool {
     runs.iter().any(|run| run.connector == connector && &run.subject == subject && matches!(run.status, Status::Running | Status::Waiting))
+}
+
+/// Whether a live run of a workflow other than `workflow` works on the Linear issue `id`: the
+/// issue is its subject, or its Slack thread filed or took it (`filed`, from `Store::filed`).
+fn ticket_busy(runs: &[runner::Run], filed: &[(String, String, String)], workflow: &str, id: &str) -> bool {
+    runs.iter().filter(|run| run.connector != workflow && matches!(run.status, Status::Running | Status::Waiting)).any(|run| {
+        let key = subject_key(&run.subject);
+        key == id || filed.iter().any(|(on, thread, issue)| on == &run.connector && thread == &key && issue == id)
+    })
 }
 
 /// A live run already has this subject, on any connector.
@@ -9303,6 +9344,16 @@ impl Connectors {
                     }
                     return Ok(Supplied::Done);
                 }
+                // A Linear ticket is claimed per workflow: each takes it once, whichever took it before.
+                if is_ticket(&run.subject) {
+                    let Some(c) = store.connectors.iter_mut().find(|c| c.id == connector) else {
+                        return Err(format!("workflow {connector:?} was deleted"));
+                    };
+                    c.claim(key);
+                    note_followed(&mut store, &connector, run);
+                    self.save(&store)?;
+                    return Ok(Supplied::Done);
+                }
                 if let Some(name) = store
                     .connectors
                     .iter()
@@ -9859,7 +9910,7 @@ impl Connectors {
             }
         };
         let key = self.key(LINEAR_KEY).ok_or("Linear is not connected")?;
-        self.wrote(&issue, Field::State, Some(column.trim()));
+        self.wrote(connector, &issue, Field::State, Some(column.trim()));
         linear::move_issue(&key, &issue, column.trim()).await?;
         Ok(Supplied::Done)
     }
@@ -11204,6 +11255,11 @@ pub fn is_github_pr(subject: &Subject) -> bool {
 /// Whether `subject` is any GitHub run's.
 pub fn is_github(subject: &Subject) -> bool {
     is_github_issue(subject) || is_github_pr(subject)
+}
+
+/// Whether `subject` is a Linear issue's: each workflow takes it once, whichever workflow took it before.
+fn is_ticket(subject: &Subject) -> bool {
+    matches!(subject, Subject::LinearIssue { .. }) && !is_run_now(subject) && !is_observed(subject) && !is_github(subject)
 }
 
 fn same_github_watch(a: &Trigger, b: &Trigger) -> bool {
