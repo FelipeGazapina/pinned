@@ -1648,12 +1648,18 @@ impl Store {
         true
     }
 
-    /// The workflows, paused ones too, that watch Slack with the bot `id` today. A called workflow
+    /// The workflows, paused ones too, that hold the bot `id` today: those that watch Slack with it,
+    /// and those with a step that posts in a channel and are not only called. A called workflow
     /// answers with the bot of each thread it is handed, so it holds no bot.
     fn workflows_on_bot(&self, id: &str) -> Vec<String> {
         self.connectors
             .iter()
-            .filter(|c| c.effective_triggers().iter().any(|(_, _, w)| matches!(w, Watch::SlackMention { .. } | Watch::SlackMessage { .. })))
+            .filter(|c| {
+                let triggers = c.effective_triggers();
+                let watches_slack = triggers.iter().any(|(_, _, w)| matches!(w, Watch::SlackMention { .. } | Watch::SlackMessage { .. }));
+                let posts = channel_posts(&run_graph(c)).next().is_some() && triggers.iter().any(|(_, _, w)| !matches!(w, Watch::Called));
+                watches_slack || posts
+            })
             .filter(|c| self.workflow_bot(c).ok().flatten().is_some_and(|b| b.id == id))
             .map(|c| c.name.clone())
             .collect()
@@ -3165,6 +3171,23 @@ fn followed_channels(followed: &BTreeMap<String, Followed>, own: Option<&str>) -
 /// A Slack connector's channel as the user typed it, without the `#`.
 fn channel_name(name: &str) -> &str {
     name.trim().trim_start_matches('#')
+}
+
+const NO_POST_CHANNEL: &str = "needs a Slack channel to post in";
+const NEVER_POSTS: &str = "would never post: Run now and a schedule open only this workflow's first session. Start it from Slack, Linear, GitHub or PostHog";
+
+/// The name, channel and text of each step of `graph` that posts in a channel.
+fn channel_posts(graph: &Graph) -> impl Iterator<Item = (&str, &str, &str)> {
+    graph.nodes.iter().filter_map(|node| match &node.kind {
+        NodeKind::PostInChannel { channel, text } => Some((node.name.as_str(), channel.as_str(), text.as_str())),
+        _ => None,
+    })
+}
+
+/// Why `step` cannot post in the channel `name`, a name without the `#` or an id.
+fn cannot_post(step: &str, name: &str, why: &str) -> String {
+    let hash = if slack::is_channel_id(name) { "" } else { "#" };
+    format!("{step:?} cannot post in {hash}{name}: {why}")
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
@@ -7760,9 +7783,9 @@ fn trigger_slug(name: &str) -> String {
     out
 }
 
+/// What `{{trigger.<field>}}` reads of `input`, each text from outside pinned framed where `framed`.
 fn trigger_fields(input: &TriggerInput, framed: bool) -> serde_json::Map<String, Value> {
     let mut map = serde_json::Map::new();
-    let framed = frames(framed, input);
     let source = trigger_source(input);
     let outside = |value: String| match framed && !value.trim().is_empty() {
         true => crate::untrusted::frame(source, &value),
@@ -7867,14 +7890,43 @@ fn render_for(text: &str, run: &runner::Run, framed: bool) -> String {
     if !text.contains("{{") {
         return text.to_owned();
     }
+    let input = trigger_of(run).ok();
+    let framed = input.as_ref().is_some_and(|input| frames(framed, input));
+    fill(text, &template_data(run, input.as_ref(), framed), |out, path, value| match value {
+        Some(value) => out.push_str(&value),
+        // A run variable the session never set is empty, so a file-issue falls back.
+        None if path.starts_with("vars.") => {}
+        None => out.push_str(&format!("{{{{{path}}}}}")),
+    })
+}
+
+/// `text` filled for a message people read in Slack: no value is framed, and each one shows as
+/// plain text, so none mentions anyone (`slack::push_plain`). Err with the first span that names
+/// nothing the run has, so a typo is not posted as `{{…}}`. A value's own `{{…}}` is not a span.
+fn render_for_slack(text: &str, run: &runner::Run) -> Result<String, String> {
+    let mut unknown = None;
+    let out = fill(text, &template_data(run, trigger_of(run).ok().as_ref(), false), |out, path, value| match value {
+        Some(value) => slack::push_plain(out, &value),
+        None if path.starts_with("vars.") => slack::push_plain(out, ""),
+        None => {
+            unknown.get_or_insert_with(|| path.to_owned());
+        }
+    });
+    match unknown {
+        Some(path) => Err(path),
+        None => Ok(out),
+    }
+}
+
+/// What the spans of a run's templates read.
+fn template_data(run: &runner::Run, input: Option<&TriggerInput>, framed: bool) -> Value {
     let mut trigger = serde_json::Map::new();
     let mut triggers = serde_json::Map::new();
-    if let Ok(input) = trigger_of(run) {
-        trigger = trigger_fields(&input, framed);
-        if let TriggerInput::Joined { triggers: joined_list, .. } = &input {
-            let joined_framed = frames(framed, &input);
+    if let Some(input) = input {
+        trigger = trigger_fields(input, framed);
+        if let TriggerInput::Joined { triggers: joined_list, .. } = input {
             for joined in joined_list {
-                let value = Value::Object(trigger_fields(&joined.input, joined_framed));
+                let value = Value::Object(trigger_fields(&joined.input, framed));
                 if !joined.node_id.is_empty() {
                     triggers.insert(joined.node_id.clone(), value.clone());
                 }
@@ -7893,13 +7945,17 @@ fn render_for(text: &str, run: &runner::Run, framed: bool) -> String {
     for (name, answer) in run.classified_answers() {
         answers.insert(name, answer.into());
     }
-    let data = serde_json::json!({
+    serde_json::json!({
         "trigger": trigger,
         "triggers": triggers,
         "answers": answers,
         "issue": run.context.get("issue").cloned().unwrap_or(Value::Null),
         "vars": run.context.get("vars").cloned().unwrap_or(Value::Null),
-    });
+    })
+}
+
+/// `text` with each `{{path}}` span replaced by what `put` writes for the path and its value in `data`.
+fn fill(text: &str, data: &Value, mut put: impl FnMut(&mut String, &str, Option<String>)) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(start) = rest.find("{{") {
@@ -7908,12 +7964,7 @@ fn render_for(text: &str, run: &runner::Run, framed: bool) -> String {
         match after.find("}}") {
             Some(end) => {
                 let path = after[..end].trim();
-                match lookup_path(&data, path) {
-                    Some(value) => out.push_str(&value),
-                    // A run variable the session never set is empty, so a file-issue falls back.
-                    None if path.starts_with("vars.") => {}
-                    None => out.push_str(&format!("{{{{{path}}}}}")),
-                }
+                put(&mut out, path, lookup_path(data, path));
                 rest = &after[end + 2..];
             }
             None => {
@@ -9064,7 +9115,7 @@ impl Connectors {
                     Self::stamp_wait(&mut run);
                     if let Status::Failed { why } = &run.status {
                         failed.push(why.clone());
-                        if pre_open && matches!(run.session, Session::None) && is_github(&run.subject) {
+                        if pre_open && matches!(run.session, Session::None) && is_github(&run.subject) && !Self::posted_in_channel(&run) {
                             let prior = self
                                 .runs
                                 .lock()
@@ -9088,11 +9139,13 @@ impl Connectors {
                             }
                         }
                     }
+                    self.keep_posted_claim(&run);
                     self.settle_hold(&run).await;
                     self.replace_run(run)?;
                 }
                 Drive::Park | Drive::Done => {
                     Self::stamp_wait(&mut run);
+                    self.keep_posted_claim(&run);
                     self.settle_hold(&run).await;
                     self.replace_run(run)?;
                 }
@@ -9319,6 +9372,7 @@ impl Connectors {
             }
             Effect::Open { owner, prompt, seeded, session } => self.perform_open(run, &owner, &prompt, seeded, &session, library, open).await,
             Effect::Reply { connector, text } => self.perform_reply(run, &connector, &text).await,
+            Effect::PostInChannel { channel, text, .. } => self.perform_post_in_channel(run, &runner::step_name(run, library), &channel, &text).await,
             Effect::FileIssue { connector, team, label, assignee, title, description } => {
                 self.perform_file_issue(run, &connector, &team, &label, &assignee, &title, &description).await
             }
@@ -9487,13 +9541,31 @@ impl Connectors {
             .is_some_and(|graph| graph.nodes.iter().any(|node| matches!(node.kind, NodeKind::Proof)))
     }
 
-    /// The run already wrote in its Slack thread: a reply step or a page. A failed open then stays
-    /// on this run, so the next check does not walk the graph from the trigger and post again.
-    fn posted_in_thread(run: &runner::Run) -> bool {
-        run.log.iter().any(|entry| entry.what.get("reply").is_some() || entry.what.get("page").is_some())
+    /// The run already wrote in Slack: a reply step, a page or a post in a channel. A failed open then
+    /// stays on this run, so the next check does not walk the graph from the trigger and post again.
+    fn posted_in_slack(run: &runner::Run) -> bool {
+        Self::posted_in_channel(run) || run.log.iter().any(|entry| entry.what.get("reply").is_some() || entry.what.get("page").is_some())
     }
 
-    /// The open failed after `posted_in_thread`. The subject stays claimed.
+    fn posted_in_channel(run: &runner::Run) -> bool {
+        run.log.iter().any(|entry| entry.what.get("post-in-channel").is_some())
+    }
+
+    /// Claims the subject of a run that failed after it posted in a channel, when no session step
+    /// did, so the next check does not walk the graph from the trigger and post again.
+    fn keep_posted_claim(&self, run: &runner::Run) {
+        if !matches!(run.status, Status::Failed { .. }) || !Self::posted_in_channel(run) {
+            return;
+        }
+        let mut store = self.store.lock().unwrap();
+        if store.claim_thread(&run.connector, &subject_key(&run.subject)).is_some() {
+            if let Err(e) = self.save(&store) {
+                eprintln!("pinned: could not keep the claim of run {}: {e}", run.id.0);
+            }
+        }
+    }
+
+    /// The open failed after `posted_in_slack`. The subject stays claimed.
     /// A box that failed to boot is marked the way `unclaim` marks it, without freeing the subject:
     /// this run retries the open once, and a later boot failure inside `BOX_RELEASE_WINDOW_MS`
     /// stops the run. The boot marker is consumed either way, so a later `unclaim` cannot spend it.
@@ -9582,7 +9654,7 @@ impl Connectors {
             // A reply or a page already reached the thread, or this is a multi-trigger run
             // (already committed through `pending_starts`): retry the open in place without
             // releasing claims or re-walking from the trigger.
-            Err(why) if Self::posted_in_thread(run) || run.context.get("_multi_trigger").and_then(Value::as_bool) == Some(true) => {
+            Err(why) if Self::posted_in_slack(run) || run.context.get("_multi_trigger").and_then(Value::as_bool) == Some(true) => {
                 self.restore_inbox(inbox);
                 Err(self.posted_open_failed(owner, &run.subject, &folder, &why))
             }
@@ -9668,6 +9740,44 @@ impl Connectors {
         runner::note_sent(run, &key);
         self.persist_run(run)?;
         Ok(Supplied::Done)
+    }
+
+    /// Posts a post-in-channel step's text in the channel the step names, and in no other: neither
+    /// the trigger nor a variable changes it. The key is the step's own and not its text, so a
+    /// replay posts nothing even when a variable changed since. `Run::sent` empties with each step's
+    /// result, so a later step, or this one walked again, still posts.
+    async fn perform_post_in_channel(&self, run: &mut runner::Run, step: &str, channel: &str, text: &str) -> Result<Supplied, String> {
+        let key = format!("post-in-channel:{channel}");
+        if runner::already_sent(run, &key) {
+            return Ok(Supplied::Done);
+        }
+        let name = channel_name(channel);
+        if name.is_empty() {
+            return Err(format!("{step:?} {NO_POST_CHANNEL}"));
+        }
+        let text = render_for_slack(text, run).map_err(|path| format!("{step:?} posted nothing: its text reads {{{{{path}}}}}, which this run does not have"))?;
+        if text.trim().is_empty() {
+            return Err(format!("{step:?} posted nothing: its text came out empty. A variable is empty until the session sets it with pinned run set"));
+        }
+        let bot = self.run_bot(run).map_err(|e| format!("{step:?} posted nothing: {e}"))?;
+        let posted = match self.channel_id(&bot, name).await {
+            Ok(id) => slack::announce(&bot.token, &id, &text).await,
+            Err(e) => Err(e),
+        };
+        posted.map_err(|e| cannot_post(step, name, slack::channel_fix(&e).unwrap_or(&e)))?;
+        runner::note_sent(run, &key);
+        self.persist_run(run)?;
+        Ok(Supplied::Done)
+    }
+
+    /// The bot of the workflow that started the run, also while the run walks a workflow it calls.
+    /// A workflow a router handed a thread to answers with the thread's bot, as its replies do.
+    fn run_bot(&self, run: &runner::Run) -> Result<SlackBot, String> {
+        let c = self.store.lock().unwrap().connector(&run.connector).cloned()?;
+        match &run.subject {
+            Subject::SlackThread { channel, thread } if matches!(c.trigger, Trigger::Called) => self.thread_bot(Some(&c.id), channel, thread),
+            _ => self.scan_bot(&c)?.ok_or_else(|| SLACK_NOT_CONNECTED.to_owned()),
+        }
     }
 
     /// Files a file-issue step's Linear issue for the run's Slack thread.
@@ -9894,8 +10004,8 @@ impl Connectors {
 
     /// Removes the Slack bot `bot` and its token, or the default bot when `bot` is empty, which is
     /// what an app from before several bots means. The next bot becomes the default.
-    /// Refused while a workflow, paused ones too, watches Slack with the bot: by naming it, or by
-    /// naming none while it is the default.
+    /// Refused while a workflow, paused ones too, holds the bot: it watches Slack with it or posts
+    /// through it, by naming it, or by naming none while it is the default.
     pub fn disconnect_slack(&self, bot: &str) -> Result<(), String> {
         self.ensure_store_readable()?;
         let mut store = self.store.lock().unwrap();
@@ -9934,10 +10044,16 @@ impl Connectors {
 
     /// The token of the Slack bot `bot`, or the default bot's when `bot` is empty.
     fn slack_token(&self, bot: &str) -> Option<String> {
+        let store = self.store.lock().unwrap();
+        self.slack_token_in(&store, bot)
+    }
+
+    /// `slack_token`, for a caller that holds the store.
+    fn slack_token_in(&self, store: &Store, bot: &str) -> Option<String> {
         match bot {
             "" => self.key(SLACK_KEY),
             id => self.key(&slack_bot_key(id)).or_else(|| {
-                let default = self.store.lock().unwrap().default_bot().is_some_and(|b| b.id == id);
+                let default = store.default_bot().is_some_and(|b| b.id == id);
                 default.then(|| self.key(SLACK_KEY)).flatten()
             }),
         }
@@ -10614,6 +10730,57 @@ impl Connectors {
         slack::member_channels(&token).await
     }
 
+    /// `save_connector`, once Slack does not say that the bot is missing from a channel where a step
+    /// of this workflow, saved on, posts. Every save a person or an agent makes goes through here.
+    pub async fn save_workflow(&self, connector: Connector) -> Result<Connector, String> {
+        self.check_post_channels(&connector).await?;
+        self.save_connector(connector)
+    }
+
+    /// Refuses only what Slack's list of channels shows. Slack unreachable or rate limited refuses
+    /// nothing, and a workflow that posts in no channel asks Slack nothing. A called workflow posts
+    /// with the bot of whichever workflow calls it, so its channels show only when it runs.
+    async fn check_post_channels(&self, connector: &Connector) -> Result<(), String> {
+        let Some(graph) = connector.graph.clone().or_else(|| self.kept_graph(connector)).filter(|_| connector.enabled) else { return Ok(()) };
+        let posts: Vec<(&str, &str)> = channel_posts(&graph).map(|(step, channel, _)| (step, channel_name(channel))).filter(|(_, channel)| !channel.is_empty()).collect();
+        if posts.is_empty() || graph.triggers().iter().any(|node| matches!(node.kind, NodeKind::Trigger { watch: Watch::Called })) {
+            return Ok(());
+        }
+        // No token: `save_connector` says which bot is not connected.
+        let Some(token) = self.slack_token(&connector.slack_bot) else { return Ok(()) };
+        let Ok(channels) = slack::channels(&token).await else { return Ok(()) };
+        for (step, channel) in posts {
+            match channels.iter().find(|(id, name, _)| id == channel || name == channel) {
+                Some((_, _, true)) => {}
+                Some((_, _, false)) => return Err(cannot_post(step, channel, slack::BOT_NOT_IN_CHANNEL)),
+                None => return Err(cannot_post(step, channel, slack::CHANNEL_NOT_SEEN)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses a workflow that is on while a step of it that posts in a channel could only fail:
+    /// no trigger starts it but Run now or a schedule, which open only the first session.
+    fn check_channel_posts(&self, store: &Store, connector: &Connector) -> Result<(), String> {
+        let by_hand = connector.effective_triggers().iter().all(|(_, _, watch)| matches!(watch, Watch::Manual | Watch::Schedule { .. }));
+        for (step, channel, text) in channel_posts(&run_graph(connector)) {
+            if by_hand {
+                return Err(format!("{step:?} {NEVER_POSTS}"));
+            }
+            if channel_name(channel).is_empty() {
+                return Err(format!("{step:?} {NO_POST_CHANNEL}"));
+            }
+            if text.trim().is_empty() {
+                return Err(format!("{step:?} needs a text to post"));
+            }
+            let bot = store.workflow_bot(connector).map_err(|e| format!("{step:?} cannot post: {e}"))?;
+            if !bot.is_some_and(|bot| self.slack_token_in(store, &bot.id).is_some()) {
+                return Err(format!("{step:?} cannot post: {SLACK_NOT_CONNECTED}"));
+            }
+        }
+        Ok(())
+    }
+
     /// Adds or replaces a connector. A new one keeps its id when that is a uuid the app made
     /// (`is_uuid`), else it gets one of the store's own. Its watermark, handled issues, filed issues, thread cursors and pages stay with the stored copy.
     ///
@@ -10686,6 +10853,9 @@ impl Connectors {
                     _ => {}
                 }
             }
+        }
+        if connector.enabled {
+            self.check_channel_posts(&store, &connector)?;
         }
         let github_watch = matches!(connector.trigger, Trigger::GithubIssue { .. } | Trigger::GithubPr { .. });
         let (reset, since_reset, joins_changed, saved_id) = match store.connectors.iter_mut().find(|c| c.id == connector.id && !c.id.is_empty()) {
@@ -23510,4 +23680,5 @@ mod tests {
 
     mod change_tests;
     mod multi_trigger_tests;
+    mod post_in_channel_tests;
 }

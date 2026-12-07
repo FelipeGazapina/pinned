@@ -198,6 +198,8 @@ export function newNode(type, graph, upstreamId, watch) {
       return { ...base, type: "talk", prompt: "" };
     case "reply":
       return { ...base, type: "reply", text: "" };
+    case "post-in-channel":
+      return { ...base, name: uniqueName(used, "Post in a channel"), type: "post-in-channel", channel: "", text: "" };
     case "file-issue":
       return { ...base, type: "file-issue", team: "", label: "", assignee: "", title: "", description: "" };
     case "take-issue":
@@ -946,4 +948,4 @@ export function missingSubjectSource(graph, nodeId) {
   return "a GitHub or observability trigger";
 }
 
-export const PICKER_TYPES = ["join", "classify", "switch", "session", "reply", "file-issue", "take-issue", "move-column", "proof", "convex-data", "bunny-storage", "page", "call", "stop"];
+export const PICKER_TYPES = ["join", "classify", "switch", "session", "reply", "post-in-channel", "file-issue", "take-issue", "move-column", "proof", "convex-data", "bunny-storage", "page", "call", "stop"];

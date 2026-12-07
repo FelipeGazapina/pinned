@@ -252,7 +252,7 @@ pub async fn app_id(token: &str, bot_id: &str) -> Result<String, String> {
 }
 
 /// Every channel the token can see, public and private, as (id, name, the bot is a member).
-async fn channels(token: &str) -> Result<Vec<(String, String, bool)>, String> {
+pub async fn channels(token: &str) -> Result<Vec<(String, String, bool)>, String> {
     let mut found = vec![];
     let mut cursor = String::new();
     loop {
@@ -281,7 +281,7 @@ pub async fn member_channels(token: &str) -> Result<Vec<String>, String> {
 }
 
 /// Channel ids are uppercase, names never are, so an id passes through without a lookup.
-fn is_channel_id(channel: &str) -> bool {
+pub fn is_channel_id(channel: &str) -> bool {
     channel.len() >= 9 && channel.starts_with(['C', 'G']) && channel.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
 }
 
@@ -296,7 +296,23 @@ pub async fn channel_id(token: &str, channel: &str) -> Result<String, String> {
         .into_iter()
         .find(|c| c.1 == name)
         .map(|c| c.0)
-        .ok_or_else(|| format!("Slack has no channel #{name} the bot can see"))
+        .ok_or_else(|| format!("{NO_CHANNEL} #{name} the bot can see"))
+}
+
+const NO_CHANNEL: &str = "Slack has no channel";
+pub const BOT_NOT_IN_CHANNEL: &str = "the bot is not in that channel. Invite it there, or pick another channel in the step";
+pub const CHANNEL_NOT_SEEN: &str = "the bot sees no such channel. Check the name, and invite the bot if the channel is private";
+
+/// What to do about a post that failed with `error` because of its channel, or None when the
+/// channel is not what went wrong.
+pub fn channel_fix(error: &str) -> Option<&'static str> {
+    match error {
+        "Slack: not_in_channel" => Some(BOT_NOT_IN_CHANNEL),
+        "Slack: is_archived" => Some("that channel is archived. Unarchive it, or pick another channel in the step"),
+        "Slack: channel_not_found" => Some(CHANNEL_NOT_SEEN),
+        _ if error.starts_with(NO_CHANNEL) => Some(CHANNEL_NOT_SEEN),
+        _ => None,
+    }
 }
 
 pub async fn channel_name(token: &str, id: &str) -> Result<String, String> {
@@ -794,6 +810,30 @@ pub async fn announce(token: &str, channel: &str, text: &str) -> Result<(), Stri
     write(token, "chat.postMessage", json!({ "channel": channel, "text": text })).await.map(drop)
 }
 
+/// `text` as Slack shows it letter by letter: no mention, no link. Slack hands text over escaped
+/// already, so that escaping comes off first and is not doubled.
+fn escape(text: &str) -> String {
+    let plain = text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+    plain.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// Appends `value`, text from outside pinned, to the message `out`, whose own markup stays live.
+/// Where `out` ends inside a `<` it opened, the value may complete a web address, as in
+/// `<{{vars.url}}|open>`, without bringing a label of its own. It completes nothing else: the `<`
+/// is escaped too, so no value picks who `<!…>` or `<@…>` mentions.
+pub fn push_plain(out: &mut String, value: &str) {
+    let value = escape(value);
+    let Some(open) = out.rfind('<').filter(|at| !out[*at..].contains(['>', '|'])) else { return out.push_str(&value) };
+    let target = format!("{}{}", &out[open + 1..], value.replace('|', "%7C"));
+    match target.starts_with("https://") || target.starts_with("http://") {
+        true => out.replace_range(open + 1.., &target),
+        false => {
+            out.replace_range(open..=open, "&lt;");
+            out.push_str(&value);
+        }
+    }
+}
+
 /// Whether `handle` is a Slack user-group handle: 1 to 80 of `a-z`, `0-9`, `.`, `_` and `-`.
 pub fn is_group_handle(handle: &str) -> bool {
     (1..=80).contains(&handle.len()) && handle.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
@@ -817,6 +857,36 @@ mod tests {
 
     fn at(rfc3339: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(rfc3339).unwrap().into()
+    }
+
+    #[test]
+    fn outside_text_shows_letter_by_letter_and_is_escaped_once() {
+        let shown = |value: &str| {
+            let mut out = String::new();
+            push_plain(&mut out, value);
+            out
+        };
+        assert_eq!(shown("if a < b && <!channel>"), "if a &lt; b &amp;&amp; &lt;!channel&gt;");
+        assert_eq!(shown("if a &lt; b &amp;&amp; <!channel>"), "if a &lt; b &amp;&amp; &lt;!channel&gt;", "as Slack hands it over");
+        assert_eq!(shown("&amp;lt;!channel&amp;gt;"), "&amp;lt;!channel&amp;gt;", "escaped twice by its author, live in neither reading");
+    }
+
+    #[test]
+    fn a_value_completes_a_link_the_step_opened_and_no_mention() {
+        let filled = |before: &str, value: &str, after: &str| {
+            let mut out = before.to_owned();
+            push_plain(&mut out, value);
+            out.push_str(after);
+            out
+        };
+        assert_eq!(filled("<", "https://x.example/?a=1&b=2", "|open>"), "<https://x.example/?a=1&amp;b=2|open>");
+        assert_eq!(filled("<https://x.example/", "7", "|open>"), "<https://x.example/7|open>");
+        assert_eq!(filled("<", "https://evil.example|https://x.example", ">"), "<https://evil.example%7Chttps://x.example>");
+        assert_eq!(filled("<https://x.example|", "a|b>", ">"), "<https://x.example|a|b&gt;>");
+        assert_eq!(filled("<", "!channel", ">"), "&lt;!channel>");
+        assert_eq!(filled("<!", "channel", ">"), "&lt;!channel>");
+        assert_eq!(filled("<@", "U123", ">"), "&lt;@U123>");
+        assert_eq!(filled("<!subteam^S1> ", "U123", ""), "<!subteam^S1> U123");
     }
 
     /// A channel as `conversations.history` and `conversations.replies` return it: an old thread
