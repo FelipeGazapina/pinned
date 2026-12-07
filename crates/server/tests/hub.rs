@@ -8719,17 +8719,32 @@ fn the_app_removes_a_linked_machines_account_through_the_hub_which_checks_its_wo
     let ids = |ana: &mut Agent| ana.client.call(&ana.machine, json!({ "cmd": "list_accounts" })).unwrap().as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
     let tokens = |ana: &mut Agent| ana.client.hub(json!({ "cmd": "get_settings" })).unwrap()["box_claude_tokens"].clone();
 
-    assert_eq!(remove(&mut ana, "side"), Err("side is used by: workflow Bugs. Move or stop those first.".into()));
+    let docs = ana.dir.join("docs").canonicalize().unwrap().display().to_string();
+    ana.client.call(&ana.machine, json!({ "cmd": "set_project_account", "path": docs, "account": "side" })).unwrap();
+
+    assert_eq!(remove(&mut ana, "side"), Err("side is used by: workflow Bugs. Move or stop those first.".into()), "the hub refuses before the machine, which an older app would not ask");
     assert_eq!((ids(&mut ana), tokens(&mut ana)), (vec!["claude".into(), "codex".into(), "cursor".into(), "antigravity".into(), "side".into()], json!({ "bloom": "…oken", "side": "…oken" })), "a refused removal keeps the account and its token");
     ana.client.hub(json!({ "cmd": "delete_connector", "id": saved["id"] })).unwrap();
+    assert_eq!(remove(&mut ana, "side"), Err("side is used by: project docs. Move or stop those first. Pick another account for a project under Settings › Projects.".into()));
+    ana.client.call(&ana.machine, json!({ "cmd": "set_project_account", "path": docs, "account": null })).unwrap();
     assert_eq!(remove(&mut ana, "side"), Ok(Value::Null));
     assert_eq!((ids(&mut ana), tokens(&mut ana)), (vec!["claude".into(), "codex".into(), "cursor".into(), "antigravity".into()], json!({ "bloom": "…oken" })));
     assert_eq!(remove(&mut ana, "side"), Err("no account side on this machine".into()));
     assert_eq!(remove(&mut ana, "cursor"), Ok(Value::Null), "a built-in account goes too");
     assert_eq!(ids(&mut ana), ["claude", "codex", "antigravity"]);
+    assert_eq!(remove(&mut ana, "cursor"), Ok(Value::Null), "removing a removed built-in account again changes nothing");
+
+    // The machine removed `spare`, but its token was left on the hub: the next removal deletes only the token.
+    assert_eq!(ana.client.call(&ana.machine, json!({ "cmd": "add_account", "provider": "claude", "name": "Spare" })).unwrap()["id"], "spare");
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "spare", "token": "sk-ant-oat01-sparetoken" })).unwrap();
+    assert_eq!(ana.node.machine.call(Call::RemoveAccount { account: "spare".into(), workflows: Some(vec![]) }), Ok(Value::Null));
+    assert_eq!(tokens(&mut ana), json!({ "bloom": "…oken", "spare": "…oken" }));
+    assert_eq!(remove(&mut ana, "spare"), Ok(Value::Null), "an account already gone here with a token still kept goes straight to the token");
+    assert_eq!(tokens(&mut ana), json!({ "bloom": "…oken" }));
+    assert_eq!(remove(&mut ana, "spare"), Err("no account spare on this machine".into()));
     assert_eq!(
         ana.node.machine.call(Call::RemoveAccount { account: "codex".into(), workflows: None }),
-        Err("the hub checks the workflows that run on an account and deletes its box Claude token before it goes: try again once the hub is reachable".into()),
+        Err("Signed in, an account is removed through the hub, which checks the workflows that use it and deletes its box Claude token. The hub can't be reached now: try again once it is.".into()),
         "the machine itself does not skip the hub"
     );
 }

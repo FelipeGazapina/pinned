@@ -75,7 +75,8 @@ const PAGE_POLL: Duration = Duration::from_millis(1200);
 const LOCAL_VIEWER: &str = "local";
 const NOT_LINKED: &str = "this machine is not linked to a hub";
 /// A signed-in machine's account is removed through the hub, which knows the workflows that run on it.
-const REMOVE_THROUGH_THE_HUB: &str = "the hub checks the workflows that run on an account and deletes its box Claude token before it goes: try again once the hub is reachable";
+pub const REMOVE_THROUGH_THE_HUB: &str =
+    "Signed in, an account is removed through the hub, which checks the workflows that use it and deletes its box Claude token. The hub can't be reached now: try again once it is.";
 /// How long a session's Convex offer waits for the hub to hear of its new tab, and how often it asks.
 const CONVEX_OFFER_WAIT: Duration = Duration::from_secs(3);
 const CONVEX_OFFER_RETRY: Duration = Duration::from_millis(250);
@@ -1397,6 +1398,8 @@ pub struct Machine {
     hub: Mutex<Option<Arc<dyn Fn(HubCall) -> Result<Value, String> + Send + Sync>>>,
     hub_http: Mutex<Option<crate::link::HubHttp>>,
     local_bunny: Mutex<Option<Arc<dyn LocalBunny>>>,
+    /// The signed-out app's own workflows, which an account must not run before it is removed.
+    local_workflows: Mutex<Option<Arc<crate::connectors::Connectors>>>,
     /// This machine's id on the hub, from the hub's hello. Empty until the first sign-in.
     hub_id: Mutex<crate::wire::MachineId>,
     /// This machine's name on the hub, which the user may have changed from its hostname.
@@ -1607,6 +1610,7 @@ impl Machine {
             hub: Mutex::new(None),
             hub_http: Mutex::new(None),
             local_bunny: Mutex::new(None),
+            local_workflows: Mutex::new(None),
             hub_id: Mutex::default(),
             hub_name: Mutex::default(),
             window: std::sync::OnceLock::new(),
@@ -1879,12 +1883,11 @@ impl Machine {
                     let workflows = match workflows {
                         Some(workflows) => workflows,
                         None if self.hub.lock().unwrap().is_some() => return Err(REMOVE_THROUGH_THE_HUB.into()),
-                        None => vec![],
+                        None => self.local_workflows.lock().unwrap().as_ref().map(|c| c.workflows_on(&account)).unwrap_or_default(),
                     };
                     let users = self.account_users(&gone, &workflows);
                     if !users.is_empty() {
-                        let projects = if users.iter().any(|u| u.starts_with("project ")) { " Pick another account for a project under Settings › Projects." } else { "" };
-                        return Err(format!("{account} is used by: {}. Move or stop those first.{projects}", users.join(", ")));
+                        return Err(accounts::used_by(&account, &users));
                     }
                 }
                 let removed = self.accounts.remove(&account)?;
@@ -5733,6 +5736,10 @@ impl Machine {
 
     pub fn set_hub_http(&self, http: Option<crate::link::HubHttp>) {
         *self.hub_http.lock().unwrap() = http;
+    }
+
+    pub fn set_local_workflows(&self, connectors: Arc<crate::connectors::Connectors>) {
+        *self.local_workflows.lock().unwrap() = Some(connectors);
     }
 
     pub fn set_local_bunny(&self, bunny: Option<Arc<dyn LocalBunny>>) {
@@ -14044,7 +14051,16 @@ pub(crate) mod tests {
         assert_eq!(account_ids(&report["accounts"], "driver_kind"), ["claude", "codex", "antigravity"]);
 
         assert_eq!(m.call(Call::AddAccount { provider: Provider::Cursor, name: "Cursor".into(), auth: None, key: None }).unwrap()["id"], "cursor");
-        assert_eq!(m.call(Call::AddAccount { provider: Provider::Cursor, name: "Cursor".into(), auth: None, key: None }).unwrap()["id"], "cursor", "adding it back again changes nothing");
+        assert_eq!(
+            m.call(Call::AddAccount { provider: Provider::Cursor, name: "Cursor".into(), auth: None, key: None }),
+            Err("an account cursor already exists".into()),
+            "once back, it is not added twice"
+        );
+        assert_eq!(
+            m.call(Call::AddAccount { provider: Provider::Codex, name: "Codex".into(), auth: None, key: None }),
+            Err("an account codex already exists".into()),
+            "a built-in account the user did not remove is not added again"
+        );
         assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "cursor", "antigravity"]);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -14104,6 +14120,28 @@ pub(crate) mod tests {
         assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: Some(vec![]) }), Ok(Value::Null));
         assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "antigravity"]);
         assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None }), Ok(Value::Null), "a removed built-in account needs no hub to stay removed");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_signed_out_machine_does_not_remove_an_account_its_own_workflows_run_on() {
+        let root = temp("remove-local-workflow");
+        let m = accounts_machine(&root);
+        let connectors = Arc::new(crate::connectors::Connectors::new(crate::connectors::FileStorage::new(root.join("store")), "/bin/pinned".into()));
+        let workflow = json!({
+            "name": "Bugs", "enabled": false, "trigger": { "kind": "linear-label", "label": "agent" }, "folder": "/repo", "model": "", "effort": "high",
+            "permissionMode": "acceptEdits", "worktree": false, "instructions": "", "account": "cursor",
+        });
+        let saved = connectors.save_connector(serde_json::from_value(workflow).unwrap()).unwrap();
+        m.set_local_workflows(connectors.clone());
+        let remove = || m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None });
+
+        assert_eq!(remove(), Err("cursor is used by: workflow Bugs. Move or stop those first.".into()));
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "cursor", "antigravity"]);
+        connectors.delete_connector(&saved.id).unwrap();
+        assert_eq!(remove(), Ok(Value::Null));
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "antigravity"]);
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -66,6 +66,15 @@ impl From<Unanswered> for String {
     }
 }
 
+/// What removing an account answers once the machine removed it and the hub tried to delete its
+/// box Claude token: `null`, or why the token is still kept.
+fn removal_answer(token_deleted: Result<Value, String>) -> Value {
+    match token_deleted {
+        Ok(_) => Value::Null,
+        Err(why) => serde_json::json!({ "box_claude_token_kept": why }),
+    }
+}
+
 /// Frames a socket holds for a peer that reads slower than they arrive, such as a phone on a busy tab.
 const OUTBOX_FRAMES: usize = 1024;
 
@@ -919,18 +928,31 @@ impl Hub {
         self.answer(account, machine, sent, wait).await
     }
 
-    /// Removes the agent account `id` from `machine`, sent as `send` makes it. The machine refuses
-    /// while something there or one of this account's workflows runs on it, and only then the box
-    /// Claude token kept for it goes. A machine's own link may neither read the workflows nor
-    /// delete a token, so the hub does both here.
+    /// Removes the agent account `id` from `machine`, sent as `send` makes it, then deletes the box
+    /// Claude token kept for it. The hub refuses while one of this account's workflows runs on it,
+    /// even to an app too old to send that on, and the machine refuses while something there does.
+    /// A token the hub could not delete leaves the account removed, answers
+    /// `{"box_claude_token_kept": why}`, and goes with the next removal, which finds the account
+    /// already gone. A machine's own link may neither read the workflows nor delete a token, so the
+    /// hub does both here.
     pub async fn remove_account(self: &Arc<Self>, account: &Arc<Account>, machine: &str, id: String, wait: Duration, send: impl FnOnce(Call) -> Result<Call, String>) -> Result<Value, String> {
         let connectors = self.connectors(account).await?;
-        let call = send(Call::RemoveAccount { workflows: Some(connectors.workflows_on(&id)), account: id.clone() })?;
-        let removed = self.call_machine(account, machine, call, wait).await?;
-        if connectors.get_settings().box_claude_tokens.contains_key(&id) {
-            Box::pin(self.hub_call(account, HubCall::RemoveBoxClaudeToken { name: id })).await?;
+        let workflows = connectors.workflows_on(&id);
+        if id != pinned_core::accounts::DEFAULT && !workflows.is_empty() {
+            let users: Vec<String> = workflows.iter().map(|name| format!("workflow {name}")).collect();
+            return Err(pinned_core::accounts::used_by(&id, &users));
         }
-        Ok(removed)
+        let kept = connectors.get_settings().box_claude_tokens.contains_key(&id);
+        let call = send(Call::RemoveAccount { workflows: Some(workflows), account: id.clone() })?;
+        match self.call_machine(account, machine, call, wait).await {
+            Ok(_) => {}
+            Err(Unanswered::Refused(gone)) if kept && gone == pinned_core::accounts::no_account(&id) => {}
+            Err(e) => return Err(e.into()),
+        }
+        if !kept {
+            return Ok(Value::Null);
+        }
+        Ok(removal_answer(Box::pin(self.hub_call(account, HubCall::RemoveBoxClaudeToken { name: id })).await))
     }
 
     pub async fn client_call(&self, account: &Account, machine: &str, sent: Option<Sent>) -> Result<Value, String> {
@@ -2719,6 +2741,12 @@ pub(crate) fn task_key(id: &str) -> Result<Uuid, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_removed_account_whose_token_the_hub_could_not_delete_says_so() {
+        assert_eq!(removal_answer(Ok(serde_json::json!({ "bloom": "…oken" }))), Value::Null);
+        assert_eq!(removal_answer(Err("the store is unreadable".into())), serde_json::json!({ "box_claude_token_kept": "the store is unreadable" }));
+    }
 
     #[test]
     fn a_missed_head_read_still_tells_and_an_unchanged_head_does_not() {

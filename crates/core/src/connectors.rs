@@ -10581,11 +10581,13 @@ impl Connectors {
     pub fn remove_box_claude_token(&self, name: &str) -> Result<BTreeMap<String, String>, String> {
         self.ensure_store_readable()?;
         let mut store = self.store.lock().unwrap();
-        if store.box_claude_tokens.remove(name).is_none() {
-            return Err(format!("no Claude token is kept for {name}"));
+        let Some(hint) = store.box_claude_tokens.remove(name) else { return Err(format!("no Claude token is kept for {name}")) };
+        // Kept when the save fails, so removing the account again finds it.
+        if let Err(e) = self.save(&store) {
+            store.box_claude_tokens.insert(name.to_owned(), hint);
+            return Err(e);
         }
         self.storage.remove_key(&named_claude_key(name));
-        self.save(&store)?;
         Ok(store.box_claude_tokens.clone())
     }
 
@@ -12837,6 +12839,55 @@ mod tests {
             *self.saved.lock().unwrap() = Some(bytes.to_vec());
             Ok(())
         }
+    }
+
+    /// A store whose saves fail while `failing` is set.
+    #[derive(Clone, Default)]
+    struct SavesFail {
+        inner: MemStorage,
+        failing: std::sync::Arc<AtomicBool>,
+    }
+
+    impl Storage for SavesFail {
+        fn load(&self) -> Option<Vec<u8>> {
+            self.inner.load()
+        }
+        fn save(&self, store: &[u8]) -> Result<(), String> {
+            if self.failing.load(Ordering::SeqCst) {
+                return Err("could not save the store: disk full".into());
+            }
+            self.inner.save(store)
+        }
+        fn key(&self, name: &str) -> Option<String> {
+            self.inner.key(name)
+        }
+        fn write_key(&self, name: &str, key: &str) -> Result<(), String> {
+            self.inner.write_key(name, key)
+        }
+        fn remove_key(&self, name: &str) {
+            self.inner.remove_key(name)
+        }
+        fn load_runs(&self) -> Option<Vec<u8>> {
+            None
+        }
+        fn save_runs(&self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_box_claude_token_whose_removal_could_not_be_saved_stays_kept_for_the_next_removal() {
+        let storage = SavesFail::default();
+        let connectors = Connectors::new(storage.clone(), "/bin/pinned".into());
+        connectors.connect_upstash(&upstash::Keys::parse("box_fake0000", "").unwrap()).unwrap();
+        connectors.set_box_claude_token("side", "sk-ant-oat01-side1111").unwrap();
+        storage.failing.store(true, Ordering::SeqCst);
+        assert_eq!(connectors.remove_box_claude_token("side"), Err("could not save the store: disk full".into()));
+        assert_eq!(connectors.get_settings().box_claude_tokens, BTreeMap::from([("side".to_owned(), "…1111".to_owned())]));
+        assert_eq!(connectors.box_claude_token("side").as_deref(), Some("sk-ant-oat01-side1111"));
+        storage.failing.store(false, Ordering::SeqCst);
+        assert_eq!(connectors.remove_box_claude_token("side"), Ok(BTreeMap::new()));
+        assert_eq!(connectors.box_claude_token("side"), None);
     }
 
     #[test]
