@@ -765,6 +765,30 @@ fn pinneds_own_move_starts_nothing_and_the_same_move_by_someone_else_starts_one_
     no_unlisted(&fake);
 }
 
+/// A move is the echo of the workflow that made it only: another workflow watching that status
+/// takes the ticket, as a status trigger hands it on.
+#[test]
+fn a_move_one_workflow_made_starts_another_workflow_watching_that_status() {
+    let _api = slack::lock_api();
+    let _restore = RestoreLinear;
+    let fake = fake_with(vec![]);
+    let claims = Claims::default();
+    let mover = Connector { columns: Columns { picked: "In Progress".into(), ..Columns::default() }, ..into("w1", "In Progress", ago(10)) };
+    let connectors = on(&claims, vec![mover, into("w2", "In Progress", ago(10))], "lin-echo-other");
+    let moved_to = block_on(connectors.stage("w1", &Subject::LinearIssue { issue: "i-1".into() }, Stage::Picked));
+    assert_eq!(moved_to, Ok("moved the issue to In Progress".into()));
+    let now = Utc::now();
+    fake.lock().unwrap().issues = vec![issue(1, now, vec![moved("h-1", now, "Todo", "In Progress")])];
+
+    let (runs, error) = check(&connectors);
+    assert_eq!(error, None);
+    let started: Vec<(String, String)> = runs.iter().map(|run| (run.connector.clone(), subject_key(&run.subject))).collect();
+    assert_eq!(started, [("w2".to_owned(), "i-1".to_owned())], "w1's own move starts w1 nothing and starts w2");
+    assert_eq!(connectors.change_counts()["w1"].echoes, 1);
+    assert_eq!(connectors.change_counts().get("w2").map_or(0, |counts| counts.echoes), 0);
+    no_unlisted(&fake);
+}
+
 /// E2 item 2: two moves into the same status on one issue 5 minutes apart start the workflow
 /// once, the second counted as cooled; 16 minutes apart, twice, the second on the next check
 /// (#346 E3 item 1: a check starts one run of a workflow on an issue).
