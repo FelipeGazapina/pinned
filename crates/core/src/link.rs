@@ -2,6 +2,7 @@
 
 use crate::account::Credentials;
 use crate::agent::Message;
+use crate::heard::{Heard, LastHeard};
 use crate::machine::{Machine, SyncHold, ViewerId};
 use crate::{mirror, skills, sync};
 use crate::wire::{Bytes, Call, HubCall, MachineEvent, MachineFrame, MachineView, Reply, TabId, ToMachine};
@@ -19,7 +20,8 @@ use tokio_tungstenite::tungstenite::Message as Frame;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 const PING: Duration = Duration::from_secs(20);
-/// A hub silent this long, pongs included, is gone even if the socket hasn't said so.
+/// A hub whose socket reads no byte this long, pongs included, is gone even if the socket hasn't
+/// said so. A big frame still arriving is not silence.
 const SILENT: Duration = Duration::from_secs(60);
 /// A dial still unanswered by then sits on a half-open connection TCP itself never times out.
 const DIAL_WAIT: Duration = Duration::from_secs(15);
@@ -258,6 +260,11 @@ pub fn spawn(creds: Credentials, machine: Arc<Machine>, version: &str) -> Link {
 /// [`spawn`] with the copy that answers while the hub cannot. While that copy owes a handback it
 /// also keeps its reads, and the callbacks of runs it started, even though the hub is up.
 pub fn spawn_with(creds: Credentials, machine: Arc<Machine>, version: &str, local: Option<Arc<dyn Local>>) -> Link {
+    start(creds, machine, version, local, SILENT)
+}
+
+/// [`spawn_with`] that takes a hub silent for `silent` as gone. Tests shorten it.
+fn start(creds: Credentials, machine: Arc<Machine>, version: &str, local: Option<Arc<dyn Local>>, silent: Duration) -> Link {
     let shared = Arc::new(Shared::default());
     if let Some(local) = local {
         *shared.local.lock().unwrap() = Some(local);
@@ -286,7 +293,7 @@ pub fn spawn_with(creds: Credentials, machine: Arc<Machine>, version: &str, loca
     let (link, version) = (shared.clone(), version.to_owned());
     let thread = std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("could not start the hub link's runtime");
-        runtime.block_on(run(link, creds, machine, version, stopped, listener));
+        runtime.block_on(run(link, creds, machine, version, stopped, listener, silent));
     });
     Link { shared, stop: StopOnDrop { sender: stop, syncing: syncing.thread().clone() }, thread, syncing }
 }
@@ -842,12 +849,12 @@ fn draw() -> f64 {
     (bits >> 11) as f64 / (1u64 << 53) as f64
 }
 
-async fn run(shared: Arc<Shared>, creds: Credentials, machine: Arc<Machine>, version: String, mut stopped: watch::Receiver<bool>, listener: u64) {
+async fn run(shared: Arc<Shared>, creds: Credentials, machine: Arc<Machine>, version: String, mut stopped: watch::Receiver<bool>, listener: u64, silent: Duration) {
     let mut backoff = Backoff::new();
     loop {
         let mut accepted = None;
         let ended = tokio::select! {
-            ended = connection(&shared, &creds, &machine, &version, &mut accepted) => Some(ended),
+            ended = connection(&shared, &creds, &machine, &version, &mut accepted, silent) => Some(ended),
             _ = stopped.changed() => None,
         };
         shared.disconnected(&machine);
@@ -889,10 +896,10 @@ async fn run(shared: Arc<Shared>, creds: Credentials, machine: Arc<Machine>, ver
 
 /// One connection, from dialing to its end. Ok means the hub closed it with a close frame, as it
 /// does when it restarts. `accepted` is set to the moment the hub accepted the machine.
-async fn connection(shared: &Arc<Shared>, creds: &Credentials, machine: &Arc<Machine>, version: &str, accepted: &mut Option<Instant>) -> Result<(), Fault> {
+async fn connection(shared: &Arc<Shared>, creds: &Credentials, machine: &Arc<Machine>, version: &str, accepted: &mut Option<Instant>, silent: Duration) -> Result<(), Fault> {
     let url = ws_url(&creds.hub).map_err(Fault::Transport)?;
-    let (mut sink, mut stream) = match dial(&url).await {
-        Ok(socket) => socket.split(),
+    let ((mut sink, mut stream), heard) = match dial(&url).await {
+        Ok((socket, heard)) => (socket.split(), heard),
         Err(DialError::Gone) => return Err(Fault::Gone),
         Err(DialError::Other(error)) => return Err(Fault::Transport(error)),
     };
@@ -943,6 +950,7 @@ async fn connection(shared: &Arc<Shared>, creds: &Credentials, machine: &Arc<Mac
 
     // Reading and writing run side by side: a frame that waits on a hub that is not reading never
     // stops this end from reading the hub's frames, answering its pings or noticing its silence.
+    // Silence is no byte read, so a frame from the hub still arriving keeps the hub heard.
     let writing = async {
         let mut ping = tokio::time::interval(PING);
         loop {
@@ -959,18 +967,18 @@ async fn connection(shared: &Arc<Shared>, creds: &Credentials, machine: &Arc<Mac
     };
     let reading = async {
         loop {
-            match tokio::time::timeout(SILENT, stream.next()).await {
-                Err(_) => return Err(Fault::Transport("the hub stopped answering".into())),
-                Ok(Some(Ok(Frame::Text(t)))) => answer(shared, machine, &out, &calls, &t, version),
-                Ok(Some(Ok(Frame::Close(_))) | None) => return Ok(()),
-                Ok(Some(Ok(_))) => {}
-                Ok(Some(Err(e))) => return Err(transport(e)),
+            match stream.next().await {
+                Some(Ok(Frame::Text(t))) => answer(shared, machine, &out, &calls, &t, version),
+                Some(Ok(Frame::Close(_))) | None => return Ok(()),
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(transport(e)),
             }
         }
     };
     tokio::select! {
         ended = writing => ended,
         ended = reading => ended,
+        _ = heard.silence(silent) => Err(Fault::Transport("the hub stopped answering".into())),
     }
 }
 
@@ -983,15 +991,25 @@ enum DialError {
 }
 
 /// Opens the machine's socket to the hub at `url`, giving up once the TCP, TLS and WebSocket
-/// handshakes together take longer than `DIAL_WAIT`.
-async fn dial(url: &str) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, DialError> {
+/// handshakes together take longer than `DIAL_WAIT`. Answers it with when its TCP stream last read a byte.
+async fn dial(url: &str) -> Result<(WebSocketStream<MaybeTlsStream<Heard<TcpStream>>>, LastHeard), DialError> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::error::{Error, UrlError};
     let config = WebSocketConfig::default().max_message_size(Some(sync::MESSAGE_LIMIT)).max_frame_size(Some(sync::MESSAGE_LIMIT));
-    let connecting = tokio_tungstenite::connect_async_with_config(url, Some(config), false);
+    let connecting = async {
+        let request = url.into_client_request()?;
+        let host = request.uri().host().ok_or(Error::Url(UrlError::NoHostName))?.trim_start_matches('[').trim_end_matches(']').to_owned();
+        let port = request.uri().port_u16().unwrap_or(if request.uri().scheme_str() == Some("wss") { 443 } else { 80 });
+        let stream = Heard::new(TcpStream::connect((host.as_str(), port)).await?);
+        let heard = stream.last();
+        let (socket, _) = tokio_tungstenite::client_async_tls_with_config(request, stream, Some(config), None).await?;
+        Ok::<_, Error>((socket, heard))
+    };
     match tokio::time::timeout(DIAL_WAIT, connecting).await {
         Err(_) => Err(DialError::Other(format!("could not connect to {url}: no answer within {}s", DIAL_WAIT.as_secs()))),
         Ok(Err(error)) if http_gone(&error) => Err(DialError::Gone),
         Ok(Err(error)) => Err(DialError::Other(format!("could not connect to {url}: {error}"))),
-        Ok(Ok((socket, _))) => Ok(socket),
+        Ok(Ok(dialed)) => Ok(dialed),
     }
 }
 
@@ -1925,7 +1943,7 @@ mod tests {
             }
         };
         let ended = tokio::select! {
-            _ = run(shared.clone(), creds(hub), machine, "0.0.0-test".into(), stopped, 0) => panic!("the link's run loop ended"),
+            _ = run(shared.clone(), creds(hub), machine, "0.0.0-test".into(), stopped, 0, SILENT) => panic!("the link's run loop ended"),
             _ = wait_refused(shared.refusals.subscribe()) => true,
             _ = watched => false,
             _ = tokio::time::sleep(Duration::from_secs(60)) => panic!("the link did not settle in 60 s"),
@@ -2008,7 +2026,7 @@ mod tests {
         let (_stop, stopped) = watch::channel(false);
         let started = tokio::time::Instant::now();
         let ended = tokio::select! {
-            _ = run(shared.clone(), creds(hub), machine, "0.0.0-test".into(), stopped, 0) => panic!("the link's run loop ended"),
+            _ = run(shared.clone(), creds(hub), machine, "0.0.0-test".into(), stopped, 0, SILENT) => panic!("the link's run loop ended"),
             _ = wait_refused(shared.refusals.subscribe()) => Some(started.elapsed()),
             _ = tokio::time::sleep(for_at_most) => None,
         };
@@ -3227,6 +3245,103 @@ mod tests {
         let mut hub_heard: Vec<String> = (0..2).map(|_| hub_heard.recv_timeout(Duration::from_secs(5)).expect("the hub hears the push and the pong")).collect();
         hub_heard.sort();
         assert_eq!(hub_heard, vec!["a push of 33554432 bytes".to_owned(), "pong beat".to_owned()]);
+        link.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The silence window these tests give the link in place of `SILENT`.
+    const WINDOW: Duration = Duration::from_secs(2);
+
+    /// A hub's socket on a slow line: each write sends at most 64 KiB, 5 ms after the last, so the
+    /// biggest frame the link takes needs about 5 s, more than `WINDOW`, with no pause near it.
+    struct SlowLine(std::net::TcpStream);
+
+    impl std::io::Read for SlowLine {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::io::Read::read(&mut self.0, buf)
+        }
+    }
+
+    impl std::io::Write for SlowLine {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(5));
+            std::io::Write::write(&mut self.0, &buf[..buf.len().min(64 << 10)])
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            std::io::Write::flush(&mut self.0)
+        }
+    }
+
+    /// The hub's side of a socket, read until its sign in, and the hello sent back.
+    fn accept_and_greet<S: std::io::Read + std::io::Write>(stream: S) -> tokio_tungstenite::tungstenite::WebSocket<S> {
+        let config = WebSocketConfig::default().max_message_size(Some(sync::MESSAGE_LIMIT)).max_frame_size(Some(sync::MESSAGE_LIMIT));
+        let mut socket = tokio_tungstenite::tungstenite::accept_with_config(stream, Some(config)).unwrap();
+        socket.read().unwrap();
+        let hello = r#"{"type":"hello","machine":{"id":"m-1","name":"mac","os":"macos","online":true,"last_seen":0}}"#;
+        socket.send(Frame::Text(hello.into())).unwrap();
+        socket
+    }
+
+    #[test]
+    fn a_frame_from_the_hub_that_takes_longer_than_the_silence_window_to_arrive_keeps_the_link() {
+        let (dir, _file, machine, _shared, _frames) = stopped_sync_fixture("slow-line");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // The reply to a pull of project `slow-line`: the biggest frame the link takes, all of it on the slow line.
+        // Its data is made before the link dials, since making it takes this test's build a while.
+        let data = "p".repeat(sync::MESSAGE_LIMIT - 1024);
+        std::thread::spawn(move || {
+            let mut socket = accept_and_greet(SlowLine(listener.accept().unwrap().0));
+            let pull = loop {
+                let Frame::Text(text) = socket.read().unwrap() else { continue };
+                let sent: Value = serde_json::from_str(&text).unwrap();
+                if sent["call"]["cmd"] == "sync_pull" && sent["call"]["project"] == "slow-line" {
+                    break sent["id"].as_u64().unwrap();
+                }
+            };
+            socket.send(Frame::Text(format!(r#"{{"type":"reply","id":{pull},"ok":"{data}"}}"#).into())).unwrap();
+            while socket.read().is_ok() {}
+        });
+        let link = start(creds(url), machine, "0.0.0-test", None, WINDOW);
+        let up = Instant::now();
+        while !link.online() {
+            assert!(up.elapsed() < Duration::from_secs(10), "the link never came up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let asked = Instant::now();
+        let pulled = link.call_hub(HubCall::SyncPull { project: "slow-line".into(), paths: vec!["claude/s.jsonl".into()] });
+        let took = asked.elapsed();
+        assert_eq!(pulled.map(|value| value.as_str().map(str::len)), Ok(Some(56_971_608)));
+        assert!(took > WINDOW, "the reply took {took:?}, within the silence window, so it proves nothing");
+        link.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_hub_that_sends_nothing_for_the_silence_window_is_dropped_and_dialed_again() {
+        let (dir, _file, machine, _shared, _frames) = stopped_sync_fixture("silent-hub");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (dialed, dials) = mpsc::channel();
+        // Each socket is greeted and then neither read nor written, so not even a pong reaches the link.
+        std::thread::spawn(move || {
+            let mut kept = vec![];
+            for stream in listener.incoming() {
+                kept.push(accept_and_greet(stream.unwrap()));
+                if dialed.send(Instant::now()).is_err() {
+                    return;
+                }
+            }
+        });
+        let link = start(creds(url), machine, "0.0.0-test", None, WINDOW);
+
+        let first = dials.recv_timeout(Duration::from_secs(10)).expect("the link dials the hub");
+        std::thread::sleep(WINDOW / 2);
+        assert!(link.online(), "the link dropped the hub before the silence window ran out");
+        let second = dials.recv_timeout(Duration::from_secs(20)).expect("the link drops the silent hub and dials again");
+        assert!(second - first >= WINDOW, "the link dialed again {:?} after the first dial", second - first);
         link.stop();
         let _ = std::fs::remove_dir_all(dir);
     }

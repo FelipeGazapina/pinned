@@ -57,6 +57,8 @@ struct TestHub {
     telemetry: Option<pinned_server::telemetry::Config>,
     /// What synced projects may take: the hub's default unless `start_with_sync_limits` names others.
     sync_limits: SyncLimits,
+    /// How long a socket may stay silent: the hub's default unless `start_with_silence` names another.
+    silent: Duration,
 }
 
 impl TestHub {
@@ -125,7 +127,7 @@ impl TestHub {
         std::fs::create_dir_all(dir.join("downloads")).unwrap();
         std::fs::write(dir.join("downloads/pinned-server-x86_64-unknown-linux-musl"), "ELF").unwrap();
         let boxes = FakeBoxes::new(dir.join("boxes"));
-        let mut hub = TestHub { runtime: runtime(), running: None, url: String::new(), database, dir, boxes, policy, learning, signup, access, team_policy, reports, telemetry: None, sync_limits };
+        let mut hub = TestHub { runtime: runtime(), running: None, url: String::new(), database, dir, boxes, policy, learning, signup, access, team_policy, reports, telemetry: None, sync_limits, silent: pinned_server::http::SILENT };
         hub.serve(listen);
         hub
     }
@@ -171,7 +173,16 @@ impl TestHub {
             reports: self.reports.clone(),
             telemetry: self.telemetry.clone(),
             sync_limits: self.sync_limits,
+            silent: self.silent,
         }
+    }
+
+    /// A hub that drops a socket silent for `silent`.
+    fn start_with_silence(name: &str, silent: Duration) -> TestHub {
+        let mut hub = TestHub::start(name);
+        hub.silent = silent;
+        hub.restart();
+        hub
     }
 
     /// Kills the hub mid-whatever, as a deploy does, and starts another on its database and address.
@@ -2057,36 +2068,58 @@ fn a_session_too_big_for_one_websocket_frame_syncs_without_dropping_the_link() {
     mini.kill();
 }
 
-#[test]
-fn the_hub_reads_a_machines_big_push_and_answers_its_ping_while_its_big_reply_waits_on_that_machine() {
-    // 40 MB of base64 each way, far past what loopback's socket buffers hold.
-    const BIG: usize = 30 << 20;
-    let hub = TestHub::start("big_frames");
-    let url = hub.url.clone();
-    let (token, _) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
-    let (_, machine_token) = account::register_machine(&url, &token, "mac", "macos").unwrap();
-    let config = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(sync::MESSAGE_LIMIT)).max_frame_size(Some(sync::MESSAGE_LIMIT));
-    let (mut ws, _) = tungstenite::client::connect_with_config(format!("{}/ws/machine", url.replace("http://", "ws://")), Some(config), 3).unwrap();
-    if let MaybeTlsStream::Plain(stream) = ws.get_mut() {
-        stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-        // A write the hub never reads fails here instead of hanging the test.
-        stream.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+/// A socket of one account to the hub: whose it is, its path, its sign in, and the frame type its calls go in.
+struct Side {
+    name: &'static str,
+    path: &'static str,
+    auth: Value,
+    calls_in: &'static str,
+}
+
+/// The socket of a machine and the socket of a client, both of one new account on the hub at `url`.
+fn machine_and_client(url: &str) -> [Side; 2] {
+    let (token, _) = account::signup(url, "ana@acme.dev", "correct horse").unwrap();
+    let (_, machine_token) = account::register_machine(url, &token, "mac", "macos").unwrap();
+    [
+        Side { name: "machine", path: "/ws/machine", auth: json!({ "type": "auth", "token": machine_token, "name": "mac", "os": "macos", "version": "test" }), calls_in: "call" },
+        Side { name: "client", path: "/ws/client", auth: json!({ "type": "auth", "token": token }), calls_in: "hub" },
+    ]
+}
+
+impl Side {
+    /// This socket to `url`, signed in and greeted, taking frames as big as a sync call makes.
+    fn connect(&self, url: &str) -> WebSocket<MaybeTlsStream<TcpStream>> {
+        let config = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(sync::MESSAGE_LIMIT)).max_frame_size(Some(sync::MESSAGE_LIMIT));
+        let (mut ws, _) = tungstenite::client::connect_with_config(format!("{}{}", url.replace("http://", "ws://"), self.path), Some(config), 3).unwrap();
+        if let MaybeTlsStream::Plain(stream) = ws.get_mut() {
+            stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+            // A write the hub never reads fails here instead of hanging the test.
+            stream.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+        }
+        ws.send(Message::text(self.auth.to_string())).unwrap();
+        read_machine(&mut ws, |frame| frame["type"] == "hello");
+        ws
     }
-    ws.send(Message::text(json!({ "type": "auth", "token": machine_token, "name": "mac", "os": "macos", "version": "test" }).to_string())).unwrap();
-    read_machine(&mut ws, |frame| frame["type"] == "hello");
-    let data = |byte: u8| base64::engine::general_purpose::STANDARD.encode(vec![byte; BIG]);
-    let push = |id: u64, path: &str, data: &str| {
-        let file = json!({ "path": path, "sha": sha256_hex(data.as_bytes()), "modified": 1, "size": BIG, "data": data });
-        Message::text(json!({ "type": "call", "id": id, "call": { "cmd": "sync_push", "project": "github.com/acme/app", "files": [file] } }).to_string())
-    };
-    ws.send(push(1, "claude/one.jsonl", &data(1))).unwrap();
+
+    /// A call `id` from this socket that pushes each `(path, base64 data)` of `files` to project `github.com/acme/app`.
+    fn push(&self, id: u64, files: &[(&str, &str)]) -> Message {
+        let files: Vec<Value> = files.iter().map(|(path, data)| json!({ "path": path, "sha": sha256_hex(data.as_bytes()), "modified": 1, "size": data.len() / 4 * 3, "data": data })).collect();
+        Message::text(json!({ "type": self.calls_in, "id": id, "call": { "cmd": "sync_push", "project": "github.com/acme/app", "files": files } }).to_string())
+    }
+}
+
+/// `side` pushes 40 MB, then leaves the hub's 40 MB reply to its pull unread while it pings and
+/// pushes another 40 MB, far past what loopback's socket buffers hold. Answers what it then hears, sorted.
+fn big_frames_both_ways(url: &str, side: &Side) -> Vec<String> {
+    let data = |byte: u8| base64::engine::general_purpose::STANDARD.encode(vec![byte; 30 << 20]);
+    let mut ws = side.connect(url);
+    ws.send(side.push(1, &[("claude/one.jsonl", &data(1))])).unwrap();
     assert_eq!(read_machine(&mut ws, |frame| frame["type"] == "reply" && frame["id"] == 1)["ok"], Value::Null);
 
-    // The hub's reply to this pull is 40 MB, which this machine leaves unread while it pings and sends its own 40 MB.
-    ws.send(Message::text(json!({ "type": "call", "id": 2, "call": { "cmd": "sync_pull", "project": "github.com/acme/app", "paths": ["claude/one.jsonl"] } }).to_string())).unwrap();
+    ws.send(Message::text(json!({ "type": side.calls_in, "id": 2, "call": { "cmd": "sync_pull", "project": "github.com/acme/app", "paths": ["claude/one.jsonl"] } }).to_string())).unwrap();
     std::thread::sleep(Duration::from_millis(500));
     ws.send(Message::Ping(b"beat".to_vec().into())).unwrap();
-    ws.send(push(3, "claude/two.jsonl", &data(2))).expect("the hub reads the machine's push while its own big reply waits on the machine");
+    ws.send(side.push(3, &[("claude/two.jsonl", &data(2))])).unwrap_or_else(|e| panic!("the hub does not read the {}'s push while its own big reply waits: {e}", side.name));
 
     let mut heard = vec![];
     let start = Instant::now();
@@ -2109,7 +2142,98 @@ fn the_hub_reads_a_machines_big_push_and_answers_its_ping_while_its_big_reply_wa
         }
     }
     heard.sort();
-    assert_eq!(heard, ["pong beat", "the pull with 41943040 bytes of data", "the push answered null"]);
+    heard
+}
+
+#[test]
+fn the_hub_reads_a_machines_big_push_and_answers_its_ping_while_its_big_reply_waits_on_that_machine() {
+    let hub = TestHub::start("big_frames");
+    let [machine, _] = machine_and_client(&hub.url);
+    assert_eq!(big_frames_both_ways(&hub.url, &machine), ["pong beat", "the pull with 41943040 bytes of data", "the push answered null"]);
+}
+
+#[test]
+fn the_hub_reads_a_clients_big_push_and_answers_its_ping_while_its_big_reply_waits_on_that_client() {
+    let hub = TestHub::start("client_big_frames");
+    let [_, client] = machine_and_client(&hub.url);
+    assert_eq!(big_frames_both_ways(&hub.url, &client), ["pong beat", "the pull with 41943040 bytes of data", "the push answered null"]);
+}
+
+/// A line to `upstream` whose uplink carries at most 64 KiB every 5 ms, about 12 MB/s: a frame as
+/// big as a sync call makes takes about 5 s to cross it, and no pause on it is near a second.
+fn slow_uplink(upstream: std::net::SocketAddr) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for down in listener.incoming() {
+            let (Ok(mut down), Ok(mut up)) = (down, TcpStream::connect(upstream)) else { continue };
+            let (mut down_in, mut up_out) = (down.try_clone().unwrap(), up.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; 64 << 10];
+                while let Ok(n @ 1..) = down_in.read(&mut buf) {
+                    std::thread::sleep(Duration::from_millis(5));
+                    if up_out.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = up_out.shutdown(Shutdown::Write);
+            });
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut up, &mut down);
+                let _ = down.shutdown(Shutdown::Write);
+            });
+        }
+    });
+    url
+}
+
+#[test]
+fn the_hub_keeps_a_socket_whose_frame_takes_longer_than_the_silence_window_to_arrive() {
+    const WINDOW: Duration = Duration::from_secs(2);
+    let hub = TestHub::start_with_silence("slow_uplink", WINDOW);
+    let line = slow_uplink(http_addr(&hub.url));
+    // 52 MiB of base64 in one frame, about as big as a sync call makes.
+    let data = base64::engine::general_purpose::STANDARD.encode(vec![7u8; 39 << 19]);
+    let mut heard = vec![];
+    for side in machine_and_client(&hub.url) {
+        // Made before the socket opens, since making it takes this test's build longer than the window.
+        let push = side.push(1, &[(&format!("claude/{}-one.jsonl", side.name), &data), (&format!("claude/{}-two.jsonl", side.name), &data)]);
+        let mut ws = side.connect(&line);
+        let start = Instant::now();
+        ws.send(push).unwrap_or_else(|e| panic!("the hub dropped the {} in the middle of its push: {e}", side.name));
+        let reply = read_machine(&mut ws, |frame| frame["type"] == "reply" && frame["id"] == 1);
+        assert!(start.elapsed() > WINDOW, "the {}'s push took {:?}, within the silence window, so it proves nothing", side.name, start.elapsed());
+        heard.push(format!("the {}'s push answered {}", side.name, reply["ok"]));
+    }
+    assert_eq!(heard, ["the machine's push answered null", "the client's push answered null"]);
+}
+
+#[test]
+fn the_hub_drops_a_socket_that_sends_nothing_for_the_silence_window() {
+    const WINDOW: Duration = Duration::from_secs(2);
+    let hub = TestHub::start_with_silence("silent_socket", WINDOW);
+    let mut ended = vec![];
+    for side in machine_and_client(&hub.url) {
+        let mut ws = side.connect(&hub.url);
+        // Nothing read or written, so not even a pong reaches the hub.
+        std::thread::sleep(WINDOW + Duration::from_secs(1));
+        // Read below WebSocket, where a ping still waiting is not answered.
+        let MaybeTlsStream::Plain(stream) = ws.get_mut() else { unreachable!() };
+        let (start, mut buf) = (Instant::now(), [0u8; 64 << 10]);
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    assert!(start.elapsed() < WAIT, "the hub kept the {}'s socket, silent for {:?}", side.name, WINDOW + start.elapsed());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => break,
+                Err(error) => panic!("{error}"),
+            }
+        }
+        ended.push(format!("the hub closed the silent {}'s socket", side.name));
+    }
+    assert_eq!(ended, ["the hub closed the silent machine's socket", "the hub closed the silent client's socket"]);
 }
 
 #[test]

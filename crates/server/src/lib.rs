@@ -60,6 +60,8 @@ pub struct Config {
     pub telemetry: Option<telemetry::Config>,
     /// What synced projects may take on the hub (`sync_limits::from_env`).
     pub sync_limits: sync_limits::SyncLimits,
+    /// How long a socket may stay silent before the hub drops it: `http::SILENT`, which tests shorten.
+    pub silent: std::time::Duration,
 }
 
 /// How long the hub gives sockets to close once it is told to stop, before it drops them.
@@ -83,8 +85,8 @@ pub async fn start(config: Config) -> Result<Running, String> {
         Some(url) => Some(db::Learning::connect(url).await?),
         None => None,
     };
-    let listener = tokio::net::TcpListener::bind(&config.listen).await.map_err(|e| format!("could not listen on {}: {e}", config.listen))?;
-    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let listener = http::Hearing(tokio::net::TcpListener::bind(&config.listen).await.map_err(|e| format!("could not listen on {}: {e}", config.listen))?);
+    let addr = listener.0.local_addr().map_err(|e| e.to_string())?;
     let public_url = config.public_url.unwrap_or_else(|| format!("http://{addr}"));
     let polling = config.reports.clone();
     let hub = hub::Hub::new(db, public_url, config.signup, config.box_api, config.box_policy, config.team_policy, config.convex_http, config.reports, config.telemetry, config.dev).await?;
@@ -134,7 +136,7 @@ pub async fn start(config: Config) -> Result<Running, String> {
             }
         }
     });
-    let app = http::router(hub.clone(), config.ui, config.downloads, learning, config.access).into_make_service_with_connect_info::<SocketAddr>();
+    let app = http::router(hub.clone(), config.ui, config.downloads, learning, config.access, config.silent).into_make_service_with_connect_info::<http::Peer>();
     // `going_away` closes every socket with a close frame, which lets the graceful stop finish. A
     // socket that doesn't answer is dropped after the grace period.
     let (mut stopping, mut forced) = (hub.watch_going_away(), hub.watch_going_away());
