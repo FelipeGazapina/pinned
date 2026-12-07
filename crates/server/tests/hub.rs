@@ -4938,10 +4938,11 @@ fn the_global_orchestrator_reaches_a_capitao_on_another_machine_and_hears_back()
     assert_eq!(sent, json!({ "outcome": "iniciado", "tab": capitao }));
     wait_launch(&mac_dir, &capitao, "[Orchestrator] Ship the form.");
     assert_eq!(fleet.send_to_captain(&project, "Ship the form.", "r-1"), Ok(sent.clone()), "a repeat answers the first outcome");
-    let queued = fleet.send_to_captain(&project, "Also the footer.", "r-2").unwrap();
-    assert_eq!(queued, json!({ "outcome": "na_fila", "tab": capitao, "position": 1 }));
+    hook(&mac_dir, json!({ "kind": "agent", "status": "working", "tab": capitao }));
+    let delivered = fleet.send_to_captain(&project, "Also the footer.", "r-2").unwrap();
+    assert_eq!(delivered, json!({ "outcome": "entregue", "tab": capitao }), "the running turn reads it at its next pause");
     let to_site = |text: &str| json!({ "cmd": "relay", "request_id": "r-phone", "to": { "kind": "captain", "machine": mac, "path": fleet.site, "text": text, "sender": "Orchestrator" } });
-    assert_eq!(fleet.client.hub(to_site("From the phone.")), Ok(json!({ "outcome": "na_fila", "tab": capitao, "position": 2 })), "a signed-in client relays too");
+    assert_eq!(fleet.client.hub(to_site("From the phone.")), Ok(json!({ "outcome": "entregue", "tab": capitao })), "a signed-in client relays too");
     let prompts = launches(&mac_dir, &capitao).lines().filter(|l| l.starts_with("[Orchestrator] ")).count();
     assert_eq!(prompts, 1, "the Capitão started once, and nothing was typed into it");
 
@@ -5176,7 +5177,7 @@ fn the_global_orchestrator_names_a_capitao_by_repo_and_machine_sees_it_working_a
         "before its first hook, the Capitão a message started is working"
     );
     let queued = tool(json!({ "name": "send_to_captain", "project": format!("mac:{}", fleet.site), "message": "Also the footer.", "request_id": "r-2" }));
-    assert_eq!(queued, Ok(json!({ "outcome": "na_fila", "tab": capitao, "position": 1 })), "a send agrees with the overview");
+    assert_eq!(queued, Ok(json!({ "outcome": "entregue", "tab": capitao })), "a send agrees with the overview: the turn it started reads it at its first pause");
 
     let read = tool(json!({ "name": "read_captain", "project": "github.com/acme/site", "machine": "mac" })).unwrap();
     assert_eq!(read, json!({ "state": "starting", "next": "it is starting, and may be showing the user a startup prompt; read again in a minute", "title": null, "conversation": { "items": [], "cursor": 0, "reset": false }, "project": fleet.site }));

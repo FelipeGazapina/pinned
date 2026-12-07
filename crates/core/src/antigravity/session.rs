@@ -1809,6 +1809,25 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn what_a_batch_hook_says_reaches_the_agent_once_every_call_of_the_batch_ended() {
+        let batch = hook("PostToolBatch", r#"echo >> batches; printf '{"hookSpecificOutput":{"hookEventName":"PostToolBatch","additionalContext":"[Worker task-x finished]"}}'"#);
+        let mut agy = Played::new(&["--settings", &batch, "go"]);
+        let prompt = agy.hears("session/prompt");
+        let call = |id: &str, update: &str, status: &str| json!({ "sessionUpdate": update, "toolCallId": id, "status": status, "name": "run_command", "rawInput": { "CommandLine": "echo hi" }, "content": [{ "type": "content", "content": { "type": "text", "text": "hi" } }] });
+        agy.updates(call("t1", "tool_call", "in_progress"));
+        agy.updates(call("t2", "tool_call", "in_progress"));
+        agy.updates(call("t1", "tool_call_update", "completed"));
+        agy.updates(call("t2", "tool_call_update", "completed"));
+        let told = agy.hears("session/prompt");
+        assert_eq!(text(&told), "<system-reminder>\n[Worker task-x finished]\n</system-reminder>");
+        assert_eq!(std::fs::read_to_string(agy.dir.path().join("batches")).unwrap(), "\n", "the hook ran once for the batch of two calls");
+        agy.ends(&told);
+        agy.ends(&prompt);
+        agy.leaves();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_message_with_a_pause_in_it_is_one_message() {
         let stops = hook("Stop", "cat > stopped.tmp; mv stopped.tmp stopped");
         let mut agy = Played::new(&["--settings", &stops, "go"]);

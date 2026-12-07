@@ -719,7 +719,7 @@ mod tests {
         let line = "This session is manage-only: pinned started it without the Edit, Write and NotebookEdit tools, so you cannot edit files. Your tools are for reading and checking a worker's result: use Bash only to read, run tests and checks, and merge (git log, git diff, gh, cargo test, node --test), never to write or change a file (no sed -i, no redirect into a file, no heredoc into a file, no tee, no git commit). Re-brief or reassign a stuck or failed worker; never take its task over yourself.";
         assert_eq!(prompt.matches(line).count(), 1, "{prompt}");
         assert!(!prompt.contains("Step in and do the task yourself"), "{prompt}");
-        assert!(prompt.ends_with(&format!("propose a test or a repo rule that stops it happening again. {PLAN_PARAGRAPH}")), "{prompt}");
+        assert!(prompt.ends_with(&format!("propose a test or a repo rule that stops it happening again. {SHORT_TURNS} {PLAN_PARAGRAPH}")), "{prompt}");
         for line in SHARED_LINES.into_iter().chain(CAPTAIN_LINES) {
             assert!(prompt.contains(line), "the manage-only prompt lacks: {line}");
         }

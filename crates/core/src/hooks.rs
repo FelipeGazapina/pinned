@@ -922,6 +922,22 @@ mod tests {
         let _ = std::fs::remove_file(sock);
     }
 
+    #[test]
+    fn a_pause_hook_adds_what_the_machine_hands_over_and_nothing_else() {
+        let sock = std::env::temp_dir().join(format!("pinned-pause-{}.sock", std::process::id()));
+        listen(sock.clone(), |message| match message {
+            Message::Pause { tab } if tab == "tab-1" => Ok("[Worker task-1 finished]\nIt shipped.".into()),
+            _ => Ok(String::new()),
+        })
+        .unwrap();
+        let sock_path = sock.display().to_string();
+        let pause = |tab: &str| ask_context(&sock_path, &Message::Pause { tab: tab.into() }, PAUSE_WAIT, PAUSE_EVENT);
+        assert_eq!(serde_json::to_string(&Message::Pause { tab: "tab-1".into() }).unwrap(), r#"{"kind":"pause","tab":"tab-1"}"#);
+        assert_eq!(pause("tab-1"), Some(r#"{"hookSpecificOutput":{"hookEventName":"PostToolBatch","additionalContext":"[Worker task-1 finished]\nIt shipped."}}"#.into()));
+        assert_eq!(pause("tab-2"), None, "nothing waits, so the hook adds nothing");
+        let _ = std::fs::remove_file(sock);
+    }
+
     /// The machine hands its queue over in the Stop hook's reply and counts it delivered. A reply
     /// slower than a prompt's recall wait still reaches Claude Code, or the queue is lost.
     #[test]
@@ -1064,11 +1080,18 @@ mod tests {
         assert_eq!(worker["hooks"]["PermissionRequest"], permission);
         assert_eq!(captain["hooks"]["PreToolUse"], serde_json::json!([question]));
         assert_eq!(captain["hooks"]["PermissionRequest"], permission);
+        assert_eq!(
+            captain["hooks"]["PostToolBatch"],
+            serde_json::json!([{ "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' hook pause" }] }]),
+            "a Captain reads what reached it between two tool calls"
+        );
+        assert_eq!(worker["hooks"]["PostToolBatch"], serde_json::Value::Null, "a worker's task ends with its first finished turn");
         assert_eq!(shared["hooks"]["PreToolUse"], serde_json::Value::Null, "outside a team box the shared file has no PreToolUse");
         for obj in [&mut worker, &mut captain] {
             let hooks = obj["hooks"].as_object_mut().unwrap();
             hooks.remove("PreToolUse");
             hooks.remove("PermissionRequest");
+            hooks.remove("PostToolBatch");
         }
         assert_eq!(worker, shared, "every other key is the shared file's");
         assert_eq!(captain, shared, "every other key of captain settings is the shared file's");

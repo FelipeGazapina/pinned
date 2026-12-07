@@ -1199,12 +1199,13 @@ impl Tab {
     }
 
     /// A project's Captain runs a turn whose pause hook hands it what waits for it between two tool
-    /// calls: no question, menu, compaction, start or sleep holds it.
-    fn reads_mid_turn(&self) -> bool {
+    /// calls: no question, compaction, start or sleep holds it. `started` is true while the turn a
+    /// message started it on is in flight, whose prompt waits until its first hook.
+    fn reads_mid_turn(&self, started: bool) -> bool {
         matches!(role_of(&self.env), Some((Role::Orchestrator, _)))
             && !global::is_global(&self.env)
             && self.account.provider.spec().harness
-            && (self.status == Some(AgentStatus::Working) || self.prompt_pending())
+            && (self.status == Some(AgentStatus::Working) || self.prompt_pending() || started && self.status.is_none())
             && self.status != Some(AgentStatus::NeedsInput)
             && !self.compacting()
             && !self.starting
@@ -4089,7 +4090,7 @@ impl Machine {
             None => Ready::Stopped,
             Some(session) if session.raw() && t.notice_idle() => Ready::Idle,
             Some(_) if t.claude_session.is_none() && t.status.is_none() && t.turn_pending.is_none() && t.held.is_empty() && t.draft.empty() && !ours => Ready::Fresh,
-            Some(_) if !menu && t.reads_mid_turn() => Ready::MidTurn,
+            Some(_) if !menu && t.reads_mid_turn(ours) => Ready::MidTurn,
             Some(_) => Ready::Busy,
         })?;
         let id = tab.to_owned();
@@ -14234,6 +14235,21 @@ echo '{"type":"result","result":"ok"}'
     }
 
     #[test]
+    fn only_a_captain_is_refused_a_wait_on_its_worker() {
+        let root = temp("captain-wait");
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, root.join("missing-claude"))]), ..launch() }, None, None, |_| {});
+        let seat = |env: Vec<(String, String)>| m.add_tab("/repo".into(), Account::builtin(Provider::Claude), vec![], env, false, None);
+        let (captain, worker, global) = (seat(role_env(Role::Orchestrator, Path::new("/repo"))), seat(role_env(Role::Worker, Path::new("/repo"))), seat(global::env()));
+        let ask = |tab: &TabId, mode: &str| m.start_delegate(Some(tab.clone()), None, None, crate::delegate::parse_request(&json!({ "task": "look", "mode": mode })).unwrap());
+        assert_eq!(ask(&captain, "wait"), Err("use async; you'll get a message when it finishes".into()));
+        assert_eq!(ask(&captain, "async"), Err("Claude Code is not installed on this machine".into()), "an async call gets past the lock");
+        assert_eq!(ask(&worker, "wait"), Err("Claude Code is not installed on this machine".into()), "a worker keeps wait");
+        assert_eq!(ask(&global, "wait"), Err("the global orchestrator does no project work: hand it to the project's Capitão with send_to_captain".into()), "the wait lock is not what refuses the global orchestrator");
+        assert!(m.delegates.running().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_delegated_child_cannot_start_another_pinned_worker() {
         let m = machine();
         let request = crate::delegate::parse_request(&json!({ "task": "look" })).unwrap();
@@ -15616,8 +15632,8 @@ while True:
         assert_eq!(enqueue(&m, &path, "Ship the form.", "r-1"), Ok(json!({ "outcome": "entregue", "tab": tab })), "a repeat answers the first outcome");
         assert_eq!(enqueue(&m, &dir.display().to_string(), "Other.", "r-1"), Err("request_id r-1 was already used for another message".into()));
 
-        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })), "typed over the turn the first message started");
-        assert_eq!(enqueue(&m, &path, "And the docs.", "r-3"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 2 })));
+        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "entregue", "tab": tab })), "read at the next pause of the turn the first message started");
+        assert_eq!(enqueue(&m, &path, "And the docs.", "r-3"), Ok(json!({ "outcome": "entregue", "tab": tab })));
         assert_eq!(std::fs::read(&file).unwrap().len(), b"\x1b[200~[Orchestrator] Ship the form.\x1b[201~\r".len(), "a queued message was typed while the Capitão worked");
         assert_eq!(m.sent.lock().unwrap().in_flight(&project).iter().map(|s| s.request_id.as_str()).collect::<Vec<_>>(), ["r-1"]);
         assert_eq!(m.view(&tab).unwrap().queued, 2, "the Capitão's view does not count its queued messages");
@@ -15628,7 +15644,7 @@ while True:
         assert_eq!(m.view(&tab).unwrap().queued, 0, "typed messages still count as queued");
         assert_eq!(m.sent.lock().unwrap().in_flight(&project).iter().map(|s| s.request_id.as_str()).collect::<Vec<_>>(), ["r-2", "r-3"], "the drained messages started the next turn");
         assert_eq!(m.sent.lock().unwrap().find("r-1").map(|s| s.progress), Some(Progress::Answered), "the turn r-1 started ended");
-        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })), "a repeat after the drain still answers the first outcome and types nothing");
+        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "entregue", "tab": tab })), "a repeat after the drain still answers the first outcome and types nothing");
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(std::fs::read(&file).unwrap(), both);
         let _ = std::fs::remove_dir_all(dir);
@@ -15672,7 +15688,7 @@ while True:
         m.record_event(hook(&tab, AgentStatus::Working));
         m.tab(&tab, |t| t.turn_pending = Some(Instant::now() - Duration::from_secs(11))).unwrap();
         assert!(!m.tab(&tab, |t| t.notice_idle()).unwrap(), "the turn the typed prompt started reads idle");
-        assert_eq!(enqueue(&m, &path, "Ship the form.", "r-1"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })));
+        assert_eq!(enqueue(&m, &path, "Ship the form.", "r-1"), Ok(json!({ "outcome": "entregue", "tab": tab })));
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(std::fs::read(&file).unwrap(), b"Fix the footer.\r", "a queued message was typed into the turn");
 
@@ -15699,7 +15715,7 @@ while True:
         assert_eq!(typed(&file, first), first);
         m.tab(&tab, |t| t.turn_pending = Some(Instant::now() - Duration::from_secs(11))).unwrap();
         assert!(!m.tab(&tab, |t| t.notice_idle()).unwrap(), "pinned's own prompt reads idle before its hook");
-        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })));
+        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "entregue", "tab": tab })));
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(std::fs::read(&file).unwrap(), first, "a queued message was typed over pinned's own prompt");
         let _ = std::fs::remove_dir_all(dir);
@@ -15726,7 +15742,7 @@ while True:
         let path = project.display().to_string();
         let tab = idle_captain(&m, &path, &file);
         m.record_event(hook(&tab, AgentStatus::Working));
-        assert_eq!(enqueue(&m, &path, "Check the build.", "r-1"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })));
+        assert_eq!(enqueue(&m, &path, "Check the build.", "r-1"), Ok(json!({ "outcome": "entregue", "tab": tab })));
         let done = serde_json::to_string(&Message::Agent(AgentEvent { hook_feedback: true, ..hook(&tab, AgentStatus::Done) })).unwrap();
         assert_eq!(ask(&sock, &done), Ok("[Orchestrator] Check the build.".into()));
 
@@ -15734,7 +15750,7 @@ while True:
         m.write_input(&tab, b"/effort\r").unwrap();
         backdate(&m, &tab, 11);
         assert!(!m.tab(&tab, |t| t.notice_idle()).unwrap(), "the handed-over turn reads idle once the user typed into it");
-        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })));
+        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "entregue", "tab": tab })));
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(std::fs::read(&file).unwrap(), b"steer\r/effort\r", "a queued message was typed into the handed-over turn");
         let _ = std::fs::remove_dir_all(dir);
@@ -15755,7 +15771,7 @@ while True:
         m.write_input(&tab, line).unwrap();
         backdate(&m, &tab, 11);
         assert!(!m.tab(&tab, |t| t.notice_idle()).unwrap(), "{line:?} reads idle with its turn not begun");
-        assert_eq!(enqueue(&m, &path, "Ship the form.", "r-1"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })));
+        assert_eq!(enqueue(&m, &path, "Ship the form.", "r-1"), Ok(json!({ "outcome": "entregue", "tab": tab })));
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(std::fs::read(&file).unwrap(), line, "a queued message was typed after {line:?}");
 
@@ -15833,7 +15849,7 @@ while True:
         m.write_input(&tab, b"hi\r").unwrap();
         backdate(&m, &tab, 11);
         assert!(!m.tab(&tab, |t| t.notice_idle()).unwrap(), "a prompt typed after a local command reads idle");
-        assert_eq!(enqueue(&m, &path, "Ship the form.", "r-1"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })));
+        assert_eq!(enqueue(&m, &path, "Ship the form.", "r-1"), Ok(json!({ "outcome": "entregue", "tab": tab })));
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(std::fs::read(&file).unwrap(), b"/model\rhi\r");
         let _ = std::fs::remove_dir_all(dir);
@@ -15905,7 +15921,7 @@ while True:
         let now = Instant::now();
         m.tab(&tab, |t| (t.typed_at, t.turn_pending) = (Some(now - Duration::from_secs(12)), Some(now - Duration::from_secs(11)))).unwrap();
         assert!(!m.tab(&tab, |t| t.notice_idle()).unwrap(), "an older typed mark let pinned's prompt go");
-        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })));
+        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "entregue", "tab": tab })));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -15979,11 +15995,95 @@ while True:
         let path = project.display().to_string();
         let tab = idle_captain(&m, &path, &dir.join("typed.bin"));
         m.record_event(hook(&tab, AgentStatus::Working));
-        assert_eq!(enqueue(&m, &path, "Check the build.", "r-1"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })));
+        assert_eq!(enqueue(&m, &path, "Check the build.", "r-1"), Ok(json!({ "outcome": "entregue", "tab": tab })));
         assert!(m.sent.lock().unwrap().in_flight(&project).is_empty());
         let done = serde_json::to_string(&Message::Agent(AgentEvent { hook_feedback: true, ..hook(&tab, AgentStatus::Done) })).unwrap();
         assert_eq!(ask(&sock, &done), Ok("[Orchestrator] Check the build.".into()));
         assert_eq!(m.sent.lock().unwrap().in_flight(&project).iter().map(|s| s.request_id.as_str()).collect::<Vec<_>>(), ["r-1"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A Captain whose turn runs, on a socket the pause hook reaches, with what it types kept in `file`.
+    #[cfg(unix)]
+    fn working_captain(name: &str) -> (Arc<Machine>, PathBuf, String, PathBuf, PathBuf, TabId) {
+        let dir = temp(name);
+        let project = dir.join("site");
+        std::fs::create_dir_all(&project).unwrap();
+        let (sock, file) = (dir.join("pinned.sock"), dir.join("typed.bin"));
+        let m = Machine::new(Launch { sock: sock.clone(), ..launch() }, Some(dir.join("config")), None, |_| {});
+        m.listen(|_| Err("not the machine's".into())).unwrap();
+        let path = project.display().to_string();
+        let tab = idle_captain(&m, &path, &file);
+        m.record_event(hook(&tab, AgentStatus::Working));
+        (m, dir, path, sock, file, tab)
+    }
+
+    fn pause(tab: &str) -> String {
+        serde_json::to_string(&Message::Pause { tab: tab.into() }).unwrap()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_working_captain_reads_its_messages_and_news_at_its_next_pause_in_one_answer() {
+        let (m, dir, path, sock, file, tab) = working_captain("pause");
+        let project = PathBuf::from(&path);
+        let marks = || m.tab(&tab, |t| (t.status, t.turn_pending, t.typed_at, t.tally.turns)).unwrap();
+        let before = marks();
+        assert_eq!(enqueue(&m, &path, "Ship the form.", "r-1"), Ok(json!({ "outcome": "entregue", "tab": tab })));
+        let id = finish_task(&m, crate::delegate::Parent::Tab(tab.clone()), "Footer");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(std::fs::read(&file).unwrap(), b"", "a message was typed into the running turn");
+        assert_eq!(m.sent.lock().unwrap().find("r-1").map(|s| s.progress), Some(Progress::Queued), "unread until the pause hook reads it");
+
+        let notice = format!("[pinned] Delegated task {id} \"Footer\" (Cursor · composer-2.5) finished: result available. Call task_status with taskId \"{id}\".");
+        assert_eq!(ask(&sock, &pause(&tab)), Ok(format!("[Worker {id} finished]\n{notice}\n\n[Message from Orchestrator, request r-1]\nShip the form.")));
+        assert_eq!(m.sent.lock().unwrap().in_flight(&project).iter().map(|s| s.request_id.as_str()).collect::<Vec<_>>(), ["r-1"], "the turn that read it answers it");
+        assert_eq!(marks(), before, "the pause changed the turn's status or marks, or counted a turn");
+        assert_eq!(ask(&sock, &pause(&tab)), Ok(String::new()), "a later pause handed it over again");
+        assert_eq!(enqueue(&m, &path, "Ship the form.", "r-1"), Ok(json!({ "outcome": "entregue", "tab": tab })), "a repeat answers the first outcome");
+        assert_eq!(ask(&sock, &pause(&tab)), Ok(String::new()), "a repeat delivered again");
+        assert_eq!(m.view(&tab).unwrap().queued, 0);
+        assert_eq!(std::fs::read(&file).unwrap(), b"", "a message was typed into the running turn");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_pause_hook_that_hung_up_leaves_the_message_for_the_next_pause() {
+        let (m, dir, path, sock, _, tab) = working_captain("pause-hung-up");
+        assert_eq!(enqueue(&m, &path, "Ship the form.", "r-1"), Ok(json!({ "outcome": "entregue", "tab": tab })));
+        hang_up(&sock, &pause(&tab));
+        std::thread::sleep(Duration::from_millis(500));
+        wait_for("the claim to go back", || m.delegates.has_news(&tab));
+        assert_eq!(m.sent.lock().unwrap().find("r-1").map(|s| s.progress), Some(Progress::Queued), "a hook that hung up read it");
+        assert_eq!(ask(&sock, &pause(&tab)), Ok("[Message from Orchestrator, request r-1]\nShip the form.".into()));
+        assert_eq!(m.sent.lock().unwrap().find("r-1").map(|s| s.progress), Some(Progress::InFlight));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_workers_pause_hook_gets_nothing() {
+        let (m, dir, path, sock, _, _) = working_captain("pause-worker");
+        let worker = m.add_tab(path.clone().into(), Account::builtin(Provider::Claude), vec![], role_env(Role::Worker, Path::new(&path)), false, None);
+        m.record_event(hook(&worker, AgentStatus::Working));
+        m.delegates.queue_report(&worker, None, "[pinned] Worker tab-9 finished".into());
+        assert_eq!(ask(&sock, &pause(&worker)), Ok(String::new()));
+        assert!(m.delegates.has_news(&worker), "a worker's news left its queue");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_captain_held_by_a_question_or_a_compaction_still_queues() {
+        let (m, dir, path, sock, file, tab) = working_captain("pause-held");
+        m.tab(&tab, |t| (t.status, t.interrupted) = (Some(AgentStatus::NeedsInput), true)).unwrap();
+        assert_eq!(enqueue(&m, &path, "Ship the form.", "r-1"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })));
+        m.tab(&tab, |t| (t.status, t.interrupted) = (Some(AgentStatus::Working), false)).unwrap();
+        assert_eq!(ask(&sock, &serde_json::to_string(&Message::Compacting { tab: tab.clone(), compacting: true }).unwrap()), Ok(String::new()));
+        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 2 })));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(std::fs::read(&file).unwrap(), b"");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -16054,7 +16154,7 @@ while True:
         let stop = serde_json::to_string(&Message::Agent(AgentEvent { hook_feedback: true, ..hook(&tab, AgentStatus::Done) })).unwrap();
 
         for (n, text) in ["Ship the form.", "Then the footer.", "And the docs.", "Check the build."].into_iter().enumerate() {
-            assert_eq!(enqueue(&m, &path, text, &format!("r-{}", n + 1)), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": n + 1 })));
+            assert_eq!(enqueue(&m, &path, text, &format!("r-{}", n + 1)), Ok(json!({ "outcome": "entregue", "tab": tab })));
         }
         hang_up(&sock, &stop);
         let first = b"\x1b[200~[Orchestrator] Ship the form.\n[Orchestrator] Then the footer.\n[Orchestrator] And the docs.\n[Orchestrator] Check the build.\x1b[201~\r";
@@ -16063,8 +16163,8 @@ while True:
 
         let prompt = AgentEvent { hook_feedback: true, prompt: Some("[Orchestrator] Ship the form.".into()), ..hook(&tab, AgentStatus::Working) };
         assert_eq!(ask(&sock, &serde_json::to_string(&Message::Agent(prompt)).unwrap()), Ok(String::new()), "the turn's prompt got the typed messages again");
-        assert_eq!(enqueue(&m, &path, "Bump the version.", "r-5"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })));
-        assert_eq!(enqueue(&m, &path, "Tag the release.", "r-6"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 2 })));
+        assert_eq!(enqueue(&m, &path, "Bump the version.", "r-5"), Ok(json!({ "outcome": "entregue", "tab": tab })));
+        assert_eq!(enqueue(&m, &path, "Tag the release.", "r-6"), Ok(json!({ "outcome": "entregue", "tab": tab })));
         let answered = serde_json::to_string(&Message::Agent(AgentEvent { hook_feedback: true, reply: Some("Shipped.".into()), ..hook(&tab, AgentStatus::Done) })).unwrap();
         assert_eq!(ask(&sock, &answered), Ok("[Orchestrator] Bump the version.\n[Orchestrator] Tag the release.".into()));
         assert_eq!(in_flight(), ["r-5", "r-6"], "the turn r-1 to r-4 started ended, and the handed messages started the next");
@@ -16084,10 +16184,10 @@ while True:
         let before = Machine::new(launch(), Some(config.clone()), None, |_| {});
         let tab = idle_captain(&before, &path, &dir.join("typed.bin"));
         before.record_event(hook(&tab, AgentStatus::Working));
-        assert_eq!(enqueue(&before, &path, "Ship it.", "r-1"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })));
+        assert_eq!(enqueue(&before, &path, "Ship it.", "r-1"), Ok(json!({ "outcome": "entregue", "tab": tab })));
         let done = AgentEvent { hook_feedback: true, ..hook(&tab, AgentStatus::Done) };
         assert_eq!(before.take_notices(&done).0, "[Orchestrator] Ship it.", "a turn end's hook takes it");
-        assert_eq!(enqueue(&before, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 2 })), "the message taken is still waiting");
+        assert_eq!(enqueue(&before, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "entregue", "tab": tab })), "the message taken is still waiting");
         assert_eq!(before.delegates.claim_notice(&tab).map(|(text, _)| text), Some("[Orchestrator] Then the footer.".into()), "the idle pass takes the next one");
         before.quit();
 
@@ -16113,12 +16213,15 @@ while True:
         m.record_event(hook(&tab, AgentStatus::Working));
         let refuse = global::Settings { busy: BusyPolicy::Refuse, ..global::Settings::default() };
         m.call(Call::SetGlobalOrchestratorSettings { settings: refuse }).unwrap();
+        m.record_compacting(&tab, true);
 
         assert_eq!(enqueue(&m, &path, "Ship it.", "r-1"), Ok(json!({ "outcome": "ocupado", "tab": tab })));
         assert!(m.delegates.claim_notice(&tab).is_none(), "a refused message was queued");
         let queue = Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-1".into(), sender: "Almirante".into(), busy: Some(BusyPolicy::Queue) };
         assert_eq!(m.call(queue), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })), "the call's policy wins, and the refused id delivers on a retry");
         assert_eq!(m.delegates.claim_notice(&tab).map(|(text, _)| text), Some("[Almirante] Ship it.".into()));
+        m.record_compacting(&tab, false);
+        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "entregue", "tab": tab })), "a turn that runs reads it at its next pause, whatever the policy");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -16138,7 +16241,7 @@ while True:
         let tab = opened["tab"].as_str().unwrap().to_owned();
         assert_eq!(opened, json!({ "outcome": "iniciado", "tab": tab }), "the project had no Capitão");
         assert_eq!(started(&claude, &tab), [&path, "orchestrator", &path, "--settings", hooks::CAPTAIN_SETTINGS, "--plugin-dir", "p", "[Orchestrator] Ship the form.", "--append-system-prompt", &capitao]);
-        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })), "the message it started on was not taken yet");
+        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "entregue", "tab": tab })), "the turn it started on reads it at its first pause");
 
         let api = dir.join("api");
         std::fs::create_dir_all(&api).unwrap();
@@ -16202,13 +16305,13 @@ while True:
         let before = Machine::new(launch(), Some(config.clone()), None, |_| {});
         let tab = idle_captain(&before, &path, &dir.join("typed.bin"));
         before.record_event(hook(&tab, AgentStatus::Working));
-        assert_eq!(enqueue(&before, &path, "Ship it.", "r-1"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })));
+        assert_eq!(enqueue(&before, &path, "Ship it.", "r-1"), Ok(json!({ "outcome": "entregue", "tab": tab })));
         before.quit();
 
         let after = Machine::new(launch(), Some(config), None, |_| {});
         let restored = after.restore_tabs().remove(0);
         assert_ne!(restored, tab);
-        assert_eq!(enqueue(&after, &path, "Ship it.", "r-1"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })));
+        assert_eq!(enqueue(&after, &path, "Ship it.", "r-1"), Ok(json!({ "outcome": "entregue", "tab": tab })));
         assert_eq!(after.delegates.claim_notice(&restored).map(|(text, _)| text), Some("[Orchestrator] Ship it.".into()), "the queue did not follow the Capitão's conversation");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -16491,6 +16594,56 @@ while True:
         assert_eq!(relayed.lock().unwrap().len(), 2, "a tool-only Capitão reported by itself");
         assert_eq!(m.sent.lock().unwrap().find("r-2").map(|s| s.progress), Some(Progress::Answered));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_turn_that_answers_two_requests_reports_each_its_own_section() {
+        let dir = temp("report-sections");
+        let site = dir.join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        let (claude, sock) = (recording_claude(&dir), dir.join("pinned.sock"));
+        let m = work_machine(&dir, &claude, &sock);
+        m.listen(|_| Err("not the machine's".into())).unwrap();
+        let relayed = Arc::new(Mutex::new(vec![]));
+        let hub = relayed.clone();
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::Relay { to: global::RelayTo::Orchestrator { report }, .. } => {
+                hub.lock().unwrap().push((report.text, report.answers));
+                Ok(json!({ "outcome": "entregue", "tab": "tab-g-1" }))
+            }
+            _ => Err("not in this test".into()),
+        }));
+        let path = m.open_project(site.clone()).display().to_string();
+        m.set_project_account(&path, Some("work".into())).unwrap();
+        let capitao = enqueue(&m, &path, "Ship the form.", "r-1").unwrap()["tab"].as_str().unwrap().to_owned();
+        started(&claude, &capitao);
+        m.record_event(hook(&capitao, AgentStatus::Working));
+        assert_eq!(enqueue(&m, &path, "Fix the footer.", "r-2"), Ok(json!({ "outcome": "entregue", "tab": capitao })));
+        let pause = serde_json::to_string(&Message::Pause { tab: capitao.clone() }).unwrap();
+        assert_eq!(ask(&sock, &pause), Ok("[Message from Orchestrator, request r-2]\nFix the footer.".into()));
+
+        said(&dir, "s1", "Both are done.\n\n## r-1\nThe form ships.\n\n## r-2\nThe footer is fixed.");
+        m.record_event(hook(&capitao, AgentStatus::Done));
+        wait_for("the reports", || relayed.lock().unwrap().len() == 2);
+        assert_eq!(
+            relayed.lock().unwrap().clone(),
+            [("## r-1\nThe form ships.".to_owned(), vec!["r-1".to_owned()]), ("## r-2\nThe footer is fixed.".to_owned(), vec!["r-2".to_owned()])]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_reply_without_a_requests_section_answers_it_whole() {
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let reply = "Done.\n**r-1**\nShipped.\n[r-10]\nAlso shipped.";
+        assert_eq!(
+            answer_sections(reply, ids(&["r-1", "r-2"])),
+            [("**r-1**\nShipped.".to_owned(), ids(&["r-1"])), (reply.to_owned(), ids(&["r-2"]))],
+            "r-10's section is not r-1's, and r-2 has none"
+        );
+        assert_eq!(answer_sections(reply, ids(&["r-1"])), [(reply.to_owned(), ids(&["r-1"]))], "a single request takes the whole reply");
+        assert_eq!(answer_sections("No headings.", ids(&["r-1", "r-2"])), [("No headings.".to_owned(), ids(&["r-1", "r-2"]))]);
     }
 
     #[cfg(unix)]
@@ -20916,7 +21069,7 @@ Have another model review a risky change before it goes ahead.";
         show(&m, &tab, PICKER);
         let session = m.tab(&tab, |t| t.claude_session.clone()).unwrap();
         m.delegates.queue_report(&tab, session, "[pinned] Worker tab-9 finished".into());
-        let handoff = m.hand_to(&tab, "[Ana] Ship it.", "r-1", BusyPolicy::Queue, &m.sent.lock().unwrap()).unwrap();
+        let (handoff, _) = m.hand_to(&tab, "[Ana] Ship it.", "r-1", BusyPolicy::Queue, &m.sent.lock().unwrap()).unwrap();
         assert!(matches!(handoff, Handoff::Queued { .. }), "an idle Captain behind a menu queues the message: {handoff:?}");
         m.maybe_deliver(&tab);
         std::thread::sleep(Duration::from_millis(1200));
