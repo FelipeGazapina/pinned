@@ -164,7 +164,7 @@ pub const ACTIONS: &[Action] = &[
     n("list_accounts", Read, "The agent accounts on the machine (Claude Code, Codex, Cursor, OpenCode Go), each with whether it is signed in.").wired(),
     n("add_account", Confirm, "Adds an agent account on the machine. The user enters any API key in the app.").wired().asks(&["key"]),
     n("set_account_key", Confirm, "Replaces an agent account's API key. The user enters it in the app.").wired().asks(&["key"]),
-    n("remove_account", Confirm, "Removes an agent account from the machine; its projects fall back to the default account.").wired(),
+    n("remove_account", Confirm, "Removes an agent account from the machine, built-in ones too, and the box Claude token kept for it. Refused while a tab, task, project, workflow or worker profile uses it.").wired(),
     n("set_project_account", Write, "Runs the project at path under another agent account, or the default one with null.").wired(),
     n("open_orchestrator", Write, "Opens the Captain tab of the project at path, not started, and answers its id.").wired(),
     n("enqueue", Write, "Hands text to the Captain of the project at path: typed when it is idle, its first prompt when stopped, else queued. It is signed with your own role. Starting a stopped Captain is held to the project's tier, effort and workers-at-once limits.").wired().starts_work(),

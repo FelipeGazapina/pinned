@@ -34,7 +34,7 @@ use uuid::Uuid;
 #[path = "copies.rs"]
 pub mod copies;
 
-const MACHINE_CALL_WAIT: Duration = Duration::from_secs(300);
+pub(crate) const MACHINE_CALL_WAIT: Duration = Duration::from_secs(300);
 /// Longer than a machine's `claude setup-token` waits for the user's approval in the browser.
 const MINT_WAIT: Duration = Duration::from_secs(pinned_core::setup_token::WAIT.as_secs() + 30);
 /// How long importing an MCP server waits for the machine to read its account's config.
@@ -917,6 +917,20 @@ impl Hub {
     pub async fn call_machine(&self, account: &Account, machine: &str, call: Call, wait: Duration) -> Result<Value, Unanswered> {
         let sent = account.send_call(machine, call);
         self.answer(account, machine, sent, wait).await
+    }
+
+    /// Removes the agent account `id` from `machine`, sent as `send` makes it. The machine refuses
+    /// while something there or one of this account's workflows runs on it, and only then the box
+    /// Claude token kept for it goes. A machine's own link may neither read the workflows nor
+    /// delete a token, so the hub does both here.
+    pub async fn remove_account(self: &Arc<Self>, account: &Arc<Account>, machine: &str, id: String, wait: Duration, send: impl FnOnce(Call) -> Result<Call, String>) -> Result<Value, String> {
+        let connectors = self.connectors(account).await?;
+        let call = send(Call::RemoveAccount { workflows: Some(connectors.workflows_on(&id)), account: id.clone() })?;
+        let removed = self.call_machine(account, machine, call, wait).await?;
+        if connectors.get_settings().box_claude_tokens.contains_key(&id) {
+            Box::pin(self.hub_call(account, HubCall::RemoveBoxClaudeToken { name: id })).await?;
+        }
+        Ok(removed)
     }
 
     pub async fn client_call(&self, account: &Account, machine: &str, sent: Option<Sent>) -> Result<Value, String> {

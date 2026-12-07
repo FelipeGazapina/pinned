@@ -924,7 +924,7 @@
                 ]
               },
               {
-                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key and\nbox Claude token pinned kept for it. Refused for the default account, and while a tab,\ntask, project, workflow or worker profile uses it. A removed built-in account stays removed.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -933,6 +933,15 @@
                   },
                   "account": {
                     "type": "string"
+                  },
+                  "workflows": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
                   }
                 },
                 "required": [
@@ -16960,7 +16969,7 @@
                 ]
               },
               {
-                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key and\nbox Claude token pinned kept for it. Refused for the default account, and while a tab,\ntask, project, workflow or worker profile uses it. A removed built-in account stays removed.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -16969,6 +16978,15 @@
                   },
                   "account": {
                     "type": "string"
+                  },
+                  "workflows": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
                   }
                 },
                 "required": [
@@ -94590,7 +94608,7 @@
                 ]
               },
               {
-                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key and\nbox Claude token pinned kept for it. Refused for the default account, and while a tab,\ntask, project, workflow or worker profile uses it. A removed built-in account stays removed.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -94599,6 +94617,15 @@
                   },
                   "account": {
                     "type": "string"
+                  },
+                  "workflows": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
                   }
                 },
                 "required": [
@@ -100643,7 +100670,7 @@
                 ]
               },
               {
-                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key and\nbox Claude token pinned kept for it. Refused for the default account, and while a tab,\ntask, project, workflow or worker profile uses it. A removed built-in account stays removed.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -100652,6 +100679,15 @@
                   },
                   "account": {
                     "type": "string"
+                  },
+                  "workflows": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
                   }
                 },
                 "required": [

@@ -3,9 +3,10 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 
-/** accounts.js run as the page runs it, with a machine whose calls land in `calls`. */
-function page(answer = () => null) {
+/** accounts.js run as the page runs it, with a machine whose calls land in `calls`, and the hub's in `hubCalls`. */
+function page(answer = () => null, { signedIn = false } = {}) {
   const calls = [];
+  const hubCalls = [];
   const local = { view: { online: true }, accounts: [] };
   const context = {
     console,
@@ -21,14 +22,17 @@ function page(answer = () => null) {
     icon: () => "",
     machines: new Map([["local", local]]),
     callOn: async (machine, call) => (calls.push([machine, call]), answer(call)),
+    account: signedIn ? { machine_id: "this-mac" } : null,
+    hubUp: () => signedIn,
+    hub: { transport: (machine) => ({ call: async (call) => (hubCalls.push([machine, call]), answer(call)) }) },
     setAccounts: (machine, list) => (local.accounts = list),
     esc: (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;"),
     document: { getElementById: () => null },
   };
   vm.createContext(context);
-  const exposed = "\nthis.accountCardHtml = accountCardHtml; this.removedBuiltinsHtml = removedBuiltinsHtml; this.removing = (id) => (accountsUi.removing = id);";
+  const exposed = "\nthis.accountCardHtml = accountCardHtml; this.removedBuiltinsHtml = removedBuiltinsHtml; this.removing = (id) => (accountsUi.removing = id); this.ui = (change) => (accountsUi = { ...accountsUi, ...change });";
   vm.runInContext(readFileSync(new URL("./accounts.js", import.meta.url), "utf8") + exposed, context);
-  return { context, calls, local };
+  return { context, calls, hubCalls, local };
 }
 
 const builtin = (id, name) => ({ id, provider: id, auth: "login", name, provider_name: name, builtin: true, signed_in: true });
@@ -65,4 +69,70 @@ test("a removed built-in account is offered back, and adding it back goes throug
   await context.actions["add-back-account"]({ dataset: { provider: "cursor" } });
   assert.deepEqual(JSON.parse(JSON.stringify(calls)), [["local", { cmd: "add_account", provider: "cursor", name: "Cursor" }]]);
   assert.deepEqual(JSON.parse(JSON.stringify(local.accounts.map((a) => a.id))), ["claude", "codex", "antigravity", "cursor"]);
+});
+
+/** A call that answers when the test says. */
+function later() {
+  const settle = {};
+  const answered = new Promise((resolve, reject) => Object.assign(settle, { resolve, reject }));
+  return { answer: () => answered, settle };
+}
+
+const plain = (html) => html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+
+test("Remove sends one removal however often it is clicked, and its buttons wait for the answer", async () => {
+  const slow = later();
+  const { context, calls, local } = page(slow.answer);
+  local.accounts = [claude, cursor];
+  context.removing("cursor");
+  const sent = context.actions["confirm-remove-account"]();
+  await context.actions["confirm-remove-account"]();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [["local", { cmd: "remove_account", account: "cursor" }]]);
+  const waiting = context.accountCardHtml(cursor);
+  assert.match(waiting, /data-action="confirm-remove-account" disabled>Removing…<\/button>/);
+  assert.match(waiting, /data-action="cancel-remove-account" disabled>Cancel<\/button>/);
+  slow.settle.resolve(null);
+  await sent;
+  assert.deepEqual(local.accounts.map((a) => a.id), ["claude"]);
+  assert.equal(plain(context.accountCardHtml(cursor)).endsWith("Remove"), true, "the confirmation is gone");
+  assert.equal(context.ui({}).error, "");
+});
+
+test("a refused removal shows why on the machine it was for, and only there", async () => {
+  const refused = "cursor is used by: project app. Move or stop those first. Pick another account for a project under Settings › Projects.";
+  const first = page(async () => Promise.reject(refused));
+  first.local.accounts = [claude, cursor];
+  first.context.removing("cursor");
+  await first.context.actions["confirm-remove-account"]();
+  assert.deepEqual([first.context.ui({}).error, first.context.ui({}).removing, first.local.accounts.length], [refused, null, 2]);
+
+  const slow = later();
+  const moved = page(slow.answer);
+  moved.local.accounts = [claude, cursor];
+  moved.context.removing("cursor");
+  const sent = moved.context.actions["confirm-remove-account"]();
+  moved.context.ui({ machine: "mini", removing: null, sending: false, error: "" });
+  slow.settle.reject(refused);
+  await sent;
+  assert.deepEqual({ ...moved.context.ui({}) }, { machine: "mini", removing: null, sending: false, replacing: null, error: "" });
+});
+
+test("adding an account back writes its error only on the machine it was for", async () => {
+  const slow = later();
+  const { context, local } = page(slow.answer);
+  local.accounts = [claude, codex];
+  const added = context.actions["add-back-account"]({ dataset: { provider: "cursor" } });
+  context.ui({ machine: "mini", error: "" });
+  slow.settle.reject("this machine keeps no accounts");
+  await added;
+  assert.equal(context.ui({}).error, "");
+});
+
+test("a signed-in app removes this computer's account through the hub, which checks its workflows and token", async () => {
+  const { context, calls, hubCalls, local } = page(() => null, { signedIn: true });
+  local.accounts = [claude, cursor];
+  context.removing("cursor");
+  await context.actions["confirm-remove-account"]();
+  assert.deepEqual(JSON.parse(JSON.stringify([calls, hubCalls])), [[], [["this-mac", { cmd: "remove_account", account: "cursor" }]]]);
+  assert.deepEqual(local.accounts.map((a) => a.id), ["claude"]);
 });

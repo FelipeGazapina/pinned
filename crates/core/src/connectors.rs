@@ -10596,6 +10596,15 @@ impl Connectors {
         self.key(&named_claude_key(name)).or_else(|| (name == crate::accounts::default_account()).then(|| self.key(CLAUDE_TOKEN)).flatten())
     }
 
+    /// The workflows whose sessions run under the agent account `account`, by name: the whole
+    /// workflow, or one of its session steps.
+    pub fn workflows_on(&self, account: &str) -> Vec<String> {
+        let on = |named: &str| named.trim() == account;
+        let store = self.store.lock().unwrap();
+        let steps = |c: &Connector| c.graph.iter().flat_map(|g| &g.nodes).any(|n| matches!(&n.kind, crate::graph::NodeKind::Session(s) if on(&s.account)));
+        store.connectors.iter().filter(|c| on(&c.account) || steps(c)).map(|c| c.name.clone()).collect()
+    }
+
     pub fn box_access(&self) -> BoxAccess {
         self.store.lock().unwrap().boxes.without_unnamed_rows()
     }
@@ -14669,6 +14678,28 @@ mod tests {
         assert!(connectors.box_claude_token("claude").is_none());
         assert!(connectors.get_settings().upstash.is_none());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_workflows_on_an_account_are_those_that_run_under_it_or_have_a_session_step_on_it() {
+        let connectors = Connectors::new(MemStorage::default(), "/bin/pinned".into());
+        let step = |account: &str| node("s", "Fix", NodeKind::Session(SessionSetup { account: account.into(), ..SessionSetup::default() }));
+        let workflow = |name: &str, account: &str, steps: Vec<Node>| Connector {
+            id: name.to_lowercase(),
+            name: name.into(),
+            account: account.into(),
+            graph: Some(crate::graph::Graph { nodes: steps, edges: vec![] }),
+            ..linear_connector()
+        };
+        connectors.store.lock().unwrap().connectors = vec![
+            workflow("Watch A", "", vec![step(" cursor ")]),
+            workflow("Fixer", "cursor", vec![]),
+            workflow("Other", "codex", vec![step("")]),
+            Connector { account: "cursor".into(), ..linear_connector() },
+        ];
+        assert_eq!(connectors.workflows_on("cursor"), ["Watch A", "Fixer", "Resolve"]);
+        assert_eq!(connectors.workflows_on("codex"), ["Other"]);
+        assert_eq!(connectors.workflows_on("antigravity"), Vec::<String>::new());
     }
 
     #[test]

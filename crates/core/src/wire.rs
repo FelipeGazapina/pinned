@@ -369,10 +369,17 @@ pub enum Call {
     },
     /// The account's `accounts::View`. Refused for an account that signs in with a CLI login.
     SetAccountKey { account: AccountId, key: String },
-    /// `null`. Forgets the account on this machine, built-in ones too, and deletes the Go key and
-    /// box Claude token pinned kept for it. Refused for the default account, and while a tab,
-    /// task, project, workflow or worker profile uses it. A removed built-in account stays removed.
-    RemoveAccount { account: AccountId },
+    /// `null`. Forgets the account on this machine, built-in ones too, and deletes the Go key
+    /// pinned kept for it. Refused for the default account, and while a tab, task, project,
+    /// workflow or worker profile uses it. A removed built-in account stays removed. The hub fills
+    /// in `workflows`, the names of the account's workflows that run on it, and deletes the box
+    /// Claude token kept for it once the machine removed it. A linked machine refuses a call
+    /// without `workflows`, which did not go through the hub.
+    RemoveAccount {
+        account: AccountId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workflows: Option<Vec<String>>,
+    },
     /// The project's `ProjectView`. `account: null` runs it under the default account again.
     SetProjectAccount { path: String, account: Option<AccountId> },
     /// The id of the project's orchestrator tab: the one already open, else a new one, not yet started.
@@ -951,6 +958,7 @@ impl Call {
                 | Call::ListAccounts
                 | Call::AddAccount { .. }
                 | Call::SetAccountKey { .. }
+                | Call::RemoveAccount { .. }
                 | Call::SignIn { .. }
                 | Call::SwitchAccount { .. }
                 | Call::SetModel { .. }
@@ -2466,7 +2474,8 @@ mod tests {
             Call::SwitchAccount { tab: "tab-1".into(), account: "spare".into(), cols: 120, rows: 32 },
             json!({ "cmd": "switch_account", "tab": "tab-1", "account": "spare", "cols": 120, "rows": 32 }),
         );
-        round_trip(Call::RemoveAccount { account: "side".into() }, json!({ "cmd": "remove_account", "account": "side" }));
+        round_trip(Call::RemoveAccount { account: "side".into(), workflows: None }, json!({ "cmd": "remove_account", "account": "side" }));
+        round_trip(Call::RemoveAccount { account: "side".into(), workflows: Some(vec!["Fixer".into()]) }, json!({ "cmd": "remove_account", "account": "side", "workflows": ["Fixer"] }));
         round_trip(
             Call::SetProjectAccount { path: "/repo".into(), account: None },
             json!({ "cmd": "set_project_account", "path": "/repo", "account": null }),

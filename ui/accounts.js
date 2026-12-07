@@ -1,7 +1,11 @@
 /** The Accounts page: the agent accounts of one machine, each signed in to its CLI in a home of its own. */
 const PROVIDERS = { claude: "Claude Code", antigravity: "Antigravity", codex: "Codex", cursor: "Cursor", "opencode-go": "OpenCode Go" };
 
-let accountsUi = { machine: LOCAL, removing: null, replacing: null, error: "" };
+let accountsUi = { machine: LOCAL, removing: null, sending: false, replacing: null, error: "" };
+
+/** The hub checks the workflows that run on an account and deletes its box Claude token, so a
+ * signed-in app removes even this computer's accounts through it. */
+const removeAccountOn = (machine, call) => (machine === LOCAL && account?.machine_id && hubUp() ? hub.transport(account.machine_id).call(call) : callOn(machine, call));
 
 function showAccountsPage() {
   if (!machines.get(accountsUi.machine)?.view.online) accountsUi.machine = onlineMachines()[0];
@@ -84,8 +88,8 @@ function accountCardHtml(a) {
     accountsUi.removing === a.id
       ? `<div class="confirm" data-account="${esc(a.id)}">Remove ${esc(a.name)} on this computer? Boxes and your other computers keep their own accounts.
            Running workers and Captains are not stopped: removal is refused while a tab, task, project, workflow or worker profile uses it. ${kept}
-           <span class="actions start"><button class="secondary danger" data-action="confirm-remove-account">Remove</button>
-           <button class="secondary" data-action="cancel-remove-account">Cancel</button></span></div>`
+           <span class="actions start"><button class="secondary danger" data-action="confirm-remove-account"${accountsUi.sending ? " disabled" : ""}>${accountsUi.sending ? "Removing…" : "Remove"}</button>
+           <button class="secondary" data-action="cancel-remove-account"${accountsUi.sending ? " disabled" : ""}>Cancel</button></span></div>`
       : "";
   const replace =
     go && accountsUi.replacing === a.id
@@ -140,7 +144,7 @@ const cardAccount = (button) => button.closest("[data-account]").dataset.account
 
 Object.assign(actions, {
   "accounts-machine"(button) {
-    accountsUi = { machine: button.dataset.machine, removing: null, replacing: null, error: "" };
+    accountsUi = { machine: button.dataset.machine, removing: null, sending: false, replacing: null, error: "" };
     showAccountsPage();
   },
   async "sign-in-account"(button) {
@@ -187,12 +191,15 @@ Object.assign(actions, {
     const { provider } = button.dataset;
     button.disabled = true;
     accountsUi.error = "";
+    let error = "";
     try {
       const added = await callOn(machine, { cmd: "add_account", provider, name: PROVIDERS[provider] });
       setAccounts(machine, [...(machines.get(machine).accounts ?? []).filter((a) => a.id !== added.id), added]);
     } catch (e) {
-      accountsUi.error = String(e);
+      error = String(e);
     }
+    if (accountsUi.machine !== machine) return;
+    accountsUi.error = error;
     drawAccountList();
   },
   "remove-account"(button) {
@@ -204,14 +211,19 @@ Object.assign(actions, {
     drawAccountList();
   },
   async "confirm-remove-account"() {
-    const { machine, removing } = accountsUi;
-    accountsUi = { ...accountsUi, removing: null, error: "" };
+    const { machine, removing, sending } = accountsUi;
+    if (!removing || sending) return;
+    accountsUi = { ...accountsUi, sending: true, error: "" };
+    drawAccountList();
+    let error = "";
     try {
-      await callOn(machine, { cmd: "remove_account", account: removing });
+      await removeAccountOn(machine, { cmd: "remove_account", account: removing });
       setAccounts(machine, machines.get(machine).accounts.filter((a) => a.id !== removing));
     } catch (e) {
-      accountsUi.error = String(e);
+      error = String(e);
     }
+    if (accountsUi.machine !== machine) return;
+    accountsUi = { ...accountsUi, removing: null, sending: false, error };
     drawAccountList();
   },
 });

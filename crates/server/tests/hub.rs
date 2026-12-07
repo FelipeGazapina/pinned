@@ -8695,6 +8695,45 @@ fn an_agent_pairs_machines_and_connects_services_only_with_what_its_owner_types_
     }
 }
 
+/// A linked machine's own link may neither read the workflows nor delete a box token, so the hub
+/// checks the account's workflows, has the machine remove the account, and then deletes its token.
+#[test]
+fn the_app_removes_a_linked_machines_account_through_the_hub_which_checks_its_workflows_and_deletes_its_box_token() {
+    let hub = TestHub::start_with_boxes("remove_account", Signup::Open, fast());
+    let url = hub.url.clone();
+    let (token, _) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
+    let mut ana = agent_of(&url, &token, "ana@acme.dev", "ana-mac");
+    ana.client.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    ana.client.hub(json!({ "cmd": "connect_upstash", "key": BOX_KEY, "claude_token": CLAUDE_TOKEN })).unwrap();
+    assert_eq!(ana.client.call(&ana.machine, json!({ "cmd": "add_account", "provider": "claude", "name": "Side" })).unwrap()["id"], "side");
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "side", "token": "sk-ant-oat01-sidetoken" })).unwrap();
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "bloom", "token": "sk-ant-oat01-bloomtoken" })).unwrap();
+    let saved = ana
+        .client
+        .hub(json!({ "cmd": "save_connector", "connector": {
+            "name": "Bugs", "enabled": false, "trigger": { "kind": "linear-label", "label": "agent" }, "folder": "/repo", "model": "", "effort": "high",
+            "permissionMode": "acceptEdits", "worktree": false, "instructions": "", "account": "side",
+        } }))
+        .unwrap();
+    let remove = |ana: &mut Agent, id: &str| ana.client.call(&ana.machine, json!({ "cmd": "remove_account", "account": id }));
+    let ids = |ana: &mut Agent| ana.client.call(&ana.machine, json!({ "cmd": "list_accounts" })).unwrap().as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let tokens = |ana: &mut Agent| ana.client.hub(json!({ "cmd": "get_settings" })).unwrap()["box_claude_tokens"].clone();
+
+    assert_eq!(remove(&mut ana, "side"), Err("side is used by: workflow Bugs. Move or stop those first.".into()));
+    assert_eq!((ids(&mut ana), tokens(&mut ana)), (vec!["claude".into(), "codex".into(), "cursor".into(), "antigravity".into(), "side".into()], json!({ "bloom": "…oken", "side": "…oken" })), "a refused removal keeps the account and its token");
+    ana.client.hub(json!({ "cmd": "delete_connector", "id": saved["id"] })).unwrap();
+    assert_eq!(remove(&mut ana, "side"), Ok(Value::Null));
+    assert_eq!((ids(&mut ana), tokens(&mut ana)), (vec!["claude".into(), "codex".into(), "cursor".into(), "antigravity".into()], json!({ "bloom": "…oken" })));
+    assert_eq!(remove(&mut ana, "side"), Err("no account side on this machine".into()));
+    assert_eq!(remove(&mut ana, "cursor"), Ok(Value::Null), "a built-in account goes too");
+    assert_eq!(ids(&mut ana), ["claude", "codex", "antigravity"]);
+    assert_eq!(
+        ana.node.machine.call(Call::RemoveAccount { account: "codex".into(), workflows: None }),
+        Err("the hub checks the workflows that run on an account and deletes its box Claude token before it goes: try again once the hub is reachable".into()),
+        "the machine itself does not skip the hub"
+    );
+}
+
 /// Another machine of an account, running a node with one tab in its folder `notes`, which holds `todo.md`.
 fn notes_machine(url: &str, token: &str, email: &str, name: &str) -> (Node, PathBuf, String, String) {
     let dir = node_dir(&format!("surface-{name}"));

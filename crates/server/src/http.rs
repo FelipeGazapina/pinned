@@ -1049,6 +1049,16 @@ fn client_frame(server: &Arc<Server>, account: &Arc<Account>, client: u64, text:
                 let (hub, account) = (hub.clone(), account.clone());
                 tokio::spawn(async move { hub.push_machines(&account).await });
             }
+            Call::RemoveAccount { account: removed, .. } => {
+                let (hub, account) = (hub.clone(), account.clone());
+                tokio::spawn(async move {
+                    let result = hub.remove_account(&account, &machine, removed, crate::hub::MACHINE_CALL_WAIT, Ok).await;
+                    if let Err(e) = &result {
+                        eprintln!("pinned-server: client {client}'s call to {machine} failed: {e}");
+                    }
+                    account.to_client(client, &ToClient::Reply(Reply::new(id, result)));
+                });
+            }
             call => {
                 // Sent before anything is spawned, so fast typing reaches the machine in order.
                 let sent = account.send_call(&machine, call);
