@@ -32395,11 +32395,11 @@
                 "type": "boolean"
               },
               "orchestrator_turn": {
-                "description": "The tab is a Capitão running a turn that a message from the global orchestrator started,\nwhich it may not have reported yet: a message to it queues.",
+                "description": "The tab is a Capitão running a turn that answers a message from the global orchestrator,\nwhich it may not have reported yet: the message was typed, started it, or was read at a\npause. A message to it now is read at its next pause.",
                 "type": "boolean"
               },
               "queued": {
-                "description": "How many messages wait for the tab to go idle before they are typed into it: its workers'\nnews and the global orchestrator's requests.",
+                "description": "How many messages wait for the tab: its workers' news and the global orchestrator's\nrequests. A Capitão whose turn runs reads them at its next pause, between two tool calls;\nany other tab has them typed once it goes idle.",
                 "type": "integer",
                 "format": "uint32",
                 "minimum": 0
@@ -45195,11 +45195,11 @@
                 "type": "boolean"
               },
               "orchestrator_turn": {
-                "description": "The tab is a Capitão running a turn that a message from the global orchestrator started,\nwhich it may not have reported yet: a message to it queues.",
+                "description": "The tab is a Capitão running a turn that answers a message from the global orchestrator,\nwhich it may not have reported yet: the message was typed, started it, or was read at a\npause. A message to it now is read at its next pause.",
                 "type": "boolean"
               },
               "queued": {
-                "description": "How many messages wait for the tab to go idle before they are typed into it: its workers'\nnews and the global orchestrator's requests.",
+                "description": "How many messages wait for the tab: its workers' news and the global orchestrator's\nrequests. A Capitão whose turn runs reads them at its next pause, between two tool calls;\nany other tab has them typed once it goes idle.",
                 "type": "integer",
                 "format": "uint32",
                 "minimum": 0
@@ -64357,7 +64357,7 @@
         "description": "What became of a message handed to a Capitão, or of a report handed to the orchestrator.\n\n`{\"outcome\":\"na_fila\",\"tab\":\"tab-1a-3\",\"position\":2}`",
         "oneOf": [
           {
-            "description": "Typed into the idle session now.",
+            "description": "Typed into the idle session now, or read by a Capitão whose turn runs at its next pause,\nbetween two tool calls. Read at a pause, it waits in the tab's queue until the pause hook\nhands it over, and at the turn's end when no pause came.",
             "type": "object",
             "properties": {
               "outcome": {
@@ -64374,7 +64374,7 @@
             ]
           },
           {
-            "description": "Waits in the tab's queue and is typed once the session is idle. It survives a restart.\n`position` counts this message among those waiting for the tab.",
+            "description": "The session can't take it now: a question, a menu or a compaction holds it, it is starting or\nasleep, or it is busy and no Capitão. It waits in the tab's queue and is typed once the session\nis idle. It survives a restart. `position` counts this message among those waiting for the tab.",
             "type": "object",
             "properties": {
               "outcome": {
@@ -64438,7 +64438,7 @@
         "description": "What became of a message handed to a Capitão, or of a report handed to the orchestrator.\n\n`{\"outcome\":\"na_fila\",\"tab\":\"tab-1a-3\",\"position\":2}`",
         "oneOf": [
           {
-            "description": "Typed into the idle session now.",
+            "description": "Typed into the idle session now, or read by a Capitão whose turn runs at its next pause,\nbetween two tool calls. Read at a pause, it waits in the tab's queue until the pause hook\nhands it over, and at the turn's end when no pause came.",
             "type": "object",
             "properties": {
               "outcome": {
@@ -64455,7 +64455,7 @@
             ]
           },
           {
-            "description": "Waits in the tab's queue and is typed once the session is idle. It survives a restart.\n`position` counts this message among those waiting for the tab.",
+            "description": "The session can't take it now: a question, a menu or a compaction holds it, it is starting or\nasleep, or it is busy and no Capitão. It waits in the tab's queue and is typed once the session\nis idle. It survives a restart. `position` counts this message among those waiting for the tab.",
             "type": "object",
             "properties": {
               "outcome": {
@@ -77035,11 +77035,11 @@
             "type": "boolean"
           },
           "orchestrator_turn": {
-            "description": "The tab is a Capitão running a turn that a message from the global orchestrator started,\nwhich it may not have reported yet: a message to it queues.",
+            "description": "The tab is a Capitão running a turn that answers a message from the global orchestrator,\nwhich it may not have reported yet: the message was typed, started it, or was read at a\npause. A message to it now is read at its next pause.",
             "type": "boolean"
           },
           "queued": {
-            "description": "How many messages wait for the tab to go idle before they are typed into it: its workers'\nnews and the global orchestrator's requests.",
+            "description": "How many messages wait for the tab: its workers' news and the global orchestrator's\nrequests. A Capitão whose turn runs reads them at its next pause, between two tool calls;\nany other tab has them typed once it goes idle.",
             "type": "integer",
             "format": "uint32",
             "minimum": 0
@@ -77701,11 +77701,11 @@
             "type": "boolean"
           },
           "orchestrator_turn": {
-            "description": "The tab is a Capitão running a turn that a message from the global orchestrator started,\nwhich it may not have reported yet: a message to it queues.",
+            "description": "The tab is a Capitão running a turn that answers a message from the global orchestrator,\nwhich it may not have reported yet: the message was typed, started it, or was read at a\npause. A message to it now is read at its next pause.",
             "type": "boolean"
           },
           "queued": {
-            "description": "How many messages wait for the tab to go idle before they are typed into it: its workers'\nnews and the global orchestrator's requests.",
+            "description": "How many messages wait for the tab: its workers' news and the global orchestrator's\nrequests. A Capitão whose turn runs reads them at its next pause, between two tool calls;\nany other tab has them typed once it goes idle.",
             "type": "integer",
             "format": "uint32",
             "minimum": 0
@@ -82705,11 +82705,11 @@
                 "type": "boolean"
               },
               "orchestrator_turn": {
-                "description": "The tab is a Capitão running a turn that a message from the global orchestrator started,\nwhich it may not have reported yet: a message to it queues.",
+                "description": "The tab is a Capitão running a turn that answers a message from the global orchestrator,\nwhich it may not have reported yet: the message was typed, started it, or was read at a\npause. A message to it now is read at its next pause.",
                 "type": "boolean"
               },
               "queued": {
-                "description": "How many messages wait for the tab to go idle before they are typed into it: its workers'\nnews and the global orchestrator's requests.",
+                "description": "How many messages wait for the tab: its workers' news and the global orchestrator's\nrequests. A Capitão whose turn runs reads them at its next pause, between two tool calls;\nany other tab has them typed once it goes idle.",
                 "type": "integer",
                 "format": "uint32",
                 "minimum": 0
@@ -88478,11 +88478,11 @@
                 "type": "boolean"
               },
               "orchestrator_turn": {
-                "description": "The tab is a Capitão running a turn that a message from the global orchestrator started,\nwhich it may not have reported yet: a message to it queues.",
+                "description": "The tab is a Capitão running a turn that answers a message from the global orchestrator,\nwhich it may not have reported yet: the message was typed, started it, or was read at a\npause. A message to it now is read at its next pause.",
                 "type": "boolean"
               },
               "queued": {
-                "description": "How many messages wait for the tab to go idle before they are typed into it: its workers'\nnews and the global orchestrator's requests.",
+                "description": "How many messages wait for the tab: its workers' news and the global orchestrator's\nrequests. A Capitão whose turn runs reads them at its next pause, between two tool calls;\nany other tab has them typed once it goes idle.",
                 "type": "integer",
                 "format": "uint32",
                 "minimum": 0
