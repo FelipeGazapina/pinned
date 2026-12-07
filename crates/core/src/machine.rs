@@ -3926,7 +3926,7 @@ impl Machine {
         if !pr.open || pr.draft || pr.head.is_empty() || judged {
             return false;
         }
-        let diff = gh(&["pr", "diff", "--", url]).unwrap_or_default();
+        let diff = gh(&["pr", "diff", "--", url]);
         let tastes = self.tastes();
         let repo = git_remote(cwd).and_then(|remote| repo_key(&remote));
         let taste = tastes.resolve(&captain_scope(&history::project_of(cwd)));
@@ -3934,6 +3934,13 @@ impl Machine {
         let author_model = model.or_else(|| taste.default_model.as_ref().map(|m| m.model.clone()));
         let runs = approver::models(&profile, &taste, author_model.as_deref()).into_iter().find_map(|rung| self.reviewer_account(&rung).map(|account| (rung, account)));
         let live = LiveApproval { tab: String::new(), author: author.to_owned(), cwd: cwd.to_owned(), pr };
+        let diff = match diff {
+            Ok(diff) => diff,
+            Err(error) => {
+                self.settle_approval(live, Err(format!("pinned could not read the diff, so the Approver did not score it: {}", pinned_lines::flat(&error, 300))));
+                return false;
+            }
+        };
         let Some((model, account)) = runs else {
             self.settle_approval(live, Err("no account on this machine can run the Approver".into()));
             return false;
@@ -3976,18 +3983,24 @@ impl Machine {
     }
 
     /// The Approver in `tab` ended its turn: its reply, read and validated, or why there is none,
-    /// settles its pull request.
+    /// settles its pull request once, and its tab closes. A later turn end of the same tab finds
+    /// nothing left to settle.
     fn approver_turn_ended(&self, tab: &str, event: &AgentEvent) {
-        let Some(url) = self.approver_of(tab) else { return };
-        let Some(live) = self.approvals.lock().unwrap().get(&url).cloned().flatten() else { return };
+        let live = {
+            let mut approvals = self.approvals.lock().unwrap();
+            let url = approvals.iter().find(|(_, live)| live.as_ref().is_some_and(|live| live.tab == tab)).map(|(url, _)| url.clone());
+            url.and_then(|url| approvals.remove(&url)).flatten()
+        };
+        let Some(live) = live else { return };
         let verdict = match event.status {
             AgentStatus::Failed => Err(format!("the Approver's turn failed: {}", pinned_lines::field(event.message.as_deref().unwrap_or("the turn failed")))),
             _ => approver::verdict(&self.reply_of(tab, event).unwrap_or_default()),
         };
         let Some(machine) = self.me.upgrade() else { return };
         std::thread::spawn(move || {
+            let tab = live.tab.clone();
             machine.settle_approval(live, verdict);
-            machine.approvals.lock().unwrap().remove(&url);
+            machine.close_tab(&tab);
         });
     }
 
@@ -4005,20 +4018,45 @@ impl Machine {
         }
     }
 
-    /// Applies the owner's merge rule to `verdict`: GitHub auto-merge on (never past branch
-    /// protection) when nothing holds it, else the pull request waits for the user. Either way the
-    /// Approver's report goes on the pull request as one comment, the result is kept for the PR
-    /// list, and the Captain hears it.
+    /// Applies the owner's merge rule to `verdict` on the pull request as GitHub has it now: GitHub
+    /// auto-merge on (never past branch protection), and only for the commit the Approver judged,
+    /// when nothing holds it, else the pull request waits for the user. Auto-merge switched off, a
+    /// push since the Approver read it, or a pull request pinned cannot read again holds it. Either
+    /// way the Approver's report goes on the pull request as one comment, the result is kept for the
+    /// PR list, and the Captain hears it.
     fn settle_approval(&self, live: LiveApproval, verdict: Result<approver::Verdict, String>) {
         let settings = self.global_settings();
         let taste = self.tastes().resolve(&captain_scope(&history::project_of(&live.cwd)));
-        let holds = approver::gate(&verdict, &live.pr, settings.approval_threshold, Some(taste.escalate_over_lines));
-        let mut approval = Approval::new(&live.pr, &verdict, &holds, unix_now());
         let path = self.launch.path_env.as_deref();
+        let again = workspace::run(&live.cwd, path, "gh", &["pr", "view", "--json", approver::PR_FIELDS, "--", &live.pr.url])
+            .map_err(|e| match e {
+                workspace::Failure::Missing => "the GitHub CLI is not installed on this machine".to_owned(),
+                workspace::Failure::Said(said) => said,
+            })
+            .and_then(|out| serde_json::from_str::<Value>(&out).map_err(|e| e.to_string()))
+            .map(|view| approver::Pr::read(&view));
+        let mut holds = vec![];
+        if !settings.auto_merge {
+            holds.push(approver::Hold::SwitchedOff);
+        }
+        let now = match again {
+            Ok(now) => {
+                if now.head != live.pr.head {
+                    holds.push(approver::Hold::HeadMoved);
+                }
+                now
+            }
+            Err(error) => {
+                holds.push(approver::Hold::NoVerdict(format!("pinned could not read the pull request again: {}", pinned_lines::flat(&error, 300))));
+                live.pr.clone()
+            }
+        };
+        holds.extend(approver::gate(&verdict, &now, settings.approval_threshold, Some(taste.escalate_over_lines)));
+        let mut approval = Approval::new(&live.pr, &verdict, &holds, unix_now());
         if approval.outcome == Outcome::Merge {
             let methods = [workspace::PrAction::AutoSquash, workspace::PrAction::AutoMerge, workspace::PrAction::AutoRebase];
             let mut refused = String::new();
-            let merged = methods.into_iter().any(|method| match workspace::pr_action(&live.cwd, &live.pr.url, method, path) {
+            let merged = methods.into_iter().any(|method| match workspace::auto_merge_at(&live.cwd, &live.pr.url, method, &live.pr.head, path) {
                 Ok(()) => true,
                 Err(error) => {
                     refused = error;
@@ -24105,14 +24143,18 @@ Have another model review a risky change before it goes ahead.";
         /// A Captain on a machine whose `gh` is fake, with auto-merge `on`, its last turn linking
         /// PR #12 that changes `files`. Returns the machine, its folder and the Captain's tab.
         fn captain_with_pr(name: &str, on: bool, files: &[&str]) -> (Arc<Machine>, PathBuf, String) {
-            let dir = temp(name);
+            captain_with_pr_in(temp(name), on, files)
+        }
+
+        /// `captain_with_pr` in the folder `dir`.
+        fn captain_with_pr_in(dir: PathBuf, on: bool, files: &[&str]) -> (Arc<Machine>, PathBuf, String) {
             let bin = dir.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
-            let gh = "#!/bin/sh\nhere=$(dirname \"$0\")\nprintf '%s\\n' \"$*\" >> \"$here/gh.log\"\ncase \"$1 $2\" in\n\"pr view\") cat \"$here/pr.json\" ;;\n\"pr diff\") printf 'diff --git a/src/parser.rs b/src/parser.rs\\n+fn parse() {}\\n' ;;\nesac\n";
+            let gh = "#!/bin/sh\nhere=$(dirname \"$0\")\nprintf '%s\\n' \"$*\" >> \"$here/gh.log\"\ncase \"$1 $2\" in\n\"pr view\") cat \"$here/pr.json\" ;;\n\"pr diff\") [ -f \"$here/diff.fail\" ] && { echo 'could not find pull request diff' >&2; exit 1; }; printf 'diff --git a/src/parser.rs b/src/parser.rs\\n+fn parse() {}\\n' ;;\nesac\n";
             std::fs::write(bin.join("gh"), gh).unwrap();
             std::fs::set_permissions(bin.join("gh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
             let files: Vec<Value> = files.iter().map(|path| json!({ "path": path })).collect();
-            let pr = json!({ "number": 12, "url": URL, "title": "Fix the parser", "state": "OPEN", "isDraft": false, "headRefOid": "9f2c", "mergeable": "MERGEABLE", "additions": 30, "deletions": 4, "files": files,
+            let pr = json!({ "number": 12, "url": URL, "title": "Fix the parser", "state": "OPEN", "isDraft": false, "headRefOid": "9f2c", "mergeable": "MERGEABLE", "additions": 30, "deletions": 4, "changedFiles": files.len(), "files": files, "labels": [],
                 "statusCheckRollup": [{ "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS" }] });
             std::fs::write(bin.join("pr.json"), pr.to_string()).unwrap();
             let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
@@ -24149,15 +24191,26 @@ Have another model review a risky change before it goes ahead.";
 
         /// The Approver replies `reply`; returns what pinned did on GitHub after it and what it kept.
         fn judged(name: &str, files: &[&str], reply: &str) -> (String, Approval) {
+            judged_after(name, files, reply, |_, _| {})
+        }
+
+        /// `judged`, with `meanwhile` run on the machine and its folder while the Approver works.
+        fn judged_after(name: &str, files: &[&str], reply: &str, meanwhile: impl FnOnce(&Machine, &Path)) -> (String, Approval) {
             let (m, dir, _) = captain_with_pr(name, true, files);
             let approver = approver_tab(&m);
+            meanwhile(&m, &dir);
             m.record_event(done(&approver, reply));
-            wait_for("the report on the pull request", || gh_log(&dir).contains("pr comment"));
-            wait_for("the record", || !approver::records(Some(&dir.join("config"))).is_empty());
-            let kept = approver::latest(&approver::records(Some(&dir.join("config"))), URL).unwrap().clone();
+            let kept = settled(&dir);
             let log = gh_log(&dir);
             let _ = std::fs::remove_dir_all(dir);
             (log, kept)
+        }
+
+        /// What pinned kept once it reported on the pull request.
+        fn settled(dir: &Path) -> Approval {
+            wait_for("the report on the pull request", || gh_log(dir).contains("pr comment"));
+            wait_for("the record", || !approver::records(Some(&dir.join("config"))).is_empty());
+            approver::latest(&approver::records(Some(&dir.join("config"))), URL).unwrap().clone()
         }
 
         fn merged(log: &str) -> bool {
@@ -24167,7 +24220,8 @@ Have another model review a risky change before it goes ahead.";
         #[test]
         fn ninety_one_on_a_medium_change_of_medium_severity_turns_on_github_auto_merge() {
             let (log, kept) = judged("approver-91", &["src/parser.rs"], &verdict(91, "medium", "medium"));
-            assert!(log.contains(&format!("pr merge --auto --squash -- {URL}\n")), "{log}");
+            assert!(log.contains(&format!("pr merge --auto --squash --match-head-commit 9f2c -- {URL}\n")), "{log}");
+            assert!(log.lines().filter(|line| line.starts_with("pr view")).count() == 2, "pinned read the pull request again before merging: {log}");
             assert!(!log.contains("--admin"), "{log}");
             assert!(log.contains("**pinned Approver** · score 91/100 · size medium · severity medium") && log.contains("Decision: **merge automático**"), "{log}");
             assert_eq!((kept.score, kept.outcome, kept.holds), (Some(91), Outcome::Merge, vec![]));
@@ -24207,6 +24261,71 @@ Have another model review a risky change before it goes ahead.";
         }
 
         #[test]
+        fn a_push_while_the_approver_works_leaves_the_pull_request_unmerged() {
+            let push = |_: &Machine, dir: &Path| {
+                let pr = std::fs::read_to_string(dir.join("bin/pr.json")).unwrap();
+                std::fs::write(dir.join("bin/pr.json"), pr.replace("9f2c", "b3c4")).unwrap();
+            };
+            let (log, kept) = judged_after("approver-pushed", &["src/parser.rs"], &verdict(99, "small", "low"), push);
+            assert!(!merged(&log), "{log}");
+            assert!(log.contains("- the head moved after the Approver read it"), "{log}");
+            assert_eq!((kept.head.as_str(), kept.outcome, kept.holds), ("9f2c", Outcome::Human, vec!["the head moved after the Approver read it".to_owned()]), "kept on the commit it judged");
+        }
+
+        #[test]
+        fn auto_merge_switched_off_while_the_approver_works_merges_nothing() {
+            let off = |m: &Machine, _: &Path| {
+                m.set_global_settings(global::Settings { auto_merge: false, ..m.global_settings() }).unwrap();
+            };
+            let (log, kept) = judged_after("approver-switched-off", &["src/parser.rs"], &verdict(99, "small", "low"), off);
+            assert!(!merged(&log), "{log}");
+            assert!(log.contains("Decision: **espera sua revisão**") && log.contains("- the owner turned auto-merge off while the Approver ran"), "{log}");
+            assert_eq!((kept.outcome, kept.holds), (Outcome::Human, vec!["the owner turned auto-merge off while the Approver ran".to_owned()]));
+        }
+
+        #[test]
+        fn checks_still_running_when_the_verdict_lands_leave_it_for_the_human() {
+            let running = |_: &Machine, dir: &Path| {
+                let pr = std::fs::read_to_string(dir.join("bin/pr.json")).unwrap();
+                std::fs::write(dir.join("bin/pr.json"), pr.replace("\"COMPLETED\"", "\"IN_PROGRESS\"").replace("\"SUCCESS\"", "\"\"")).unwrap();
+            };
+            let (log, kept) = judged_after("approver-running", &["src/parser.rs"], &verdict(99, "small", "low"), running);
+            assert!(!merged(&log), "{log}");
+            assert_eq!((kept.outcome, kept.holds), (Outcome::Human, vec!["checks still running: test".to_owned()]));
+        }
+
+        #[test]
+        fn a_diff_pinned_cannot_read_leaves_it_for_the_human_without_an_approver() {
+            let dir = temp("approver-no-diff");
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            std::fs::write(dir.join("bin/diff.fail"), "").unwrap();
+            let (m, dir, captain) = captain_with_pr_in(dir, true, &["src/parser.rs"]);
+            let kept = settled(&dir);
+            let log = gh_log(&dir);
+            assert!(!merged(&log), "{log}");
+            assert_eq!((kept.score, kept.outcome), (None, Outcome::Human));
+            assert!(kept.holds[0].starts_with("pinned could not read the diff, so the Approver did not score it: could not find pull request diff"), "{:?}", kept.holds);
+            assert_eq!(m.tabs.lock().unwrap().keys().filter(|id| **id != captain).count(), 0, "no Approver opened");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn two_turn_ends_of_the_approver_settle_once_and_its_tab_closes() {
+            let (m, dir, _) = captain_with_pr("approver-twice", true, &["src/parser.rs"]);
+            let approver = approver_tab(&m);
+            m.record_event(done(&approver, &verdict(85, "small", "low")));
+            m.record_event(done(&approver, &verdict(99, "small", "low")));
+            settled(&dir);
+            wait_for("the Approver's tab closed", || !m.tabs.lock().unwrap().contains_key(&approver));
+            std::thread::sleep(Duration::from_millis(500));
+            let log = gh_log(&dir);
+            assert_eq!(log.lines().filter(|line| line.starts_with("pr comment")).count(), 1, "{log}");
+            assert!(!merged(&log), "{log}");
+            assert_eq!(approver::records(Some(&dir.join("config"))).len(), 1);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
         fn with_auto_merge_off_the_approver_does_not_start() {
             let (m, dir, captain) = captain_with_pr("approver-off", false, &["src/parser.rs"]);
             std::thread::sleep(Duration::from_millis(500));
@@ -24221,7 +24340,7 @@ Have another model review a risky change before it goes ahead.";
             let (m, dir, captain) = captain_with_pr("approver-worker", true, &["src/parser.rs"]);
             let first = approver_tab(&m);
             m.record_event(done(&first, &verdict(85, "small", "low")));
-            wait_for("the Captain's PR settled", || m.approver_of_url(URL).is_none());
+            settled(&dir);
             // The worker's turn end prices its usage, which would download the rates.
             std::fs::write(dir.join("config/usage-model-rates.json"), "{}").unwrap();
             let started = delegate_task(&m, &captain, work(None, None));

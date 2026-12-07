@@ -15,7 +15,7 @@ pub const NAME: &str = "Approver";
 /// The score a merge needs when the owner set no threshold.
 pub const DEFAULT_THRESHOLD: u8 = crate::work_board::MERGE_BAR;
 /// What `gh pr view --json` reads.
-pub const PR_FIELDS: &str = "number,url,title,state,isDraft,headRefOid,mergeable,additions,deletions,files,statusCheckRollup";
+pub const PR_FIELDS: &str = "number,url,title,state,isDraft,headRefOid,mergeable,additions,deletions,changedFiles,files,labels,statusCheckRollup";
 const REASONS: usize = 10;
 const REASON_CHARS: usize = 300;
 const RECORD_FILE: &str = "approvals.json";
@@ -97,13 +97,19 @@ pub struct Pr {
     pub open: bool,
     pub draft: bool,
     pub conflict: bool,
+    /// The changed files GitHub listed, which may be fewer than `changed`.
     pub files: Vec<String>,
+    /// How many files the pull request changes.
+    pub changed: u64,
+    pub labels: Vec<String>,
     /// Lines added and removed.
     pub lines: u64,
+    /// How many checks reported on the head.
+    pub checks: usize,
     /// The checks that failed, by name.
     pub failed: Vec<String>,
-    /// Checks still running.
-    pub pending: usize,
+    /// The checks still running, by name.
+    pub pending: Vec<String>,
 }
 
 impl Pr {
@@ -127,15 +133,20 @@ impl Pr {
             draft: view["isDraft"] == true,
             conflict: view["mergeable"] == "CONFLICTING",
             files: view["files"].as_array().into_iter().flatten().filter_map(|f| f["path"].as_str().map(str::to_owned)).collect(),
+            changed: view["changedFiles"].as_u64().unwrap_or_default(),
+            labels: view["labels"].as_array().into_iter().flatten().filter_map(|l| l["name"].as_str().map(str::to_owned)).collect(),
             lines: view["additions"].as_u64().unwrap_or_default() + view["deletions"].as_u64().unwrap_or_default(),
+            checks: checks.len(),
             failed: checks.iter().filter(failed).map(name).collect(),
-            pending: checks.iter().filter(pending).count(),
+            pending: checks.iter().filter(pending).map(name).collect(),
         }
     }
 }
 
-/// What a changed path always leaves for a person, by the words in its name: `src/auth/login.rs`
-/// is auth, `scripts/release.sh` a release. A false match only leaves the merge to the user.
+/// What a changed path always leaves for a person, by the words in its name (`src/auth/login.rs`
+/// and `src/AuthService.ts` are auth, `scripts/release.sh` a release), by a longer word anywhere in
+/// its file name (`loginForm.js`, `userPasswords.ts`), and by where pinned keeps its wire contract
+/// and HTTP routes. A false match only leaves the merge to the user.
 pub fn always_human(path: &str) -> Option<&'static str> {
     const WORDS: [(&str, &[&str]); 6] = [
         ("release", &["release", "releases", "changelog", "version"]),
@@ -145,10 +156,22 @@ pub fn always_human(path: &str) -> Option<&'static str> {
         ("secrets", &["secret", "secrets", "credential", "credentials", "token", "tokens", "apikey", "pem"]),
         ("payment", &["payment", "payments", "billing", "stripe", "invoice", "invoices", "checkout", "subscription", "subscriptions"]),
     ];
+    // Words that rarely sit inside another word, matched inside a file name too.
+    const INSIDE: [(&str, &[&str]); 6] = [
+        ("release", &["release", "changelog"]),
+        ("deploy", &["deploy", "dockerfile", "terraform", "kubernetes"]),
+        ("migration", &["migration", "migrate"]),
+        ("auth", &["oauth", "login", "signin", "password", "passkey"]),
+        ("secrets", &["secret", "credential", "apikey"]),
+        ("payment", &["payment", "billing", "stripe", "invoice", "checkout", "subscription"]),
+    ];
     let lower = path.to_lowercase();
     let file = lower.rsplit('/').next().unwrap_or_default();
     if file == "agents.md" || file == "claude.md" {
         return Some("owner rules");
+    }
+    if file == "wire.rs" || lower.starts_with("crates/core/wire-contract/") || lower.starts_with("crates/server/src/routes") {
+        return Some("the wire contract or the HTTP API");
     }
     if lower.starts_with(".github/workflows/") || lower.contains("/.github/workflows/") {
         return Some("deploy");
@@ -156,8 +179,39 @@ pub fn always_human(path: &str) -> Option<&'static str> {
     if file.starts_with(".env") {
         return Some("secrets");
     }
-    let words: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    WORDS.iter().find(|(_, list)| words.iter().any(|w| list.contains(w))).map(|(what, _)| *what)
+    let words = words(path);
+    let by_word = WORDS.iter().find(|(_, list)| words.iter().any(|w| list.contains(&w.as_str())));
+    let inside = || INSIDE.iter().find(|(_, list)| list.iter().any(|w| file.contains(w)));
+    by_word.or_else(inside).map(|(what, _)| *what)
+}
+
+/// The lowercase words of `path`, split at every mark and where camelCase starts a word:
+/// `src/OAuthService.ts` is `src`, `o`, `auth`, `service`, `ts`.
+fn words(path: &str) -> Vec<String> {
+    let chars: Vec<char> = path.chars().collect();
+    let mut words: Vec<String> = vec![];
+    let mut word = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_ascii_alphanumeric() {
+            words.extend((!word.is_empty()).then(|| std::mem::take(&mut word)));
+            continue;
+        }
+        let before = i.checked_sub(1).map(|j| chars[j]);
+        let next_lower = chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
+        let starts = c.is_ascii_uppercase() && before.is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || (b.is_ascii_uppercase() && next_lower));
+        if starts && !word.is_empty() {
+            words.push(std::mem::take(&mut word));
+        }
+        word.push(c.to_ascii_lowercase());
+    }
+    words.extend((!word.is_empty()).then_some(word));
+    words
+}
+
+/// Whether a label on the pull request always leaves it for a person.
+fn human_label(label: &str) -> bool {
+    let lower = label.trim().to_lowercase();
+    lower == "hub-breaking-change" || lower.contains("security")
 }
 
 /// Why a merge waits for the user.
@@ -172,6 +226,14 @@ pub enum Hold {
     AlwaysHuman(String),
     OverLines { lines: u64, limit: u32 },
     Checks(String),
+    /// A label that always needs a person.
+    Label(String),
+    /// GitHub listed fewer changed files than the pull request has, so some went unchecked.
+    Unlisted { listed: usize, changed: u64 },
+    /// A push after the Approver read the pull request: its verdict is on another commit.
+    HeadMoved,
+    /// The owner turned auto-merge off while the Approver ran.
+    SwitchedOff,
 }
 
 impl Hold {
@@ -184,14 +246,19 @@ impl Hold {
             Hold::AlwaysHuman(what) => format!("it touches {what}, which always needs a person"),
             Hold::OverLines { lines, limit } => format!("it changes {lines} lines, over the owner's {limit}"),
             Hold::Checks(what) => what.clone(),
+            Hold::Label(label) => format!("it carries the label {label}, which always needs a person"),
+            Hold::Unlisted { listed, changed } => format!("GitHub listed {listed} of its {changed} changed files, so the rest went unchecked"),
+            Hold::HeadMoved => "the head moved after the Approver read it".into(),
+            Hold::SwitchedOff => "the owner turned auto-merge off while the Approver ran".into(),
         }
     }
 }
 
 /// The owner's merge rule. No hold merges: the score reaches `threshold`, the change is not both
 /// high severity and big, the Approver does not decline, nothing on the always-human list is
-/// touched (by path or as the Approver named it), it is within `over_lines` when the owner set it,
-/// and its checks allow it (none failed, no conflict, not a draft).
+/// touched (by path, by label or as the Approver named it), GitHub listed every changed file, it is
+/// within `over_lines` when the owner set it, and its checks allow it (some ran, all passed, no
+/// conflict, open and not a draft).
 pub fn gate(verdict: &Result<Verdict, String>, pr: &Pr, threshold: u8, over_lines: Option<u32>) -> Vec<Hold> {
     let mut holds = vec![];
     match verdict {
@@ -218,11 +285,24 @@ pub fn gate(verdict: &Result<Verdict, String>, pr: &Pr, threshold: u8, over_line
         }
     }
     holds.extend(touched.into_iter().map(Hold::AlwaysHuman));
+    holds.extend(pr.labels.iter().filter(|l| human_label(l)).map(|l| Hold::Label(l.clone())));
+    if pr.changed > pr.files.len() as u64 {
+        holds.push(Hold::Unlisted { listed: pr.files.len(), changed: pr.changed });
+    }
     if let Some(limit) = over_lines.filter(|limit| pr.lines > u64::from(*limit)) {
         holds.push(Hold::OverLines { lines: pr.lines, limit });
     }
     if !pr.failed.is_empty() {
         holds.push(Hold::Checks(format!("failing checks: {}", pr.failed.join(", "))));
+    }
+    if !pr.pending.is_empty() {
+        holds.push(Hold::Checks(format!("checks still running: {}", pr.pending.join(", "))));
+    }
+    if pr.checks == 0 {
+        holds.push(Hold::Checks("no check has run on it".into()));
+    }
+    if !pr.open {
+        holds.push(Hold::Checks("it is not open".into()));
     }
     if pr.conflict {
         holds.push(Hold::Checks("it conflicts with its base branch".into()));
@@ -406,7 +486,7 @@ pub fn brief(who: &str, pr: &Pr, diff: &str, areas: &[String]) -> String {
     let cut = crate::review_run::cut_at(diff, crate::review_run::DIFF_BYTES);
     let rest = if cut.len() < diff.len() { "\nThe diff above was cut at 40,000 bytes. Read the changed files for the rest.\n" } else { "" };
     let data = |text: &str| text.replace("</pr>", "< /pr>");
-    let checks = match (pr.failed.is_empty(), pr.pending) {
+    let checks = match (pr.failed.is_empty(), pr.pending.len()) {
         (false, _) => format!("failing: {}", pr.failed.join(", ")),
         (true, 0) => "none failing".to_owned(),
         (true, n) => format!("none failing, {n} still running"),
@@ -441,8 +521,8 @@ mod tests {
     fn pr(files: &[&str]) -> Pr {
         Pr::read(&json!({
             "number": 12, "url": "https://github.com/acme/site/pull/12", "title": "Fix the parser", "state": "OPEN", "isDraft": false,
-            "headRefOid": "9f2c", "mergeable": "MERGEABLE", "additions": 30, "deletions": 4,
-            "files": files.iter().map(|path| json!({ "path": path })).collect::<Vec<_>>(),
+            "headRefOid": "9f2c", "mergeable": "MERGEABLE", "additions": 30, "deletions": 4, "changedFiles": files.len(),
+            "files": files.iter().map(|path| json!({ "path": path })).collect::<Vec<_>>(), "labels": [],
             "statusCheckRollup": [{ "__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS" }],
         }))
     }
@@ -484,7 +564,7 @@ mod tests {
     #[test]
     fn what_the_approver_names_as_always_human_waits_for_the_human() {
         let named = reply(97, "small", "low").replace("\"always_human\":[]", "\"always_human\":[\"wire break: drops Call::PrStatus\"]");
-        assert_eq!(outcome(&named, &["crates/core/src/wire.rs"]), (Outcome::Human, vec!["it touches wire break: drops Call::PrStatus, which always needs a person".to_owned()]));
+        assert_eq!(outcome(&named, &["src/parser.rs"]), (Outcome::Human, vec!["it touches wire break: drops Call::PrStatus, which always needs a person".to_owned()]));
         let declined = reply(97, "small", "low").replace("\"decision\":\"merge\"", "\"decision\":\"human\"");
         assert_eq!(outcome(&declined, &["src/parser.rs"]), (Outcome::Human, vec!["the Approver would not merge it".to_owned()]));
     }
@@ -503,15 +583,74 @@ mod tests {
     }
 
     #[test]
+    fn a_file_name_holding_an_always_human_word_waits_for_the_human() {
+        for (path, what) in [("src/AuthService.ts", "auth"), ("ui/loginForm.js", "auth"), ("src/OAuthCallback.tsx", "auth"), ("src/userPasswordReset.ts", "auth"), ("lib/stripeWebhook.ts", "payment"), ("scripts/deployPreview.sh", "deploy"), ("db/20261207_migrateUsers.sql", "migration"), ("src/readSecrets.ts", "secrets"), ("scripts/prerelease.sh", "release")] {
+            assert_eq!(always_human(path), Some(what), "{path}");
+        }
+        assert_eq!(outcome(&reply(100, "small", "low"), &["src/AuthService.ts"]), (Outcome::Human, vec!["it touches auth (src/AuthService.ts), which always needs a person".to_owned()]));
+        for path in ["src/author.rs", "src/Authorship.ts", "src/versions_table_view.rs", "ui/gui-keybindings.js", "crates/core/src/approver.rs"] {
+            assert_eq!(always_human(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn the_wire_contract_and_the_http_routes_always_wait_for_the_human() {
+        for path in ["crates/core/src/wire.rs", "crates/core/wire-contract/current.json", "crates/core/wire-contract/v0.18.20.json", "crates/server/src/routes.rs", "crates/server/src/routes/pulls.rs", "other/crate/src/wire.rs"] {
+            assert_eq!(always_human(path), Some("the wire contract or the HTTP API"), "{path}");
+        }
+        assert_eq!(outcome(&reply(100, "small", "low"), &["crates/core/src/wire.rs"]), (Outcome::Human, vec!["it touches the wire contract or the HTTP API (crates/core/src/wire.rs), which always needs a person".to_owned()]));
+        assert_eq!(always_human("crates/core/src/wire_contract_check.rs"), None);
+    }
+
+    #[test]
+    fn a_breaking_change_or_security_label_waits_for_the_human() {
+        let labelled = |labels: &[&str]| {
+            let read = Pr { labels: labels.iter().map(|l| (*l).to_owned()).collect(), ..pr(&["src/parser.rs"]) };
+            gate(&verdict(&reply(100, "small", "low")), &read, 90, None).iter().map(Hold::text).collect::<Vec<_>>()
+        };
+        assert_eq!(labelled(&["hub-breaking-change"]), ["it carries the label hub-breaking-change, which always needs a person"]);
+        assert_eq!(labelled(&["bug", "Security Review"]), ["it carries the label Security Review, which always needs a person"]);
+        assert_eq!(labelled(&["bug", "enhancement"]), Vec::<String>::new());
+        let view = json!({ "number": 12, "url": "u", "state": "OPEN", "headRefOid": "9f2c", "labels": [{ "id": "LA_1", "name": "hub-breaking-change", "color": "d73a4a" }] });
+        assert_eq!(Pr::read(&view).labels, ["hub-breaking-change"]);
+    }
+
+    #[test]
+    fn a_file_list_github_cut_short_waits_for_the_human() {
+        let view = json!({ "number": 12, "url": "u", "state": "OPEN", "headRefOid": "9f2c", "mergeable": "MERGEABLE", "changedFiles": 120, "files": [{ "path": "src/a.rs" }, { "path": "src/b.rs" }],
+            "statusCheckRollup": [{ "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS" }] });
+        let read = Pr::read(&view);
+        assert_eq!((read.changed, read.files.len()), (120, 2));
+        let holds: Vec<String> = gate(&verdict(&reply(100, "small", "low")), &read, 90, None).iter().map(Hold::text).collect();
+        assert_eq!(holds, ["GitHub listed 2 of its 120 changed files, so the rest went unchecked"]);
+        let whole = Pr { changed: 2, ..read };
+        assert_eq!(gate(&verdict(&reply(100, "small", "low")), &whole, 90, None), vec![]);
+    }
+
+    #[test]
+    fn checks_still_running_or_no_checks_at_all_wait_for_the_human() {
+        let view = json!({ "number": 12, "url": "u", "state": "OPEN", "headRefOid": "9f2c", "mergeable": "MERGEABLE", "changedFiles": 1, "files": [{ "path": "src/parser.rs" }],
+            "statusCheckRollup": [{ "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS" }, { "name": "e2e", "status": "IN_PROGRESS", "conclusion": "" }, { "context": "ci/lint", "state": "PENDING" }] });
+        let running = Pr::read(&view);
+        assert_eq!((running.checks, running.pending.clone()), (3, vec!["e2e".to_owned(), "ci/lint".to_owned()]));
+        let holds = |read: &Pr| gate(&verdict(&reply(99, "small", "low")), read, 90, None).iter().map(Hold::text).collect::<Vec<_>>();
+        assert_eq!(holds(&running), ["checks still running: e2e, ci/lint"]);
+        let none = Pr::read(&json!({ "number": 12, "url": "u", "state": "OPEN", "headRefOid": "9f2c", "mergeable": "MERGEABLE", "changedFiles": 1, "files": [{ "path": "src/parser.rs" }], "statusCheckRollup": [] }));
+        assert_eq!(holds(&none), ["no check has run on it"]);
+        let closed = Pr { open: false, ..pr(&["src/parser.rs"]) };
+        assert_eq!(holds(&closed), ["it is not open"]);
+    }
+
+    #[test]
     fn failing_checks_a_conflict_a_draft_and_too_many_lines_wait_for_the_human() {
         let view = json!({ "number": 12, "url": "u", "state": "OPEN", "isDraft": true, "headRefOid": "9f2c", "mergeable": "CONFLICTING", "additions": 600, "deletions": 10, "files": [{ "path": "src/parser.rs" }],
             "statusCheckRollup": [{ "name": "test", "status": "COMPLETED", "conclusion": "FAILURE" }, { "context": "ci/lint", "state": "ERROR" }, { "name": "e2e", "status": "IN_PROGRESS", "conclusion": "" }] });
         let read = Pr::read(&view);
-        assert_eq!((read.failed.clone(), read.pending, read.lines), (vec!["test".to_owned(), "ci/lint".to_owned()], 1, 610));
+        assert_eq!((read.failed.clone(), read.pending.clone(), read.lines), (vec!["test".to_owned(), "ci/lint".to_owned()], vec!["e2e".to_owned()], 610));
         let holds: Vec<String> = gate(&verdict(&reply(99, "small", "low")), &read, 90, Some(500)).iter().map(Hold::text).collect();
-        assert_eq!(holds, ["it changes 610 lines, over the owner's 500", "failing checks: test, ci/lint", "it conflicts with its base branch", "it is a draft"]);
-        let running = Pr { failed: vec![], conflict: false, draft: false, pending: 2, ..read };
-        assert_eq!(gate(&verdict(&reply(99, "small", "low")), &running, 90, None), vec![], "GitHub auto-merge waits for checks still running");
+        assert_eq!(holds, ["it changes 610 lines, over the owner's 500", "failing checks: test, ci/lint", "checks still running: e2e", "it conflicts with its base branch", "it is a draft"]);
+        let running = Pr { failed: vec![], conflict: false, draft: false, ..read };
+        assert_eq!(gate(&verdict(&reply(99, "small", "low")), &running, 90, None).iter().map(Hold::text).collect::<Vec<_>>(), ["checks still running: e2e"], "a check still running holds the merge: the checks must allow it now");
     }
 
     #[test]

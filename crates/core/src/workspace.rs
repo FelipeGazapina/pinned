@@ -193,6 +193,22 @@ pub fn pr_action(cwd: &Path, pr: &str, action: PrAction, path: Option<&str>) -> 
     gh(cwd, path, args).map(drop)
 }
 
+/// Turns on GitHub auto-merge of the pull request `pr` by `method` (one of the `Auto…` actions),
+/// only while its head is the commit `head`: a push after that leaves it unmerged.
+pub fn auto_merge_at(cwd: &Path, pr: &str, method: PrAction, head: &str, path: Option<&str>) -> Result<(), String> {
+    check_pr(pr)?;
+    if head.is_empty() || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{head:?} is not a commit"));
+    }
+    let how = match method {
+        PrAction::AutoMerge => "--merge",
+        PrAction::AutoSquash => "--squash",
+        PrAction::AutoRebase => "--rebase",
+        other => return Err(format!("{other:?} is not an auto-merge method")),
+    };
+    gh(cwd, path, &["pr", "merge", "--auto", how, "--match-head-commit", head, "--", pr]).map(drop)
+}
+
 fn check_pr(pr: &str) -> Result<(), String> {
     let is_number = !pr.is_empty() && pr.bytes().all(|b| b.is_ascii_digit());
     if is_number || (pr.starts_with("https://") && pr.contains("/pull/")) {
