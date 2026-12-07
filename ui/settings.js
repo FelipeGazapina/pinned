@@ -1876,12 +1876,12 @@ function syncTriggerFromWatch(c, watch) {
 
 const OLDER_HUB = "This workflow comes from an older hub; update the hub.";
 
-/** What each node does, in its own words on the canvas picker and at the top of its panel. */
 /** A Slack channel id, which shows without the `#`. */
 const SLACK_CHANNEL_ID = /^[CG][A-Z0-9]{8,}$/;
 /** The channel a post-in-channel step names, read the way the backend reads it: no `#` in front. */
 const postChannel = (node) => (node.channel ?? "").trim().replace(/^#+/, "");
 
+/** What each node does, in its own words on the canvas picker and at the top of its panel. */
 function graphNodeUi(node, c) {
   const type = graphNodeKind(node);
   const agent = antigravityFor(c, node) ? { tone: "", icon: icon("antigravity"), app: "Antigravity" } : { tone: "claude", icon: "✳", app: "Claude Code" };
