@@ -159,6 +159,37 @@ fn triage_hands_its_ticket_to_agentic_which_waits_for_triages_run_and_starts_onc
 }
 
 #[test]
+fn a_multi_trigger_workflow_keeps_its_start_queued_until_the_other_workflows_run_ends() {
+    let _api = slack::lock_api();
+    let _restore = RestoreLinear;
+    let issues = Arc::new(Mutex::new(vec![ticket("uuid-m", "ENG-4", ago(5), &[("TRIAGE", ago(5))])]));
+    linear::set_api(Some(serve_linear(issues.clone())));
+    let dir = std::env::temp_dir().join(format!("pinned-ticket-multi-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let agentic = Graph {
+        nodes: vec![
+            node("agentic", "Agentic", NodeKind::Trigger { watch: Watch::LinearLabel { label: "AGENTIC".into() } }),
+            node("urgent", "Urgent", NodeKind::Trigger { watch: Watch::LinearLabel { label: "URGENT".into() } }),
+            node("talk", "Work", NodeKind::Talk { prompt: "Work the ticket.".into() }),
+        ],
+        edges: vec![edge("agentic", "out", "talk"), edge("urgent", "out", "talk")],
+    };
+    let connectors = setup_connectors(dir.clone(), vec![on_label("triage", "TRIAGE"), build_connector("agentic", agentic, ago(60))], "multi");
+
+    assert_eq!(check(&connectors), opened("triage", "uuid-m"));
+    *issues.lock().unwrap() = vec![ticket("uuid-m", "ENG-4", ago(5), &[("TRIAGE", ago(5)), ("AGENTIC", ago(0))])];
+    assert_eq!(check(&connectors), vec![], "AGENTIC's start waits while TRIAGE's run works on the ticket");
+    assert_eq!(check(&connectors), vec![], "and goes on waiting");
+
+    turn_ends(&connectors, "triage", Subject::LinearIssue { issue: "uuid-m".into() });
+    // Linear no longer lists the label's event: the waiting start alone opens AGENTIC's session.
+    issues.lock().unwrap().clear();
+    assert_eq!(check(&connectors), opened("agentic", "uuid-m"), "it starts once TRIAGE's run ended");
+    assert_eq!(check(&connectors), vec![]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_ticket_another_workflow_filed_with_the_label_starts_the_labels_workflow_after_the_filers_run() {
     let _api = slack::lock_api();
     let _restore = RestoreLinear;
