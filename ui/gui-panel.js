@@ -2202,14 +2202,17 @@ const mergeMethod = () => (MERGE_METHODS[load("gui-merge-method")] ? load("gui-m
 const AUTO = { merge: "auto_merge", squash: "auto_squash", rebase: "auto_rebase" };
 const DONE = { ready: "Marked ready for review", draft: "Converted to draft", close: "Closed", reopen: "Reopened", revert: "Opened a pull request that reverts it", auto_merge: "Auto-merge is on", auto_squash: "Auto-merge is on", auto_rebase: "Auto-merge is on", disable_auto: "Auto-merge is off", delete_branch: "Deleted the branch" };
 
+/** Runs `action` on the pull request. An auto-merge names the head commit the panel shows, so a
+ * push the user has not seen is never merged. */
 async function prAct(s, action) {
   const tab = active;
   const key = `${tab.key}:${s.url}`;
   const entry = prCache.get(key);
+  const head = Object.values(AUTO).includes(action) ? entry.data?.headRefOid : undefined;
   entry.busy = action;
   renderPanel();
   try {
-    await callOn(tab.machine, { cmd: "pr_action", tab: tab.view.id, pr: s.url, action });
+    await callOn(tab.machine, { cmd: "pr_action", tab: tab.view.id, pr: s.url, action, ...(head ? { head } : {}) });
     flash(DONE[action] ?? "Merged");
     entry.busy = null;
     entry.failed = null;

@@ -1846,7 +1846,7 @@
                 ]
               },
               {
-                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder.",
+                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder. An auto-merge holds to\n`head`, the commit the app showed, or with none to the head gh reads just before it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -1861,6 +1861,12 @@
                   },
                   "action": {
                     "$ref": "#/$defs/PrAction"
+                  },
+                  "head": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -17889,7 +17895,7 @@
                 ]
               },
               {
-                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder.",
+                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder. An auto-merge holds to\n`head`, the commit the app showed, or with none to the head gh reads just before it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -17904,6 +17910,12 @@
                   },
                   "action": {
                     "$ref": "#/$defs/PrAction"
+                  },
+                  "head": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -95580,7 +95592,7 @@
                 ]
               },
               {
-                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder.",
+                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder. An auto-merge holds to\n`head`, the commit the app showed, or with none to the head gh reads just before it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -95595,6 +95607,12 @@
                   },
                   "action": {
                     "$ref": "#/$defs/PrAction"
+                  },
+                  "head": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -101640,7 +101658,7 @@
                 ]
               },
               {
-                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder.",
+                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder. An auto-merge holds to\n`head`, the commit the app showed, or with none to the head gh reads just before it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -101655,6 +101673,12 @@
                   },
                   "action": {
                     "$ref": "#/$defs/PrAction"
+                  },
+                  "head": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
