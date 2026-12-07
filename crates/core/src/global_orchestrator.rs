@@ -175,11 +175,14 @@ pub struct AccountSave {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(tag = "outcome")]
 pub enum Handoff {
-    /// Typed into the idle session now.
+    /// Typed into the idle session now, or read by a Capitão whose turn runs at its next pause,
+    /// between two tool calls. Read at a pause, it waits in the tab's queue until the pause hook
+    /// hands it over, and at the turn's end when no pause came.
     #[serde(rename = "entregue")]
     Delivered { tab: TabId },
-    /// Waits in the tab's queue and is typed once the session is idle. It survives a restart.
-    /// `position` counts this message among those waiting for the tab.
+    /// The session can't take it now: a question, a menu or a compaction holds it, it is starting or
+    /// asleep, or it is busy and no Capitão. It waits in the tab's queue and is typed once the session
+    /// is idle. It survives a restart. `position` counts this message among those waiting for the tab.
     #[serde(rename = "na_fila")]
     Queued { tab: TabId, position: usize },
     /// The session was not running, or had no conversation yet: it started with the message as its
@@ -204,10 +207,11 @@ impl Handoff {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Progress {
-    /// In the tab's queue.
+    /// In the tab's queue, including a message delivered for the Capitão's next pause until the
+    /// pause hook reads it.
     #[default]
     Queued,
-    /// Typed, or given as the first prompt: the Capitão's turn in flight started from it.
+    /// Typed, given as the first prompt, or read at a pause: the Capitão's turn in flight answers it.
     InFlight,
     /// The turn it started ended.
     Answered,
@@ -280,8 +284,9 @@ impl Ledger {
         changed
     }
 
+    /// How many messages wait in `tab`'s queue, whether queued or delivered for its next pause.
     pub fn queued_on(&self, tab: &str) -> usize {
-        self.sent.iter().filter(|s| s.progress == Progress::Queued && matches!(&s.handoff, Handoff::Queued { tab: t, .. } if t == tab)).count()
+        self.sent.iter().filter(|s| s.progress == Progress::Queued && s.handoff.tab() == tab).count()
     }
 
     /// Whether a message started `tab` and its turn is still in flight.
@@ -914,7 +919,7 @@ Para cada pedido:
 3. Quando o mesmo repo está em várias máquinas, prefira a máquina com um Capitão rodando (livre ou trabalhando), depois a sua própria máquina ({machine}), depois a primeira online, e passe machine em send_to_captain. Se ainda houver dúvida, pergunte ao usuário antes de enviar qualquer coisa.
 4. Use um request_id novo em cada mensagem. Repita um request_id só para reenviar a mesma mensagem depois de um erro.
 {boxes}
-5. send_to_captain responde entregue (digitado agora), na_fila (o Capitão está ocupado e lê quando terminar), iniciado (o Capitão começou com a mensagem) ou ocupado (tente de novo mais tarde). Conte ao usuário em uma frase.
+5. send_to_captain responde entregue (o Capitão lê agora ou na próxima pausa, mesmo trabalhando), na_fila (o Capitão não pode receber agora e lê quando puder), iniciado (o Capitão começou com a mensagem) ou ocupado (tente de novo mais tarde). Conte ao usuário em uma frase.
 
 Capitão reports arrive as messages that start with \"[pinned] Capitão <project> (<machine>)\". Sum each one up for the user in a few lines: what was done, what is left and what needs the user. read_captain(project) reads a Capitão's last replies, and waiting() lists what waits on the user on every machine.
 

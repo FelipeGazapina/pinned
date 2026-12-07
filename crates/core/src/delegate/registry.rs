@@ -63,6 +63,15 @@ struct Report {
     request: Option<String>,
 }
 
+/// One piece of news `claim_each` takes for a tab.
+pub struct News {
+    pub text: String,
+    /// The task whose finish it announces.
+    pub finished: Option<String>,
+    /// The orchestrator's `request_id` it delivers.
+    pub request: Option<String>,
+}
+
 struct Agent {
     pid: u32,
     seen: Vec<Process>,
@@ -1147,6 +1156,12 @@ impl Delegates {
     /// `claim_notice`, and the claim that holds the tab's reports until `confirm_claim` or
     /// `release_claim` ends it.
     pub fn claim_news(&self, tab: &str) -> Option<(String, Vec<String>, u64)> {
+        let (news, ids, claim) = self.claim_each(tab)?;
+        Some((news.iter().map(|news| news.text.as_str()).collect::<Vec<_>>().join("\n"), ids, claim))
+    }
+
+    /// `claim_news`, one piece of news at a time.
+    pub fn claim_each(&self, tab: &str) -> Option<(Vec<News>, Vec<String>, u64)> {
         let mut tasks = self.tasks.lock().unwrap();
         self.reports.lock().unwrap().retain(|report| report.claimed || !stale(report, &tasks));
         let ready: Vec<usize> = tasks
@@ -1162,7 +1177,7 @@ impl Delegates {
         if ready.is_empty() && pending.is_empty() {
             return None;
         }
-        let mut lines: Vec<String> = ready.iter().map(|index| notice_line(&tasks[*index])).collect();
+        let mut news: Vec<News> = ready.iter().map(|index| News { text: notice_line(&tasks[*index]), finished: Some(tasks[*index].id.clone()), request: None }).collect();
         let ids: Vec<String> = ready.iter().map(|index| tasks[*index].id.clone()).collect();
         for index in &ready {
             tasks[*index].claim();
@@ -1171,12 +1186,12 @@ impl Delegates {
         for index in pending {
             reports[index].claimed = true;
             reports[index].claim = claim;
-            lines.push(reports[index].text.clone());
+            news.push(News { text: reports[index].text.clone(), finished: None, request: reports[index].request.clone() });
         }
         drop(reports);
         drop(tasks);
         self.persist();
-        Some((lines.join("\n"), ids, claim))
+        Some((news, ids, claim))
     }
 
     /// Whether `claim_notice` has something for `tab`.

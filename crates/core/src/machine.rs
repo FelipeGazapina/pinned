@@ -141,6 +141,22 @@ struct Taken {
     pending: Option<Instant>,
 }
 
+/// One piece of news as the pause hook hands it over: a header that says where it came from, then
+/// its text. An orchestrator's message is headed with its sender and request id from the ledger, and
+/// a task's finish with its id. Every other notice starts with a header of its own.
+fn news_block(news: &crate::delegate::News, sent: &global::Ledger) -> String {
+    if let Some(task) = &news.finished {
+        return format!("[Worker {task} finished]\n{}", news.text);
+    }
+    match news.request.as_deref().and_then(|request| sent.find(request)) {
+        Some(asked) => {
+            let text = news.text.strip_prefix(&format!("[{}] ", asked.sender)).unwrap_or(&news.text);
+            format!("[Message from {}, request {}]\n{text}", asked.sender, asked.request_id)
+        }
+        None => news.text.clone(),
+    }
+}
+
 fn merge_context(recall: &str, notices: &str) -> String {
     match (recall.is_empty(), notices.is_empty()) {
         (true, true) => String::new(),
@@ -1180,6 +1196,19 @@ impl Tab {
     /// A prompt, pinned's or the user's, waits for its turn: a line sent now goes into that turn.
     fn prompt_pending(&self) -> bool {
         self.turn_pending.is_some() && !self.typed_local()
+    }
+
+    /// A project's Captain runs a turn whose pause hook hands it what waits for it between two tool
+    /// calls: no question, menu, compaction, start or sleep holds it.
+    fn reads_mid_turn(&self) -> bool {
+        matches!(role_of(&self.env), Some((Role::Orchestrator, _)))
+            && !global::is_global(&self.env)
+            && self.account.provider.spec().harness
+            && (self.status == Some(AgentStatus::Working) || self.prompt_pending())
+            && self.status != Some(AgentStatus::NeedsInput)
+            && !self.compacting()
+            && !self.starting
+            && !self.asleep
     }
 
     fn notice_idle(&self) -> bool {
@@ -3971,8 +4000,9 @@ impl Machine {
 
     /// Hands `text` from the global orchestrator `sender` to the Capitão of the project at `path`,
     /// opening the Capitão when the project has none. It is typed now when the Capitão is idle,
-    /// becomes its first prompt when it is stopped or has no conversation yet, and otherwise waits
-    /// in its queue, or is refused as busy under `BusyPolicy::Refuse`. A repeat of `request_id`
+    /// becomes its first prompt when it is stopped or has no conversation yet, is read at the next
+    /// pause of a turn that runs, and otherwise waits in its queue, or is refused as busy under
+    /// `BusyPolicy::Refuse`. A repeat of `request_id`
     /// answers the first outcome without typing. The ledger keeps which turn the message started,
     /// so the Capitão's reply can go back up when that turn ends.
     pub fn enqueue_to_captain(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>) -> Result<Handoff, String> {
@@ -3994,12 +4024,10 @@ impl Machine {
         let tab = self.open_orchestrator(path)?;
         let project = canonical(path);
         let sender = if sender.trim().is_empty() { settings.name } else { global::Settings { name: sender.to_owned(), ..global::Settings::default() }.cleaned().name };
-        let handoff = self.hand_to(&tab, &format!("[{sender}] {}", pinned_lines::guard(text)), request_id, busy.unwrap_or(settings.busy), &sent)?;
-        let progress = match handoff {
-            Handoff::Busy { .. } => return Ok(handoff),
-            Handoff::Queued { .. } => Progress::Queued,
-            Handoff::Delivered { .. } | Handoff::Started { .. } => Progress::InFlight,
-        };
+        let (handoff, progress) = self.hand_to(&tab, &format!("[{sender}] {}", pinned_lines::guard(text)), request_id, busy.unwrap_or(settings.busy), &sent)?;
+        if matches!(handoff, Handoff::Busy { .. }) {
+            return Ok(handoff);
+        }
         sent.record(global::Sent { request_id: request_id.to_owned(), sender, project, handoff: handoff.clone(), progress, at: unix_now() });
         drop(sent);
         if progress == Progress::InFlight {
@@ -4021,17 +4049,18 @@ impl Machine {
             return if earlier.project == self.global_folder() { Ok(earlier.handoff.clone()) } else { Err(format!("request_id {request_id} was already used for another message")) };
         }
         let tab = self.open_global_orchestrator()?;
-        let handoff = self.hand_to(&tab, &report.line(), request_id, BusyPolicy::Queue, &sent)?;
-        let progress = if matches!(handoff, Handoff::Queued { .. }) { Progress::Queued } else { Progress::InFlight };
+        let (handoff, progress) = self.hand_to(&tab, &report.line(), request_id, BusyPolicy::Queue, &sent)?;
         sent.record(global::Sent { request_id: request_id.to_owned(), sender: report.project.clone(), project: self.global_folder(), handoff: handoff.clone(), progress, at: unix_now() });
         Ok(handoff)
     }
 
     /// Types `line` into `tab` now when its session is idle, or starts the session on it as its
-    /// first prompt when it is stopped or has no conversation yet. Otherwise it queues `line` with
-    /// the tab's other news, or answers busy under `BusyPolicy::Refuse`. Starting with the prompt
-    /// instead of typing it keeps a startup dialog from taking its Enter.
-    fn hand_to(&self, tab: &str, line: &str, request_id: &str, busy: BusyPolicy, sent: &global::Ledger) -> Result<Handoff, String> {
+    /// first prompt when it is stopped or has no conversation yet. A Captain whose turn runs reads
+    /// it at its next pause: delivered, though it waits in the queue until the pause hook reads it.
+    /// Otherwise it queues `line` with the tab's other news, or answers busy under
+    /// `BusyPolicy::Refuse`. Starting with the prompt instead of typing it keeps a startup dialog
+    /// from taking its Enter. The progress is the ledger's for the message.
+    fn hand_to(&self, tab: &str, line: &str, request_id: &str, busy: BusyPolicy, sent: &global::Ledger) -> Result<(Handoff, Progress), String> {
         self.hand_to_inner(tab, line, request_id, busy, sent.started(tab), sent.queued_on(tab))
     }
 
@@ -4040,23 +4069,27 @@ impl Machine {
             let sent = self.sent.lock().unwrap();
             (sent.started(tab), sent.queued_on(tab))
         };
-        self.hand_to_inner(tab, line, request_id, BusyPolicy::Queue, ours, queued)
+        self.hand_to_inner(tab, line, request_id, BusyPolicy::Queue, ours, queued).map(|(handoff, _)| handoff)
     }
 
-    fn hand_to_inner(&self, tab: &str, line: &str, request_id: &str, busy: BusyPolicy, ours: bool, queued_on: usize) -> Result<Handoff, String> {
+    fn hand_to_inner(&self, tab: &str, line: &str, request_id: &str, busy: BusyPolicy, ours: bool, queued_on: usize) -> Result<(Handoff, Progress), String> {
         #[derive(PartialEq)]
         enum Ready {
             Stopped,
             /// Running without a conversation, with nothing typed or started there yet.
             Fresh,
             Idle,
+            /// A Captain's turn runs, and its pause hook hands the line over.
+            MidTurn,
             Busy,
         }
+        let menu = self.blocker(tab).is_some();
         let ready = self.tab(tab, |t| match &t.session {
             None if t.starting => Ready::Busy,
             None => Ready::Stopped,
             Some(session) if session.raw() && t.notice_idle() => Ready::Idle,
             Some(_) if t.claude_session.is_none() && t.status.is_none() && t.turn_pending.is_none() && t.held.is_empty() && t.draft.empty() && !ours => Ready::Fresh,
+            Some(_) if !menu && t.reads_mid_turn() => Ready::MidTurn,
             Some(_) => Ready::Busy,
         })?;
         let id = tab.to_owned();
@@ -4075,16 +4108,17 @@ impl Machine {
                 } else {
                     self.start_claude(tab, UNWATCHED.0, UNWATCHED.1)?;
                 }
-                Ok(Handoff::Started { tab: id })
+                Ok((Handoff::Started { tab: id }, Progress::InFlight))
             }
-            Ready::Idle if self.write_notice(tab, line) == Ok(true) => Ok(Handoff::Delivered { tab: id }),
-            Ready::Idle | Ready::Busy if busy == BusyPolicy::Refuse => Ok(Handoff::Busy { tab: id }),
-            Ready::Idle | Ready::Busy => {
+            Ready::Idle if self.write_notice(tab, line) == Ok(true) => Ok((Handoff::Delivered { tab: id }, Progress::InFlight)),
+            Ready::Idle | Ready::Busy if busy == BusyPolicy::Refuse => Ok((Handoff::Busy { tab: id }, Progress::Queued)),
+            Ready::Idle | Ready::Busy | Ready::MidTurn => {
                 let session = self.tab(tab, |t| t.claude_session.clone())?;
                 self.delegates.queue_request(tab, session, line.to_owned(), request_id.to_owned());
                 self.arm_delegate_pass();
                 self.emit_tabs();
-                Ok(Handoff::Queued { position: queued_on + 1, tab: id })
+                let handoff = if ready == Ready::MidTurn { Handoff::Delivered { tab: id } } else { Handoff::Queued { position: queued_on + 1, tab: id } };
+                Ok((handoff, Progress::Queued))
             }
         }
     }
@@ -4671,27 +4705,38 @@ impl Machine {
             return;
         }
         let Some(oldest) = self.sent.lock().unwrap().in_flight(project).iter().map(|sent| sent.at).min() else { return };
-        let text = match event.status {
-            AgentStatus::Failed => format!("Parou com um erro: {}", event.message.as_deref().unwrap_or("desconhecido")),
+        let reply = match event.status {
+            AgentStatus::Failed => None,
             _ => {
                 let Some(reply) = self.reply_of(captain, event).filter(|reply| !reply.trim().is_empty()) else { return };
                 let waited = unix_now().saturating_sub(oldest);
                 if waited < CAPTAIN_HOLD.as_secs() && self.delegates.working_for(&format!("tab:{captain}")) > 0 {
                     return;
                 }
-                let machine = self.hub_id.lock().unwrap().clone();
-                captain_report_text(&reply, captain, &machine)
+                Some(reply)
             }
         };
         let answers: Vec<String> = self.sent.lock().unwrap().answer(project).into_iter().map(|sent| sent.request_id).collect();
+        let machine = self.hub_id.lock().unwrap().clone();
+        let reports: Vec<(String, Vec<String>)> = match reply {
+            None => vec![(format!("Parou com um erro: {}", event.message.as_deref().unwrap_or("desconhecido")), answers)],
+            Some(reply) => answer_sections(&reply, answers).into_iter().map(|(text, answers)| (captain_report_text(&text, captain, &machine), answers)).collect(),
+        };
         // Up to the hub it may wait a minute, which the hook that ended the turn must not.
         let (me, captain, project) = (self.me.clone(), captain.to_owned(), project.to_owned());
         std::thread::spawn(move || {
             let Some(machine) = me.upgrade() else { return };
-            if let Err(e) = machine.report_up(&captain, &project, text, answers) {
-                eprintln!("pinned: the Capitão {captain} of {} could not report to the global orchestrator: {e}", project.display());
+            for (text, answers) in reports {
+                if let Err(e) = machine.report_up(&captain, &project, text, answers) {
+                    eprintln!("pinned: the Capitão {captain} of {} could not report to the global orchestrator: {e}", project.display());
+                }
             }
         });
+    }
+
+    /// Whether `tab` is a project's Captain, and not the global orchestrator.
+    fn is_captain(&self, tab: &str) -> bool {
+        self.tab(tab, |t| matches!(role_of(&t.env), Some((Role::Orchestrator, _))) && !global::is_global(&t.env)).unwrap_or(false)
     }
 
     /// The Claude session of `tab` when it is a project's Captain, which keeps its plans by it.
@@ -6211,6 +6256,10 @@ impl Machine {
                     let _ = machine.tab(&tab, |t| t.cleared = true);
                     Ok(String::new())
                 }
+                Message::Pause { tab } => {
+                    let Some((blocks, taken)) = machine.pause_news(&tab) else { return Ok(String::new()).into() };
+                    return hooks::Answer { reply: Ok(blocks), sent: Some(Box::new(move |read| machine.handed(taken, read))) };
+                }
                 Message::Usage { usage, account } => {
                     machine.record_usage(account.unwrap_or_else(accounts::default_account), usage);
                     Ok(String::new())
@@ -6907,6 +6956,9 @@ impl Machine {
     /// new task is linked to the step or list it names once the task exists.
     fn start_delegate(&self, tab: Option<String>, parent_task: Option<String>, tool: Option<String>, request: crate::delegate::Request) -> Result<String, String> {
         let caller = Self::require_caller(tab, parent_task)?;
+        if request.mode == crate::delegate::Mode::Wait && caller.task.is_none() && caller.tab.as_deref().is_some_and(|tab| self.is_captain(tab)) {
+            return Err(CAPTAIN_WAITS_NOT.into());
+        }
         let request = self.profile_request(&caller, request)?;
         let request = self.chain_request(&caller, request)?;
         // A replayed request answers with the task it started, which is already linked.
@@ -8246,6 +8298,20 @@ impl Machine {
         (text, Some(Taken { tab: tab.to_owned(), ids, claim, pending: None }))
     }
 
+    /// Claims what waits for a project's Captain for its pause hook, which runs between two tool
+    /// calls: one block per piece of news, each headed with where it came from. It stays queued
+    /// until `handed` learns the hook read it. None for any other seat, or when nothing waits. It
+    /// records no event and leaves the turn's marks alone.
+    fn pause_news(&self, tab: &str) -> Option<(String, Taken)> {
+        if !self.is_captain(tab) {
+            return None;
+        }
+        let (news, ids, claim) = self.delegates.claim_each(tab)?;
+        let sent = self.sent.lock().unwrap();
+        let blocks: Vec<String> = news.iter().map(|news| news_block(news, &sent)).collect();
+        Some((blocks.join("\n\n"), Taken { tab: tab.to_owned(), ids, claim, pending: None }))
+    }
+
     /// Ends the claim `take_notices` made once the hook's reply was sent. Notices the hook read
     /// leave the queue, and the orchestrator requests among them start the Capitão's next turn.
     /// Those a hook that stopped waiting never read are queued again, and the turn they would
@@ -8946,11 +9012,51 @@ const REPORT_CHARS: usize = 4000;
 /// results usually closes a message.
 const CAPTAIN_REPORT_CHARS: usize = 16_000;
 
+/// What a Captain's `delegate_task` with mode wait answers: a wait would hold its turn, and every
+/// message for it, until the worker ends.
+const CAPTAIN_WAITS_NOT: &str = "use async; you'll get a message when it finishes";
+
 /// How long a Capitão's task at work holds its report back, counted from the oldest message in
 /// flight; after it the next reply goes up even with tasks still working.
 const CAPTAIN_HOLD: Duration = Duration::from_secs(600);
 const REPORT_HEAD: usize = 10_000;
 const REPORT_TAIL: usize = 5_000;
+
+/// Splits a Capitão's `reply` into one answer per request in `answers`: the sections headed with the
+/// request's id, each from its heading to the next. A heading is a line that starts with `#` or `**`,
+/// or is wrapped in `[` and `]`. The requests no section names share the whole reply, as does a
+/// single request.
+fn answer_sections(reply: &str, answers: Vec<String>) -> Vec<(String, Vec<String>)> {
+    if answers.len() < 2 {
+        return vec![(reply.to_owned(), answers)];
+    }
+    let heading = |line: &str| {
+        let line = line.trim();
+        line.starts_with('#') || line.starts_with("**") || (line.starts_with('[') && line.ends_with(']'))
+    };
+    let names = |line: &str, id: &str| line.split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | ':' | '.' | '/'))).any(|word| word.trim_end_matches(['.', ':']) == id);
+    let mut sections: Vec<Vec<&str>> = vec![];
+    for line in reply.lines() {
+        if heading(line) {
+            sections.push(vec![line]);
+        } else if let Some(section) = sections.last_mut() {
+            section.push(line);
+        }
+    }
+    let (mut split, mut whole) = (vec![], vec![]);
+    for id in answers {
+        let own: Vec<String> = sections.iter().filter(|section| names(section[0], &id)).map(|section| section.join("\n").trim().to_owned()).collect();
+        if own.is_empty() {
+            whole.push(id);
+        } else {
+            split.push((own.join("\n\n"), vec![id]));
+        }
+    }
+    if !whole.is_empty() {
+        split.push((reply.to_owned(), whole));
+    }
+    split
+}
 
 /// What a Capitão's reply says to the global orchestrator: the reply, or its head and tail with the
 /// way to read the whole of it. `machine` is the hub's id for this machine, empty when not linked.

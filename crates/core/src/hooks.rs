@@ -25,6 +25,13 @@ const ESCALATION_SOCK_WAIT: Duration = Duration::from_secs(235);
 const COMPACTION: [(&str, &str, bool); 2] = [("PreCompact", "compacting", true), ("PostCompact", "compacted", false)];
 /// The `hook` arg of the SessionStart hook Claude Code runs once `/clear` left the conversation.
 const CLEARED: &str = "cleared";
+/// The `hook` arg of a Captain's pause hook, which hands it what waits for it between two tool calls.
+const PAUSE: &str = "pause";
+/// The event the pause hook runs on: once after each batch of tool calls, before the next model
+/// request, with `additionalContext` (probed on Claude Code 2.1.333). The Antigravity bridge runs it too.
+const PAUSE_EVENT: &str = "PostToolBatch";
+/// How long a pause hook waits for the machine. What it would have handed over stays queued.
+const PAUSE_WAIT: Duration = Duration::from_secs(2);
 /// The global orchestrator's own settings file, beside the one every other session loads.
 pub const GLOBAL_SETTINGS: &str = "claude-settings-global.json";
 /// A worker tab's own settings file, beside the shared one: its Bash calls go to the worker guard first.
@@ -69,12 +76,15 @@ pub fn write_worker_settings(path: &Path, exe: &Path) -> std::io::Result<()> {
 }
 
 /// A Captain tab's settings (`CAPTAIN_SETTINGS`): every session's, with open questions and
-/// permission prompts escalated to the Global Orchestrator.
+/// permission prompts escalated to the Global Orchestrator, and the pause hook that hands the
+/// Captain what reached it while its turn runs.
 pub fn write_captain_settings(path: &Path, exe: &Path) -> std::io::Result<()> {
-    std::fs::write(path, serde_json::to_vec_pretty(&with_captain_hooks(settings(exe), exe))?)
+    let mut settings = with_escalation(settings(exe), exe);
+    settings["hooks"][PAUSE_EVENT] = serde_json::json!([{ "hooks": [hook_command(exe, PAUSE)] }]);
+    std::fs::write(path, serde_json::to_vec_pretty(&settings)?)
 }
 
-fn with_captain_hooks(mut settings: serde_json::Value, exe: &Path) -> serde_json::Value {
+fn with_escalation(mut settings: serde_json::Value, exe: &Path) -> serde_json::Value {
     let question = serde_json::json!({
         "matcher": "AskUserQuestion",
         "hooks": [subcommand_timeout(exe, &[ESCALATE_SUBCOMMAND, "question"], ESCALATION_HOOK_TIMEOUT_SECS)],
@@ -100,7 +110,7 @@ fn with_worker_guard(mut settings: serde_json::Value, exe: &Path) -> serde_json:
         Some(entries) => entries.push(entry),
         None => settings["hooks"]["PreToolUse"] = serde_json::json!([entry]),
     }
-    with_captain_hooks(settings, exe)
+    with_escalation(settings, exe)
 }
 
 /// The inline `--settings` of a headless Claude worker: the worker guard on Bash and question
@@ -292,6 +302,16 @@ pub fn forward(arg: Option<&str>) {
         }
         return;
     }
+    if arg == Some(PAUSE) {
+        let payload: serde_json::Value = serde_json::from_str(&hook_payload()).unwrap_or_default();
+        if let (Ok(sock), Ok(tab)) = (std::env::var(SOCK_ENV), std::env::var(TAB_ENV)) {
+            let event = payload["hook_event_name"].as_str().unwrap_or(PAUSE_EVENT);
+            if let Some(output) = ask_context(&sock, &Message::Pause { tab }, PAUSE_WAIT, event) {
+                println!("{output}");
+            }
+        }
+        return;
+    }
     if AgentStatus::ALL.iter().all(|(_, name, _)| Some(*name) != arg) {
         eprintln!("usage: pinned {SUBCOMMAND} <working|done|needs-input|failed>");
         return;
@@ -386,15 +406,21 @@ fn feed(sock: &str, mut event: AgentEvent, codex_notify: bool, stop_hook_active:
         return None;
     }
     event.hook_feedback = true;
+    let (wait, name) = if stop { (HAND_OVER_WAIT, "Stop") } else { (RECALL_WAIT, "UserPromptSubmit") };
+    ask_context(sock, &Message::Agent(event), wait, name)
+}
+
+/// Sends `message` and waits up to `wait` for the text the machine adds to the session's context,
+/// as the output of the hook `event`. None when the machine has nothing to add or no answer in time.
+fn ask_context(sock: &str, message: &Message, wait: Duration, event: &str) -> Option<String> {
     let mut stream = UnixStream::connect(sock).ok()?;
     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-    writeln!(stream, "{}", serde_json::to_string(&Message::Agent(event)).unwrap()).ok()?;
-    let _ = stream.set_read_timeout(Some(if stop { HAND_OVER_WAIT } else { RECALL_WAIT }));
+    writeln!(stream, "{}", serde_json::to_string(message).unwrap()).ok()?;
+    let _ = stream.set_read_timeout(Some(wait));
     let mut reply = String::new();
     BufReader::new(stream).read_line(&mut reply).ok()?;
     let context = serde_json::from_str::<Reply>(&reply).ok()?.ok().filter(|context| !context.is_empty())?;
-    let name = if stop { "Stop" } else { "UserPromptSubmit" };
-    Some(serde_json::json!({ "hookSpecificOutput": { "hookEventName": name, "additionalContext": context } }).to_string())
+    Some(serde_json::json!({ "hookSpecificOutput": { "hookEventName": event, "additionalContext": context } }).to_string())
 }
 
 #[cfg(test)]

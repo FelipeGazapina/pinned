@@ -173,12 +173,14 @@ pub struct TabView {
     /// `role` is empty, so an older app shows it as a plain thread.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub orchestrator_global: bool,
-    /// The tab is a Capitão running a turn that a message from the global orchestrator started,
-    /// which it may not have reported yet: a message to it queues.
+    /// The tab is a Capitão running a turn that answers a message from the global orchestrator,
+    /// which it may not have reported yet: the message was typed, started it, or was read at a
+    /// pause. A message to it now is read at its next pause.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub orchestrator_turn: bool,
-    /// How many messages wait for the tab to go idle before they are typed into it: its workers'
-    /// news and the global orchestrator's requests.
+    /// How many messages wait for the tab: its workers' news and the global orchestrator's
+    /// requests. A Capitão whose turn runs reads them at its next pause, between two tool calls;
+    /// any other tab has them typed once it goes idle.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub queued: u32,
     /// What the thread and the workers it delegated cost so far, on the thread that delegated

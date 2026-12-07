@@ -809,6 +809,10 @@ impl Session {
                 let used = json!({ "tool_name": call.name, "tool_input": call.input, "tool_use_id": call.id, "tool_response": said.text });
                 self.hook("PostToolUse", used, Some(Step::Tell));
             }
+            // As Claude Code does: once every call of the batch has ended, before the agent goes on.
+            if self.turn().calls.is_empty() {
+                self.hook("PostToolBatch", json!({}), Some(Step::Tell));
+            }
             self.look_again();
         }
         self.turn().heard = Instant::now();
