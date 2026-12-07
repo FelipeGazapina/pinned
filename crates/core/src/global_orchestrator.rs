@@ -79,7 +79,8 @@ pub enum BusyPolicy {
     /// a menu, a compaction, a start or sleep holds has it wait in its queue, typed once it is idle.
     #[default]
     Queue,
-    /// It is refused with `ocupado`, and the orchestrator tries again later.
+    /// A Capitão that works, or that a question, a menu, a compaction, a start or sleep holds,
+    /// refuses it with `ocupado`, and the orchestrator tries again later.
     Refuse,
 }
 

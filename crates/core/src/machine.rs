@@ -4000,11 +4000,11 @@ impl Machine {
     }
 
     /// Hands `text` from the global orchestrator `sender` to the Capitão of the project at `path`,
-    /// opening the Capitão when the project has none. It is typed now when the Capitão is idle,
-    /// becomes its first prompt when it is stopped or has no conversation yet, is read at the next
-    /// pause of a turn that runs, and otherwise waits in its queue, or is refused as busy under
-    /// `BusyPolicy::Refuse`. A repeat of `request_id`
-    /// answers the first outcome without typing. The ledger keeps which turn the message started,
+    /// opening the Capitão when the project has none. It is typed now when the Capitão is idle, and
+    /// becomes its first prompt when it is stopped or has no conversation yet. Otherwise it is
+    /// refused as busy under `BusyPolicy::Refuse`, and under `BusyPolicy::Queue` it is read at the
+    /// next pause of a turn that runs or waits in its queue. A repeat of `request_id` answers the
+    /// first outcome without typing. The ledger keeps which turn the message started,
     /// so the Capitão's reply can go back up when that turn ends.
     pub fn enqueue_to_captain(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>) -> Result<Handoff, String> {
         let (request_id, text) = (request_id.trim(), text.trim());
@@ -4056,10 +4056,10 @@ impl Machine {
     }
 
     /// Types `line` into `tab` now when its session is idle, or starts the session on it as its
-    /// first prompt when it is stopped or has no conversation yet. A Captain whose turn runs reads
-    /// it at its next pause: delivered, though it waits in the queue until the pause hook reads it.
-    /// Otherwise it queues `line` with the tab's other news, or answers busy under
-    /// `BusyPolicy::Refuse`. Starting with the prompt instead of typing it keeps a startup dialog
+    /// first prompt when it is stopped or has no conversation yet. Under `BusyPolicy::Refuse` any
+    /// other tab answers busy. Under `BusyPolicy::Queue` a Captain whose turn runs reads it at its
+    /// next pause: delivered, though it waits in the queue until the pause hook reads it, and any
+    /// other tab queues `line` with its other news. Starting with the prompt instead of typing it keeps a startup dialog
     /// from taking its Enter. The progress is the ledger's for the message.
     fn hand_to(&self, tab: &str, line: &str, request_id: &str, busy: BusyPolicy, sent: &global::Ledger) -> Result<(Handoff, Progress), String> {
         self.hand_to_inner(tab, line, request_id, busy, sent.started(tab), sent.queued_on(tab))
@@ -4112,7 +4112,7 @@ impl Machine {
                 Ok((Handoff::Started { tab: id }, Progress::InFlight))
             }
             Ready::Idle if self.write_notice(tab, line) == Ok(true) => Ok((Handoff::Delivered { tab: id }, Progress::InFlight)),
-            Ready::Idle | Ready::Busy if busy == BusyPolicy::Refuse => Ok((Handoff::Busy { tab: id }, Progress::Queued)),
+            Ready::Idle | Ready::Busy | Ready::MidTurn if busy == BusyPolicy::Refuse => Ok((Handoff::Busy { tab: id }, Progress::Queued)),
             Ready::Idle | Ready::Busy | Ready::MidTurn => {
                 let session = self.tab(tab, |t| t.claude_session.clone())?;
                 self.delegates.queue_request(tab, session, line.to_owned(), request_id.to_owned());
@@ -16233,15 +16233,17 @@ while True:
         m.record_event(hook(&tab, AgentStatus::Working));
         let refuse = global::Settings { busy: BusyPolicy::Refuse, ..global::Settings::default() };
         m.call(Call::SetGlobalOrchestratorSettings { settings: refuse }).unwrap();
-        m.record_compacting(&tab, true);
 
-        assert_eq!(enqueue(&m, &path, "Ship it.", "r-1"), Ok(json!({ "outcome": "ocupado", "tab": tab })));
+        assert_eq!(enqueue(&m, &path, "Ship it.", "r-1"), Ok(json!({ "outcome": "ocupado", "tab": tab })), "a working Captain refuses under Refuse");
         assert!(m.delegates.claim_notice(&tab).is_none(), "a refused message was queued");
         let queue = Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-1".into(), sender: "Almirante".into(), busy: Some(BusyPolicy::Queue) };
-        assert_eq!(m.call(queue), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })), "the call's policy wins, and the refused id delivers on a retry");
+        assert_eq!(m.call(queue), Ok(json!({ "outcome": "entregue", "tab": tab })), "the call's policy wins, and the refused id delivers on a retry");
         assert_eq!(m.delegates.claim_notice(&tab).map(|(text, _)| text), Some("[Message from Almirante, request r-1]\nShip it.".into()));
+        m.record_compacting(&tab, true);
+        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "ocupado", "tab": tab })), "a compacting Captain refuses under Refuse");
         m.record_compacting(&tab, false);
-        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "entregue", "tab": tab })), "a turn that runs reads it at its next pause, whatever the policy");
+        m.call(Call::SetGlobalOrchestratorSettings { settings: global::Settings::default() }).unwrap();
+        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "entregue", "tab": tab })), "under the default policy a working Captain reads it at its next pause");
         let _ = std::fs::remove_dir_all(dir);
     }
 
