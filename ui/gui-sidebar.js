@@ -2233,6 +2233,8 @@ async function archiveThread(tab) {
   if (entry.session) {
     archived.push({ ...entry, name: threadTitle(tab), project: projectName(tab), at: nowS(), created: unixOf(threadOf(tab).items[0]?.at) || undefined });
     saveArchived();
+  } else {
+    tell("Closed: nothing to archive");
   }
   forget(tab);
 }

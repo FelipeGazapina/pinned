@@ -1459,9 +1459,6 @@ impl Hub {
         Ok((view, session))
     }
 
-    /// Archives as the app does: the thread goes to the archive with its name and pin, then its tab
-    /// closes. A tab that does not close gets its marks back. A tab with no conversation yet simply
-    /// closes without adding an archive entry.
     async fn archive_session(&self, account: &Account, machine: &str, tab: &str) -> Result<Option<SessionMarks>, String> {
         archive_session_with(
             account,
@@ -1476,13 +1473,13 @@ impl Hub {
 
     /// Archives the thread of `tab` for `machine`, which found it finished (`auto_archive::keeps`).
     /// The hub knows what the machine can't: a pinned thread, an orchestrator and a working one stay.
-    pub(crate) async fn auto_archive(&self, account: &Account, machine: &str, tab: &str) -> Result<SessionMarks, String> {
+    pub(crate) async fn auto_archive(&self, account: &Account, machine: &str, tab: &str) -> Result<Option<SessionMarks>, String> {
         let (view, session) = Self::open_tab(account, machine, tab)?;
         let marks = self.db.session_marks_of(account.id, &session).await?;
         if let Some(keeps) = pinned_core::auto_archive::hub_keeps(&view, &marks) {
             return Err(format!("{tab} stays open: {keeps}"));
         }
-        self.archive_session(account, machine, tab).await?.ok_or_else(|| format!("tab {tab} has no conversation yet"))
+        self.archive_session(account, machine, tab).await
     }
 
     /// Reopens an archived conversation in a new tab with its name and pin back. The user's Unarchive
@@ -2685,8 +2682,6 @@ pub(crate) fn task_key(id: &str) -> Result<Uuid, String> {
     Uuid::parse_str(id.trim()).map_err(|_| format!("this account has no task {id}"))
 }
 
-/// Archives `tab` on `machine` when it has a conversation, or simply closes it when it has none.
-/// Refuses while a turn runs. When closing a tab with a conversation fails, its marks are restored.
 async fn archive_session_with<Read, ReadFut, Write, WriteFut, Close, CloseFut>(
     account: &Account,
     machine: &str,
@@ -2708,6 +2703,10 @@ where
         return Err("the thread is working; stop its turn first".into());
     }
     let Some(session) = view.session.clone() else {
+        // A starting tab has no session id until its first hook; closing it cannot be undone.
+        if view.alive || view.interrupted {
+            return Err("the thread is still active; stop its turn first".into());
+        }
         close_tab(Call::CloseTab { tab: tab.into() }).await.map_err(|e| format!("the thread's tab did not close: {}", String::from(e)))?;
         return Ok(None);
     };
@@ -3599,6 +3598,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn archiving_a_live_or_interrupted_tab_without_a_conversation_is_refused_without_closing() {
+        for (id, alive, interrupted) in [("tab-starting", true, false), ("tab-interrupted", false, true)] {
+            let mut tab = tab_view(id, None, None, Some(pinned_core::agent::Role::Worker), false, None);
+            tab.alive = alive;
+            tab.interrupted = interrupted;
+            let (account, mut queue) = online_account_with_tabs("m1", vec![tab]);
+            let close_calls = Arc::new(Mutex::new(Vec::<Call>::new()));
+            let calls = close_calls.clone();
+            let result = archive_session_with(
+                &account,
+                "m1",
+                id,
+                |_| async { panic!("must not read marks for a tab with no conversation") },
+                |_| async { panic!("must not write marks for a tab with no conversation") },
+                move |call| {
+                    let calls = calls.clone();
+                    async move {
+                        calls.lock().unwrap().push(call);
+                        Ok(Value::Null)
+                    }
+                },
+            )
+            .await;
+
+            assert_eq!(result, Err("the thread is still active; stop its turn first".into()), "{id} (alive={alive}, interrupted={interrupted})");
+            let remaining: Vec<String> = account.tabs_of("m1").unwrap().into_iter().map(|t| t.id).collect();
+            assert_eq!(remaining, vec![id]);
+            assert!(close_calls.lock().unwrap().is_empty(), "no close_tab called for {id}");
+            assert!(queue.try_recv().is_err(), "no close_tab sent for {id}");
+        }
+    }
+
+    #[tokio::test]
     async fn archiving_a_tab_with_a_conversation_keeps_writing_archive_marks_and_rolls_back_on_close_error() {
         let done = tab_view("tab-1", Some(AgentStatus::Done), Some("conv-1"), Some(pinned_core::agent::Role::Worker), false, None);
         let (account, mut queue) = online_account_with_tabs("m1", vec![done.clone()]);
@@ -3622,6 +3654,7 @@ mod tests {
         .expect("archive row returned");
 
         assert_eq!(row.session, "conv-1");
+        assert_eq!((row.title.as_deref(), row.pin), (None, None));
         let archived = row.archived.expect("archived entry");
         assert_eq!((archived.machine.as_str(), archived.cwd.as_str(), archived.name.as_str(), archived.project.as_str(), archived.title.as_deref(), archived.pinned), ("m1", "/work/pinned", "Fix login", "pinned", Some("Fix login"), true));
         assert!(account.tabs_of("m1").unwrap().is_empty());

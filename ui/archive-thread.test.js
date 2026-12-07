@@ -10,6 +10,7 @@ function harness({ live = false, confirmArchive = false, confirmResult = true, t
   const archived = [];
   const closed = [];
   const confirms = [];
+  const notices = [];
   let savedArchive = 0;
   const context = {
     archived,
@@ -30,6 +31,7 @@ function harness({ live = false, confirmArchive = false, confirmResult = true, t
     nowS: () => 1700000100,
     unixOf: (iso) => (iso ? Date.parse(iso) / 1000 : 0),
     saveArchived: () => savedArchive++,
+    tell: (html) => notices.push(html),
     closeTab: (tab) => closed.push(tab.view.id),
   };
   vm.createContext(context);
@@ -43,9 +45,16 @@ function harness({ live = false, confirmArchive = false, confirmResult = true, t
     archived,
     closed,
     confirms,
+    notices,
     savedArchive: () => savedArchive,
   };
 }
+
+test("closedEntry normalizes a missing session to null", () => {
+  const tab = { key: "m1:tab-empty", machine: "m1", view: { id: "tab-empty", cwd: "/work/pinned" } };
+  const h = harness({ threads: new Map([["m1:tab-empty", { items: [] }]]) });
+  assert.strictEqual(h.closedEntry(tab).session, null);
+});
 
 test("archiving a failed worker tab with no conversation closes it without adding an archive entry", async () => {
   const worker = { key: "m1:tab-w1", machine: "m1", view: { id: "tab-w1", cwd: "/work/pinned", session: null, title: "Cursor worker", status: "failed" } };
@@ -55,6 +64,7 @@ test("archiving a failed worker tab with no conversation closes it without addin
   assert.equal(worker.forget, true);
   assert.deepEqual(h.archived, []);
   assert.equal(h.savedArchive(), 0);
+  assert.deepEqual(h.notices, ["Closed: nothing to archive"]);
 });
 
 test("archiving a tab with a conversation records it in Archive and closes it", async () => {
@@ -64,6 +74,7 @@ test("archiving a tab with a conversation records it in Archive and closes it", 
   await h.archiveThread(tab);
   assert.deepEqual(h.closed, ["tab-2"]);
   assert.equal(h.savedArchive(), 1);
+  assert.deepEqual(h.notices, []);
   assert.deepEqual(JSON.parse(JSON.stringify(h.archived)), [
     {
       machine: "m1",
@@ -85,6 +96,7 @@ test("archiving an unopened tab whose session is only on tab.view still archives
   await h.archiveThread(tab);
   assert.deepEqual(h.closed, ["tab-3"]);
   assert.equal(h.savedArchive(), 1);
+  assert.deepEqual(h.notices, []);
   assert.equal(h.archived.length, 1);
   assert.equal(h.archived[0].session, "conv-3");
 });
@@ -95,6 +107,7 @@ test("archiving a tab while its turn runs does nothing even without a conversati
   await h.archiveThread(liveWorker);
   assert.deepEqual(h.closed, []);
   assert.deepEqual(h.archived, []);
+  assert.deepEqual(h.notices, []);
   assert.equal(h.savedArchive(), 0);
 });
 
@@ -103,6 +116,7 @@ test("confirmArchive asks to close when there is no conversation and respects ca
   const cancelled = harness({ confirmArchive: true, confirmResult: false });
   await cancelled.archiveThread(worker);
   assert.deepEqual(cancelled.closed, []);
+  assert.deepEqual(cancelled.notices, []);
   assert.deepEqual(cancelled.confirms, [
     { title: 'Close thread "Failed run"?', detail: "This thread has no conversation to keep in Archive.", button: "Close" },
   ]);
@@ -112,4 +126,5 @@ test("confirmArchive asks to close when there is no conversation and respects ca
   assert.deepEqual(confirmed.closed, ["tab-w2"]);
   assert.deepEqual(confirmed.archived, []);
   assert.equal(confirmed.savedArchive(), 0);
+  assert.deepEqual(confirmed.notices, ["Closed: nothing to archive"]);
 });
