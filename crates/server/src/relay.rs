@@ -57,6 +57,15 @@ async fn relay(hub: &Arc<Hub>, account: &Arc<Account>, from: Source<'_>, request
             let _held = hub.hold_captain(account, &machine, &path).await;
             call(hub, account, &machine, Call::Enqueue { path, text, request_id, sender, busy }).await
         }
+        RelayTo::CaptainQueue { machine, path } => {
+            only_host(hub, account, &from, "read a Capitão's queue").await?;
+            call(hub, account, &machine, Call::CaptainQueue { path }).await
+        }
+        RelayTo::Unqueue { machine, path, sender } => {
+            only_host(hub, account, &from, "take a message back from a Capitão's queue").await?;
+            let _held = hub.hold_captain(account, &machine, &path).await;
+            call(hub, account, &machine, Call::Unqueue { path, request_id, sender }).await
+        }
         RelayTo::Orchestrator { mut report } => {
             let from = match from {
                 Source::Machine(from) => from.to_owned(),

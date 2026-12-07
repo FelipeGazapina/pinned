@@ -1023,6 +1023,50 @@
                 ]
               },
               {
+                "description": "`{ project, queue }`: what waits to be typed into the Capitão of the project at `path`, in\nthe order it will be typed. Each item has its `position`, `request_id`, `sender`, `at` (Unix\nseconds) and `first_line`; a notice pinned queued has no `request_id` or `at`.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "captain_queue"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "path"
+                ]
+              },
+              {
+                "description": "`global_orchestrator::Handoff`, `cancelado`. Takes the message `request_id` that `sender`\nhanded to the Capitão of the project at `path` back from its queue before it is typed. A\nmessage already typed, or one another sender queued, is refused. A repeat answers the same.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "unqueue"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "request_id": {
+                    "type": "string"
+                  },
+                  "sender": {
+                    "description": "The orchestrator's name; blank takes this machine's.",
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "path",
+                  "request_id",
+                  "sender"
+                ]
+              },
+              {
                 "description": "`global_orchestrator::Handoff`. Hands a Capitão's report to this machine's global\norchestrator, opening it when missing, as `CaptainReport::line`. It never refuses as busy. A\nrepeat of `request_id` answers the first outcome and types nothing.",
                 "type": "object",
                 "properties": {
@@ -7754,7 +7798,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. Refused while\nits turn runs.",
+                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. `null` once the\ntab closed when it never held a conversation, which leaves nothing to archive. Refused while\nits turn runs or its session starts.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -7775,7 +7819,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open.",
+                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open. Refused for a tab with no\nsession.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -11610,6 +11654,53 @@
                   "id",
                   "tier",
                   "decision"
+                ]
+              },
+              {
+                "description": "What waits in the queue of the Capitão of the project at `path` on `machine`, as\n`Call::CaptainQueue` answers it. Taken only from the global orchestrator's host.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "captain_queue"
+                  },
+                  "machine": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine",
+                  "path"
+                ]
+              },
+              {
+                "description": "Takes the relay's `request_id`, sent by `sender`, back from the queue of the Capitão of the\nproject at `path` on `machine`, as `Call::Unqueue` does. Taken only from the global\norchestrator's host.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "unqueue"
+                  },
+                  "machine": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "sender": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine",
+                  "path",
+                  "sender"
                 ]
               }
             ]
@@ -17053,6 +17144,49 @@
                   "cmd",
                   "path",
                   "text",
+                  "request_id"
+                ]
+              },
+              {
+                "description": "`{ project, queue }`: what waits to be typed into the Capitão of the project at `path`, in\nthe order it will be typed. Each item has its `position`, `request_id`, `sender`, `at` (Unix\nseconds) and `first_line`; a notice pinned queued has no `request_id` or `at`.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "captain_queue"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "path"
+                ]
+              },
+              {
+                "description": "`global_orchestrator::Handoff`, `cancelado`. Takes the message `request_id` that `sender`\nhanded to the Capitão of the project at `path` back from its queue before it is typed. A\nmessage already typed, or one another sender queued, is refused. A repeat answers the same.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "unqueue"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "request_id": {
+                    "type": "string"
+                  },
+                  "sender": {
+                    "description": "The orchestrator's name; blank takes this machine's.",
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "path",
                   "request_id"
                 ]
               },
@@ -23693,7 +23827,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. Refused while\nits turn runs.",
+                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. `null` once the\ntab closed when it never held a conversation, which leaves nothing to archive. Refused while\nits turn runs or its session starts.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -23714,7 +23848,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open.",
+                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open. Refused for a tab with no\nsession.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -27423,6 +27557,52 @@
                   "id",
                   "tier",
                   "decision"
+                ]
+              },
+              {
+                "description": "What waits in the queue of the Capitão of the project at `path` on `machine`, as\n`Call::CaptainQueue` answers it. Taken only from the global orchestrator's host.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "captain_queue"
+                  },
+                  "machine": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine",
+                  "path"
+                ]
+              },
+              {
+                "description": "Takes the relay's `request_id`, sent by `sender`, back from the queue of the Capitão of the\nproject at `path` on `machine`, as `Call::Unqueue` does. Taken only from the global\norchestrator's host.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "unqueue"
+                  },
+                  "machine": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "sender": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine",
+                  "path"
                 ]
               }
             ]
@@ -32278,6 +32458,13 @@
                   "null"
                 ]
               },
+              "conversation": {
+                "description": "The conversation the tab goes on with: `session`, else the one that ended or that a fresh\nstart left here, else the headless child's it resumes once opened. Null when the tab never\nheld one. An older node never sends it, which leaves it unknown.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
                 "type": "boolean"
@@ -32437,6 +32624,10 @@
                 "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
                 "type": "boolean",
                 "default": false
+              },
+              "starting": {
+                "description": "A start took the tab and no process runs its session yet.",
+                "type": "boolean"
               },
               "asleep": {
                 "description": "The conversation sleeps with no process: a message wakes it.",
@@ -35312,7 +35503,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. Refused while\nits turn runs.",
+                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. `null` once the\ntab closed when it never held a conversation, which leaves nothing to archive. Refused while\nits turn runs or its session starts.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -35333,7 +35524,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open.",
+                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open. Refused for a tab with no\nsession.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -39142,6 +39333,53 @@
                   "id",
                   "tier",
                   "decision"
+                ]
+              },
+              {
+                "description": "What waits in the queue of the Capitão of the project at `path` on `machine`, as\n`Call::CaptainQueue` answers it. Taken only from the global orchestrator's host.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "captain_queue"
+                  },
+                  "machine": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine",
+                  "path"
+                ]
+              },
+              {
+                "description": "Takes the relay's `request_id`, sent by `sender`, back from the queue of the Capitão of the\nproject at `path` on `machine`, as `Call::Unqueue` does. Taken only from the global\norchestrator's host.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "unqueue"
+                  },
+                  "machine": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "sender": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine",
+                  "path",
+                  "sender"
                 ]
               }
             ]
@@ -45078,6 +45316,13 @@
                   "null"
                 ]
               },
+              "conversation": {
+                "description": "The conversation the tab goes on with: `session`, else the one that ended or that a fresh\nstart left here, else the headless child's it resumes once opened. Null when the tab never\nheld one. An older node never sends it, which leaves it unknown.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
                 "type": "boolean"
@@ -45237,6 +45482,10 @@
                 "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
                 "type": "boolean",
                 "default": false
+              },
+              "starting": {
+                "description": "A start took the tab and no process runs its session yet.",
+                "type": "boolean"
               },
               "asleep": {
                 "description": "The conversation sleeps with no process: a message wakes it.",
@@ -48067,7 +48316,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. Refused while\nits turn runs.",
+                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. `null` once the\ntab closed when it never held a conversation, which leaves nothing to archive. Refused while\nits turn runs or its session starts.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -48088,7 +48337,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open.",
+                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open. Refused for a tab with no\nsession.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -51771,6 +52020,52 @@
                   "id",
                   "tier",
                   "decision"
+                ]
+              },
+              {
+                "description": "What waits in the queue of the Capitão of the project at `path` on `machine`, as\n`Call::CaptainQueue` answers it. Taken only from the global orchestrator's host.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "captain_queue"
+                  },
+                  "machine": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine",
+                  "path"
+                ]
+              },
+              {
+                "description": "Takes the relay's `request_id`, sent by `sender`, back from the queue of the Capitão of the\nproject at `path` on `machine`, as `Call::Unqueue` does. Taken only from the global\norchestrator's host.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "unqueue"
+                  },
+                  "machine": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "sender": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine",
+                  "path"
                 ]
               }
             ]
@@ -64429,6 +64724,23 @@
               "outcome",
               "tab"
             ]
+          },
+          {
+            "description": "Taken back by `unqueue` before it was typed. Nothing was or will be typed.",
+            "type": "object",
+            "properties": {
+              "outcome": {
+                "type": "string",
+                "const": "cancelado"
+              },
+              "tab": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome",
+              "tab"
+            ]
           }
         ]
       },
@@ -64501,6 +64813,23 @@
               "outcome": {
                 "type": "string",
                 "const": "ocupado"
+              },
+              "tab": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome",
+              "tab"
+            ]
+          },
+          {
+            "description": "Taken back by `unqueue` before it was typed. Nothing was or will be typed.",
+            "type": "object",
+            "properties": {
+              "outcome": {
+                "type": "string",
+                "const": "cancelado"
               },
               "tab": {
                 "type": "string"
@@ -76918,6 +77247,13 @@
               "null"
             ]
           },
+          "conversation": {
+            "description": "The conversation the tab goes on with: `session`, else the one that ended or that a fresh\nstart left here, else the headless child's it resumes once opened. Null when the tab never\nheld one. An older node never sends it, which leaves it unknown.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "interrupted": {
             "description": "A turn was running when pinned quit, so the tab has work left to continue.",
             "type": "boolean"
@@ -77077,6 +77413,10 @@
             "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
             "type": "boolean",
             "default": false
+          },
+          "starting": {
+            "description": "A start took the tab and no process runs its session yet.",
+            "type": "boolean"
           },
           "asleep": {
             "description": "The conversation sleeps with no process: a message wakes it.",
@@ -77584,6 +77924,13 @@
               "null"
             ]
           },
+          "conversation": {
+            "description": "The conversation the tab goes on with: `session`, else the one that ended or that a fresh\nstart left here, else the headless child's it resumes once opened. Null when the tab never\nheld one. An older node never sends it, which leaves it unknown.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "interrupted": {
             "description": "A turn was running when pinned quit, so the tab has work left to continue.",
             "type": "boolean"
@@ -77743,6 +78090,10 @@
             "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
             "type": "boolean",
             "default": false
+          },
+          "starting": {
+            "description": "A start took the tab and no process runs its session yet.",
+            "type": "boolean"
           },
           "asleep": {
             "description": "The conversation sleeps with no process: a message wakes it.",
@@ -82588,6 +82939,13 @@
                   "null"
                 ]
               },
+              "conversation": {
+                "description": "The conversation the tab goes on with: `session`, else the one that ended or that a fresh\nstart left here, else the headless child's it resumes once opened. Null when the tab never\nheld one. An older node never sends it, which leaves it unknown.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
                 "type": "boolean"
@@ -82747,6 +83105,10 @@
                 "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
                 "type": "boolean",
                 "default": false
+              },
+              "starting": {
+                "description": "A start took the tab and no process runs its session yet.",
+                "type": "boolean"
               },
               "asleep": {
                 "description": "The conversation sleeps with no process: a message wakes it.",
@@ -88361,6 +88723,13 @@
                   "null"
                 ]
               },
+              "conversation": {
+                "description": "The conversation the tab goes on with: `session`, else the one that ended or that a fresh\nstart left here, else the headless child's it resumes once opened. Null when the tab never\nheld one. An older node never sends it, which leaves it unknown.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
                 "type": "boolean"
@@ -88520,6 +88889,10 @@
                 "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
                 "type": "boolean",
                 "default": false
+              },
+              "starting": {
+                "description": "A start took the tab and no process runs its session yet.",
+                "type": "boolean"
               },
               "asleep": {
                 "description": "The conversation sleeps with no process: a message wakes it.",
@@ -94689,6 +95062,50 @@
                 ]
               },
               {
+                "description": "`{ project, queue }`: what waits to be typed into the Capitão of the project at `path`, in\nthe order it will be typed. Each item has its `position`, `request_id`, `sender`, `at` (Unix\nseconds) and `first_line`; a notice pinned queued has no `request_id` or `at`.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "captain_queue"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "path"
+                ]
+              },
+              {
+                "description": "`global_orchestrator::Handoff`, `cancelado`. Takes the message `request_id` that `sender`\nhanded to the Capitão of the project at `path` back from its queue before it is typed. A\nmessage already typed, or one another sender queued, is refused. A repeat answers the same.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "unqueue"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "request_id": {
+                    "type": "string"
+                  },
+                  "sender": {
+                    "description": "The orchestrator's name; blank takes this machine's.",
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "path",
+                  "request_id",
+                  "sender"
+                ]
+              },
+              {
                 "description": "`global_orchestrator::Handoff`. Hands a Capitão's report to this machine's global\norchestrator, opening it when missing, as `CaptainReport::line`. It never refuses as busy. A\nrepeat of `request_id` answers the first outcome and types nothing.",
                 "type": "object",
                 "properties": {
@@ -100736,6 +101153,49 @@
                   "cmd",
                   "path",
                   "text",
+                  "request_id"
+                ]
+              },
+              {
+                "description": "`{ project, queue }`: what waits to be typed into the Capitão of the project at `path`, in\nthe order it will be typed. Each item has its `position`, `request_id`, `sender`, `at` (Unix\nseconds) and `first_line`; a notice pinned queued has no `request_id` or `at`.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "captain_queue"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "path"
+                ]
+              },
+              {
+                "description": "`global_orchestrator::Handoff`, `cancelado`. Takes the message `request_id` that `sender`\nhanded to the Capitão of the project at `path` back from its queue before it is typed. A\nmessage already typed, or one another sender queued, is refused. A repeat answers the same.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "unqueue"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "request_id": {
+                    "type": "string"
+                  },
+                  "sender": {
+                    "description": "The orchestrator's name; blank takes this machine's.",
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "path",
                   "request_id"
                 ]
               },
