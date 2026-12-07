@@ -1244,6 +1244,28 @@ impl Delegates {
         self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: None, request: Some(request) });
     }
 
+    /// What waits to be typed into `tab`, oldest first: each message's request id and its text.
+    /// What a claim took is being typed already.
+    pub fn waiting_for(&self, tab: &str) -> Vec<(Option<String>, String)> {
+        let tasks = self.tasks.lock().unwrap();
+        let reports = self.reports.lock().unwrap();
+        reports.iter().filter(|report| report.tab == tab && !report.claimed && !stale(report, &tasks)).map(|report| (report.request.clone(), report.text.clone())).collect()
+    }
+
+    /// Takes back the request `request` that waits for `tab` and no claim took. Whether it was there.
+    pub fn unqueue_request(&self, tab: &str, request: &str) -> bool {
+        let removed = {
+            let mut reports = self.reports.lock().unwrap();
+            let before = reports.len();
+            reports.retain(|report| report.claimed || report.tab != tab || report.request.as_deref() != Some(request));
+            before != reports.len()
+        };
+        if removed {
+            self.persist();
+        }
+        removed
+    }
+
     /// Whether the notice `key` was already taken, queued or typed.
     pub fn took_notice(&self, key: &str) -> bool {
         self.notices.lock().unwrap().iter().any(|taken| taken == key)
