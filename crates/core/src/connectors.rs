@@ -9866,7 +9866,7 @@ impl Connectors {
             Some((channel, thread)) => self.file_issue(connector, channel, thread, team, label, priority, &title, &description, assignee).await?,
             None => self.file_observed_in(connector, &subject_key(&run.subject), team, label, priority, &title, &description, assignee).await?,
         };
-        run.context["issue"] = serde_json::json!({ "id": filed.id, "identifier": filed.identifier, "url": filed.url, "title": title.trim() });
+        run.context["issue"] = serde_json::json!({ "id": filed.id, "identifier": filed.identifier, "url": filed.url });
         self.persist_run(run)?;
         Ok(Supplied::Done)
     }
