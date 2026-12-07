@@ -15615,6 +15615,142 @@ while True:
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
+    fn unqueue(m: &Machine, path: &str, request_id: &str) -> Result<Value, String> {
+        m.call(Call::Unqueue { path: path.into(), request_id: request_id.into(), sender: String::new() })
+    }
+
+    /// A Capitão that took "Ship the form." from the orchestrator and works on it, with "Then the
+    /// footer." (r-2) and "And the docs." (r-3) waiting in its queue.
+    #[cfg(unix)]
+    fn busy_captain_with_two_waiting(name: &str) -> (Arc<Machine>, PathBuf, String, TabId, PathBuf) {
+        let dir = temp(name);
+        let project = dir.join("site");
+        std::fs::create_dir_all(&project).unwrap();
+        let file = dir.join("typed.bin");
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let path = project.display().to_string();
+        let tab = idle_captain(&m, &path, &file);
+        assert_eq!(enqueue(&m, &path, "Ship the form.", "r-1"), Ok(json!({ "outcome": "entregue", "tab": tab })));
+        assert_eq!(typed(&file, SHIP_THE_FORM), SHIP_THE_FORM);
+        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })));
+        assert_eq!(enqueue(&m, &path, "And the docs.\nAll of them.", "r-3"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 2 })));
+        (m, dir, path, tab, file)
+    }
+
+    #[cfg(unix)]
+    const SHIP_THE_FORM: &[u8] = b"\x1b[200~[Orchestrator] Ship the form.\x1b[201~\r";
+
+    #[test]
+    #[cfg(unix)]
+    fn unqueue_takes_back_a_waiting_message_so_the_next_moves_up_and_alone_is_typed() {
+        let (m, dir, path, tab, file) = busy_captain_with_two_waiting("unqueue-first");
+
+        assert_eq!(unqueue(&m, &path, "r-2"), Ok(json!({ "outcome": "cancelado", "tab": tab })));
+        let at = m.sent.lock().unwrap().find("r-3").unwrap().at;
+        assert_eq!(
+            m.call(Call::CaptainQueue { path: path.clone() }),
+            Ok(json!({ "project": path, "queue": [{ "position": 1, "request_id": "r-3", "sender": "Orchestrator", "at": at, "first_line": "[Orchestrator] And the docs." }] }))
+        );
+        assert_eq!(m.view(&tab).unwrap().queued, 1);
+
+        m.record_event(AgentEvent { reply: Some("Shipped.".into()), ..hook(&tab, AgentStatus::Done) });
+        let typed_now = [SHIP_THE_FORM, b"\x1b[200~[Orchestrator] And the docs.\nAll of them.\x1b[201~\r"].concat();
+        assert_eq!(typed(&file, &typed_now), typed_now);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(std::fs::read(&file).unwrap(), typed_now, "the taken-back message was typed");
+        assert_eq!(m.call(Call::CaptainQueue { path: path.clone() }), Ok(json!({ "project": path, "queue": [] })));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unqueue_refuses_a_message_already_delivered() {
+        let (m, dir, path, tab, file) = busy_captain_with_two_waiting("unqueue-delivered");
+
+        assert_eq!(unqueue(&m, &path, "r-1"), Err("r-1 was already delivered; send a correction".into()));
+        m.record_event(AgentEvent { reply: Some("Shipped.".into()), ..hook(&tab, AgentStatus::Done) });
+        let all = [SHIP_THE_FORM, b"\x1b[200~[Orchestrator] Then the footer.\n[Orchestrator] And the docs.\nAll of them.\x1b[201~\r"].concat();
+        assert_eq!(typed(&file, &all), all);
+        assert_eq!(unqueue(&m, &path, "r-2"), Err("r-2 was already delivered; send a correction".into()), "a drained message is typed");
+        assert_eq!(m.sent.lock().unwrap().find("r-2").map(|s| s.progress), Some(Progress::InFlight));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_cancelled_request_id_answers_cancelado_again_and_types_nothing() {
+        let (m, dir, path, tab, file) = busy_captain_with_two_waiting("unqueue-repeat");
+
+        let cancelled = Ok(json!({ "outcome": "cancelado", "tab": tab }));
+        assert_eq!(unqueue(&m, &path, "r-2"), cancelled);
+        assert_eq!(unqueue(&m, &path, "r-2"), cancelled, "a repeated unqueue");
+        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), cancelled, "the same request_id sent again");
+        assert_eq!(unqueue(&m, &path, "r-3"), Ok(json!({ "outcome": "cancelado", "tab": tab })));
+        assert_eq!(m.call(Call::CaptainQueue { path: path.clone() }), Ok(json!({ "project": path, "queue": [] })));
+
+        m.record_event(AgentEvent { reply: Some("Shipped.".into()), ..hook(&tab, AgentStatus::Done) });
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(std::fs::read(&file).unwrap(), SHIP_THE_FORM, "a cancelled message was typed");
+        assert_eq!(m.sent.lock().unwrap().find("r-2").map(|s| s.progress), Some(Progress::Cancelled));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_escalation_notice_or_another_senders_message_never_leaves_the_queue() {
+        let (m, dir, path, tab, _file) = busy_captain_with_two_waiting("unqueue-notice");
+        assert_eq!(m.deliver_escalation_notice(&tab, "[pinned] Escalation esc-1: may the worker run Bash?", "remote-cap:esc-1"), Ok(Handoff::Queued { tab: tab.clone(), position: 3 }));
+        let other = Call::Enqueue { path: path.clone(), text: "Rebase first.".into(), request_id: "r-api".into(), sender: "Capitão api".into(), busy: None };
+        assert_eq!(m.call(other), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 3 })));
+
+        let not_yours = |id: &str| Err(format!("{id} is no message of yours waiting for the Capitão of {path}: only your own messages leave the queue"));
+        assert_eq!(unqueue(&m, &path, "remote-cap:esc-1"), not_yours("remote-cap:esc-1"));
+        assert_eq!(unqueue(&m, &path, "r-api"), not_yours("r-api"));
+        assert_eq!(unqueue(&m, &path, "r-2"), Ok(json!({ "outcome": "cancelado", "tab": tab })));
+        let queue = m.call(Call::CaptainQueue { path: path.clone() }).unwrap();
+        let rows: Vec<Value> = queue["queue"].as_array().unwrap().iter().map(|q| json!([q["position"], q["request_id"], q["sender"], q["first_line"]])).collect();
+        assert_eq!(
+            rows,
+            [
+                json!([1, "r-3", "Orchestrator", "[Orchestrator] And the docs."]),
+                json!([2, null, "pinned", "[pinned] Escalation esc-1: may the worker run Bash?"]),
+                json!([3, "r-api", "Capitão api", "[Capitão api] Rebase first."]),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn captain_queue_and_unqueue_reach_a_capitao_on_another_machine_through_the_hub() {
+        let dir = temp("global-unqueue");
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let relayed: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let seen = relayed.clone();
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::Overview => Err("not this test's".into()),
+            HubCall::Relay { request_id, to } => {
+                let to = serde_json::to_value(&to).unwrap();
+                seen.lock().unwrap().push(json!([request_id, to]));
+                match to["kind"].as_str() {
+                    Some("captain_queue") => Ok(json!({ "project": "/w/site", "queue": [] })),
+                    _ => Ok(json!({ "outcome": "cancelado", "tab": "tab-b-1" })),
+                }
+            }
+            _ => Err("not this test's".into()),
+        }));
+        assert_eq!(m.captain_queue_of("m-book:/w/site", None), Ok(json!({ "project": "/w/site", "queue": [] })));
+        assert_eq!(m.unqueue("/w/site", Some("m-book"), "r-2"), Ok(Handoff::Cancelled { tab: "tab-b-1".into() }));
+        assert_eq!(
+            *relayed.lock().unwrap(),
+            [
+                json!(["", { "kind": "captain_queue", "machine": "m-book", "path": "/w/site" }]),
+                json!(["r-2", { "kind": "unqueue", "machine": "m-book", "path": "/w/site", "sender": "Orchestrator" }]),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A local command the user types, such as `/effort`, starts no turn and fires no hook. Once
     /// `IDLE_NOTICE_GRACE` has passed its submit no longer holds the Capitão's queue.
     #[test]
