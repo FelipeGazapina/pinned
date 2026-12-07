@@ -2702,9 +2702,15 @@ where
     if view.status == Some(AgentStatus::Working) {
         return Err("the thread is working; stop its turn first".into());
     }
-    let Some(session) = view.session.clone() else {
-        // A starting tab has no session id until its first hook; closing it cannot be undone.
-        if view.alive || view.interrupted {
+    // An older node does not say which conversation an ended session leaves, so a tab of its
+    // without a session stays open.
+    let conversation = match &view.conversation {
+        Some(conversation) => conversation.clone(),
+        None => Some(view.session.clone().ok_or_else(|| format!("tab {tab} has no conversation yet"))?),
+    };
+    let Some(session) = conversation else {
+        // A starting tab has no conversation until its first hook; closing it cannot be undone.
+        if view.alive || view.starting || view.interrupted {
             return Err("the thread is still active; stop its turn first".into());
         }
         close_tab(Call::CloseTab { tab: tab.into() }).await.map_err(|e| format!("the thread's tab did not close: {}", String::from(e)))?;
@@ -3505,6 +3511,7 @@ mod tests {
             "message": message,
             "opened": 1,
             "session": session,
+            "conversation": session,
             "role": role,
             "headless": headless,
         }))
@@ -3578,6 +3585,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn archiving_a_tab_without_a_conversation_keeps_it_when_its_close_fails() {
+        let failed = tab_view("tab-worker-1", Some(AgentStatus::Failed), None, Some(pinned_core::agent::Role::Worker), true, None);
+        let (account, mut queue) = online_account_with_tabs("m1", vec![failed]);
+        let acc = account.clone();
+        let result = archive_session_with(
+            &account,
+            "m1",
+            "tab-worker-1",
+            |_| async { panic!("must not read marks for a tab with no conversation") },
+            |_| async { panic!("must not write marks for a tab with no conversation") },
+            |call| async move { close_through_account(&acc, "m1", &mut queue, call, Some("boom")).await },
+        )
+        .await;
+
+        assert_eq!(result, Err("the thread's tab did not close: boom".into()));
+        let remaining: Vec<String> = account.tabs_of("m1").unwrap().into_iter().map(|t| t.id).collect();
+        assert_eq!(remaining, vec!["tab-worker-1"]);
+    }
+
+    #[tokio::test]
+    async fn archiving_a_tab_whose_session_ended_archives_the_conversation_it_goes_on_with() {
+        let mut ended = tab_view("tab-1", Some(AgentStatus::Done), None, Some(pinned_core::agent::Role::Worker), false, None);
+        ended.conversation = Some(Some("conv-ended".into()));
+        let (account, mut queue) = online_account_with_tabs("m1", vec![ended]);
+        let saved = Arc::new(Mutex::new(BTreeMap::from([("conv-ended".to_owned(), SessionMarks { session: "conv-ended".into(), pin: Some(1), ..SessionMarks::default() })])));
+        let (s_read, s_write) = (saved.clone(), saved.clone());
+        let acc = account.clone();
+        let row = archive_session_with(
+            &account,
+            "m1",
+            "tab-1",
+            move |session| async move { Ok(s_read.lock().unwrap().get(&session).cloned().unwrap_or_else(|| SessionMarks::new(&session))) },
+            move |changes| {
+                let s_write = s_write.clone();
+                async move { Ok(marks::apply(&mut s_write.lock().unwrap(), changes)) }
+            },
+            |call| async move { close_through_account(&acc, "m1", &mut queue, call, None).await },
+        )
+        .await
+        .unwrap()
+        .expect("archive row returned");
+
+        assert_eq!(row.session, "conv-ended");
+        let archived = row.archived.expect("archived entry");
+        assert_eq!((archived.machine.as_str(), archived.name.as_str(), archived.title, archived.pinned), ("m1", "Cursor worker", None, true));
+        assert!(account.tabs_of("m1").unwrap().is_empty());
+        assert!(saved.lock().unwrap()["conv-ended"].archived.is_some(), "Settings › Archive keeps it to bring back");
+    }
+
+    #[tokio::test]
+    async fn archiving_an_older_nodes_tab_without_a_session_is_refused_without_closing() {
+        let mut old = tab_view("tab-old", Some(AgentStatus::Done), None, Some(pinned_core::agent::Role::Worker), false, None);
+        old.conversation = None;
+        let (account, mut queue) = online_account_with_tabs("m1", vec![old]);
+        let result = archive_session_with(
+            &account,
+            "m1",
+            "tab-old",
+            |_| async { panic!("must not read marks") },
+            |_| async { panic!("must not write marks") },
+            |_| async { panic!("must not close a tab an older node may hold a conversation in") },
+        )
+        .await;
+
+        assert_eq!(result, Err("tab tab-old has no conversation yet".into()));
+        assert_eq!(account.tabs_of("m1").unwrap().len(), 1);
+        assert!(queue.try_recv().is_err(), "no close_tab sent");
+    }
+
+    #[tokio::test]
     async fn archiving_a_tab_without_a_conversation_still_refuses_while_a_turn_runs() {
         let working = tab_view("tab-worker-live", Some(AgentStatus::Working), None, Some(pinned_core::agent::Role::Worker), true, None);
         let (account, mut queue) = online_account_with_tabs("m1", vec![working]);
@@ -3598,11 +3675,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn archiving_a_live_or_interrupted_tab_without_a_conversation_is_refused_without_closing() {
-        for (id, alive, interrupted) in [("tab-starting", true, false), ("tab-interrupted", false, true)] {
+    async fn archiving_a_live_starting_or_interrupted_tab_without_a_conversation_is_refused_without_closing() {
+        for (id, alive, starting, interrupted) in [("tab-alive", true, false, false), ("tab-starting", false, true, false), ("tab-interrupted", false, false, true)] {
             let mut tab = tab_view(id, None, None, Some(pinned_core::agent::Role::Worker), false, None);
-            tab.alive = alive;
-            tab.interrupted = interrupted;
+            (tab.alive, tab.starting, tab.interrupted) = (alive, starting, interrupted);
             let (account, mut queue) = online_account_with_tabs("m1", vec![tab]);
             let close_calls = Arc::new(Mutex::new(Vec::<Call>::new()));
             let calls = close_calls.clone();
@@ -3622,7 +3698,7 @@ mod tests {
             )
             .await;
 
-            assert_eq!(result, Err("the thread is still active; stop its turn first".into()), "{id} (alive={alive}, interrupted={interrupted})");
+            assert_eq!(result, Err("the thread is still active; stop its turn first".into()), "{id} (alive={alive}, starting={starting}, interrupted={interrupted})");
             let remaining: Vec<String> = account.tabs_of("m1").unwrap().into_iter().map(|t| t.id).collect();
             assert_eq!(remaining, vec![id]);
             assert!(close_calls.lock().unwrap().is_empty(), "no close_tab called for {id}");

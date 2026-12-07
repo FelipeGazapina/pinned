@@ -57,14 +57,14 @@ test("closedEntry normalizes a missing session to null", () => {
 });
 
 test("archiving a failed worker tab with no conversation closes it without adding an archive entry", async () => {
-  const worker = { key: "m1:tab-w1", machine: "m1", view: { id: "tab-w1", cwd: "/work/pinned", session: null, title: "Cursor worker", status: "failed" } };
+  const worker = { key: "m1:tab-w1", machine: "m1", view: { id: "tab-w1", cwd: "/work/pinned", session: null, conversation: null, title: "Cursor worker", status: "failed" } };
   const h = harness();
   await h.archiveThread(worker);
   assert.deepEqual(h.closed, ["tab-w1"]);
   assert.equal(worker.forget, true);
   assert.deepEqual(h.archived, []);
   assert.equal(h.savedArchive(), 0);
-  assert.deepEqual(h.notices, ["Closed: nothing to archive"]);
+  assert.deepEqual(h.notices, ["Closed: it never held a conversation"]);
 });
 
 test("archiving a tab with a conversation records it in Archive and closes it", async () => {
@@ -112,13 +112,13 @@ test("archiving a tab while its turn runs does nothing even without a conversati
 });
 
 test("confirmArchive asks to close when there is no conversation and respects cancel", async () => {
-  const worker = { key: "m1:tab-w2", machine: "m1", view: { id: "tab-w2", cwd: "/work/pinned", session: null, title: "Failed run" } };
+  const worker = { key: "m1:tab-w2", machine: "m1", view: { id: "tab-w2", cwd: "/work/pinned", session: null, conversation: null, title: "Failed run" } };
   const cancelled = harness({ confirmArchive: true, confirmResult: false });
   await cancelled.archiveThread(worker);
   assert.deepEqual(cancelled.closed, []);
   assert.deepEqual(cancelled.notices, []);
   assert.deepEqual(cancelled.confirms, [
-    { title: 'Close thread "Failed run"?', detail: "This thread has no conversation to keep in Archive.", button: "Close" },
+    { title: 'Close thread "Failed run"?', detail: "This thread never held a conversation, so Archive has nothing to keep.", button: "Close" },
   ]);
 
   const confirmed = harness({ confirmArchive: true, confirmResult: true });
@@ -126,5 +126,38 @@ test("confirmArchive asks to close when there is no conversation and respects ca
   assert.deepEqual(confirmed.closed, ["tab-w2"]);
   assert.deepEqual(confirmed.archived, []);
   assert.equal(confirmed.savedArchive(), 0);
-  assert.deepEqual(confirmed.notices, ["Closed: nothing to archive"]);
+  assert.deepEqual(confirmed.notices, ["Closed: it never held a conversation"]);
+});
+
+test("archiving a tab whose session ended archives the conversation the machine still reports", async () => {
+  const tab = { key: "m1:tab-4", machine: "m1", view: { id: "tab-4", cwd: "/work/pinned", session: null, conversation: "conv-ended", title: "Done worker", status: "done", alive: false } };
+  const h = harness({ confirmArchive: true });
+  await h.archiveThread(tab);
+  assert.deepEqual(h.confirms, [{ title: 'Archive thread "Done worker"?', detail: "Settings › Archive keeps it to bring back.", button: "Archive" }]);
+  assert.deepEqual(h.closed, ["tab-4"]);
+  assert.deepEqual(h.notices, []);
+  assert.equal(h.savedArchive(), 1);
+  assert.deepEqual(h.archived.map((a) => a.session), ["conv-ended"]);
+});
+
+test("archiving a tab with no conversation yet that is alive, starting or interrupted leaves it open", async () => {
+  for (const state of [{ alive: true }, { starting: true }, { interrupted: true }]) {
+    const tab = { key: "m1:tab-5", machine: "m1", view: { id: "tab-5", cwd: "/work/pinned", session: null, conversation: null, ...state } };
+    const h = harness({ confirmArchive: true });
+    await h.archiveThread(tab);
+    assert.deepEqual(h.closed, [], JSON.stringify(state));
+    assert.deepEqual(h.confirms, [], JSON.stringify(state));
+    assert.deepEqual(h.archived, [], JSON.stringify(state));
+    assert.deepEqual(h.notices, ["The thread is still active: stop its turn first"], JSON.stringify(state));
+  }
+});
+
+test("archiving a tab of an older machine that reports no conversation still keeps an archive entry", async () => {
+  const tab = { key: "m1:tab-6", machine: "m1", view: { id: "tab-6", cwd: "/work/pinned", session: null, title: "Old node thread" } };
+  const h = harness();
+  await h.archiveThread(tab);
+  assert.deepEqual(h.closed, ["tab-6"]);
+  assert.deepEqual(h.notices, []);
+  assert.equal(h.savedArchive(), 1);
+  assert.deepEqual(h.archived.map((a) => [a.session, a.name]), [[null, "Old node thread"]]);
 });

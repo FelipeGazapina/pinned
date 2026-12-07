@@ -868,6 +868,8 @@ struct Tab {
     /// The conversation of the session that ended here, which the next start the person asks for
     /// goes on with. `claude_session` is saved, and would open by itself at the next launch.
     ended_session: Option<String>,
+    /// The conversation of the headless child the tab shows, which its launch resumes once opened.
+    child_session: Option<String>,
     /// The last session here ended, and no other took its place.
     ended: bool,
     /// `/clear` left `claude_session`'s conversation, and no hook has named the next.
@@ -1109,6 +1111,7 @@ impl Tab {
             opened: tab_number(id).into(),
             updated: self.updated,
             session: self.claude_session.clone(),
+            conversation: Some(self.claude_session.clone().or_else(|| self.ended_session.clone()).or_else(|| self.left_session.clone()).or_else(|| self.child_session.clone())),
             interrupted: self.interrupted,
             cut_by_sleep: self.cut_by_sleep,
             stats: Some(self.tally.stats()).filter(|s| *s != ThreadStats::default()),
@@ -1130,6 +1133,7 @@ impl Tab {
             question: self.question.clone(),
             ask_detail: self.ask_detail.clone().filter(|_| self.status == Some(AgentStatus::NeedsInput)),
             alive: self.session.is_some(),
+            starting: self.starting,
             asleep: self.asleep,
             headless: self.headless && self.session.is_none(),
             stopped: self.stopped.clone().filter(|_| !self.live()),
@@ -2963,6 +2967,8 @@ impl Machine {
         let Some((cwd, account, program, args, env, bypass, asked, slept, unread, resumed)) = prepared else {
             return self.tab(tab, |t| t.cwd.display().to_string());
         };
+        // The hub sees the start before claude runs, so it closes no tab on its way.
+        self.emit_tabs();
         let mut args = args;
         let mut prompt = vec![];
         if self.device_agents.as_ref().is_some_and(|f| f.exists()) {
@@ -3029,6 +3035,7 @@ impl Machine {
                 }
             });
             self.save_sessions();
+            self.emit_tabs();
             return Err(error);
         }
         if first_run {
@@ -7654,6 +7661,7 @@ impl Machine {
                 t.message = info.error.clone();
                 t.updated = Some(unix_now());
                 t.launch = launch;
+                t.child_session.clone_from(&info.conversation);
                 t.made = made;
                 if read_only {
                     t.make_read_only();
@@ -8097,6 +8105,7 @@ impl Machine {
             claude_session,
             left_session: None,
             ended_session: None,
+            child_session: None,
             ended: false,
             cleared: false,
             tally: Tally::default(),
@@ -10927,7 +10936,7 @@ pub(crate) mod tests {
             *heard.lock().unwrap(),
             [json!({ "kind": "tabs", "tabs": [{
                 "id": tab, "cwd": "/repo", "account": "claude", "program": "agent", "bypass": false, "running": false, "alive": false, "status": null,
-                "title": null, "message": null, "resume_at": null, "connector": null, "opened": 1,
+                "title": null, "message": null, "resume_at": null, "connector": null, "opened": 1, "conversation": null,
             }] })]
         );
     }
@@ -11002,7 +11011,7 @@ pub(crate) mod tests {
             m.call(Call::Tabs),
             Ok(json!([{
                 "id": id, "cwd": "/repo", "account": "claude", "program": "agent", "bypass": true, "running": false, "alive": false, "status": null,
-                "title": null, "message": null, "resume_at": null, "connector": null, "opened": 1,
+                "title": null, "message": null, "resume_at": null, "connector": null, "opened": 1, "conversation": null,
             }]))
         );
         assert_eq!(
@@ -11788,6 +11797,54 @@ pub(crate) mod tests {
             assert_eq!(resumes(&args), in_worktree, "{name}: {args:?}");
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_tab_whose_session_ended_still_shows_the_conversation_it_goes_on_with() {
+        let (m, dir, _, tab) = killed_mid_turn("ended-shows-conversation", true);
+        let view = m.view(&tab).unwrap();
+        assert_eq!((view.session.clone(), view.conversation.clone(), view.alive, view.starting), (None, Some(Some("s1".into())), false, false));
+        assert_eq!(serde_json::to_value(&view).unwrap()["conversation"], "s1");
+
+        let (unsaid, unsaid_dir, _, unsaid_tab) = killed_mid_turn("ended-without-conversation", false);
+        let view = unsaid.view(&unsaid_tab).unwrap();
+        assert_eq!((view.session.clone(), view.conversation.clone()), (None, Some(None)), "a session that kept no transcript leaves none");
+        assert_eq!(serde_json::to_value(&view).unwrap()["conversation"], Value::Null, "a node says so, unlike an older one that leaves it out");
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(unsaid_dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_start_shows_the_tab_starting_before_claude_runs() {
+        let dir = temp("start-shows-starting");
+        let app = dir.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let claude = typed_claude(&dir);
+        let heard = Arc::new(Mutex::new(Vec::<(bool, bool)>::new()));
+        let hears = heard.clone();
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), sock: dir.join("pinned.sock"), ..launch() }, Some(dir.join("config")), None, move |event| {
+            if let Event::Tabs { tabs } = event {
+                hears.lock().unwrap().extend(tabs.iter().map(|t| (t.starting, t.alive)));
+            }
+        });
+        let tab = m.add_tab(app, Account::builtin(Provider::Claude), vec![], vec![], false, None);
+        assert!(!m.view(&tab).unwrap().starting);
+        // A start reads the global orchestrator's settings before its process runs.
+        let held = m.global.lock().unwrap();
+        let (machine, id) = (m.clone(), tab.clone());
+        let starting = std::thread::spawn(move || machine.start_claude(&id, 80, 24));
+        wait_for("the start to be heard", || heard.lock().unwrap().contains(&(true, false)));
+        let view = m.view(&tab).unwrap();
+        assert_eq!((view.starting, view.alive, view.conversation), (true, false, Some(None)));
+        drop(held);
+        starting.join().unwrap().unwrap();
+        let view = m.view(&tab).unwrap();
+        assert_eq!((view.starting, view.alive), (false, true));
+        assert_eq!(heard.lock().unwrap().last(), Some(&(false, true)), "the hub hears the start end");
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -14587,6 +14644,40 @@ echo '{"type":"result","result":"ok"}'
         let resumed = resumed_read_only("read-session");
         assert!(lines.windows(resumed.len()).any(|flags| flags == resumed), "{lines:?}");
         assert_eq!(lines.iter().filter(|arg| *arg == "--permission-mode").count(), 1, "{lines:?}");
+        m.quit();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_finished_headless_childs_thread_shows_the_childs_conversation() {
+        use crate::delegate::Access;
+        let root = temp("headless-conversation");
+        let m = Machine::new(launch(), None, Some(root.clone()), |_| {});
+        let account = Account::builtin(Provider::Claude);
+        let parent = m.add_tab(root.clone(), account.clone(), vec![], vec![], false, None);
+        let task = m.delegates.begin(crate::delegate::NewTask {
+            parent: crate::delegate::Parent::Tab(parent.clone()),
+            tool: None,
+            title: "Headless".into(),
+            account: account.id.clone(),
+            provider: Provider::Claude,
+            model: None,
+            cwd: root.clone(),
+            mode: crate::delegate::Mode::Async,
+            access: Access::ReadOnly,
+            isolated: false,
+            caller_key: format!("tab:{parent}"),
+            client_request_id: None,
+            role: None,
+        });
+        m.watch_thread(ThreadChild { from: &parent, origin: None, task: &task.id, title: "Headless", cwd: &root, made: None, model: None }, account);
+        let thread = m.delegates.get(&task.id).and_then(|t| t.thread).unwrap().tab;
+        m.delegates.apply(&task.id, crate::delegate::ChildEvent::Line(json!({"type":"system","subtype":"init","session_id":"child-session"}).to_string()), None);
+        assert_eq!(m.view(&thread).unwrap().conversation, Some(None), "the child still works");
+        m.delegates.apply(&task.id, crate::delegate::ChildEvent::Line(json!({"type":"result","result":"DONE"}).to_string()), None);
+        m.follow_headless_threads();
+        let view = m.view(&thread).unwrap();
+        assert_eq!((view.session, view.conversation, view.alive), (None, Some(Some("child-session".into())), false));
         m.quit();
         let _ = std::fs::remove_dir_all(root);
     }

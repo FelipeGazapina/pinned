@@ -2174,7 +2174,7 @@ function addProject(machine = active?.machine) {
 document.getElementById("new-thread").onclick = (e) => newThread(e.shiftKey);
 document.getElementById("add-project").onclick = () => addProject();
 
-const closedEntry = (tab) => ({ machine: tab.machine, cwd: tab.view.cwd, session: threadOf(tab).session ?? tab.view.session ?? null, title: sideMarks.titles[threadKey(tab)], pinned: isPinned(tab) });
+const closedEntry = (tab) => ({ machine: tab.machine, cwd: tab.view.cwd, session: threadOf(tab).session ?? tab.view.conversation ?? tab.view.session ?? null, title: sideMarks.titles[threadKey(tab)], pinned: isPinned(tab) });
 /** Called as a tab closes, so ⌘⇧T can bring its conversation back, unless it was archived or deleted. */
 function rememberClosed(tab) {
   if (!tab.forget) pushClosed({ thread: closedEntry(tab) });
@@ -2221,20 +2221,24 @@ function forget(tab) {
   closeTab(tab);
 }
 /** T3 Code's Archive: the session closes and Settings keeps it, to bring back with Unarchive.
- * A thread with no conversation yet simply closes without adding an archive entry. */
+ * A thread that never held a conversation simply closes without adding an archive entry. */
 async function archiveThread(tab) {
   if (turnLive(tab)) return;
   const entry = closedEntry(tab);
+  // A starting thread has no conversation until its first hook, as the hub's archive_session refuses it.
+  if (!entry.session && (tab.view.alive || tab.view.starting || tab.view.interrupted)) return tell("The thread is still active: stop its turn first");
+  // Only a machine that reports `conversation` says a thread never held one.
+  const empty = !entry.session && tab.view.conversation === null;
   if (sideSettings.confirmArchive && !(await confirmAction(
-    entry.session ? `Archive thread "${esc(threadTitle(tab))}"?` : `Close thread "${esc(threadTitle(tab))}"?`,
-    entry.session ? "Settings › Archive keeps it to bring back." : "This thread has no conversation to keep in Archive.",
-    entry.session ? "Archive" : "Close",
+    empty ? `Close thread "${esc(threadTitle(tab))}"?` : `Archive thread "${esc(threadTitle(tab))}"?`,
+    empty ? "This thread never held a conversation, so Archive has nothing to keep." : "Settings › Archive keeps it to bring back.",
+    empty ? "Close" : "Archive",
   ))) return;
-  if (entry.session) {
+  if (empty) {
+    tell("Closed: it never held a conversation");
+  } else {
     archived.push({ ...entry, name: threadTitle(tab), project: projectName(tab), at: nowS(), created: unixOf(threadOf(tab).items[0]?.at) || undefined });
     saveArchived();
-  } else {
-    tell("Closed: nothing to archive");
   }
   forget(tab);
 }
