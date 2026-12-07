@@ -66,8 +66,20 @@ struct Report {
 /// One piece of news `claim_each` takes for a tab.
 pub struct News {
     pub text: String,
-    /// The task whose end it announces, and the state it ended in.
+    /// The task whose end it announces, and the state it ended in. None for news that carries a
+    /// header of its own, as `needs_input` gives one.
     pub ended: Option<(String, WorkState)>,
+}
+
+/// News that worker `id` waits on input, headed so typed and at a pause alike.
+pub fn needs_input(id: &str, text: &str) -> String {
+    format!("[Worker {} needs input]\n{text}", crate::pinned_lines::token(id))
+}
+
+/// Whether a worker's reply asks for more tools: a line of it starts with NEEDS, as the worker
+/// prompt tells a worker to say.
+pub fn asks_for_tools(reply: &str) -> bool {
+    reply.lines().any(|line| line.trim_start().strip_prefix("NEEDS").is_some_and(|rest| rest.starts_with([' ', ':'])))
 }
 
 struct Agent {
@@ -1175,7 +1187,14 @@ impl Delegates {
         if ready.is_empty() && pending.is_empty() {
             return None;
         }
-        let mut news: Vec<News> = ready.iter().map(|index| News { text: notice_line(&tasks[*index]), ended: Some((tasks[*index].id.clone(), tasks[*index].state)) }).collect();
+        let mut news: Vec<News> = ready
+            .iter()
+            .map(|index| &tasks[*index])
+            .map(|task| match task.state == WorkState::ResultAvailable && task.summary.as_deref().is_some_and(asks_for_tools) {
+                true => News { text: needs_input(&task.id, &notice_line(task)), ended: None },
+                false => News { text: notice_line(task), ended: Some((task.id.clone(), task.state)) },
+            })
+            .collect();
         let ids: Vec<String> = ready.iter().map(|index| tasks[*index].id.clone()).collect();
         for index in &ready {
             tasks[*index].claim();

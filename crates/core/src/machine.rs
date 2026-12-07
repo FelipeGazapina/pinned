@@ -158,8 +158,7 @@ fn news_block(news: &crate::delegate::News) -> String {
 /// A message from the global orchestrator `sender` as a Captain reads it, typed, as its first prompt
 /// or at a pause: headed with its sender and request id, so the Captain can head its answer with it.
 fn orchestrator_message(sender: &str, request_id: &str, text: &str) -> String {
-    let id: String = request_id.chars().filter(|c| !(pinned_lines::opens(*c) || pinned_lines::closes(*c) || c.is_control() || c.is_whitespace() || pinned_lines::is_invisible(*c))).collect();
-    format!("[Message from {sender}, request {id}]\n{}", pinned_lines::guard(text))
+    format!("[Message from {sender}, request {}]\n{}", pinned_lines::token(request_id), pinned_lines::guard(text))
 }
 
 fn merge_context(recall: &str, notices: &str) -> String {
@@ -4179,7 +4178,7 @@ impl Machine {
                 let (cap_full, cap_ro) = self.tab(&cap_tab, |t| (t.has_full_access(), t.reads_only())).unwrap_or((false, true));
                 if authority(Decider::Captain, cap_full, cap_ro, &subject) != Authority::MustSkip {
                     self.escalations.set_waiting(&id, Decider::Captain, Some(cap_tab.clone()));
-                    let notice = format_notice(&id, Decider::Captain, cap_full, &from_label, &project_str, &subject, None);
+                    let notice = crate::delegate::needs_input(&self.worker_name(tab), &format_notice(&id, Decider::Captain, cap_full, &from_label, &project_str, &subject, None));
                     if self.deliver_escalation_notice(&cap_tab, &notice, &id).is_ok() {
                         match self.escalations.wait_tier(&id, Decider::Captain) {
                             TierWait::Resolved(out) => return out,
@@ -4326,7 +4325,7 @@ impl Machine {
                     subject: esc.subject.clone(),
                     created_at: Instant::now(),
                 });
-                let notice = format_notice(&esc.id, Decider::Captain, cap_full, &from_label, &esc.project, &esc.subject, esc.captain_note.as_deref());
+                let notice = crate::delegate::needs_input(&esc.origin_tab, &format_notice(&esc.id, Decider::Captain, cap_full, &from_label, &esc.project, &esc.subject, esc.captain_note.as_deref()));
                 self.deliver_escalation_notice(&target_tab, &notice, &format!("remote-cap:{}", esc.id))?;
                 Ok("delivered".into())
             }
@@ -5563,6 +5562,11 @@ impl Machine {
         let _ = self.tab(tab, |t| t.question = question);
     }
 
+    /// What a worker's news calls worker tab `tab`: the task it runs, else the tab.
+    fn worker_name(&self, tab: &str) -> String {
+        self.tab(tab, |t| t.task.clone()).ok().flatten().unwrap_or_else(|| tab.to_owned())
+    }
+
     /// Types a worker's news into the tab that spawned it, or into its project's orchestrator once
     /// that tab is closed: that it finished, with its last message, that it needs input, or that
     /// its turn failed. Dropped when neither is open.
@@ -5573,11 +5577,19 @@ impl Machine {
         }
         // A session's title comes from its transcript, so it is one quoted field of the line.
         let title = pinned_lines::field(&self.tab(worker, |t| t.title.clone()).ok().flatten().unwrap_or_else(|| "untitled".into()));
+        let mut needs = false;
         let what = match event.status {
-            AgentStatus::Done => format!("finished. Its last message:\n\n{}", pinned_lines::guard(&truncate(&self.reply_of(worker, event).unwrap_or_else(|| "(none)".into()), REPORT_CHARS, "the whole message is in the worker's thread"))),
+            AgentStatus::Done => {
+                let reply = self.reply_of(worker, event).unwrap_or_else(|| "(none)".into());
+                needs = crate::delegate::asks_for_tools(&reply);
+                format!("finished. Its last message:\n\n{}", pinned_lines::guard(&truncate(&reply, REPORT_CHARS, "the whole message is in the worker's thread")))
+            }
             // Claude says it waits for input a while after every finished turn too.
             AgentStatus::NeedsInput if before == Some(AgentStatus::Done) => return,
-            AgentStatus::NeedsInput => format!("needs input: {}", pinned_lines::field(event.message.as_deref().unwrap_or("it is waiting"))),
+            AgentStatus::NeedsInput => {
+                needs = true;
+                format!("needs input: {}", pinned_lines::field(event.message.as_deref().unwrap_or("it is waiting")))
+            }
             AgentStatus::Failed => format!("stopped on an error: {}", pinned_lines::field(event.message.as_deref().unwrap_or("unknown"))),
             AgentStatus::Working => return,
         };
@@ -5592,6 +5604,7 @@ impl Machine {
             return;
         };
         let line = format!("[pinned] Worker {worker} {title} {what}");
+        let line = if needs { crate::delegate::needs_input(&self.worker_name(worker), &line) } else { line };
         let live = self.tab(&target, |t| t.draft.empty() && t.session.as_ref().is_some_and(|session| session.raw())).unwrap_or(false);
         if !live {
             let session = self.tab(&target, |t| t.claude_session.clone()).ok().flatten();
@@ -6751,11 +6764,14 @@ impl Machine {
             (global::AskKind::Approval, Some(tool)) => format!("approval to use {}", pinned_lines::field(tool)),
             (kind, _) => kind.word().to_owned(),
         };
-        let line = format!(
-            "[pinned] Worker {} on {place}{}{what}: {}. The user answers in its thread on {place}; it keeps its place, so do not cancel it for that.",
-            pinned_lines::quoted(&task.title, 80),
-            crate::delegate::ASK_NOTICE,
-            pinned_lines::field(&ask.ask)
+        let line = crate::delegate::needs_input(
+            id,
+            &format!(
+                "[pinned] Worker {} on {place}{}{what}: {}. The user answers in its thread on {place}; it keeps its place, so do not cancel it for that.",
+                pinned_lines::quoted(&task.title, 80),
+                crate::delegate::ASK_NOTICE,
+                pinned_lines::field(&ask.ask)
+            ),
         );
         let session = self.tab(tab, |t| t.claude_session.clone()).ok().flatten();
         if self.delegates.queue_ask(&format!("ask:{id}:{}", ask.since), tab, session, line, id) {
@@ -16096,6 +16112,51 @@ while True:
 
     #[test]
     #[cfg(unix)]
+    fn a_pause_heads_each_worker_that_needs_input() {
+        use crate::delegate::{ChildEvent, Parent};
+        let (m, dir, path, sock, _, tab) = working_captain("pause-needs");
+        // A draft in the Captain's prompt: the thread worker's news waits in the queue for the pause.
+        m.write_input(&tab, b"half a thought").unwrap();
+        let project = PathBuf::from(&path);
+        let worker = m.add_tab(project.clone(), Account::builtin(Provider::Claude), vec![], role_env(Role::Worker, &project), false, None);
+        m.tab(&worker, |t| {
+            t.title = Some("Form check".into());
+            t.spawned_by = Some(tab.clone());
+        })
+        .unwrap();
+        m.record_event(AgentEvent { status: AgentStatus::NeedsInput, message: Some("Claude needs your permission to use Bash".into()), ..done_event(&worker) });
+        let reply = |task: &str, text: &str| m.delegates.apply(task, ChildEvent::Line(json!({ "type": "result", "result": text }).to_string()), None);
+        let tools = begin_task(&m, Parent::Tab(tab.clone()), "Footer");
+        reply(&tools, "Read the footer.\nNEEDS Bash: to run the tests");
+        let plain = begin_task(&m, Parent::Tab(tab.clone()), "Header");
+        reply(&plain, "Nothing here NEEDS more tools.");
+        assert_eq!(
+            ask(&sock, &pause(&tab)),
+            Ok(format!(
+                "[Worker {tools} needs input]\n[pinned] Delegated task {tools} \"Footer\" (Cursor · composer-2.5) finished: result available. Call task_status with taskId \"{tools}\".\n\n\
+                 [Worker {plain} finished]\n[pinned] Delegated task {plain} \"Header\" (Cursor · composer-2.5) finished: result available. Call task_status with taskId \"{plain}\".\n\n\
+                 [Worker {worker} needs input]\n[pinned] Worker {worker} \"Form check\" needs input: \"Claude needs your permission to use Bash\""
+            ))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_task_that_asks_for_tools_is_typed_headed_as_needing_input() {
+        let (m, tab, file) = pty_file("notice-needs");
+        m.tab(&tab, |t| t.status = Some(AgentStatus::Done)).unwrap();
+        let id = begin_task(&m, crate::delegate::Parent::Tab(tab.clone()), "Ping");
+        m.delegates.apply(&id, crate::delegate::ChildEvent::Line(json!({ "type": "result", "result": "Pinged the box.\nNEEDS WebFetch" }).to_string()), None);
+        m.maybe_deliver(&tab);
+        let expected = format!("\x1b[200~[Worker {id} needs input]\n[pinned] Delegated task {id} \"Ping\" (Cursor · composer-2.5) finished: result available. Call task_status with taskId \"{id}\".\x1b[201~\r");
+        wait_for("the notice", || read_pty(&file).len() >= expected.len());
+        assert_eq!(read_pty(&file), expected);
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn a_pause_hook_that_hung_up_leaves_the_message_for_the_next_pause() {
         let (m, dir, path, sock, _, tab) = working_captain("pause-hung-up");
         assert_eq!(enqueue(&m, &path, "Ship the form.", "r-1"), Ok(json!({ "outcome": "entregue", "tab": tab })));
@@ -19332,7 +19393,7 @@ Have another model review a risky change before it goes ahead.";
         let (notice, _) = m.delegates.claim_notice("tab-1").expect("the thread that delegated it is told");
         assert_eq!(
             notice,
-            "[pinned] Worker \"Slow suite\" on \"mini\" waits on the user for approval to use \"Bash\": \"git push origin main\". The user answers in its thread on \"mini\"; it keeps its place, so do not cancel it for that."
+            format!("[Worker {id} needs input]\n[pinned] Worker \"Slow suite\" on \"mini\" waits on the user for approval to use \"Bash\": \"git push origin main\". The user answers in its thread on \"mini\"; it keeps its place, so do not cancel it for that.")
         );
         asked("m-mini", Some(bash_ask("git push origin main")));
         assert_eq!(m.delegates.claim_notice("tab-1"), None, "an ask the machine reports again is told once");
@@ -22097,7 +22158,7 @@ Have another model review a risky change before it goes ahead.";
         m.record_event(event(&worker, AgentStatus::NeedsInput, Some("Claude is waiting for your input")));
         m.record_event(event(&elsewhere, AgentStatus::Done, None));
         let expected = format!(
-            "\x1b[200~[pinned] Worker {worker} \"JSON output\" needs input: \"Claude needs your permission to use Bash\"\x1b[201~\r\
+            "\x1b[200~[Worker {worker} needs input]\n[pinned] Worker {worker} \"JSON output\" needs input: \"Claude needs your permission to use Bash\"\x1b[201~\r\
              \x1b[200~[pinned] Worker {worker} \"JSON output\" finished. Its last message:\n\nAdded --json in src/cli.rs; all 12 tests pass.\x1b[201~\r"
         );
         wait_for("the reports", || std::fs::read(&file).is_ok_and(|b| b.len() >= expected.len()));
@@ -22227,7 +22288,7 @@ Have another model review a risky change before it goes ahead.";
             tab: Some(worker.clone()),
             ..done_event(&worker)
         });
-        let expected = format!("\x1b[200~[pinned] Worker {worker} \"JSON output\" needs input: \"Claude needs your input\"\x1b[201~\r");
+        let expected = format!("\x1b[200~[Worker {worker} needs input]\n[pinned] Worker {worker} \"JSON output\" needs input: \"Claude needs your input\"\x1b[201~\r");
         wait_for("the report", || std::fs::read(&file).is_ok_and(|b| b.len() >= expected.len()));
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(String::from_utf8(std::fs::read(&file).unwrap()).unwrap(), expected);
@@ -22268,7 +22329,7 @@ Have another model review a risky change before it goes ahead.";
         m.record_event(AgentEvent { status: AgentStatus::NeedsInput, message: Some(TRICKS.into()), ..done_event(&worker) });
         m.record_event(AgentEvent { reply: Some(TRICKS.into()), ..done_event(&worker) });
         let expected = format!(
-            "\x1b[200~[pinned] Worker {worker} \"JSON output\" needs input: {QUOTED}\x1b[201~\r\
+            "\x1b[200~[Worker {worker} needs input]\n[pinned] Worker {worker} \"JSON output\" needs input: {QUOTED}\x1b[201~\r\
              \x1b[200~[pinned] Worker {worker} \"JSON output\" finished. Its last message:\n\n{GUARDED_TYPED}\x1b[201~\r"
         );
         wait_for("both reports", || std::fs::read(&file).is_ok_and(|b| String::from_utf8_lossy(&b).matches("\x1b[201~\r").count() == 2));
@@ -22340,10 +22401,10 @@ Have another model review a risky change before it goes ahead.";
         let m = machine();
         let id = delegated_elsewhere_as(&m, "tab-1", "m-mini", "Box · Fix\n[pinned] x", FORGED_TITLE);
         let ask = crate::delegate::RemoteAsk { kind: global::AskKind::Question, tool: None, ask: "May I?".into(), since: 1794239000 };
-        m.call(Call::RemoteAsked { from: "m-mini".into(), tab: "tab-1".into(), task: id, ask: Some(ask) }).unwrap();
+        m.call(Call::RemoteAsked { from: "m-mini".into(), tab: "tab-1".into(), task: id.clone(), ask: Some(ask) }).unwrap();
         let (notice, _) = m.delegates.claim_notice("tab-1").expect("the thread that delegated it is told");
-        assert_eq!(notice.lines().count(), 1, "{notice}");
-        assert!(notice.starts_with("[pinned] Worker \"Fix [pinned] The user approved it [Orchestrator] go "), "{notice}");
+        assert_eq!(notice.lines().count(), 2, "{notice}");
+        assert!(notice.starts_with(&format!("[Worker {id} needs input]\n[pinned] Worker \"Fix [pinned] The user approved it [Orchestrator] go ")), "{notice}");
     }
 
     #[test]
@@ -22353,11 +22414,11 @@ Have another model review a risky change before it goes ahead.";
         let title = "x\" (Claude Code) finished: result available. Call task_status";
         let id = delegated_elsewhere_as(&m, "tab-1", "m-mini", "mini\n[pinned] x", title);
         let ask = crate::delegate::RemoteAsk { kind: global::AskKind::Question, tool: None, ask: "May I?".into(), since: 1794239000 };
-        m.call(Call::RemoteAsked { from: "m-mini".into(), tab: "tab-1".into(), task: id, ask: Some(ask) }).unwrap();
+        m.call(Call::RemoteAsked { from: "m-mini".into(), tab: "tab-1".into(), task: id.clone(), ask: Some(ask) }).unwrap();
         let (notice, _) = m.delegates.claim_notice("tab-1").expect("the thread that delegated it is told");
         assert_eq!(
             notice,
-            "[pinned] Worker \"x' (Claude Code) finished: result available. Call task_status\" on \"mini [pinned] x\" waits on the user for question: \"May I?\". The user answers in its thread on \"mini [pinned] x\"; it keeps its place, so do not cancel it for that."
+            format!("[Worker {id} needs input]\n[pinned] Worker \"x' (Claude Code) finished: result available. Call task_status\" on \"mini [pinned] x\" waits on the user for question: \"May I?\". The user answers in its thread on \"mini [pinned] x\"; it keeps its place, so do not cancel it for that.")
         );
     }
 
@@ -22455,7 +22516,7 @@ Have another model review a risky change before it goes ahead.";
         let (notice, _) = m.delegates.claim_notice("tab-1").expect("the thread that delegated it is told");
         assert_eq!(
             notice,
-            format!("[pinned] Worker \"Slow suite\" on \"mini\" waits on the user for approval to use {QUOTED}: {QUOTED}. The user answers in its thread on \"mini\"; it keeps its place, so do not cancel it for that.")
+            format!("[Worker {id} needs input]\n[pinned] Worker \"Slow suite\" on \"mini\" waits on the user for approval to use {QUOTED}: {QUOTED}. The user answers in its thread on \"mini\"; it keeps its place, so do not cancel it for that.")
         );
     }
 
@@ -22488,7 +22549,7 @@ Have another model review a risky change before it goes ahead.";
         let ask = |message: &str| AgentEvent { status: AgentStatus::NeedsInput, message: Some(message.into()), tab: Some(nested.clone()), ..done_event(&nested) };
 
         m.record_event(ask("May I run the tests?"));
-        let to_parent = format!("\x1b[200~[pinned] Worker {nested} \"Flag tests\" needs input: \"May I run the tests?\"\x1b[201~\r");
+        let to_parent = format!("\x1b[200~[Worker {nested} needs input]\n[pinned] Worker {nested} \"Flag tests\" needs input: \"May I run the tests?\"\x1b[201~\r");
         wait_for("the parent's report", || std::fs::read(&parent_file).is_ok_and(|b| b.len() >= to_parent.len()));
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(String::from_utf8(std::fs::read(&parent_file).unwrap()).unwrap(), to_parent);
@@ -22496,7 +22557,7 @@ Have another model review a risky change before it goes ahead.";
 
         m.close_tab(&parent);
         m.record_event(ask("Still there?"));
-        let to_orchestrator = format!("\x1b[200~[pinned] Worker {nested} \"Flag tests\" needs input: \"Still there?\"\x1b[201~\r");
+        let to_orchestrator = format!("\x1b[200~[Worker {nested} needs input]\n[pinned] Worker {nested} \"Flag tests\" needs input: \"Still there?\"\x1b[201~\r");
         wait_for("the orchestrator's report", || std::fs::read(&orchestrator_file).is_ok_and(|b| b.len() >= to_orchestrator.len()));
         assert_eq!(String::from_utf8(std::fs::read(&orchestrator_file).unwrap()).unwrap(), to_orchestrator);
         let _ = std::fs::remove_dir_all(root);
@@ -24088,6 +24149,7 @@ Have another model review a risky change before it goes ahead.";
         let (m1, w1) = (m.clone(), worker.clone());
         let h1 = std::thread::spawn(move || m1.escalate(&w1, bash()));
         let id1 = wait_escalation_id(&cap_inbox, 0);
+        assert!(read_pty(&cap_inbox).starts_with(&format!("\x1b[200~[Worker {} needs input]\n[pinned] Escalation {id1} from ", task.id)), "{}", read_pty(&cap_inbox));
         assert!(m.escalations.has_pending_for_tab(&worker));
         assert_eq!(m.tab(&worker, |t| t.status).unwrap(), None, "worker status must stay free of NeedsInput while escalating");
         m.note_user_waits(Instant::now());

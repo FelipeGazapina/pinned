@@ -130,6 +130,12 @@ pub fn author(name: &str) -> String {
     if name.is_empty() { "someone".to_owned() } else { name }
 }
 
+/// An id for a header such as `[Worker <id> needs input]`: without the brackets, look-alikes,
+/// control, whitespace or invisible characters that could close the header or start a line.
+pub fn token(text: &str) -> String {
+    text.chars().filter(|c| !(opens(*c) || closes(*c) || c.is_control() || c.is_whitespace() || is_invisible(*c))).collect()
+}
+
 /// Agent text for one field of a pinned sentence: `quoted` at `FIELD_CHARS`.
 pub fn field(text: &str) -> String {
     quoted(text, FIELD_CHARS)
