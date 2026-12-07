@@ -7798,7 +7798,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. Refused while\nits turn runs.",
+                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. `null` once the\ntab closed when it never held a conversation, which leaves nothing to archive. Refused while\nits turn runs or its session starts.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -7819,7 +7819,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open.",
+                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open. Refused for a tab with no\nsession.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -23827,7 +23827,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. Refused while\nits turn runs.",
+                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. `null` once the\ntab closed when it never held a conversation, which leaves nothing to archive. Refused while\nits turn runs or its session starts.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -23848,7 +23848,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open.",
+                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open. Refused for a tab with no\nsession.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -32458,6 +32458,13 @@
                   "null"
                 ]
               },
+              "conversation": {
+                "description": "The conversation the tab goes on with: `session`, else the one that ended or that a fresh\nstart left here, else the headless child's it resumes once opened. Null when the tab never\nheld one. An older node never sends it, which leaves it unknown.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
                 "type": "boolean"
@@ -32617,6 +32624,10 @@
                 "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
                 "type": "boolean",
                 "default": false
+              },
+              "starting": {
+                "description": "A start took the tab and no process runs its session yet.",
+                "type": "boolean"
               },
               "asleep": {
                 "description": "The conversation sleeps with no process: a message wakes it.",
@@ -35492,7 +35503,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. Refused while\nits turn runs.",
+                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. `null` once the\ntab closed when it never held a conversation, which leaves nothing to archive. Refused while\nits turn runs or its session starts.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -35513,7 +35524,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open.",
+                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open. Refused for a tab with no\nsession.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -45305,6 +45316,13 @@
                   "null"
                 ]
               },
+              "conversation": {
+                "description": "The conversation the tab goes on with: `session`, else the one that ended or that a fresh\nstart left here, else the headless child's it resumes once opened. Null when the tab never\nheld one. An older node never sends it, which leaves it unknown.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
                 "type": "boolean"
@@ -45464,6 +45482,10 @@
                 "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
                 "type": "boolean",
                 "default": false
+              },
+              "starting": {
+                "description": "A start took the tab and no process runs its session yet.",
+                "type": "boolean"
               },
               "asleep": {
                 "description": "The conversation sleeps with no process: a message wakes it.",
@@ -48294,7 +48316,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. Refused while\nits turn runs.",
+                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. `null` once the\ntab closed when it never held a conversation, which leaves nothing to archive. Refused while\nits turn runs or its session starts.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -48315,7 +48337,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open.",
+                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open. Refused for a tab with no\nsession.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -77225,6 +77247,13 @@
               "null"
             ]
           },
+          "conversation": {
+            "description": "The conversation the tab goes on with: `session`, else the one that ended or that a fresh\nstart left here, else the headless child's it resumes once opened. Null when the tab never\nheld one. An older node never sends it, which leaves it unknown.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "interrupted": {
             "description": "A turn was running when pinned quit, so the tab has work left to continue.",
             "type": "boolean"
@@ -77384,6 +77413,10 @@
             "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
             "type": "boolean",
             "default": false
+          },
+          "starting": {
+            "description": "A start took the tab and no process runs its session yet.",
+            "type": "boolean"
           },
           "asleep": {
             "description": "The conversation sleeps with no process: a message wakes it.",
@@ -77891,6 +77924,13 @@
               "null"
             ]
           },
+          "conversation": {
+            "description": "The conversation the tab goes on with: `session`, else the one that ended or that a fresh\nstart left here, else the headless child's it resumes once opened. Null when the tab never\nheld one. An older node never sends it, which leaves it unknown.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "interrupted": {
             "description": "A turn was running when pinned quit, so the tab has work left to continue.",
             "type": "boolean"
@@ -78050,6 +78090,10 @@
             "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
             "type": "boolean",
             "default": false
+          },
+          "starting": {
+            "description": "A start took the tab and no process runs its session yet.",
+            "type": "boolean"
           },
           "asleep": {
             "description": "The conversation sleeps with no process: a message wakes it.",
@@ -82895,6 +82939,13 @@
                   "null"
                 ]
               },
+              "conversation": {
+                "description": "The conversation the tab goes on with: `session`, else the one that ended or that a fresh\nstart left here, else the headless child's it resumes once opened. Null when the tab never\nheld one. An older node never sends it, which leaves it unknown.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
                 "type": "boolean"
@@ -83054,6 +83105,10 @@
                 "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
                 "type": "boolean",
                 "default": false
+              },
+              "starting": {
+                "description": "A start took the tab and no process runs its session yet.",
+                "type": "boolean"
               },
               "asleep": {
                 "description": "The conversation sleeps with no process: a message wakes it.",
@@ -88668,6 +88723,13 @@
                   "null"
                 ]
               },
+              "conversation": {
+                "description": "The conversation the tab goes on with: `session`, else the one that ended or that a fresh\nstart left here, else the headless child's it resumes once opened. Null when the tab never\nheld one. An older node never sends it, which leaves it unknown.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
                 "type": "boolean"
@@ -88827,6 +88889,10 @@
                 "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
                 "type": "boolean",
                 "default": false
+              },
+              "starting": {
+                "description": "A start took the tab and no process runs its session yet.",
+                "type": "boolean"
               },
               "asleep": {
                 "description": "The conversation sleeps with no process: a message wakes it.",

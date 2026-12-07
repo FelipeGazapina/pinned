@@ -5630,6 +5630,44 @@ fn a_machine_archives_its_own_finished_thread_but_the_hub_keeps_a_pinned_one_and
 }
 
 #[test]
+fn archiving_a_tab_that_never_held_a_conversation_closes_it_and_one_whose_session_ended_is_archived() {
+    let hub = TestHub::start("archive_no_conversation");
+    let url = hub.url.clone();
+    let (token, _, mut ana) = signed_in(&url, "ana@acme.dev");
+    let (machine, machine_token) = account::register_machine(&url, &token, "ana-mini", "linux").unwrap();
+    let tab = |id: &str, status: Value, more: Value| {
+        let mut tab = json!({ "id": id, "cwd": "/w/site", "bypass": false, "running": false, "status": status, "title": "Cursor worker", "message": null, "resume_at": null, "opened": 1, "role": "worker" });
+        tab.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        tab
+    };
+    let tabs = json!({ "kind": "tabs", "tabs": [
+        tab("tab-empty", json!("failed"), json!({ "conversation": null, "headless": true })),
+        tab("tab-starting", Value::Null, json!({ "conversation": null, "starting": true })),
+        tab("tab-old", json!("done"), json!({})),
+        tab("tab-ended", json!("done"), json!({ "conversation": "conv-ended" })),
+    ] });
+    let raw = RawMachine::start_with(&url, &machine_token, vec![tabs], |_| RawReply::Ok(Value::Null));
+    ana.wait_machines(&[("ana-mini", true)]);
+    ana.wait("the tabs", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f.to_string().contains("conv-ended"));
+    let archive = |tab: &str| json!({ "cmd": "archive_session", "machine": machine.id, "tab": tab });
+
+    assert_eq!(ana.hub(archive("tab-empty")), Ok(Value::Null), "nothing to archive");
+    assert_eq!(raw.calls("close_tab"), 1, "its tab closed");
+    assert_eq!(ana.hub(json!({ "cmd": "session_marks" })), Ok(json!([])), "Settings › Archive gained nothing");
+
+    assert_eq!(ana.hub(archive("tab-starting")), Err("the thread is still active; stop its turn first".into()));
+    assert_eq!(ana.hub(archive("tab-old")), Err("tab tab-old has no conversation yet".into()), "an older node's tab may hold one it does not name");
+    assert_eq!(raw.calls("close_tab"), 1, "neither closed");
+
+    let row = ana.hub(archive("tab-ended")).unwrap();
+    assert_eq!(row["session"], "conv-ended");
+    assert_eq!(row["archived"]["name"], "Cursor worker");
+    assert_eq!(row["archived"]["machine"], machine.id.as_str());
+    assert_eq!(raw.calls("close_tab"), 2);
+    assert_eq!(ana.hub(json!({ "cmd": "session_marks" })), Ok(json!([row])), "the ended conversation waits in Settings › Archive");
+}
+
+#[test]
 fn an_agent_files_restarts_and_archives_threads_as_the_user_but_a_delete_waits_for_approval() {
     let hub = TestHub::start("act_marks");
     let url = hub.url.clone();
