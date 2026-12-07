@@ -20114,12 +20114,12 @@ Have another model review a risky change before it goes ahead.";
         let path = dir.join("app").display().to_string();
         m.tab(&captain, |t| t.bypass = false).unwrap();
         assert_eq!(m.open_orchestrator(&path), Ok(captain.clone()));
-        assert_eq!(m.tab(&captain, |t| t.bypass).unwrap(), false, "an open Captain keeps the mode it has");
+        assert!(!m.tab(&captain, |t| t.bypass).unwrap(), "an open Captain keeps the mode it has");
         let _ = std::fs::remove_dir_all(dir);
 
         let work = json!({ "providerInstanceId": "work" });
         let (m, dir, _, _, worker, _) = captain_with_thread_child_asking("full-access-inherit", json!({ "target": work, "runtimeMode": "inherit" }));
-        assert_eq!(m.tab(&worker, |t| t.bypass).unwrap(), false, "inherit does not hand on the Captain's bypass");
+        assert!(!m.tab(&worker, |t| t.bypass).unwrap(), "inherit does not hand on the Captain's bypass");
         let _ = std::fs::remove_dir_all(dir);
 
         let (m, dir, _, _, worker, _) = captain_with_thread_child_asking("full-access-named", json!({ "target": work, "runtimeMode": "full-access" }));
