@@ -24394,10 +24394,11 @@ Have another model review a risky change before it goes ahead.";
             (log, kept)
         }
 
-        /// What pinned kept once it reported on the pull request.
+        /// What pinned kept once it reported on the pull request: its last word, which is kept
+        /// after `gh pr comment` starts, past any hold for now kept before.
         fn settled(dir: &Path) -> Approval {
             wait_for("the report on the pull request", || gh_log(dir).contains("pr comment"));
-            wait_for("the record", || !approver::records(Some(&dir.join("config"))).is_empty());
+            wait_for("the record", || approver::records(Some(&dir.join("config"))).last().is_some_and(|kept| !kept.retry));
             approver::records(Some(&dir.join("config"))).pop().unwrap()
         }
 
