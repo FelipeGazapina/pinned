@@ -27,6 +27,9 @@ tauri-plugin-dialog = "2"
 dunce = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 tauri-nspanel = "2.1.1"
 # Already in the build through wry; the browser panel calls WKWebView for what tauri doesn't wrap.

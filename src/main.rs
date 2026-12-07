@@ -469,8 +469,7 @@ fn run_probe(app: &tauri::App) {
     });
 }
 
-fn add_tray(app: &tauri::App) -> tauri::Result<()> {
-    let current = app.state::<Panel>().opacity.load(Ordering::Relaxed);
+fn tray_menu<R: tauri::Runtime>(app: &impl Manager<R>, current: u8) -> tauri::Result<(Menu<R>, Vec<CheckMenuItem<R>>)> {
     let levels = OPACITIES
         .iter()
         .map(|&p| CheckMenuItem::with_id(app, format!("opacity-{p}"), format!("{p}%"), true, p == current, None::<&str>))
@@ -487,9 +486,14 @@ fn add_tray(app: &tauri::App) -> tauri::Result<()> {
     let items: [&dyn tauri::menu::IsMenuItem<_>; 4] = [&show, &opacity, &restart, &quit];
     #[cfg(target_os = "macos")]
     let items: [&dyn tauri::menu::IsMenuItem<_>; 3] = [&opacity, &restart, &quit];
+    Ok((Menu::with_items(app, &items)?, levels))
+}
+
+fn add_tray(app: &tauri::App) -> tauri::Result<()> {
+    let (menu, levels) = tray_menu(app, app.state::<Panel>().opacity.load(Ordering::Relaxed))?;
     TrayIconBuilder::new()
         .icon(app.default_window_icon().unwrap().clone())
-        .menu(&Menu::with_items(app, &items)?)
+        .menu(&menu)
         .on_tray_icon_event(|tray, event| {
             if matches!(event, tauri::tray::TrayIconEvent::Click { button: tauri::tray::MouseButton::Left, .. }) {
                 settle(tray.app_handle(), Moment::Reopen);
@@ -799,4 +803,18 @@ fn pin_above_fullscreen(window: &WebviewWindow) -> tauri::Result<()> {
     panel.set_hides_on_deactivate(false);
     panel.order_front_regardless();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tray_menu_ends_with_restart_then_quit() {
+        let app = tauri::test::mock_app();
+        let (menu, _) = tray_menu(&app, 100).unwrap();
+        let items = menu.items().unwrap();
+        let last: Vec<String> = items[items.len() - 2..].iter().map(|item| item.as_menuitem().unwrap().text().unwrap()).collect();
+        assert_eq!(last, ["Restart pinned", "Quit pinned"]);
+    }
 }
