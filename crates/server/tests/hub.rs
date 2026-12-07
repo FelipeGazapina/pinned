@@ -4906,8 +4906,9 @@ fn launches(dir: &Path, tab: &str) -> String {
     std::fs::read_to_string(dir.join(format!("claude.{tab}.args"))).unwrap_or_default()
 }
 
-fn wait_launch(dir: &Path, tab: &str, line: &str) {
-    wait_for(&format!("{tab} to start on {line:?}"), || launches(dir, tab).lines().any(|l| l == line));
+/// Waits until `tab` started with the argument `arg`, which may span lines.
+fn wait_launch(dir: &Path, tab: &str, arg: &str) {
+    wait_for(&format!("{tab} to start on {arg:?}"), || format!("\n{}", launches(dir, tab)).contains(&format!("\n{arg}\n")));
 }
 
 /// Makes `dir` a checkout whose origin is `remote`.
@@ -4936,14 +4937,14 @@ fn the_global_orchestrator_reaches_a_capitao_on_another_machine_and_hears_back()
     let sent = fleet.send_to_captain(&project, "Ship the form.", "r-1").unwrap();
     let capitao = sent["tab"].as_str().unwrap().to_owned();
     assert_eq!(sent, json!({ "outcome": "iniciado", "tab": capitao }));
-    wait_launch(&mac_dir, &capitao, "[Orchestrator] Ship the form.");
+    wait_launch(&mac_dir, &capitao, "[Message from Orchestrator, request r-1]\nShip the form.");
     assert_eq!(fleet.send_to_captain(&project, "Ship the form.", "r-1"), Ok(sent.clone()), "a repeat answers the first outcome");
     hook(&mac_dir, json!({ "kind": "agent", "status": "working", "tab": capitao }));
     let delivered = fleet.send_to_captain(&project, "Also the footer.", "r-2").unwrap();
     assert_eq!(delivered, json!({ "outcome": "entregue", "tab": capitao }), "the running turn reads it at its next pause");
     let to_site = |text: &str| json!({ "cmd": "relay", "request_id": "r-phone", "to": { "kind": "captain", "machine": mac, "path": fleet.site, "text": text, "sender": "Orchestrator" } });
     assert_eq!(fleet.client.hub(to_site("From the phone.")), Ok(json!({ "outcome": "entregue", "tab": capitao })), "a signed-in client relays too");
-    let prompts = launches(&mac_dir, &capitao).lines().filter(|l| l.starts_with("[Orchestrator] ")).count();
+    let prompts = launches(&mac_dir, &capitao).lines().filter(|l| l.starts_with("[Message from Orchestrator, request ")).count();
     assert_eq!(prompts, 1, "the Capitão started once, and nothing was typed into it");
 
     let mac_link = fleet.mac.link.as_ref().unwrap();
@@ -5003,7 +5004,7 @@ fn a_box_that_claims_to_host_the_global_orchestrator_is_never_the_host() {
     let sent = fleet.send_to_captain(&project, "Ship the form.", "r-1");
     assert_eq!(sent.as_ref().map(|sent| sent["outcome"].clone()), Ok(json!("iniciado")), "the person's machine still hosts, so the box is not a second host");
     let capitao = sent.unwrap()["tab"].as_str().unwrap().to_owned();
-    wait_launch(&mac_dir, &capitao, "[Orchestrator] Ship the form.");
+    wait_launch(&mac_dir, &capitao, "[Message from Orchestrator, request r-1]\nShip the form.");
 
     let mini = fleet.mini_id.clone();
     fleet.set_host(&mini, false);
@@ -5167,7 +5168,7 @@ fn the_global_orchestrator_names_a_capitao_by_repo_and_machine_sees_it_working_a
     let sent = tool(json!({ "name": "send_to_captain", "project": "github.com/acme/site", "machine": "@mac", "message": "Ship the form.", "request_id": "r-1" })).unwrap();
     let capitao = sent["tab"].as_str().unwrap().to_owned();
     assert_eq!(sent, json!({ "outcome": "iniciado", "tab": capitao }));
-    wait_launch(&fleet.mac_dir, &capitao, "[Orchestrator] Ship the form.");
+    wait_launch(&fleet.mac_dir, &capitao, "[Message from Orchestrator, request r-1]\nShip the form.");
     let overview = tool(json!({ "name": "projects" })).unwrap();
     let site = overview["projects"].as_array().unwrap().iter().find(|p| p["key"] == "github.com/acme/site").unwrap();
     let on_mac = site["checkouts"].as_array().unwrap().iter().find(|c| c["machine"] == mac).unwrap();

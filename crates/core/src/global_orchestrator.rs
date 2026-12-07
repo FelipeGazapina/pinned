@@ -45,7 +45,8 @@ pub fn is_global(env: &[(String, String)]) -> bool {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, schemars::JsonSchema)]
 #[schemars(rename = "GlobalOrchestratorSettings")]
 pub struct Settings {
-    /// The chat's name, and the prefix of every message it hands a Capitão, as in `[Orchestrator] `.
+    /// The chat's name, which heads every message it hands a Capitão, as in
+    /// `[Message from Orchestrator, request r-7]`.
     #[serde(default = "default_name")]
     pub name: String,
     /// This machine hosts the account's global orchestrator. One machine of the account does.
@@ -946,7 +947,7 @@ pub fn captain_prompt(name: &str, reports: ReportPolicy) -> String {
         ReportPolicy::Auto => "Your last reply of such a turn goes back to it by itself, so end that turn with what you did, what is left and what needs the user.",
         ReportPolicy::ToolOnly => "Nothing goes back to it by itself: when you finish its request, report with tell_orchestrator.",
     };
-    format!("A message that starts with \"[{name}] \" comes from the global orchestrator, the user's chat above every project. Do that work as you would the user's. Mid-work, use tell_orchestrator for a question it must answer or news it must hear now. {end}")
+    format!("A message headed \"[Message from {name}, request <request_id>]\" comes from the global orchestrator, the user's chat above every project. Do that work as you would the user's. Mid-work, use tell_orchestrator for a question it must answer or news it must hear now. {end}")
 }
 
 /// What a Capitão is told after `captain_prompt` when auto-merge is on: decide every pull request it
@@ -1594,7 +1595,7 @@ mod tests {
 
     #[test]
     fn the_capitao_hears_how_its_turn_goes_back_to_the_orchestrator_under_each_policy() {
-        assert_eq!(captain_prompt("Almirante", ReportPolicy::Auto), "A message that starts with \"[Almirante] \" comes from the global orchestrator, the user's chat above every project. Do that work as you would the user's. Mid-work, use tell_orchestrator for a question it must answer or news it must hear now. Your last reply of such a turn goes back to it by itself, so end that turn with what you did, what is left and what needs the user.");
+        assert_eq!(captain_prompt("Almirante", ReportPolicy::Auto), "A message headed \"[Message from Almirante, request <request_id>]\" comes from the global orchestrator, the user's chat above every project. Do that work as you would the user's. Mid-work, use tell_orchestrator for a question it must answer or news it must hear now. Your last reply of such a turn goes back to it by itself, so end that turn with what you did, what is left and what needs the user.");
         assert!(captain_prompt("Almirante", ReportPolicy::ToolOnly).ends_with("Nothing goes back to it by itself: when you finish its request, report with tell_orchestrator."));
         assert!(prompt("Comandante", "mini", 8).starts_with("Você é o Comandante, o orquestrador global do usuário no pinned"));
         assert!(prompt("Comandante", "mini", 8).contains("such as \"what is running in client-apps?\", call sessions(project) or sessions(machine=...)."));
