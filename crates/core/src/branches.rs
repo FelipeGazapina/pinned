@@ -368,6 +368,8 @@ mod tests {
         let writes = |cli: &Path| crate::machine::Headless { cli: cli.to_owned().into(), env: vec![], strip: &[] };
         let nothing = writes(Path::new("/bin/false"));
         run_step(&repo, &GitStep::Init, &nothing, None).unwrap();
+        git(&repo, &["config", "user.name", "pinned test"]);
+        git(&repo, &["config", "user.email", "test@pinned.invalid"]);
         git(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
         git(&repo, &["remote", "add", "origin", remote.to_str().unwrap()]);
         git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
