@@ -125,7 +125,7 @@ impl TestHub {
         std::fs::create_dir_all(dir.join("downloads")).unwrap();
         std::fs::write(dir.join("downloads/pinned-server-x86_64-unknown-linux-musl"), "ELF").unwrap();
         let boxes = FakeBoxes::new(dir.join("boxes"));
-        let mut hub = TestHub { runtime: tokio::runtime::Runtime::new().unwrap(), running: None, url: String::new(), database, dir, boxes, policy, learning, signup, access, team_policy, reports, telemetry: None, sync_limits };
+        let mut hub = TestHub { runtime: runtime(), running: None, url: String::new(), database, dir, boxes, policy, learning, signup, access, team_policy, reports, telemetry: None, sync_limits };
         hub.serve(listen);
         hub
     }
@@ -147,7 +147,7 @@ impl TestHub {
     /// A second hub on this hub's database, key and boxes, as another replica: its runtime and
     /// what it runs. Dropping the runtime stops it.
     fn twin(&self) -> (tokio::runtime::Runtime, pinned_server::Running) {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let runtime = runtime();
         let running = runtime.block_on(pinned_server::start(self.config("127.0.0.1:0"))).unwrap();
         (runtime, running)
     }
@@ -183,7 +183,7 @@ impl TestHub {
     /// Kills the hub mid-whatever, as a deploy does; answers its address for the next (`serve`).
     fn stop(&mut self) -> String {
         let addr = self.running.take().unwrap().addr;
-        let old = std::mem::replace(&mut self.runtime, tokio::runtime::Runtime::new().unwrap());
+        let old = std::mem::replace(&mut self.runtime, runtime());
         old.shutdown_background();
         addr.to_string()
     }
@@ -204,6 +204,10 @@ impl Drop for TestHub {
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap()
 }
 
 fn admin(sql: &str) {
@@ -4951,6 +4955,21 @@ fn the_global_orchestrator_reaches_a_capitao_on_another_machine_and_hears_back()
         Err("mac does not host the global orchestrator (mini does), so it can't send to a Capitão".into())
     );
 
+    let queue = || {
+        let queue = session_tool(&mini_dir, &fleet.global, json!({ "name": "captain_queue", "project": project }))?;
+        Ok::<_, String>(queue["queue"].as_array().unwrap().iter().map(|q| json!([q["position"], q["request_id"], q["first_line"]])).collect::<Vec<_>>())
+    };
+    let unqueue = |id: &str| session_tool(&mini_dir, &fleet.global, json!({ "name": "unqueue", "project": project, "request_id": id }));
+    assert_eq!(queue(), Ok(vec![json!([1, "r-2", "[Orchestrator] Also the footer."]), json!([2, "r-phone", "[Orchestrator] From the phone."])]));
+    assert_eq!(unqueue("r-2"), Ok(json!({ "outcome": "cancelado", "tab": capitao })));
+    assert_eq!(unqueue("r-2"), Ok(json!({ "outcome": "cancelado", "tab": capitao })), "a repeat answers the same");
+    assert_eq!(unqueue("r-1"), Err("r-1 was already delivered; send a correction".into()));
+    assert_eq!(queue(), Ok(vec![json!([1, "r-phone", "[Orchestrator] From the phone."])]));
+    let look = HubCall::Relay { request_id: String::new(), to: RelayTo::CaptainQueue { machine: mac.clone(), path: fleet.site.clone() } };
+    assert_eq!(mac_link.call_hub(look), Err("mac does not host the global orchestrator (mini does), so it can't read a Capitão's queue".into()));
+    let take_back = HubCall::Relay { request_id: "r-phone".into(), to: RelayTo::Unqueue { machine: mac.clone(), path: fleet.site.clone(), sender: "Orchestrator".into() } };
+    assert_eq!(mac_link.call_hub(take_back), Err("mac does not host the global orchestrator (mini does), so it can't take a message back from a Capitão's queue".into()));
+
     fleet.client.wait("mac's Capitão on the hub", |f| {
         f["type"] == "event" && f["machine"] == mac && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == capitao && t["role"] == "orchestrator")
     });
@@ -7619,6 +7638,8 @@ fn a_client_cannot_send_a_call_only_the_hub_sends_and_a_locked_login_still_needs
         json!({ "cmd": "remote_asked", "from": machine.id, "tab": "tab-1", "task": "task-1" }),
         json!({ "cmd": "repo_look", "path": "/w/site", "look": { "look": "overview" } }),
         json!({ "cmd": "enqueue", "path": "/w/site", "text": "Ship it.", "request_id": "r-1", "sender": "Orchestrator" }),
+        json!({ "cmd": "captain_queue", "path": "/w/site" }),
+        json!({ "cmd": "unqueue", "path": "/w/site", "request_id": "r-1", "sender": "Orchestrator" }),
         json!({ "cmd": "cancel_setup_token", "account": "work" }),
     ];
     for call in &hub_only {
@@ -10756,7 +10777,7 @@ struct StallingPostgres {
 
 impl StallingPostgres {
     fn start() -> StallingPostgres {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let runtime = runtime();
         let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
         let port = listener.local_addr().unwrap().port();
         let stalled = Arc::new(std::sync::atomic::AtomicBool::new(false));

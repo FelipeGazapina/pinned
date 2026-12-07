@@ -125,6 +125,20 @@ pub enum ProjectTool {
         #[serde(default, rename = "box", skip_serializing_if = "Option::is_none", deserialize_with = "crate::delegate::box_or_true")]
         boxed: Option<crate::delegate::BoxTarget>,
     },
+    /// The global orchestrator's: what waits in the queue of `project`'s Capitão.
+    CaptainQueue {
+        project: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+    },
+    /// The global orchestrator's: takes its message `request_id` back from the queue of
+    /// `project`'s Capitão before it is typed.
+    Unqueue {
+        project: String,
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+    },
     /// The global orchestrator's: the latest replies of `project`'s Capitão.
     ReadCaptain {
         project: String,
