@@ -1922,6 +1922,8 @@ impl Machine {
             Call::SetProjectAccount { path, account } => json(self.set_project_account(&path, account)?),
             Call::OpenOrchestrator { path } => json(self.open_orchestrator(&path)?),
             Call::Enqueue { path, text, request_id, sender, busy } => json(self.enqueue_to_captain(&path, &text, &request_id, &sender, busy)?),
+            Call::CaptainQueue { path } => Ok(self.captain_queue(&path)),
+            Call::Unqueue { path, request_id, sender } => json(self.unqueue_from_captain(&path, &request_id, &sender)?),
             Call::OrchestratorReport { request_id, report } => json(self.deliver_report(&request_id, &report)?),
             Call::EscalationRequest { escalation } => json(self.receive_escalation(escalation)?),
             Call::EscalationDecision { id, tier, decision } => json(self.receive_escalation_decision(&id, tier, decision)?),
@@ -4032,7 +4034,7 @@ impl Machine {
         }
         let tab = self.open_orchestrator(path)?;
         let project = canonical(path);
-        let sender = if sender.trim().is_empty() { settings.name } else { global::Settings { name: sender.to_owned(), ..global::Settings::default() }.cleaned().name };
+        let sender = signed_as(sender, settings.name);
         let (handoff, progress) = self.hand_to(&tab, &orchestrator_message(&sender, request_id, text), request_id, busy.unwrap_or(settings.busy), &sent)?;
         if matches!(handoff, Handoff::Busy { .. }) {
             return Ok(handoff);
@@ -4043,6 +4045,51 @@ impl Machine {
             self.emit_tabs();
         }
         Ok(handoff)
+    }
+
+    /// What waits to be typed into the Capitão of the project at `path`, in the order it will be
+    /// typed, as `Call::CaptainQueue` answers it.
+    pub fn captain_queue(&self, path: &str) -> Value {
+        let project = canonical(path);
+        let waiting = self.find_tab(&role_env(Role::Orchestrator, &project)).map(|tab| self.delegates.waiting_for(&tab)).unwrap_or_default();
+        let sent = self.sent.lock().unwrap();
+        let queue: Vec<Value> = waiting
+            .iter()
+            .enumerate()
+            .map(|(index, (request, text))| {
+                let first_line = text.lines().next().unwrap_or_default();
+                match request.as_deref().and_then(|request| sent.find(request)) {
+                    Some(s) => json!({ "position": index + 1, "request_id": s.request_id, "sender": s.sender, "at": s.at, "first_line": first_line }),
+                    None => json!({ "position": index + 1, "sender": "pinned", "first_line": first_line }),
+                }
+            })
+            .collect();
+        json!({ "project": project, "queue": queue })
+    }
+
+    /// Takes the message `request_id` that `sender` handed to the Capitão of the project at `path`
+    /// back from its queue before it is typed. It stays in the ledger as cancelled, so a repeat, or
+    /// the same `request_id` sent again, answers cancelado and types nothing. A message that went out
+    /// as delivered stays, though it waits for the pause hook of the Capitão's running turn: the
+    /// Orchestrator was told the Capitão reads it, so it sends a correction instead.
+    pub fn unqueue_from_captain(&self, path: &str, request_id: &str, sender: &str) -> Result<Handoff, String> {
+        let request_id = request_id.trim();
+        let sender = signed_as(sender, self.global_settings().name);
+        let mut sent = self.sent.lock().unwrap();
+        let Some(earlier) = sent.find(request_id).filter(|s| s.project == canonical(path) && s.sender == sender) else {
+            return Err(format!("{request_id} is no message of yours waiting for the Capitão of {path}: only your own messages leave the queue"));
+        };
+        let (tab, progress, handoff) = (earlier.handoff.tab().to_owned(), earlier.progress, earlier.handoff.clone());
+        if matches!(handoff, Handoff::Cancelled { .. }) {
+            return Ok(handoff);
+        }
+        if !matches!(handoff, Handoff::Queued { .. }) || progress != Progress::Queued || !self.delegates.unqueue_request(&tab, request_id) {
+            return Err(format!("{request_id} was already delivered; send a correction"));
+        }
+        let cancelled = sent.cancel(request_id).ok_or_else(|| format!("{request_id} left the ledger"))?;
+        drop(sent);
+        self.emit_tabs();
+        Ok(cancelled)
     }
 
     /// Hands a Capitão's report to this machine's global orchestrator as `CaptainReport::line`,
@@ -4382,6 +4429,30 @@ impl Machine {
             Some(path) => self.enqueue_to_captain(&path.display().to_string(), message, request_id, &sender, None),
             None => self.route_remote(project, machine, message, request_id, &sender),
         }
+    }
+
+    /// The `captain_queue` tool: what waits in the queue of `project`'s Capitão, here or, through
+    /// the hub, on another machine.
+    fn captain_queue_of(&self, project: &str, machine: Option<&str>) -> Result<Value, String> {
+        match self.local_project(project, machine) {
+            Some(path) => Ok(self.captain_queue(&path.display().to_string())),
+            None => {
+                let (machine, path) = self.remote_checkout(project, machine)?;
+                self.call_hub(HubCall::Relay { request_id: String::new(), to: global::RelayTo::CaptainQueue { machine, path } }).map_err(needs_update)
+            }
+        }
+    }
+
+    /// The `unqueue` tool: takes the message `request_id` this orchestrator sent back from the
+    /// queue of `project`'s Capitão, here or, through the hub, on another machine.
+    fn unqueue(&self, project: &str, machine: Option<&str>, request_id: &str) -> Result<Handoff, String> {
+        let sender = self.global_settings().name;
+        let Some(path) = self.local_project(project, machine) else {
+            let (machine, path) = self.remote_checkout(project, machine)?;
+            let answer = self.call_hub(HubCall::Relay { request_id: request_id.to_owned(), to: global::RelayTo::Unqueue { machine, path, sender } }).map_err(needs_update)?;
+            return serde_json::from_value(answer).map_err(|e| format!("the hub answered the unqueue with something unreadable: {e}"));
+        };
+        self.unqueue_from_captain(&path.display().to_string(), request_id, &sender)
     }
 
     /// `send_to_captain` with `box`: the hub opens the Capitão of `project`'s repository in an
@@ -4835,6 +4906,14 @@ impl Machine {
             ProjectTool::SendToCaptain { project, message, request_id, machine, boxed: None } => {
                 only_global()?;
                 text_json(self.send_to_captain(&project, machine.as_deref(), &message, &request_id)?)
+            }
+            ProjectTool::CaptainQueue { project, machine } => {
+                only_global()?;
+                text_json(self.captain_queue_of(&project, machine.as_deref())?)
+            }
+            ProjectTool::Unqueue { project, request_id, machine } => {
+                only_global()?;
+                text_json(self.unqueue(&project, machine.as_deref(), &request_id)?)
             }
             ProjectTool::ReadCaptain { project, machine } => {
                 only_global()?;
@@ -8980,6 +9059,16 @@ fn with_remote(mut body: Value, remote: &crate::delegate::RemoteTarget) -> Value
         body["next"] = json!("the hub is still starting it, so do not start it again: call task_status with this taskId, and it ends here as failed if the start does not finish");
     }
     body
+}
+
+/// The name a message from `sender` is signed with: blank takes `default`, this machine's
+/// orchestrator name.
+fn signed_as(sender: &str, default: String) -> String {
+    if sender.trim().is_empty() {
+        default
+    } else {
+        global::Settings { name: sender.to_owned(), ..global::Settings::default() }.cleaned().name
+    }
 }
 
 fn needs_update(e: String) -> String {
@@ -15727,6 +15816,207 @@ while True:
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
+    fn unqueue(m: &Machine, path: &str, request_id: &str) -> Result<Value, String> {
+        m.call(Call::Unqueue { path: path.into(), request_id: request_id.into(), sender: String::new() })
+    }
+
+    /// A Capitão that took "Ship the form." from the orchestrator and works on it, then compacts, with
+    /// "Then the footer." (r-2) and "And the docs." (r-3) waiting in its queue: a compaction holds
+    /// what a pause would hand over.
+    #[cfg(unix)]
+    fn busy_captain_with_two_waiting(name: &str) -> (Arc<Machine>, PathBuf, String, TabId, PathBuf) {
+        let dir = temp(name);
+        let project = dir.join("site");
+        std::fs::create_dir_all(&project).unwrap();
+        let file = dir.join("typed.bin");
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let path = project.display().to_string();
+        let tab = idle_captain(&m, &path, &file);
+        assert_eq!(enqueue(&m, &path, "Ship the form.", "r-1"), Ok(json!({ "outcome": "entregue", "tab": tab })));
+        assert_eq!(typed(&file, SHIP_THE_FORM), SHIP_THE_FORM);
+        m.tab(&tab, |t| t.compacting_since = Some(Instant::now())).unwrap();
+        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })));
+        assert_eq!(enqueue(&m, &path, "And the docs.\nAll of them.", "r-3"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 2 })));
+        (m, dir, path, tab, file)
+    }
+
+    #[cfg(unix)]
+    const SHIP_THE_FORM: &[u8] = b"\x1b[200~[Message from Orchestrator, request r-1]\nShip the form.\x1b[201~\r";
+
+    #[test]
+    #[cfg(unix)]
+    fn unqueue_takes_back_a_waiting_message_so_the_next_moves_up_and_alone_is_typed() {
+        let (m, dir, path, tab, file) = busy_captain_with_two_waiting("unqueue-first");
+
+        assert_eq!(unqueue(&m, &path, "r-2"), Ok(json!({ "outcome": "cancelado", "tab": tab })));
+        let at = m.sent.lock().unwrap().find("r-3").unwrap().at;
+        assert_eq!(
+            m.call(Call::CaptainQueue { path: path.clone() }),
+            Ok(json!({ "project": path, "queue": [{ "position": 1, "request_id": "r-3", "sender": "Orchestrator", "at": at, "first_line": "[Message from Orchestrator, request r-3]" }] }))
+        );
+        assert_eq!(m.view(&tab).unwrap().queued, 1);
+
+        m.record_event(AgentEvent { reply: Some("Shipped.".into()), ..hook(&tab, AgentStatus::Done) });
+        let typed_now = [SHIP_THE_FORM, b"\x1b[200~[Message from Orchestrator, request r-3]\nAnd the docs.\nAll of them.\x1b[201~\r"].concat();
+        assert_eq!(typed(&file, &typed_now), typed_now);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(std::fs::read(&file).unwrap(), typed_now, "the taken-back message was typed");
+        assert_eq!(m.call(Call::CaptainQueue { path: path.clone() }), Ok(json!({ "project": path, "queue": [] })));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unqueue_refuses_a_message_already_delivered() {
+        let (m, dir, path, tab, file) = busy_captain_with_two_waiting("unqueue-delivered");
+
+        assert_eq!(unqueue(&m, &path, "r-1"), Err("r-1 was already delivered; send a correction".into()));
+        m.record_event(AgentEvent { reply: Some("Shipped.".into()), ..hook(&tab, AgentStatus::Done) });
+        let all = [SHIP_THE_FORM, b"\x1b[200~[Message from Orchestrator, request r-2]\nThen the footer.\n[Message from Orchestrator, request r-3]\nAnd the docs.\nAll of them.\x1b[201~\r"].concat();
+        assert_eq!(typed(&file, &all), all);
+        assert_eq!(unqueue(&m, &path, "r-2"), Err("r-2 was already delivered; send a correction".into()), "a drained message is typed");
+        assert_eq!(m.sent.lock().unwrap().find("r-2").map(|s| s.progress), Some(Progress::InFlight));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unqueue_leaves_a_message_delivered_for_the_next_pause_that_no_pause_read_yet() {
+        let (m, dir, path, sock, file, tab) = working_captain("unqueue-pause");
+        assert_eq!(enqueue(&m, &path, "Ship the form.", "r-1"), Ok(json!({ "outcome": "entregue", "tab": tab })));
+
+        assert_eq!(unqueue(&m, &path, "r-1"), Err("r-1 was already delivered; send a correction".into()));
+        assert_eq!(m.sent.lock().unwrap().find("r-1").map(|s| (s.handoff.clone(), s.progress)), Some((Handoff::Delivered { tab: tab.clone() }, Progress::Queued)), "the unqueue cancelled it");
+        let at = m.sent.lock().unwrap().find("r-1").unwrap().at;
+        assert_eq!(
+            m.call(Call::CaptainQueue { path: path.clone() }),
+            Ok(json!({ "project": path, "queue": [{ "position": 1, "request_id": "r-1", "sender": "Orchestrator", "at": at, "first_line": "[Message from Orchestrator, request r-1]" }] })),
+            "the unqueue took it out of the queue"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(std::fs::read(&file).unwrap(), b"", "the unqueue typed it");
+        assert_eq!(ask(&sock, &pause(&tab)), Ok("[Message from Orchestrator, request r-1]\nShip the form.".into()), "the next pause no longer reads it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_cancelled_request_id_answers_cancelado_again_and_types_nothing() {
+        let (m, dir, path, tab, file) = busy_captain_with_two_waiting("unqueue-repeat");
+
+        let cancelled = Ok(json!({ "outcome": "cancelado", "tab": tab }));
+        assert_eq!(unqueue(&m, &path, "r-2"), cancelled);
+        assert_eq!(unqueue(&m, &path, "r-2"), cancelled, "a repeated unqueue");
+        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), cancelled, "the same request_id sent again");
+        assert_eq!(unqueue(&m, &path, "r-3"), Ok(json!({ "outcome": "cancelado", "tab": tab })));
+        assert_eq!(m.call(Call::CaptainQueue { path: path.clone() }), Ok(json!({ "project": path, "queue": [] })));
+
+        m.record_event(AgentEvent { reply: Some("Shipped.".into()), ..hook(&tab, AgentStatus::Done) });
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(std::fs::read(&file).unwrap(), SHIP_THE_FORM, "a cancelled message was typed");
+        assert_eq!(m.sent.lock().unwrap().find("r-2").map(|s| s.handoff.clone()), Some(Handoff::Cancelled { tab: tab.clone() }));
+
+        let reloaded = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        assert_eq!(enqueue(&reloaded, &path, "Then the footer.", "r-2"), cancelled, "the same request_id sent after a restart");
+        assert_eq!(unqueue(&reloaded, &path, "r-2"), cancelled, "an unqueue repeated after a restart");
+        assert_eq!(std::fs::read(&file).unwrap(), SHIP_THE_FORM, "a cancelled message was typed after a restart");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_unqueue_retried_after_a_crash_between_the_two_ledger_writes_answers_cancelado_and_types_nothing() {
+        let (m, dir, path, tab, file) = busy_captain_with_two_waiting("unqueue-crash");
+        let (ledger, cancelled_file) = (dir.join("config").join("captain-requests.json"), dir.join("config").join("captain-requests-cancelled.json"));
+        let before = std::fs::read(&ledger).unwrap();
+
+        assert_eq!(unqueue(&m, &path, "r-2"), Ok(json!({ "outcome": "cancelado", "tab": tab })));
+        std::fs::write(&ledger, &before).unwrap();
+        let ids = |file: &Path| serde_json::from_slice::<Vec<Value>>(&std::fs::read(file).unwrap()).unwrap().iter().map(|e| e["request_id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!((ids(&ledger), ids(&cancelled_file)), (vec!["r-1".to_owned(), "r-2".into(), "r-3".into()], vec!["r-2".to_owned()]), "the crash left r-2 in both files");
+
+        let reloaded = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        assert_eq!(unqueue(&reloaded, &path, "r-2"), Ok(json!({ "outcome": "cancelado", "tab": tab })), "the unqueue retried after the crash");
+        assert_eq!(enqueue(&reloaded, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "cancelado", "tab": tab })), "the same request_id sent after the crash");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(std::fs::read(&file).unwrap(), SHIP_THE_FORM, "a cancelled message was typed after the crash");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unqueue_refuses_another_projects_path_and_a_request_id_that_was_never_sent() {
+        let (m, dir, path, tab, _file) = busy_captain_with_two_waiting("unqueue-unknown");
+        let elsewhere = dir.join("other").display().to_string();
+
+        assert_eq!(
+            unqueue(&m, &elsewhere, "r-2"),
+            Err(format!("r-2 is no message of yours waiting for the Capitão of {elsewhere}: only your own messages leave the queue"))
+        );
+        assert_eq!(
+            unqueue(&m, &path, "r-never"),
+            Err(format!("r-never is no message of yours waiting for the Capitão of {path}: only your own messages leave the queue"))
+        );
+        assert_eq!(m.view(&tab).unwrap().queued, 2, "a refused unqueue took a message out");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_escalation_notice_or_another_senders_message_never_leaves_the_queue() {
+        let (m, dir, path, tab, _file) = busy_captain_with_two_waiting("unqueue-notice");
+        assert_eq!(m.deliver_escalation_notice(&tab, "[pinned] Escalation esc-1: may the worker run Bash?", "remote-cap:esc-1"), Ok(Handoff::Queued { tab: tab.clone(), position: 3 }));
+        let other = Call::Enqueue { path: path.clone(), text: "Rebase first.".into(), request_id: "r-api".into(), sender: "Capitão api".into(), busy: None };
+        assert_eq!(m.call(other), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 3 })));
+
+        let not_yours = |id: &str| Err(format!("{id} is no message of yours waiting for the Capitão of {path}: only your own messages leave the queue"));
+        assert_eq!(unqueue(&m, &path, "remote-cap:esc-1"), not_yours("remote-cap:esc-1"));
+        assert_eq!(unqueue(&m, &path, "r-api"), not_yours("r-api"));
+        assert_eq!(unqueue(&m, &path, "r-2"), Ok(json!({ "outcome": "cancelado", "tab": tab })));
+        let queue = m.call(Call::CaptainQueue { path: path.clone() }).unwrap();
+        let rows: Vec<Value> = queue["queue"].as_array().unwrap().iter().map(|q| json!([q["position"], q["request_id"], q["sender"], q["first_line"]])).collect();
+        assert_eq!(
+            rows,
+            [
+                json!([1, "r-3", "Orchestrator", "[Message from Orchestrator, request r-3]"]),
+                json!([2, null, "pinned", "[pinned] Escalation esc-1: may the worker run Bash?"]),
+                json!([3, "r-api", "Capitão api", "[Message from Capitão api, request r-api]"]),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn captain_queue_and_unqueue_reach_a_capitao_on_another_machine_through_the_hub() {
+        let dir = temp("global-unqueue");
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let relayed: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let seen = relayed.clone();
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::Overview => Err("not this test's".into()),
+            HubCall::Relay { request_id, to } => {
+                let to = serde_json::to_value(&to).unwrap();
+                seen.lock().unwrap().push(json!([request_id, to]));
+                match to["kind"].as_str() {
+                    Some("captain_queue") => Ok(json!({ "project": "/w/site", "queue": [] })),
+                    _ => Ok(json!({ "outcome": "cancelado", "tab": "tab-b-1" })),
+                }
+            }
+            _ => Err("not this test's".into()),
+        }));
+        assert_eq!(m.captain_queue_of("m-book:/w/site", None), Ok(json!({ "project": "/w/site", "queue": [] })));
+        assert_eq!(m.unqueue("/w/site", Some("m-book"), "r-2"), Ok(Handoff::Cancelled { tab: "tab-b-1".into() }));
+        assert_eq!(
+            *relayed.lock().unwrap(),
+            [
+                json!(["", { "kind": "captain_queue", "machine": "m-book", "path": "/w/site" }]),
+                json!(["r-2", { "kind": "unqueue", "machine": "m-book", "path": "/w/site", "sender": "Orchestrator" }]),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A local command the user types, such as `/effort`, starts no turn and fires no hook. Once
     /// `IDLE_NOTICE_GRACE` has passed its submit no longer holds the Capitão's queue.
     #[test]
@@ -16583,6 +16873,8 @@ while True:
 
         let plain = m.open_tab(Some(path.clone()), false).unwrap();
         assert_eq!(tool(&plain, &send.replace("r-1", "r-3")), Err("only the global orchestrator has this tool".into()));
+        assert_eq!(tool(&plain, &format!(r#""name":"captain_queue","project":"{path}""#)), Err("only the global orchestrator has this tool".into()));
+        assert_eq!(tool(&plain, &format!(r#""name":"unqueue","project":"{path}","request_id":"r-1""#)), Err("only the global orchestrator has this tool".into()));
         assert_eq!(tool(&plain, r#""name":"tell_orchestrator","text":"Halfway.""#), Err("only a project's Capitão reports to the global orchestrator".into()));
         let capitao = sent["tab"].as_str().unwrap();
         assert_eq!(tool(capitao, r#""name":"tell_orchestrator","text":"Halfway.""#), Err("this machine is not linked to a hub".into()), "a machine that hosts no orchestrator reports through the hub");
