@@ -40,6 +40,7 @@ const NODE_TYPES = new Set([
   "page",
   "stage-picked",
   "reply",
+  "post-in-channel",
   "file-issue",
   "take-issue",
   "move-column",
@@ -306,6 +307,9 @@ function sanitizeNode(raw, { keepWatch = false } = {}) {
       return { ...base, type: "stage-picked" };
     case "reply":
       return { ...base, type: "reply", text: str(raw.text) };
+    // A channel belongs to the author's workspace, so the file keeps only the message.
+    case "post-in-channel":
+      return { ...base, type: "post-in-channel", text: str(raw.text) };
     case "file-issue":
       return { ...base, type: "file-issue", title: str(raw.title), description: str(raw.description) };
     case "take-issue":
@@ -633,6 +637,8 @@ function expandNode(node, triggerWatch) {
       return { ...base, type: "stage-picked" };
     case "reply":
       return { ...base, type: "reply", text: node.text };
+    case "post-in-channel":
+      return { ...base, type: "post-in-channel", channel: "", text: node.text };
     case "file-issue":
       return { ...base, type: "file-issue", team: "", label: "", assignee: "", title: node.title, description: node.description };
     case "take-issue":

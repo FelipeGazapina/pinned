@@ -510,6 +510,28 @@ test("talk and session steps wire an error port", () => {
   assert.deepEqual(ports({ type: "reply", text: "" }).map((p) => p.id), [OUT]);
 });
 
+test("post-in-channel is a picker step with one out port that validate accepts under every trigger that starts a run by message or event", () => {
+  resetIds(0);
+  const trigger = (id, watch) => ({ id, name: "Trigger", position: [0, 0], type: "trigger", watch });
+  const linear = trigger("t-lin", { kind: "linear-label", label: "claude" });
+  const node = newNode("post-in-channel", { nodes: [linear], edges: [] }, "t-lin");
+  assert.deepEqual(node, { id: "post-in-channel-1", name: "Post in a channel", position: [0, 0], type: "post-in-channel", channel: "", text: "" });
+  assert.deepEqual(ports(node), [{ id: OUT, label: "" }]);
+  assert.equal(PICKER_TYPES[PICKER_TYPES.indexOf("reply") + 1], "post-in-channel");
+  assert.equal(newNode("post-in-channel", { nodes: [linear, node], edges: [] }, "t-lin").name, "Post in a channel 2");
+
+  const filled = { ...node, channel: "engg-chat", text: "hi" };
+  for (const watch of [
+    { kind: "observability", source: { kind: "posthog" } },
+    { kind: "github-issue", repo: "acme/app", label: "" },
+    { kind: "linear-label", label: "claude" },
+    { kind: "slack-mention", channel: "support" },
+  ]) {
+    const graph = { nodes: [trigger("t", watch), filled], edges: [{ from: "t", port: OUT, to: filled.id }] };
+    assert.equal(validate(graph, () => true), null, watch.kind);
+  }
+});
+
 test("groups box the named steps", () => {
   resetIds(0);
   const graph = {

@@ -132,6 +132,25 @@ test("a workflow with no bot of its own counts for the default bot only when it 
   assert.doesNotMatch(card(context), /Used by/);
 });
 
+test("a PostHog workflow with a post-in-channel step and no bot of its own is used by the default bot; a called one holds none", () => {
+  const posting = (name, watch) =>
+    workflow(name, {
+      trigger: { kind: "observability", source: { kind: "posthog", project: "" } },
+      graph: {
+        nodes: [
+          { id: "t", name: "Trigger", position: [0, 0], type: "trigger", watch },
+          { id: "p", name: "Post in a channel", position: [230, 0], type: "post-in-channel", channel: "engg-chat", text: "{{trigger.title}}" },
+        ],
+        edges: [{ from: "t", port: "out", to: "p" }],
+      },
+    });
+  const { context } = load({ bots: [SUPPORT, OPS], connectors: [posting("PostHog errors", { kind: "observability", source: { kind: "posthog", project: "" } }), posting("Answer", { kind: "called" })] });
+  const html = card(context);
+  assert.equal(html.match(/Used by: PostHog errors/g).length, 1, "listed once, under the default bot");
+  assert.ok(html.indexOf("Used by: PostHog errors") < html.indexOf("<h3>Globex</h3>"), "the default bot is the first workspace's");
+  assert.doesNotMatch(html, /Answer/);
+});
+
 test("connecting a new bot says it was added and lists it", async () => {
   const { context, byId } = load({
     bots: [SUPPORT],

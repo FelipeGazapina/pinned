@@ -305,6 +305,24 @@ test("exportWorkflow and parseWorkflowImport sanitize all 15 graph node types st
   assert.equal(pById["n-call"].workflow, "");
 });
 
+test("post-in-channel exports its message and never its channel; an import gives the step an empty channel and the same text", () => {
+  const text = "{{vars.slack_message}} for {{trigger.title}}";
+  const trigger = { kind: "observability", source: { kind: "posthog", project: "" } };
+  const graph = {
+    nodes: [
+      { id: "t", name: "Start", position: [0, 0], type: "trigger", watch: trigger },
+      { id: "p", name: "Tell the team", position: [230, 0], type: "post-in-channel", channel: "#ops-private", text },
+    ],
+    edges: [{ from: "t", port: "out", to: "p" }],
+  };
+  const exported = exportWorkflow({ name: "Post", trigger, graph });
+  assert.deepEqual(exported.graph.nodes[1], { id: "p", name: "Tell the team", position: [230, 0], type: "post-in-channel", text });
+  assert.doesNotMatch(JSON.stringify(exported), /ops-private/);
+
+  const personal = toPersonalDraft(parseWorkflowImport(JSON.stringify(exported)));
+  assert.deepEqual(personal.graph.nodes[1], { id: "p", name: "Tell the team", position: [230, 0], type: "post-in-channel", channel: "", text });
+});
+
 test("a workflow this app can't carry whole is refused, never exported or imported as something else", () => {
   const graph = (...nodes) => ({ nodes: [{ id: "t", name: "T", position: [0, 0], type: "trigger", watch: { kind: "manual" } }, ...nodes], edges: [] });
   const flow = (over) => ({ name: "Flow", trigger: { kind: "manual" }, ...over });
