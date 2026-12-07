@@ -2149,6 +2149,7 @@ mod tests {
             branch_on: None,
             gate: Gate::Direct,
             fallback: Fallback::None,
+            reads_session: false,
         });
         let lib = library(vec![(
             "c1",
@@ -2215,6 +2216,7 @@ mod tests {
             branch_on: None,
             gate: Gate::Direct,
             fallback: Fallback::None,
+            reads_session: false,
         });
         let switched = |cases: Vec<Case>, stop_port: &str| {
             library(vec![(
@@ -2327,6 +2329,7 @@ mod tests {
                             branch_on: None,
                             gate: Gate::Direct,
                             fallback: Fallback::None,
+                            reads_session: false,
                         }),
                     ),
                     node("s", "Switch", agent_switch(vec![case("no", "no")])),
@@ -3183,6 +3186,7 @@ mod tests {
             branch_on: branch_on.map(str::to_owned),
             gate,
             fallback,
+            reads_session: false,
         }
     }
 
@@ -3273,6 +3277,7 @@ mod tests {
             branch_on: Some("kind".into()),
             gate: Gate::Direct,
             fallback: Fallback::None,
+            reads_session: false,
         };
         let file = NodeKind::FileIssue {
             team: "Bloom".into(),
@@ -3350,6 +3355,7 @@ mod tests {
             branch_on: None,
             gate: Gate::Direct,
             fallback: Fallback::None,
+            reads_session: false,
         });
         library(vec![("c1", chain(vec![("t", "Trigger", trigger()), ("sort", "Sort", sort), ("k", "Ask Claude", talk("first"))]))])
     }

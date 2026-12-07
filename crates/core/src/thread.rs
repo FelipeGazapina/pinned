@@ -398,6 +398,16 @@ pub fn last_reply(file: &Path) -> std::io::Result<Option<String>> {
     Ok(None)
 }
 
+/// The last text the assistant wrote in `page`, a `Call::Thread` answer, when its turn ended on
+/// that text. Thinking, notes, model changes and linked pull requests are passed over; any other
+/// last item, a tool call or the user's prompt, means the turn ended without a reply.
+pub fn reply_in_page(page: &Value) -> Option<String> {
+    let items = page["items"].as_array()?;
+    let last = items.iter().rev().find(|item| !matches!(item["kind"].as_str(), Some("thinking" | "note" | "model" | "pr")))?;
+    let text = last["text"].as_str().filter(|text| last["kind"] == "text" && !text.trim().is_empty())?;
+    Some(text.to_owned())
+}
+
 /// Whether a prompt is one Claude Code delivers on its own, not one the user typed: a background
 /// task handing back, or a message from another session.
 pub fn delivered(prompt: &str) -> bool {
@@ -841,6 +851,43 @@ pub(crate) fn clip(text: &str, chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reply_in_a_page_is_the_text_its_turn_ended_on() {
+        let page = serde_json::json!({ "items": [
+            { "kind": "user", "id": "u1", "at": "t", "text": "Investigate the outage", "images": 0 },
+            { "kind": "text", "id": "a1", "at": "t", "text": "Looking." },
+            { "kind": "tool", "id": "a2", "at": "t", "name": "Bash", "summary": "logs", "detail": "" },
+            { "kind": "result", "tool": "a2", "at": "t", "error": false, "text": "500s since 09:12" },
+            { "kind": "text", "id": "a3", "at": "t", "text": "Checkout is down for every user." },
+            { "kind": "thinking", "id": "a4", "at": "t", "text": "done" },
+            { "kind": "note", "id": "n1", "at": "t", "text": "Set model to Opus" },
+            { "kind": "model", "name": "Opus 5.5" },
+            { "kind": "pr", "number": 7, "url": "https://github.com/acme/app/pull/7", "repo": "acme/app", "at": "t" },
+        ], "next": 0, "reset": false });
+        assert_eq!(reply_in_page(&page), Some("Checkout is down for every user.".to_owned()));
+
+        let on_a_tool = serde_json::json!({ "items": [
+            { "kind": "text", "id": "a1", "at": "t", "text": "Looking." },
+            { "kind": "tool", "id": "a2", "at": "t", "name": "Bash", "summary": "logs", "detail": "" },
+        ] });
+        assert_eq!(reply_in_page(&on_a_tool), None);
+        let on_a_result = serde_json::json!({ "items": [
+            { "kind": "text", "id": "a1", "at": "t", "text": "Looking." },
+            { "kind": "tool", "id": "a2", "at": "t", "name": "Bash", "summary": "logs", "detail": "" },
+            { "kind": "result", "tool": "a2", "at": "t", "error": false, "text": "500s since 09:12" },
+            { "kind": "thinking", "id": "a3", "at": "t", "text": "hmm" },
+        ] });
+        assert_eq!(reply_in_page(&on_a_result), None, "thinking after a tool's result is no reply");
+        let only_thinking = serde_json::json!({ "items": [
+            { "kind": "text", "id": "a0", "at": "t", "text": "The turn before." },
+            { "kind": "user", "id": "u1", "at": "t", "text": "And now?", "images": 0 },
+            { "kind": "thinking", "id": "a1", "at": "t", "text": "hmm" },
+        ] });
+        assert_eq!(reply_in_page(&only_thinking), None, "the turn before is not this turn's reply");
+        assert_eq!(reply_in_page(&serde_json::json!({ "items": [] })), None);
+        assert_eq!(reply_in_page(&serde_json::json!({})), None);
+    }
 
     /// Reads the transcript `PINNED_BENCH_TRANSCRIPT` names to its end, a page at a time as the
     /// app view does, and prints what the process holds before and after, as `footprint` reads it.

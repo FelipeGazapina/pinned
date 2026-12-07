@@ -160,6 +160,7 @@ fn classify(ask: &Ask, questions: Vec<Question>, branch_on: Option<String>) -> N
         branch_on,
         gate: Gate::Direct,
         fallback: Fallback::None,
+        reads_session: false,
     })
 }
 
@@ -184,6 +185,7 @@ fn lay_decide(built: &mut Built, column: i32, tails: &[Tail], decide: &Decide) {
             branch_on: Some("category".into()),
             gate: Gate::Decide { unsure_below: connectors::UNSURE_BELOW, page_at: connectors::MIN_CONFIDENCE_TO_PAGE },
             fallback,
+            reads_session: false,
         }),
     );
     built.link(tails, &id);
@@ -435,6 +437,7 @@ mod tests {
                             branch_on: None,
                             gate: Gate::Direct,
                             fallback: Fallback::None,
+                            reads_session: false,
                         }),
                     ),
                     switched("switch-0", "Stops when kind is question", 2, "kind", &[("question", "question")]),
@@ -471,6 +474,7 @@ mod tests {
                 branch_on: None,
                 gate: Gate::Direct,
                 fallback: Fallback::None,
+                reads_session: false,
             }),
         );
         let graph = Graph {
@@ -513,6 +517,7 @@ mod tests {
                 branch_on: None,
                 gate: Gate::Direct,
                 fallback: Fallback::None,
+                reads_session: false,
             }),
         )
     }
@@ -591,6 +596,7 @@ mod tests {
                             branch_on: Some("category".into()),
                             gate: Gate::Decide { unsure_below: connectors::UNSURE_BELOW, page_at: connectors::MIN_CONFIDENCE_TO_PAGE },
                             fallback: Fallback::None,
+                            reads_session: false,
                         }),
                     ),
                     node("call-error", "error", at(2, 0), NodeKind::Call { workflow: "c2".into() }),

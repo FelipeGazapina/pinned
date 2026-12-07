@@ -322,6 +322,10 @@ pub struct Classify {
     pub gate: Gate,
     #[serde(default)]
     pub fallback: Fallback,
+    /// Also reads the last reply of the run's session, framed as untrusted text, besides the
+    /// trigger. A session step must come before it on every path.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads_session: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema)]
@@ -553,6 +557,29 @@ impl Graph {
             }
         }
         self.check_capabilities(allow_legacy_thread_steps)?;
+        self.check_reads_session()?;
+        Ok(())
+    }
+
+    /// A classify that reads the session's reply needs a `talk` or `session` step before it on
+    /// every path from a trigger: the walk from the triggers stops at each of those, and must not
+    /// reach it.
+    fn check_reads_session(&self) -> Result<(), String> {
+        let mut reached: BTreeSet<&NodeId> = BTreeSet::new();
+        let mut stack: Vec<&NodeId> = self.triggers().iter().map(|node| &node.id).collect();
+        while let Some(id) = stack.pop() {
+            if !reached.insert(id) {
+                continue;
+            }
+            let Some(node) = self.node(id) else { continue };
+            if let NodeKind::Classify(Classify { reads_session: true, .. }) = &node.kind {
+                return Err(format!("\"{}\" reads the session's reply, so a session step must come before it on every path", node.name));
+            }
+            if matches!(node.kind, NodeKind::Talk { .. } | NodeKind::Session(_)) {
+                continue;
+            }
+            stack.extend(self.edges.iter().filter(|edge| &edge.from == id).map(|edge| &edge.to));
+        }
         Ok(())
     }
 
@@ -803,7 +830,55 @@ mod tests {
             branch_on: branch_on.map(str::to_owned),
             gate,
             fallback,
+            reads_session: false,
         })
+    }
+
+    fn reading_session(name: &str) -> Node {
+        let NodeKind::Classify(classify) = classify(Some("kind"), &[("urgent", "Urgent"), ("low", "Low")], Gate::Direct, Fallback::None) else { unreachable!() };
+        node("sort", name, NodeKind::Classify(Classify { reads_session: true, ..classify }))
+    }
+
+    #[test]
+    fn a_classify_that_reads_the_session_needs_a_session_step_on_every_path() {
+        let none = BTreeSet::new();
+        let trigger = node("trigger", "Start", NodeKind::Trigger { watch: Watch::Manual });
+        let investigate = node("look", "Investigate", NodeKind::Session(SessionSetup::default()));
+        let talk = node("talk", "Ask", NodeKind::Talk { prompt: "look".into() });
+        let route = node("route", "Route", classify(Some("kind"), &[("a", "A"), ("b", "B")], Gate::Direct, Fallback::None));
+        let sort = reading_session("Classify severity");
+
+        let after_session = Graph { nodes: vec![trigger.clone(), investigate.clone(), sort.clone()], edges: vec![edge("trigger", "out", "look"), edge("look", "out", "sort")] };
+        assert_eq!(after_session.validate(&|_| false, &none), Ok(()));
+        let each_branch_talks = Graph {
+            nodes: vec![trigger.clone(), route.clone(), investigate.clone(), talk.clone(), sort.clone()],
+            edges: vec![edge("trigger", "out", "route"), edge("route", "a", "look"), edge("route", "b", "talk"), edge("look", "out", "sort"), edge("talk", "error", "sort")],
+        };
+        assert_eq!(each_branch_talks.validate(&|_| false, &none), Ok(()), "a session step on both branches");
+
+        let error = Err("\"Classify severity\" reads the session's reply, so a session step must come before it on every path".to_owned());
+        let straight = Graph { nodes: vec![trigger.clone(), sort.clone()], edges: vec![edge("trigger", "out", "sort")] };
+        assert_eq!(straight.validate(&|_| false, &none), error);
+        let one_branch_skips = Graph {
+            nodes: vec![trigger.clone(), route, investigate.clone(), sort.clone()],
+            edges: vec![edge("trigger", "out", "route"), edge("route", "a", "look"), edge("route", "b", "sort"), edge("look", "out", "sort")],
+        };
+        assert_eq!(one_branch_skips.validate(&|_| false, &none), error, "the b branch reaches it with no session step");
+        let before_the_session = Graph { nodes: vec![trigger, sort, investigate], edges: vec![edge("trigger", "out", "sort"), edge("sort", "urgent", "look")] };
+        assert_eq!(before_the_session.validate(&|_| false, &none), error);
+    }
+
+    #[test]
+    fn reads_session_is_written_only_when_on() {
+        let NodeKind::Classify(off) = classify(None, &[("a", "A")], Gate::Direct, Fallback::None) else { unreachable!() };
+        let json = serde_json::to_value(&off).unwrap();
+        assert_eq!(json.get("readsSession"), None, "the default leaves the stored graph as it was");
+        assert_eq!(serde_json::from_value::<Classify>(json.clone()).unwrap().reads_session, false);
+        let mut on = json;
+        on["readsSession"] = serde_json::json!(true);
+        let read: Classify = serde_json::from_value(on.clone()).unwrap();
+        assert!(read.reads_session);
+        assert_eq!(serde_json::to_value(&read).unwrap(), on);
     }
 
     #[test]

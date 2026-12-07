@@ -22,8 +22,12 @@ use tokio::sync::Notify;
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 const INTERVAL: Duration = Duration::from_secs(60);
-/// Prefix of an open failure that stays on this run. The rest is what the check reports.
-const TRY_OPEN_AGAIN: &str = "try the session step again\n";
+/// Prefix of a step failure that stays on this run: the next pass performs the same step again.
+/// The rest is what the check reports.
+const TRY_STEP_AGAIN: &str = "try this step again\n";
+/// The most of a session's reply a classify reads: its last characters, after `START_CUT`.
+const SESSION_REPLY_CHARS: usize = 8_000;
+const START_CUT: &str = "… [start cut]";
 /// How far back a check takes a Linear change trigger's changes. A check whose workflow's `since`
 /// is older (pinned was away) reads from `now - CATCH_UP` and skips the rest, counted per workflow
 /// (`ChangeCounts::skipped_away`), so coming back fires no backlog.
@@ -2390,6 +2394,12 @@ pub enum Replies {
 
 pub type Pending<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
 
+/// Reads the newest page of a run's session in `tab` on `machine`, as `Call::Thread` answers it, so
+/// a classify can read the session's last reply. A hub asks the machine; the app reads its own tab.
+pub trait SessionReader: Send + Sync {
+    fn read(&self, machine: String, tab: String) -> Pending<Result<Value, String>>;
+}
+
 /// A hub's team decides, once per event and before anything outside pinned happens for it (no
 /// Ask model call, no graph step, no Linear or Slack call), whether it runs now. A person's
 /// connectors have none, so they run every event as before.
@@ -3731,6 +3741,11 @@ pub struct Connectors {
     boot_failed: Mutex<std::collections::HashSet<String>>,
     /// A hub's team's admission (`Admission`); none on a person's account.
     admission: std::sync::OnceLock<std::sync::Arc<dyn Admission>>,
+    /// Reads a run's session for a classify that reads its reply (`SessionReader`).
+    session_reader: std::sync::OnceLock<std::sync::Arc<dyn SessionReader>>,
+    /// Classify steps, by run and node, that found no reply from the session once already: the
+    /// next miss fails the step.
+    reply_missed: Mutex<std::collections::HashSet<(runner::RunId, crate::graph::NodeId)>>,
     /// Admitted graph runs whose session has not opened, by connector and `subject_key`: a run
     /// that ends before one releases its place.
     holding: Mutex<std::collections::HashSet<(String, String)>>,
@@ -3931,6 +3946,8 @@ impl Connectors {
             box_failures: Mutex::new(vec![]),
             boot_failed: Mutex::new(std::collections::HashSet::new()),
             admission: std::sync::OnceLock::new(),
+            session_reader: std::sync::OnceLock::new(),
+            reply_missed: Mutex::new(std::collections::HashSet::new()),
             holding: Mutex::new(std::collections::HashSet::new()),
             apps_read: Mutex::new(vec![]),
             claimer: new_claimer(),
@@ -3961,6 +3978,11 @@ impl Connectors {
     /// Makes every event of these connectors ask `admission` first. Set once, by a hub, for a team.
     pub fn set_admission(&self, admission: std::sync::Arc<dyn Admission>) {
         let _ = self.admission.set(admission);
+    }
+
+    /// Lets a classify read its run's session (`SessionReader`). Set once, by a hub or the app.
+    pub fn set_session_reader(&self, reader: std::sync::Arc<dyn SessionReader>) {
+        let _ = self.session_reader.set(reader);
     }
 
     /// An event waited and its place is now granted (`Admission::granted`): checks now, so it
@@ -8050,6 +8072,15 @@ fn classify_text(trigger: &TriggerInput, thread: Option<&str>, framed: bool) -> 
     }
 }
 
+/// The last `SESSION_REPLY_CHARS` characters of a session's `reply`, after `START_CUT` when it was longer.
+fn cut_reply(reply: &str) -> String {
+    let count = reply.chars().count();
+    match count > SESSION_REPLY_CHARS {
+        true => format!("{START_CUT}\n{}", reply.chars().skip(count - SESSION_REPLY_CHARS).collect::<String>()),
+        false => reply.to_owned(),
+    }
+}
+
 /// Direct classify answers, one group per model, in the order the run logged them.
 fn direct_answers(run: &runner::Run, library: &runner::Library) -> Vec<ClassifyAnswers> {
     let mut grouped: Vec<ClassifyAnswers> = vec![];
@@ -9087,10 +9118,11 @@ impl Connectors {
                             self.replace_run(run)?;
                             continue;
                         }
-                        // The reply already went to the thread. Failing the run would drop the claim,
-                        // and the next check would start over and post it again.
-                        Err(why) if why.starts_with(TRY_OPEN_AGAIN) => {
-                            failed.push(why[TRY_OPEN_AGAIN.len()..].to_owned());
+                        // The reply already went to the thread, or the session's reply is not
+                        // there yet. Failing the run would drop the claim, and the next check would
+                        // start over and post it again.
+                        Err(why) if why.starts_with(TRY_STEP_AGAIN) => {
+                            failed.push(why[TRY_STEP_AGAIN.len()..].to_owned());
                             again_later.push(run.id.clone());
                             self.replace_run(run)?;
                             continue;
@@ -9324,16 +9356,21 @@ impl Connectors {
                 Ok(Supplied::Done)
             }
             Effect::Classify { connector, node, .. } => {
-                let classify = {
+                let (classify, step) = {
                     let graph = library.get(&connector).ok_or_else(|| format!("workflow {connector:?} has no graph"))?;
                     let found = graph.node(&node).ok_or_else(|| format!("node {} is not in workflow {connector:?}", node.0))?;
                     match &found.kind {
-                        NodeKind::Classify(classify) => classify.clone(),
+                        NodeKind::Classify(classify) => (classify.clone(), found.name.clone()),
                         _ => return Err(format!("node {} is not a classify", node.0)),
                     }
                 };
                 let trigger = trigger_of(run)?;
-                Ok(Supplied::Classified(self.classify(&classify, &trigger, thread_context(&trigger).as_deref(), self.framed(&run.connector)).await?))
+                let session = match classify.reads_session {
+                    true => Some(self.session_reply(run, &node, &step).await?),
+                    false => None,
+                };
+                let thread = thread_context(&trigger);
+                Ok(Supplied::Classified(self.classify(&classify, &trigger, thread.as_deref(), session.as_deref(), self.framed(&run.connector)).await?))
             }
             Effect::Page { connector, group } => {
                 let Subject::SlackThread { channel, thread } = &run.subject else {
@@ -9376,14 +9413,42 @@ impl Connectors {
         }
     }
 
+    /// The last reply of `run`'s session, for the classify `step` that reads it, cut to its last
+    /// `SESSION_REPLY_CHARS`. A reply the session does not show yet is read again on the next
+    /// pass, once; a second miss fails the step.
+    async fn session_reply(&self, run: &runner::Run, node: &crate::graph::NodeId, step: &str) -> Result<String, String> {
+        let (machine, tab) = match &run.session {
+            Session::Live { machine, tab, .. } => (machine.clone(), tab.clone()),
+            Session::None => return Err(format!("\"{step}\" reads the session's reply, but no session step ran before it in this run")),
+            Session::Detached { .. } => return Err(format!("\"{step}\" reads the session's reply, but the session's tab was closed")),
+        };
+        let reader = self.session_reader.get().cloned().ok_or_else(|| format!("\"{step}\" reads the session's reply, which this app cannot read"))?;
+        let page = reader.read(machine, tab).await.map_err(|why| format!("\"{step}\" could not read the session: {why}"))?;
+        let key = (run.id.clone(), node.clone());
+        let missed_before = self.reply_missed.lock().unwrap().remove(&key);
+        match crate::thread::reply_in_page(&page) {
+            Some(reply) => Ok(cut_reply(&reply)),
+            None if missed_before => Err(format!("\"{step}\" found no reply from the session to read")),
+            None => {
+                self.reply_missed.lock().unwrap().insert(key);
+                Err(format!("{TRY_STEP_AGAIN}\"{step}\" found no reply from the session yet; the next check reads it again"))
+            }
+        }
+    }
+
     /// Asks the classify's model about `trigger`. `thread` is the thread so far, which a later
-    /// mention is sorted against without being part of the message.
-    async fn classify(&self, classify: &crate::graph::Classify, trigger: &TriggerInput, thread: Option<&str>, framed: bool) -> Result<Answers, String> {
+    /// mention is sorted against without being part of the message. `session` is the session's
+    /// reply, for a classify that reads it, always framed as data from outside pinned.
+    async fn classify(&self, classify: &crate::graph::Classify, trigger: &TriggerInput, thread: Option<&str>, session: Option<&str>, framed: bool) -> Result<Answers, String> {
         let key = self.key(VERCEL_KEY).ok_or_else(|| "Vercel AI Gateway is not connected: connect it in pinned's Connectors settings".to_owned())?;
+        let session = session.map(|reply| crate::untrusted::frame(crate::untrusted::SESSION_REPLY, reply));
         // Where `framed` (`Connectors::framed`) the trigger's text reaches the model framed as data from outside pinned.
         match &classify.gate {
             Gate::Direct => {
-                let text = classify_text(trigger, thread, framed);
+                let mut text = classify_text(trigger, thread, framed);
+                if let Some(session) = &session {
+                    text = format!("{text}\n\n{session}");
+                }
                 Ok(Answers { answers: vercel::ask(&key, &ask_from(classify), &text).await?, chosen: None })
             }
             Gate::Decide { .. } => {
@@ -9400,6 +9465,9 @@ impl Connectors {
                         true => crate::untrusted::frame(trigger_source(trigger), thread),
                         false => thread.to_owned(),
                     });
+                }
+                if let Some(session) = session {
+                    state["session"] = json!(session);
                 }
                 let chosen = vercel::choose(&key, classify.model.trim(), &classify.instructions, &choices, &state).await?;
                 let label = question.choices.get(chosen.index).map(|choice| choice.label.clone()).unwrap_or_default();
@@ -9480,7 +9548,7 @@ impl Connectors {
         }
         let input = TriggerInput::Slack { channel, channel_name, thread, posts: item.posts.clone(), note: None, mentioned: item.mentioned.clone(), request: None };
         let context = post_lines(&posts);
-        let answers = self.classify(&classify, &input, Some(&context), self.framed(&run.connector)).await?;
+        let answers = self.classify(&classify, &input, Some(&context), None, self.framed(&run.connector)).await?;
         let port = runner::classify_port(library, &run.connector, &node, &classify, &answers);
         // A branch that files an issue after a session step walks it in the thread's live
         // session, which then gets the mention typed with the step's prompt.
@@ -9564,7 +9632,7 @@ impl Connectors {
     /// stops the run. The boot marker is consumed either way, so a later `unclaim` cannot spend it.
     fn posted_open_failed(&self, connector: &str, subject: &Subject, folder: &Path, why: &str) -> String {
         let booted = self.boot_failed.lock().unwrap().remove(&subject_key(subject));
-        let again = format!("{TRY_OPEN_AGAIN}could not open a session in {}: {why}; the next check tries again", folder.display());
+        let again = format!("{TRY_STEP_AGAIN}could not open a session in {}: {why}; the next check tries again", folder.display());
         if !booted {
             return again;
         }
@@ -9642,7 +9710,7 @@ impl Connectors {
             // pass opens it once a machine has room, as a worker waits.
             Err(why) if waits_for_memory(&why) => {
                 self.restore_inbox(inbox);
-                Err(format!("{TRY_OPEN_AGAIN}{}", open_again(&folder, &why)))
+                Err(format!("{TRY_STEP_AGAIN}{}", open_again(&folder, &why)))
             }
             // A reply or a page already reached the thread, or this is a multi-trigger run
             // (already committed through `pending_starts`): retry the open in place without
@@ -13387,7 +13455,7 @@ mod tests {
     fn kind_classify(branch_on: Option<&str>) -> crate::graph::Classify {
         let choices = ["bug", "question"].map(|label| crate::graph::Choice { id: PortId(label.into()), label: label.into(), description: String::new() });
         let question = crate::graph::Question { name: "kind".into(), ask: "What is it?".into(), choices: choices.to_vec() };
-        crate::graph::Classify { model: "typesafe-ai/jev".into(), instructions: String::new(), questions: vec![question], branch_on: branch_on.map(Into::into), gate: Gate::Direct, fallback: crate::graph::Fallback::None }
+        crate::graph::Classify { model: "typesafe-ai/jev".into(), instructions: String::new(), questions: vec![question], branch_on: branch_on.map(Into::into), gate: Gate::Direct, fallback: crate::graph::Fallback::None, reads_session: false }
     }
 
     #[test]
@@ -20846,6 +20914,7 @@ mod tests {
             branch_on: Some("kind".into()),
             gate: Gate::Direct,
             fallback: crate::graph::Fallback::None,
+            reads_session: false,
         };
         let file = NodeKind::FileIssue {
             team: "Bloom".into(),
