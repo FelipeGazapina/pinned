@@ -684,14 +684,13 @@ pub fn answer(sock: PathBuf, on_message: impl Fn(Message) -> Answer + Send + Syn
                         Ok(message) => on_message(message),
                         Err(e) => Answer::from(Err(format!("bad message {line:?}: {e}"))),
                     };
-                    let reply = serde_json::to_string(&answer.reply).unwrap();
-                    // Hook forwarders hang up without reading the reply. The reader takes the reply
-                    // at its newline, so `sent` learns its fate before the reader can act on it.
-                    let reached = stream.write_all(reply.as_bytes()).is_ok();
+                    let line = format!("{}\n", serde_json::to_string(&answer.reply).unwrap());
+                    // Hook forwarders hang up without reading the reply, and a reader takes it only
+                    // at its newline: `sent` learns its fate once the whole line went out.
+                    let reached = stream.write_all(line.as_bytes()).is_ok();
                     if let Some(sent) = answer.sent {
                         sent(reached);
                     }
-                    let _ = stream.write_all(b"\n");
                 }
             });
         }
@@ -919,6 +918,34 @@ mod tests {
         assert_eq!(deliver(&sock, event(AgentStatus::Working, Some("slow"))), None);
         assert!(start.elapsed() < Duration::from_millis(800), "the prompt waited {:?}", start.elapsed());
         assert_eq!(deliver("/nonexistent/pinned.sock", event(AgentStatus::Working, Some("how do we deploy?"))), None);
+        let _ = std::fs::remove_file(sock);
+    }
+
+    /// A hook that stops waiting between the reply and its newline would drop a reply counted as
+    /// read, so the reader has the whole line while `sent` still runs.
+    #[test]
+    fn a_reply_reaches_its_reader_whole_before_it_counts_as_sent() {
+        let sock = std::env::temp_dir().join(format!("pinned-whole-{}.sock", std::process::id()));
+        let (told, heard) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Arc::new(std::sync::Mutex::new(held));
+        answer(sock.clone(), move |_| {
+            let (told, held) = (told.clone(), held.clone());
+            let sent = move |reached| {
+                told.send(reached).unwrap();
+                let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            };
+            Answer { reply: Ok("[Worker task-1 finished]".into()), sent: Some(Box::new(sent)) }
+        })
+        .unwrap();
+        let mut stream = UnixStream::connect(&sock).unwrap();
+        writeln!(stream, "{}", serde_json::to_string(&Message::Pause { tab: "tab-1".into() }).unwrap()).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        assert_eq!(heard.recv_timeout(Duration::from_secs(2)), Ok(true));
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        assert_eq!(line, "{\"Ok\":\"[Worker task-1 finished]\"}\n");
+        release.send(()).unwrap();
         let _ = std::fs::remove_file(sock);
     }
 

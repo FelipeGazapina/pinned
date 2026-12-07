@@ -16019,7 +16019,7 @@ while True:
         assert!(m.sent.lock().unwrap().in_flight(&project).is_empty());
         let done = serde_json::to_string(&Message::Agent(AgentEvent { hook_feedback: true, ..hook(&tab, AgentStatus::Done) })).unwrap();
         assert_eq!(ask(&sock, &done), Ok("[Message from Orchestrator, request r-1]\nCheck the build.".into()));
-        assert_eq!(m.sent.lock().unwrap().in_flight(&project).iter().map(|s| s.request_id.as_str()).collect::<Vec<_>>(), ["r-1"]);
+        wait_for("the hook's read to start r-1's turn", || m.sent.lock().unwrap().in_flight(&project).iter().map(|s| s.request_id.as_str()).collect::<Vec<_>>() == ["r-1"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -16057,7 +16057,7 @@ while True:
 
         let notice = format!("[pinned] Delegated task {id} \"Footer\" (Cursor · composer-2.5) finished: result available. Call task_status with taskId \"{id}\".");
         assert_eq!(ask(&sock, &pause(&tab)), Ok(format!("[Worker {id} finished]\n{notice}\n\n[Message from Orchestrator, request r-1]\nShip the form.")));
-        assert_eq!(m.sent.lock().unwrap().in_flight(&project).iter().map(|s| s.request_id.as_str()).collect::<Vec<_>>(), ["r-1"], "the turn that read it answers it");
+        wait_for("the turn that read it to answer it", || m.sent.lock().unwrap().in_flight(&project).iter().map(|s| s.request_id.as_str()).collect::<Vec<_>>() == ["r-1"]);
         assert_eq!(marks(), before, "the pause changed the turn's status or marks, or counted a turn");
         assert_eq!(ask(&sock, &pause(&tab)), Ok(String::new()), "a later pause handed it over again");
         assert_eq!(enqueue(&m, &path, "Ship the form.", "r-1"), Ok(json!({ "outcome": "entregue", "tab": tab })), "a repeat answers the first outcome");
@@ -16077,7 +16077,7 @@ while True:
         wait_for("the claim to go back", || m.delegates.has_news(&tab));
         assert_eq!(m.sent.lock().unwrap().find("r-1").map(|s| s.progress), Some(Progress::Queued), "a hook that hung up read it");
         assert_eq!(ask(&sock, &pause(&tab)), Ok("[Message from Orchestrator, request r-1]\nShip the form.".into()));
-        assert_eq!(m.sent.lock().unwrap().find("r-1").map(|s| s.progress), Some(Progress::InFlight));
+        wait_for("the pause's read to count", || m.sent.lock().unwrap().find("r-1").map(|s| s.progress) == Some(Progress::InFlight));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -16232,7 +16232,7 @@ while True:
         assert_eq!(enqueue(&m, &path, "Tag the release.", "r-6"), Ok(json!({ "outcome": "entregue", "tab": tab })));
         let answered = serde_json::to_string(&Message::Agent(AgentEvent { hook_feedback: true, reply: Some("Shipped.".into()), ..hook(&tab, AgentStatus::Done) })).unwrap();
         assert_eq!(ask(&sock, &answered), Ok("[Message from Orchestrator, request r-5]\nBump the version.\n[Message from Orchestrator, request r-6]\nTag the release.".into()));
-        assert_eq!(in_flight(), ["r-5", "r-6"], "the turn r-1 to r-4 started ended, and the handed messages started the next");
+        wait_for("the turn r-1 to r-4 started to end, and the handed messages to start the next", || in_flight() == ["r-5", "r-6"]);
         assert_eq!(ask(&sock, &stop), Ok(String::new()), "a later turn end handed a message over twice");
         assert_eq!(m.view(&tab).unwrap().queued, 0);
         assert_eq!(std::fs::read(&file).unwrap(), first, "a message was typed twice");
@@ -16689,6 +16689,7 @@ while True:
         assert_eq!(enqueue(&m, &path, "Fix the footer.", "r-2"), Ok(json!({ "outcome": "entregue", "tab": capitao })));
         let pause = serde_json::to_string(&Message::Pause { tab: capitao.clone() }).unwrap();
         assert_eq!(ask(&sock, &pause), Ok("[Message from Orchestrator, request r-2]\nFix the footer.".into()));
+        wait_for("the pause's read to count", || m.sent.lock().unwrap().find("r-2").map(|s| s.progress) == Some(Progress::InFlight));
 
         said(&dir, "s1", "Both are done.\n\n## r-1\nThe form ships.\n\n## r-2\nThe footer is fixed.");
         m.record_event(hook(&capitao, AgentStatus::Done));
