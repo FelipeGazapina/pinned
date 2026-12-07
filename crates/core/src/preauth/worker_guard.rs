@@ -118,13 +118,12 @@ impl GuardEnv {
 }
 
 /// A held command: who above the worker may decide it, and what the hook says when no one does.
-#[derive(Debug, PartialEq)]
-pub struct Hold {
+struct Hold {
     /// What goes up to the Captain or the Global Orchestrator; `None` when only the owner may
     /// approve it.
-    pub escalation: Option<Subject>,
+    escalation: Option<Subject>,
     /// The owner's prompt, or a refusal where no prompt can show.
-    pub fallback: String,
+    fallback: String,
 }
 
 /// Runs inside the hook process.
