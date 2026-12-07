@@ -80,6 +80,8 @@ const AUTH_WAIT: Duration = Duration::from_secs(15);
 const PING: Duration = Duration::from_secs(25);
 /// A machine pings every 20s; one silent this long is gone.
 const MACHINE_SILENT: Duration = Duration::from_secs(60);
+/// How long a machine's socket may take to send its close frame and close.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
 const INSTALL: &str = include_str!("install.sh");
 /// Bounds on one shared dictation, checked before it reaches the learning database.
 const DICTATION_TEXT_CHARS: usize = 20_000;
@@ -1132,31 +1134,48 @@ async fn serve_machine(hub: Arc<Hub>, mut socket: WebSocket) {
     eprintln!("pinned-server: machine {machine} of account {} connected (pinned {version})", account.id);
 
     let (mut sink, mut stream) = socket.split();
-    let mut ping = tokio::time::interval(PING);
     let mut going_away = hub.watch_going_away();
-    loop {
-        tokio::select! {
-            text = outbox.recv() => match text {
-                Some(text) => if sink.send(Message::Text(text.into())).await.is_err() { break },
-                None => break,
-            },
-            _ = hub_going_away(&mut going_away) => {
-                let _ = sink.send(close_going_away()).await;
-                break;
-            }
-            frame = tokio::time::timeout(MACHINE_SILENT, stream.next()) => match frame {
-                Ok(Some(Ok(Message::Text(text)))) => machine_frame(&hub, &account, &machine, socket_id, team, row.dedicated, &text),
-                Ok(Some(Ok(Message::Close(_)) | Err(_)) | None) | Err(_) => break,
-                Ok(Some(Ok(_))) => {}
-            },
-            _ = ping.tick() => if sink.send(Message::Ping(Default::default())).await.is_err() { break },
-            _ = overflowed.notified() => {
-                let _ = sink.send(close_behind()).await;
-                break;
+    // Reading and writing run side by side: a frame that waits on a machine that is not reading
+    // never stops the hub from reading the machine's frames, answering its pings, or noticing its
+    // silence, a full outbox or the hub going away.
+    let writing = async {
+        let mut ping = tokio::time::interval(PING);
+        loop {
+            let frame = tokio::select! {
+                text = outbox.recv() => match text {
+                    Some(text) => Message::Text(text.into()),
+                    None => return,
+                },
+                _ = ping.tick() => Message::Ping(Default::default()),
+            };
+            if sink.send(frame).await.is_err() {
+                return;
             }
         }
-    }
-    let _ = sink.close().await;
+    };
+    let reading = async {
+        loop {
+            match tokio::time::timeout(MACHINE_SILENT, stream.next()).await {
+                Ok(Some(Ok(Message::Text(text)))) => machine_frame(&hub, &account, &machine, socket_id, team, row.dedicated, &text),
+                Ok(Some(Ok(Message::Close(_)) | Err(_)) | None) | Err(_) => return,
+                Ok(Some(Ok(_))) => {}
+            }
+        }
+    };
+    let close = tokio::select! {
+        _ = writing => None,
+        _ = reading => None,
+        _ = hub_going_away(&mut going_away) => Some(close_going_away()),
+        _ = overflowed.notified() => Some(close_behind()),
+    };
+    // The close waits behind any frame left half written, for a machine that may never read it.
+    let _ = tokio::time::timeout(CLOSE_WAIT, async {
+        if let Some(close) = close {
+            let _ = sink.send(close).await;
+        }
+        let _ = sink.close().await;
+    })
+    .await;
     if account.went_offline(&machine, Some(socket_id)) {
         if let Err(e) = hub.db.machine_seen(account.id, row.id).await {
             eprintln!("pinned-server: could not record when machine {machine} was last seen: {e}");

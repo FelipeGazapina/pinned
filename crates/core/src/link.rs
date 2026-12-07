@@ -941,32 +941,36 @@ async fn connection(shared: &Arc<Shared>, creds: &Credentials, machine: &Arc<Mac
         shared.send(&MachineFrame::Event { event: MachineEvent::Background { on } });
     }
 
-    let mut ping = tokio::time::interval(PING);
-    let mut heard = Instant::now();
-    loop {
-        tokio::select! {
-            Some(outgoing) = incoming.recv() => {
-                sink.send(Frame::Text(outgoing.text.into())).await.map_err(transport)?;
-                if let Some(wrote) = outgoing.wrote {
-                    let _ = wrote.send(());
+    // Reading and writing run side by side: a frame that waits on a hub that is not reading never
+    // stops this end from reading the hub's frames, answering its pings or noticing its silence.
+    let writing = async {
+        let mut ping = tokio::time::interval(PING);
+        loop {
+            tokio::select! {
+                Some(outgoing) = incoming.recv() => {
+                    sink.send(Frame::Text(outgoing.text.into())).await.map_err(transport)?;
+                    if let Some(wrote) = outgoing.wrote {
+                        let _ = wrote.send(());
+                    }
                 }
-            }
-            frame = stream.next() => {
-                heard = Instant::now();
-                match frame {
-                    Some(Ok(Frame::Text(t))) => answer(shared, machine, &out, &calls, &t, version),
-                    Some(Ok(Frame::Close(_))) | None => return Ok(()),
-                    Some(Ok(_)) => {}
-                    Some(Err(e)) => return Err(transport(e)),
-                }
-            }
-            _ = ping.tick() => {
-                if heard.elapsed() > SILENT {
-                    return Err(Fault::Transport("the hub stopped answering".into()));
-                }
-                sink.send(Frame::Ping(Default::default())).await.map_err(transport)?;
+                _ = ping.tick() => sink.send(Frame::Ping(Default::default())).await.map_err(transport)?,
             }
         }
+    };
+    let reading = async {
+        loop {
+            match tokio::time::timeout(SILENT, stream.next()).await {
+                Err(_) => return Err(Fault::Transport("the hub stopped answering".into())),
+                Ok(Some(Ok(Frame::Text(t)))) => answer(shared, machine, &out, &calls, &t, version),
+                Ok(Some(Ok(Frame::Close(_))) | None) => return Ok(()),
+                Ok(Some(Ok(_))) => {}
+                Ok(Some(Err(e))) => return Err(transport(e)),
+            }
+        }
+    };
+    tokio::select! {
+        ended = writing => ended,
+        ended = reading => ended,
     }
 }
 
@@ -3137,6 +3141,92 @@ mod tests {
         say.send(Say::Notice("github.com/acme/app".into())).unwrap();
         let third = until_quiet(&calls, "sync_changes");
         assert!(third.iter().any(|(epoch, cmd)| *epoch == 2 && cmd == "sync_changes"), "a new connection asks sync_changes again: {third:?}");
+        link.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Far past what loopback's socket buffers hold, so a frame this big waits on its reader.
+    const BIG: usize = 32 << 20;
+
+    /// A hub that, as `serve_machine` did, writes a frame whole before it reads again. It reads
+    /// until the pull of project `big-frames`, tells `pull_read`, and once `go` fires sends a ping
+    /// and a reply to that pull of `BIG` bytes. Only then does it read again: what it hears goes
+    /// to `heard`, and it answers the push it reads.
+    fn a_hub_that_writes_before_it_reads(pull_read: mpsc::Sender<()>, go: tokio::sync::oneshot::Receiver<()>, heard: mpsc::Sender<String>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async move {
+                let (socket, _) = tokio::net::TcpListener::from_std(listener).unwrap().accept().await.unwrap();
+                let config = WebSocketConfig::default().max_message_size(Some(sync::MESSAGE_LIMIT)).max_frame_size(Some(sync::MESSAGE_LIMIT));
+                let mut socket = tokio_tungstenite::accept_async_with_config(socket, Some(config)).await.unwrap();
+                socket.next().await;
+                let hello = r#"{"type":"hello","machine":{"id":"m-1","name":"mac","os":"macos","online":true,"last_seen":0}}"#;
+                socket.send(Frame::Text(hello.into())).await.unwrap();
+                let pull = loop {
+                    let Some(Ok(Frame::Text(text))) = socket.next().await else { continue };
+                    let sent: Value = serde_json::from_str(&text).unwrap();
+                    if sent["call"]["cmd"] == "sync_pull" && sent["call"]["project"] == "big-frames" {
+                        break sent["id"].as_u64().unwrap();
+                    }
+                };
+                pull_read.send(()).unwrap();
+                go.await.unwrap();
+                socket.send(Frame::Ping(b"beat".to_vec().into())).await.unwrap();
+                let reply = ToMachine::Reply(Reply::new(pull, Ok(Value::String("p".repeat(BIG)))));
+                socket.send(Frame::Text(serde_json::to_string(&reply).unwrap().into())).await.unwrap();
+                while let Some(Ok(frame)) = socket.next().await {
+                    match frame {
+                        Frame::Pong(payload) => heard.send(format!("pong {}", String::from_utf8_lossy(&payload))).unwrap(),
+                        Frame::Text(text) => {
+                            let sent: Value = serde_json::from_str(&text).unwrap();
+                            if sent["call"]["cmd"] == "sync_push" && sent["call"]["project"] == "big-frames" {
+                                heard.send(format!("a push of {} bytes", sent["call"]["files"][0]["data"].as_str().unwrap().len())).unwrap();
+                                let reply = ToMachine::Reply(Reply::new(sent["id"].as_u64().unwrap(), Ok(Value::Null)));
+                                socket.send(Frame::Text(serde_json::to_string(&reply).unwrap().into())).await.unwrap();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        });
+        url
+    }
+
+    #[test]
+    fn the_link_reads_a_big_reply_and_answers_a_ping_while_its_own_big_call_waits_on_a_hub_that_is_not_reading() {
+        let (dir, _file, machine, _shared, _frames) = stopped_sync_fixture("big-frames");
+        let (pull_read, pull_seen) = mpsc::channel();
+        let (go, going) = tokio::sync::oneshot::channel();
+        let (heard, hub_heard) = mpsc::channel();
+        let link = spawn(creds(a_hub_that_writes_before_it_reads(pull_read, going, heard)), machine, "0.0.0-test");
+        let up = Instant::now();
+        while !link.online() {
+            assert!(up.elapsed() < Duration::from_secs(10), "the link never came up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let answered = |call: HubCall| {
+            let (handle, (answer, answered)) = (link.handle(), mpsc::channel());
+            std::thread::spawn(move || answer.send(handle.call_hub(call)));
+            answered
+        };
+        let pulled = answered(HubCall::SyncPull { project: "big-frames".into(), paths: vec!["claude/s.jsonl".into()] });
+        pull_seen.recv_timeout(Duration::from_secs(10)).expect("the hub reads the pull");
+        let entry = sync::Entry { path: "claude/s.jsonl".into(), sha: "s".into(), modified: 1, size: BIG as u64, executable: None };
+        let pushed = answered(HubCall::SyncPush { project: "big-frames".into(), files: vec![sync::File { entry, data: Some("q".repeat(BIG)), agreed: None, base: None }] });
+        // The push is out on the socket, which the hub does not read, when the hub starts its own big reply.
+        std::thread::sleep(Duration::from_millis(500));
+        go.send(()).unwrap();
+
+        let pulled = pulled.recv_timeout(Duration::from_secs(20)).expect("the link reads the hub's reply while its own push is still being written");
+        assert_eq!(pulled.map(|value| value.as_str().map(str::len)), Ok(Some(BIG)));
+        assert_eq!(pushed.recv_timeout(Duration::from_secs(20)).expect("the hub answers the push once its reply is read"), Ok(Value::Null));
+        let mut hub_heard: Vec<String> = (0..2).map(|_| hub_heard.recv_timeout(Duration::from_secs(5)).expect("the hub hears the push and the pong")).collect();
+        hub_heard.sort();
+        assert_eq!(hub_heard, vec!["a push of 33554432 bytes".to_owned(), "pong beat".to_owned()]);
         link.stop();
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -2058,6 +2058,61 @@ fn a_session_too_big_for_one_websocket_frame_syncs_without_dropping_the_link() {
 }
 
 #[test]
+fn the_hub_reads_a_machines_big_push_and_answers_its_ping_while_its_big_reply_waits_on_that_machine() {
+    // 40 MB of base64 each way, far past what loopback's socket buffers hold.
+    const BIG: usize = 30 << 20;
+    let hub = TestHub::start("big_frames");
+    let url = hub.url.clone();
+    let (token, _) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
+    let (_, machine_token) = account::register_machine(&url, &token, "mac", "macos").unwrap();
+    let config = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(sync::MESSAGE_LIMIT)).max_frame_size(Some(sync::MESSAGE_LIMIT));
+    let (mut ws, _) = tungstenite::client::connect_with_config(format!("{}/ws/machine", url.replace("http://", "ws://")), Some(config), 3).unwrap();
+    if let MaybeTlsStream::Plain(stream) = ws.get_mut() {
+        stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        // A write the hub never reads fails here instead of hanging the test.
+        stream.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+    }
+    ws.send(Message::text(json!({ "type": "auth", "token": machine_token, "name": "mac", "os": "macos", "version": "test" }).to_string())).unwrap();
+    read_machine(&mut ws, |frame| frame["type"] == "hello");
+    let data = |byte: u8| base64::engine::general_purpose::STANDARD.encode(vec![byte; BIG]);
+    let push = |id: u64, path: &str, data: &str| {
+        let file = json!({ "path": path, "sha": sha256_hex(data.as_bytes()), "modified": 1, "size": BIG, "data": data });
+        Message::text(json!({ "type": "call", "id": id, "call": { "cmd": "sync_push", "project": "github.com/acme/app", "files": [file] } }).to_string())
+    };
+    ws.send(push(1, "claude/one.jsonl", &data(1))).unwrap();
+    assert_eq!(read_machine(&mut ws, |frame| frame["type"] == "reply" && frame["id"] == 1)["ok"], Value::Null);
+
+    // The hub's reply to this pull is 40 MB, which this machine leaves unread while it pings and sends its own 40 MB.
+    ws.send(Message::text(json!({ "type": "call", "id": 2, "call": { "cmd": "sync_pull", "project": "github.com/acme/app", "paths": ["claude/one.jsonl"] } }).to_string())).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    ws.send(Message::Ping(b"beat".to_vec().into())).unwrap();
+    ws.send(push(3, "claude/two.jsonl", &data(2))).expect("the hub reads the machine's push while its own big reply waits on the machine");
+
+    let mut heard = vec![];
+    let start = Instant::now();
+    while heard.len() < 3 {
+        match ws.read() {
+            Ok(Message::Text(text)) => {
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                match frame["id"].as_u64() {
+                    Some(2) => heard.push(format!("the pull with {} bytes of data", frame["ok"][0]["data"].as_str().unwrap().len())),
+                    Some(3) => heard.push(format!("the push answered {}", frame["ok"])),
+                    _ => {}
+                }
+            }
+            Ok(Message::Pong(payload)) => heard.push(format!("pong {}", String::from_utf8_lossy(&payload))),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(error)) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                assert!(start.elapsed() < WAIT, "timed out with {heard:?}");
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    heard.sort();
+    assert_eq!(heard, ["pong beat", "the pull with 41943040 bytes of data", "the push answered null"]);
+}
+
+#[test]
 fn a_stopping_hub_closes_every_socket_with_going_away_and_then_stops() {
     let hub = TestHub::start("going_away");
     let url = hub.url.clone();
