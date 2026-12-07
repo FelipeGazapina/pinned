@@ -7106,9 +7106,18 @@ fn observed_opening(c: &Connector, project: &str, id: &str, input: &str, exe: &s
     prompt += c.box_note();
     let subject = Subject::LinearIssue { issue: observed_key(project, id) };
     prompt += &format!("\n\nNew PostHog error {}", trigger_shown(&subject, input, true));
-    prompt += &match c.team.trim() {
-        "" => "\n\nThis workflow files no Linear ticket: it has no Linear team. Do not try to file one.".to_owned(),
-        team => format!(
+    let filing = c.graph.as_ref().is_some_and(|graph| graph.nodes.iter().any(|node| matches!(node.kind, NodeKind::FileIssue { .. })));
+    prompt += &match (filing, c.team.trim()) {
+        (true, _) => {
+            let names = c.graph.as_ref().map(issue_vars).unwrap_or_default();
+            let set = match names.is_empty() {
+                true => " The step's title and description need no value from you.".to_owned(),
+                false => run_set_line(&names, exe),
+            };
+            format!("\n\nA File issue step later in this workflow files the Linear ticket for this error, with its own team. Do not file one yourself.{set}")
+        }
+        (false, "") => "\n\nThis workflow files no Linear ticket: it has no Linear team. Do not try to file one.".to_owned(),
+        (false, team) => format!(
             "\n\nIf the error is worth a Linear ticket, run `'{exe}' linear create \"<title>\" \"<description>\"` once to file it. \
              It files the ticket in the {team} team with the workflow's label, links back to the PostHog issue, and prints the ticket's identifier and link. \
              File nothing for noise."

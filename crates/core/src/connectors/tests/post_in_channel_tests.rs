@@ -127,8 +127,8 @@ fn start_error(connectors: &Connectors, title: &str) {
     start_observed(connectors, "0193abcd", title);
 }
 
-/// Starts "Resolve" (c1) on the PostHog error `id` of project 12345.
-fn start_observed(connectors: &Connectors, id: &str, title: &str) {
+/// The PostHog error `id` of project 12345, titled `title`.
+fn error_found(id: &str, title: &str) -> Found {
     let issue = posthog::Issue {
         id: id.into(),
         title: title.into(),
@@ -138,7 +138,12 @@ fn start_observed(connectors: &Connectors, id: &str, title: &str) {
         last_seen: "2026-10-19T10:00:50Z".into(),
         status: "active".into(),
     };
-    let found = Found::Observed { project: "12345".into(), url: format!("https://us.posthog.com/e/{id}"), issue };
+    Found::Observed { project: "12345".into(), url: format!("https://us.posthog.com/e/{id}"), issue }
+}
+
+/// Starts "Resolve" (c1) on the PostHog error `id` of project 12345.
+fn start_observed(connectors: &Connectors, id: &str, title: &str) {
+    let found = error_found(id, title);
     connectors.begin("c1".into(), observed_subject(id), found.trigger(checked_at()).unwrap(), "2026-10-29T12:00:00Z").unwrap();
 }
 
@@ -801,6 +806,53 @@ fn a_posthog_issue_filed_with_no_priority_sends_linear_none() {
     assert_eq!(created.len(), 1, "{created:?}");
     assert_eq!(created[0]["title"], "TypeError: reading 'id'");
     assert_eq!(created[0].get("priority"), None, "{created:?}");
+}
+
+/// The prompt `c` opens a session with for a PostHog error.
+fn error_prompt(c: &Connector) -> String {
+    let trigger = error_found("0193abcd", "TypeError").trigger(checked_at()).unwrap();
+    graph_opening(c, &trigger, &[], "", None, "/bin/pinned", false).unwrap().args.last().cloned().unwrap()
+}
+
+const FILES_ITSELF: &str = "A File issue step later in this workflow files the Linear ticket for this error, with its own team. Do not file one yourself.";
+
+#[test]
+fn a_session_on_an_error_is_told_a_file_issue_step_files_the_ticket() {
+    let (_, prompt) = file_and_open("file-says-so", "TypeError", "Look into {{issue.url}}.");
+    assert!(!prompt.contains("files no Linear ticket"), "{prompt}");
+    assert!(prompt.contains("A File issue step later in this workflow files the Linear ticket for this error, with its own team. Do not file one yourself. The step's title and description need no value from you."), "{prompt}");
+}
+
+#[test]
+fn a_file_issue_step_that_reads_a_value_has_the_session_set_it() {
+    let file = NodeKind::FileIssue {
+        team: "Bloom".into(),
+        label: String::new(),
+        assignee: String::new(),
+        title: "{{vars.issue_title}}".into(),
+        description: String::new(),
+        priority: None,
+    };
+    let prompt = error_prompt(&on_error(vec![node("file", "File issue", file)]));
+    assert!(
+        prompt.contains(&format!("{FILES_ITSELF}\n\nThis workflow files its Linear issue from values you set: run `'/bin/pinned' run set <name> \"<value>\"` once for each of issue_title before you end your turn.")),
+        "{prompt}"
+    );
+}
+
+#[test]
+fn a_workflow_with_a_team_and_a_file_issue_step_does_not_have_the_session_file_too() {
+    let prompt = error_prompt(&Connector { team: "ENG".into(), ..file_then_look("Look.") });
+    assert!(prompt.contains(FILES_ITSELF), "{prompt}");
+    assert!(!prompt.contains("linear create"), "{prompt}");
+}
+
+#[test]
+fn an_error_workflow_with_no_team_and_no_file_issue_step_files_no_ticket() {
+    let look = SessionSetup { prompt: "Look.".into(), ..SessionSetup::default() };
+    let prompt = error_prompt(&on_error(vec![node("look", "Look", NodeKind::Session(look))]));
+    assert!(prompt.contains("This workflow files no Linear ticket: it has no Linear team. Do not try to file one."), "{prompt}");
+    assert!(!prompt.contains("File issue step"), "{prompt}");
 }
 
 #[test]
