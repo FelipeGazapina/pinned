@@ -413,6 +413,8 @@ pub enum Message {
     Agent(AgentEvent),
     /// Claude Code's PreCompact hook (`compacting`) or PostCompact hook (`compacted`) for the tab's session.
     Compacting { tab: String, compacting: bool },
+    /// Claude Code's SessionStart hook after `/clear`, `/reset` or `/new` in the tab's session.
+    Cleared { tab: String },
     Stage {
         connector: String,
         #[serde(flatten)]

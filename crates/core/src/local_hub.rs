@@ -154,6 +154,7 @@ pub fn signed_out(connectors: &Connectors, message: Message) -> SignedOut {
         Message::AskPeople { .. } | Message::CardReport { .. } => SignedOut::Done(Err(NEEDS_THE_HUB.into())),
         Message::Agent(_)
         | Message::Compacting { .. }
+        | Message::Cleared { .. }
         | Message::Team { .. }
         | Message::Bunny { .. }
         | Message::Remind { .. }
