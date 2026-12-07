@@ -83,6 +83,12 @@ const CONVEX_OFFER_RETRY: Duration = Duration::from_millis(250);
 const TASTE_WAIT: Duration = Duration::from_secs(5);
 #[cfg(test)]
 const TASTE_WAIT: Duration = Duration::from_millis(500);
+/// How often the account's tastes are read again while a Captain or the global orchestrator runs
+/// here, so a change saved on the hub or on another machine reaches it.
+#[cfg(not(test))]
+const TASTE_FOLLOW: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const TASTE_FOLLOW: Duration = Duration::from_millis(200);
 /// How long a session's start waits for the account's MCP servers before it loads the ones the
 /// hub last handed this machine.
 #[cfg(not(test))]
@@ -854,6 +860,9 @@ struct Tab {
     /// The effort the running session was started at, when its start named one. A resume starts
     /// at the default effort whatever the conversation ran at before.
     effort: Option<String>,
+    /// The way of working a running Captain or global orchestrator was last given: its launch
+    /// prompt's, or the latest notice's. None for any other tab.
+    taste_said: Option<String>,
     /// The session's last turn left background shells that run on under its process, such as a
     /// dev server.
     shells_left: bool,
@@ -1310,6 +1319,9 @@ pub struct Machine {
     builtin_claude_config: PathBuf,
     quitting: AtomicBool,
     delegate_pass_armed: AtomicBool,
+    /// When the delegate pass last read the account's tastes for the running Captains and global
+    /// orchestrator.
+    tastes_followed: Mutex<Option<Instant>>,
     /// A thread is asking after the tasks this machine delegated elsewhere.
     checking_remotes: Arc<AtomicBool>,
     sending_records: AtomicBool,
@@ -1558,6 +1570,7 @@ impl Machine {
             builtin_claude_config,
             quitting: AtomicBool::new(false),
             delegate_pass_armed: AtomicBool::new(false),
+            tastes_followed: Mutex::new(None),
             checking_remotes: Arc::default(),
             sending_records: AtomicBool::new(false),
             team_box: AtomicBool::new(crate::team_call::in_team_box()),
@@ -2964,6 +2977,7 @@ impl Machine {
             return self.tab(tab, |t| t.cwd.display().to_string());
         };
         let mut args = args;
+        let taste_said = tastes.as_ref().and_then(|tastes| seat_taste(tastes, &env, &cwd));
         let mut prompt = vec![];
         if self.device_agents.as_ref().is_some_and(|f| f.exists()) {
             prompt.push(crate::device::AGENT_PROMPT.to_owned());
@@ -2973,13 +2987,11 @@ impl Machine {
         if global::is_global(&env) {
             prompt.push(global::prompt(&settings.name, &crate::account::hostname(), tastes.as_ref().map_or(8, Tastes::boxes_limit)));
             prompt.extend(global::orchestrator_approval_prompt(&settings));
-            prompt.extend(tastes.as_ref().map(|t| t.resolve(&TasteScope::Orchestrator).brief()));
-            prompt.extend(tastes.as_ref().and_then(Tastes::boxes_brief));
+            prompt.extend(taste_said.clone());
         }
         if let Some(role) = role {
-            // A Captain's taste, read once so its refused tools and its prompt agree on Manage only.
-            let scoped = tastes.as_ref().filter(|_| role == Role::Orchestrator).map(|t| t.resolve(&captain_scope(&cwd)));
-            let manage_only = scoped.as_ref().is_some_and(|t| t.manage_only);
+            // A Captain's Manage only, read once so its refused tools and its prompt agree.
+            let manage_only = tastes.as_ref().filter(|_| role == Role::Orchestrator).is_some_and(|t| t.resolve(&captain_scope(&cwd)).manage_only);
             let mut refused = role.disallowed_tools().to_vec();
             if manage_only && account.provider.spec().harness {
                 refused.extend(crate::agent::MANAGE_ONLY_TOOLS);
@@ -2991,15 +3003,18 @@ impl Machine {
             }
             prompt.push(if manage_only { crate::agent::manage_only_prompt() } else { role.prompt().to_owned() });
             if role == Role::Orchestrator {
-                prompt.extend(scoped.as_ref().map(taste::Taste::brief));
-                prompt.extend(scoped.map(|t| t.limits().hint()));
-                prompt.extend(tastes.as_ref().and_then(Tastes::boxes_brief));
+                prompt.extend(taste_said.clone());
                 prompt.push(global::captain_prompt(&settings.name, settings.reports));
                 prompt.extend(global::captain_approval_prompt(&settings));
             }
         }
         if !prompt.is_empty() {
             args.extend(["--append-system-prompt".to_owned(), prompt.join("\n\n")]);
+        }
+        let follows = taste_said.is_some();
+        let _ = self.tab(tab, |t| t.taste_said = taste_said);
+        if follows {
+            self.arm_delegate_pass();
         }
         self.save_sessions();
         let first_run = program == Program::Agent && account.provider.spec().harness;
@@ -3840,6 +3855,7 @@ impl Machine {
             None => taste::change(dir, change)?,
         };
         self.emit(Event::TastesChanged);
+        self.tell_taste_change(&tastes);
         Ok(tastes)
     }
 
@@ -3883,6 +3899,51 @@ impl Machine {
         for (tab, text) in seats {
             self.notice(&tab, None, text, &id);
         }
+    }
+
+    /// Queues, for each running Captain and global orchestrator, the way of working a session of
+    /// its seat now gets at launch, when it differs from the one it was last given. Typed once it
+    /// is idle, with its other news. A sleeping or stopped one is not woken: it reads the new one
+    /// in its launch prompt.
+    fn tell_taste_change(&self, tastes: &Tastes) {
+        let seats: Vec<(TabId, Vec<(String, String)>, PathBuf)> =
+            self.tabs.lock().unwrap().iter().filter(|(_, t)| t.session.is_some() && t.taste_said.is_some()).map(|(tab, t)| (tab.clone(), t.env.clone(), t.cwd.clone())).collect();
+        let id = format!("taste-{}", unix_millis());
+        for (tab, env, cwd) in seats {
+            let Some(now) = seat_taste(tastes, &env, &cwd) else { continue };
+            let changed = self.tab(&tab, |t| match t.taste_said.as_mut() {
+                Some(said) if *said != now => {
+                    said.clone_from(&now);
+                    true
+                }
+                _ => false,
+            });
+            if changed == Ok(true) {
+                self.notice(&tab, None, format!("[pinned] The way of working changed. This replaces the one in your system prompt:\n\n{now}"), &id);
+            }
+        }
+    }
+
+    /// Every `TASTE_FOLLOW` while a Captain or the global orchestrator runs here, reads the
+    /// account's tastes on a thread of its own and tells those sessions what changed.
+    fn follow_tastes(&self, now: Instant) {
+        if !self.tabs.lock().unwrap().values().any(|t| t.session.is_some() && t.taste_said.is_some()) {
+            return;
+        }
+        {
+            let mut followed = self.tastes_followed.lock().unwrap();
+            if followed.is_some_and(|at| now.duration_since(at) < TASTE_FOLLOW) {
+                return;
+            }
+            *followed = Some(now);
+        }
+        let me = self.me.clone();
+        std::thread::spawn(move || {
+            if let Some(machine) = me.upgrade() {
+                let tastes = machine.tastes();
+                machine.tell_taste_change(&tastes);
+            }
+        });
     }
 
     pub fn auto_archive_settings(&self) -> crate::auto_archive::Settings {
@@ -7792,6 +7853,7 @@ impl Machine {
                 machine.follow_headless_threads();
                 machine.end_quiet_waits(Instant::now());
                 machine.end_finished_holds(Instant::now());
+                machine.follow_tastes(Instant::now());
                 let tabs: Vec<String> = machine.tabs.lock().unwrap().keys().cloned().collect();
                 for tab in tabs {
                     // The screen is read before the tabs lock is taken, and only when a reload is owed.
@@ -8091,6 +8153,7 @@ impl Machine {
             mode_live: false,
             started_mode: None,
             effort: None,
+            taste_said: None,
             shells_left: false,
             env,
             bypass,
@@ -9233,6 +9296,21 @@ fn claude_memory_on(tastes: &Tastes, env: &[(String, String)], cwd: &Path) -> bo
         Some((Role::Worker | Role::Reviewer, project)) => tastes.resolve(&captain_scope(&project)).worker_claude_memory,
         None => true,
     }
+}
+
+/// The way of working a Captain's or the global orchestrator's session gets in its launch prompt,
+/// from `env` and `cwd`. None for any other session.
+fn seat_taste(tastes: &Tastes, env: &[(String, String)], cwd: &Path) -> Option<String> {
+    let mut text = if global::is_global(env) {
+        vec![tastes.resolve(&TasteScope::Orchestrator).brief()]
+    } else if role_of(env).is_some_and(|(role, _)| role == Role::Orchestrator) {
+        let scoped = tastes.resolve(&captain_scope(cwd));
+        vec![scoped.brief(), scoped.limits().hint()]
+    } else {
+        return None;
+    };
+    text.extend(tastes.boxes_brief());
+    Some(text.join("\n\n"))
 }
 
 fn captain_scope(folder: &Path) -> TasteScope {
@@ -17180,6 +17258,73 @@ Review each worker's diff before you accept its work.";
         m.start_claude(&global_tab, 80, 24).unwrap();
         let args = started(&claude, &global_tab);
         assert!(!args.iter().any(|a| a == "--disallowedTools" || a.contains(line)), "{args:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_base_rule_change_on_the_hub_reaches_the_running_captains_it_applies_to_and_the_global_orchestrator() {
+        let dir = temp("taste-told");
+        let (site, api) = (dir.join("site"), dir.join("api"));
+        for (repo, name) in [(&site, "site"), (&api, "api")] {
+            std::fs::create_dir_all(repo).unwrap();
+            git(repo, &["init", "-q"]);
+            git(repo, &["remote", "add", "origin", &format!("git@github.com:acme/{name}.git")]);
+        }
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let answer = Arc::new(Mutex::new(json!({ "captains": { "parallel": 3 }, "projects": { "github.com/acme/site": { "parallel": 6 } } })));
+        let current = answer.clone();
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::GetTastes => Ok(current.lock().unwrap().clone()),
+            _ => Err("not this test's".into()),
+        }));
+        let open = |repo: &Path| m.call(Call::OpenOrchestrator { path: repo.display().to_string() }).unwrap().as_str().unwrap().to_owned();
+        let (site_captain, api_captain) = (open(&site), open(&api));
+        let global_tab = m.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
+        let worker = m.add_tab(api.clone(), Account::builtin(Provider::Claude), vec![], role_env(Role::Worker, &api), false, None);
+        let prompts: Vec<String> = [&site_captain, &api_captain, &global_tab, &worker]
+            .map(|tab| {
+                m.start_claude(tab, 80, 24).unwrap();
+                started(&claude, tab).last().unwrap().clone()
+            })
+            .into();
+        assert_eq!(prompts.iter().map(|prompt| prompt.contains("Run up to 3 workers at once.")).collect::<Vec<_>>(), [false, true, true, false]);
+        let heard = |tab: &str| {
+            m.delegates.claim_news(tab).map(|(text, _, claim)| {
+                m.delegates.confirm_claim(claim);
+                text
+            })
+        };
+
+        *answer.lock().unwrap() = json!({ "captains": { "parallel": 10 }, "projects": { "github.com/acme/site": { "parallel": 6 } } });
+        wait_for("the Captain and the global orchestrator to hear it", || m.delegates.has_news(&api_captain) && m.delegates.has_news(&global_tab));
+        let told = heard(&api_captain).unwrap();
+        assert!(told.starts_with("[pinned] The way of working changed. This replaces the one in your system prompt:\n\nRun up to 10 workers at once.\n"), "{told}");
+        assert!(told.contains("pinned enforces these delegation limits on delegate_task: at most 10 workers at once,"), "{told}");
+        let told = heard(&global_tab).unwrap();
+        assert!(told.starts_with("[pinned] The way of working changed. This replaces the one in your system prompt:\n\nRun up to 10 workers at once.\n"), "{told}");
+        assert!(!told.contains("pinned enforces"), "the global orchestrator starts with no delegation limits: {told}");
+        std::thread::sleep(TASTE_FOLLOW * 4);
+        assert_eq!([&site_captain, &worker].map(|tab| heard(tab)), [None, None], "a project that sets its own and a worker hear nothing");
+        assert_eq!([&api_captain, &global_tab].map(|tab| heard(tab)), [None, None], "a change is told once");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_running_captain_starts_a_fourth_worker_once_the_base_rule_allows_ten() {
+        // Asking first keeps the base off the Balanced preset, which an older store's 3 reads as.
+        let (m, dir, captain) = limited_captain("limits-raised", TastePatch { parallel: Some(3), autonomy: Some(taste::Autonomy::AskFirst), ..TastePatch::default() });
+        for _ in 0..3 {
+            assert_eq!(delegate_task(&m, &captain, work(Some("claude-sonnet-5-5"), None))["workState"], "working");
+        }
+        assert_eq!(
+            refused(&m, &captain, work(Some("claude-sonnet-5-5"), None)),
+            "3 workers already run in this project, the most it allows at once. Wait for one to finish, or raise Workers at once in Settings › Way of working."
+        );
+        m.set_local_taste(&TasteScope::Captains, TastePatch { parallel: Some(10), ..TastePatch::default() }).unwrap();
+        assert_eq!(delegate_task(&m, &captain, work(Some("claude-sonnet-5-5"), None))["workState"], "working");
         let _ = std::fs::remove_dir_all(dir);
     }
 
