@@ -341,6 +341,78 @@ test("under an observability trigger, steps that need a thread or an issue say s
   }
 });
 
+const POSTHOG_WATCH = { kind: "observability", source: { kind: "posthog", project: "" } };
+const MANUAL_WATCH = { kind: "manual" };
+const SCHEDULE_WATCH = { kind: "schedule", schedule: { kind: "cron", expr: "0 9 * * *" }, tz: "UTC" };
+const BY_HAND = "Run now and a schedule open only the first session, so this step would never post. Start the workflow from Slack, Linear, GitHub or PostHog.";
+const postStep = (fields = {}) => ({ id: "post-1", name: "Post in a channel", position: [0, 0], type: "post-in-channel", channel: "engg-chat", text: "Checkout is down", ...fields });
+/** A workflow whose only trigger watches `watch` and whose graph is `step` after it. */
+const postingWorkflow = (watch, step) => ({ trigger: watch, graph: { nodes: [{ id: "t", name: "Trigger", position: [0, 0], type: "trigger", watch }, step], edges: [] } });
+
+test("post-in-channel says what is missing, in order, and that Run now or a schedule never reaches it", () => {
+  const none = load({});
+  assert.deepEqual(plain(none.context.graphNodeIssues(postStep(), postingWorkflow(POSTHOG_WATCH, postStep()))), ["Connect Slack under Connectors."]);
+
+  const slack = load({ bots: [BOT] });
+  const issues = (step, watch = POSTHOG_WATCH) => plain(slack.context.graphNodeIssues(step, postingWorkflow(watch, step)));
+  assert.deepEqual(issues(postStep()), [], "a complete step under a PostHog trigger has no issue");
+  assert.deepEqual(issues(postStep({ channel: "", text: "" })), ["Name the channel to post in.", "Write the message."]);
+  assert.deepEqual(issues(postStep({ channel: " # ", text: " " })), ["Name the channel to post in.", "Write the message."], "only spaces or # is empty");
+  assert.deepEqual(issues(postStep({ channel: "#" })), ["Name the channel to post in."]);
+  assert.deepEqual(issues(postStep({ text: "" }), MANUAL_WATCH), ["Write the message.", BY_HAND]);
+  assert.deepEqual(issues(postStep(), MANUAL_WATCH), [BY_HAND]);
+  assert.deepEqual(issues(postStep(), SCHEDULE_WATCH), [BY_HAND]);
+  assert.deepEqual(issues(postStep({ channel: "", text: "" }), SCHEDULE_WATCH), ["Name the channel to post in.", "Write the message.", BY_HAND]);
+
+  const mixed = { trigger: POSTHOG_WATCH, graph: { nodes: [{ id: "t", name: "Trigger", position: [0, 0], type: "trigger", watch: MANUAL_WATCH }, { id: "t2", name: "Trigger 2", position: [0, 0], type: "trigger", watch: POSTHOG_WATCH }, postStep()], edges: [] } };
+  assert.deepEqual(plain(slack.context.graphNodeIssues(postStep(), mixed)), [], "one trigger that is not run now or a schedule is enough");
+});
+
+test("post-in-channel's summary names its channel, shows a channel id without the #, and says what is missing", () => {
+  const env = load({ bots: [BOT] });
+  const summary = (fields) => env.context.graphNodeSummary(postStep(fields), postingWorkflow(POSTHOG_WATCH, postStep(fields)));
+  assert.equal(summary({ channel: "" }), "Name a channel");
+  assert.equal(summary({ text: " " }), "Write the message");
+  assert.equal(summary({}), "Post in #engg-chat");
+  assert.equal(summary({ channel: " #engg-chat " }), "Post in #engg-chat");
+  assert.equal(summary({ channel: "C0ENGG0001" }), "Post in C0ENGG0001");
+  assert.equal(summary({ channel: "G0ENGG0001" }), "Post in G0ENGG0001");
+  assert.deepEqual(plain(env.context.graphNodeUi(postStep(), postingWorkflow(POSTHOG_WATCH, postStep()))), {
+    tone: "slack",
+    icon: "#",
+    app: "Slack",
+    title: "Post in a channel",
+    about: "Posts a new message in a Slack channel, whatever started the run.",
+  });
+});
+
+test("the post-in-channel panel binds channel and message, shows the bot list with two bots only, and escapes what is typed", () => {
+  const hostile = `"><img src=x onerror=alert(1)>`;
+  const escaped = "&#34;&#62;&#60;img src=x onerror=alert(1)&#62;";
+  const step = postStep({ channel: hostile, text: hostile });
+  const trigger = { id: "t", name: "Trigger", position: [0, 0], type: "trigger", watch: POSTHOG_WATCH };
+  const panelFor = (bots) => {
+    const env = load({ bots });
+    const draft = { ...env.context.blank("observability"), graph: { nodes: [trigger, step], edges: [] } };
+    Object.assign(env.state().view, { name: "edit", draft, open: step.id, graphPick: null });
+    return env.context.graphNodePanel(draft);
+  };
+
+  const two = panelFor([BOT, { ...BOT, id: "UB2", name: "pinned-ops" }]);
+  assert.match(two, /<select data-bind="slackBot"/, "with two bots the step names one");
+  assert.match(two, /<input data-bind="graph\.nodes\.1\.channel" value="&#34;&#62;&#60;img src=x onerror=alert\(1\)&#62;" list="slack-channels" placeholder="engg-chat" spellcheck="false">/);
+  assert.match(two, /<textarea data-bind="graph\.nodes\.1\.text" rows="4" placeholder="What the workflow posts in the channel">&#34;&#62;&#60;img src=x onerror=alert\(1\)&#62;<\/textarea>/);
+  assert.ok(two.includes(escaped));
+  assert.doesNotMatch(two, /<img src=x/, "typed text never becomes markup");
+  assert.match(two, /<p class="hint">Fill values from the run with \{\{trigger\.title\}\}, \{\{trigger\.url\}\}, \{\{trigger\.text\}\}, \{\{answers\.&lt;question&gt;\}\}, \{\{issue\.url\}\} and \{\{vars\.&lt;name&gt;\}\}\./);
+  assert.match(two, /<code>pinned run set name "value"<\/code>/);
+  assert.match(two, /The step posts nothing when a value is empty or missing, and the run fails and says which\./);
+  assert.match(two, /<code>\/invite @your-bot<\/code>/);
+  assert.match(two, /A filled value never mentions anyone: only what you type in this step can\./);
+
+  assert.doesNotMatch(panelFor([BOT]), /data-bind="slackBot"/, "with one bot there is nothing to choose");
+});
+
 test("the PostHog card: not connected it asks for host, project and key; connected it shows the project and key hint, never the key", () => {
   const env = load({});
   const empty = env.context.posthogCardHtml();
