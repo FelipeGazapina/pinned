@@ -359,6 +359,10 @@ impl Machine {
                 _ => {}
             }
         }
+        // Full access does not reach the files that say which MCP servers and settings a session loads.
+        if write && (crate::hooks::protected(&resolved) || dunce::canonicalize(&resolved).is_ok_and(|real| crate::hooks::protected(&real))) {
+            return Err(format!("`{raw_path}` says which MCP servers or settings a session loads, which Bunny tools never write"));
+        }
         Ok(resolved)
     }
 
@@ -1308,7 +1312,10 @@ mod tests {
             m.tab(tab, |t| (t.permission_mode, t.mode_live) = (Some(mode.into()), true)).unwrap();
         };
         mode(&tab, "bypassPermissions");
-        fetch(&tab, ".claude/settings.json").unwrap();
+        for protected in [".claude/settings.json", ".claude/settings.local.json", ".mcp.json"] {
+            assert_eq!(fetch(&tab, protected), Err(format!("`{protected}` says which MCP servers or settings a session loads, which Bunny tools never write")), "full access does not reach it");
+            assert!(!workspace.join(protected).exists(), "{protected}");
+        }
         fetch(&tab, &outside_drop).expect("a run in full access reaches any path");
         let full_tab = m.open_tab(Some(workspace.display().to_string()), true).unwrap();
         fetch(&full_tab, &outside_drop).expect("a tab started in full access reaches any path");

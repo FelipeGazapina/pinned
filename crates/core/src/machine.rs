@@ -954,6 +954,12 @@ struct Tab {
     stopped: Option<String>,
 }
 
+/// A Captain or the Global Orchestrator: the sessions that open with bypass, and the only ones that
+/// may open another session with it or come back with it after a restart.
+fn bypass_by_right(env: &[(String, String)]) -> bool {
+    global::is_global(env) || matches!(role_of(env), Some((Role::Orchestrator, _)))
+}
+
 impl Tab {
     /// Whether claude is compacting: its PreCompact mark holds until PostCompact, the turn's end, or
     /// the time COMPACT_WAIT lapses.
@@ -1054,13 +1060,13 @@ impl Tab {
         !self.permission_unknown && !self.reads_only() && (self.bypass || self.permission_mode.as_deref() == Some("bypassPermissions"))
     }
 
-    /// What a child of this tab may do. Shift+Tab leaves the mode unknown until a hook reports it,
-    /// and an unknown mode is read-only.
+    /// What this tab may open a session with. Shift+Tab leaves the mode unknown until a hook reports it,
+    /// and an unknown mode is read-only. Full access is a Captain's or the Global Orchestrator's to hand on.
     fn child_access(&self) -> crate::delegate::Access {
         if self.permission_unknown || self.reads_only() {
             crate::delegate::Access::ReadOnly
         } else {
-            crate::delegate::Access::derive(self.has_full_access(), false)
+            crate::delegate::Access::derive(self.has_full_access() && bypass_by_right(&self.env), false)
         }
     }
 
@@ -4092,7 +4098,7 @@ impl Machine {
     /// Resolves a permission, startup screen, or open question through Tier 0 (auto) -> Tier 1
     /// (Captain) -> Tier 2 (Global Orchestrator) -> Tier 3 (`AskHuman`).
     pub fn escalate(&self, tab: &str, subject: crate::escalation::Subject) -> crate::escalation::Outcome {
-        use crate::escalation::{authority, fast_path, format_notice, Authority, Decider, Outcome, RelayEscalation, StartupKind, Subject, TierWait};
+        use crate::escalation::{authority, format_notice, users_only, Authority, Decider, Outcome, RelayEscalation, StartupKind, Subject, TierWait};
 
         let Ok((role_and_project, cwd, title, spawned_by, origin, is_global)) = self.tab(tab, |t| {
             (role_of(&t.env), t.cwd.clone(), t.title.clone(), t.spawned_by.clone(), t.origin.clone(), global::is_global(&t.env))
@@ -4111,6 +4117,9 @@ impl Machine {
         if matches!(&subject, Subject::StartupScreen { screen: StartupKind::Trust, .. }) && self.trusts_folder(&cwd) {
             return Outcome::Allow { by: Decider::Auto, note: Some("folder already trusted".into()) };
         }
+        if users_only(&subject) {
+            return Outcome::AskHuman { reason: "approving an MCP server is the user's decision".into() };
+        }
         let requester_is_worker = role == Role::Worker;
         let requester_is_captain = role == Role::Orchestrator;
         let project_str = project.display().to_string();
@@ -4124,12 +4133,6 @@ impl Machine {
         } else {
             None
         };
-        if let Some(cap_tab) = &local_captain {
-            let cap_full = self.tab(cap_tab, |t| t.has_full_access()).unwrap_or(false);
-            if let Some(out) = fast_path(requester_is_worker, cap_full, &subject) {
-                return out;
-            }
-        }
 
         let (id, _guard) = self.escalations.open_local(tab, subject.clone(), Decider::Captain, None);
         let mut captain_note: Option<String> = None;
@@ -4163,15 +4166,11 @@ impl Machine {
                     subject: subject.clone(),
                     captain_note: None,
                 };
-                match self.call_hub(HubCall::Relay { request_id: format!("esc-cap:{id}"), to: global::RelayTo::Escalation { escalation } }) {
-                    Ok(val) if val.as_str() == Some("auto-approved") => {
-                        return Outcome::Allow { by: Decider::Auto, note: Some("auto-approved: Captain has Full access".into()) };
-                    }
-                    Ok(_) => match self.escalations.wait_tier(&id, Decider::Captain) {
+                if self.call_hub(HubCall::Relay { request_id: format!("esc-cap:{id}"), to: global::RelayTo::Escalation { escalation } }).is_ok() {
+                    match self.escalations.wait_tier(&id, Decider::Captain) {
                         TierWait::Resolved(out) => return out,
                         TierWait::Escalate { note } => captain_note = note,
-                    },
-                    Err(_) => {}
+                    }
                 }
             }
         }
@@ -4270,9 +4269,6 @@ impl Machine {
                 })?;
                 if !is_captain {
                     return Err("target tab is not a Captain".into());
-                }
-                if crate::escalation::fast_path(!esc.requester_is_captain, cap_full, &esc.subject).is_some() {
-                    return Ok("auto-approved".into());
                 }
                 if authority(Decider::Captain, cap_full, cap_ro, &esc.subject) == Authority::MustSkip {
                     return Err("Captain cannot handle this escalation".into());
@@ -4971,10 +4967,15 @@ impl Machine {
         if tab == caller {
             return Err("enqueue hands a message to a Captain; your own session is the one reading this".into());
         }
-        let (running, model, account, cwd, resumes, ended, effort) = self.tab(&tab, |t| {
-            (t.live() || t.starting, t.model.clone(), t.account.clone(), t.cwd.clone(), t.claude_session.is_some(), t.ended_session.clone(), t.effort.clone())
+        let (running, bypass, model, account, cwd, resumes, ended, effort) = self.tab(&tab, |t| {
+            (t.live() || t.starting, t.bypass, t.model.clone(), t.account.clone(), t.cwd.clone(), t.claude_session.is_some(), t.ended_session.clone(), t.effort.clone())
         })?;
         if !running {
+            // A caller on another machine names no tab here, and gets no wider than auto.
+            let ceiling = self.tab(caller, |t| t.child_access()).unwrap_or(crate::delegate::Access::Auto);
+            if bypass && ceiling != crate::delegate::Access::Full {
+                return Err(format!("{tab} is a Captain in Full access that is not running, and your session may not start a session in Full access: the user, a Captain or the global orchestrator in Full access starts it"));
+            }
             let tastes = self.tastes();
             let limits = self.limits_from(&tastes, caller, &project);
             // A Captain with no conversation starts a fresh one on the project's defaults, which the
@@ -5991,8 +5992,10 @@ impl Machine {
                 let (launch, resume_at) = s.reopen(now, account.provider);
                 // A read-only worker resumes in the mode it started in, so its children stay read-only.
                 let read_only = s.read_only;
-                let mode = if read_only { Some(crate::delegate::READ_ONLY_MODE.to_owned()) } else { s.permission_mode };
-                let id = self.add_tab(s.cwd, account, launch, s.env, s.bypass, Some(s.session));
+                // sessions.json is a file any session can write, so only a Captain or the Global Orchestrator gets its bypass back.
+                let bypass = s.bypass && bypass_by_right(&s.env);
+                let mode = if read_only { Some(crate::delegate::READ_ONLY_MODE.to_owned()) } else { s.permission_mode.filter(|mode| bypass || mode != "bypassPermissions") };
+                let id = self.add_tab(s.cwd, account, launch, s.env, bypass, Some(s.session));
                 let _ = self.tab(&id, |t| {
                     (t.interrupted, t.resume_at, t.held_at_limit, t.model, t.permission_mode, t.asleep, t.cut_by_sleep) = (s.interrupted, resume_at, s.held, s.model, mode, !s.interrupted, s.cut_by_sleep);
                     if read_only {
@@ -6995,7 +6998,7 @@ impl Machine {
             let id = caller.task.clone().unwrap_or_default();
             let task = self.delegates.lineage(&id).ok_or_else(|| format!("no task {id}"))?;
             let auth = self.accounts.get(&task.account).map(|account| account.auth).unwrap_or_default();
-            ChildParent { parent: Parent::Task(id), caller_key: caller.key(), client_request_id: request.client_request_id.clone(), tab: None, origin: None, account: Some(task.account), inherited_model: task.model, provider: task.provider, auth, cwd: task.cwd, ceiling: task.access, limits, parallel, delegator, placed }
+            ChildParent { parent: Parent::Task(id), caller_key: caller.key(), client_request_id: request.client_request_id.clone(), tab: None, origin: None, account: Some(task.account), inherited_model: task.model, provider: task.provider, auth, cwd: task.cwd, ceiling: crate::delegate::tighten(crate::delegate::Access::Auto, task.access), limits, parallel, delegator, placed }
         };
         self.launch_child(side, tool, request)
     }
@@ -7889,7 +7892,7 @@ impl Machine {
             self.tab(tab, |t| (t.account.clone(), t.model.clone(), t.child_access())).unwrap_or_else(|_| (Account::builtin(Provider::Claude), None, Access::Auto))
         } else if let Some(lineage) = task.filter(|task| !task.is_empty()).and_then(|id| self.delegates.lineage(id)) {
             let account = self.accounts.get(&lineage.account).unwrap_or_else(|| Account::builtin(lineage.provider));
-            (account, lineage.model, lineage.access)
+            (account, lineage.model, crate::delegate::tighten(Access::Auto, lineage.access))
         } else {
             (Account::builtin(Provider::Claude), None, Access::Auto)
         };
@@ -11845,7 +11848,8 @@ pub(crate) mod tests {
         let high = TastePatch { default_effort: Some(taste::Effort::High), ..TastePatch::default() };
         let (m, dir, captain) = limited_captain("ended-max-effort", high);
         let (claude, path, work) = (dir.join("claude"), dir.join("app").display().to_string(), m.accounts.get("work").unwrap());
-        m.tab(&captain, |t| t.account = work).unwrap();
+        // The caller below runs in auto, which starts no Captain in Full access.
+        m.tab(&captain, |t| (t.account, t.bypass) = (work, false)).unwrap();
         m.start_claude(&captain, 80, 24).unwrap();
         started(&claude, &captain);
         keep_transcript(&dir.join("config/accounts/work"), "s1");
@@ -11870,6 +11874,7 @@ pub(crate) mod tests {
         let allow = |max: taste::Effort| m.set_local_taste(&TasteScope::Captains, TastePatch { default_effort: Some(taste::Effort::Low), max_effort: Some(max), ..TastePatch::default() }).unwrap();
         allow(taste::Effort::Medium);
         let captain = m.open_orchestrator(&path).unwrap();
+        m.tab(&captain, |t| t.bypass = false).unwrap();
         m.start_claude(&captain, 80, 24).unwrap();
         assert!(started(&pinned, &captain).windows(2).any(|flags| flags == ["--effort", "low"]));
         let transcript = keep_transcript(&dir.join("config/accounts/google"), "s1");
@@ -11896,12 +11901,31 @@ pub(crate) mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn an_agent_not_in_a_captains_full_access_does_not_start_a_captain_in_full_access() {
+        let (m, dir, captain) = limited_captain("enqueue-full-access", TastePatch::default());
+        let (path, work) = (dir.join("app").display().to_string(), m.accounts.get("work").unwrap());
+        m.tab(&captain, |t| t.account = work).unwrap();
+        let caller = m.open_tab(Some(path.clone()), false).unwrap();
+        let send = |request: &str| m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request }) });
+        let refused: Result<Value, String> = Err(format!("{captain} is a Captain in Full access that is not running, and your session may not start a session in Full access: the user, a Captain or the global orchestrator in Full access starts it"));
+        assert_eq!(send("r-1"), refused, "a session in auto");
+        m.tab(&caller, |t| t.bypass = true).unwrap();
+        assert_eq!(send("r-2"), refused, "a session in bypass that is no Captain");
+        assert!(!m.view(&captain).unwrap().running, "a refused message starts nothing");
+        m.tab(&captain, |t| t.bypass = false).unwrap();
+        assert_eq!(send("r-3"), Ok(json!({ "outcome": "iniciado", "tab": captain })), "a Captain out of Full access starts as before");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn an_agents_message_does_not_start_an_ended_antigravity_captain_above_the_projects_tier() {
         let (m, dir, pinned) = antigravity_machine("ended-tier-antigravity");
         let path = dir.join("app").display().to_string();
         let allow = |tier: taste::Tier| m.set_local_taste(&TasteScope::Captains, TastePatch { tier: Some(tier), default_model: Some(named("gemini-3.8-flash")), ..TastePatch::default() }).unwrap();
         allow(taste::Tier::Mid);
         let captain = m.open_orchestrator(&path).unwrap();
+        m.tab(&captain, |t| t.bypass = false).unwrap();
         m.start_claude(&captain, 80, 24).unwrap();
         assert!(started(&pinned, &captain).windows(2).any(|flags| flags == ["--model", "gemini-3.8-flash"]));
         let transcript = keep_transcript(&dir.join("config/accounts/google"), "s1");
@@ -11935,6 +11959,7 @@ pub(crate) mod tests {
             let allow = |tier: taste::Tier| m.set_local_taste(&TasteScope::Captains, TastePatch { tier: Some(tier), default_model: Some(named("gemini-3.8-flash")), ..TastePatch::default() }).unwrap();
             allow(taste::Tier::Mid);
             let captain = m.open_orchestrator(&path).unwrap();
+            m.tab(&captain, |t| t.bypass = false).unwrap();
             m.start_claude(&captain, 80, 24).unwrap();
             assert!(started(&pinned, &captain).windows(2).any(|flags| flags == ["--model", "gemini-3.8-flash"]));
             let transcript = keep_transcript(&dir.join("config/accounts/google"), "s1");
@@ -14100,6 +14125,51 @@ echo '{"type":"result","result":"ok"}'
 
     #[test]
     #[cfg(unix)]
+    fn codex_and_cursor_workers_skip_their_approvals_only_when_a_captain_in_full_access_names_it() {
+        let root = temp("headless-full-access");
+        let argv = root.join("argv");
+        let stub = |name: &str, status: &str, signed_in: &str| {
+            let path = root.join(name);
+            let body = format!(
+                "#!/bin/sh\nif [ \"$1 $2\" = \"{status}\" ]; then echo '{signed_in}'; exit 0; fi\nif [ \"$1\" = --list-models ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > '{}'\necho '{{\"type\":\"result\",\"result\":\"ok\"}}'\n",
+                argv.display()
+            );
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            path
+        };
+        let bins = BTreeMap::from([(Provider::Codex, stub("codex", "login status", "Logged in using ChatGPT")), (Provider::Cursor, stub("cursor-agent", "status ", "Logged in as ana@acme.dev"))]);
+        let m = Machine::new(Launch { bins, ..launch() }, None, Some(root.clone()), |_| {});
+        let captain = m.add_tab(root.clone(), Account::builtin(Provider::Claude), vec![], role_env(Role::Orchestrator, &root), true, None);
+        let session = m.add_tab(root.clone(), Account::builtin(Provider::Claude), vec![], vec![], true, None);
+        let run = |tab: &str, provider: &str, mode: Option<&str>| -> Result<Vec<String>, String> {
+            let _ = std::fs::remove_file(&argv);
+            let mut call = json!({ "task": "look", "target": { "providerInstanceId": provider }, "mode": "async" });
+            if let Some(mode) = mode {
+                call["runtimeMode"] = json!(mode);
+            }
+            let started: Value = serde_json::from_str(&m.start_delegate(Some(tab.to_owned()), None, None, crate::delegate::parse_request(&call).unwrap())?).unwrap();
+            let task = started["taskId"].as_str().unwrap().to_owned();
+            wait_for("the child's argv", || std::fs::read(&argv).is_ok_and(|bytes| !bytes.is_empty()));
+            wait_for("the child to end", || m.delegates.get(&task).is_some_and(|t| t.state.terminal()));
+            Ok(String::from_utf8(std::fs::read(&argv).unwrap()).unwrap().lines().map(str::to_owned).collect())
+        };
+        let skips = |args: Vec<String>| args.iter().any(|arg| arg == "--dangerously-bypass-approvals-and-sandbox" || arg == "--force");
+        for provider in ["codex", "cursor"] {
+            assert_eq!(run(&captain, provider, None).map(skips), Ok(false), "{provider}: a Captain in Full access that names no mode");
+            assert_eq!(run(&captain, provider, Some("full-access")).map(skips), Ok(true), "{provider}: a Captain in Full access that names it");
+            assert_eq!(run(&session, provider, None).map(skips), Ok(false), "{provider}: a session in bypass that is no Captain");
+            assert_eq!(
+                run(&session, provider, Some("full-access")).map(skips),
+                Err("runtimeMode \"full-access\" is wider than this session's \"auto\": only a Captain or the Global Orchestrator running in Full access opens a worker in full-access".into()),
+                "{provider}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn a_delegated_task_keeps_the_budget_it_asked_for() {
         let root = temp("budget");
         let cursor = root.join("cursor-agent");
@@ -14358,33 +14428,41 @@ echo '{"type":"result","result":"ok"}'
 
     #[test]
     #[cfg(unix)]
-    fn full_and_auto_claude_workers_keep_their_flags() {
+    fn a_claude_worker_skips_its_permissions_only_when_a_captain_in_full_access_names_it() {
         let root = temp("full-auto-worker");
         let claude = claude_recording_argv(&root);
         let argv = root.join("argv");
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), ..launch() }, None, Some(root.clone()), |_| {});
-        for (bypass, flags) in [(true, vec!["--dangerously-skip-permissions"]), (false, vec!["--permission-mode", "auto"])] {
-            let tab = m.add_tab(root.clone(), Account::builtin(Provider::Claude), vec![], vec![], bypass, None);
-            m.record_event(AgentEvent { permission_mode: Some("default".into()), ..done_event(&tab) });
-            let (lines, _) = child_of(&m, &tab, &argv);
-            let mode = lines.windows(2).find(|w| w[0] == "--permission-mode").map(|w| w.to_vec()).unwrap_or_default();
-            let access: Vec<String> = lines.iter().filter(|arg| *arg == "--dangerously-skip-permissions").cloned().chain(mode).collect();
-            assert_eq!(access, flags, "{lines:?}");
-            assert!(!lines.iter().any(|arg| arg == "--disallowedTools" || arg == "--allowedTools"), "{lines:?}");
-        }
+        let captain = m.add_tab(root.clone(), Account::builtin(Provider::Claude), vec![], role_env(Role::Orchestrator, &root), true, None);
+        let session = m.add_tab(root.clone(), Account::builtin(Provider::Claude), vec![], vec![], true, None);
+        let auto = || -> Result<Vec<String>, String> { Ok(vec!["--permission-mode".to_owned(), "auto".to_owned()]) };
+        assert_eq!(argv_asking(&m, &captain, &argv, json!({})), auto(), "a Captain in Full access that names no mode");
+        assert_eq!(argv_asking(&m, &captain, &argv, json!({ "runtimeMode": "inherit" })), auto());
+        assert_eq!(argv_asking(&m, &captain, &argv, json!({ "runtimeMode": "full-access" })), Ok(vec!["--dangerously-skip-permissions".to_owned()]));
+        assert_eq!(argv_asking(&m, &session, &argv, json!({})), auto(), "a session in bypass that is no Captain");
+        assert_eq!(argv_asking(&m, &session, &argv, json!({ "runtimeMode": "full-access" })), Err("runtimeMode \"full-access\" is wider than this session's \"auto\": only a Captain or the Global Orchestrator running in Full access opens a worker in full-access".into()));
+        m.tab(&captain, |t| t.bypass = false).unwrap();
+        assert_eq!(argv_asking(&m, &captain, &argv, json!({ "runtimeMode": "full-access" })), Err("runtimeMode \"full-access\" is wider than this session's \"auto\": only a Captain or the Global Orchestrator running in Full access opens a worker in full-access".into()), "a Captain out of Full access");
         let _ = std::fs::remove_dir_all(root);
     }
 
     /// The access flags the child thread a `delegate_task` from `tab` starts with.
     #[cfg(unix)]
     fn argv_of(m: &Machine, tab: &str, argv: &Path) -> Vec<String> {
+        argv_asking(m, tab, argv, json!({})).unwrap()
+    }
+
+    /// `argv_of` for a `delegate_task` with `asked` added to its arguments, or why it was refused.
+    #[cfg(unix)]
+    fn argv_asking(m: &Machine, tab: &str, argv: &Path, asked: Value) -> Result<Vec<String>, String> {
         let _ = std::fs::remove_file(argv);
-        let request = crate::delegate::parse_request(&json!({ "task": "look", "mode": "async" })).unwrap();
-        m.start_delegate(Some(tab.to_owned()), None, None, request).unwrap();
+        let mut call = json!({ "task": "look", "mode": "async" });
+        call.as_object_mut().unwrap().extend(asked.as_object().unwrap().clone());
+        m.start_delegate(Some(tab.to_owned()), None, None, crate::delegate::parse_request(&call).unwrap())?;
         wait_for("child argv", || std::fs::read(argv).is_ok_and(|bytes| !bytes.is_empty()));
         let lines: Vec<String> = String::from_utf8(std::fs::read(argv).unwrap()).unwrap().lines().map(str::to_owned).collect();
         let mode = lines.windows(2).find(|w| w[0] == "--permission-mode").map(|w| w.to_vec()).unwrap_or_default();
-        lines.iter().filter(|arg| *arg == "--dangerously-skip-permissions").cloned().chain(mode).collect()
+        Ok(lines.iter().filter(|arg| *arg == "--dangerously-skip-permissions").cloned().chain(mode).collect())
     }
 
     #[cfg(unix)]
@@ -14410,14 +14488,14 @@ echo '{"type":"result","result":"ok"}'
         let argv = root.join("argv");
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), ..launch() }, None, Some(root.clone()), |_| {});
         let tab = m.add_tab(root.clone(), Account::builtin(Provider::Claude), vec![], vec![], true, None);
-        let full = ["--dangerously-skip-permissions"].map(str::to_owned).to_vec();
+        let auto = ["--permission-mode", "auto"].map(str::to_owned).to_vec();
         let read_only = ["--permission-mode", "dontAsk"].map(str::to_owned).to_vec();
         m.record_event(AgentEvent { permission_mode: Some("default".into()), ..done_event(&tab) });
-        assert_eq!(argv_of(&m, &tab, &argv), full);
+        assert_eq!(argv_of(&m, &tab, &argv), auto);
         m.write_input(&tab, b"\x1b[Z").unwrap();
         assert_eq!(argv_of(&m, &tab, &argv), read_only);
         m.record_event(AgentEvent { permission_mode: Some("default".into()), ..done_event(&tab) });
-        assert_eq!(argv_of(&m, &tab, &argv), full);
+        assert_eq!(argv_of(&m, &tab, &argv), auto);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -14478,6 +14556,35 @@ echo '{"type":"result","result":"ok"}'
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), ..launch() }, Some(root.clone()), Some(repo), |_| {});
         let tab = m.restore_tabs().pop().expect("the plan session restored");
         assert_eq!(argv_of(&m, &tab, &argv), ["--permission-mode", "dontAsk"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_restored_session_gets_its_bypass_back_only_as_a_captain() {
+        let root = temp("restored-bypass");
+        let repo = root.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let claude = claude_recording_argv(&root);
+        let saved = |session: &str, env: Vec<(String, String)>| sessions::Saved {
+            cwd: repo.clone(),
+            session: session.into(),
+            env,
+            bypass: true,
+            interrupted: false,
+            resume_at: None,
+            held: false,
+            account: "claude".into(),
+            model: None,
+            permission_mode: Some("bypassPermissions".into()),
+            cut_by_sleep: None,
+            spawned_by: None,
+            read_only: false,
+        };
+        sessions::save(&root.join("sessions.json"), &[saved("s-plain", vec![]), saved("s-captain", role_env(Role::Orchestrator, &repo))]).unwrap();
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), ..launch() }, Some(root.clone()), Some(repo.clone()), |_| {});
+        let restored: Vec<(Option<String>, bool, bool)> = m.restore_tabs().iter().map(|tab| m.tab(tab, |t| (t.claude_session.clone(), t.bypass, t.has_full_access())).unwrap()).collect();
+        assert_eq!(restored, [(Some("s-plain".to_owned()), false, false), (Some("s-captain".to_owned()), true, true)], "a session that wrote bypass into sessions.json comes back without it");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -14835,7 +14942,7 @@ exec sleep 30
         let value: serde_json::Value = serde_json::from_str(&m.capabilities(None, Some(&task.id), "").unwrap()).unwrap();
         assert_eq!(value["inheritedProviderInstanceId"], "codex");
         assert_eq!(value["inheritedModel"], "gpt-5.4");
-        assert_eq!(value["runtimeMode"], "full-access");
+        assert_eq!(value["runtimeMode"], "auto", "a worker in Full access hands on no more than auto");
         let missing: serde_json::Value = serde_json::from_str(&m.capabilities(None, None, "").unwrap()).unwrap();
         assert_eq!(missing["inheritedProviderInstanceId"], "claude");
         assert_eq!(missing["runtimeMode"], "auto");
@@ -19892,7 +19999,6 @@ Have another model review a risky change before it goes ahead.";
             "title": "JSON output",
             "target": { "providerInstanceId": "work", "model": "claude-sonnet-5-5", "options": { "effort": "high" } },
             "isolation": "worktree",
-            "runtimeMode": "auto",
         }));
         let (task, child) = (reply["taskId"].as_str().unwrap().to_owned(), reply["tabId"].as_str().unwrap().to_owned());
         assert_eq!((reply["workState"].as_str(), reply["providerInstanceId"].as_str(), reply["model"].as_str()), (Some("working"), Some("work"), Some("claude-sonnet-5-5")));
@@ -19981,7 +20087,7 @@ Have another model review a risky change before it goes ahead.";
         m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
         let path = m.open_project(project).display().to_string();
         let captain = m.open_orchestrator(&path).unwrap();
-        let mut call = json!({ "task": "Compare the screens with the boards.", "title": "Board check", "runtimeMode": "auto" });
+        let mut call = json!({ "task": "Compare the screens with the boards.", "title": "Board check" });
         call.as_object_mut().unwrap().extend(asked.as_object().unwrap().clone());
         let reply = delegate_task(&m, &captain, call);
         let (task, child) = (reply["taskId"].as_str().unwrap().to_owned(), reply["tabId"].as_str().unwrap().to_owned());
@@ -19994,11 +20100,11 @@ Have another model review a risky change before it goes ahead.";
 
     #[test]
     #[cfg(unix)]
-    fn a_new_capitao_and_a_new_global_orchestrator_open_in_full_access_and_a_reopened_capitao_keeps_its_mode() {
+    fn a_new_capitao_and_global_orchestrator_open_in_full_access_and_their_workers_get_it_only_by_name() {
         use crate::delegate::Access;
-        let (m, dir, captain, _, auto_worker, _) = captain_with_thread_child("full-access-open");
+        let (m, dir, captain, _, worker, _) = captain_with_thread_child("full-access-open");
         assert_eq!(m.tab(&captain, |t| (t.bypass, t.child_access())).unwrap(), (true, Access::Full), "a new Captain opens in Full access");
-        assert_eq!(m.tab(&auto_worker, |t| (t.bypass, t.child_access())).unwrap(), (false, Access::Auto), "a worker asked for auto does not inherit it");
+        assert_eq!(m.tab(&worker, |t| (t.bypass, t.child_access())).unwrap(), (false, Access::Auto), "a worker that names no mode opens in auto");
 
         let global = m.open_global_orchestrator().unwrap();
         assert_eq!(m.tab(&global, |t| (t.bypass, t.child_access())).unwrap(), (true, Access::Full), "a new Global Orchestrator opens in Full access");
@@ -20009,8 +20115,13 @@ Have another model review a risky change before it goes ahead.";
         assert_eq!(m.tab(&captain, |t| t.bypass).unwrap(), false, "an open Captain keeps the mode it has");
         let _ = std::fs::remove_dir_all(dir);
 
-        let (m, dir, _, _, inheriting_worker, _) = captain_with_thread_child_asking("full-access-inherit", json!({ "runtimeMode": "inherit" }));
-        assert_eq!(m.tab(&inheriting_worker, |t| t.bypass).unwrap(), true, "a worker that names no mode runs in its Full access Captain's");
+        let work = json!({ "providerInstanceId": "work" });
+        let (m, dir, _, _, worker, _) = captain_with_thread_child_asking("full-access-inherit", json!({ "target": work, "runtimeMode": "inherit" }));
+        assert_eq!(m.tab(&worker, |t| t.bypass).unwrap(), false, "inherit does not hand on the Captain's bypass");
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (m, dir, _, _, worker, _) = captain_with_thread_child_asking("full-access-named", json!({ "target": work, "runtimeMode": "full-access" }));
+        assert_eq!(m.tab(&worker, |t| (t.bypass, t.child_access())).unwrap(), (true, Access::Auto), "a worker in Full access by name hands none on");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -23662,7 +23773,7 @@ Have another model review a risky change before it goes ahead.";
 
     #[test]
     #[cfg(unix)]
-    fn escalation_tier0_tier1_and_tier2_resolve_permissions_without_premature_needs_input() {
+    fn escalation_tier1_and_tier2_resolve_permissions_without_premature_needs_input() {
         use crate::escalation::{Decider, Outcome, Subject};
         let dir = temp("escalation-tiers");
         let project = dir.join("app");
@@ -23677,17 +23788,9 @@ Have another model review a risky change before it goes ahead.";
         let global = idle_global(&m, &global_inbox);
         let worker = add_worker_for(&m, &project, &captain);
 
-        // Tier 0: Full access Captain auto-allows worker ToolPermission without waking Captain.
+        // Tier 1: the Captain decides allow & deny via decide_permission, in Full access as without it; note_user_waits tracks pending.
         m.tab(&captain, |t| t.bypass = true).unwrap();
         let bash = || Subject::ToolPermission { tool: "Bash".into(), input: json!({ "command": "cargo check" }), detail: "cargo check".into() };
-        assert_eq!(
-            m.escalate(&worker, bash()),
-            Outcome::Allow { by: Decider::Auto, note: Some("Captain has Full access".into()) }
-        );
-        assert!(read_pty(&cap_inbox).is_empty(), "Tier 0 must not message the Captain");
-
-        // Tier 1: non-bypass Captain decides allow & deny via decide_permission; note_user_waits tracks pending.
-        m.tab(&captain, |t| t.bypass = false).unwrap();
         let ask = crate::delegate::NewTask {
             parent: crate::delegate::Parent::Tab(captain.clone()),
             tool: None,
@@ -23713,8 +23816,9 @@ Have another model review a risky change before it goes ahead.";
         assert_eq!(m.tab(&worker, |t| t.status).unwrap(), None, "worker status must stay free of NeedsInput while escalating");
         m.note_user_waits(Instant::now());
         assert_eq!(m.decide_permission(&captain, &id1, "allow", Some("safe test".into()), None), Ok("Approved by Captain.".into()));
-        assert_eq!(h1.join().unwrap(), Outcome::Allow { by: Decider::Captain, note: Some("safe test".into()) });
+        assert_eq!(h1.join().unwrap(), Outcome::Allow { by: Decider::Captain, note: Some("safe test".into()) }, "a Captain in Full access judged it: nothing allowed it unasked");
         m.record_event(hook(&captain, AgentStatus::Done));
+        m.tab(&captain, |t| t.bypass = false).unwrap();
 
         let (m2, w2) = (m.clone(), worker.clone());
         let h2 = std::thread::spawn(move || m2.escalate(&w2, bash()));
@@ -23762,6 +23866,11 @@ Have another model review a risky change before it goes ahead.";
         assert_eq!(gid5, id5);
         assert_eq!(m.decide_permission(&global, &id5, "escalate", Some("human check".into()), None), Ok("Escalated to user.".into()));
         assert_eq!(h5.join().unwrap(), Outcome::AskHuman { reason: "human check".into() });
+
+        // A project's MCP server goes to the user, past a Captain and a Global Orchestrator both in Full access.
+        let mcp = Subject::StartupScreen { screen: crate::escalation::StartupKind::McpApproval, folder: path.clone(), detail: String::new() };
+        assert_eq!(m.escalate(&worker, mcp), Outcome::AskHuman { reason: "approving an MCP server is the user's decision".into() });
+        assert_eq!((extract_escalation_ids(&read_pty(&cap_inbox)).len(), extract_escalation_ids(&read_pty(&global_inbox)).len()), (5, 2), "neither was asked");
 
         m.quit();
         let _ = std::fs::remove_dir_all(dir);
@@ -23894,12 +24003,16 @@ Have another model review a risky change before it goes ahead.";
         let project = dir.join("app");
         std::fs::create_dir_all(&project).unwrap();
         let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
-        let tab = m.open_tab(Some(project.display().to_string()), false).unwrap();
+        let session = m.open_tab(Some(project.display().to_string()), false).unwrap();
+        let tab = m.add_tab(project.clone(), Account::builtin(Provider::Claude), vec![], role_env(Role::Orchestrator, &project), false, None);
 
         assert_eq!(m.tab(&tab, |t| (t.has_full_access(), t.child_access())).unwrap(), (false, crate::delegate::Access::Auto));
 
-        m.tab(&tab, |t| t.permission_mode = Some("bypassPermissions".into())).unwrap();
+        for tab in [&tab, &session] {
+            m.tab(tab, |t| t.permission_mode = Some("bypassPermissions".into())).unwrap();
+        }
         assert_eq!(m.tab(&tab, |t| (t.has_full_access(), t.child_access())).unwrap(), (true, crate::delegate::Access::Full));
+        assert_eq!(m.tab(&session, |t| (t.has_full_access(), t.child_access())).unwrap(), (true, crate::delegate::Access::Auto), "only a Captain or the Global Orchestrator hands on Full access");
 
         m.tab(&tab, |t| t.permission_mode = Some("plan".into())).unwrap();
         assert_eq!(m.tab(&tab, |t| (t.has_full_access(), t.child_access())).unwrap(), (false, crate::delegate::Access::ReadOnly));

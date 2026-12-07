@@ -34,18 +34,27 @@ pub const CAPTAIN_SETTINGS: &str = "claude-settings-captain.json";
 /// The file tools the global orchestrator keeps, each held to its folders by the guard hook.
 const GUARDED: &str = "Read|Write|Edit|MultiEdit|Grep|Glob|LS";
 
-/// The files a Captain and the Global Orchestrator may not write, as the suffix a Bash pattern ends in and the gitignore pattern an Edit rule holds.
-/// An Edit deny rule covers Write and NotebookEdit and holds in bypass mode too.
-const PROTECTED: [(&str, &str); 2] = [("*.mcp.json", "**/.mcp.json"), ("*.claude/settings.local.json", "**/.claude/settings.local.json")];
+/// The files that say which MCP servers and settings a session loads, which a Captain and the
+/// Global Orchestrator may not write.
+const PROTECTED: [&str; 3] = [".mcp.json", ".claude/settings.local.json", ".claude/settings.json"];
 
-fn protected_edits() -> Vec<String> {
-    PROTECTED.iter().map(|(_, path)| format!("Edit({path})")).collect()
+/// Whether `path` is one of the `PROTECTED` files, in any folder.
+pub fn protected(path: &Path) -> bool {
+    PROTECTED.iter().any(|file| path.ends_with(file))
 }
 
-/// Bash rules end in the written file, so reading from it (`cp .mcp.json /tmp/x`) stays allowed.
+/// An Edit deny rule covers Write and NotebookEdit and holds in bypass mode too. `//**/` reaches
+/// the file in any folder, not only under the session's own.
+fn protected_edits() -> Vec<String> {
+    PROTECTED.iter().map(|file| format!("Edit(//**/{file})")).collect()
+}
+
+/// Bash rules that end in the written file's own name, after a space or a folder, so a read that
+/// redirects its errors (`jq . .mcp.json 2>/dev/null`) or copies the file to another name
+/// (`cp .mcp.json old.mcp.json`) stays allowed.
 fn protected_bash() -> Vec<String> {
-    const WRITES: [&str; 5] = ["*>", "tee ", "sed -i* ", "cp ", "mv "];
-    PROTECTED.iter().flat_map(|(suffix, _)| WRITES.map(|write| format!("Bash({write}{suffix})"))).collect()
+    const WRITES: [(&str, &str); 5] = [("*> ", "*> */"), ("tee* ", "tee*/"), ("sed -i* ", "sed -i*/"), ("cp* ", "cp*/"), ("mv* ", "mv*/")];
+    PROTECTED.iter().flat_map(|file| WRITES.iter().flat_map(move |(bare, nested)| [format!("Bash({bare}{file})"), format!("Bash({nested}{file})")])).collect()
 }
 
 /// What the harness answers to each socket line.
@@ -85,7 +94,7 @@ pub fn write_worker_settings(path: &Path, exe: &Path) -> std::io::Result<()> {
 }
 
 /// A Captain tab's settings (`CAPTAIN_SETTINGS`): every session's, with open questions and
-/// permission prompts escalated to the Global Orchestrator, and its own MCP and local settings files kept out of its writes.
+/// permission prompts escalated to the Global Orchestrator, and the `PROTECTED` files kept out of its writes.
 pub fn write_captain_settings(path: &Path, exe: &Path) -> std::io::Result<()> {
     let mut settings = with_captain_hooks(settings(exe), exe);
     let mut deny = protected_edits();
@@ -1030,7 +1039,7 @@ mod tests {
         let file = std::env::temp_dir().join(format!("pinned-global-settings-{}.json", std::process::id()));
         write_global_settings(&file, Path::new("/Applications/pinned.app/Contents/MacOS/pinned")).unwrap();
         let settings: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        assert_eq!(settings["permissions"]["deny"], serde_json::json!(["Bash", "NotebookEdit", "Edit(**/.mcp.json)", "Edit(**/.claude/settings.local.json)"]));
+        assert_eq!(settings["permissions"]["deny"], serde_json::json!(["Bash", "NotebookEdit", "Edit(//**/.mcp.json)", "Edit(//**/.claude/settings.local.json)", "Edit(//**/.claude/settings.json)"]));
         assert_eq!(
             settings["hooks"]["PreToolUse"],
             serde_json::json!([{ "matcher": "Read|Write|Edit|MultiEdit|Grep|Glob|LS", "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' guard" }] }])
@@ -1058,24 +1067,6 @@ mod tests {
         assert_eq!(worker["hooks"]["PermissionRequest"], permission);
         assert_eq!(captain["hooks"]["PreToolUse"], serde_json::json!([question]));
         assert_eq!(captain["hooks"]["PermissionRequest"], permission);
-        assert_eq!(
-            captain["permissions"]["deny"],
-            serde_json::json!([
-                "Edit(**/.mcp.json)",
-                "Edit(**/.claude/settings.local.json)",
-                "Bash(*>*.mcp.json)",
-                "Bash(tee *.mcp.json)",
-                "Bash(sed -i* *.mcp.json)",
-                "Bash(cp *.mcp.json)",
-                "Bash(mv *.mcp.json)",
-                "Bash(*>*.claude/settings.local.json)",
-                "Bash(tee *.claude/settings.local.json)",
-                "Bash(sed -i* *.claude/settings.local.json)",
-                "Bash(cp *.claude/settings.local.json)",
-                "Bash(mv *.claude/settings.local.json)"
-            ])
-        );
-        assert_eq!(worker["permissions"]["deny"], serde_json::Value::Null, "a worker's settings hold none of the Captain's file rules");
         assert_eq!(shared["hooks"]["PreToolUse"], serde_json::Value::Null, "outside a team box the shared file has no PreToolUse");
         captain["permissions"].as_object_mut().unwrap().remove("deny");
         for obj in [&mut worker, &mut captain] {

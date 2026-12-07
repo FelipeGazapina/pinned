@@ -568,6 +568,8 @@ mod tests {
         };
         let (ana_task, ana_tab) = seat("Ana");
         let (beto_task, beto_tab) = seat("Beto");
+        assert!(m.tab(&captain, |t| t.bypass).unwrap(), "a new Captain opens in Full access");
+        assert_eq!((m.tab(&ana_tab, |t| t.bypass).unwrap(), m.delegates.get(&ana_task).unwrap().access), (false, crate::delegate::Access::Auto), "its seat opens in auto");
         assert!(!m.delegates.get(&ana_task).unwrap().state.terminal());
         assert!(!m.delegates.get(&beto_task).unwrap().state.terminal());
         assert_eq!(m.delegates.working_in(Path::new(&path)), 2);

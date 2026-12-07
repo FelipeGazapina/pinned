@@ -152,8 +152,16 @@ pub struct RelayEscalation {
     pub captain_note: Option<String>,
 }
 
+/// Approving an MCP server, a docs server included, is the user's decision: no tier grants it, whatever its access.
+pub fn users_only(subject: &Subject) -> bool {
+    matches!(subject, Subject::StartupScreen { screen: StartupKind::McpApproval | StartupKind::DocsServer, .. })
+}
+
 /// Authority policy for each tier and subject.
 pub fn authority(actor: Decider, full_access: bool, read_only: bool, subject: &Subject) -> Authority {
+    if users_only(subject) {
+        return Authority::MustSkip;
+    }
     match actor {
         Decider::Auto => Authority::MustSkip,
         Decider::Captain => {
@@ -210,15 +218,6 @@ pub fn validate_decision(actor: Decider, full_access: bool, read_only: bool, sub
             Ok(())
         }
         Decision::Escalate { .. } => Ok(()),
-    }
-}
-
-/// Tier 0 deterministic fast-path: worker tool permissions auto-allow when the Captain has Full access.
-pub fn fast_path(requester_is_worker: bool, captain_full_access: bool, subject: &Subject) -> Option<Outcome> {
-    if requester_is_worker && captain_full_access && matches!(subject, Subject::ToolPermission { .. }) {
-        Some(Outcome::Allow { by: Decider::Auto, note: Some("Captain has Full access".into()) })
-    } else {
-        None
     }
 }
 
@@ -679,19 +678,6 @@ mod tests {
         assert!(validate_decision(Decider::Captain, true, false, &question(), &Decision::Answer { text: "SQLite".into() }).is_ok());
         assert!(validate_decision(Decider::Captain, true, false, &bash_tool(), &Decision::Answer { text: "SQLite".into() }).is_err());
         assert!(validate_decision(Decider::Captain, true, false, &bash_tool(), &Decision::Deny { reason: "   ".into() }).is_err());
-    }
-
-    #[test]
-    fn fast_path_allows_only_worker_tool_permissions_under_full_access_captain() {
-        assert_eq!(
-            fast_path(true, true, &bash_tool()),
-            Some(Outcome::Allow { by: Decider::Auto, note: Some("Captain has Full access".into()) })
-        );
-        assert_eq!(fast_path(false, true, &bash_tool()), None);
-        assert_eq!(fast_path(true, false, &bash_tool()), None);
-        assert_eq!(fast_path(true, true, &guarded()), None);
-        assert_eq!(fast_path(true, true, &startup()), None);
-        assert_eq!(fast_path(true, true, &question()), None);
     }
 
     #[test]
