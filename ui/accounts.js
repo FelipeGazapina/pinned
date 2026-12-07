@@ -61,7 +61,8 @@ function drawAccountList() {
 /** What stopped a limited account, and when it lifts when the provider said. */
 function limitText(a) {
   const when = a.limit_resume_at ? new Date(a.limit_resume_at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
-  return `Limited: ${a.limit_reason || "a usage limit stopped this account"}${when ? `. Resumes ${when}.` : ". pinned tries it again soon."} Delegated tasks go to the next model on the ladder.`;
+  const next = a.limit_plan ? ". Sign in again after upgrading the plan." : when ? `. Resumes ${when}.` : ". pinned tries it again soon.";
+  return `Limited: ${a.limit_reason || "a usage limit stopped this account"}${next} Delegated tasks go to the next model on the ladder.`;
 }
 
 function accountCardHtml(a) {

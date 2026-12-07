@@ -74,25 +74,32 @@ pub fn resume_from(text: &str, now: u64) -> Option<u64> {
             return digits.parse().ok();
         }
     }
-    resets_in(text).map(|secs| now + secs)
+    resets_in(text).and_then(|secs| now.checked_add(secs))
 }
 
 fn resets_in(text: &str) -> Option<u64> {
     let lower = text.to_ascii_lowercase();
-    let (_, tail) = lower.split_once("resets in ")?;
-    let mut secs = 0;
-    for word in tail.split_whitespace() {
-        let word = word.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+    lower.split("resets in ").skip(1).filter_map(parse_span).max()
+}
+
+fn parse_span(tail: &str) -> Option<u64> {
+    let mut secs = 0u64;
+    for raw in tail.split_whitespace() {
+        let word = raw.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+        let stops = raw[word.len()..].contains([')', '.', ';']);
         let Some(cut) = word.find(|c: char| !c.is_ascii_digit()) else { break };
         let Ok(count) = word[..cut].parse::<u64>() else { break };
-        let unit = match &word[cut..] {
+        let unit: u64 = match &word[cut..] {
             "d" => 86_400,
             "h" => 3_600,
             "m" | "min" => 60,
             "s" => 1,
             _ => break,
         };
-        secs += count * unit;
+        secs = secs.checked_add(count.checked_mul(unit)?)?;
+        if stops {
+            break;
+        }
     }
     (secs > 0).then_some(secs)
 }
@@ -156,13 +163,16 @@ type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 pub struct ProviderLimits {
     file: Option<PathBuf>,
     state: Mutex<BTreeMap<String, Limit>>,
+    /// Unix milliseconds of the last sign-in per account, in memory only, so a run that started
+    /// before it cannot re-block the account with a stale plan refusal.
+    signed_in: Mutex<BTreeMap<String, u64>>,
     /// Unix milliseconds. A test sets it.
     clock: Mutex<Clock>,
 }
 
 impl Default for ProviderLimits {
     fn default() -> Self {
-        Self { file: None, state: Mutex::default(), clock: Mutex::new(Arc::new(wall_ms)) }
+        Self { file: None, state: Mutex::default(), signed_in: Mutex::default(), clock: Mutex::new(Arc::new(wall_ms)) }
     }
 }
 
@@ -203,12 +213,17 @@ impl ProviderLimits {
     }
 
     /// Marks `account` limited when `error` says a limit stopped it or the provider refused its
-    /// plan. False for any other error.
-    pub fn mark(&self, account: &str, error: &str, resume_at: Option<u64>) -> bool {
+    /// plan. False for any other error, or for a plan refusal from a run that started before the
+    /// account was last signed in again.
+    pub fn mark(&self, account: &str, error: &str, resume_at: Option<u64>, started_ms: Option<u64>) -> bool {
         if is_plan_refusal(error) {
-            let (since, retry_at) = (self.now_ms(), self.now());
+            let now_ms = self.now_ms();
             let mut state = self.state.lock().unwrap();
-            state.insert(account.to_owned(), Limit { reason: reason_of(error), since, resume_at: None, strikes: 1, retry_at, trial: None, plan: true });
+            if started_ms.is_some_and(|started| self.signed_in.lock().unwrap().get(account).is_some_and(|&at| started < at)) {
+                return false;
+            }
+            let since = state.get(account).filter(|old| old.plan).map_or(now_ms, |old| old.since);
+            state.insert(account.to_owned(), Limit { reason: reason_of(error), since, resume_at: None, strikes: 1, retry_at: now_ms / 1000, trial: None, plan: true });
             self.persist(&state);
             return true;
         }
@@ -241,7 +256,9 @@ impl ProviderLimits {
 
     /// The account was signed in again, which may bring back the plan the provider refused.
     pub fn signed_in_again(&self, account: &str) {
+        let now_ms = self.now_ms();
         let mut state = self.state.lock().unwrap();
+        self.signed_in.lock().unwrap().insert(account.to_owned(), now_ms);
         if state.get(account).is_some_and(|limit| limit.plan) {
             state.remove(account);
             self.persist(&state);
@@ -333,9 +350,9 @@ mod tests {
         let limits = ProviderLimits::default();
         let ms = Arc::new(AtomicU64::new(1_000_000_000_000));
         at(&limits, ms.clone());
-        assert!(!limits.mark("personal", "the agent exited (1)", None));
+        assert!(!limits.mark("personal", "the agent exited (1)", None, None));
         assert_eq!(limits.admit("personal"), Admit::Open);
-        assert!(limits.mark("personal", GO_429, None));
+        assert!(limits.mark("personal", GO_429, None, None));
         let (limit, blocked) = limits.standing("personal").unwrap();
         assert_eq!((limit.reason.as_str(), limit.resume_at, blocked, limit.retry_at), (GO_429, None, true, 1_000_000_000 + 300));
         for minutes in [5, 15, 30, 60, 60] {
@@ -345,7 +362,7 @@ mod tests {
             ms.store(limit.retry_at * 1000, Ordering::SeqCst);
             assert_eq!(limits.admit("personal"), Admit::Trial, "after {minutes} minutes one task tries it");
             assert!(matches!(limits.admit("personal"), Admit::Blocked(_)), "only one trial at a time");
-            assert!(limits.mark("personal", GO_429, None), "the trial failed with a limit");
+            assert!(limits.mark("personal", GO_429, None, None), "the trial failed with a limit");
         }
     }
 
@@ -355,7 +372,7 @@ mod tests {
         let ms = Arc::new(AtomicU64::new(1_000_000_000_000));
         at(&limits, ms.clone());
         for _ in 0..4 {
-            limits.mark("personal", GO_429, None);
+            limits.mark("personal", GO_429, None, None);
         }
         let (limit, _) = limits.standing("personal").unwrap();
         assert_eq!((limit.strikes, limit.retry_at), (1, 1_000_000_000 + 300));
@@ -366,7 +383,7 @@ mod tests {
         let limits = ProviderLimits::default();
         let ms = Arc::new(AtomicU64::new(1_000_000_000_000));
         at(&limits, ms.clone());
-        assert!(limits.mark("claude", "Claude AI usage limit reached|1000003600", None));
+        assert!(limits.mark("claude", "Claude AI usage limit reached|1000003600", None, None));
         let (limit, blocked) = limits.standing("claude").unwrap();
         assert_eq!((limit.resume_at, blocked, limit.retry_at), (Some(1_000_003_600), true, 1_000_003_600));
         ms.store(1_000_003_599_000, Ordering::SeqCst);
@@ -380,12 +397,12 @@ mod tests {
         let limits = ProviderLimits::default();
         let ms = Arc::new(AtomicU64::new(1_000_000_000_000));
         at(&limits, ms.clone());
-        limits.mark("personal", GO_429, None);
+        limits.mark("personal", GO_429, None, None);
         assert!(!limits.clear("personal", 999_999_999_000), "a run that began before the mark");
         assert!(limits.standing("personal").is_some());
         assert!(limits.clear("personal", 1_000_000_000_000));
         assert_eq!(limits.admit("personal"), Admit::Open);
-        limits.mark("personal", GO_429, None);
+        limits.mark("personal", GO_429, None, None);
         assert_eq!(limits.standing("personal").unwrap().0.strikes, 1, "a success reset the count");
     }
 
@@ -397,30 +414,56 @@ mod tests {
         let limits = ProviderLimits::default();
         let ms = Arc::new(AtomicU64::new(1_000_000_000_000));
         at(&limits, ms.clone());
-        assert!(!limits.mark("cursor", "ActionRequiredError: Model unavailable on Pro Pro includes Composer 2.5. Switch to an included model to continue.", None), "one model a paid plan leaves out");
-        assert!(!limits.mark("cursor", "error[E0425]: cannot find value `x` in this scope", None));
+        assert!(!limits.mark("cursor", "ActionRequiredError: Model unavailable on Pro Pro includes Composer 2.5. Switch to an included model to continue.", None, None), "one model a paid plan leaves out");
+        assert!(!limits.mark("cursor", "error[E0425]: cannot find value `x` in this scope", None, None));
         assert_eq!(limits.standing("cursor"), None);
 
-        assert!(limits.mark("cursor", CURSOR_FREE, None));
+        assert!(limits.mark("cursor", CURSOR_FREE, None, None));
         let (limit, blocked) = limits.standing("cursor").unwrap();
         assert_eq!((limit.reason.as_str(), limit.resume_at, limit.plan, blocked), (CURSOR_FREE, None, true, true));
         assert_eq!(limit.note(), format!("the provider refused this account's plan: {CURSOR_FREE}. pinned sends it no task until it is signed in again."));
         ms.store(1_000_000_000_000 + 30 * 86_400_000, Ordering::SeqCst);
         assert!(matches!(limits.admit("cursor"), Admit::Blocked(_)), "a month later no trial runs");
-        limits.mark("cursor", GO_429, None);
+        limits.mark("cursor", GO_429, None, None);
         assert!(limits.standing("cursor").unwrap().0.plan, "a usage limit from an older child keeps the plan mark");
 
         limits.signed_in_again("cursor");
         assert_eq!(limits.admit("cursor"), Admit::Open);
 
-        limits.mark("cursor", CURSOR_FREE, None);
+        limits.mark("cursor", CURSOR_FREE, None, None);
         assert!(!limits.clear("cursor", 1_000_000_000_000), "a run that began before the refusal");
         assert!(limits.clear("cursor", 1_000_000_000_000 + 30 * 86_400_000));
         assert_eq!(limits.admit("cursor"), Admit::Open);
 
-        limits.mark("personal", GO_429, None);
+        limits.mark("personal", GO_429, None, None);
         limits.signed_in_again("personal");
         assert!(limits.standing("personal").is_some(), "a new sign-in leaves a usage limit alone");
+    }
+
+    #[test]
+    fn a_stale_worker_plan_refusal_does_not_reblock_after_sign_in_and_keeps_original_since() {
+        let limits = ProviderLimits::default();
+        let ms = Arc::new(AtomicU64::new(2_000));
+        at(&limits, ms.clone());
+
+        assert!(limits.mark("cursor", CURSOR_FREE, None, Some(1_000)));
+        assert_eq!(limits.standing("cursor").unwrap().0.since, 2_000);
+
+        ms.store(3_000, Ordering::SeqCst);
+        assert!(limits.mark("cursor", CURSOR_FREE, None, Some(1_000)));
+        assert_eq!(limits.standing("cursor").unwrap().0.since, 2_000, "a repeat plan refusal keeps the first mark time");
+
+        ms.store(5_000, Ordering::SeqCst);
+        limits.signed_in_again("cursor");
+        assert_eq!(limits.standing("cursor"), None);
+
+        ms.store(6_000, Ordering::SeqCst);
+        assert!(!limits.mark("cursor", CURSOR_FREE, None, Some(1_000)), "T2 started before sign-in so its late refusal is ignored");
+        assert_eq!((limits.standing("cursor"), limits.admit("cursor")), (None, Admit::Open));
+
+        ms.store(7_000, Ordering::SeqCst);
+        assert!(limits.mark("cursor", CURSOR_FREE, None, Some(5_000)), "a task started at or after sign-in still blocks");
+        assert_eq!(limits.standing("cursor").unwrap().0.since, 7_000);
     }
 
     #[test]
@@ -428,7 +471,7 @@ mod tests {
         let limits = ProviderLimits::default();
         let ms = Arc::new(AtomicU64::new(1_000_000_000_000));
         at(&limits, ms.clone());
-        assert!(limits.mark("personal", GO_MONTHLY, None));
+        assert!(limits.mark("personal", GO_MONTHLY, None, None));
         let reset = 1_000_000_000 + 6 * 86_400 + 13 * 3_600;
         let (limit, blocked) = limits.standing("personal").unwrap();
         assert_eq!((limit.resume_at, limit.retry_at, blocked), (Some(reset), reset, true));
@@ -436,17 +479,45 @@ mod tests {
         assert!(matches!(limits.admit("personal"), Admit::Blocked(_)), "past the 5 to 60 minute backoff it still blocks");
         ms.store(reset * 1000, Ordering::SeqCst);
         assert_eq!((limits.standing("personal"), limits.admit("personal")), (None, Admit::Open));
-        assert_eq!(resume_from("Go usage limit reached (resets in 45m)", 100), Some(100 + 2_700));
+        assert_eq!(resume_from("Go usage limit reached (resets in 45m)", 100), Some(2_800));
+    }
+
+    #[test]
+    fn resets_in_handles_overflow_multiple_occurrences_boundaries_and_units() {
+        assert_eq!(resume_from("resets in 999999999999999d", 100), None);
+        assert_eq!(resume_from("resets in 18446744073709551615s", 100), None);
+        assert_eq!(resume_from("5h window resets in <1m; OpenCode Go usage limit reached (monthly, resets in 6d 13h)", 1_000), Some(566_200));
+        assert_eq!(resume_from("5h window resets in 2h; monthly resets in 6d 13h", 1_000), Some(566_200));
+        assert_eq!(resume_from("(resets in 45m) 10s", 100), Some(2_800));
+        assert_eq!(resume_from("resets in 45m. 10s", 100), Some(2_800));
+        assert_eq!(resume_from("resets in 45m; 10s", 100), Some(2_800));
+        assert_eq!(resume_from("resets in 45m, 10s", 100), Some(2_810));
+        assert_eq!(resume_from("resets in 1d", 100), Some(86_500));
+        assert_eq!(resume_from("resets in 30min", 100), Some(1_900));
+        assert_eq!(resume_from("resets in 15s", 100), Some(115));
     }
 
     #[test]
     fn the_state_survives_a_restart() {
-        let dir = std::env::temp_dir().join(format!("pinned-limits-{}", wall_ms()));
+        let dir = std::env::temp_dir().join(format!("pinned-limits-{}-{}", std::process::id(), wall_ms()));
         let file = dir.join("provider-limits.json");
         let limits = ProviderLimits::load(Some(file.clone()));
-        limits.mark("personal", GO_429, None);
-        let again = ProviderLimits::load(Some(file));
-        assert_eq!(again.standing("personal").map(|(limit, _)| limit.reason), Some(GO_429.to_owned()));
+        limits.mark("personal", GO_429, None, None);
+        limits.mark("cursor", CURSOR_FREE, None, None);
+
+        let again = ProviderLimits::load(Some(file.clone()));
+        assert_eq!(again.standing("personal").map(|(limit, _)| (limit.reason, limit.plan)), Some((GO_429.to_owned(), false)));
+        assert_eq!(again.standing("cursor").map(|(limit, blocked)| (limit.reason, limit.plan, blocked)), Some((CURSOR_FREE.to_owned(), true, true)));
+
+        again.signed_in_again("cursor");
+        let after_sign_in = ProviderLimits::load(Some(file.clone()));
+        assert_eq!(after_sign_in.standing("cursor"), None);
+        assert_eq!(after_sign_in.admit("cursor"), Admit::Open);
+
+        let legacy_file = dir.join("legacy-limits.json");
+        std::fs::write(&legacy_file, r#"{"legacy":{"reason":"429 Too Many Requests","since":1000,"strikes":1,"retry_at":9999999999}}"#).unwrap();
+        let legacy = ProviderLimits::load(Some(legacy_file));
+        assert_eq!(legacy.standing("legacy").map(|(limit, blocked)| (limit.plan, blocked, limit.reason)), Some((false, true, "429 Too Many Requests".to_owned())));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

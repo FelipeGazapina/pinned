@@ -159,8 +159,8 @@ impl Delegates {
     fn observe(&self, id: &str, resume_at: Option<u64>) {
         let seen = self.tasks.lock().unwrap().iter().find(|task| task.id == id).map(|task| (task.account.clone(), task.state, task.error.clone(), task.started));
         match seen {
-            Some((account, WorkState::Failed, Some(error), _)) => {
-                if !self.limits.mark(&account, &error, resume_at) {
+            Some((account, WorkState::Failed, Some(error), started)) => {
+                if !self.limits.mark(&account, &error, resume_at, Some(started)) {
                     self.limits.release_trial(&account);
                 }
             }

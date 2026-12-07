@@ -2453,7 +2453,7 @@ impl Machine {
             Provider::Codex | Provider::Cursor => vec![],
         };
         if let Some((limit, true)) = self.standing(&view.account) {
-            (view.limited, view.limit_reason, view.limit_resume_at) = (true, Some(limit.reason), limit.resume_at);
+            (view.limited, view.limit_reason, view.limit_resume_at, view.limit_plan) = (true, Some(limit.reason), limit.resume_at, limit.plan);
         }
         view
     }
@@ -8021,7 +8021,7 @@ impl Machine {
                 // A turn that is a delegated task's marks the account when the task ends.
                 let session = self.tab(tab, |t| t.task.is_none().then(|| t.account.id.clone())).ok().flatten();
                 if let (Some(account), Some(message)) = (session, event.message.as_deref()) {
-                    self.delegates.limits().mark(&account, message, event.resume_at);
+                    self.delegates.limits().mark(&account, message, event.resume_at, None);
                 }
             }
             let worker = role.as_ref().is_some_and(|(role, _)| *role == Role::Worker);
@@ -19803,7 +19803,7 @@ Have another model review a risky change before it goes ahead.";
         let sonnet = taste::ModelRef { provider: None, model: "claude-sonnet-5-5".into() };
         let opus = taste::ModelRef { provider: None, model: "claude-opus-5-5".into() };
         m.set_local_taste(&TasteScope::Captains, TastePatch { ladder: Some(vec![sonnet, opus]), budget_cents: Some(50), ..TastePatch::default() }).unwrap();
-        m.delegates.limits().mark("work", GO_429, None);
+        m.delegates.limits().mark("work", GO_429, None, None);
         let request = crate::delegate::parse_request(&work_on("work", Some("claude-sonnet-5-5"))).unwrap();
         let error = m.start_delegate(Some(captain.clone()), None, None, request).unwrap_err();
         assert!(error.starts_with("work is limited and none of the rungs above it can run it (claude-opus-5-5)."), "{error}: the unpriced rung is skipped, not run");
@@ -22408,7 +22408,7 @@ Have another model review a risky change before it goes ahead.";
         let (m, dir, captain) = limited_captain(name, TastePatch::default());
         std::fs::write(dir.join("config/usage-model-rates.json"), r#"{"claude-sonnet-5-5": {"input_cost_per_token": 3e-6, "output_cost_per_token": 15e-6}}"#).unwrap();
         m.call(Call::AddAccount { provider: Provider::Claude, name: "Spare".into(), auth: None, key: None }).unwrap();
-        m.delegates.limits().mark("claude", "You've hit your monthly spend limit", Some(unix_now() + 7 * 86_400));
+        m.delegates.limits().mark("claude", "You've hit your monthly spend limit", Some(unix_now() + 7 * 86_400), None);
         (m, dir, captain)
     }
 
@@ -22438,7 +22438,7 @@ Have another model review a risky change before it goes ahead.";
         assert_eq!((cursor["limited"].clone(), cursor["limit"].clone()), (json!(true), json!({ "reason": CURSOR_FREE, "resumeAt": null, "retryAt": null })), "{cursor}");
         assert!(cursor["constraints"].as_array().unwrap().contains(&json!(note)), "{cursor}");
         let shown = m.list_accounts().into_iter().find(|a| a.account.id == "cursor").unwrap();
-        assert_eq!((shown.limited, shown.limit_reason.as_deref(), shown.limit_resume_at), (true, Some(CURSOR_FREE), None));
+        assert_eq!((shown.limited, shown.limit_reason.as_deref(), shown.limit_resume_at, shown.limit_plan), (true, Some(CURSOR_FREE), None, true));
 
         m.delegates.limits().set_clock(|| (unix_now() + 30 * 86_400) * 1000);
         assert_eq!(provider(&caps(&m), "cursor")["limited"], json!(true), "a month later no backoff has let a trial in");
@@ -22468,7 +22468,7 @@ Have another model review a risky change before it goes ahead.";
         assert!(work["constraints"].as_array().unwrap().iter().any(|c| c.as_str().unwrap().contains(GO_429) && c.as_str().unwrap().contains("pinned lets one task try it again at")), "{work}");
         let accounts = m.list_accounts();
         let shown = accounts.iter().find(|a| a.account.id == "work").unwrap();
-        assert_eq!((shown.limited, shown.limit_reason.as_deref(), shown.limit_resume_at), (true, Some(GO_429), None));
+        assert_eq!((shown.limited, shown.limit_reason.as_deref(), shown.limit_resume_at, shown.limit_plan), (true, Some(GO_429), None, false));
         assert!(!accounts.iter().find(|a| a.account.id == "spare").unwrap().limited, "another account is not limited");
 
         let moved = delegate_task(&m, &captain, work_on("work", Some("claude-sonnet-5-5")));
@@ -22504,7 +22504,7 @@ Have another model review a risky change before it goes ahead.";
         m.set_local_taste(&TasteScope::Captains, TastePatch { ladder: Some(vec![rung("work", "claude-sonnet-5-5"), rung("side", "gpt-6-luna")]), ..TastePatch::default() }).unwrap();
         let path = m.open_project(dir.join("app")).display().to_string();
         let captain = m.open_orchestrator(&path).unwrap();
-        m.delegates.limits().mark("work", GO_429, None);
+        m.delegates.limits().mark("work", GO_429, None, None);
         let moved = delegate_task(&m, &captain, work_on("work", Some("claude-sonnet-5-5")));
         assert_eq!((moved["providerInstanceId"].as_str(), moved["model"].as_str()), (Some("side"), Some("gpt-6-luna")), "{moved}");
         wait_for("Codex", || std::fs::read_to_string(dir.join("codex.ran")).is_ok_and(|ran| ran == "exec\n"));
@@ -22522,7 +22522,7 @@ Have another model review a risky change before it goes ahead.";
         let (m, dir, captain) = captain_with_spare("provider-limited-none");
         let sonnet = taste::ModelRef { provider: None, model: "claude-sonnet-5-5".into() };
         m.set_local_taste(&TasteScope::Captains, TastePatch { ladder: Some(vec![sonnet]), ..TastePatch::default() }).unwrap();
-        m.delegates.limits().mark("work", GO_429, None);
+        m.delegates.limits().mark("work", GO_429, None, None);
         let request = crate::delegate::parse_request(&work_on("work", Some("claude-sonnet-5-5"))).unwrap();
         let error = m.start_delegate(Some(captain.clone()), None, None, request).unwrap_err();
         assert!(error.starts_with("work is limited and the ladder has no rung above it."), "{error}");
@@ -22533,7 +22533,7 @@ Have another model review a risky change before it goes ahead.";
         let opus = taste::ModelRef { provider: None, model: "claude-opus-5-5".into() };
         let sonnet = taste::ModelRef { provider: None, model: "claude-sonnet-5-5".into() };
         m.set_local_taste(&TasteScope::Captains, TastePatch { ladder: Some(vec![sonnet, opus]), ..TastePatch::default() }).unwrap();
-        m.delegates.limits().mark("spare", GO_429, None);
+        m.delegates.limits().mark("spare", GO_429, None, None);
         let request = crate::delegate::parse_request(&work_on("work", Some("claude-sonnet-5-5"))).unwrap();
         let error = m.start_delegate(Some(captain), None, None, request).unwrap_err();
         assert!(error.starts_with("work is limited and none of the rungs above it can run it (claude-opus-5-5)."), "{error}");
@@ -22579,7 +22579,7 @@ Have another model review a risky change before it goes ahead.";
         };
         let old = task("old");
         std::thread::sleep(Duration::from_millis(5));
-        m.delegates.limits().mark("work", GO_429, None);
+        m.delegates.limits().mark("work", GO_429, None, None);
         finish(&old);
         assert!(provider(&caps(&m), "work")["limited"].as_bool().unwrap(), "a run that began before the 429 proves nothing");
         std::thread::sleep(Duration::from_millis(5));

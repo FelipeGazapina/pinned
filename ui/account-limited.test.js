@@ -37,3 +37,12 @@ test("a limit with no reset time says pinned tries the account again, and an acc
   assert.match(card({ ...go, limited: true, limit_reason: "API Error: Request rejected (429) · Go usage limit exceeded" }), /Limited: API Error: Request rejected \(429\) · Go usage limit exceeded\. pinned tries it again soon\./);
   assert.doesNotMatch(card(go), /limit-note|pill limited/);
 });
+
+test("a plan block tells the user to sign in again instead of promising a retry", () => {
+  const cursor = { id: "cursor", provider: "cursor", name: "Cursor", provider_name: "Cursor", builtin: true, signed_in: true };
+  const reason = "ActionRequiredError: Model unavailable on Free";
+  const html = card({ ...cursor, limited: true, limit_reason: reason, limit_plan: true });
+  assert.match(html, /<span class="pill limited">Limited<\/span>/);
+  assert.ok(html.includes(`<p class="limit-note" data-limit>Limited: ${reason}. Sign in again after upgrading the plan. Delegated tasks go to the next model on the ladder.</p>`), html);
+  assert.doesNotMatch(html, /pinned tries it again soon/);
+});
