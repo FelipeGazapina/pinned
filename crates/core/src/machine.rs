@@ -9023,34 +9023,55 @@ const CAPTAIN_HOLD: Duration = Duration::from_secs(600);
 const REPORT_HEAD: usize = 10_000;
 const REPORT_TAIL: usize = 5_000;
 
-/// Splits a Capitão's `reply` into one answer per request in `answers`: the sections headed with the
-/// request's id, each from its heading to the next. A heading is a line that starts with `#` or `**`,
-/// or is wrapped in `[` and `]`. The requests no section names share the whole reply, as does a
-/// single request.
+/// Splits a Capitão's `reply` into one answer per request in `answers`, dropping no text. A section
+/// opens at a heading that names exactly one of `answers` and runs to the next one: a line outside a
+/// fenced code block that starts with `#` or `**`, or is wrapped in `[` and `]`, where an id inside
+/// parentheses names nothing. What comes before the first section goes into every answer. A request
+/// no section opens for takes the whole reply, as does a single request.
 fn answer_sections(reply: &str, answers: Vec<String>) -> Vec<(String, Vec<String>)> {
     if answers.len() < 2 {
         return vec![(reply.to_owned(), answers)];
     }
-    let heading = |line: &str| {
+    let opens = |line: &str| -> Option<usize> {
         let line = line.trim();
-        line.starts_with('#') || line.starts_with("**") || (line.starts_with('[') && line.ends_with(']'))
+        if !(line.starts_with('#') || line.starts_with("**") || (line.starts_with('[') && line.ends_with(']'))) {
+            return None;
+        }
+        let (mut depth, mut outside) = (0usize, String::new());
+        for c in line.chars() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => outside.push(c),
+                _ => {}
+            }
+        }
+        let words: Vec<&str> = outside.split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | ':' | '.' | '/'))).map(|word| word.trim_end_matches(['.', ':'])).collect();
+        let named: Vec<usize> = answers.iter().enumerate().filter(|(_, id)| words.contains(&id.as_str())).map(|(index, _)| index).collect();
+        (named.len() == 1).then(|| named[0])
     };
-    let names = |line: &str, id: &str| line.split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | ':' | '.' | '/'))).any(|word| word.trim_end_matches(['.', ':']) == id);
-    let mut sections: Vec<Vec<&str>> = vec![];
+    let (mut preamble, mut sections, mut fenced) = (vec![], Vec::<(usize, Vec<&str>)>::new(), false);
     for line in reply.lines() {
-        if heading(line) {
-            sections.push(vec![line]);
-        } else if let Some(section) = sections.last_mut() {
-            section.push(line);
+        match if fenced { None } else { opens(line) } {
+            Some(request) => sections.push((request, vec![line])),
+            None => match sections.last_mut() {
+                Some((_, section)) => section.push(line),
+                None => preamble.push(line),
+            },
+        }
+        if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
+            fenced = !fenced;
         }
     }
+    let preamble = preamble.join("\n").trim().to_owned();
     let (mut split, mut whole) = (vec![], vec![]);
-    for id in answers {
-        let own: Vec<String> = sections.iter().filter(|section| names(section[0], &id)).map(|section| section.join("\n").trim().to_owned()).collect();
+    for (index, id) in answers.into_iter().enumerate() {
+        let own: Vec<String> = sections.iter().filter(|(request, _)| *request == index).map(|(_, section)| section.join("\n").trim().to_owned()).collect();
         if own.is_empty() {
             whole.push(id);
         } else {
-            split.push((own.join("\n\n"), vec![id]));
+            let parts: Vec<String> = std::iter::once(preamble.clone()).filter(|text| !text.is_empty()).chain(own).collect();
+            split.push((parts.join("\n\n"), vec![id]));
         }
     }
     if !whole.is_empty() {
@@ -16628,7 +16649,10 @@ while True:
         wait_for("the reports", || relayed.lock().unwrap().len() == 2);
         assert_eq!(
             relayed.lock().unwrap().clone(),
-            [("## r-1\nThe form ships.".to_owned(), vec!["r-1".to_owned()]), ("## r-2\nThe footer is fixed.".to_owned(), vec!["r-2".to_owned()])]
+            [
+                ("Both are done.\n\n## r-1\nThe form ships.".to_owned(), vec!["r-1".to_owned()]),
+                ("Both are done.\n\n## r-2\nThe footer is fixed.".to_owned(), vec!["r-2".to_owned()])
+            ]
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -16639,11 +16663,50 @@ while True:
         let reply = "Done.\n**r-1**\nShipped.\n[r-10]\nAlso shipped.";
         assert_eq!(
             answer_sections(reply, ids(&["r-1", "r-2"])),
-            [("**r-1**\nShipped.".to_owned(), ids(&["r-1"])), (reply.to_owned(), ids(&["r-2"]))],
-            "r-10's section is not r-1's, and r-2 has none"
+            [("Done.\n\n**r-1**\nShipped.\n[r-10]\nAlso shipped.".to_owned(), ids(&["r-1"])), (reply.to_owned(), ids(&["r-2"]))],
+            "r-10 opens no section, so its lines stay in r-1's, and r-2 has none"
         );
         assert_eq!(answer_sections(reply, ids(&["r-1"])), [(reply.to_owned(), ids(&["r-1"]))], "a single request takes the whole reply");
         assert_eq!(answer_sections("No headings.", ids(&["r-1", "r-2"])), [("No headings.".to_owned(), ids(&["r-1", "r-2"]))]);
+    }
+
+    #[test]
+    fn a_report_split_by_request_drops_no_line_of_the_answer() {
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let split = |reply: &str| answer_sections(reply, ids(&["r-1", "r-2"]));
+        assert_eq!(
+            split("## r-1\nDone.\n**Files changed:** a.rs\nAll tests pass.\n\n## r-2\nOther."),
+            [("## r-1\nDone.\n**Files changed:** a.rs\nAll tests pass.".to_owned(), ids(&["r-1"])), ("## r-2\nOther.".to_owned(), ids(&["r-2"]))],
+            "a bold line that names no request stays in its section"
+        );
+        assert_eq!(
+            split("## r-1\nRun:\n```sh\n# install\nnpm i\n```\nDone.\n## r-2\nOther."),
+            [("## r-1\nRun:\n```sh\n# install\nnpm i\n```\nDone.".to_owned(), ids(&["r-1"])), ("## r-2\nOther.".to_owned(), ids(&["r-2"]))],
+            "a comment in a code block stays in its section"
+        );
+        assert_eq!(
+            split("## r-1\n~~~\n## r-2\n~~~\nDone.\n## r-2\nOther."),
+            [("## r-1\n~~~\n## r-2\n~~~\nDone.".to_owned(), ids(&["r-1"])), ("## r-2\nOther.".to_owned(), ids(&["r-2"]))],
+            "a heading inside a fenced block opens nothing"
+        );
+        assert_eq!(
+            split("Summary: both done, CI red.\n\n## r-1\nShipped.\n\n## r-2\nFixed."),
+            [
+                ("Summary: both done, CI red.\n\n## r-1\nShipped.".to_owned(), ids(&["r-1"])),
+                ("Summary: both done, CI red.\n\n## r-2\nFixed.".to_owned(), ids(&["r-2"]))
+            ],
+            "the text before the first section goes to every request"
+        );
+        assert_eq!(
+            split("## r-1\nShipped.\n\n## r-2 (depends on r-1)\nFixed."),
+            [("## r-1\nShipped.".to_owned(), ids(&["r-1"])), ("## r-2 (depends on r-1)\nFixed.".to_owned(), ids(&["r-2"]))],
+            "an id in parentheses names nothing"
+        );
+        assert_eq!(
+            split("## r-1\nShipped.\n## r-1 and r-2\nBoth green."),
+            [("## r-1\nShipped.\n## r-1 and r-2\nBoth green.".to_owned(), ids(&["r-1"])), ("## r-1\nShipped.\n## r-1 and r-2\nBoth green.".to_owned(), ids(&["r-2"]))],
+            "a heading that names both opens nothing, and r-2 with no section of its own takes the whole answer"
+        );
     }
 
     #[cfg(unix)]
