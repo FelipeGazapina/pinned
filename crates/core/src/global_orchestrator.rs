@@ -190,12 +190,15 @@ pub enum Handoff {
     /// with the same `request_id` may deliver it.
     #[serde(rename = "ocupado")]
     Busy { tab: TabId },
+    /// Taken back by `unqueue` before it was typed. Nothing was or will be typed.
+    #[serde(rename = "cancelado")]
+    Cancelled { tab: TabId },
 }
 
 impl Handoff {
     pub fn tab(&self) -> &str {
         match self {
-            Handoff::Delivered { tab } | Handoff::Queued { tab, .. } | Handoff::Started { tab } | Handoff::Busy { tab } => tab,
+            Handoff::Delivered { tab } | Handoff::Queued { tab, .. } | Handoff::Started { tab } | Handoff::Busy { tab } | Handoff::Cancelled { tab } => tab,
         }
     }
 }
@@ -211,6 +214,8 @@ pub enum Progress {
     InFlight,
     /// The turn it started ended.
     Answered,
+    /// Taken back from the queue before it was typed.
+    Cancelled,
 }
 
 /// One message handed on this machine, kept so a repeat of its `request_id` answers the same
@@ -278,6 +283,16 @@ impl Ledger {
             self.changed();
         }
         changed
+    }
+
+    /// Marks the queued message `request_id` taken back, and answers what a repeat answers.
+    pub fn cancel(&mut self, request_id: &str) -> Option<Handoff> {
+        let sent = self.sent.iter_mut().find(|s| s.request_id == request_id && s.progress == Progress::Queued)?;
+        sent.progress = Progress::Cancelled;
+        sent.handoff = Handoff::Cancelled { tab: sent.handoff.tab().to_owned() };
+        let handoff = sent.handoff.clone();
+        self.changed();
+        Some(handoff)
     }
 
     pub fn queued_on(&self, tab: &str) -> usize {
@@ -915,6 +930,7 @@ Para cada pedido:
 4. Use um request_id novo em cada mensagem. Repita um request_id só para reenviar a mesma mensagem depois de um erro.
 {boxes}
 5. send_to_captain responde entregue (digitado agora), na_fila (o Capitão está ocupado e lê quando terminar), iniciado (o Capitão começou com a mensagem) ou ocupado (tente de novo mais tarde). Conte ao usuário em uma frase.
+5a. captain_queue(project) lista o que espera na fila do Capitão, e unqueue(project, request_id) tira de lá uma mensagem sua que ainda não foi digitada (responde cancelado). Uma mensagem já entregue não sai: mande uma correção.
 
 Capitão reports arrive as messages that start with \"[pinned] Capitão <project> (<machine>)\". Sum each one up for the user in a few lines: what was done, what is left and what needs the user. read_captain(project) reads a Capitão's last replies, and waiting() lists what waits on the user on every machine.
 
@@ -1018,6 +1034,18 @@ pub enum RelayTo {
         id: String,
         tier: crate::escalation::Decider,
         decision: crate::escalation::Decision,
+    },
+    /// What waits in the queue of the Capitão of the project at `path` on `machine`, as
+    /// `Call::CaptainQueue` answers it. Taken only from the global orchestrator's host.
+    CaptainQueue { machine: MachineId, path: String },
+    /// Takes the relay's `request_id`, sent by `sender`, back from the queue of the Capitão of the
+    /// project at `path` on `machine`, as `Call::Unqueue` does. Taken only from the global
+    /// orchestrator's host.
+    Unqueue {
+        machine: MachineId,
+        path: String,
+        #[serde(default)]
+        sender: String,
     },
 }
 

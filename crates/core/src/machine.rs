@@ -1884,6 +1884,8 @@ impl Machine {
             Call::SetProjectAccount { path, account } => json(self.set_project_account(&path, account)?),
             Call::OpenOrchestrator { path } => json(self.open_orchestrator(&path)?),
             Call::Enqueue { path, text, request_id, sender, busy } => json(self.enqueue_to_captain(&path, &text, &request_id, &sender, busy)?),
+            Call::CaptainQueue { path } => Ok(self.captain_queue(&path)),
+            Call::Unqueue { path, request_id, sender } => json(self.unqueue_from_captain(&path, &request_id, &sender)?),
             Call::OrchestratorReport { request_id, report } => json(self.deliver_report(&request_id, &report)?),
             Call::EscalationRequest { escalation } => json(self.receive_escalation(escalation)?),
             Call::EscalationDecision { id, tier, decision } => json(self.receive_escalation_decision(&id, tier, decision)?),
@@ -3993,10 +3995,10 @@ impl Machine {
         }
         let tab = self.open_orchestrator(path)?;
         let project = canonical(path);
-        let sender = if sender.trim().is_empty() { settings.name } else { global::Settings { name: sender.to_owned(), ..global::Settings::default() }.cleaned().name };
+        let sender = signed_as(sender, settings.name);
         let handoff = self.hand_to(&tab, &format!("[{sender}] {}", pinned_lines::guard(text)), request_id, busy.unwrap_or(settings.busy), &sent)?;
         let progress = match handoff {
-            Handoff::Busy { .. } => return Ok(handoff),
+            Handoff::Busy { .. } | Handoff::Cancelled { .. } => return Ok(handoff),
             Handoff::Queued { .. } => Progress::Queued,
             Handoff::Delivered { .. } | Handoff::Started { .. } => Progress::InFlight,
         };
@@ -4006,6 +4008,49 @@ impl Machine {
             self.emit_tabs();
         }
         Ok(handoff)
+    }
+
+    /// What waits to be typed into the Capitão of the project at `path`, in the order it will be
+    /// typed, as `Call::CaptainQueue` answers it.
+    pub fn captain_queue(&self, path: &str) -> Value {
+        let project = canonical(path);
+        let waiting = self.find_tab(&role_env(Role::Orchestrator, &project)).map(|tab| self.delegates.waiting_for(&tab)).unwrap_or_default();
+        let sent = self.sent.lock().unwrap();
+        let queue: Vec<Value> = waiting
+            .iter()
+            .enumerate()
+            .map(|(index, (request, text))| {
+                let first_line = text.lines().next().unwrap_or_default();
+                match request.as_deref().and_then(|request| sent.find(request)) {
+                    Some(s) => json!({ "position": index + 1, "request_id": s.request_id, "sender": s.sender, "at": s.at, "first_line": first_line }),
+                    None => json!({ "position": index + 1, "sender": "pinned", "first_line": first_line }),
+                }
+            })
+            .collect();
+        json!({ "project": project, "queue": queue })
+    }
+
+    /// Takes the message `request_id` that `sender` handed to the Capitão of the project at `path`
+    /// back from its queue before it is typed. It stays in the ledger as cancelled, so a repeat, or
+    /// the same `request_id` sent again, answers cancelado and types nothing.
+    pub fn unqueue_from_captain(&self, path: &str, request_id: &str, sender: &str) -> Result<Handoff, String> {
+        let request_id = request_id.trim();
+        let sender = signed_as(sender, self.global_settings().name);
+        let mut sent = self.sent.lock().unwrap();
+        let Some(earlier) = sent.find(request_id).filter(|s| s.project == canonical(path) && s.sender == sender) else {
+            return Err(format!("{request_id} is no message of yours waiting for the Capitão of {path}: only your own messages leave the queue"));
+        };
+        let (tab, progress, handoff) = (earlier.handoff.tab().to_owned(), earlier.progress, earlier.handoff.clone());
+        if progress == Progress::Cancelled {
+            return Ok(handoff);
+        }
+        if progress != Progress::Queued || !self.delegates.unqueue_request(&tab, request_id) {
+            return Err(format!("{request_id} was already delivered; send a correction"));
+        }
+        let cancelled = sent.cancel(request_id).ok_or_else(|| format!("{request_id} left the ledger"))?;
+        drop(sent);
+        self.emit_tabs();
+        Ok(cancelled)
     }
 
     /// Hands a Capitão's report to this machine's global orchestrator as `CaptainReport::line`,
@@ -4339,6 +4384,30 @@ impl Machine {
             Some(path) => self.enqueue_to_captain(&path.display().to_string(), message, request_id, &sender, None),
             None => self.route_remote(project, machine, message, request_id, &sender),
         }
+    }
+
+    /// The `captain_queue` tool: what waits in the queue of `project`'s Capitão, here or, through
+    /// the hub, on another machine.
+    fn captain_queue_of(&self, project: &str, machine: Option<&str>) -> Result<Value, String> {
+        match self.local_project(project, machine) {
+            Some(path) => Ok(self.captain_queue(&path.display().to_string())),
+            None => {
+                let (machine, path) = self.remote_checkout(project, machine)?;
+                self.call_hub(HubCall::Relay { request_id: String::new(), to: global::RelayTo::CaptainQueue { machine, path } }).map_err(needs_update)
+            }
+        }
+    }
+
+    /// The `unqueue` tool: takes the message `request_id` this orchestrator sent back from the
+    /// queue of `project`'s Capitão, here or, through the hub, on another machine.
+    fn unqueue(&self, project: &str, machine: Option<&str>, request_id: &str) -> Result<Handoff, String> {
+        let sender = self.global_settings().name;
+        let Some(path) = self.local_project(project, machine) else {
+            let (machine, path) = self.remote_checkout(project, machine)?;
+            let answer = self.call_hub(HubCall::Relay { request_id: request_id.to_owned(), to: global::RelayTo::Unqueue { machine, path, sender } }).map_err(needs_update)?;
+            return serde_json::from_value(answer).map_err(|e| format!("the hub answered the unqueue with something unreadable: {e}"));
+        };
+        self.unqueue_from_captain(&path.display().to_string(), request_id, &sender)
     }
 
     /// `send_to_captain` with `box`: the hub opens the Capitão of `project`'s repository in an
@@ -4781,6 +4850,14 @@ impl Machine {
             ProjectTool::SendToCaptain { project, message, request_id, machine, boxed: None } => {
                 only_global()?;
                 text_json(self.send_to_captain(&project, machine.as_deref(), &message, &request_id)?)
+            }
+            ProjectTool::CaptainQueue { project, machine } => {
+                only_global()?;
+                text_json(self.captain_queue_of(&project, machine.as_deref())?)
+            }
+            ProjectTool::Unqueue { project, request_id, machine } => {
+                only_global()?;
+                text_json(self.unqueue(&project, machine.as_deref(), &request_id)?)
             }
             ProjectTool::ReadCaptain { project, machine } => {
                 only_global()?;
@@ -8889,6 +8966,16 @@ fn with_remote(mut body: Value, remote: &crate::delegate::RemoteTarget) -> Value
         body["next"] = json!("the hub is still starting it, so do not start it again: call task_status with this taskId, and it ends here as failed if the start does not finish");
     }
     body
+}
+
+/// The name a message from `sender` is signed with: blank takes `default`, this machine's
+/// orchestrator name.
+fn signed_as(sender: &str, default: String) -> String {
+    if sender.trim().is_empty() {
+        default
+    } else {
+        global::Settings { name: sender.to_owned(), ..global::Settings::default() }.cleaned().name
+    }
 }
 
 fn needs_update(e: String) -> String {

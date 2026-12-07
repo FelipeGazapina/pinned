@@ -387,6 +387,20 @@ pub enum Call {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         busy: Option<BusyPolicy>,
     },
+    /// `{ project, queue }`: what waits to be typed into the Capitão of the project at `path`, in
+    /// the order it will be typed. Each item has its `position`, `request_id`, `sender`, `at` (Unix
+    /// seconds) and `first_line`; a notice pinned queued has no `request_id` or `at`.
+    CaptainQueue { path: String },
+    /// `global_orchestrator::Handoff`, `cancelado`. Takes the message `request_id` that `sender`
+    /// handed to the Capitão of the project at `path` back from its queue before it is typed. A
+    /// message already typed, or one another sender queued, is refused. A repeat answers the same.
+    Unqueue {
+        path: String,
+        request_id: String,
+        /// The orchestrator's name; blank takes this machine's.
+        #[serde(default)]
+        sender: String,
+    },
     /// `global_orchestrator::Handoff`. Hands a Capitão's report to this machine's global
     /// orchestrator, opening it when missing, as `CaptainReport::line`. It never refuses as busy. A
     /// repeat of `request_id` answers the first outcome and types nothing.
@@ -905,6 +919,8 @@ impl Call {
                 | Call::RemoteAsked { .. }
                 | Call::RepoLook { .. }
                 | Call::Enqueue { .. }
+                | Call::CaptainQueue { .. }
+                | Call::Unqueue { .. }
                 | Call::CancelSetupToken { .. }
         )
     }

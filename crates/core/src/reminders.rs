@@ -162,7 +162,7 @@ pub fn permissions() -> Vec<String> {
 
 /// pinned's own tools that only read. A read-only session calls these without asking and is
 /// refused every other tool of `permissions`, which act.
-const READ_TOOLS: [&str; 24] = [
+const READ_TOOLS: [&str; 25] = [
     LIST_TOOL,
     CAPABILITIES_TOOL,
     STATUS_TOOL,
@@ -172,6 +172,7 @@ const READ_TOOLS: [&str; 24] = [
     "memory_search",
     "actions",
     "projects",
+    "captain_queue",
     "read_captain",
     "waiting",
     "sessions",
@@ -499,7 +500,7 @@ fn reminder_tools() -> Vec<Value> {
 
 /// Each project tool, named as `ProjectTool` tags it, and who is offered it. Every session gets the
 /// memory tools; one outside a project is told it has no memory.
-fn project_tools() -> [(Audience, serde_json::Value); 26] {
+fn project_tools() -> [(Audience, serde_json::Value); 28] {
     let no_args = serde_json::json!({ "type": "object", "properties": {} });
     let project = serde_json::json!({ "type": "string", "description": "The project's key from projects, its folder on this machine, or <machine>:<folder> for a folder on another machine." });
     let machine = serde_json::json!({ "type": "string", "description": "The machine's id or name from projects, with or without @. Pass it whenever projects lists the project on more than one machine." });
@@ -617,6 +618,28 @@ fn project_tools() -> [(Audience, serde_json::Value); 26] {
                     },
                 },
                 "required": ["project", "message", "request_id"],
+            },
+        })),
+        (Audience::GlobalOrchestrator, serde_json::json!({
+            "name": "captain_queue",
+            "description": "List as JSON what waits in a project's Capitão's queue, in the order it will be typed: each message's position, request_id, sender, at (Unix seconds, when it was queued) and first_line. A notice pinned queued shows sender pinned.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "project": project, "machine": machine },
+                "required": ["project"],
+            },
+        })),
+        (Audience::GlobalOrchestrator, serde_json::json!({
+            "name": "unqueue",
+            "description": "Take back one message you sent with send_to_captain that still waits in the Capitão's queue, so it is never typed; the messages behind it move up. Answers the outcome cancelado. A message already typed or started is refused: send a correction instead. Only your own messages leave the queue, and the same request_id answers cancelado again.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": project,
+                    "request_id": { "type": "string", "description": "The request_id you sent the message with, as captain_queue lists it." },
+                    "machine": machine,
+                },
+                "required": ["project", "request_id"],
             },
         })),
         (Audience::GlobalOrchestrator, serde_json::json!({
@@ -1065,6 +1088,8 @@ fn send(message: &Message) -> Result<String, String> {
             tool:
                 ProjectTool::Projects
                 | ProjectTool::SendToCaptain { .. }
+                | ProjectTool::CaptainQueue { .. }
+                | ProjectTool::Unqueue { .. }
                 | ProjectTool::ReadCaptain { .. }
                 | ProjectTool::Waiting
                 | ProjectTool::Sessions { .. }
@@ -1502,6 +1527,8 @@ fn restore_var(name: &str, value: Option<String>) {
                 "mcp__pinned__act",
                 "mcp__pinned__projects",
                 "mcp__pinned__send_to_captain",
+                "mcp__pinned__captain_queue",
+                "mcp__pinned__unqueue",
                 "mcp__pinned__read_captain",
                 "mcp__pinned__waiting",
                 "mcp__pinned__sessions",
@@ -1543,7 +1570,7 @@ fn restore_var(name: &str, value: Option<String>) {
         assert_eq!(ask("memory_forget", serde_json::json!({"id": 3}), Some("tab-2")), Ok(r#"{"kind":"project","tab":"tab-2","tool":{"name":"memory_forget","id":3}}"#.into()));
         assert_eq!(ask("memory_set_weight", serde_json::json!({"id": 3, "weight": 2}), Some("tab-2")), Ok(r#"{"kind":"project","tab":"tab-2","tool":{"name":"memory_set_weight","id":3,"weight":2.0}}"#.into()));
         assert_eq!(ask("memory_save", serde_json::json!({"title": "Deploys"}), Some("tab-2")), Err("memory_save: missing field `text`".into()));
-        assert_eq!(ask("delegate", serde_json::json!({ "task": "Fix it." }), Some("tab-2")), Err("delegate: unknown variant `delegate`, expected one of `agents`, `work_cost`, `memory_search`, `memory_save`, `memory_forget`, `memory_set_weight`, `projects`, `send_to_captain`, `read_captain`, `waiting`, `sessions`, `read_session`, `repo_overview`, `repo_read`, `repo_search`, `tell_orchestrator`, `decide_permission`, `plan_set`, `plan_step`, `plan_fix`, `plan_close`, `taste_get`, `taste_set`, `taste_reset`, `actions`, `convex`, `act`".into()));
+        assert_eq!(ask("delegate", serde_json::json!({ "task": "Fix it." }), Some("tab-2")), Err("delegate: unknown variant `delegate`, expected one of `agents`, `work_cost`, `memory_search`, `memory_save`, `memory_forget`, `memory_set_weight`, `projects`, `send_to_captain`, `captain_queue`, `unqueue`, `read_captain`, `waiting`, `sessions`, `read_session`, `repo_overview`, `repo_read`, `repo_search`, `tell_orchestrator`, `decide_permission`, `plan_set`, `plan_step`, `plan_fix`, `plan_close`, `taste_get`, `taste_set`, `taste_reset`, `actions`, `convex`, `act`".into()));
         assert_eq!(ask("agents", serde_json::json!({}), Some("")), Err("PINNED_TAB is not set: run this inside a pinned tab".into()));
         assert_eq!(
             ask("act", serde_json::json!({ "action": "rename_machine", "args": { "name": "Mini", "id": "m1" }, "request_id": "r-1" }), Some("tab-2")),
@@ -1750,7 +1777,7 @@ fn restore_var(name: &str, value: Option<String>) {
         assert_eq!(offered(None, None), today, "a plain thread sees what it saw before the global orchestrator");
         assert_eq!(offered(Some("worker"), None), [&today[..], &TEAM_WORKER].concat());
         assert_eq!(offered(Some("orchestrator"), None), [&today[..], &CAPTAIN_TOOLS, &TEAM_CAPTAIN].concat());
-        assert_eq!(offered(Some("global-orchestrator"), None), [&reminders[..], &["delegation_stats"], &memory, &["projects", "send_to_captain", "read_captain", "waiting", "sessions", "read_session", "repo_overview", "repo_read", "repo_search", "decide_permission"]].concat());
+        assert_eq!(offered(Some("global-orchestrator"), None), [&reminders[..], &["delegation_stats"], &memory, &["projects", "send_to_captain", "captain_queue", "unqueue", "read_captain", "waiting", "sessions", "read_session", "repo_overview", "repo_read", "repo_search", "decide_permission"]].concat());
         assert_eq!(offered(Some("taste-chat"), None), [&today[..], &["taste_get", "taste_set", "taste_reset"]].concat(), "only a taste chat may change the way of working");
         assert_eq!(offered(Some("taste-chat"), Some("task-1")), [&reminders[..], &["orchestrator_capabilities", "task_status", "task_cancel"], &memory, &TEAM_WORKER].concat(), "a taste chat's delegated child can't");
         assert_eq!(offered(Some("global-orchestrator"), Some("task-1")), [&reminders[..], &["orchestrator_capabilities", "task_status", "task_cancel"], &memory, &TEAM_WORKER].concat(), "a delegated child plays no role");
