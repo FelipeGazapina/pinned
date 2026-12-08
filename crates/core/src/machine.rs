@@ -4163,6 +4163,8 @@ impl Machine {
         };
         let reason = match memory.pressure {
             Some(crate::load::Pressure::Critical) => match self.captain_box(&project, text, request_id, sender, busy, &memory) {
+                // The box's Capitão refused it as busy, or it was taken back there: nothing was taken, so a retry tries again.
+                Ok(refused) if matches!(serde_json::from_value(refused.clone()), Ok(Handoff::Busy { .. } | Handoff::Cancelled { .. })) => return Ok(refused),
                 Ok(opened) => {
                     let sender = signed_as(sender, self.global_settings().name);
                     // Nothing runs here for it: the Capitão in the box answers up from there.
@@ -12554,6 +12556,33 @@ pub(crate) mod tests {
         assert!(why.starts_with("macOS memory pressure is critical on "), "{why}");
         assert!(why.ends_with(". It could not open in a box instead: Upstash Box is off for Captains: choose a box permission for Captains in Connectors settings"), "{why}");
         assert!(!m.view(&captain).unwrap().running);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_message_a_running_captain_box_refuses_as_busy_is_not_kept_as_taken_and_a_retry_asks_the_box_again() {
+        let (m, dir, captain) = limited_captain("box-busy", TastePatch::default());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/acme/app.git"]] {
+            assert!(process::command("git").arg("-C").arg(&path).args(args).status().unwrap().success());
+        }
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let asks = asked.clone();
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::Relay { to: global::RelayTo::CaptainBox { .. }, .. } => match asks.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(json!({ "outcome": "ocupado", "tab": "tab-box-1", "machine": "m-box", "machineName": "Box · app", "box": "b1" })),
+                _ => Ok(json!({ "outcome": "na_fila", "position": 1, "tab": "tab-box-1", "machine": "m-box", "machineName": "Box · app", "box": "b1" })),
+            },
+            _ => Err("not this test's".into()),
+        }));
+        reads_critical(&m, true);
+        let send = || m.call(Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-1".into(), sender: String::new(), busy: Some(BusyPolicy::Refuse) });
+
+        assert_eq!(send(), Ok(json!({ "outcome": "ocupado", "tab": "tab-box-1", "machine": "m-box", "machineName": "Box · app", "box": "b1", "reason": "Linux memory pressure is critical, so this Captain opened in a box" })));
+        assert_eq!(m.sent.lock().unwrap().find("r-1").map(|s| s.request_id.clone()), None, "a refused message is not kept as taken");
+        assert_eq!(send(), Ok(json!({ "outcome": "na_fila", "position": 1, "tab": "tab-box-1", "machine": "m-box", "machineName": "Box · app", "box": "b1", "reason": "Linux memory pressure is critical, so this Captain opened in a box" })));
+        assert_eq!((asked.load(Ordering::SeqCst), m.sent.lock().unwrap().find("r-1").and_then(|s| s.boxed.clone()).map(|boxed| boxed["outcome"].clone())), (2, Some(json!("na_fila"))), "the retry asks the box again and keeps what it took");
         let _ = std::fs::remove_dir_all(dir);
     }
 
