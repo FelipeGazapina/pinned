@@ -1399,6 +1399,8 @@ pub struct Machine {
     /// Whether `restore_tabs` ran, which restores nothing once a tab is open: until then no
     /// Capitão tab opens for a message that waited for memory.
     tabs_restored: AtomicBool,
+    /// The request ids a message to a Capitão is being handed for, each held while it is.
+    handing: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Whether the hub has seen this machine's own tastes since the link last connected, so the
     /// account can take them.
     tastes_shared: Arc<AtomicBool>,
@@ -1641,6 +1643,7 @@ impl Machine {
             list_rates: Mutex::new(team_box_rates(LIST_DOWNLOAD)),
             memory: Mutex::new(memory),
             tabs_restored: AtomicBool::new(false),
+            handing: Mutex::default(),
             tastes_shared: Arc::default(),
             mcp_loaded: Mutex::default(),
             mcp_waited: AtomicBool::new(false),
@@ -4119,6 +4122,27 @@ impl Machine {
     pub fn enqueue_to_captain(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>) -> Result<Value, String> {
         let (request_id, text) = (request_id.trim(), text.trim());
         self.check_captain_message(path, text, request_id)?;
+        // A box takes up to the hub's wait to open, and a repeat that came in meanwhile answers what it opened.
+        self.one_at_a_time(request_id, || self.enqueue_once(path, text, request_id, sender, busy))
+    }
+
+    /// Runs `hand` while no other hand-off of `request_id` runs here.
+    fn one_at_a_time<T>(&self, request_id: &str, hand: impl FnOnce() -> T) -> T {
+        let turn = self.handing.lock().unwrap().entry(request_id.to_owned()).or_default().clone();
+        let answer = {
+            let _held = turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            hand()
+        };
+        let mut handing = self.handing.lock().unwrap();
+        // Only `handing` and this call hold it, so no other hand-off of `request_id` waits on it.
+        if Arc::strong_count(&turn) == 2 {
+            handing.remove(request_id);
+        }
+        answer
+    }
+
+    /// `enqueue_to_captain` once no other hand-off of `request_id` runs.
+    fn enqueue_once(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>) -> Result<Value, String> {
         if let Some(earlier) = self.earlier_answer(&mut self.sent.lock().unwrap(), path, request_id)? {
             return Ok(earlier);
         }
@@ -4133,7 +4157,14 @@ impl Machine {
         };
         let reason = match memory.pressure {
             Some(crate::load::Pressure::Critical) => match self.captain_box(&project, text, request_id, sender, busy, &memory) {
-                Ok(opened) => return Ok(opened),
+                Ok(opened) => {
+                    let sender = signed_as(sender, self.global_settings().name);
+                    // Nothing runs here for it: the Capitão in the box answers up from there.
+                    let tab = opened["tab"].as_str().unwrap_or_default().to_owned();
+                    let handed = global::Sent { request_id: request_id.to_owned(), sender, project, handoff: Handoff::Started { tab }, progress: Progress::Answered, at: unix_now(), waiting_for_memory: None, boxed: Some(opened.clone()) };
+                    self.sent.lock().unwrap().record(handed);
+                    return Ok(opened);
+                }
                 Err(why) => format!("{short} It could not open in a box instead: {why}"),
             },
             _ => short,
@@ -4187,10 +4218,6 @@ impl Machine {
     fn hand_captain(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>, waiting_for_memory: Option<&str>) -> Result<Value, String> {
         let settings = self.global_settings();
         let mut sent = self.sent.lock().unwrap();
-        // The same request may have come in again while a box was asked for.
-        if let Some(earlier) = self.earlier_answer(&mut sent, path, request_id)? {
-            return Ok(earlier);
-        }
         let tab = self.open_orchestrator(path)?;
         let project = canonical(path);
         let sender = signed_as(sender, settings.name);
@@ -4210,7 +4237,7 @@ impl Machine {
             Handoff::Queued { .. } => Progress::Queued,
             Handoff::Delivered { .. } | Handoff::Started { .. } => Progress::InFlight,
         };
-        let handed = global::Sent { request_id: request_id.to_owned(), sender, project, handoff, progress, at: unix_now(), waiting_for_memory: waiting_for_memory.map(str::to_owned) };
+        let handed = global::Sent { request_id: request_id.to_owned(), sender, project, handoff, progress, at: unix_now(), waiting_for_memory: waiting_for_memory.map(str::to_owned), boxed: None };
         let answer = handed.answer();
         sent.record(handed);
         drop(sent);
@@ -4337,7 +4364,7 @@ impl Machine {
         let tab = self.open_global_orchestrator()?;
         let handoff = self.hand_to(&tab, &report.line(), request_id, BusyPolicy::Queue, &sent)?;
         let progress = if matches!(handoff, Handoff::Queued { .. }) { Progress::Queued } else { Progress::InFlight };
-        sent.record(global::Sent { request_id: request_id.to_owned(), sender: report.project.clone(), project: self.global_folder(), handoff: handoff.clone(), progress, at: unix_now(), waiting_for_memory: None });
+        sent.record(global::Sent { request_id: request_id.to_owned(), sender: report.project.clone(), project: self.global_folder(), handoff: handoff.clone(), progress, at: unix_now(), waiting_for_memory: None, boxed: None });
         Ok(handoff)
     }
 
@@ -12482,7 +12509,8 @@ pub(crate) mod tests {
         assert!(!m.view(&captain).unwrap().running, "the Captain here does not start");
 
         box_on.store(false, Ordering::SeqCst);
-        let waiting = send(&m, &caller, &path).unwrap();
+        assert_eq!(send(&m, &caller, &path).unwrap()["box"], "b1", "a repeat answers the box it opened");
+        let waiting = m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": "r-2" }) }).unwrap();
         assert_eq!((&waiting["outcome"], &waiting["tab"], &waiting["position"]), (&json!("na_fila"), &json!(captain), &json!(1)), "{waiting}");
         let why = waiting["waiting_for_memory"].as_str().unwrap();
         assert!(why.starts_with("macOS memory pressure is critical on "), "{why}");
@@ -12616,6 +12644,43 @@ pub(crate) mod tests {
         assert_eq!(*asked.lock().unwrap(), [("r-1".to_owned(), repo.clone(), Some(path.clone())), ("r-2".to_owned(), repo, Some(path.clone()))]);
         assert!(!m.view(&captain).unwrap().running, "the Captain here does not start");
         assert_eq!(m.captain_queue(&path)["queue"], json!([]), "nothing waits here");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_message_that_opened_a_box_answers_the_same_box_to_a_repeat_at_once_while_it_boots_and_once_memory_is_back() {
+        let (m, dir, captain) = limited_captain("box-once", TastePatch::default());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/acme/app.git"]] {
+            assert!(process::command("git").arg("-C").arg(&path).args(args).status().unwrap().success());
+        }
+        let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opens = opened.clone();
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::Relay { to: global::RelayTo::CaptainBox { .. }, .. } => {
+                // The hub takes a while to answer, as it does while it opens a box.
+                std::thread::sleep(Duration::from_millis(500));
+                let box_id = format!("b{}", opens.fetch_add(1, Ordering::SeqCst) + 1);
+                Ok(json!({ "outcome": "iniciado", "machine": "m-box", "machineName": "Box · app", "box": box_id }))
+            }
+            _ => Err("not this test's".into()),
+        }));
+        reads_critical(&m, true);
+        let boxed = json!({ "outcome": "iniciado", "machine": "m-box", "machineName": "Box · app", "box": "b1", "reason": "Linux memory pressure is critical, so this Captain opened in a box" });
+
+        let at_once: Vec<_> = std::thread::scope(|scope| {
+            let sends: Vec<_> = (0..2).map(|_| scope.spawn(|| enqueue(&m, &path, "Ship it.", "r-1"))).collect();
+            sends.into_iter().map(|send| send.join().unwrap()).collect()
+        });
+        assert_eq!(at_once, [Ok(boxed.clone()), Ok(boxed.clone())], "two at once open one box");
+        assert_eq!(enqueue(&m, &path, "Ship it.", "r-1"), Ok(boxed.clone()), "a repeat while the box boots answers the same");
+        reads_critical(&m, false);
+        assert_eq!(enqueue(&m, &path, "Ship it.", "r-1"), Ok(boxed), "a repeat once memory is back answers the same");
+        assert_eq!(opened.load(Ordering::SeqCst), 1, "the hub is asked for one box");
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert!(!m.view(&captain).unwrap().running, "the Captain here never starts on it");
+        assert_eq!(m.captain_queue(&path)["queue"], json!([]));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -7303,6 +7303,36 @@ fn the_global_orchestrator_opens_a_captain_in_a_box_with_the_accounts_connection
 }
 
 #[test]
+fn a_repeat_of_the_message_that_opened_a_captain_box_answers_what_it_opened_while_the_box_boots() {
+    let hub = TestHub::start_with_boxes("box_captain_repeat", Signup::Open, fast());
+    let mut ana = BoxAccount::new(&hub);
+    let boot = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut boxes = hub.boxes.state.lock().unwrap();
+        (boxes.checkout, boxes.gate) = (Some(("site".into(), SITE.into())), Some(boot.clone()));
+    }
+    let mini_dir = temp("rcap-repeat-mini");
+    let creds = pair(&hub.url, &mut ana.client, "mini", &mini_dir);
+    let mini_id = creds.machine_id.clone();
+    let mini = Node::start(&mini_dir, creds);
+    mini.machine.listen(|_| Err("not in this test".into())).unwrap();
+    ana.client.wait_machines(&[("mini", true)]);
+    ana.client.call(&mini_id, json!({ "cmd": "set_global_orchestrator_settings", "settings": { "host": true } })).unwrap();
+    let global = ana.client.call(&mini_id, json!({ "cmd": "open_global_orchestrator" })).unwrap().as_str().unwrap().to_owned();
+    let fresh = json!({ "workflow": { "mode": "fresh" }, "session": { "mode": "off" }, "worker": { "mode": "off" }, "orchestrator": { "mode": "fresh" } });
+    ana.client.hub(json!({ "cmd": "set_box_access", "access": fresh })).unwrap();
+    let send = |request_id: &str, text: &str| session_tool(&mini_dir, &global, json!({ "name": "send_to_captain", "project": "github.com/acme/site", "message": text, "request_id": request_id, "box": true }));
+
+    let sent = send("r-1", "Ship the form.").unwrap();
+    assert_eq!(sent["outcome"], "iniciado", "{sent}");
+    assert_eq!(send("r-1", "Ship the form."), Ok(sent.clone()), "the same message while its box boots answers what opening it did");
+    assert_eq!(send("r-2", "Also the footer."), Err("Upstash Box: this project's box is still booting; send it again once projects() lists its Captain".into()), "another message waits for the box to boot");
+    boot.notify_one();
+    wait_for("a Captain on the box", || box_tabs(&hub.boxes).iter().any(|t| t.role == Some(Role::Orchestrator) && t.running));
+    assert_eq!(hub.boxes.state.lock().unwrap().created.len(), 1, "one box for the project");
+}
+
+#[test]
 fn a_captain_memory_holds_on_a_machine_that_does_not_host_the_global_orchestrator_opens_in_a_box_for_its_own_project_only() {
     let hub = TestHub::start_with_boxes("memory_box", Signup::Open, fast());
     let mut ana = BoxAccount::new(&hub);

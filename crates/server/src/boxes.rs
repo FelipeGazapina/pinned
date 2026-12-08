@@ -878,6 +878,11 @@ pub fn agent_box_record(row: &BoxRow, opener: &Opener, started: u64, ended: u64,
     }
 }
 
+/// A Captain box's answer to the message it opened for, and to a repeat of it while it boots.
+fn captain_opened(row: &BoxRow) -> serde_json::Value {
+    serde_json::json!({ "outcome": "iniciado", "machine": row.machine.to_string(), "machineName": machine_name(&row.spec), "box": row.id })
+}
+
 /// A worker box's answer to the `delegate_task` that made it, and to every repeat of it.
 fn started_box(row: &BoxRow) -> serde_json::Value {
     serde_json::json!({ "machine": row.machine.to_string(), "machineName": machine_name(&row.spec), "box": row.id, "workState": "working" })
@@ -1531,7 +1536,7 @@ impl Boxes {
             self.agents_have_room(hub, account).await?;
         }
         allowed(&connectors, connectors.box_access().orchestrator, "Captains", CAPTAIN_CONNECTOR, &subject).await?;
-        let work = BoxWork::Captain { request_id, text, sender, busy };
+        let work = BoxWork::Captain { request_id: request_id.clone(), text, sender, busy };
         if let Some(id) = existing {
             let row = hub.db.box_by_id(account.id, &id).await?.ok_or("its box just went; send it again")?.map_err(|r| format!("box {} {}", r.id, r.why))?;
             return match row.phase {
@@ -1539,6 +1544,8 @@ impl Boxes {
                     let placed = self.place_work(hub, account, &row, &work).await.map_err(|e| format!("Upstash Box: {e}"))?;
                     Ok(serde_json::json!({ "outcome": "entregue", "tab": placed.tab, "machine": placed.machine, "machineName": machine_name(&row.spec), "box": row.id }))
                 }
+                // The repeat of the message the box opened for answers what opening it answered.
+                Phase::Creating | Phase::Booting if matches!(&row.work, BoxWork::Captain { request_id: opened_for, .. } if *opened_for == request_id) => Ok(captain_opened(&row)),
                 Phase::Creating | Phase::Booting => Err("Upstash Box: this project's box is still booting; send it again once projects() lists its Captain".into()),
                 Phase::Ending(_) => Err("Upstash Box: this project's last box is still being deleted; send it again in a minute".into()),
             };
@@ -1550,7 +1557,7 @@ impl Boxes {
         let budget_usd = box_budget(hub, account, Some(&repo), None).await?;
         let spec = RunSpec { folder: String::new(), repo: Some(repo), args: vec!["--name".into(), format!("Captain {name}")], env: vec![], token: None, account: Some(signs_in), budget_usd };
         let row = self.reserve_work(hub, account, CAPTAIN_CONNECTOR, subject, spec, size, work, &key).await?;
-        Ok(serde_json::json!({ "outcome": "iniciado", "machine": row.machine.to_string(), "machineName": machine_name(&row.spec), "box": row.id }))
+        Ok(captain_opened(&row))
     }
 
     /// Writes a row for `work` and boots its box in the background, at `size` or the default box
