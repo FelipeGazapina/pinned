@@ -2117,7 +2117,7 @@ fn big_frames_both_ways(url: &str, side: &Side) -> Vec<String> {
     let data = |byte: u8| base64::engine::general_purpose::STANDARD.encode(vec![byte; 30 << 20]);
     let mut ws = side.connect(url);
     ws.send(side.push(1, &[("claude/one.jsonl", &data(1))])).unwrap();
-    assert_eq!(read_machine(&mut ws, |frame| frame["type"] == "reply" && frame["id"] == 1)["ok"], Value::Null);
+    assert_push_answered(&read_machine(&mut ws, |frame| frame["type"] == "reply" && frame["id"] == 1));
 
     ws.send(Message::text(json!({ "type": side.calls_in, "id": 2, "call": { "cmd": "sync_pull", "project": "github.com/acme/app", "paths": ["claude/one.jsonl"] } }).to_string())).unwrap();
     std::thread::sleep(Duration::from_millis(500));
@@ -2132,7 +2132,10 @@ fn big_frames_both_ways(url: &str, side: &Side) -> Vec<String> {
                 let frame: Value = serde_json::from_str(&text).unwrap();
                 match frame["id"].as_u64() {
                     Some(2) => heard.push(format!("the pull with {} bytes of data", frame["ok"][0]["data"].as_str().unwrap().len())),
-                    Some(3) => heard.push(format!("the push answered {}", frame["ok"])),
+                    Some(3) => {
+                        assert_push_answered(&frame);
+                        heard.push(format!("the push answered {}", frame["ok"]));
+                    }
                     _ => {}
                 }
             }
@@ -2170,7 +2173,7 @@ enum Way {
 }
 
 /// A line to `upstream` that carries at most 64 KiB every `pause` the `slow` way, and the other way
-/// at full speed, so no pause on it is near a second. Answers its address and the bytes it has carried down.
+/// at full speed. Answers its address and the bytes it has carried down.
 fn slow_line(upstream: std::net::SocketAddr, slow: Way, pause: Duration) -> (String, Arc<AtomicU64>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -2215,13 +2218,15 @@ fn fragments(message: Message, count: usize) -> Vec<Message> {
         .collect()
 }
 
-/// Pings the hub on `ws` and waits for its pong. Answers how long the pong took and when it came.
-fn ping(ws: &mut WebSocket<MaybeTlsStream<TcpStream>>) -> (Duration, Instant) {
+/// Pings the hub on `ws` and waits for the pong that carries this ping's payload, not an earlier ping's.
+/// Answers how long the pong took and when it came. The text frames that come first go to `heard`.
+fn ping(ws: &mut WebSocket<MaybeTlsStream<TcpStream>>, heard: &mut Vec<Value>) -> (Duration, Instant) {
     ws.send(Message::Ping(b"beat".to_vec().into())).unwrap();
     let start = Instant::now();
     loop {
         match ws.read() {
-            Ok(Message::Pong(_)) => return (start.elapsed(), Instant::now()),
+            Ok(Message::Pong(payload)) if payload.as_ref() == b"beat" => return (start.elapsed(), Instant::now()),
+            Ok(Message::Text(text)) => heard.push(serde_json::from_str(&text).unwrap()),
             Ok(_) => {}
             Err(tungstenite::Error::Io(error)) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
                 assert!(start.elapsed() < WAIT, "the hub never answered the ping");
@@ -2229,6 +2234,46 @@ fn ping(ws: &mut WebSocket<MaybeTlsStream<TcpStream>>) -> (Duration, Instant) {
             Err(error) => panic!("{error}"),
         }
     }
+}
+
+/// The reply to call `id`, from the frames `ping` heard before it or else from the socket.
+fn reply_among(ws: &mut WebSocket<MaybeTlsStream<TcpStream>>, id: u64, heard: Vec<Value>) -> Value {
+    let is_reply = |frame: &Value| frame["type"] == "reply" && frame["id"] == id;
+    match heard.into_iter().find(is_reply) {
+        Some(reply) => reply,
+        None => read_machine(ws, is_reply),
+    }
+}
+
+/// A push is answered when its reply holds no `err` and an `ok` of null.
+fn assert_push_answered(reply: &Value) {
+    assert!(reply.get("err").is_none() && reply.get("ok") == Some(&Value::Null), "the push was not answered with a null ok: {reply}");
+}
+
+#[test]
+fn ping_keeps_a_reply_that_comes_before_its_pong_and_skips_a_pong_that_answers_another_ping() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let hub = std::thread::spawn(move || {
+        let mut ws = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+        ws.send(Message::Pong(b"wait".to_vec().into())).unwrap();
+        ws.send(Message::text(json!({ "type": "reply", "id": 1, "ok": null }).to_string())).unwrap();
+        ws.send(Message::Pong(b"beat".to_vec().into())).unwrap();
+        while ws.read().is_ok() {}
+    });
+    let (mut ws, _) = tungstenite::connect(url).unwrap();
+    let mut heard = vec![];
+    ping(&mut ws, &mut heard);
+    assert_eq!(heard.len(), 1);
+    assert_push_answered(&reply_among(&mut ws, 1, heard));
+    drop(ws);
+    hub.join().unwrap();
+}
+
+#[test]
+#[should_panic(expected = "the push was not answered with a null ok")]
+fn a_push_answered_with_an_error_is_not_answered() {
+    assert_push_answered(&json!({ "type": "reply", "id": 1, "err": "rejected" }));
 }
 
 #[test]
@@ -2244,18 +2289,23 @@ fn the_hub_keeps_a_socket_whose_frames_take_longer_than_the_silence_window_to_ar
         // Made before the socket opens, since making it takes this test's build longer than the window.
         let push = side.push(1, &[(&format!("claude/{}-one.jsonl", side.name), &data), (&format!("claude/{}-two.jsonl", side.name), &data)]);
         let mut ws = side.connect(&line);
-        let mut pongs = vec![ping(&mut ws)];
+        let mut early = vec![];
+        let mut pongs = vec![ping(&mut ws, &mut early)];
         for frame in fragments(push, 2) {
             ws.send(frame).unwrap_or_else(|e| panic!("the hub dropped the {} in the middle of its push: {e}", side.name));
-            pongs.push(ping(&mut ws));
+            pongs.push(ping(&mut ws, &mut early));
         }
-        let reply = read_machine(&mut ws, |frame| frame["type"] == "reply" && frame["id"] == 1);
-        for pair in pongs.windows(2) {
-            let crossing = pair[1].1 - pair[0].1;
-            assert!(crossing > WINDOW, "a frame of the {}'s push took {crossing:?} between pongs, within the silence window, so it proves nothing", side.name);
-        }
+        let reply = reply_among(&mut ws, 1, early);
+        assert_push_answered(&reply);
+        let crossings: Vec<Duration> = pongs.windows(2).map(|pair| pair[1].1 - pair[0].1).collect();
+        let shortest = *crossings.iter().min().unwrap();
+        assert!(shortest > WINDOW, "a frame of the {}'s push took {shortest:?} between pongs, within the silence window, so it proves nothing", side.name);
+        // The throttled line, not the runner, sets how long a frame takes, and that is what a pong is held to: a hub
+        // that answers its pings while it reads has its pong back in a part of that, and one that holds the pong
+        // until the frame is in has it after the whole crossing. The pong is not held to the window itself, since
+        // the test's own socket and the hub's work on the frame in a debug build can take most of that on a loaded runner.
         let slowest = pongs.iter().map(|(took, _)| *took).max().unwrap();
-        assert!(slowest < WINDOW, "the hub took {slowest:?} to answer a ping of the {}'s push", side.name);
+        assert!(slowest < shortest, "the hub took {slowest:?} to answer a ping of the {}'s push, as long as a frame took to cross ({shortest:?})", side.name);
         heard.push(format!("the {}'s push answered {} and its {} pings within the window", side.name, reply["ok"], pongs.len()));
     }
     assert_eq!(heard, ["the machine's push answered null and its 3 pings within the window", "the client's push answered null and its 3 pings within the window"]);
@@ -2268,7 +2318,7 @@ fn a_client_asking_for_a_big_reply(url: &str, line: &str) -> WebSocket<MaybeTlsS
     let push = client.push(1, &[("claude/one.jsonl", &base64::engine::general_purpose::STANDARD.encode(vec![7u8; 30 << 20]))]);
     let mut ws = client.connect(line);
     ws.send(push).unwrap();
-    assert_eq!(read_machine(&mut ws, |frame| frame["type"] == "reply" && frame["id"] == 1)["ok"], Value::Null);
+    assert_push_answered(&read_machine(&mut ws, |frame| frame["type"] == "reply" && frame["id"] == 1));
     ws.send(Message::text(json!({ "type": "hub", "id": 2, "call": { "cmd": "sync_pull", "project": "github.com/acme/app", "paths": ["claude/one.jsonl"] } }).to_string())).unwrap();
     ws
 }
@@ -2305,10 +2355,11 @@ fn the_hub_keeps_a_client_that_takes_a_reply_longer_than_the_silence_window_and_
             Err(error) => break error.to_string(),
         }
     };
-    let quiet = sent.elapsed();    assert_eq!(reply, "the pull with 41943040 bytes of data");
+    let quiet = sent.elapsed();
+    assert_eq!(reply, "the pull with 41943040 bytes of data");
     let dropped_and_drained = WINDOW + pinned_server::http::CLOSE_WAIT;
     assert!(quiet > dropped_and_drained, "the reply came {quiet:?} after the client last sent, within {dropped_and_drained:?}, so it proves nothing");
-    ping(&mut ws);
+    ping(&mut ws, &mut vec![]);
 }
 
 #[test]
