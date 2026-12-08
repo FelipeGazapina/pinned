@@ -175,7 +175,7 @@ mod tests {
         let (m, dir, captain) = limited_captain("profile-read-only", TastePatch::default());
         m.set_local_worker_profiles(None, profiles(json!([{ "name": "reader", "access": "read_only" }, { "name": "editor", "access": "edit" }]))).unwrap();
         m.tab(&captain, |t| t.bypass = true).unwrap();
-        assert_eq!(m.tab(&captain, |t| t.child_access()).unwrap(), Access::Full);
+        assert_eq!(m.tab(&captain, |t| t.child_access(true)).unwrap(), Access::Full);
         let reply = delegate_task(&m, &captain, json!({ "task": "Read the parser.", "profile": "reader", "runtimeMode": "full-access", "target": { "providerInstanceId": "work" } }));
         assert_eq!(m.delegates.get(reply["taskId"].as_str().unwrap()).unwrap().access, Access::ReadOnly);
         let read_only = crate::delegate::claude_read_only_args();
