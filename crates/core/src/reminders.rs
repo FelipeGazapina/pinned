@@ -504,7 +504,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
     let no_args = serde_json::json!({ "type": "object", "properties": {} });
     let project = serde_json::json!({ "type": "string", "description": "The project's key from projects, its folder on this machine, or <machine>:<folder> for a folder on another machine." });
     let machine = serde_json::json!({ "type": "string", "description": "The machine's id or name from projects, with or without @. Pass it whenever projects lists the project on more than one machine." });
-    let scope = serde_json::json!({ "type": "string", "description": "orchestrator (the global orchestrator), captains (every project's Captain) or project:<repo> (one project's Captain, as in project:github.com/acme/site)." });
+    let scope = serde_json::json!({ "type": "string", "description": "captains (the account's base rule, which the global orchestrator, every Captain and every project use; orchestrator names it too) or project:<repo> (one project's changes over it, as in project:github.com/acme/site)." });
     let model = serde_json::json!({
         "type": "object",
         "properties": { "model": { "type": "string", "description": "The model's catalog id, as in glm-5.3 or claude-opus-5-5." }, "provider": { "type": "string", "description": "The provider it runs through, when that matters." } },
