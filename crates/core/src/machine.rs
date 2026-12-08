@@ -17372,8 +17372,8 @@ while True:
         m.write_input(&owner, b"\x1b[Z").unwrap();
         assert!(m.view(&owner).unwrap().bypass, "the tab reads out of Full access, and its next start skips its permission prompts");
         assert_eq!(act_with(&m, &auto, false, false, prompt.clone()), refused_on_full("prompt", &owner, "runs", asks));
-        assert_eq!(act_with(&m, "",false, false, restart.clone()), refused_from_elsewhere("restart_claude", &owner, "runs"));
-        assert_eq!(act_with(&m, "",false, false, prompt.clone()), refused_from_elsewhere("prompt", &owner, "runs"));
+        assert_eq!(act_with(&m, "", false, false, restart.clone()), refused_from_elsewhere("restart_claude", &owner, "runs"));
+        assert_eq!(act_with(&m, "", false, false, prompt.clone()), refused_from_elsewhere("prompt", &owner, "runs"));
 
         // Asleep, as an outside agent's message reads it before it wakes it.
         m.rest(&owner, true, SystemTime::now() + REST_AFTER);
@@ -17388,7 +17388,7 @@ while True:
         m.write_input(&owner, b"\x1b[Z").unwrap();
         kill_session(&m, &owner);
         assert!(m.view(&owner).unwrap().bypass);
-        assert_eq!(act_with(&m, "",false, false, restart), refused_from_elsewhere("restart_claude", &owner, "runs"));
+        assert_eq!(act_with(&m, "", false, false, restart), refused_from_elsewhere("restart_claude", &owner, "runs"));
         m.start_claude(&owner, 80, 24).unwrap();
         assert!(skips_permissions(&started(&claude, &owner)));
         m.quit();
@@ -17405,9 +17405,9 @@ while True:
         std::fs::create_dir_all(&elsewhere).unwrap();
         let moving = json!({ "cmd": "set_folder", "tab": owner, "path": elsewhere.display().to_string() });
         assert_eq!(act_with(&m, &auto, false, false, moving.clone()), refused_on_full("set_folder", &owner, "runs", "your own session asks for permissions"));
-        assert_eq!(act_with(&m, "",true, false, moving.clone()), refused_from_elsewhere("set_folder", &owner, "runs"));
+        assert_eq!(act_with(&m, "", true, false, moving.clone()), refused_from_elsewhere("set_folder", &owner, "runs"));
         assert_eq!(m.view(&owner).unwrap().cwd, path, "a refused move moved it");
-        let moved = act_with(&m, "",true, true, moving).unwrap();
+        let moved = act_with(&m, "", true, true, moving).unwrap();
         assert_eq!(m.view(&owner).unwrap().cwd, moved.as_str().unwrap());
         m.quit();
         let _ = std::fs::remove_dir_all(dir);
@@ -17423,9 +17423,9 @@ while True:
         m.start_claude(&auto, 80, 24).unwrap();
         assert!(!skips_permissions(&started(&claude, &auto)));
         let on = json!({ "cmd": "set_bypass", "tab": auto, "on": true, "cols": 80, "rows": 24 });
-        assert_eq!(act_with(&m, "",true, false, on.clone()), refused_from_elsewhere("set_bypass", &auto, "would run"));
+        assert_eq!(act_with(&m, "", true, false, on.clone()), refused_from_elsewhere("set_bypass", &auto, "would run"));
         assert!(!m.view(&auto).unwrap().bypass);
-        act_with(&m, "",true, true, on).unwrap();
+        act_with(&m, "", true, true, on).unwrap();
         assert!(skips_permissions(&started(&claude, &auto)));
         m.quit();
         let _ = std::fs::remove_dir_all(dir);
@@ -17460,15 +17460,16 @@ while True:
     #[cfg(unix)]
     fn a_tab_an_agents_act_opens_is_no_worker_and_hands_full_access_on_to_no_one() {
         let (m, dir, _, path, owner, _) = full_and_auto("act-opened");
-        let opened = act_with(&m, &owner, false, false, json!({ "cmd": "open_tab", "path": path, "bypass": true })).unwrap().as_str().unwrap().to_owned();
-        let from_elsewhere = act_with(&m, "",true, false, json!({ "cmd": "open_tab", "path": path, "bypass": true })).unwrap().as_str().unwrap().to_owned();
+        let open = |caller: &str, full: bool| act_with(&m, caller, full, false, json!({ "cmd": "open_tab", "path": path, "bypass": true }));
+        let opened = open(&owner, false).unwrap().as_str().unwrap().to_owned();
         m.call(Call::CloseTab { tab: owner.clone() }).unwrap();
-        for tab in [&opened, &from_elsewhere] {
-            let view = m.view(tab).unwrap();
-            assert_eq!((view.spawned_by, view.bypass), (None, true), "{tab}");
-            let again = act_with(&m, tab, false, false, json!({ "cmd": "open_tab", "path": path, "bypass": true }));
-            assert_eq!(again, Err("open_tab with bypass opens a session that skips its permission prompts, and only a Captain, the global orchestrator or a session the user opened, in Full access, may open one".into()), "{tab}");
-        }
+        let refused = Err("open_tab with bypass opens a session that skips its permission prompts, and only a Captain, the global orchestrator or a session the user opened, in Full access, may open one".to_owned());
+        let view = m.view(&opened).unwrap();
+        assert_eq!((view.spawned_by, view.bypass), (None, true));
+        assert_eq!(open(&opened, false), refused);
+        let from_elsewhere = open("", true).unwrap().as_str().unwrap().to_owned();
+        assert!(m.view(&from_elsewhere).unwrap().bypass, "the hub's word that the agent may hand Full access on");
+        assert_eq!(open(&from_elsewhere, false), refused);
         m.quit();
         let _ = std::fs::remove_dir_all(dir);
     }
