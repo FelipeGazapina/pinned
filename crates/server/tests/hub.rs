@@ -2530,6 +2530,35 @@ fn a_tab_closed_mid_download_behind_a_buffering_proxy(hub: &TestHub, size: usize
     }
 }
 
+/// A client that asks `hub` for `size` bytes through a buffering proxy at `rate` bytes a second,
+/// reads them all quietly, answers the first ping that comes after them, and then neither reads nor
+/// leaves, as a tab on a machine gone to sleep. Answers the bytes that ping says the hub had handed,
+/// and how long after the pong the hub closed.
+fn a_client_gone_after_echoing_a_ping_behind_a_buffering_proxy(hub: &TestHub, size: usize, rate: u64, within: Duration) -> (u64, Duration) {
+    let (mut ws, _, hub_closed) = a_client_behind_a_buffering_proxy(hub, size, rate);
+    assert_eq!(read_quietly(&mut ws, within, || false), format!("the pull with {size} bytes of data"));
+    let read = Instant::now();
+    let handed = loop {
+        match ws.read() {
+            Ok(Message::Ping(handed)) => break u64::from_be_bytes(handed.as_ref().try_into().unwrap()),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(error)) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                assert!(read.elapsed() < within, "no ping came after the reply");
+            }
+            Err(error) => panic!("the socket ended before a ping came after the reply: {error}"),
+        }
+    };
+    ws.flush().unwrap();
+    let answered = Instant::now();
+    loop {
+        if let Some(closed) = *hub_closed.lock().unwrap() {
+            return (handed, closed - answered);
+        }
+        assert!(answered.elapsed() < within, "the hub kept a gone client's socket for {within:?} after its pong");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 // 8 MiB at 512 KiB/s takes 16 s, eight of the 2 s windows, as 24 MB at 50 KB/s takes eight of the
 // hub's 60 s windows behind Railway's proxy.
 const BUFFERED_WINDOW: Duration = Duration::from_secs(2);
@@ -2548,6 +2577,16 @@ fn the_hub_closes_a_tab_closed_mid_download_behind_a_buffering_proxy_within_the_
     let hub = TestHub::start_with_silence("buffered_tab_closed", BUFFERED_WINDOW);
     let took = a_tab_closed_mid_download_behind_a_buffering_proxy(&hub, BUFFERED_SIZE, BUFFERED_RATE, WAIT * 4);
     assert!(took < BUFFERED_WINDOW + pinned_server::http::CLOSE_WAIT, "the hub closed a closed tab's socket {took:?} after it left");
+}
+
+#[test]
+fn the_hub_drops_a_client_gone_behind_a_buffering_proxy_a_silence_window_after_its_pong_echoes_all_it_was_handed() {
+    let hub = TestHub::start_with_silence("buffered_gone", BUFFERED_WINDOW);
+    let (handed, took) = a_client_gone_after_echoing_a_ping_behind_a_buffering_proxy(&hub, BUFFERED_SIZE, BUFFERED_RATE, WAIT * 4);
+    eprintln!("the ping after the reply said {handed} bytes were handed, and the hub closed {took:?} after its pong");
+    assert!(handed > BUFFERED_SIZE as u64, "the ping after the reply said only {handed} bytes were handed");
+    // A hub that did not take the echo would still give the client the time to read `handed` at 16 KiB/s, over 8 minutes.
+    assert!(took < BUFFERED_WINDOW + pinned_server::http::CLOSE_WAIT, "the hub closed a gone client's socket {took:?} after its pong");
 }
 
 #[test]
