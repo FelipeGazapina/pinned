@@ -6816,6 +6816,10 @@ impl Machine {
         // A thread's own session runs the child, so its steps are in the thread's transcript.
         if let Some(thread) = self.delegates.get(id).and_then(|t| t.thread.filter(|thread| thread.runs && !t.state.terminal())) {
             status["recentSteps"] = serde_json::json!(self.thread_steps(&thread.tab));
+            // Its time limit does not count this wait (`note_user_waits`).
+            if let Some(why) = self.memory_holds_wake(&thread.tab) {
+                status["waiting_for_memory"] = serde_json::json!(why);
+            }
         }
         Ok(status.to_string())
     }
@@ -8096,14 +8100,17 @@ impl Machine {
         }
     }
 
-    /// Pauses the time limit of each task whose thread here waits on the user mid-turn, and
-    /// resumes the others'. A task on another machine pauses on that machine's word.
+    /// Pauses the time limit of each task whose thread here waits on the user mid-turn, or sleeps
+    /// while memory keeps it from waking for its news, and resumes the others'. A task on another
+    /// machine pauses on that machine's word.
     fn note_user_waits(&self, now: Instant) {
         let (mut waiting, tasks): (Vec<String>, Vec<(String, String)>) = {
             let tabs = self.tabs.lock().unwrap();
             let asking = tabs.values().filter(|t| t.status == Some(AgentStatus::NeedsInput) && t.interrupted).filter_map(|t| t.task.clone()).collect();
             (asking, tabs.iter().filter_map(|(id, t)| Some((id.clone(), t.task.clone()?))).collect())
         };
+        // A sleeping worker that memory keeps from waking for its news waits on memory, not on its work.
+        waiting.extend(tasks.iter().filter(|(tab, _)| self.memory_holds_wake(tab).is_some()).map(|(_, task)| task.clone()));
         // Open questions and active escalations wait on a decision however the session's hooks report it.
         {
             let questions = self.questions.lock().unwrap();
@@ -8178,6 +8185,14 @@ impl Machine {
         if changed {
             self.emit_tabs();
         }
+    }
+
+    /// Why memory keeps the sleeping session in `tab` from waking for the news it holds, while it does.
+    fn memory_holds_wake(&self, tab: &str) -> Option<String> {
+        if !self.tab(tab, |t| t.asleep).unwrap_or(false) || !self.delegates.has_news(tab) {
+            return None;
+        }
+        self.captain_memory_short(&self.memory_now())
     }
 
     fn parent_idle(&self, tab: &str) -> bool {
@@ -19802,6 +19817,37 @@ Review each worker's diff before you accept its work.";
         assert_eq!(act(json!({ "cmd": "start_claude", "tab": plain, "cols": 80, "rows": 24 })), Err(short.clone()));
         assert_eq!(act(json!({ "cmd": "prompt", "tab": plain, "text": "Run the tests." })), Err(short));
         assert_eq!([&captain, &plain].map(|tab| m.tab(tab, |t| (t.asleep, t.runs())).unwrap()), [(true, false), (true, false)], "a refused start starts nothing");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_sleeping_worker_that_memory_keeps_from_waking_for_its_news_says_so_and_its_time_limit_waits() {
+        let (m, dir, captain) = limited_captain("worker-held", TastePatch::default());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        let worker = m.open_tab(Some(path.clone()), false).unwrap();
+        assert_eq!(m.call(Call::ActFor { caller: captain.clone(), call: json!({ "cmd": "start_claude", "tab": worker, "cols": 80, "rows": 24 }) }), Ok(json!(path)));
+        let task = m.tab(&worker, |t| t.task.clone()).unwrap().unwrap();
+        // It rests at its prompt with its task still working, as `rest` leaves it.
+        let session = m.tab(&worker, |t| {
+            (t.claude_session, t.asleep) = (Some("s-worker".into()), true);
+            t.screen.lock().unwrap().session += 1;
+            t.session.take()
+        });
+        drop(session);
+        reads_critical(&m, true);
+        assert!(m.notice(&worker, None, "[pinned] The build is green.".into(), "n-1"));
+
+        let now = Instant::now();
+        m.note_user_waits(now);
+        m.delegates.enforce_limits(now + Duration::from_secs(24 * 3600), None);
+        let status: Value = serde_json::from_str(&m.task_status(Some(captain.clone()), None, &task).unwrap()).unwrap();
+        assert_eq!(
+            (status["workState"].as_str(), status["waiting_for_memory"].is_string(), m.tab(&worker, |t| (t.asleep, t.runs())).unwrap()),
+            (Some("working"), true, (true, false)),
+            "a day held by memory does not stop it, and its status says why it waits: {status}"
+        );
+        assert!(status["waiting_for_memory"].as_str().unwrap().starts_with("Linux memory pressure is critical on "), "{status}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

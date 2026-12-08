@@ -476,8 +476,9 @@ impl Delegates {
         tasks.iter().filter(|child| Some(child.id.as_str()) != task && child_of(child, tab, task) && (!child.state.terminal() || !child.delivered)).map(|child| (child.id.clone(), child.title.clone())).collect()
     }
 
-    /// Pauses the time limit of each working task whose worker waits on the user: the local
-    /// threads `waiting` names, and the tasks whose worker on another machine says it waits.
+    /// Pauses the time limit of each working task whose worker waits on the user, or on memory to
+    /// wake it: the local threads `waiting` names, and the tasks whose worker on another machine
+    /// says it waits.
     /// Resumes it for the rest. Saves the counted time each `COUNTED_SAVE_EVERY`.
     pub fn note_user_waits(&self, waiting: &[String], now: Instant) {
         let working = {
