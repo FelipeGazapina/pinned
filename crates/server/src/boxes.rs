@@ -262,6 +262,10 @@ pub enum BoxWork {
         sender: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         busy: Option<BusyPolicy>,
+        /// The Captain skips its permission prompts, as the global orchestrator that opened it
+        /// did. A row an older hub wrote has none and asks for them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bypass: bool,
     },
 }
 
@@ -1519,9 +1523,10 @@ impl Boxes {
 
     /// The global orchestrator's `send_to_captain` with `box`: the Captain of `repo` in a box
     /// opened with the account's connection, started on `text`. A box that already runs that
-    /// project's Captain takes the message as a Captain on a machine does.
+    /// project's Captain takes the message as a Captain on a machine does. A Captain it opens is in
+    /// Full access when `bypass`.
     #[allow(clippy::too_many_arguments)]
-    pub async fn open_captain(&self, hub: &Arc<Hub>, account: &Arc<Account>, request_id: String, repo: &str, size: Option<BoxSize>, text: String, sender: String, busy: Option<BusyPolicy>) -> Result<serde_json::Value, String> {
+    pub async fn open_captain(&self, hub: &Arc<Hub>, account: &Arc<Account>, request_id: String, repo: &str, size: Option<BoxSize>, text: String, sender: String, busy: Option<BusyPolicy>, bypass: bool) -> Result<serde_json::Value, String> {
         let connectors = hub.connectors(account).await?;
         let key = connectors.box_api_key().ok_or(NOT_CONNECTED)?;
         let repo = origin_repo(repo).ok_or("a box clones a GitHub repository, and this project's origin is none")?;
@@ -1531,7 +1536,7 @@ impl Boxes {
             self.agents_have_room(hub, account).await?;
         }
         allowed(&connectors, connectors.box_access().orchestrator, "Captains", CAPTAIN_CONNECTOR, &subject).await?;
-        let work = BoxWork::Captain { request_id, text, sender, busy };
+        let work = BoxWork::Captain { request_id, text, sender, busy, bypass };
         if let Some(id) = existing {
             let row = hub.db.box_by_id(account.id, &id).await?.ok_or("its box just went; send it again")?.map_err(|r| format!("box {} {}", r.id, r.why))?;
             return match row.phase {
@@ -1979,11 +1984,11 @@ impl Boxes {
         let answer = match work {
             BoxWork::Run => return Err("a run is no worker or Captain".into()),
             BoxWork::Delegate { origin, request, .. } => call(Call::Delegate { origin: origin.clone(), request: request.clone(), repo, token }).await.map_err(String::from)?,
-            BoxWork::Captain { request_id, text, sender, busy } => {
+            BoxWork::Captain { request_id, text, sender, busy, bypass } => {
                 let repo = repo.ok_or("the box has no repository to clone")?;
                 let path = call(Call::Clone { repo, token, dest: None }).await.map_err(String::from)?;
                 let path = path.as_str().ok_or("the box cloned the repository without naming its folder")?.to_owned();
-                call(Call::Enqueue { path, text: text.clone(), request_id: request_id.clone(), sender: sender.clone(), busy: *busy }).await.map_err(String::from)?
+                call(Call::Enqueue { path, text: text.clone(), request_id: request_id.clone(), sender: sender.clone(), busy: *busy, bypass: *bypass }).await.map_err(String::from)?
             }
         };
         let tab = answer["tabId"].as_str().or(answer["tab"].as_str()).ok_or("the box started no thread")?;
@@ -2518,7 +2523,7 @@ mod tests {
     #[test]
     fn only_a_worker_box_keeps_what_its_machine_asks() {
         let tabs = tab_asking(&["Which database?"]);
-        let captain = BoxWork::Captain { request_id: "r1".into(), text: "Hello.".into(), sender: "bot".into(), busy: None };
+        let captain = BoxWork::Captain { request_id: "r1".into(), text: "Hello.".into(), sender: "bot".into(), busy: None, bypass: false };
         for work in [BoxWork::Run, captain] {
             let mut timers = Timers::default();
             timers.keep(&work, Some(&tabs));
@@ -2776,6 +2781,7 @@ mod tests {
             text: "t".into(),
             sender: "s".into(),
             busy: None,
+            bypass: false,
         };
         assert_eq!(
             BoxRole::of(&row(captain, CAPTAIN_CONNECTOR)),
@@ -3042,7 +3048,7 @@ mod tests {
         let access = fixed_access(ROW_ID);
         let fixed = row_of(BoxSize::Medium, Phase::Creating, BoxWork::Run, "nightly", ROW_ID);
         assert!(new_box(&access, &fixed, "hub:000000000000").keep_alive, "the fixed row outlives the runs it serves");
-        let worker = BoxWork::Captain { request_id: "r".into(), text: "t".into(), sender: "s".into(), busy: None };
+        let worker = BoxWork::Captain { request_id: "r".into(), text: "t".into(), sender: "s".into(), busy: None, bypass: false };
         for (work, connector) in [(BoxWork::Run, "nightly"), (BoxWork::Run, INTERACTIVE_CONNECTOR), (worker, CAPTAIN_CONNECTOR)] {
             let temporary = row_of(BoxSize::Medium, Phase::Creating, work, connector, "0123456789abcdef");
             let new = new_box(&access, &temporary, "hub:000000000000");

@@ -5006,6 +5006,35 @@ fn the_global_orchestrator_reaches_a_capitao_on_another_machine_and_hears_back()
     );
 }
 
+/// Whether the hub has heard that the global orchestrator `global` on `machine` skips its
+/// permission prompts and, by `read_only`, whether its mode reads only.
+fn orchestrator_mode(frame: &Value, machine: &str, global: &str, read_only: bool) -> bool {
+    frame["type"] == "event"
+        && frame["machine"] == machine
+        && frame["event"]["kind"] == "tabs"
+        && frame["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == global && t["bypass"] == true && t["read_only"].as_bool().unwrap_or(false) == read_only)
+}
+
+/// A Capitão the global orchestrator opens on another machine takes the orchestrator's own access,
+/// as the hub last heard its tab: Full only while the orchestrator itself is in Full access.
+#[test]
+fn the_global_orchestrator_opens_a_capitao_on_another_machine_in_full_access_only_while_it_is_in_it() {
+    let mut fleet = Fleet::start("relay_bypass");
+    let (mac, mini, global) = (fleet.mac_id.clone(), fleet.mini_id.clone(), fleet.global.clone());
+    let opened = |fleet: &Fleet, project: &str| {
+        let folder = fleet.mac_dir.join(project);
+        std::fs::create_dir_all(&folder).unwrap();
+        let sent = fleet.send_to_captain(&format!("{mac}:{}", folder.display()), "Ship it.", &format!("r-{project}")).unwrap();
+        fleet.mac.machine.view(sent["tab"].as_str().unwrap()).unwrap().bypass
+    };
+
+    fleet.client.wait("the global orchestrator in Full access at the hub", |f| orchestrator_mode(f, &mini, &global, false));
+    assert!(opened(&fleet, "site"), "an orchestrator in Full access opens its Capitão in Full access");
+    report_mode(&fleet.mini_dir, &global, "plan");
+    fleet.client.wait("the global orchestrator in plan mode at the hub", |f| orchestrator_mode(f, &mini, &global, true));
+    assert!(!opened(&fleet, "docs"), "an orchestrator in plan mode opened a Capitão in Full access on another machine");
+}
+
 #[test]
 fn a_box_that_claims_to_host_the_global_orchestrator_is_never_the_host() {
     let hub = TestHub::start_with_boxes("box_host", Signup::Open, fast());
@@ -6980,17 +7009,44 @@ fn the_global_orchestrator_opens_a_captain_in_a_box_with_the_accounts_connection
     assert_eq!(send("r-0", "Ship the form."), Err("Upstash Box is off for Captains: choose a box permission for Captains in Connectors settings".into()));
     let fresh = json!({ "workflow": { "mode": "fresh" }, "session": { "mode": "off" }, "worker": { "mode": "off" }, "orchestrator": { "mode": "fresh" } });
     ana.client.hub(json!({ "cmd": "set_box_access", "access": fresh })).unwrap();
+    ana.client.wait("the global orchestrator in Full access at the hub", |f| orchestrator_mode(f, &mini_id, &global, false));
     let sent = send("r-1", "Ship the form.").unwrap();
     assert_eq!((sent["outcome"].as_str(), sent["machineName"].as_str()), (Some("iniciado"), Some("Box · Captain site")), "{sent}");
     wait_for("a Captain on the box", || box_tabs(&hub.boxes).iter().any(|t| t.role == Some(Role::Orchestrator) && t.running));
     let captain = box_tabs(&hub.boxes).into_iter().find(|t| t.role == Some(Role::Orchestrator)).unwrap();
     assert!(captain.cwd.ends_with("/site"), "{}", captain.cwd);
+    assert!(captain.bypass, "an orchestrator in Full access opens its Capitão in a box in Full access");
     ana.client.wait_machines(&[("mini", true), ("Box · Captain site", true)]);
     assert_eq!(hub.boxes.file(&format!("{BOX_DIR}/box.env")), Some(format!("CLAUDE_CODE_OAUTH_TOKEN='{CLAUDE_TOKEN}'\nPINNED_BOX=1\n")));
 
     let again = send("r-2", "Also the footer.").unwrap();
     assert_eq!((again["box"].as_str(), again["tab"].as_str()), (sent["box"].as_str(), Some(captain.id.as_str())), "the box that runs the Captain takes the next message: {again}");
     assert_eq!(hub.boxes.state.lock().unwrap().created.len(), 1, "one box for the project");
+}
+
+#[test]
+fn a_global_orchestrator_in_plan_mode_opens_its_captain_in_a_box_asking_for_permissions() {
+    let hub = TestHub::start_with_boxes("box_captain_plan", Signup::Open, fast());
+    let mut ana = BoxAccount::new(&hub);
+    hub.boxes.state.lock().unwrap().checkout = Some(("site".into(), SITE.into()));
+    let mini_dir = temp("rcap-plan-mini");
+    let creds = pair(&hub.url, &mut ana.client, "mini", &mini_dir);
+    let mini_id = creds.machine_id.clone();
+    let mini = Node::start(&mini_dir, creds);
+    mini.machine.listen(|_| Err("not in this test".into())).unwrap();
+    ana.client.wait_machines(&[("mini", true)]);
+    ana.client.call(&mini_id, json!({ "cmd": "set_global_orchestrator_settings", "settings": { "host": true } })).unwrap();
+    let global = ana.client.call(&mini_id, json!({ "cmd": "open_global_orchestrator" })).unwrap().as_str().unwrap().to_owned();
+    let fresh = json!({ "workflow": { "mode": "fresh" }, "session": { "mode": "off" }, "worker": { "mode": "off" }, "orchestrator": { "mode": "fresh" } });
+    ana.client.hub(json!({ "cmd": "set_box_access", "access": fresh })).unwrap();
+    report_mode(&mini_dir, &global, "plan");
+    ana.client.wait("the global orchestrator in plan mode at the hub", |f| orchestrator_mode(f, &mini_id, &global, true));
+
+    let sent = session_tool(&mini_dir, &global, json!({ "name": "send_to_captain", "project": "github.com/acme/site", "message": "Ship the form.", "request_id": "r-1", "box": true })).unwrap();
+    assert_eq!(sent["outcome"], "iniciado", "{sent}");
+    wait_for("a Captain on the box", || box_tabs(&hub.boxes).iter().any(|t| t.role == Some(Role::Orchestrator) && t.running));
+    let captain = box_tabs(&hub.boxes).into_iter().find(|t| t.role == Some(Role::Orchestrator)).unwrap();
+    assert!(!captain.bypass, "an orchestrator in plan mode opened a Capitão in a box in Full access");
 }
 
 #[test]

@@ -50,12 +50,14 @@ async fn relay(hub: &Arc<Hub>, account: &Arc<Account>, from: Source<'_>, request
     match to {
         RelayTo::CaptainBox { repo, size, text, sender, busy } => {
             only_host(hub, account, &from, "open a Capitão in a box").await?;
-            hub.boxes.open_captain(hub, account, request_id, &repo, size, text, sender, busy).await
+            let bypass = orchestrator_hands_on_full(account, &from);
+            hub.boxes.open_captain(hub, account, request_id, &repo, size, text, sender, busy, bypass).await
         }
         RelayTo::Captain { machine, path, text, sender, busy } => {
             only_host(hub, account, &from, "send to a Capitão").await?;
+            let bypass = orchestrator_hands_on_full(account, &from);
             let _held = hub.hold_captain(account, &machine, &path).await;
-            call(hub, account, &machine, Call::Enqueue { path, text, request_id, sender, busy }).await
+            call(hub, account, &machine, Call::Enqueue { path, text, request_id, sender, busy, bypass }).await
         }
         RelayTo::CaptainQueue { machine, path } => {
             only_host(hub, account, &from, "read a Capitão's queue").await?;
@@ -439,6 +441,16 @@ async fn only_host(hub: &Hub, account: &Account, from: &Source<'_>, what: &str) 
     match host == *from {
         true => Ok(()),
         false => Err(not_host(account, from, &host_name, what)),
+    }
+}
+
+/// Whether a Capitão the global orchestrator opens through `from` is in Full access: for the
+/// person's own client, and for the host only while its global orchestrator's tab, as the host last
+/// reported it, may hand Full access on.
+fn orchestrator_hands_on_full(account: &Account, from: &Source<'_>) -> bool {
+    match from {
+        Source::Client => true,
+        Source::Machine(host) => account.tabs_of(host).is_some_and(|tabs| tabs.iter().any(|t| t.orchestrator_global && crate::surface::hands_on_full(t))),
     }
 }
 

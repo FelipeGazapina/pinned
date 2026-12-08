@@ -10,7 +10,7 @@ use pinned_core::connectors::{Connector, Placement, RunsOn};
 use pinned_core::pinned_lines;
 use pinned_core::schedule::{self, Actor};
 use pinned_core::taste;
-use pinned_core::wire::{Call, HubCall, RunStarted, ToClient};
+use pinned_core::wire::{Call, HubCall, RunStarted, TabView, ToClient};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -58,10 +58,16 @@ impl Caller {
             known: view.is_some(),
             role,
             session: view.as_ref().and_then(|v| v.session.clone()),
-            bypass: matches!(role, ActorRole::Captain | ActorRole::GlobalOrchestrator) && view.as_ref().is_some_and(|v| v.bypass && !v.read_only),
+            bypass: view.as_ref().is_some_and(hands_on_full),
             title: view.and_then(|v| v.title.or(v.prompt_title)).unwrap_or_default(),
         })
     }
+}
+
+/// Whether the session in `tab`, as its machine last reported it, may hand on Full access: a
+/// Captain or the global orchestrator whose session skips its own permission prompts.
+pub fn hands_on_full(tab: &TabView) -> bool {
+    matches!(ActorRole::of(tab), ActorRole::Captain | ActorRole::GlobalOrchestrator) && tab.bypass && !tab.read_only
 }
 
 /// One act's audit rows: who asked what, with the arguments as the trail keeps them.

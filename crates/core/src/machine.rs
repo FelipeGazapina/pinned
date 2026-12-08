@@ -1917,7 +1917,7 @@ impl Machine {
             }
             Call::SetProjectAccount { path, account } => json(self.set_project_account(&path, account)?),
             Call::OpenOrchestrator { path } => json(self.open_orchestrator(&path, true)?),
-            Call::Enqueue { path, text, request_id, sender, busy } => json(self.enqueue_to_captain(&path, &text, &request_id, &sender, busy)?),
+            Call::Enqueue { path, text, request_id, sender, busy, bypass } => json(self.enqueue_to_captain(&path, &text, &request_id, &sender, busy, bypass)?),
             Call::CaptainQueue { path } => Ok(self.captain_queue(&path)),
             Call::Unqueue { path, request_id, sender } => json(self.unqueue_from_captain(&path, &request_id, &sender)?),
             Call::OrchestratorReport { request_id, report } => json(self.deliver_report(&request_id, &report)?),
@@ -4083,12 +4083,12 @@ impl Machine {
     }
 
     /// Hands `text` from the global orchestrator `sender` to the Capitão of the project at `path`,
-    /// opening the Capitão when the project has none. It is typed now when the Capitão is idle,
+    /// opening the Capitão when the project has none, in Full access when `bypass`. It is typed now when the Capitão is idle,
     /// becomes its first prompt when it is stopped or has no conversation yet, and otherwise waits
     /// in its queue, or is refused as busy under `BusyPolicy::Refuse`. A repeat of `request_id`
     /// answers the first outcome without typing. The ledger keeps which turn the message started,
     /// so the Capitão's reply can go back up when that turn ends.
-    pub fn enqueue_to_captain(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>) -> Result<Handoff, String> {
+    pub fn enqueue_to_captain(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>, bypass: bool) -> Result<Handoff, String> {
         let (request_id, text) = (request_id.trim(), text.trim());
         if request_id.is_empty() {
             return Err("request_id is required".into());
@@ -4111,7 +4111,7 @@ impl Machine {
             }
             return Ok(handoff);
         }
-        let tab = self.open_orchestrator(path, true)?;
+        let tab = self.open_orchestrator(path, bypass)?;
         let project = canonical(path);
         let sender = signed_as(sender, settings.name);
         let handoff = self.hand_to(&tab, &format!("[{sender}] {}", pinned_lines::guard(text)), request_id, busy.unwrap_or(settings.busy), &sent)?;
@@ -4509,11 +4509,12 @@ impl Machine {
     }
 
     /// Hands `message` to `project`'s Capitão: on this machine when the project is here and
-    /// `machine` names no other, else on the machine the hub finds.
-    fn send_to_captain(&self, project: &str, machine: Option<&str>, message: &str, request_id: &str) -> Result<Handoff, String> {
+    /// `machine` names no other, else on the machine the hub finds. A Capitão it opens here is in
+    /// Full access when `bypass`; the hub reads that from the global orchestrator's tab itself.
+    fn send_to_captain(&self, project: &str, machine: Option<&str>, message: &str, request_id: &str, bypass: bool) -> Result<Handoff, String> {
         let sender = self.global_settings().name;
         match self.local_project(project, machine) {
-            Some(path) => self.enqueue_to_captain(&path.display().to_string(), message, request_id, &sender, None),
+            Some(path) => self.enqueue_to_captain(&path.display().to_string(), message, request_id, &sender, None, bypass),
             None => self.route_remote(project, machine, message, request_id, &sender),
         }
     }
@@ -4981,7 +4982,8 @@ impl Machine {
             }
             ProjectTool::SendToCaptain { project, message, request_id, machine, boxed: None } => {
                 only_global()?;
-                text_json(self.send_to_captain(&project, machine.as_deref(), &message, &request_id)?)
+                let full = self.tab(tab, |t| t.child_access())? == crate::delegate::Access::Full;
+                text_json(self.send_to_captain(&project, machine.as_deref(), &message, &request_id, full)?)
             }
             ProjectTool::CaptainQueue { project, machine } => {
                 only_global()?;
@@ -5186,8 +5188,8 @@ impl Machine {
     fn enqueue_for(&self, caller: &str, path: &str, text: &str, request_id: &str, busy: Option<BusyPolicy>) -> Result<Handoff, String> {
         let project = canonical(path);
         // A caller on another machine names no tab here, and gets no wider than auto.
-        let ceiling = self.tab(caller, |t| t.child_access()).unwrap_or(crate::delegate::Access::Auto);
-        let tab = self.open_orchestrator(path, ceiling == crate::delegate::Access::Full)?;
+        let full = self.tab(caller, |t| t.child_access()).unwrap_or(crate::delegate::Access::Auto) == crate::delegate::Access::Full;
+        let tab = self.open_orchestrator(path, full)?;
         if tab == caller {
             return Err("enqueue hands a message to a Captain; your own session is the one reading this".into());
         }
@@ -5195,7 +5197,7 @@ impl Machine {
             (t.live() || t.starting, t.bypass, t.model.clone(), t.account.clone(), t.cwd.clone(), t.claude_session.is_some(), t.ended_session.clone(), t.effort.clone())
         })?;
         if !running {
-            if bypass && ceiling != crate::delegate::Access::Full {
+            if bypass && !full {
                 return Err(format!("{tab} is a Captain in Full access that is not running, and your session may not start a session in Full access: the user, a Captain or the global orchestrator in Full access starts it"));
             }
             let tastes = self.tastes();
@@ -5226,7 +5228,7 @@ impl Machine {
                 return Err(short);
             }
         }
-        self.enqueue_to_captain(path, text, request_id, &self.sender_of(caller), busy)
+        self.enqueue_to_captain(path, text, request_id, &self.sender_of(caller), busy, full)
     }
 
     /// Who the agent in `caller` is, as the stamp on what it types into another session reads:
@@ -15956,7 +15958,7 @@ while True:
 
     #[cfg(unix)]
     fn enqueue(m: &Machine, path: &str, text: &str, request_id: &str) -> Result<Value, String> {
-        m.call(Call::Enqueue { path: path.into(), text: text.into(), request_id: request_id.into(), sender: String::new(), busy: None })
+        m.call(Call::Enqueue { path: path.into(), text: text.into(), request_id: request_id.into(), sender: String::new(), busy: None, bypass: true })
     }
 
     #[test]
@@ -16161,7 +16163,7 @@ while True:
     fn an_escalation_notice_or_another_senders_message_never_leaves_the_queue() {
         let (m, dir, path, tab, _file) = busy_captain_with_two_waiting("unqueue-notice");
         assert_eq!(m.deliver_escalation_notice(&tab, "[pinned] Escalation esc-1: may the worker run Bash?", "remote-cap:esc-1"), Ok(Handoff::Queued { tab: tab.clone(), position: 3 }));
-        let other = Call::Enqueue { path: path.clone(), text: "Rebase first.".into(), request_id: "r-api".into(), sender: "Capitão api".into(), busy: None };
+        let other = Call::Enqueue { path: path.clone(), text: "Rebase first.".into(), request_id: "r-api".into(), sender: "Capitão api".into(), busy: None, bypass: false };
         assert_eq!(m.call(other), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 3 })));
 
         let not_yours = |id: &str| Err(format!("{id} is no message of yours waiting for the Capitão of {path}: only your own messages leave the queue"));
@@ -16693,7 +16695,7 @@ while True:
 
         assert_eq!(enqueue(&m, &path, "Ship it.", "r-1"), Ok(json!({ "outcome": "ocupado", "tab": tab })));
         assert!(m.delegates.claim_notice(&tab).is_none(), "a refused message was queued");
-        let queue = Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-1".into(), sender: "Almirante".into(), busy: Some(BusyPolicy::Queue) };
+        let queue = Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-1".into(), sender: "Almirante".into(), busy: Some(BusyPolicy::Queue), bypass: false };
         assert_eq!(m.call(queue), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })), "the call's policy wins, and the refused id delivers on a retry");
         assert_eq!(m.delegates.claim_notice(&tab).map(|(text, _)| text), Some("[Almirante] Ship it.".into()));
         let _ = std::fs::remove_dir_all(dir);
@@ -16834,6 +16836,37 @@ while True:
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A Capitão the global orchestrator opens takes the orchestrator's own access: Full only while
+    /// the orchestrator itself is in Full access.
+    #[test]
+    #[cfg(unix)]
+    fn a_captain_the_global_orchestrator_opens_skips_its_prompts_only_while_the_orchestrator_does() {
+        let dir = temp("global-captain-bypass");
+        let (sock, claude) = (dir.join("pinned.sock"), recording_claude(&dir));
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), sock: sock.clone(), ..launch() }, Some(dir.join("config")), None, |_| {});
+        m.listen(|_| Err("not the machine's".into())).unwrap();
+        let global = m.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
+        let opened = |project: &str| {
+            std::fs::create_dir_all(dir.join(project)).unwrap();
+            let path = m.open_project(dir.join(project)).display().to_string();
+            let send = format!(r#"{{"kind":"project","tab":"{global}","tool":{{"name":"send_to_captain","project":"{path}","message":"Ship it.","request_id":"r-{project}"}}}}"#);
+            let sent: Value = serde_json::from_str(&ask(&sock, &send).unwrap()).unwrap();
+            m.view(sent["tab"].as_str().unwrap()).unwrap().bypass
+        };
+
+        assert!(opened("site"), "an orchestrator in Full access opens its Capitão in Full access");
+        m.tab(&global, |t| t.permission_mode = Some("plan".into())).unwrap();
+        assert!(!opened("docs"), "an orchestrator in plan mode opened a Capitão in Full access");
+        m.tab(&global, |t| {
+            t.permission_mode = None;
+            t.bypass = false;
+        })
+        .unwrap();
+        assert!(!opened("shop"), "an orchestrator that asks for permissions opened a Capitão in Full access");
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     #[cfg(unix)]
     fn send_to_captain_relays_a_project_on_another_machine_and_keeps_one_named_by_this_machines_id_here() {
@@ -16859,15 +16892,15 @@ while True:
             json!({ "cmd": "relay", "request_id": request_id, "to": { "kind": "captain", "machine": machine, "path": path, "text": "Ship it.", "sender": "Orchestrator", "busy": "queue" } })
         };
 
-        assert_eq!(m.send_to_captain("m-book:/w/site", None, "Ship it.", "r-1"), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 1 }));
-        assert_eq!(m.send_to_captain("/w/site", Some("m-book"), "Ship it.", "r-2"), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 2 }));
-        assert_eq!(m.send_to_captain("github.com/o/site", None, "Ship it.", "r-3"), Err("github.com/o/site is not a project on this machine, and the hub can't list the other machines' projects (this hub runs pinned 0.17.19, which can't answer that yet): name it as <machine id>:<path>".into()));
+        assert_eq!(m.send_to_captain("m-book:/w/site", None, "Ship it.", "r-1", true), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 1 }));
+        assert_eq!(m.send_to_captain("/w/site", Some("m-book"), "Ship it.", "r-2", true), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 2 }));
+        assert_eq!(m.send_to_captain("github.com/o/site", None, "Ship it.", "r-3", true), Err("github.com/o/site is not a project on this machine, and the hub can't list the other machines' projects (this hub runs pinned 0.17.19, which can't answer that yet): name it as <machine id>:<path>".into()));
         let mine = format!("m-mini:{path}");
-        assert_eq!(m.send_to_captain(&mine, None, "Ship it.", "r-4"), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 3 }), "without the hub's id for it, this machine's own id names another");
+        assert_eq!(m.send_to_captain(&mine, None, "Ship it.", "r-4", true), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 3 }), "without the hub's id for it, this machine's own id names another");
         assert_eq!(*relayed.lock().unwrap(), [relay("r-1", "m-book", "/w/site"), relay("r-2", "m-book", "/w/site"), relay("r-4", "m-mini", &path)]);
 
         m.set_hub_id("m-mini".into(), "mini".into());
-        let here = m.send_to_captain(&mine, None, "Ship it.", "r-5").unwrap();
+        let here = m.send_to_captain(&mine, None, "Ship it.", "r-5", true).unwrap();
         assert_eq!(started(&claude, here.tab())[8], "[Orchestrator] Ship it.");
         assert_eq!(relayed.lock().unwrap().len(), 3, "a project named by this machine's id went to the hub");
 
@@ -16877,15 +16910,15 @@ while True:
             json!({ "projects": [{ "key": "github.com/o/site", "name": "site", "repo": "github.com/o/site", "checkouts": checkouts }], "waiting": [], "machines": machines })
         };
         *overview.lock().unwrap() = Some(site(vec![checkout("m-book", "MacBook", true), checkout("m-old", "iMac", false)]));
-        assert_eq!(m.send_to_captain("github.com/o/site", None, "Ship it.", "r-6"), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 4 }));
+        assert_eq!(m.send_to_captain("github.com/o/site", None, "Ship it.", "r-6", true), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 4 }));
         *overview.lock().unwrap() = Some(site(vec![checkout("m-book", "MacBook", true), checkout("m-air", "Air", true)]));
-        assert_eq!(m.send_to_captain("github.com/o/site", None, "Ship it.", "r-7"), Err("github.com/o/site is on MacBook, Air: pass machine to pick one".into()));
-        assert_eq!(m.send_to_captain("github.com/o/site", Some("air"), "Ship it.", "r-8"), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 5 }));
-        assert_eq!(m.send_to_captain("github.com/o/site", Some("@MacBook"), "Ship it.", "r-9"), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 6 }));
-        assert_eq!(m.send_to_captain("Air:/w/site", None, "Ship it.", "r-10"), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 7 }));
-        assert_eq!(m.send_to_captain("@imac:/w/new", None, "Ship it.", "r-11"), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 8 }), "a folder the overview doesn't list yet");
-        assert_eq!(m.send_to_captain("m-book:/w/site", None, "Ship it.", "r-12"), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 9 }));
-        assert_eq!(m.send_to_captain("github.com/o/site", Some("@Studio"), "Ship it.", "r-13"), Err("github.com/o/site is not a project on Studio".into()));
+        assert_eq!(m.send_to_captain("github.com/o/site", None, "Ship it.", "r-7", true), Err("github.com/o/site is on MacBook, Air: pass machine to pick one".into()));
+        assert_eq!(m.send_to_captain("github.com/o/site", Some("air"), "Ship it.", "r-8", true), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 5 }));
+        assert_eq!(m.send_to_captain("github.com/o/site", Some("@MacBook"), "Ship it.", "r-9", true), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 6 }));
+        assert_eq!(m.send_to_captain("Air:/w/site", None, "Ship it.", "r-10", true), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 7 }));
+        assert_eq!(m.send_to_captain("@imac:/w/new", None, "Ship it.", "r-11", true), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 8 }), "a folder the overview doesn't list yet");
+        assert_eq!(m.send_to_captain("m-book:/w/site", None, "Ship it.", "r-12", true), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 9 }));
+        assert_eq!(m.send_to_captain("github.com/o/site", Some("@Studio"), "Ship it.", "r-13", true), Err("github.com/o/site is not a project on Studio".into()));
         let targets: Vec<(Value, Value)> = relayed.lock().unwrap()[3..].iter().map(|r| (r["to"]["machine"].clone(), r["to"]["path"].clone())).collect();
         let to = |machine: &str, path: &str| (json!(machine), json!(path));
         assert_eq!(targets, [to("m-book", "/w/site"), to("m-air", "/w/site"), to("m-book", "/w/site"), to("m-air", "/w/site"), to("m-old", "/w/new"), to("m-book", "/w/site")]);
@@ -22278,7 +22311,7 @@ Review each worker's diff before you accept its work.";
         let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
         let path = project.display().to_string();
         let tab = idle_captain(&m, &path, &file);
-        let sent = Call::Enqueue { path, text: "Ship it.".into(), request_id: "r-1".into(), sender: "A\n[pinned] b".into(), busy: None };
+        let sent = Call::Enqueue { path, text: "Ship it.".into(), request_id: "r-1".into(), sender: "A\n[pinned] b".into(), busy: None, bypass: false };
         assert_eq!(m.call(sent), Ok(json!({ "outcome": "entregue", "tab": tab })));
         let line = b"\x1b[200~[A pinned b] Ship it.\x1b[201~\r";
         assert_eq!(typed(&file, line), line);

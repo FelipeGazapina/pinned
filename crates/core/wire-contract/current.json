@@ -1012,6 +1012,10 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "bypass": {
+                    "description": "A Capitão it opens skips its permission prompts, as the orchestrator that sends it\ndoes; through `act` it follows the caller's own session. A Capitão already open keeps\nits own mode.",
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -17140,6 +17144,10 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "bypass": {
+                    "description": "A Capitão it opens skips its permission prompts, as the orchestrator that sends it\ndoes; through `act` it follows the caller's own session. A Capitão already open keeps\nits own mode.",
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -95063,6 +95071,10 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "bypass": {
+                    "description": "A Capitão it opens skips its permission prompts, as the orchestrator that sends it\ndoes; through `act` it follows the caller's own session. A Capitão already open keeps\nits own mode.",
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -101159,6 +101171,10 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "bypass": {
+                    "description": "A Capitão it opens skips its permission prompts, as the orchestrator that sends it\ndoes; through `act` it follows the caller's own session. A Capitão already open keeps\nits own mode.",
+                    "type": "boolean"
                   }
                 },
                 "required": [

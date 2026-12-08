@@ -395,6 +395,11 @@ pub enum Call {
         sender: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         busy: Option<BusyPolicy>,
+        /// A Capitão it opens skips its permission prompts, as the orchestrator that sends it
+        /// does; through `act` it follows the caller's own session. A Capitão already open keeps
+        /// its own mode.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bypass: bool,
     },
     /// `{ project, queue }`: what waits to be typed into the Capitão of the project at `path`, in
     /// the order it will be typed. Each item has its `position`, `request_id`, `sender`, `at` (Unix
@@ -2362,11 +2367,11 @@ mod tests {
     #[test]
     fn global_orchestrator_calls_keep_their_wire_shape() {
         round_trip(
-            Call::Enqueue { path: "/w/site".into(), text: "Ship the form.".into(), request_id: "r-1".into(), sender: "Orchestrator".into(), busy: Some(BusyPolicy::Refuse) },
-            json!({ "cmd": "enqueue", "path": "/w/site", "text": "Ship the form.", "request_id": "r-1", "sender": "Orchestrator", "busy": "refuse" }),
+            Call::Enqueue { path: "/w/site".into(), text: "Ship the form.".into(), request_id: "r-1".into(), sender: "Orchestrator".into(), busy: Some(BusyPolicy::Refuse), bypass: true },
+            json!({ "cmd": "enqueue", "path": "/w/site", "text": "Ship the form.", "request_id": "r-1", "sender": "Orchestrator", "busy": "refuse", "bypass": true }),
         );
         let bare: Call = serde_json::from_value(json!({ "cmd": "enqueue", "path": "/w/site", "text": "x", "request_id": "r-2" })).unwrap();
-        assert_eq!(bare, Call::Enqueue { path: "/w/site".into(), text: "x".into(), request_id: "r-2".into(), sender: String::new(), busy: None });
+        assert_eq!(bare, Call::Enqueue { path: "/w/site".into(), text: "x".into(), request_id: "r-2".into(), sender: String::new(), busy: None, bypass: false });
         round_trip(Call::OpenGlobalOrchestrator, json!({ "cmd": "open_global_orchestrator" }));
         round_trip(Call::GlobalOrchestratorSettings, json!({ "cmd": "global_orchestrator_settings" }));
         let partial: Call = serde_json::from_value(json!({ "cmd": "set_global_orchestrator_settings", "settings": { "name": "Almirante", "host": true } })).unwrap();
