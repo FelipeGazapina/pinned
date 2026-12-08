@@ -229,20 +229,68 @@ test("deleting the token again of an account added back where this page did not 
   assert.match(plain(list.innerHTML), /cursor is on This Mac again, so the hub keeps its box Claude token\./);
 });
 
-test("a token another machine still needs is kept with no way to delete it from here", async () => {
-  const kept = { box_claude_token_kept: "Mac mini still has the account cursor", machines: ["Mac mini"] };
-  const { context, calls, hubCalls, local, list } = await tokenKeptPage(kept);
-  assert.deepEqual(local.accounts.map((a) => a.id), ["claude"]);
-  assert.match(plain(list.innerHTML), /Sign in again Cursor is removed from this computer\. The hub keeps its box Claude token: Mac mini still has the account cursor\. Removed from this computer\./);
-  assert.doesNotMatch(list.innerHTML, /retry-remove-account-token|could not delete/);
-  context.ui({ retryingToken: true });
+test("a refused token deletion whose account is back drops the token's notice, so it never comes back stale", async () => {
+  const { context, local, list } = await tokenKeptPage({ box_claude_token_kept: "the store is unreadable" }, (call) => {
+    if (call.cmd === "remove_account") throw "cursor is on This Mac again, so the hub keeps its box Claude token.";
+    return call.cmd === "list_accounts" ? [claude, cursor] : null;
+  });
+  await context.actions["retry-remove-account-token"]();
   await context.actions["confirm-remove-account-token"]();
-  assert.equal(removals(hubCalls, calls), 1);
+  assert.equal(context.ui({}).tokenKept, null);
+  local.accounts = [claude];
+  context.ui({});
+  context.actions["cancel-remove-account"]();
+  assert.doesNotMatch(list.innerHTML, /token-kept|retry-remove-account-token/, "Cursor gone again by other means brings back no old notice");
+
+  const offline = await tokenKeptPage({ box_claude_token_kept: "the store is unreadable" }, (call) => {
+    if (call.cmd === "remove_account") throw "the store is unreadable";
+    return call.cmd === "list_accounts" ? [claude] : null;
+  });
+  await offline.context.actions["retry-remove-account-token"]();
+  await offline.context.actions["confirm-remove-account-token"]();
+  assert.equal(offline.context.ui({}).tokenKept.id, "cursor", "a refusal for another reason keeps the notice to try again");
+});
+
+test("a token another machine still needs is kept with no way to delete it from here", async () => {
+  const have = { box_claude_token_kept: "Mac mini still has the account cursor; the hub cannot tell whether iMac still has the account cursor: it did not answer", machines: ["Mac mini", "iMac"], have: ["Mac mini"], unanswered: ["iMac"] };
+  // A hub before `have` and `unanswered` names only `machines`, every one of which may have it.
+  const older = { box_claude_token_kept: "Mac mini still has the account cursor", machines: ["Mac mini"] };
+  for (const [kept, why] of [[have, have.box_claude_token_kept], [older, older.box_claude_token_kept]]) {
+    const { context, calls, hubCalls, local, list } = await tokenKeptPage(kept);
+    assert.deepEqual(local.accounts.map((a) => a.id), ["claude"]);
+    assert.equal(plain(list.innerHTML).split("Sign in again ")[1], `Cursor is removed from this computer. The hub keeps its box Claude token: ${why}. Removed from this computer. Add one back to use it there again. Add back Codex Add back Cursor Add back Antigravity`);
+    assert.doesNotMatch(list.innerHTML, /retry-remove-account-token|could not delete/);
+    context.ui({ retryingToken: true });
+    await context.actions["confirm-remove-account-token"]();
+    assert.equal(removals(hubCalls, calls), 1);
+  }
+});
+
+test("a token kept only for machines that did not answer names them and can be deleted again, which the hub checks again", async () => {
+  const unanswered = (names) => ({ box_claude_token_kept: "the hub cannot tell…", machines: names, have: [], unanswered: names });
+  const { context, calls, hubCalls, list } = await tokenKeptPage(unanswered(["Mac mini"]), () => unanswered(["Mac mini"]));
+  assert.match(
+    plain(list.innerHTML),
+    /Cursor is removed from this computer\. The hub keeps its box Claude token for now: Mac mini did not answer, so it cannot tell whether it still has Cursor\. Delete the token again once it is online\. Delete the token again/,
+  );
+  await context.actions["retry-remove-account-token"]();
+  assert.match(plain(list.innerHTML), /Delete the box Claude token kept for Cursor\? Boxes can no longer sign in as Cursor\. Delete token Cancel/);
+  await context.actions["confirm-remove-account-token"]();
+  const sent = [...hubCalls, ...calls].map(([, call]) => call).filter((call) => call.cmd === "remove_account");
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)), [{ cmd: "remove_account", account: "cursor" }, { cmd: "remove_account", account: "cursor", token_only: true }]);
+  assert.match(plain(list.innerHTML), /Mac mini did not answer.* Delete the token again Removed from this computer/, "still unanswered, the notice stays for another try");
+
+  const two = await tokenKeptPage(unanswered(["Mac mini", "iMac", "Studio"]));
+  assert.match(plain(two.list.innerHTML), /for now: Mac mini, iMac and Studio did not answer, so it cannot tell whether they still have Cursor\. Delete the token again once they are online\./);
+  await two.context.actions["retry-remove-account-token"]();
+  await two.context.actions["confirm-remove-account-token"]();
+  assert.equal(removals(two.hubCalls, two.calls), 2);
+  assert.equal(two.context.ui({}).tokenKept, null, "once they answer without it, the token goes");
 });
 
 test("on another machine the page names it, not this computer", () => {
   const { context } = page();
-  context.ui({ machine: "mini", tokenKept: { id: "work", name: "Work", why: "the store is unreadable", machines: null } });
+  context.ui({ machine: "mini", tokenKept: { id: "work", name: "Work", why: "the store is unreadable", have: [], unanswered: [] } });
   context.removing("cursor");
   const confirmation = plain(context.accountCardHtml(cursor));
   assert.match(confirmation, /Remove Cursor on Mac mini\? Boxes and your other computers keep their own accounts\./);

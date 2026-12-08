@@ -95,21 +95,36 @@ function removedBuiltinsHtml(accounts) {
     : "";
 }
 
+/** `machines` as a sentence lists them. */
+const listed = (machines) => (machines.length < 2 ? machines.join("") : `${machines.slice(0, -1).join(", ")} and ${machines.at(-1)}`);
+
+/** The box Claude token notice for the account `id`, named `name`, from what the hub answered its
+ * removal. A hub before `have` and `unanswered` counts every machine it names as having it. */
+function tokenKeptOf(id, name, answer) {
+  const have = answer.have ?? answer.machines ?? [];
+  return { id, name, why: answer.box_claude_token_kept, have, unanswered: answer.have ? (answer.unanswered ?? []) : [] };
+}
+
 /** The account the hub removed while its box Claude token stayed: kept for the machines that have
- * or may have the account, else with a way to delete the token again, which asks first. Gone
- * once the machine lists the account again. */
+ * the account, else with a way to delete the token again, which asks first and which the hub
+ * checks again, as when it was kept only for machines that did not answer. Gone once the machine
+ * lists the account again. */
 function tokenKeptHtml(accounts) {
   const kept = accountsUi.tokenKept;
   if (!kept || accounts.some((a) => a.id === kept.id)) return "";
   const where = esc(accountsWhere());
-  if (kept.machines) return `<div class="card token-kept" data-account="${esc(kept.id)}"><p>${esc(kept.name)} is removed from ${where}. The hub keeps its box Claude token: ${esc(kept.why)}.</p></div>`;
+  if (kept.have.length) return `<div class="card token-kept" data-account="${esc(kept.id)}"><p>${esc(kept.name)} is removed from ${where}. The hub keeps its box Claude token: ${esc(kept.why)}.</p></div>`;
+  const one = kept.unanswered.length === 1;
+  const why = kept.unanswered.length
+    ? `${esc(kept.name)} is removed from ${where}. The hub keeps its box Claude token for now: ${esc(listed(kept.unanswered))} did not answer, so it cannot tell whether ${one ? "it still has" : "they still have"} ${esc(kept.name)}. Delete the token again once ${one ? "it is" : "they are"} online.`
+    : `${esc(kept.name)} is removed from ${where}, but the hub could not delete its box Claude token: ${esc(kept.why)}`;
   const { sending, retryingToken } = accountsUi;
   const ask = retryingToken
     ? `<div class="confirm">Delete the box Claude token kept for ${esc(kept.name)}? Boxes can no longer sign in as ${esc(kept.name)}.
          <span class="actions start"><button class="secondary danger" data-action="confirm-remove-account-token"${sending ? " disabled" : ""}>${sending ? "Deleting…" : "Delete token"}</button>
          <button class="secondary" data-action="cancel-remove-account-token"${sending ? " disabled" : ""}>Cancel</button></span></div>`
     : `<div class="actions start"><button class="secondary danger" data-action="retry-remove-account-token">Delete the token again</button></div>`;
-  return `<div class="card token-kept" data-account="${esc(kept.id)}"><p>${esc(kept.name)} is removed from ${where}, but the hub could not delete its box Claude token: ${esc(kept.why)}</p>${ask}</div>`;
+  return `<div class="card token-kept" data-account="${esc(kept.id)}"><p>${why}</p>${ask}</div>`;
 }
 
 /** The accounts of `machine` with `added`, which takes back a box Claude token notice for it. */
@@ -264,7 +279,7 @@ Object.assign(actions, {
   },
   "confirm-remove-account-token"() {
     const kept = accountsUi.tokenKept;
-    if (!accountsUi.retryingToken || !kept || kept.machines) return;
+    if (!accountsUi.retryingToken || !kept || kept.have.length) return;
     if ((machines.get(accountsUi.machine).accounts ?? []).some((a) => a.id === kept.id)) {
       accountsUi = { ...accountsUi, tokenKept: null, retryingToken: false };
       return drawAccountList();
@@ -276,7 +291,8 @@ Object.assign(actions, {
 /** Removes the account `id`, once however often it is asked, or with `tokenOnly` deletes only the
  * box Claude token the hub kept for it, which never removes the account. A removal whose token the
  * hub kept still takes the account off the list, and keeps the token's account to try again. A
- * refused token deletion lists the machine's accounts again, since `id` may be back there. */
+ * refused token deletion lists the machine's accounts again, since `id` may be back there, and
+ * then drops the token's notice with it. */
 async function removeAccount(id, tokenOnly = false) {
   const { machine, sending } = accountsUi;
   if (sending) return;
@@ -288,11 +304,14 @@ async function removeAccount(id, tokenOnly = false) {
   try {
     const answer = await removeAccountOn(machine, tokenOnly ? { cmd: "remove_account", account: id, token_only: true } : { cmd: "remove_account", account: id });
     if (!tokenOnly) setAccounts(machine, (machines.get(machine).accounts ?? []).filter((a) => a.id !== id));
-    if (answer?.box_claude_token_kept) tokenKept = { id, name, why: answer.box_claude_token_kept, machines: answer.machines ?? null };
+    if (answer?.box_claude_token_kept) tokenKept = tokenKeptOf(id, name, answer);
     else if (tokenKept?.id === id) tokenKept = null;
   } catch (e) {
     error = String(e);
-    if (tokenOnly) await accountsOf(machine, true).catch(() => {});
+    if (tokenOnly) {
+      await accountsOf(machine, true).catch(() => {});
+      if ((machines.get(machine).accounts ?? []).some((a) => a.id === id)) tokenKept = null;
+    }
   }
   if (accountsUi.machine !== machine) return;
   accountsUi = { ...accountsUi, removing: null, sending: false, error, tokenKept, retryingToken: false };

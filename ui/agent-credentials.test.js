@@ -240,7 +240,7 @@ test("Approve on set_account_key opens that machine's Accounts page with the rep
 test("Approve on an account action opens the Accounts page as fresh, whatever the page was left doing", async () => {
   const imac = ["imac-id", { view: { online: true, name: "iMac" }, accounts: [goWork] }];
   const { context, state } = app({ machines: [imac], answer: async () => ({}) });
-  vm.runInContext(`accountsUi = { machine: "local", removing: "go-work", sending: true, replacing: null, error: "refused", tokenKept: { id: "spare", name: "Spare", why: "the store is unreadable", machines: null }, retryingToken: true }`, context);
+  vm.runInContext(`accountsUi = { machine: "local", removing: "go-work", sending: true, replacing: null, error: "refused", tokenKept: { id: "spare", name: "Spare", why: "the store is unreadable", have: [], unanswered: [] }, retryingToken: true }`, context);
   context.onAgentConfirmations([{ ...asked, action: "set_account_key", args: { account: "go-work" }, target: "imac-id" }]);
   await click(context, "approve", "c-5");
   assert.deepEqual(here(state("accountsUi")), { machine: "imac-id", removing: null, sending: false, replacing: "go-work", error: "", tokenKept: null, retryingToken: false });
