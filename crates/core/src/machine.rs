@@ -969,7 +969,7 @@ struct Tab {
 }
 
 /// A Captain or the Global Orchestrator: the sessions that open with bypass, and the only ones that
-/// may open another session with it or come back with it after a restart.
+/// come back with it after a restart. They, and a session the user opened, may open another with it.
 fn bypass_by_right(env: &[(String, String)]) -> bool {
     global::is_global(env) || matches!(role_of(env), Some((Role::Orchestrator, _)))
 }
