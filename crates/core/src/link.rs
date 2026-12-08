@@ -1373,6 +1373,13 @@ mod tests {
     }
 
     #[test]
+    fn an_act_for_from_a_hub_older_than_full_and_global_speaks_for_neither() {
+        let frame = r#"{"type":"call","id":4,"call":{"cmd":"act_for","caller":"","call":{"cmd":"open_tab","path":"/w/site","bypass":true}}}"#;
+        let Ok(ToMachine::Call { id: 4, call }) = serde_json::from_str::<ToMachine>(frame) else { panic!("{frame}") };
+        assert_eq!(from_an_older_hub(call), Call::ActFor { caller: String::new(), call: serde_json::json!({ "cmd": "open_tab", "path": "/w/site", "bypass": true }), full: false, global: false });
+    }
+
+    #[test]
     fn a_hub_older_than_the_workflows_check_still_removes_an_account_as_before() {
         let dir = std::env::temp_dir().join(format!("pinned-link-{}-older-hub-removes", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
