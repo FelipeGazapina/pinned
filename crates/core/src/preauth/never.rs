@@ -1220,21 +1220,93 @@ fn program(word: &Word) -> &str {
     word.text.strip_prefix('=').unwrap_or(&word.text).rsplit('/').next().unwrap_or("")
 }
 
-/// The script of `sh -c`: the first word after the `-c` that is no option, as the shell reads them.
-fn shell_script(args: &[Word]) -> Option<&Word> {
-    let at = args.iter().position(|w| w.text.starts_with('-') && !w.text.starts_with("--") && w.text.contains('c'))?;
-    let mut rest = args[at + 1..].iter();
+/// The code a shell's words give it to run.
+enum Script {
+    /// None: it runs a file, or what it reads.
+    File,
+    Code(Vec<Word>),
+    /// A `-c` whose script nobody can point at.
+    Unclear,
+}
+
+/// What `sh -c` runs. Its options end at the first other word, which is the script once a group
+/// held a `c`, and each `o` or `O` of a group takes a word of its own. A script stuck to its `-c`
+/// counts too.
+fn shell_script(prog: &str, args: &[Word]) -> Script {
+    if prog == "fish" {
+        return fish_script(args);
+    }
+    let mut c = false;
+    let mut rest = args.iter();
     while let Some(w) = rest.next() {
-        match w.text.as_str() {
-            "-" | "--" => return rest.next(),
-            "-o" | "+o" | "-O" | "+O" => {
+        let t = w.text.as_str();
+        match t {
+            "-" | "--" => break,
+            "--rcfile" | "--init-file" => {
                 rest.next();
             }
-            t if t.starts_with(['-', '+']) => {}
-            _ => return Some(w),
+            _ if t.starts_with("--") => {}
+            _ if t.len() > 1 && t.starts_with(['-', '+']) => {
+                if !t[1..].chars().all(|f| f.is_ascii_alphabetic()) {
+                    return if t.starts_with("-c") { Script::Code(vec![w.after(2)]) } else { Script::Unclear };
+                }
+                c |= t.starts_with('-') && t.contains('c');
+                for _ in t.matches(['o', 'O']) {
+                    rest.next();
+                }
+            }
+            _ => return if c { Script::Code(vec![w.clone()]) } else { Script::File },
         }
     }
-    None
+    match (c, rest.next()) {
+        (false, _) => Script::File,
+        (true, Some(w)) => Script::Code(vec![w.clone()]),
+        (true, None) => Script::Unclear,
+    }
+}
+
+/// What `fish` runs from its words: the word after each `-c` or `-C`, whatever it starts with.
+/// An option it may read another way leaves the script unclear.
+fn fish_script(args: &[Word]) -> Script {
+    let mut code = vec![];
+    let mut rest = args.iter();
+    while let Some(w) = rest.next() {
+        let t = w.text.as_str();
+        if let Some(long) = t.strip_prefix("--") {
+            let (name, stuck) = long.split_once('=').map_or((long, None), |(name, _)| (name, Some(w.after(t.find('=').unwrap_or(0) + 1))));
+            match name {
+                "" => break,
+                "command" | "init-command" => code.extend(stuck.or_else(|| rest.next().cloned())),
+                "profile" | "profile-startup" | "debug" | "features" | "debug-output" | "debug-stack-frames" => {
+                    if stuck.is_none() {
+                        rest.next();
+                    }
+                }
+                "help" | "login" | "interactive" | "private" | "no-config" | "no-execute" | "print-rusage-self" | "print-debug-categories" | "version" => {}
+                _ => return Script::Unclear,
+            }
+            continue;
+        }
+        if !(t.len() > 1 && t.starts_with('-')) {
+            break;
+        }
+        for (k, f) in t.char_indices().skip(1) {
+            let mut value = || if k + 1 < t.len() { Some(w.after(k + 1)) } else { rest.next().cloned() };
+            match f {
+                'c' | 'C' => {
+                    code.extend(value());
+                    break;
+                }
+                'p' | 'd' | 'f' | 'D' | 'o' => {
+                    value();
+                    break;
+                }
+                'h' | 'P' | 'i' | 'l' | 'N' | 'n' | 'v' => {}
+                _ => return Script::Unclear,
+            }
+        }
+    }
+    if code.is_empty() { Script::File } else { Script::Code(code) }
 }
 
 struct Cmd {
@@ -1845,12 +1917,18 @@ impl<'c, 'a> Scan<'c, 'a> {
             }
             _ => {}
         }
-        match shell_script(&c.args).filter(|_| SHELLS.contains(&prog)) {
-            Some(script) => {
-                self.opaque |= script.var_at.is_some();
-                self.line(&script.text, cwd.clone(), nest + 1);
+        match if SHELLS.contains(&prog) { shell_script(prog, &c.args) } else { Script::File } {
+            Script::Code(scripts) => {
+                for script in scripts {
+                    self.opaque |= script.var_at.is_some();
+                    self.line(&script.text, cwd.clone(), nest + 1);
+                }
             }
-            None => self.opaque |= RUNNERS.contains(&prog) && prog != "eval",
+            Script::File => self.opaque |= RUNNERS.contains(&prog) && prog != "eval",
+            Script::Unclear => {
+                self.opaque = true;
+                self.hit(NeverItem::DeleteOutside, format!("{prog} -c: which word is the script is unclear"));
+            }
         }
         if prog == "eval" {
             let script = c.args.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");

@@ -814,6 +814,30 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn the_script_of_a_shell_is_the_word_its_options_leave() {
+        let f = fx(false);
+        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
+        for (command, want) in [
+            ("fish -c '-x; rm -rf ~/Documents'", Route::Owner),
+            ("fish -C 'rm -rf ~/Documents'", Route::Owner),
+            ("bash -co errexit 'rm -rf ~/Documents'", Route::Owner),
+            ("bash -c -eo pipefail 'rm -rf ~/Documents'", Route::Owner),
+            ("sh -c'rm -rf ~/Documents'", Route::Owner),
+            // A `-c` with no word left to be its script, or an option no one can read.
+            ("bash -c -o", Route::Owner),
+            ("bash -x1 -c 'cargo test'", Route::Owner),
+            ("fish --comm 'cargo test'", Route::Owner),
+            ("bash -co errexit 'rm -rf /tmp/x'", Route::Up(Decider::Captain)),
+            ("bash -euo pipefail -c 'rm -rf /tmp/x'", Route::Up(Decider::Captain)),
+            ("fish -ic 'rm -rf /tmp/x'", Route::Up(Decider::Captain)),
+            ("bash -lc 'cargo test'", Route::Free),
+        ] {
+            assert_eq!(route(&f, &real_tmp, command), want, "{command}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn return_does_not_stop_a_top_level_shell() {
         let f = fx(false);
         let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
