@@ -17,7 +17,7 @@ const openTabs = ["m-mini/tab-7"];
 
 /** The page in a vm: `answer(cmd, args)` plays the backend, and each control is found in the HTML
  * the page last drew, so a click only reaches what a user could see. */
-function page({ answer = () => tastesWith(), projects = {}, machineViews = null, skills = {}, chat = async () => "tab-1", stats = () => noStats(7) } = {}) {
+function page({ answer = () => tastesWith(), projects = {}, machineViews = null, skills = {}, chat = async () => "tab-1", stats = () => noStats(7), tabs = [] } = {}) {
   const listeners = {};
   const threads = [];
   const drawn = [];
@@ -38,6 +38,7 @@ function page({ answer = () => tastesWith(), projects = {}, machineViews = null,
       return answer(cmd, args);
     },
     tabByKey: (key) => (openTabs.includes(key) ? { key } : null),
+    tabs,
     keyOf: (machine, tab) => `${machine}/${tab}`,
     tell: () => {},
     onlineMachines: () => Object.keys(projects),
@@ -110,7 +111,7 @@ function page({ answer = () => tastesWith(), projects = {}, machineViews = null,
 const balancedBrief = () => fixture.briefs[1].brief.split("\n");
 const lines = (html) => [...html.matchAll(/<div class="taste-line( flash)?">([^<]*)<\/div>/g)].map(([, flash, text]) => `${flash ? "* " : ""}${unesc(text)}`);
 
-test("the page opens on the Captains with their brief, cost and speed, and a tab per project", async () => {
+test("the page opens on the base rule with its brief, cost and speed, and a tab per project", async () => {
   const p = page({
     projects: {
       mm: [{ path: "/p/site", name: "site", repo: SITE }, { path: "/p/scratch", name: "scratch" }],
@@ -120,13 +121,14 @@ test("the page opens on the Captains with their brief, cost and speed, and a tab
   await p.show();
   const html = p.html();
   assert.deepEqual([...html.matchAll(/data-act="scope"[^>]*aria-pressed="(\w+)">([^<]+)</g)].map(([, on, label]) => `${label}${on === "true" ? " (on)" : ""}`), [
-    "Orchestrator",
-    "Captains (all) (on)",
+    "Base rule (on)",
     "Captain api",
     "Captain site",
   ]);
   assert.match(html, /<button type="button" class="taste-card active" data-act="profile" data-profile="balanced" aria-pressed="true"><b>Balanced<\/b>/);
-  assert.match(html, /<h2>What the Captain receives<\/h2>/);
+  assert.match(html, /<span class="taste-quiet">The Atlas, every Captain and every project use it\.<\/span>/);
+  assert.match(html, /<h2>What the Atlas and every Captain receive<\/h2>/);
+  assert.doesNotMatch(html, /data-kind="orchestrator"/, "the orchestrator has no tab of its own");
   assert.deepEqual(lines(html), balancedBrief());
   assert.match(html, /title="A rough estimate from each model's cost tier">\$0\.70–1\.46</);
   assert.match(html, /aria-label="Speed 2 of 3"/);
@@ -162,7 +164,8 @@ test("a project tab marks only the fields changed there, and Reset inherits agai
   await p.show();
   await p.click(/data-act="scope" data-kind="project"/);
   let html = p.html();
-  assert.match(html, /<span class="taste-quiet">Inherits from Captains \(all\)\.<\/span>/);
+  assert.match(html, /<span class="taste-quiet">Inherits from the base rule\.<\/span>/);
+  assert.match(html, /<h2>What the Captain receives<\/h2>/);
   assert.match(html, /<span>Workers at once<\/span><span class="taste-tag changed">changed here<\/span><button type="button" class="taste-reset" data-act="reset" data-field="parallel"/);
   assert.equal(html.match(/changed here/g).length, 1, "only the project's own field is tagged");
   assert.doesNotMatch(html, /inherited/);
@@ -177,12 +180,11 @@ test("a project tab marks only the fields changed there, and Reset inherits agai
   assert.match(html, /Unsaved changes/);
 });
 
-test("the orchestrator's own name heads the page and its preview", async () => {
+test("the orchestrator's own name heads the page and the base rule's preview", async () => {
   const p = page();
   await p.show();
-  assert.match(p.html(), /<p class="taste-sub">How the Atlas and the Captains split work, pick models and ask for your input.<\/p>/);
-  await p.click(/data-act="scope" data-kind="orchestrator"/);
-  assert.match(p.html(), /<h2>What the Atlas receives<\/h2>/);
+  assert.match(p.html(), /<p class="taste-sub">One base rule for how the Atlas, every Captain and every project split work, pick models and ask for your input. A project changes only what it sets.<\/p>/);
+  assert.match(p.html(), /<h2>What the Atlas and every Captain receive<\/h2>/);
 });
 
 test("Chat to adjust opens a thread on the tab's scope, in the project's folder when it has one", async () => {
@@ -249,7 +251,7 @@ test("Save sends the changes in order, takes the last answer and shows the toast
   const answers = {
     get_tastes: tastesWith({ projects: { [SITE]: { parallel: 6 } } }),
     set_taste: tastesWith({ captains: { ...balanced, second_opinion: true }, projects: { [SITE]: { parallel: 6 } } }),
-    reset_taste_field: tastesWith({ orchestrator: { ...balanced, parallel: 1 }, captains: { ...balanced, second_opinion: true } }),
+    reset_taste_field: tastesWith({ captains: { ...balanced, second_opinion: true, parallel: 1 } }),
   };
   const p = page({ answer: (cmd) => answers[cmd], projects: { mm: [{ path: "/p/site", name: "site", repo: SITE }] } });
   await p.show();
@@ -267,7 +269,7 @@ test("Save sends the changes in order, takes the last answer and shows the toast
   assert.match(html, /aria-checked="true" aria-label="Second opinion on risky changes"/);
   assert.equal(lines(html).at(-1), "Have another model review a risky change before it goes ahead.");
   assert.equal(p.timers.length, 1, "the toast goes away by itself");
-  await p.click(/data-act="scope" data-kind="orchestrator"/);
+  await p.click(/data-act="scope" data-kind="captains"/);
   assert.equal(lines(p.html())[0], "Run one worker at a time.", "the backend's answer is the new draft");
 });
 
@@ -276,37 +278,35 @@ test("a failed save keeps the draft, says why, and the next save sends only what
   const p = page({
     answer: (cmd, args) => {
       if (cmd === "get_tastes") return tastesWith();
-      if (args.scope.kind === "captains" && refuse) throw new Error("the model ladder needs at least one model");
-      return tastesWith({ orchestrator: economical });
+      if (args.scope.kind === "project" && refuse) throw new Error("the model ladder needs at least one model");
+      return tastesWith({ captains: economical });
     },
+    projects: { mm: [{ path: "/p/site", name: "site", repo: SITE }] },
   });
   await p.show();
-  await p.click(/data-act="scope" data-kind="orchestrator"/);
   await p.click(/data-profile="economical"/);
-  await p.click(/data-act="scope" data-kind="captains"/);
+  await p.click(/data-act="scope" data-kind="project"/);
   await p.click(/aria-label="Less workers at once"/);
   await p.click(/data-act="save"/);
   let html = p.html();
   assert.match(html, /<span class="taste-unsaved">Unsaved changes<\/span><span class="taste-error" role="alert">the model ladder needs at least one model<\/span>/);
-  assert.equal(lines(html)[0], "Run up to 4 workers at once.", "the draft stands");
+  assert.equal(lines(html)[0], "Run one worker at a time.", "the draft stands");
   refuse = false;
   await p.click(/data-act="save"/);
-  assert.deepEqual(p.calls.slice(1).map(([cmd, args]) => `${cmd} ${args.scope.kind}`), ["set_taste orchestrator", "set_taste captains", "set_taste captains"]);
+  assert.deepEqual(p.calls.slice(1).map(([cmd, args]) => `${cmd} ${args.scope.kind}`), ["set_taste captains", "set_taste project", "set_taste project"]);
 });
 
 test("a reload keeps unsaved edits over what another device saved meanwhile, and a save sends only the edits", async () => {
   let stored = tastesWith({ projects: { [SITE]: { parallel: 6 } } });
   const p = page({ answer: (cmd, args) => (cmd === "get_tastes" ? stored : stored), projects: { mm: [{ path: "/p/site", name: "site", repo: SITE }] } });
   await p.show();
-  await p.click(/data-act="scope" data-kind="orchestrator"/);
   await p.click(/data-act="set" data-field="autonomy" data-value="ask_first"/);
   stored = tastesWith({ captains: { ...balanced, parallel: 7 }, projects: { [SITE]: { parallel: 6, context: ["Releases go out on Fridays."] } } });
   await p.show();
-  await p.click(/data-act="scope" data-kind="captains"/);
-  assert.equal(lines(p.html())[0], "Run up to 7 workers at once.", "the other device's Captains change shows");
-  assert.match(p.html(), /Unsaved changes/, "the orchestrator's edit is still unsaved");
+  assert.equal(lines(p.html())[0], "Run up to 7 workers at once.", "the other device's change of the base rule shows");
+  assert.match(p.html(), /Unsaved changes/, "the autonomy edit is still unsaved");
   await p.click(/data-act="save"/);
-  assert.deepEqual(p.calls.filter(([cmd]) => cmd !== "get_tastes"), [["set_taste", { scope: { kind: "orchestrator" }, patch: { autonomy: "ask_first" } }]]);
+  assert.deepEqual(p.calls.filter(([cmd]) => cmd !== "get_tastes"), [["set_taste", { scope: { kind: "captains" }, patch: { autonomy: "ask_first" } }]]);
 });
 
 test("the ladder adds from the catalog, moves and removes rungs, and keeps the last one", async () => {
@@ -358,7 +358,7 @@ test("showing the page again keeps a dirty draft over a fresh read, and a failed
 const limits = { tier: "high", default_effort: null, max_effort: "max", budget_cents: 0, time_limit_min: 480, box_budget_cents: 0 };
 const limited = (over = {}) => tastesWith({ orchestrator: { ...balanced, ...limits }, captains: { ...balanced, ...limits }, ...over });
 
-test("the Captains' delegation limits show their values, and editing them saves only what changed", async () => {
+test("the base rule's delegation limits show their values, and editing them saves only what changed", async () => {
   const p = page({ answer: (cmd, args) => (cmd === "get_tastes" ? limited() : limited({ captains: { ...balanced, ...limits, ...args.patch } })) });
   await p.show();
   let html = p.html();
@@ -392,7 +392,7 @@ test("lowering the most effort below the default brings the default down", async
   assert.match(html, /<select data-effort="max_effort">(?:(?!<\/select>).)*<option value="high" selected>/s);
 });
 
-test("a project tab marks a limit changed here, and the orchestrator tab keeps only workers at once", async () => {
+test("a project tab marks a limit changed here, and the base rule tab draws every limit and workers at once once", async () => {
   const p = page({ answer: () => limited({ projects: { [SITE]: { box_budget_cents: 300 } } }) });
   await p.show();
   await p.click(/data-act="scope" data-kind="project"/);
@@ -400,11 +400,11 @@ test("a project tab marks a limit changed here, and the orchestrator tab keeps o
   assert.match(html, /<span>Box budget<\/span><span class="taste-tag changed">changed here<\/span><button type="button" class="taste-reset" data-act="reset" data-field="box_budget_cents"/);
   assert.match(html, /<output aria-live="polite">US\$ 3.00<\/output>/);
   assert.match(html, /<div class="taste-label"><span>Model tier<\/span><\/div>/, "an inherited limit carries no tag");
-  await p.click(/data-act="scope" data-kind="orchestrator"/);
+  await p.click(/data-act="scope" data-kind="captains"/);
   html = p.html();
-  assert.match(html, /The orchestrator starts no workers itself\. Each Captain follows the limits under Captains \(all\) or its project\./);
-  assert.doesNotMatch(html, /data-field="tier"/);
-  assert.match(html, /aria-label="More workers at once"/, "the orchestrator's brief still names its workers at once");
+  assert.doesNotMatch(html, /starts no workers itself/);
+  assert.match(html, /data-field="tier"/);
+  assert.equal(html.match(/aria-label="More workers at once"/g).length, 1, "workers at once shows once, under the limits");
 });
 
 test("a hub too old for delegation limits says so instead of drawing empty fields", async () => {
@@ -533,7 +533,7 @@ test("a machine can't be added to Prefer and Avoid at once", async () => {
   assert.deepEqual(listOf(p.html(), "Prefer"), ["mac-mini", "lypes-vps"]);
 });
 
-test("saving the policy sends it with the Captains, and the hub's answer becomes the saved policy", async () => {
+test("saving the policy sends it with the base rule, and the hub's answer becomes the saved policy", async () => {
   const saved = { prefer: ["m-mini"], avoid: ["m-book"], heavy: "all_workers" };
   const p = page({ answer: (cmd) => (cmd === "set_taste" ? tastesWith({ placement: saved }) : tastesWith({ placement: none })), machineViews: MACHINES });
   await p.show();
@@ -548,14 +548,13 @@ test("saving the policy sends it with the Captains, and the hub's answer becomes
   assert.match(p.html(), /data-act="pheavy" data-value="all_workers" aria-pressed="true"/);
 });
 
-test("the orchestrator tab shows the same policy, and a project tab points to the account's", async () => {
+test("the base rule tab shows the policy, and a project tab points to the account's", async () => {
   const p = page({ ...withPlacement({ prefer: ["m-mini"], avoid: [], heavy: "worktree" }), projects: { "m-mini": [{ path: "/p/site", name: "site", repo: SITE }] } });
   await p.show();
-  await p.click(/data-kind="orchestrator"/);
   assert.deepEqual(listOf(p.html(), "Prefer"), ["mac-mini"]);
   await p.click(/data-kind="project" data-repo="github.com\/acme\/site"/);
   assert.doesNotMatch(p.html(), /data-act="pmove"|data-place-add/);
-  assert.match(p.html(), /This is set for the whole account, under <button type="button" class="taste-link" data-act="scope" data-kind="captains">Captains \(all\)<\/button>/);
+  assert.match(p.html(), /This is set for the whole account, in the <button type="button" class="taste-link" data-act="scope" data-kind="captains">base rule<\/button>/);
 });
 
 test("a hub that predates placement says so instead of drawing empty lists", async () => {
@@ -600,7 +599,7 @@ test("a project shows its own box size, or what it inherits", async () => {
   await p.click(/data-act="reset" data-field="box_size"/);
   html = p.html();
   assert.equal(boxSize(html), "Medium (account default)");
-  assert.match(html, /Inherits Medium from Captains \(all\)\./);
+  assert.match(html, /Inherits Medium from the base rule\./);
   assert.match(html, /<span>Default box size<\/span><\/div>/, "an inherited size carries no tag");
   await p.click(/data-act="save"/);
   assert.deepEqual(p.calls.at(-1), ["reset_taste_field", { scope: { kind: "project", repo: SITE }, field: "box_size" }]);
@@ -641,11 +640,7 @@ test("changing the box size saves it on the scope it was changed on", async () =
   assert.deepEqual(p.calls.at(-1), ["reset_taste_field", { scope: { kind: "captains" }, field: "box_size" }]);
 });
 
-test("the orchestrator tab and a hub without box sizes show no box size control", async () => {
-  const p = page({ answer: () => sized() });
-  await p.show();
-  await p.click(/data-act="scope" data-kind="orchestrator"/);
-  assert.doesNotMatch(p.html(), /box_size|Default box size/);
+test("a hub without box sizes shows no box size control", async () => {
   const old = page({ answer: () => limited() });
   await old.show();
   assert.doesNotMatch(old.html(), /Default box size/);
@@ -673,7 +668,7 @@ test("a Boxes at once stored past the cap shows the cap", async () => {
   assert.doesNotMatch(p.html(), /taste-foot/, "showing the cap is no change to save");
 });
 
-test("the user's Boxes at once saves with the Captains, 0 included", async () => {
+test("the user's Boxes at once saves with the base rule, 0 included", async () => {
   const p = page({ answer: (cmd, args) => (cmd === "set_taste" ? boxes(args.patch.boxes_at_once) : boxes(8)) });
   await p.show();
   p.pick("data-boxes-at-once", "0");
@@ -704,7 +699,7 @@ test("Keep memory free sits after Boxes at once, from 0 to 50 percent", async ()
   assert.ok(at("<span>Boxes at once</span>") < at("<span>Keep memory free</span>") && at("<span>Keep memory free</span>") < at("<span>Model tier</span>"), "right after Boxes at once");
 });
 
-test("the user's Keep memory free saves with the Captains, 0 included, and holds to 50", async () => {
+test("the user's Keep memory free saves with the base rule, 0 included, and holds to 50", async () => {
   const p = page({ answer: (cmd, args) => (cmd === "set_taste" ? memory(args.patch.keep_free_memory) : memory(15)) });
   await p.show();
   p.pick("data-keep-free-memory", "0");
@@ -734,7 +729,7 @@ const escalation = { escalate_breaking_change: true, escalate_process_failure: t
 const escalating = (over = {}) => tastesWith({ orchestrator: { ...balanced, ...escalation }, captains: { ...balanced, ...escalation }, ...over });
 const escalateSection = (html) => html.match(/<section class="taste-section taste-escalate">.*?<\/section>/s)?.[0];
 
-test("Escalate to me shows the defaults on the Captains, right after Pace", async () => {
+test("Escalate to me shows the defaults on the base rule, right after Pace", async () => {
   const p = page({ answer: () => escalating() });
   await p.show();
   const html = p.html();
@@ -748,10 +743,8 @@ test("Escalate to me shows the defaults on the Captains, right after Pace", asyn
   assert.match(section, /<span>Always send to me<\/span>/);
   assert.doesNotMatch(section, /changed here/);
   assert.deepEqual(lines(html), balancedBrief(), "the brief is unchanged");
-  for (const kind of ["orchestrator", "captains"]) {
-    await p.click(new RegExp(`data-act="scope" data-kind="${kind}"`));
-    assert.ok(escalateSection(p.html()), `the ${kind} tab draws it`);
-  }
+  await p.click(/data-act="scope" data-kind="captains"/);
+  assert.ok(escalateSection(p.html()), "the base rule tab draws it");
 });
 
 test("each escalation switch flips and saves only what changed", async () => {
@@ -810,14 +803,14 @@ test("a project tab marks an escalation setting changed here, and Reset inherits
   await p.show();
   await p.click(/data-act="scope" data-kind="project"/);
   let section = escalateSection(p.html());
-  assert.match(section, /value="90"><\/label><span class="taste-tag changed">changed here<\/span><button type="button" class="taste-reset" data-act="reset" data-field="escalate_over_lines" aria-label="Inherit too big to merge unseen from Captains \(all\)"/);
+  assert.match(section, /value="90"><\/label><span class="taste-tag changed">changed here<\/span><button type="button" class="taste-reset" data-act="reset" data-field="escalate_over_lines" aria-label="Inherit too big to merge unseen from the base rule"/);
   assert.match(section, /<span>Always send to me<\/span><span class="taste-tag changed">changed here<\/span><button type="button" class="taste-reset" data-act="reset" data-field="escalate_areas"/);
   assert.equal(section.match(/changed here/g).length, 2, "only the project's own fields are tagged");
   await p.click(/data-field="escalate_breaking_change"/);
   assert.match(escalateSection(p.html()), /data-field="escalate_breaking_change"><span><\/span><\/button>\s*<span class="taste-switch-text"><b>Breaks an older version<\/b><span>[^<]*<\/span><\/span><span class="taste-tags"><span class="taste-tag changed">changed here/);
   await p.click(/data-act="reset" data-field="escalate_over_lines"/);
   section = escalateSection(p.html());
-  assert.match(section, /data-escalate-lines[^>]*value="500"><\/label><span class="taste-quiet">/, "the project inherits the Captains' limit");
+  assert.match(section, /data-escalate-lines[^>]*value="500"><\/label><span class="taste-quiet">/, "the project inherits the base rule's limit");
   p.calls.length = 0;
   await p.click(/data-act="save"/);
   assert.deepEqual(p.calls, [
@@ -850,7 +843,7 @@ const profileHub = (worker_profiles, refuse = () => null) => {
   };
 };
 
-test("the Captains tab lists the account's profiles, and a project tab only that project's", async () => {
+test("the base rule tab lists the account's profiles, and a project tab only that project's", async () => {
   const p = page({ answer: profileHub({ account: [scout], projects: { [SITE]: [fixer] }, proposed: [{ ...fixer, name: "tester", by: "orchestrator" }] }), projects: { mm: [{ path: "/p/site", name: "site", repo: SITE }] } });
   await p.show();
   let section = profilesSection(p.html());
@@ -858,12 +851,10 @@ test("the Captains tab lists the account's profiles, and a project tab only that
   assert.match(section, /data-act="wpedit" data-wp="0" aria-label="Edit scout"/);
   assert.match(section, /data-act="wpremove" data-wp="0" aria-label="Remove scout"/);
   assert.doesNotMatch(section, /fixer|tester|apply here too/, "neither a project's profile nor a proposal");
-  await p.click(/data-act="scope" data-kind="orchestrator"/);
-  assert.match(profilesSection(p.html()), /aria-label="Edit scout"/, "the orchestrator tab edits the account's list too");
   await p.click(/data-act="scope" data-kind="project"/);
   section = profilesSection(p.html());
   assert.match(section, /<b>fixer<\/b><span class="taste-chip">Can edit<\/span><\/span>\s*<span class="taste-skill-about">Model: GLM-5.3 · Effort: high<\/span><\/span>/);
-  assert.match(section, /<p class="taste-quiet">The account's profiles, under Captains \(all\), apply here too. A profile here wins over the account's profile of the same name.<\/p>/);
+  assert.match(section, /<p class="taste-quiet">The account's profiles, in the base rule, apply here too. A profile here wins over the account's profile of the same name.<\/p>/);
   assert.doesNotMatch(section, /scout/);
 });
 
@@ -1028,7 +1019,7 @@ const managing = (over = {}) => tastesWith({ orchestrator: { ...balanced, manage
 const paceSection = (html) => html.match(/<section class="taste-section"><h2>Pace<\/h2>.*?<\/section>/s)?.[0];
 const MANAGE_ONLY_HINT = "The Captain starts without Claude Code's Edit, Write and NotebookEdit tools and hands every change to a worker. On by default. Applies from its next start. Bash stays, for reading and checking.";
 
-test("Manage only is a switch in the Captains' Pace that flips and saves only itself", async () => {
+test("Manage only is a switch in the base rule's Pace that flips and saves only itself", async () => {
   const p = page({ answer: (cmd, args) => (cmd === "get_tastes" ? managing() : managing({ captains: { ...balanced, manage_only: false, ...args.patch } })) });
   await p.show();
   const section = paceSection(p.html());
@@ -1050,22 +1041,107 @@ test("a project tab marks Manage only changed here, and Reset inherits it again"
   await p.click(/data-act="scope" data-kind="project"/);
   const section = paceSection(p.html());
   assert.match(section, /aria-checked="true" aria-label="Manage only"/);
-  assert.match(section, /<b>Manage only<\/b><span>[^<]*<\/span><\/span><span class="taste-tags"><span class="taste-tag changed">changed here<\/span><button type="button" class="taste-reset" data-act="reset" data-field="manage_only" aria-label="Inherit manage only from Captains \(all\)"/);
+  assert.match(section, /<b>Manage only<\/b><span>[^<]*<\/span><\/span><span class="taste-tags"><span class="taste-tag changed">changed here<\/span><button type="button" class="taste-reset" data-act="reset" data-field="manage_only" aria-label="Inherit manage only from the base rule"/);
   await p.click(/data-act="reset" data-field="manage_only"/);
-  assert.match(paceSection(p.html()), /aria-checked="false" aria-label="Manage only"/, "the project inherits the Captains' off");
+  assert.match(paceSection(p.html()), /aria-checked="false" aria-label="Manage only"/, "the project inherits the base rule's off");
   p.calls.length = 0;
   await p.click(/data-act="save"/);
   assert.deepEqual(p.calls, [["reset_taste_field", { scope: { kind: "project", repo: SITE }, field: "manage_only" }]]);
 });
 
-test("the Orchestrator tab, and a hub that predates Manage only, draw no switch for it", async () => {
-  const p = page({ answer: () => managing() });
+test("moving Manage only while a Captain it reaches runs says the change waits for that Captain's next start", async () => {
+  const MANAGE_ONLY_WAITS = '<p class="taste-quiet" role="status">Manage only changed; it applies the next time this Captain starts.</p>';
+  const captain = (machine, cwd, alive = true) => ({ key: `${machine}/tab-1`, machine, view: { id: "tab-1", role: "orchestrator", cwd, alive } });
+  const projects = { mm: [{ path: "/p/site", name: "site", repo: SITE }, { path: "/p/api", name: "api", repo: "github.com/acme/api" }] };
+  const p = page({ answer: () => managing(), projects, tabs: [captain("mm", "/p/site")] });
   await p.show();
-  await p.click(/data-act="scope" data-kind="orchestrator"/);
-  assert.doesNotMatch(p.html(), /data-field="manage_only"/);
+  assert.ok(!paceSection(p.html()).includes(MANAGE_ONLY_WAITS), "nothing moved yet");
+  await p.click(/data-field="manage_only"/);
+  const section = paceSection(p.html());
+  assert.ok(section.indexOf('data-field="manage_only"') < section.indexOf(MANAGE_ONLY_WAITS), `under the switch: ${section}`);
+  await p.click(/data-act="discard"/);
+  assert.ok(!paceSection(p.html()).includes(MANAGE_ONLY_WAITS), "a discard takes it back");
+  await p.click(/data-field="manage_only"/);
+  await p.click(/data-field="manage_only"/);
+  assert.ok(!paceSection(p.html()).includes(MANAGE_ONLY_WAITS), "switching it back to the saved one takes it back");
+
+  const own = page({ answer: () => managing({ projects: { [SITE]: { manage_only: true } } }), projects, tabs: [captain("mm", "/p/site")] });
+  await own.show();
+  await own.click(/data-field="manage_only"/);
+  assert.match(paceSection(own.html()), /aria-checked="true" aria-label="Manage only"/, "the base rule moved");
+  assert.ok(!paceSection(own.html()).includes(MANAGE_ONLY_WAITS), "the only running Captain keeps its project's own Manage only");
+
+  for (const [tabs, why] of [
+    [[], "no Captain runs"],
+    [[captain("mm", "/p/site", false)], "the Captain's session is not running"],
+    [[captain("mm", "/p/api")], "the running Captain is another project's"],
+  ]) {
+    const other = page({ answer: () => managing(), projects, tabs });
+    await other.show();
+    await other.click(/data-act="scope" data-kind="project" data-repo="github.com\/acme\/site"/);
+    await other.click(/data-field="manage_only"/);
+    assert.ok(!paceSection(other.html()).includes(MANAGE_ONLY_WAITS), why);
+  }
+});
+
+test("saving clears the Manage only notice, and a failed save keeps it", async () => {
+  const MANAGE_ONLY_WAITS = '<p class="taste-quiet" role="status">Manage only changed; it applies the next time this Captain starts.</p>';
+  const captain = { key: "mm/tab-1", machine: "mm", view: { id: "tab-1", role: "orchestrator", cwd: "/p/site", alive: true } };
+  const projects = { mm: [{ path: "/p/site", name: "site", repo: SITE }] };
+  let failSave = true;
+  let stored = managing();
+  const p = page({
+    answer: (cmd, args) => {
+      if (cmd === "get_tastes") return stored;
+      if (failSave) throw new Error("hub unreachable");
+      stored = managing({ captains: { ...balanced, manage_only: false, ...args.patch } });
+      return stored;
+    },
+    projects,
+    tabs: [captain],
+  });
+  await p.show();
+  await p.click(/data-field="manage_only"/);
+  assert.ok(paceSection(p.html()).includes(MANAGE_ONLY_WAITS), "toggling shows the notice");
+  await p.click(/data-act="save"/);
+  assert.ok(paceSection(p.html()).includes(MANAGE_ONLY_WAITS), "a failed save keeps the notice");
+  failSave = false;
+  await p.click(/data-act="save"/);
+  assert.ok(!paceSection(p.html()).includes(MANAGE_ONLY_WAITS), "a successful save clears the notice");
+});
+
+test("the orchestrator header's Way of working button opens the Base rule tab pressed", async () => {
+  const p = page({ projects: { mm: [{ path: "/p/site", name: "site", repo: SITE }] } });
+  let crumbClick = null;
+  const openedPages = [];
+  Object.assign(p.context, {
+    crumbEl: { addEventListener: (type, fn) => { if (type === "click") crumbClick = fn; }, querySelectorAll: () => [] },
+    active: null,
+    visibleInterval: () => 0,
+    openPage: (name) => {
+      openedPages.push(name);
+      if (name === "taste") p.context.SHELL_PAGES.taste.show();
+    },
+    MutationObserver: class { observe() {} },
+    ResizeObserver: class { observe() {} },
+    matchMedia: () => ({ addEventListener() {} }),
+  });
+  p.context.document.getElementById = () => ({});
+  vm.runInContext(read("gui-header.js"), p.context);
+  await p.show();
+  await p.click(/data-act="scope" data-kind="project"/);
+  assert.match(p.html(), /data-act="scope" data-kind="captains" aria-pressed="false">Base rule</);
+  crumbClick({ target: { closest: (sel) => (sel === "[data-orchestrator-taste]" ? {} : null) } });
+  await p.settle();
+  assert.deepEqual(openedPages, ["taste"]);
+  assert.match(p.html(), /data-act="scope" data-kind="captains" aria-pressed="true">Base rule</);
+  assert.match(p.html(), /data-act="scope" data-kind="project"[^>]*aria-pressed="false">Captain site</);
+});
+
+test("a hub that predates Manage only draws no switch for it", async () => {
   const old = page({ answer: () => tastesWith({ projects: { [SITE]: { parallel: 4 } } }) });
   await old.show();
-  for (const kind of ["captains", "orchestrator", "project"]) {
+  for (const kind of ["captains", "project"]) {
     await old.click(new RegExp(`data-act="scope" data-kind="${kind}"`));
     assert.doesNotMatch(old.html(), /data-field="manage_only"/, `the ${kind} tab`);
   }
@@ -1073,7 +1149,7 @@ test("the Orchestrator tab, and a hub that predates Manage only, draw no switch 
 
 const modelled = (captains = null, projects = {}) => limited({ captains: { ...balanced, ...limits, default_model: captains }, projects });
 
-test("the Captains' default model starts on the CLI's own, and picking or clearing one saves it", async () => {
+test("the base rule's default model starts on the CLI's own, and picking or clearing one saves it", async () => {
   let tastes = modelled();
   const p = page({ answer: (cmd, args) => (cmd === "get_tastes" ? tastes : (tastes = modelled(cmd === "set_taste" ? args.patch.default_model : null))) });
   await p.show();
@@ -1103,7 +1179,7 @@ test("a stored default model the catalog does not list, or one with a provider, 
   assert.match(p.html(), /<select data-default-model><option value="">The CLI's own<\/option><option value="glm-5.3\nopencode" selected>GLM-5.3 through opencode<\/option>/);
 });
 
-test("a project's own default model is tagged, and Reset makes it inherit the Captains' again", async () => {
+test("a project's own default model is tagged, and Reset makes it inherit the base rule's again", async () => {
   const opus = { model: "claude-opus-5-5" };
   let tastes = modelled(opus, { [SITE]: { parallel: 2 } });
   const p = page({
@@ -1115,7 +1191,7 @@ test("a project's own default model is tagged, and Reset makes it inherit the Ca
   });
   await p.show();
   await p.click(/data-act="scope" data-kind="project"/);
-  assert.match(p.html(), /<option value="claude-opus-5-5" title="claude-opus-5-5" selected>/, "the project shows the Captains' model it inherits");
+  assert.match(p.html(), /<option value="claude-opus-5-5" title="claude-opus-5-5" selected>/, "the project shows the base rule's model it inherits");
   assert.doesNotMatch(p.html(), /data-field="default_model"/);
 
   p.pick("data-default-model", "claude-sonnet-5-5");
@@ -1131,11 +1207,7 @@ test("a project's own default model is tagged, and Reset makes it inherit the Ca
   assert.deepEqual(p.calls.at(-1), ["reset_taste_field", { scope: { kind: "project", repo: SITE }, field: "default_model" }]);
 });
 
-test("the orchestrator tab, and a hub that predates the default model, draw no select for it", async () => {
-  const p = page({ answer: () => modelled() });
-  await p.show();
-  await p.click(/data-act="scope" data-kind="orchestrator"/);
-  assert.doesNotMatch(p.html(), /data-default-model/);
+test("a hub that predates the default model draws no select for it", async () => {
   const old = page({ answer: () => limited({ projects: { [SITE]: { parallel: 2 } } }) });
   await old.show();
   for (const kind of ["captains", "project"]) {
@@ -1146,20 +1218,20 @@ test("the orchestrator tab, and a hub that predates the default model, draw no s
 
 const remembering = (over = {}) => tastesWith({ orchestrator: { ...balanced, claude_memory: true, worker_claude_memory: true }, captains: { ...balanced, claude_memory: true, worker_claude_memory: true }, ...over });
 const CAPTAIN_MEMORY_HINT = "The Captain loads Claude Code's own memory (MEMORY.md) and may write to it. Off saves tokens; pinned's project memory stays. Applies from its next start.";
-const ORCHESTRATOR_MEMORY_HINT = "The Orchestrator loads Claude Code's own memory (MEMORY.md) and may write to it. Off saves tokens; pinned's project memory stays. Applies from its next start.";
+const BASE_MEMORY_HINT = "The Orchestrator and every Captain load Claude Code's own memory (MEMORY.md) and may write to it. Off saves tokens; pinned's project memory stays. Applies from each one's next start.";
 const WORKER_MEMORY_HINT = "Workers load Claude Code's own memory (MEMORY.md). Off saves tokens; pinned's project memory stays. Applies to workers started after the change.";
 
-test("the Captains' Pace has a switch for Claude Code's memory and one for the workers', each saving only itself", async () => {
+test("the base rule's Pace has a switch for Claude Code's memory and one for the workers', each saving only itself", async () => {
   const p = page({ answer: (cmd, args) => (cmd === "get_tastes" ? remembering() : remembering({ captains: { ...balanced, claude_memory: true, worker_claude_memory: true, ...args.patch } })) });
   await p.show();
   const section = paceSection(p.html());
   assert.match(section, /role="switch" aria-checked="true" aria-label="Claude Code memory" data-act="toggle" data-field="claude_memory"/);
   assert.match(section, /role="switch" aria-checked="true" aria-label="Claude Code memory for workers" data-act="toggle" data-field="worker_claude_memory"/);
-  assert.ok(section.includes(`<b>Claude Code memory</b><span>${CAPTAIN_MEMORY_HINT}</span>`));
+  assert.ok(section.includes(`<b>Claude Code memory</b><span>${BASE_MEMORY_HINT}</span>`));
   assert.ok(section.includes(`<b>Claude Code memory for workers</b><span>${WORKER_MEMORY_HINT}</span>`));
   await p.click(/data-field="worker_claude_memory"/);
   assert.match(paceSection(p.html()), /aria-checked="false" aria-label="Claude Code memory for workers"/);
-  assert.match(paceSection(p.html()), /aria-checked="true" aria-label="Claude Code memory" /, "the Captain's own stays on");
+  assert.match(paceSection(p.html()), /aria-checked="true" aria-label="Claude Code memory" /, "the base rule's own stays on");
   assert.match(p.html(), /class="taste-card active" data-act="profile" data-profile="balanced"/, "the profile stays as it was");
   assert.deepEqual(lines(p.html()), balancedBrief(), "the brief stays as it was");
   p.calls.length = 0;
@@ -1167,19 +1239,16 @@ test("the Captains' Pace has a switch for Claude Code's memory and one for the w
   assert.deepEqual(p.calls, [["set_taste", { scope: { kind: "captains" }, patch: { worker_claude_memory: false } }]]);
 });
 
-test("the Orchestrator tab has the Claude Code memory switch only, and a project tab resets its own", async () => {
+test("a project tab says the memory switch is its Captain's, and resets its own", async () => {
   const p = page({ answer: () => remembering({ projects: { [SITE]: { claude_memory: false } } }) });
   await p.show();
-  await p.click(/data-act="scope" data-kind="orchestrator"/);
-  const section = paceSection(p.html());
-  assert.ok(section.includes(`<b>Claude Code memory</b><span>${ORCHESTRATOR_MEMORY_HINT}</span>`));
-  assert.doesNotMatch(section, /data-field="worker_claude_memory"/);
   await p.click(/data-act="scope" data-kind="project"/);
   const project = paceSection(p.html());
+  assert.ok(project.includes(`<b>Claude Code memory</b><span>${CAPTAIN_MEMORY_HINT}</span>`));
   assert.match(project, /aria-checked="false" aria-label="Claude Code memory" data-act="toggle" data-field="claude_memory"/);
   assert.match(project, /<b>Claude Code memory<\/b><span>[^<]*<\/span><\/span><span class="taste-tags"><span class="taste-tag changed">changed here<\/span><button type="button" class="taste-reset" data-act="reset" data-field="claude_memory"/);
   await p.click(/data-act="reset" data-field="claude_memory"/);
-  assert.match(paceSection(p.html()), /aria-checked="true" aria-label="Claude Code memory" /, "the project inherits the Captains' on");
+  assert.match(paceSection(p.html()), /aria-checked="true" aria-label="Claude Code memory" /, "the project inherits the base rule's on");
   p.calls.length = 0;
   await p.click(/data-act="save"/);
   assert.deepEqual(p.calls, [["reset_taste_field", { scope: { kind: "project", repo: SITE }, field: "claude_memory" }]]);
@@ -1188,7 +1257,7 @@ test("the Orchestrator tab has the Claude Code memory switch only, and a project
 test("a hub that predates the Claude Code memory switches draws none", async () => {
   const old = page({ answer: () => tastesWith({ projects: { [SITE]: { parallel: 4 } } }) });
   await old.show();
-  for (const kind of ["captains", "orchestrator", "project"]) {
+  for (const kind of ["captains", "project"]) {
     await old.click(new RegExp(`data-act="scope" data-kind="${kind}"`));
     assert.doesNotMatch(old.html(), /data-field="(worker_)?claude_memory"/, `the ${kind} tab`);
   }
