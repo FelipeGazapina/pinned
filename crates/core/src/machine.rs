@@ -12706,6 +12706,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn a_captain_start_runs_ps_only_once_the_whole_peak_of_the_sessions_warming_up_would_hold_it() {
+        use crate::load::{Memory, Pressure, TABLE_READS};
+        let (m, dir, captain) = limited_captain("warming-fast-path", TastePatch::default());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        let warm = m.open_tab(Some(path), false).unwrap();
+        m.start_claude(&warm, 80, 24).unwrap();
+        assert_eq!(m.warming_sessions().len(), 1);
+        let warn = |free| Memory { total_mb: Some(32_768), available_mb: Some(free), pressure: Some(Pressure::Warn), os: "Linux" };
+        let reads = || TABLE_READS.with(std::cell::Cell::get);
+
+        let before = reads();
+        assert_eq!(m.captain_memory_short(&warn(10_240)), None);
+        assert_eq!(reads(), before, "its whole 600 MB peak fits in what is free, so ps never runs");
+        assert!(m.captain_memory_short(&warn(100)).is_some());
+        assert_eq!(reads(), before + 1, "its whole peak would hold it, so ps runs once to count what the session already holds");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn the_load_a_machine_reports_reads_its_own_memory_reading() {
         use crate::load::{Memory, Pressure};
         let m = machine();

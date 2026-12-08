@@ -317,6 +317,8 @@ pub struct Processes(Vec<Process>);
 impl Processes {
     /// The table now. None where `ps` can't be read.
     pub fn read() -> Option<Processes> {
+        #[cfg(test)]
+        TABLE_READS.with(|reads| reads.set(reads.get() + 1));
         processes().map(Processes)
     }
 
@@ -330,6 +332,12 @@ impl Processes {
     pub fn pinned_mb(&self) -> u64 {
         self.tree_mb(std::process::id())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread read the process table, so a test sees when `ps` runs.
+    pub(crate) static TABLE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
