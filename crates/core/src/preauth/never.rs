@@ -1591,6 +1591,8 @@ impl<'c, 'a> Scan<'c, 'a> {
             // It may do anything, so it is held as the first item, which holds everywhere.
             return self.hit(NeverItem::DeleteOutside, "a line nested too deep to read");
         };
+        // A `~`, a `cd` or a `git` may then lead anywhere.
+        self.opaque |= readings.iter().flatten().flat_map(|seg| &seg.words).any(sets_moving_var);
         self.followed = outer && follows(&readings);
         for segs in &readings {
             // `unchecked`: a `cd` ran in the and-or list so far, and when it failed the line goes on

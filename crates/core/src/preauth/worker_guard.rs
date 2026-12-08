@@ -189,9 +189,8 @@ fn hold(payload: &str, env: &GuardEnv) -> Option<Hold> {
 /// A delete the owner need not see: the escalation that names the lowest tier that may allow it.
 /// `None` when a target is the owner's alone, or the line hides it.
 fn delete_route(command: &str, found: &[NeverHit], env: &GuardEnv) -> Option<Subject> {
-    // The scan reads no brace expansion, extended glob, zsh `^` glob or `(:h)` qualifier in a
-    // target, and `~` as the home a line that names `HOME` may have moved.
-    if command.contains(['{', '}', '(', ')', '^']) || command.contains("HOME") {
+    // The scan reads no brace expansion, extended glob, zsh `^` glob or `(:h)` qualifier in a target.
+    if command.contains(['{', '}', '(', ')', '^']) {
         return None;
     }
     let roots = scratch_roots(env);
@@ -792,6 +791,25 @@ mod tests {
         ] {
             assert_eq!(route(&f, &real_tmp, &sub(&f, command)), Route::Owner, "{command}");
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_line_that_sets_home_cdpath_or_a_git_folder_in_any_spelling_stays_with_the_owner() {
+        let f = fx(false);
+        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
+        for command in [
+            "export H\\OME=~/.ssh; rm -rf ~/authorized_keys",
+            "export 'HO''ME'=~/Documents; rm -rf ~/old",
+            "export CD\\PATH=/Users/owner; cd Documents || exit 1; rm -rf old",
+            "export GIT_WORK_\\TREE=/Users/owner/Documents; git clean -fdx",
+            "export HOME=~/Documents; rm -rf ~/projetos/repo",
+            "read -r home <<< x; rm -rf ~/old",
+            ": ${CDPATH:=/Users/owner}; cd Documents || exit 1; rm -rf old",
+        ] {
+            assert_eq!(route(&f, &real_tmp, command), Route::Owner, "{command}");
+        }
+        assert_eq!(route(&f, &real_tmp, "rm -rf ~/projetos/repo"), Route::Up(Decider::Orchestrator));
     }
 
     #[test]
