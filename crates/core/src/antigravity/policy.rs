@@ -655,6 +655,19 @@ mod tests {
         assert_eq!([r"C:\w\a.rs", r"\\?\c:\w\sub\a.rs", r"D:\w\a.rs", r"C:\other\a.rs"].map(|file| on_windows("/c/w/**", file, false)), [true, true, false, false]);
     }
 
+    /// Windows writes `C:\w\a.` and `a ` as `a`, but `\\?\C:\w\a. ` under the name it is given.
+    #[cfg(windows)]
+    #[test]
+    fn a_rule_that_allows_drops_a_name_s_last_dots_and_spaces_only_where_windows_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let of = |rule: &str, file: &str, refuses| covers(rule, &call("Edit", json!({ "file_path": file })), cwd, refuses);
+        let at = |name: &str| cwd.join(name).display().to_string();
+        let verbatim = |name: &str| format!(r"\\?\{}", at(name));
+        assert_eq!([verbatim("a. "), verbatim("a."), "a.".into(), "a ".into(), at("a.")].map(|file| of("Edit(a)", &file, false)), [false, false, true, true, true]);
+        assert!([at(".mcp.json."), verbatim(".mcp.json.")].iter().all(|file| of("Edit(//**/.mcp.json)", file, true)));
+    }
+
     #[test]
     fn the_mode_decides_what_no_rule_names() {
         let dir = tempfile::tempdir().unwrap();
