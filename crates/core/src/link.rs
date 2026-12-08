@@ -923,10 +923,12 @@ async fn connection(shared: &Arc<Shared>, creds: &Credentials, machine: &Arc<Mac
 
     let (out, mut incoming) = channel::unbounded_channel();
     // The hub reads a tab's access from the tabs it last heard, so they go out ahead of any call
-    // made once the socket is up, such as a delegate's, and again after, for a change in between.
-    let tabs = MachineFrame::Event { event: MachineEvent::Tabs { tabs: machine.tabs() } };
-    let _ = out.send(Outgoing { text: serde_json::to_string(&tabs).unwrap(), wrote: None });
-    shared.connect_out(out.clone());
+    // made once the socket is up, such as a delegate's, and every later read of them goes out after.
+    machine.send_tabs(|tabs| {
+        let tabs = MachineFrame::Event { event: MachineEvent::Tabs { tabs } };
+        let _ = out.send(Outgoing { text: serde_json::to_string(&tabs).unwrap(), wrote: None });
+        shared.connect_out(out.clone());
+    });
     let calls = in_order(shared.clone(), machine.clone());
     eprintln!("pinned: connected to {}", creds.hub);
     let (sharing, reporting) = (machine.clone(), shared.clone());
@@ -943,7 +945,6 @@ async fn connection(shared: &Arc<Shared>, creds: &Credentials, machine: &Arc<Mac
             crate::telemetry::send_kept(config, |call| reporting.call(call));
         }
     });
-    shared.send(&MachineFrame::Event { event: MachineEvent::Tabs { tabs: machine.tabs() } });
     for (account, usage) in machine.usage() {
         shared.send(&MachineFrame::Event { event: MachineEvent::Usage { usage, account } });
     }
@@ -1461,7 +1462,9 @@ mod tests {
 
     /// The hub reads a tab's access from the tabs it last heard, so on a reconnect the tabs reach it
     /// before any call the machine makes once the socket is up. The tabs are held while the socket
-    /// comes up, so a call made the moment it is up lands where the tabs would have gone.
+    /// comes up, so a call made the moment it is up lands where the tabs would have gone. The wait
+    /// for the link to come up counts from the hub's hello, so a slow handshake does not pass as
+    /// a link the held tabs kept down.
     #[test]
     fn the_tabs_reach_the_hub_before_any_call_made_once_the_socket_is_up() {
         let (dir, _file, machine, _shared, _frames) = stopped_sync_fixture("link-tabs-first");
@@ -1492,7 +1495,12 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             runtime.block_on(async { tokio::time::timeout(within, up.wait_for(|up| *up)).await.is_ok() })
         };
-        if came_up(&mut up, Duration::from_secs(2)) {
+        let hello = Instant::now();
+        while !link.shared.had_hello.load(Ordering::SeqCst) {
+            assert!(hello.elapsed() < Duration::from_secs(30), "the hub never said hello");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if came_up(&mut up, Duration::from_millis(500)) {
             assert!(link.shared.send(&MachineFrame::Call { id: 1, call: HubCall::Overview }));
             drop(held);
         } else {

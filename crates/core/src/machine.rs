@@ -1443,6 +1443,9 @@ pub struct Machine {
     /// Arcs, so `emit` can call them without holding the lock a listener might subscribe under.
     listeners: Mutex<Vec<(u64, Arc<Listener>)>>,
     next_listener: AtomicU64,
+    /// Held from a read of the tabs until it is sent, so the hub never hears an older read after a
+    /// newer one, as a session's bypass from before Shift+Tab took it away.
+    tabs_sent: Mutex<()>,
     me: Weak<Machine>,
     gate: Mutex<Gate>,
     sync_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -1657,6 +1660,7 @@ impl Machine {
             events: Box::new(events),
             listeners: Mutex::new(vec![]),
             next_listener: AtomicU64::new(1),
+            tabs_sent: Mutex::new(()),
             me: me.clone(),
             gate: Mutex::new(Gate::default()),
             sync_waker: Mutex::new(None),
@@ -8481,7 +8485,14 @@ impl Machine {
     }
 
     fn emit_tabs(&self) {
-        self.emit(Event::Tabs { tabs: self.tabs() });
+        self.send_tabs(|tabs| self.emit(Event::Tabs { tabs }));
+    }
+
+    /// Reads the tabs and hands them to `send` in the order of the reads: a listener must not read or
+    /// send the tabs again from inside `send`.
+    pub fn send_tabs(&self, send: impl FnOnce(Vec<TabView>)) {
+        let _in_order = self.tabs_sent.lock().unwrap();
+        send(self.tabs());
     }
 
     /// The tab's session ended by itself with exit `code`, or was killed: a cancel of the task
@@ -17055,6 +17066,49 @@ while True:
 
     fn skips_permissions(args: &[String]) -> bool {
         args.iter().any(|arg| arg == "--dangerously-skip-permissions")
+    }
+
+    /// Two reads of the tabs reach the listeners, the hub's link among them, in the order they were
+    /// read: the hub never ends on an older one, here a tab's Full access from before it was taken away.
+    #[test]
+    fn the_tabs_reach_the_listeners_in_the_order_they_were_read() {
+        use std::sync::mpsc;
+        let dir = temp("tabs-in-order");
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let tab = m.open_tab(None, true).unwrap();
+        let heard: Arc<Mutex<Vec<bool>>> = Arc::default();
+        let (entered, enters) = mpsc::channel();
+        let (go, goes) = mpsc::channel::<()>();
+        let (entered, goes) = (Mutex::new(entered), Mutex::new(goes));
+        let (seen, id) = (heard.clone(), tab.clone());
+        m.subscribe(Box::new(move |event| {
+            let Event::Tabs { tabs } = event else { return };
+            let full = tabs.iter().any(|t| t.id == id && t.bypass);
+            if full {
+                // The older read waits here, taken and not yet heard, until the newer one is heard or a while has passed.
+                let _ = entered.lock().unwrap().send(());
+                let _ = goes.lock().unwrap().recv_timeout(Duration::from_millis(500));
+            }
+            seen.lock().unwrap().push(full);
+        }));
+        let older = {
+            let m = m.clone();
+            std::thread::spawn(move || m.emit_tabs())
+        };
+        enters.recv_timeout(Duration::from_secs(5)).unwrap();
+        m.tab(&tab, |t| t.bypass = false).unwrap();
+        let newer = {
+            let m = m.clone();
+            std::thread::spawn(move || {
+                m.emit_tabs();
+                let _ = go.send(());
+            })
+        };
+        older.join().unwrap();
+        newer.join().unwrap();
+        let heard = heard.lock().unwrap().clone();
+        assert_eq!(heard.last(), Some(&false), "the listeners ended on the older read: {heard:?}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn refused_on_full(cmd: &str, tab: &str, is: &str, why: &str) -> Result<Value, String> {
