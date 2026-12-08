@@ -2171,14 +2171,17 @@ enum Way {
 
 /// A line to `upstream` that carries at most 64 KiB every 5 ms the `slow` way, about 12 MB/s, and
 /// the other way at full speed: a frame as big as a sync call makes takes about 5 s to cross it the
-/// slow way, and no pause on it is near a second.
-fn slow_line(upstream: std::net::SocketAddr, slow: Way) -> String {
+/// slow way, and no pause on it is near a second. Answers its address and the bytes it has carried down.
+fn slow_line(upstream: std::net::SocketAddr, slow: Way) -> (String, Arc<AtomicU64>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let carried = Arc::new(AtomicU64::new(0));
+    let down_count = carried.clone();
     std::thread::spawn(move || {
         for down in listener.incoming() {
             let (Ok(down), Ok(up)) = (down, TcpStream::connect(upstream)) else { continue };
             for (way, mut from, mut to) in [(Way::Up, down.try_clone().unwrap(), up.try_clone().unwrap()), (Way::Down, up, down)] {
+                let carried = down_count.clone();
                 std::thread::spawn(move || {
                     let mut buf = vec![0u8; 64 << 10];
                     while let Ok(n @ 1..) = from.read(&mut buf) {
@@ -2188,20 +2191,23 @@ fn slow_line(upstream: std::net::SocketAddr, slow: Way) -> String {
                         if to.write_all(&buf[..n]).is_err() {
                             break;
                         }
+                        if way == Way::Down {
+                            carried.fetch_add(n as u64, Ordering::SeqCst);
+                        }
                     }
                     let _ = to.shutdown(Shutdown::Write);
                 });
             }
         }
     });
-    url
+    (url, carried)
 }
 
 #[test]
 fn the_hub_keeps_a_socket_whose_frame_takes_longer_than_the_silence_window_to_arrive() {
     const WINDOW: Duration = Duration::from_secs(2);
     let hub = TestHub::start_with_silence("slow_uplink", WINDOW);
-    let line = slow_line(http_addr(&hub.url), Way::Up);
+    let (line, _) = slow_line(http_addr(&hub.url), Way::Up);
     // 52 MiB of base64 in one frame, about as big as a sync call makes.
     let data = base64::engine::general_purpose::STANDARD.encode(vec![7u8; 39 << 19]);
     let mut heard = vec![];
@@ -2234,18 +2240,39 @@ fn a_client_asking_for_a_big_reply(url: &str, line: &str) -> WebSocket<MaybeTlsS
 fn the_hub_keeps_a_client_that_takes_a_reply_longer_than_the_silence_window_and_sends_nothing() {
     const WINDOW: Duration = Duration::from_secs(2);
     let hub = TestHub::start_with_silence("slow_downlink", WINDOW);
-    let line = slow_line(http_addr(&hub.url), Way::Down);
+    let (line, carried) = slow_line(http_addr(&hub.url), Way::Down);
     let mut ws = a_client_asking_for_a_big_reply(&hub.url, &line);
-    let start = Instant::now();
-    let reply = read_machine(&mut ws, |frame| frame["type"] == "reply" && frame["id"] == 2);
-    assert!(start.elapsed() > WINDOW, "the reply took {:?}, within the silence window, so it proves nothing", start.elapsed());
+    // The client pings while the hub makes the reply, which can take a loaded test the whole
+    // window, and sends nothing once a MiB of the reply has gone down the line.
+    let (asked, reply_leaving) = (Instant::now(), carried.load(Ordering::SeqCst) + (1 << 20));
+    let mut sent = Instant::now();
+    let reply = loop {
+        if carried.load(Ordering::SeqCst) < reply_leaving && sent.elapsed() > Duration::from_millis(250) {
+            ws.send(Message::Ping(b"wait".to_vec().into())).unwrap();
+            sent = Instant::now();
+        }
+        match ws.read() {
+            Ok(Message::Text(text)) => {
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                if frame["type"] == "reply" && frame["id"] == 2 {
+                    break frame;
+                }
+            }
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(error)) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                assert!(asked.elapsed() < WAIT * 2, "the reply never came");
+            }
+            Err(error) => panic!("{error}"),
+        }
+    };
+    assert!(sent.elapsed() > WINDOW, "the reply came {:?} after the client last sent, within the silence window, so it proves nothing", sent.elapsed());
     let mut heard = vec![format!("the pull with {} bytes of data", reply["ok"][0]["data"].as_str().unwrap().len())];
 
     ws.send(Message::Ping(b"beat".to_vec().into())).unwrap();
     let start = Instant::now();
     heard.push(loop {
         match ws.read() {
-            Ok(Message::Pong(payload)) => break format!("pong {}", String::from_utf8_lossy(&payload)),
+            Ok(Message::Pong(payload)) if payload == "beat" => break "pong beat".to_owned(),
             Ok(Message::Close(close)) => break format!("closed with {close:?}"),
             Ok(_) => {}
             Err(tungstenite::Error::Io(error)) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
