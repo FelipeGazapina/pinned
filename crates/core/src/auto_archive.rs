@@ -188,9 +188,13 @@ pub fn hub_keeps(tab: &TabView, marks: &SessionMarks) -> Option<Keeps> {
 }
 
 /// Whether `folder` holds work that exists nowhere else: uncommitted changes, or commits that no
-/// remote has. None when it holds none, or when it is no git work tree. A git that fails keeps it.
+/// remote has. None when it holds none, or when it is no git work tree. A git that fails, or a
+/// folder that is not there, keeps it.
 pub fn unpushed(folder: &Path, path: Option<&str>) -> Option<Keeps> {
     use crate::workspace::{run, Failure};
+    if !folder.is_dir() {
+        return Some(Keeps::Unknown);
+    }
     let git = |args: &[&str]| run(folder, path, "git", args);
     match git(&["rev-parse", "--is-inside-work-tree"]) {
         Ok(inside) if inside.trim() == "true" => {}
@@ -412,6 +416,7 @@ mod tests {
         let plain = root.path().join("plain");
         std::fs::create_dir(&plain).unwrap();
         assert_eq!(unpushed(&plain, None), None, "a folder that is no git work tree has nothing to lose");
+        assert_eq!(unpushed(&root.path().join("gone"), None), Some(Keeps::Unknown), "a folder that is not there may be on a drive that is away");
     }
 
     #[test]

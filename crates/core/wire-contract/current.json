@@ -833,12 +833,25 @@
                 ]
               },
               {
-                "description": "`Vec<accounts::View>`: the built-in accounts, then the added ones, each as its CLI reports it.",
+                "description": "`Vec<accounts::View>`: the built-in accounts the user did not remove, then the added ones,\neach as its CLI reports it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
                     "type": "string",
                     "const": "list_accounts"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`Vec<AccountId>`: the ids of the accounts `ListAccounts` lists, at once, since no CLI is asked.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "account_ids"
                   }
                 },
                 "required": [
@@ -866,7 +879,7 @@
                 ]
               },
               {
-                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key.",
+                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key. A login named as the provider's built-in account, or\nany login of Cursor, is that built-in account, back on this machine if it was removed.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -924,7 +937,7 @@
                 ]
               },
               {
-                "description": "`null`. Projects that ran under it fall back to the default account.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub. `token_only` asks the hub to delete\nonly the box Claude token it kept for an account already removed, and never the account.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -933,6 +946,18 @@
                   },
                   "account": {
                     "type": "string"
+                  },
+                  "workflows": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "token_only": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -1894,7 +1919,7 @@
                 ]
               },
               {
-                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder.",
+                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder. Every merge holds to\n`head`, the commit the app showed, or with none to the head gh reads just before it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -1909,6 +1934,12 @@
                   },
                   "action": {
                     "$ref": "#/$defs/PrAction"
+                  },
+                  "head": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -4707,14 +4738,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             },
             "required": [
@@ -4725,7 +4764,8 @@
               "group_reports",
               "read_aloud",
               "auto_merge",
-              "approval_profile"
+              "approval_profile",
+              "approval_threshold"
             ]
           },
           "ReportPolicy": {
@@ -16972,12 +17012,25 @@
                 ]
               },
               {
-                "description": "`Vec<accounts::View>`: the built-in accounts, then the added ones, each as its CLI reports it.",
+                "description": "`Vec<accounts::View>`: the built-in accounts the user did not remove, then the added ones,\neach as its CLI reports it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
                     "type": "string",
                     "const": "list_accounts"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`Vec<AccountId>`: the ids of the accounts `ListAccounts` lists, at once, since no CLI is asked.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "account_ids"
                   }
                 },
                 "required": [
@@ -17005,7 +17058,7 @@
                 ]
               },
               {
-                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key.",
+                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key. A login named as the provider's built-in account, or\nany login of Cursor, is that built-in account, back on this machine if it was removed.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -17063,7 +17116,7 @@
                 ]
               },
               {
-                "description": "`null`. Projects that ran under it fall back to the default account.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub. `token_only` asks the hub to delete\nonly the box Claude token it kept for an account already removed, and never the account.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -17072,6 +17125,18 @@
                   },
                   "account": {
                     "type": "string"
+                  },
+                  "workflows": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "token_only": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -18030,7 +18095,7 @@
                 ]
               },
               {
-                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder.",
+                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder. Every merge holds to\n`head`, the commit the app showed, or with none to the head gh reads just before it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -18045,6 +18110,12 @@
                   },
                   "action": {
                     "$ref": "#/$defs/PrAction"
+                  },
+                  "head": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -20802,14 +20873,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             }
           },
@@ -44833,14 +44912,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             },
             "required": [
@@ -44851,7 +44938,8 @@
               "group_reports",
               "read_aloud",
               "auto_merge",
-              "approval_profile"
+              "approval_profile",
+              "approval_threshold"
             ]
           },
           "ReportPolicy": {
@@ -57309,14 +57397,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             }
           },
@@ -64362,14 +64458,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             },
             "required": [
@@ -64380,7 +64484,8 @@
               "group_reports",
               "read_aloud",
               "auto_merge",
-              "approval_profile"
+              "approval_profile",
+              "approval_threshold"
             ]
           },
           "BusyPolicy": {
@@ -64475,14 +64580,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             }
           },
@@ -64555,14 +64668,22 @@
             "default": false
           },
           "auto_merge": {
-            "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+            "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
             "type": "boolean",
             "default": false
           },
           "approval_profile": {
-            "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+            "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
             "type": "string",
             "default": ""
+          },
+          "approval_threshold": {
+            "description": "The Approver's score a merge needs, 0 to 100.",
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0,
+            "maximum": 255,
+            "default": 90
           }
         },
         "required": [
@@ -64573,7 +64694,8 @@
           "group_reports",
           "read_aloud",
           "auto_merge",
-          "approval_profile"
+          "approval_profile",
+          "approval_threshold"
         ],
         "$defs": {
           "BusyPolicy": {
@@ -64643,14 +64765,22 @@
             "default": false
           },
           "auto_merge": {
-            "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+            "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
             "type": "boolean",
             "default": false
           },
           "approval_profile": {
-            "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+            "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
             "type": "string",
             "default": ""
+          },
+          "approval_threshold": {
+            "description": "The Approver's score a merge needs, 0 to 100.",
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0,
+            "maximum": 255,
+            "default": 90
           }
         },
         "$defs": {
@@ -94946,12 +95076,25 @@
                 ]
               },
               {
-                "description": "`Vec<accounts::View>`: the built-in accounts, then the added ones, each as its CLI reports it.",
+                "description": "`Vec<accounts::View>`: the built-in accounts the user did not remove, then the added ones,\neach as its CLI reports it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
                     "type": "string",
                     "const": "list_accounts"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`Vec<AccountId>`: the ids of the accounts `ListAccounts` lists, at once, since no CLI is asked.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "account_ids"
                   }
                 },
                 "required": [
@@ -94979,7 +95122,7 @@
                 ]
               },
               {
-                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key.",
+                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key. A login named as the provider's built-in account, or\nany login of Cursor, is that built-in account, back on this machine if it was removed.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -95037,7 +95180,7 @@
                 ]
               },
               {
-                "description": "`null`. Projects that ran under it fall back to the default account.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub. `token_only` asks the hub to delete\nonly the box Claude token it kept for an account already removed, and never the account.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -95046,6 +95189,18 @@
                   },
                   "account": {
                     "type": "string"
+                  },
+                  "workflows": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "token_only": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -96007,7 +96162,7 @@
                 ]
               },
               {
-                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder.",
+                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder. Every merge holds to\n`head`, the commit the app showed, or with none to the head gh reads just before it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -96022,6 +96177,12 @@
                   },
                   "action": {
                     "$ref": "#/$defs/PrAction"
+                  },
+                  "head": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -98820,14 +98981,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             },
             "required": [
@@ -98838,7 +99007,8 @@
               "group_reports",
               "read_aloud",
               "auto_merge",
-              "approval_profile"
+              "approval_profile",
+              "approval_threshold"
             ]
           },
           "ReportPolicy": {
@@ -101053,12 +101223,25 @@
                 ]
               },
               {
-                "description": "`Vec<accounts::View>`: the built-in accounts, then the added ones, each as its CLI reports it.",
+                "description": "`Vec<accounts::View>`: the built-in accounts the user did not remove, then the added ones,\neach as its CLI reports it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
                     "type": "string",
                     "const": "list_accounts"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`Vec<AccountId>`: the ids of the accounts `ListAccounts` lists, at once, since no CLI is asked.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "account_ids"
                   }
                 },
                 "required": [
@@ -101086,7 +101269,7 @@
                 ]
               },
               {
-                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key.",
+                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key. A login named as the provider's built-in account, or\nany login of Cursor, is that built-in account, back on this machine if it was removed.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -101144,7 +101327,7 @@
                 ]
               },
               {
-                "description": "`null`. Projects that ran under it fall back to the default account.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub. `token_only` asks the hub to delete\nonly the box Claude token it kept for an account already removed, and never the account.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -101153,6 +101336,18 @@
                   },
                   "account": {
                     "type": "string"
+                  },
+                  "workflows": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "token_only": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -102111,7 +102306,7 @@
                 ]
               },
               {
-                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder.",
+                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder. Every merge holds to\n`head`, the commit the app showed, or with none to the head gh reads just before it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -102126,6 +102321,12 @@
                   },
                   "action": {
                     "$ref": "#/$defs/PrAction"
+                  },
+                  "head": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -104883,14 +105084,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             }
           },

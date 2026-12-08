@@ -501,6 +501,7 @@ async fn run(hub: &Arc<Hub>, account: &Arc<Account>, caller_tab: &str, full: boo
         }
         Parsed::Hub(HubCall::ReportIssue { draft, shown, draft_id, request_id }) => hub.report_issue(account, draft, shown, draft_id, request_id, true).await,
         Parsed::Hub(call) => Box::pin(hub.hub_call(account, call)).await,
+        Parsed::Node(Call::RemoveAccount { account: removed, token_only, .. }) => hub.remove_account(account, target, removed, token_only, ACT_WAIT, |call| stamped(call, caller_tab, false, false, on_origin)).await,
         Parsed::Node(call) => {
             let global = match &actor {
                 Actor::Agent { role: ActorRole::GlobalOrchestrator, machine, .. } if full && !on_origin => crate::relay::only_host(hub, account, &crate::relay::Source::Machine(machine), "").await.is_ok(),

@@ -512,9 +512,11 @@ function prRowMenu(tab, url) {
     { label: "Unlink from thread", icon: "unlink", run: () => (pr && watching && setWatching(tab, url, false), unlinkPr(tab, url), renderPanel()) },
   ];
 }
+/** Runs a row's quick `action`. Its merge names the head commit the row shows. */
 async function quickPr(tab, url, action) {
+  const head = action === "merge" ? prCache.get(`${tab.key}:${url}`)?.data?.headRefOid : undefined;
   try {
-    await callOn(tab.machine, { cmd: "pr_action", tab: tab.view.id, pr: url, action });
+    await callOn(tab.machine, { cmd: "pr_action", tab: tab.view.id, pr: url, action, ...(head ? { head } : {}) });
     await loadPr(tab, url, true);
   } catch (e) {
     flash(`Couldn't ${action === "ready" ? "mark it ready" : action} the pull request: ${String(e)}`);

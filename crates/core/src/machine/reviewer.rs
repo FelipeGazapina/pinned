@@ -93,7 +93,7 @@ impl Machine {
     }
 
     /// The first account here that runs `rung` in a thread and no limit blocks.
-    fn reviewer_account(&self, rung: &ModelRef) -> Option<crate::accounts::Account> {
+    pub(super) fn reviewer_account(&self, rung: &ModelRef) -> Option<crate::accounts::Account> {
         let open = |account: &crate::accounts::Account| !matches!(self.admit_account(account), crate::delegate::Admit::Blocked(_));
         self.accounts.list().into_iter().find(|account| account.provider.spec().harness && self.rung_runs_on(rung, account) && open(account))
     }
@@ -130,10 +130,14 @@ impl Machine {
     }
 
     /// Ends task `task` of the worker thread in `worker` once its review is over, with the worker's
-    /// latest reply, as its turn end would have.
+    /// latest reply, as its turn end would have. A review that passed lets the Approver step run,
+    /// which waited for it.
     pub(super) fn finish_review(&self, task: &str, worker: &str) {
         self.delegates.set_reviewing(task, false);
         let Some(info) = self.delegates.get(task).filter(|info| !info.state.terminal()) else { return };
+        if info.reviews.last().is_some_and(|round| round.state == ReviewState::Passed) {
+            self.approve_in_background(worker);
+        }
         if !self.finish_thread_task(task, worker, info.summary.clone(), None, None) {
             if let Ok(Some((Role::Worker, project))) = self.tab(worker, |t| role_of(&t.env)) {
                 let event = AgentEvent { status: AgentStatus::Done, cwd: None, message: None, tab: Some(worker.to_owned()), session: None, title: None, resume_at: None, prompt: None, snapshot: None, permission_mode: None, hook_feedback: false, reply: info.summary };
@@ -203,7 +207,7 @@ mod tests {
             git(&app, &["add", "a.rs"]);
             git(&app, &["-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "-m", "first"]);
             // The built-in account's home is the real ~/.claude: a limit keeps the reviewer off it.
-            m.delegates.limits().mark("claude", "You've hit your monthly spend limit", Some(super::super::super::unix_now() + 7 * 86_400));
+            m.delegates.limits().mark("claude", "You've hit your monthly spend limit", Some(super::super::super::unix_now() + 7 * 86_400), None);
             set_review(&m, switch, rules);
             let started = delegate_task(&m, &captain, work(None, None));
             let (task, worker) = (started["taskId"].as_str().unwrap().to_owned(), started["tabId"].as_str().unwrap().to_owned());
@@ -354,7 +358,7 @@ mod tests {
         fn with_no_account_to_run_the_reviewer_the_task_ends_unreviewed() {
             let (m, dir, captain, task, worker) = worker_task("review-no-account", Switch::On, &["No unwrap."]);
             change(&dir);
-            m.delegates.limits().mark("work", "You've hit your monthly spend limit", Some(super::super::super::unix_now() + 7 * 86_400));
+            m.delegates.limits().mark("work", "You've hit your monthly spend limit", Some(super::super::super::unix_now() + 7 * 86_400), None);
             m.record_event(done(&worker, "Fixed it."));
             assert_eq!(reviewer_tab(&m), None);
             let line = notice(&m, &captain);

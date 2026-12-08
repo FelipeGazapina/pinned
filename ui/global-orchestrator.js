@@ -6,14 +6,17 @@
 const GO_NAME_PRESETS = ["Orchestrator", "Admiral", "Commander"];
 
 /** CONTRACTS §2's defaults, for machines that never answered. */
-const GO_DEFAULT_SETTINGS = { name: "Orchestrator", host: false, busy: "queue", reports: "auto", group_reports: true, read_aloud: false, auto_merge: false, approval_profile: "" };
+const GO_DEFAULT_SETTINGS = { name: "Orchestrator", host: false, busy: "queue", reports: "auto", group_reports: true, read_aloud: false, auto_merge: false, approval_profile: "", approval_threshold: 90 };
 
-/** The approval profile the node uses when none is saved: global_orchestrator.rs's
- * DEFAULT_APPROVAL_PROFILE, which a Rust test keeps equal to this line. */
-const GO_DEFAULT_APPROVAL_PROFILE = "Approval means deciding, for each pull request that you or your workers opened for the current request, whether it is merged automatically or left for a human review.\n\nMerge automatically only when that pull request's checks pass and nothing is unresolved: no failing or pending check, no open review thread, no conflict, and no question waiting on the user.\n\nPrefer GitHub's own auto-merge (`gh pr merge --auto`), so the repository's required checks and branch rules still decide. Never bypass branch protection.\n\nThese always need a human review: releases, deploys, database migrations, auth, secrets or credentials, payments or billing, wire-contract or API breaks, anything the repo's AGENTS.md or CLAUDE.md reserves for the owner, and any change you are unsure about.";
-
-/** global_orchestrator.rs's APPROVAL_PROFILE_MAX: the node keeps no more of a profile than this. */
+/** global_orchestrator.rs's APPROVAL_PROFILE_MAX: the node keeps no more of the notes than this. */
 const GO_APPROVAL_PROFILE_MAX = 4000;
+
+/** The Approver's score a merge needs, a whole number from 0 to 100; what is not a number is the
+ * default 90, as approver.rs's DEFAULT_THRESHOLD. */
+function goThreshold(value) {
+  const n = typeof value === "number" ? value : String(value ?? "").trim() === "" ? NaN : Number(value);
+  return Number.isFinite(n) ? Math.min(100, Math.max(0, Math.round(n))) : GO_DEFAULT_SETTINGS.approval_threshold;
+}
 
 /** The busy policy and the report policy, each value with the words the section shows. */
 const GO_BUSY_CHOICES = [
@@ -49,7 +52,8 @@ const GO_DRIFT_WORDS = {
   group_reports: (v) => `Group consecutive reports ${v ? "on" : "off"}`,
   read_aloud: (v) => `Read summaries aloud ${v ? "on" : "off"}`,
   auto_merge: (v) => `Auto-merge ${v ? "on" : "off"}`,
-  approval_profile: () => "a different approval profile",
+  approval_profile: () => "different Approver notes",
+  approval_threshold: (v) => `an approval threshold of ${v}`,
 };
 
 /** The machines whose own settings differ from the account's view, which mergeGlobalSettings takes
@@ -74,9 +78,6 @@ function globalSettingsDrift(machines) {
  * `host` true only on the chosen machine. Offline and too-old machines are skipped; the section
  * tells Felipe about them instead of failing the save. */
 function globalSettingsWrites(view, machines) {
-  // The default is sent as "", so the node keeps following the default when it changes.
-  const profile = view.approval_profile ?? "";
-  const approval_profile = profile.trim() === GO_DEFAULT_APPROVAL_PROFILE ? "" : profile;
   return machines
     .filter((m) => m.online && !m.update)
     .map((m) => ({
@@ -89,18 +90,25 @@ function globalSettingsWrites(view, machines) {
         group_reports: view.group_reports !== false,
         read_aloud: !!view.read_aloud,
         auto_merge: !!view.auto_merge,
-        approval_profile,
+        approval_profile: view.approval_profile ?? "",
+        approval_threshold: goThreshold(view.approval_threshold),
       },
     }));
 }
 
 /** Whether a save from `before` to `after` tells the running Captains and the orchestrator, as
- * global_orchestrator.rs's approval_notice decides: auto-merge changed, or the profile in effect
- * changed while it stayed on. An empty profile is the default. */
+ * global_orchestrator.rs's approval_notice decides: auto-merge changed. The Approver's notes and
+ * threshold reach no running session: pinned applies them at the next pull request. */
 function approvalChangeTold(before, after) {
-  const profile = (s) => s.approval_profile || GO_DEFAULT_APPROVAL_PROFILE;
-  if (!!before.auto_merge !== !!after.auto_merge) return true;
-  return !!after.auto_merge && profile(before) !== profile(after);
+  return !!before.auto_merge !== !!after.auto_merge;
+}
+
+/** What the PR list shows of pinned's Approver on a pull request: the score and the decision. */
+function approverBadge(approval) {
+  if (!approval) return null;
+  const score = approval.score == null ? "no score" : `${approval.score}/100`;
+  const decision = approval.outcome === "merge" ? "merge automático" : "espera sua revisão";
+  return { text: `Approver ${score} · ${decision}`, merge: approval.outcome === "merge", why: (approval.holds ?? []).join("; ") };
 }
 
 const workersLabel = (n) => `${n} worker${n === 1 ? "" : "s"}`;

@@ -47,6 +47,9 @@ body[data-panel="open"][data-panel-max="true"] #page-view { visibility: hidden; 
 .pulls .line1 :is(.checks, .review) .i { width: 14px; height: 14px; }
 .pulls .line1 .checks { cursor: pointer; border-radius: 4px; }
 .pulls .line1 .checks:hover { background: var(--g-hover); }
+.pulls .line1 .approver { flex: none; padding: 0 4px; border-radius: 4px; font-size: 11px; line-height: 16px; white-space: nowrap; color: var(--g-muted); background: var(--g-hover); }
+.pulls .line1 .approver[data-merge="true"] { color: var(--g-success); }
+.pulls .line1 .approver[data-merge="false"] { color: var(--g-warning-fg); }
 .pulls .line1 [data-checks="passing"], .pulls .line1 [data-review="approved"] { color: var(--g-pr-open); }
 .pulls .line1 [data-checks="failing"] { color: var(--g-error); }
 .pulls .line1 [data-checks="pending"], .pulls .line1 [data-review="changes_requested"] { color: var(--g-pr-pending); }
