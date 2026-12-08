@@ -4640,7 +4640,6 @@ impl Machine {
         self.orchestration_dir.as_deref()
     }
 
-    /// This machine's id and name on the hub, each its hostname until the hub's hello.
     /// Why this machine starts no worker, Captain or workflow run now: its OS rates memory pressure
     /// critical, or it has less memory free than Keep memory free holds back, by the account's
     /// tastes as last kept on disk, once the sessions that are still warming up take theirs. Workers at once counts each project on its own, so
@@ -4679,6 +4678,7 @@ impl Machine {
         warm.iter().zip(rss).map(|((kind, age, _), rss)| crate::load::warming_mb(*kind, *age, rss)).collect()
     }
 
+    /// This machine's id and name on the hub, each its hostname until the hub's hello.
     fn machine_ids(&self) -> (String, String) {
         let host = crate::account::hostname();
         let id = Some(self.hub_id.lock().unwrap().clone()).filter(|id| !id.is_empty()).unwrap_or_else(|| host.clone());
@@ -5208,8 +5208,9 @@ impl Machine {
     /// own role, never the orchestrator's name; the `sender` it sent is ignored. A Captain that is not running starts on it, which is
     /// a session start: it must pass the project's tier and effort limits, and the project must run
     /// fewer than its workers-at-once. A Captain that runs takes the message with no new session.
-    /// Memory holds such a start only under critical pressure, which opens the Captain in a box
-    /// instead when the account allows it.
+    /// Memory holds such a start under critical pressure, which opens the Captain in a box instead
+    /// when the account allows it, and under warn pressure while the sessions that are still
+    /// warming up take more than is free. Keep memory free never holds it.
     fn enqueue_for(&self, caller: &str, path: &str, text: &str, request_id: &str, busy: Option<BusyPolicy>) -> Result<Value, String> {
         let project = canonical(path);
         let tab = self.open_orchestrator(path)?;
@@ -5246,7 +5247,12 @@ impl Machine {
             }
             let memory = self.memory_now();
             match memory.pressure {
-                Some(crate::load::Pressure::Normal | crate::load::Pressure::Warn) => {}
+                Some(crate::load::Pressure::Normal) => {}
+                Some(crate::load::Pressure::Warn) => {
+                    if let Some(short) = crate::load::warming_short(&self.machine_ids().1, &memory, &self.warming()) {
+                        return Err(short);
+                    }
+                }
                 Some(crate::load::Pressure::Critical) => return self.captain_box(path, text, request_id, caller, busy, &memory),
                 None => {
                     if let Some(short) = self.memory_short_of(&memory) {

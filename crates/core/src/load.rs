@@ -280,6 +280,29 @@ pub fn memory_short(name: &str, memory: &Memory, pinned_mb: Option<u64>, percent
     ))
 }
 
+/// Why a Captain starts no more on the machine named `name` while the OS rates memory pressure
+/// warn: the sessions started in the last `WARMING` still take more than is free, so a burst of
+/// Captains would not all fit. Keep memory free does not hold a Captain, so only that counts.
+/// None when what they take fits in what is free, or when the machine can't read its memory.
+pub fn warming_short(name: &str, memory: &Memory, warming: &[u64]) -> Option<String> {
+    let free = memory.available_mb?;
+    let taking: u64 = warming.iter().sum();
+    if taking <= free {
+        return None;
+    }
+    let gb = |mb: u64| format!("{:.1} GB", mb as f64 / 1024.0);
+    let sessions = match warming.iter().filter(|mb| **mb > 0).count() {
+        1 => "1 session that just started".to_owned(),
+        n => format!("{n} sessions that just started"),
+    };
+    Some(format!(
+        "{} memory pressure is warn on {name}, and {sessions} will take about {} more of the {} it has free, so no new Captain starts there now. Wait for a session to finish and try again.",
+        memory.os,
+        gb(taking),
+        gb(free),
+    ))
+}
+
 /// Resident MB of this process and every process under it: pinned's sessions, their workers and
 /// what they run. None where `ps` can't be read.
 pub fn pinned_mb() -> Option<u64> {
@@ -587,6 +610,27 @@ mod tests {
             (warming_mb(Warmup::LightWorker, young, 100), warming_mb(Warmup::Captain, young, 0), warming_mb(Warmup::HeavyWorker, young, 700), warming_mb(Warmup::Captain, WARMING, 0)),
             (200, 600, 0, 0)
         );
+    }
+
+    #[test]
+    fn a_warming_session_still_takes_the_rest_of_its_kinds_peak_over_its_process_tree() {
+        assert_eq!(trees_mb(&[None, Some(u32::MAX)]), [0, 0]);
+        assert_eq!(trees_mb(&[]), Vec::<u64>::new());
+        let table = table_of("  10     1  102400\n  11    10  204800\n");
+        assert_eq!((tree_mb(&table, 10), tree_mb(&table, 11)), (300, 200));
+        let young = Duration::from_secs(30);
+        let each: Vec<u64> = [(Warmup::Captain, 300), (Warmup::LightWorker, 200), (Warmup::HeavyWorker, 0)].iter().map(|(kind, rss)| warming_mb(*kind, young, *rss)).collect();
+        assert_eq!(each, [300, 100, 600]);
+    }
+
+    #[test]
+    fn a_captain_under_warn_pressure_waits_while_the_sessions_warming_up_take_more_than_is_free() {
+        let mac = |free| Memory { total_mb: Some(32_768), available_mb: Some(free), pressure: Some(Pressure::Warn), os: "macOS" };
+        assert_eq!(warming_short("mac", &mac(1_024), &[600, 600, 0]), Some("macOS memory pressure is warn on mac, and 2 sessions that just started will take about 1.2 GB more of the 1.0 GB it has free, so no new Captain starts there now. Wait for a session to finish and try again.".to_owned()));
+        assert_eq!(warming_short("mac", &mac(200), &[300]), Some("macOS memory pressure is warn on mac, and 1 session that just started will take about 0.3 GB more of the 0.2 GB it has free, so no new Captain starts there now. Wait for a session to finish and try again.".to_owned()));
+        assert_eq!(warming_short("mac", &mac(1_200), &[600, 600]), None, "what they take fits exactly");
+        assert_eq!(warming_short("mac", &mac(1_024), &[]), None, "no session is warming, and the floor does not hold a Captain");
+        assert_eq!(warming_short("mac", &Memory { available_mb: None, ..mac(0) }, &[600; 3]), None, "a machine that can't read its memory is not held");
     }
 
     #[test]
