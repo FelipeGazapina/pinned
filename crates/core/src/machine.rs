@@ -4452,13 +4452,16 @@ impl Machine {
     }
 
     /// Starts each stopped Capitão that a message waits on for memory, once `captain_memory_short`
-    /// lets a Capitão start here, on everything its queue holds as its first prompt.
+    /// lets a Capitão start here, on everything its queue holds as its first prompt. It holds the
+    /// ledger's lock, which every hand-off takes, until the start is under way, so a message
+    /// handed meanwhile finds the Capitão starting and queues behind what it starts on.
     fn start_held_captains(&self) {
         let projects = self.sent.lock().unwrap().held_for_memory();
         for project in projects {
+            let mut sent = self.sent.lock().unwrap();
             let free = self.captain_memory_short(&self.memory_now()).is_none();
             let open = free && self.tabs_restored.load(Ordering::Relaxed);
-            let Some(tab) = self.captain_queue_tab(&mut self.sent.lock().unwrap(), &project, open) else { continue };
+            let Some(tab) = self.captain_queue_tab(&mut sent, &project, open) else { continue };
             // A tab that is gone holds the queue until memory lets a Capitão tab open for it.
             if !free || self.tab(&tab, |t| t.runs()).unwrap_or(true) {
                 continue;
@@ -4468,7 +4471,8 @@ impl Machine {
                 Ok(()) => {
                     self.delegates.confirm_notice(&ids);
                     let typed = self.delegates.confirm_claim(claim);
-                    self.sent.lock().unwrap().started_on(&typed, &tab);
+                    sent.started_on(&typed, &tab);
+                    drop(sent);
                     self.emit_tabs();
                 }
                 Err(e) => {
@@ -12932,6 +12936,47 @@ pub(crate) mod tests {
         assert_eq!((&waiting["outcome"], &waiting["tab"]), (&json!("na_fila"), &json!(captain)), "{waiting}");
         assert!(waiting["waiting_for_memory"].as_str().unwrap().starts_with("Linux memory pressure is critical on "), "{waiting}");
         assert!(!m.view(&captain).unwrap().running, "a stopped Capitão does not start under critical pressure");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_message_handed_while_a_capitao_starts_on_what_waited_for_memory_is_typed_after_it_and_neither_is_lost() {
+        let (m, dir, captain) = limited_captain("held-start-race", TastePatch::default());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        let claude = dir.join("claude");
+        let script = "#!/bin/sh\nif [ \"$1 $2\" = \"auth status\" ]; then echo '{\"loggedIn\":true,\"email\":\"ana@acme.dev\"}'; exit 0; fi\nprintf '%s\\0' \"$@\" > \"$0.tmp.$PINNED_TAB\" && mv \"$0.tmp.$PINNED_TAB\" \"$0.$PINNED_TAB\"\nsleep 0.2\nstty raw -echo\nexec cat > \"$0.typed.$PINNED_TAB\"\n";
+        std::fs::write(&claude, script).unwrap();
+        reads_critical(&m, true);
+        let waiting = enqueue(&m, &path, "Ship it.", "r-1").unwrap();
+        assert_eq!((&waiting["outcome"], &waiting["tab"]), (&json!("na_fila"), &json!(captain)), "{waiting}");
+
+        // The Capitão's start on what waited reads its tastes from the hub, and the next message comes in meanwhile.
+        let (reading, read) = std::sync::mpsc::channel();
+        let reading = Mutex::new(reading);
+        m.set_hub(Arc::new(move |call| {
+            if matches!(call, HubCall::GetTastes) {
+                let _ = reading.lock().unwrap().send(());
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            Err("not this test's".into())
+        }));
+        reads_critical(&m, false);
+        read.recv_timeout(Duration::from_secs(15)).unwrap();
+        let handed = enqueue(&m, &path, "Drop the footer.", "r-2").unwrap();
+
+        let args = started(&claude, &captain);
+        m.record_event(hook(&captain, AgentStatus::Done));
+        let typed = || kept(&claude, "typed", &captain);
+        let start = Instant::now();
+        while !typed().ends_with('\r') && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let prompted = |line: &str| args.iter().any(|arg| arg == line);
+        assert_eq!(
+            (prompted("[Orchestrator] Ship it."), prompted("[Orchestrator] Drop the footer."), handed, typed()),
+            (true, false, json!({ "outcome": "na_fila", "position": 1, "tab": captain }), "\u{1b}[200~[Orchestrator] Drop the footer.\u{1b}[201~\r".to_owned())
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
