@@ -359,13 +359,17 @@ pub enum Call {
     /// path. `path` is absolute or starts with `~/`. Refused otherwise, for a file that isn't a
     /// picture, and past 8 MB.
     ReadImage { path: String },
-    /// `Vec<accounts::View>`: the built-in accounts, then the added ones, each as its CLI reports it.
+    /// `Vec<accounts::View>`: the built-in accounts the user did not remove, then the added ones,
+    /// each as its CLI reports it.
     ListAccounts,
+    /// `Vec<AccountId>`: the ids of the accounts `ListAccounts` lists, at once, since no CLI is asked.
+    AccountIds,
     /// `Vec<claude_models::ClaudeModel>`: Claude's models after keeping the rows of claude's
     /// /model menu that `lines`, a tab's screen, shows. Refused when the menu isn't on it.
     LearnModelMenu { lines: Vec<String> },
     /// The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`
-    /// when `key` is an OpenCode Go API key.
+    /// when `key` is an OpenCode Go API key. A login named as the provider's built-in account, or
+    /// any login of Cursor, is that built-in account, back on this machine if it was removed.
     AddAccount {
         provider: Provider,
         name: String,
@@ -376,8 +380,20 @@ pub enum Call {
     },
     /// The account's `accounts::View`. Refused for an account that signs in with a CLI login.
     SetAccountKey { account: AccountId, key: String },
-    /// `null`. Projects that ran under it fall back to the default account.
-    RemoveAccount { account: AccountId },
+    /// `null`. Forgets the account on this machine, built-in ones too, and deletes the Go key
+    /// pinned kept for it. Refused for the default account, and while a tab, task, project,
+    /// workflow or worker profile uses it. A removed built-in account stays removed. The hub fills
+    /// in `workflows`, the names of the account's workflows that run on it, and deletes the box
+    /// Claude token kept for it once the machine removed it. A linked machine refuses a call
+    /// without `workflows`, which did not go through the hub. `token_only` asks the hub to delete
+    /// only the box Claude token it kept for an account already removed, and never the account.
+    RemoveAccount {
+        account: AccountId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workflows: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        token_only: bool,
+    },
     /// The project's `ProjectView`. `account: null` runs it under the default account again.
     SetProjectAccount { path: String, account: Option<AccountId> },
     /// The id of the project's orchestrator tab: the one already open, else a new one, not yet started.
@@ -970,8 +986,10 @@ impl Call {
                 | Call::Checkout { .. }
                 | Call::ListProjects
                 | Call::ListAccounts
+                | Call::AccountIds
                 | Call::AddAccount { .. }
                 | Call::SetAccountKey { .. }
+                | Call::RemoveAccount { .. }
                 | Call::SignIn { .. }
                 | Call::SwitchAccount { .. }
                 | Call::SetModel { .. }
@@ -2474,6 +2492,7 @@ mod tests {
             }),
         );
         round_trip(Call::ListAccounts, json!({ "cmd": "list_accounts" }));
+        round_trip(Call::AccountIds, json!({ "cmd": "account_ids" }));
         round_trip(Call::AddAccount { provider: Provider::Codex, name: "Side".into(), auth: None, key: None }, json!({ "cmd": "add_account", "provider": "codex", "name": "Side" }));
         round_trip(
             Call::AddAccount { provider: Provider::Claude, name: "Go".into(), auth: Some(Auth::OpenCodeGo), key: Some("oc_sk_test".into()) },
@@ -2491,7 +2510,9 @@ mod tests {
             Call::SwitchAccount { tab: "tab-1".into(), account: "spare".into(), cols: 120, rows: 32 },
             json!({ "cmd": "switch_account", "tab": "tab-1", "account": "spare", "cols": 120, "rows": 32 }),
         );
-        round_trip(Call::RemoveAccount { account: "side".into() }, json!({ "cmd": "remove_account", "account": "side" }));
+        round_trip(Call::RemoveAccount { account: "side".into(), workflows: None, token_only: false }, json!({ "cmd": "remove_account", "account": "side" }));
+        round_trip(Call::RemoveAccount { account: "side".into(), workflows: Some(vec!["Fixer".into()]), token_only: false }, json!({ "cmd": "remove_account", "account": "side", "workflows": ["Fixer"] }));
+        round_trip(Call::RemoveAccount { account: "side".into(), workflows: None, token_only: true }, json!({ "cmd": "remove_account", "account": "side", "token_only": true }));
         round_trip(
             Call::SetProjectAccount { path: "/repo".into(), account: None },
             json!({ "cmd": "set_project_account", "path": "/repo", "account": null }),

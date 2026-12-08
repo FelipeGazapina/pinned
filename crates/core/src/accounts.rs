@@ -20,6 +20,19 @@ pub(crate) const STATUS_WAIT: Duration = Duration::from_secs(10);
 /// How long the 20 s machine report trusts a status the CLI gave, before it asks again.
 pub const STATUS_FRESH: Duration = Duration::from_secs(300);
 const FILE: &str = "accounts.json";
+/// The providers whose built-in account the user removed from this machine.
+const REMOVED_FILE: &str = "removed-accounts.json";
+
+/// What a call naming account `id` answers on a machine that has no such account.
+pub(crate) fn no_account(id: &str) -> String {
+    format!("no account {id} on this machine")
+}
+
+/// Why `id` is not removed while `users`, such as `project app` or `workflow Bugs`, run on it.
+pub fn used_by(id: &str, users: &[String]) -> String {
+    let projects = if users.iter().any(|u| u.starts_with("project ")) { " Pick another account for a project under Settings › Projects." } else { "" };
+    format!("{id} is used by: {}. Move or stop those first.{projects}", users.join(", "))
+}
 
 pub fn default_account() -> AccountId {
     DEFAULT.into()
@@ -287,8 +300,9 @@ impl View {
     }
 }
 
-/// The built-in account of each provider, and the ones the user added in `<dir>/accounts.json`,
-/// whose homes are `<dir>/accounts/<id>`.
+/// The built-in account of each provider the user did not remove, kept in
+/// `<dir>/removed-accounts.json`, and the ones the user added in `<dir>/accounts.json`, whose homes
+/// are `<dir>/accounts/<id>`.
 pub struct Accounts {
     dir: Option<PathBuf>,
     home: PathBuf,
@@ -297,6 +311,7 @@ pub struct Accounts {
     /// The homes the user exported for the built-in accounts.
     exported: ExportedHomes,
     added: Mutex<Vec<Account>>,
+    removed: Mutex<Vec<Provider>>,
 }
 
 /// The CLI homes the user exported in the shell the node started from, which the built-in
@@ -336,8 +351,10 @@ impl Accounts {
     /// The accounts kept in `dir`, or only the built-in ones without it. `home` is the user's,
     /// where the built-in accounts' CLIs keep their logins.
     pub fn load(dir: Option<&Path>, home: PathBuf) -> Accounts {
-        let added = dir.and_then(|d| std::fs::read(d.join(FILE)).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Accounts { dir: dir.map(Path::to_path_buf), home, claude_home: None, exported: ExportedHomes::default(), added: Mutex::new(added) }
+        let read = |file: &str| dir.and_then(|d| std::fs::read(d.join(file)).ok());
+        let added = read(FILE).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let removed = read(REMOVED_FILE).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Accounts { dir: dir.map(Path::to_path_buf), home, claude_home: None, exported: ExportedHomes::default(), added: Mutex::new(added), removed: Mutex::new(removed) }
     }
 
     /// The built-in accounts run on the homes the user exported.
@@ -357,11 +374,13 @@ impl Accounts {
         self
     }
 
-    /// The built-in accounts, then the added ones in the order they were added. One added before its
-    /// id became a provider's keeps it, and that provider has no built-in account while it does.
+    /// The built-in accounts the user did not remove, then the added ones in the order they were
+    /// added. One added before its id became a provider's keeps it, and that provider has no built-in
+    /// account while it does.
     pub fn list(&self) -> Vec<Account> {
         let added = self.added.lock().unwrap();
-        let builtin = Provider::ALL.into_iter().map(Account::builtin).filter(|builtin| added.iter().all(|a| a.id != builtin.id));
+        let removed = self.removed.lock().unwrap();
+        let builtin = Provider::ALL.into_iter().filter(|p| !removed.contains(p)).map(Account::builtin).filter(|builtin| added.iter().all(|a| a.id != builtin.id));
         builtin.chain(added.iter().cloned()).collect()
     }
 
@@ -371,16 +390,24 @@ impl Accounts {
 
     /// Adds an account with its own empty home, where signing in keeps its login. OpenCode Go is
     /// a Claude Code account: the same CLI, pointed at Go's gateway by a key kept beside the home.
+    /// A login named as the provider's built-in account, or any of a provider with one login, is
+    /// that built-in account, back when the user removed it.
     pub fn add(&self, provider: Provider, name: &str, auth: Auth) -> Result<Account, String> {
         let Some(dir) = &self.dir else { return Err("this machine keeps no accounts".into()) };
         if auth == Auth::OpenCodeGo && provider != Provider::Claude {
             return Err("OpenCode Go runs through Claude Code".into());
         }
-        if provider.spec().home_env.is_empty() {
-            return Err(format!("{} signs in only through its built-in account", provider.spec().name));
-        }
         let name = name.trim();
         let id = slug(name);
+        let one_login = provider.spec().home_env.is_empty();
+        if auth == Auth::Login && (one_login || id == provider.spec().builtin) {
+            if let Some(back) = self.restore(dir, provider)? {
+                return Ok(back);
+            }
+            if one_login && id != provider.spec().builtin {
+                return Err(format!("{} signs in only through its built-in account", provider.spec().name));
+            }
+        }
         if id.is_empty() {
             return Err("an account needs a name with a letter or digit".into());
         }
@@ -403,13 +430,30 @@ impl Accounts {
         Ok(account)
     }
 
-    /// Forgets the account. Its home stays on disk, so adding it again finds its login.
+    /// The built-in account of `provider`, listed again, when the user removed it.
+    fn restore(&self, dir: &Path, provider: Provider) -> Result<Option<Account>, String> {
+        let mut removed = self.removed.lock().unwrap();
+        if !removed.contains(&provider) {
+            return Ok(None);
+        }
+        let kept: Vec<Provider> = removed.iter().copied().filter(|p| *p != provider).collect();
+        save_removed(dir, &kept)?;
+        *removed = kept;
+        Ok(Some(Account::builtin(provider)))
+    }
+
+    /// Forgets the account on this machine. Its home stays on disk, so adding it again finds its
+    /// login, and a built-in account's CLI keeps the login it has outside pinned. Removing a
+    /// built-in account that is already gone changes nothing.
     pub fn remove(&self, id: &str) -> Result<(), String> {
-        let Some(account) = self.get(id) else { return Err(format!("no account {id} on this machine")) };
-        if account.is_builtin() {
-            return Err(format!("{id} is built in and can't be removed"));
+        if id == DEFAULT {
+            return Err(format!("{DEFAULT} is this machine's default account and can't be removed."));
         }
         let mut added = self.added.lock().unwrap();
+        let Some(account) = added.iter().find(|a| a.id == id).cloned() else {
+            drop(added);
+            return self.remove_builtin(id);
+        };
         added.retain(|a| a.id != id);
         save(self.dir.as_ref().expect("an added account has a folder"), &added)?;
         if account.auth == Auth::OpenCodeGo {
@@ -419,6 +463,18 @@ impl Accounts {
                     return Err(format!("could not delete {}'s key: {e}", account.id));
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn remove_builtin(&self, id: &str) -> Result<(), String> {
+        let Some(provider) = Provider::ALL.into_iter().find(|p| p.spec().builtin == id) else { return Err(no_account(id)) };
+        let Some(dir) = &self.dir else { return Err("this machine keeps no accounts".into()) };
+        let mut removed = self.removed.lock().unwrap();
+        if !removed.contains(&provider) {
+            let kept = [removed.as_slice(), &[provider]].concat();
+            save_removed(dir, &kept)?;
+            *removed = kept;
         }
         Ok(())
     }
@@ -541,6 +597,11 @@ fn save(dir: &Path, added: &[Account]) -> Result<(), String> {
     std::fs::write(dir.join(FILE), serde_json::to_vec_pretty(added).unwrap()).map_err(|e| format!("could not save the accounts: {e}"))
 }
 
+fn save_removed(dir: &Path, removed: &[Provider]) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join(REMOVED_FILE), serde_json::to_vec_pretty(removed).unwrap()).map_err(|e| format!("could not save the removed accounts: {e}"))
+}
+
 /// `Claude Teams` becomes `claude-teams`.
 fn slug(name: &str) -> String {
     let dashed: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
@@ -614,12 +675,27 @@ mod tests {
     }
 
     #[test]
+    fn a_built_in_account_the_user_did_not_remove_is_not_added_again() {
+        let dir = temp("add-builtin");
+        let accounts = Accounts::load(Some(&dir), "/Users/ana".into());
+        assert_eq!(accounts.add(Provider::Claude, "Claude", Auth::Login), Err("an account claude already exists".into()));
+        assert_eq!(accounts.add(Provider::Codex, "Codex", Auth::Login), Err("an account codex already exists".into()));
+        assert_eq!(accounts.add(Provider::Cursor, "Cursor", Auth::Login), Err("an account cursor already exists".into()));
+        assert_eq!(accounts.add(Provider::Antigravity, "Antigravity", Auth::Login), Err("an account antigravity already exists".into()));
+        assert_eq!(accounts.add(Provider::Cursor, "Other", Auth::Login), Err("Cursor signs in only through its built-in account".into()));
+        assert_eq!(ids(&accounts), ["claude", "codex", "cursor", "antigravity"]);
+        assert!(!dir.join(REMOVED_FILE).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn an_added_account_keeps_an_id_that_became_a_provider_s() {
         let dir = temp("taken-id");
         let old = Account { id: "antigravity".into(), provider: Provider::Claude, name: "Antigravity".into(), auth: Auth::Login };
         std::fs::write(dir.join(FILE), serde_json::to_vec(&[&old]).unwrap()).unwrap();
         let accounts = Accounts::load(Some(&dir), "/Users/ana".into());
         assert_eq!((ids(&accounts), accounts.get("antigravity")), (vec!["claude".into(), "codex".into(), "cursor".into(), "antigravity".into()], Some(old)));
+        assert_eq!(accounts.add(Provider::Antigravity, "Antigravity", Auth::Login), Err("an account antigravity already exists".into()));
         accounts.remove("antigravity").unwrap();
         assert_eq!(accounts.get("antigravity"), Some(Account::builtin(Provider::Antigravity)));
         let _ = std::fs::remove_dir_all(dir);
@@ -638,12 +714,33 @@ mod tests {
         let accounts = Accounts::load(Some(&dir), "/Users/ana".into());
         let work = accounts.add(Provider::Claude, "work", Auth::Login).unwrap();
         std::fs::write(dir.join("accounts/work/.credentials.json"), "{}").unwrap();
-        assert_eq!(accounts.remove("claude"), Err("claude is built in and can't be removed".into()));
+        assert_eq!(accounts.remove("claude"), Err("claude is this machine's default account and can't be removed.".into()));
         assert_eq!(accounts.remove("home"), Err("no account home on this machine".into()));
         assert_eq!(accounts.remove("work"), Ok(()));
         assert_eq!(ids(&Accounts::load(Some(&dir), "/Users/ana".into())), ["claude", "codex", "cursor", "antigravity"]);
         assert_eq!(accounts.add(Provider::Claude, "Work", Auth::Login).map(|a| accounts.home(&a)), Ok(accounts.home(&work)));
         assert!(dir.join("accounts/work/.credentials.json").is_file());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_removed_built_in_account_stays_removed_across_loads_until_it_is_added_back() {
+        let dir = temp("remove-builtin");
+        let accounts = Accounts::load(Some(&dir), "/Users/ana".into());
+        assert_eq!(accounts.remove("cursor"), Ok(()));
+        assert_eq!(accounts.remove("cursor"), Ok(()), "removing it again changes nothing");
+        assert_eq!(accounts.remove("codex"), Ok(()));
+        assert_eq!(ids(&accounts), ["claude", "antigravity"]);
+        assert_eq!(std::fs::read_to_string(dir.join(REMOVED_FILE)).unwrap(), "[\n  \"cursor\",\n  \"codex\"\n]");
+        let restarted = Accounts::load(Some(&dir), "/Users/ana".into());
+        assert_eq!((ids(&restarted), restarted.get("cursor")), (vec!["claude".to_owned(), "antigravity".to_owned()], None));
+        assert_eq!(restarted.add(Provider::Cursor, "Other", Auth::Login), Ok(Account::builtin(Provider::Cursor)), "Cursor has one login, its built-in account");
+        assert_eq!(restarted.add(Provider::Cursor, "Cursor", Auth::Login), Err("an account cursor already exists".into()), "once back, it is not added twice");
+        assert_eq!(restarted.add(Provider::Codex, "Codex", Auth::Login), Ok(Account::builtin(Provider::Codex)), "named as the built-in account, it is that account");
+        assert_eq!(ids(&Accounts::load(Some(&dir), "/Users/ana".into())), ["claude", "codex", "cursor", "antigravity"]);
+        assert_eq!(std::fs::read_to_string(dir.join(REMOVED_FILE)).unwrap(), "[]");
+        assert!(!dir.join("accounts").exists(), "a built-in account gets no home of pinned's");
+        assert_eq!(Accounts::load(None, "/Users/ana".into()).remove("cursor"), Err("this machine keeps no accounts".into()));
         let _ = std::fs::remove_dir_all(dir);
     }
 

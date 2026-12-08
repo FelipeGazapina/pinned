@@ -833,12 +833,25 @@
                 ]
               },
               {
-                "description": "`Vec<accounts::View>`: the built-in accounts, then the added ones, each as its CLI reports it.",
+                "description": "`Vec<accounts::View>`: the built-in accounts the user did not remove, then the added ones,\neach as its CLI reports it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
                     "type": "string",
                     "const": "list_accounts"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`Vec<AccountId>`: the ids of the accounts `ListAccounts` lists, at once, since no CLI is asked.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "account_ids"
                   }
                 },
                 "required": [
@@ -866,7 +879,7 @@
                 ]
               },
               {
-                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key.",
+                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key. A login named as the provider's built-in account, or\nany login of Cursor, is that built-in account, back on this machine if it was removed.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -924,7 +937,7 @@
                 ]
               },
               {
-                "description": "`null`. Projects that ran under it fall back to the default account.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub. `token_only` asks the hub to delete\nonly the box Claude token it kept for an account already removed, and never the account.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -933,6 +946,18 @@
                   },
                   "account": {
                     "type": "string"
+                  },
+                  "workflows": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "token_only": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -16962,12 +16987,25 @@
                 ]
               },
               {
-                "description": "`Vec<accounts::View>`: the built-in accounts, then the added ones, each as its CLI reports it.",
+                "description": "`Vec<accounts::View>`: the built-in accounts the user did not remove, then the added ones,\neach as its CLI reports it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
                     "type": "string",
                     "const": "list_accounts"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`Vec<AccountId>`: the ids of the accounts `ListAccounts` lists, at once, since no CLI is asked.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "account_ids"
                   }
                 },
                 "required": [
@@ -16995,7 +17033,7 @@
                 ]
               },
               {
-                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key.",
+                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key. A login named as the provider's built-in account, or\nany login of Cursor, is that built-in account, back on this machine if it was removed.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -17053,7 +17091,7 @@
                 ]
               },
               {
-                "description": "`null`. Projects that ran under it fall back to the default account.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub. `token_only` asks the hub to delete\nonly the box Claude token it kept for an account already removed, and never the account.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -17062,6 +17100,18 @@
                   },
                   "account": {
                     "type": "string"
+                  },
+                  "workflows": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "token_only": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -94884,12 +94934,25 @@
                 ]
               },
               {
-                "description": "`Vec<accounts::View>`: the built-in accounts, then the added ones, each as its CLI reports it.",
+                "description": "`Vec<accounts::View>`: the built-in accounts the user did not remove, then the added ones,\neach as its CLI reports it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
                     "type": "string",
                     "const": "list_accounts"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`Vec<AccountId>`: the ids of the accounts `ListAccounts` lists, at once, since no CLI is asked.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "account_ids"
                   }
                 },
                 "required": [
@@ -94917,7 +94980,7 @@
                 ]
               },
               {
-                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key.",
+                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key. A login named as the provider's built-in account, or\nany login of Cursor, is that built-in account, back on this machine if it was removed.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -94975,7 +95038,7 @@
                 ]
               },
               {
-                "description": "`null`. Projects that ran under it fall back to the default account.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub. `token_only` asks the hub to delete\nonly the box Claude token it kept for an account already removed, and never the account.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -94984,6 +95047,18 @@
                   },
                   "account": {
                     "type": "string"
+                  },
+                  "workflows": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "token_only": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -100981,12 +101056,25 @@
                 ]
               },
               {
-                "description": "`Vec<accounts::View>`: the built-in accounts, then the added ones, each as its CLI reports it.",
+                "description": "`Vec<accounts::View>`: the built-in accounts the user did not remove, then the added ones,\neach as its CLI reports it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
                     "type": "string",
                     "const": "list_accounts"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`Vec<AccountId>`: the ids of the accounts `ListAccounts` lists, at once, since no CLI is asked.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "account_ids"
                   }
                 },
                 "required": [
@@ -101014,7 +101102,7 @@
                 ]
               },
               {
-                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key.",
+                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key. A login named as the provider's built-in account, or\nany login of Cursor, is that built-in account, back on this machine if it was removed.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -101072,7 +101160,7 @@
                 ]
               },
               {
-                "description": "`null`. Projects that ran under it fall back to the default account.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub. `token_only` asks the hub to delete\nonly the box Claude token it kept for an account already removed, and never the account.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -101081,6 +101169,18 @@
                   },
                   "account": {
                     "type": "string"
+                  },
+                  "workflows": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "token_only": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
