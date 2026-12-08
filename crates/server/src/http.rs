@@ -84,7 +84,7 @@ const PING: Duration = Duration::from_secs(25);
 /// `Config::silent` in production.
 pub const SILENT: Duration = Duration::from_secs(60);
 /// How long a socket may take to send its close frame and close.
-const CLOSE_WAIT: Duration = Duration::from_secs(5);
+pub const CLOSE_WAIT: Duration = Duration::from_secs(5);
 const INSTALL: &str = include_str!("install.sh");
 /// Bounds on one shared dictation, checked before it reaches the learning database.
 const DICTATION_TEXT_CHARS: usize = 20_000;
@@ -138,8 +138,9 @@ pub struct Server {
     silent: Duration,
 }
 
-/// The hub's listener. Each connection notes when it last read a byte, which its socket's silence
-/// check reads (`Peer::heard`).
+/// The hub's listener. Each connection notes when it last heard from its peer: a read that brought
+/// bytes, or a write that made progress after waiting on the peer. Its socket's silence check reads
+/// that (`Peer::heard`).
 pub struct Hearing(pub tokio::net::TcpListener);
 
 impl axum::serve::Listener for Hearing {
@@ -156,7 +157,7 @@ impl axum::serve::Listener for Hearing {
     }
 }
 
-/// Who sent a request: the address it came from, and when its connection last read a byte.
+/// Who sent a request: the address it came from, and when its connection last heard from it.
 #[derive(Clone)]
 pub struct Peer {
     pub(crate) addr: SocketAddr,
@@ -951,9 +952,10 @@ async fn client_socket(State(server): State<Arc<Server>>, ConnectInfo(peer): Con
 /// Serves a signed-in socket until its peer leaves, falls silent, falls behind or the hub goes
 /// away: writes what `outbox` holds and a ping now and then, and hands each text frame it reads to
 /// `text`. The peer is silent once `heard` hears nothing from it for `silent`, so a peer still
-/// sending or still taking one big frame is not. Reading and writing run side by side: a frame that waits on a peer that is
-/// not reading never stops the hub from reading the peer's frames, answering its pings or noticing
-/// its silence, a full outbox or the hub going away. `ended` is the close sent once `outbox` ends.
+/// sending or still taking one big frame is not. Reading and writing run side by side: a frame that
+/// waits on a peer that is not reading never stops the hub from reading the peer's frames,
+/// answering its pings or noticing its silence, a full outbox or the hub going away. `ended` is the
+/// close sent once `outbox` ends.
 #[allow(clippy::too_many_arguments)]
 async fn pump(hub: &Hub, socket: WebSocket, mut outbox: OutboxQueue, overflowed: &tokio::sync::Notify, heard: &LastHeard, silent: Duration, ended: Option<Message>, mut text: impl FnMut(&str)) {
     let (mut sink, mut stream) = socket.split();

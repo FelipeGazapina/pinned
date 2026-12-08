@@ -991,7 +991,8 @@ enum DialError {
 }
 
 /// Opens the machine's socket to the hub at `url`, giving up once the TCP, TLS and WebSocket
-/// handshakes together take longer than `DIAL_WAIT`. Answers it with when its TCP stream last read a byte.
+/// handshakes together take longer than `DIAL_WAIT`. Answers it with when its TCP stream last heard
+/// from the hub: a read that brought bytes, or a write that made progress after waiting on the hub.
 async fn dial(url: &str) -> Result<(WebSocketStream<MaybeTlsStream<Heard<TcpStream>>>, LastHeard), DialError> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::error::{Error, UrlError};

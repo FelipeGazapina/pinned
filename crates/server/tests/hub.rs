@@ -2169,10 +2169,9 @@ enum Way {
     Down,
 }
 
-/// A line to `upstream` that carries at most 64 KiB every 5 ms the `slow` way, about 12 MB/s, and
-/// the other way at full speed: a frame as big as a sync call makes takes about 5 s to cross it the
-/// slow way, and no pause on it is near a second. Answers its address and the bytes it has carried down.
-fn slow_line(upstream: std::net::SocketAddr, slow: Way) -> (String, Arc<AtomicU64>) {
+/// A line to `upstream` that carries at most 64 KiB every `pause` the `slow` way, and the other way
+/// at full speed, so no pause on it is near a second. Answers its address and the bytes it has carried down.
+fn slow_line(upstream: std::net::SocketAddr, slow: Way, pause: Duration) -> (String, Arc<AtomicU64>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let carried = Arc::new(AtomicU64::new(0));
@@ -2186,7 +2185,7 @@ fn slow_line(upstream: std::net::SocketAddr, slow: Way) -> (String, Arc<AtomicU6
                     let mut buf = vec![0u8; 64 << 10];
                     while let Ok(n @ 1..) = from.read(&mut buf) {
                         if way == slow {
-                            std::thread::sleep(Duration::from_millis(5));
+                            std::thread::sleep(pause);
                         }
                         if to.write_all(&buf[..n]).is_err() {
                             break;
@@ -2203,25 +2202,63 @@ fn slow_line(upstream: std::net::SocketAddr, slow: Way) -> (String, Arc<AtomicU6
     (url, carried)
 }
 
+/// `message` as `count` text frames of one size, all but the last unfinished.
+fn fragments(message: Message, count: usize) -> Vec<Message> {
+    use tungstenite::protocol::frame::coding::{Data, OpCode};
+    let data = message.into_data();
+    let size = data.len().div_ceil(count);
+    (0..count)
+        .map(|i| {
+            let opcode = OpCode::Data(if i == 0 { Data::Text } else { Data::Continue });
+            Message::Frame(tungstenite::protocol::frame::Frame::message(data.slice(i * size..data.len().min((i + 1) * size)), opcode, i + 1 == count))
+        })
+        .collect()
+}
+
+/// Pings the hub on `ws` and waits for its pong. Answers how long the pong took and when it came.
+fn ping(ws: &mut WebSocket<MaybeTlsStream<TcpStream>>) -> (Duration, Instant) {
+    ws.send(Message::Ping(b"beat".to_vec().into())).unwrap();
+    let start = Instant::now();
+    loop {
+        match ws.read() {
+            Ok(Message::Pong(_)) => return (start.elapsed(), Instant::now()),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(error)) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                assert!(start.elapsed() < WAIT, "the hub never answered the ping");
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
 #[test]
-fn the_hub_keeps_a_socket_whose_frame_takes_longer_than_the_silence_window_to_arrive() {
+fn the_hub_keeps_a_socket_whose_frames_take_longer_than_the_silence_window_to_arrive_and_answers_its_pings_between_them() {
     const WINDOW: Duration = Duration::from_secs(2);
     let hub = TestHub::start_with_silence("slow_uplink", WINDOW);
-    let (line, _) = slow_line(http_addr(&hub.url), Way::Up);
-    // 52 MiB of base64 in one frame, about as big as a sync call makes.
+    // At most about 10 MiB/s, so each 26 MiB frame takes over 2.5 s to cross.
+    let (line, _) = slow_line(http_addr(&hub.url), Way::Up, Duration::from_millis(6));
+    // 52 MiB of base64 in one message, about as big as a sync call makes.
     let data = base64::engine::general_purpose::STANDARD.encode(vec![7u8; 39 << 19]);
     let mut heard = vec![];
     for side in machine_and_client(&hub.url) {
         // Made before the socket opens, since making it takes this test's build longer than the window.
         let push = side.push(1, &[(&format!("claude/{}-one.jsonl", side.name), &data), (&format!("claude/{}-two.jsonl", side.name), &data)]);
         let mut ws = side.connect(&line);
-        let start = Instant::now();
-        ws.send(push).unwrap_or_else(|e| panic!("the hub dropped the {} in the middle of its push: {e}", side.name));
+        let mut pongs = vec![ping(&mut ws)];
+        for frame in fragments(push, 2) {
+            ws.send(frame).unwrap_or_else(|e| panic!("the hub dropped the {} in the middle of its push: {e}", side.name));
+            pongs.push(ping(&mut ws));
+        }
         let reply = read_machine(&mut ws, |frame| frame["type"] == "reply" && frame["id"] == 1);
-        assert!(start.elapsed() > WINDOW, "the {}'s push took {:?}, within the silence window, so it proves nothing", side.name, start.elapsed());
-        heard.push(format!("the {}'s push answered {}", side.name, reply["ok"]));
+        for pair in pongs.windows(2) {
+            let crossing = pair[1].1 - pair[0].1;
+            assert!(crossing > WINDOW, "a frame of the {}'s push took {crossing:?} between pongs, within the silence window, so it proves nothing", side.name);
+        }
+        let slowest = pongs.iter().map(|(took, _)| *took).max().unwrap();
+        assert!(slowest < WINDOW, "the hub took {slowest:?} to answer a ping of the {}'s push", side.name);
+        heard.push(format!("the {}'s push answered {} and its {} pings within the window", side.name, reply["ok"], pongs.len()));
     }
-    assert_eq!(heard, ["the machine's push answered null", "the client's push answered null"]);
+    assert_eq!(heard, ["the machine's push answered null and its 3 pings within the window", "the client's push answered null and its 3 pings within the window"]);
 }
 
 /// A client of the hub at `url`, through `line`, that pushes 30 MiB and then asks for it back.
@@ -2240,7 +2277,9 @@ fn a_client_asking_for_a_big_reply(url: &str, line: &str) -> WebSocket<MaybeTlsS
 fn the_hub_keeps_a_client_that_takes_a_reply_longer_than_the_silence_window_and_sends_nothing() {
     const WINDOW: Duration = Duration::from_secs(2);
     let hub = TestHub::start_with_silence("slow_downlink", WINDOW);
-    let (line, carried) = slow_line(http_addr(&hub.url), Way::Down);
+    // At most about 3 MiB/s, so the 40 MiB reply takes over 13 s to come down: a hub that dropped
+    // the client a window after it last sent could not finish the reply in the close wait it gives.
+    let (line, carried) = slow_line(http_addr(&hub.url), Way::Down, Duration::from_millis(20));
     let mut ws = a_client_asking_for_a_big_reply(&hub.url, &line);
     // The client pings while the hub makes the reply, which can take a loaded test the whole
     // window, and sends nothing once a MiB of the reply has gone down the line.
@@ -2255,33 +2294,21 @@ fn the_hub_keeps_a_client_that_takes_a_reply_longer_than_the_silence_window_and_
             Ok(Message::Text(text)) => {
                 let frame: Value = serde_json::from_str(&text).unwrap();
                 if frame["type"] == "reply" && frame["id"] == 2 {
-                    break frame;
+                    break format!("the pull with {} bytes of data", frame["ok"][0]["data"].as_str().unwrap().len());
                 }
             }
-            Ok(_) => {}
-            Err(tungstenite::Error::Io(error)) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                assert!(asked.elapsed() < WAIT * 2, "the reply never came");
-            }
-            Err(error) => panic!("{error}"),
-        }
-    };
-    assert!(sent.elapsed() > WINDOW, "the reply came {:?} after the client last sent, within the silence window, so it proves nothing", sent.elapsed());
-    let mut heard = vec![format!("the pull with {} bytes of data", reply["ok"][0]["data"].as_str().unwrap().len())];
-
-    ws.send(Message::Ping(b"beat".to_vec().into())).unwrap();
-    let start = Instant::now();
-    heard.push(loop {
-        match ws.read() {
-            Ok(Message::Pong(payload)) if payload == "beat" => break "pong beat".to_owned(),
             Ok(Message::Close(close)) => break format!("closed with {close:?}"),
             Ok(_) => {}
             Err(tungstenite::Error::Io(error)) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                assert!(start.elapsed() < WAIT, "the hub never answered the ping");
+                assert!(asked.elapsed() < WAIT * 3, "the reply never came");
             }
             Err(error) => break error.to_string(),
         }
-    });
-    assert_eq!(heard, ["the pull with 41943040 bytes of data", "pong beat"]);
+    };
+    let quiet = sent.elapsed();    assert_eq!(reply, "the pull with 41943040 bytes of data");
+    let dropped_and_drained = WINDOW + pinned_server::http::CLOSE_WAIT;
+    assert!(quiet > dropped_and_drained, "the reply came {quiet:?} after the client last sent, within {dropped_and_drained:?}, so it proves nothing");
+    ping(&mut ws);
 }
 
 #[test]
