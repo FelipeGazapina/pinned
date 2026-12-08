@@ -653,7 +653,9 @@ async fn message_orchestrator(ctx: &Ctx<'_>, args: &Value) -> Result<Value, Stri
     }
     let machine = project.machine.as_str();
     let _held = ctx.hub.hold_captain(&ctx.account, machine, &project.path).await;
-    let opened = ctx.hub.call_machine(&ctx.account, machine, Call::OpenOrchestrator { path: project.path.clone() }, CALL_WAIT).await;
+    // An outside agent is in no Full access: as `act_for` with no session, a Captain it opens asks for permissions.
+    let open = json!({ "cmd": "open_orchestrator", "path": project.path });
+    let opened = ctx.hub.call_machine(&ctx.account, machine, Call::ActFor { caller: String::new(), call: open }, CALL_WAIT).await;
     // Opening is idempotent on the machine, so a lost answer did nothing a retry would repeat.
     let tab = match opened.map(|v| v.as_str().map(str::to_owned)) {
         Ok(Some(tab)) => tab,
