@@ -792,6 +792,7 @@ mod tests {
             "echo $'\\c\\' ; rm -rf ~/Documents # '",
             // A `\ ` before a `#` makes it no comment, so the `'` opens a quote, as the lexer reads it.
             "cd ~/Documents || exit 1; echo \\ #'\n' && (cd {work} || exit 1) && rm -rf old",
+            "cd ~/Documents || exit 1; echo \\;#'\n' && (cd {work} || exit 1) && rm -rf old",
             "cd ~/Documents || exit 1; echo \\\u{00a0}#'\n' && (cd {work} || exit 1) && rm -rf old",
         ] {
             assert_eq!(route(&f, &real_tmp, &sub(&f, command)), Route::Owner, "{command}");
