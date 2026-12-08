@@ -5410,6 +5410,36 @@ fn started_skipping(fleet: &Fleet, tab: &str) -> bool {
     launches(&fleet.mac_dir, tab).lines().any(|arg| arg == "--dangerously-skip-permissions")
 }
 
+/// From another machine, an act types into, wakes, starts or restarts a tab in Full access only for
+/// the user's global orchestrator in Full access: a session in auto there is refused.
+#[test]
+fn from_another_machine_only_the_global_orchestrator_in_full_access_drives_a_tab_in_full_access() {
+    let mut fleet = Fleet::start("drive_full_remote");
+    let (mac, mini, global) = (fleet.mac_id.clone(), fleet.mini_id.clone(), fleet.global.clone());
+    fleet.client.wait("the global orchestrator in Full access at the hub", |f| orchestrator_mode(f, &mini, &global, true, false));
+    let owner = fleet.mac.machine.open_tab(Some(fleet.site.clone()), true).unwrap();
+    fleet.mac.machine.start_claude(&owner, 80, 24).unwrap();
+    assert!(started_skipping(&fleet, &owner), "the user's own tab runs in Full access");
+    let has = |f: &Value, machine: &str, tab: &str| f["type"] == "event" && f["machine"] == machine && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == tab);
+    fleet.client.wait("mac's tab in Full access at the hub", |f| has(f, &mac, &owner) && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == owner.as_str() && t["bypass"] == true));
+    let auto = fleet.mini.machine.open_tab(Some(fleet.mini_dir.display().to_string()), false).unwrap();
+    fleet.client.wait("mini's session in auto at the hub", |f| has(f, &mini, &auto));
+    let refused = |action: &str| {
+        Err(format!(
+            "{action} is refused: {owner} runs in Full access on that machine, skipping its permission prompts, and from another machine only the user's global orchestrator in Full access may type into it, wake, start or restart it"
+        ))
+    };
+    let restart = json!({ "tab": owner, "cols": 80, "rows": 24 });
+
+    assert_eq!(act_on(&fleet.mini_dir, &auto, &mac, "prompt", json!({ "tab": owner, "text": "Ship it." })), refused("prompt"));
+    assert_eq!(act_on(&fleet.mini_dir, &auto, &mac, "restart_claude", restart.clone()), refused("restart_claude"));
+    assert_eq!(launches(&fleet.mac_dir, &owner).lines().filter(|arg| *arg == "--dangerously-skip-permissions").count(), 1, "a refused restart started it again");
+
+    ran(act_on(&fleet.mini_dir, &global, &mac, "prompt", json!({ "tab": owner, "text": "Ship it." })));
+    ran(act_on(&fleet.mini_dir, &global, &mac, "restart_claude", restart));
+    wait_for("the restart", || launches(&fleet.mac_dir, &owner).lines().filter(|arg| *arg == "--dangerously-skip-permissions").count() == 2);
+}
+
 /// A Capitão that runs no session starts on a message from the user's own global orchestrator on
 /// another machine in that orchestrator's Full access, whatever it last ran in.
 #[test]

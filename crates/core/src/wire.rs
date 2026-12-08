@@ -868,7 +868,14 @@ pub enum Call {
     /// What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this
     /// machine, as the hub passes on that session's `act`. A call that starts a session holds it to
     /// the caller's delegation limits (`surface::Action::starts_work`).
-    ActFor { caller: TabId, call: Value },
+    /// `global` is the hub's word that the session asking from another machine, which `caller`
+    /// cannot name here, is the user's global orchestrator in Full access.
+    ActFor {
+        caller: TabId,
+        call: Value,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        global: bool,
+    },
     /// `true` once `text` is queued for the tab, as worker reports are: typed once its session is
     /// idle. A `tab` gone since, as after a restart, is found by its Claude `session`. `false` when
     /// no tab has it. A repeat of `id` queues nothing.

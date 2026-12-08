@@ -3504,7 +3504,7 @@
                 ]
               },
               {
-                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).",
+                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).\n`global` is the hub's word that the session asking from another machine, which `caller`\ncannot name here, is the user's global orchestrator in Full access.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -3514,7 +3514,10 @@
                   "caller": {
                     "type": "string"
                   },
-                  "call": true
+                  "call": true,
+                  "global": {
+                    "type": "boolean"
+                  }
                 },
                 "required": [
                   "cmd",
@@ -19614,7 +19617,7 @@
                 ]
               },
               {
-                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).",
+                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).\n`global` is the hub's word that the session asking from another machine, which `caller`\ncannot name here, is the user's global orchestrator in Full access.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -19624,7 +19627,10 @@
                   "caller": {
                     "type": "string"
                   },
-                  "call": true
+                  "call": true,
+                  "global": {
+                    "type": "boolean"
+                  }
                 },
                 "required": [
                   "cmd",
@@ -97563,7 +97569,7 @@
                 ]
               },
               {
-                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).",
+                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).\n`global` is the hub's word that the session asking from another machine, which `caller`\ncannot name here, is the user's global orchestrator in Full access.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -97573,7 +97579,10 @@
                   "caller": {
                     "type": "string"
                   },
-                  "call": true
+                  "call": true,
+                  "global": {
+                    "type": "boolean"
+                  }
                 },
                 "required": [
                   "cmd",
@@ -103641,7 +103650,7 @@
                 ]
               },
               {
-                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).",
+                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).\n`global` is the hub's word that the session asking from another machine, which `caller`\ncannot name here, is the user's global orchestrator in Full access.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -103651,7 +103660,10 @@
                   "caller": {
                     "type": "string"
                   },
-                  "call": true
+                  "call": true,
+                  "global": {
+                    "type": "boolean"
+                  }
                 },
                 "required": [
                   "cmd",
