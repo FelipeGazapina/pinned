@@ -1103,6 +1103,7 @@ impl Tab {
             model: self.model.clone(),
             permission_mode: self.permission_mode.clone().filter(|_| !self.permission_unknown),
             spawned_by: None,
+            opened_by: None,
             read_only: self.read_only,
         })
     }
@@ -6431,7 +6432,7 @@ impl Machine {
             return vec![];
         };
         let now = unix_now();
-        let restored: Vec<(TabId, Option<String>)> = sessions::load(file)
+        let restored: Vec<(TabId, Option<String>, Option<String>)> = sessions::load(file)
             .into_iter()
             .filter(|s| s.cwd.is_dir())
             .filter_map(|s| {
@@ -6453,19 +6454,22 @@ impl Machine {
                         t.make_read_only();
                     }
                 });
-                Some((id, s.spawned_by))
+                Some((id, s.spawned_by, s.opened_by))
             })
             .collect();
         {
             let mut tabs = self.tabs.lock().unwrap();
-            for (id, parent) in &restored {
-                let parent = parent.as_ref().and_then(|session| tabs.iter().find(|(other, t)| *other != id && t.claude_session.as_ref() == Some(session)).map(|(other, _)| other.clone()));
+            for (id, parent, opener) in &restored {
+                let tab_of = |session: &String| tabs.iter().find(|(other, t)| *other != id && t.claude_session.as_ref() == Some(session)).map(|(other, _)| other.clone());
+                let parent = parent.as_ref().and_then(tab_of);
+                // An opener that did not come back leaves the tab an agent's still, driven by none of its own.
+                let opener = opener.as_ref().map(|session| tab_of(session).unwrap_or_default());
                 if let Some(tab) = tabs.get_mut(id) {
-                    tab.spawned_by = parent;
+                    (tab.spawned_by, tab.opened_by) = (parent, opener);
                 }
             }
         }
-        let ids: Vec<TabId> = restored.into_iter().map(|(id, _)| id).collect();
+        let ids: Vec<TabId> = restored.into_iter().map(|(id, ..)| id).collect();
         // A turn that asked before the restart still waits on the user.
         for id in ids.iter().filter(|id| self.tab(id, |t| !t.interrupted).unwrap_or(false)) {
             self.note_question(id, self.last_reply(id));
@@ -8662,8 +8666,10 @@ impl Machine {
         let Some(file) = self.sessions_file.as_ref().filter(|_| !self.quitting.load(Ordering::SeqCst)) else { return };
         let saved: Vec<sessions::Saved> = {
             let tabs = self.tabs.lock().unwrap();
-            let parent_session = |t: &Tab| tabs.get(t.spawned_by.as_ref()?)?.claude_session.clone();
-            let mut open: Vec<(u32, sessions::Saved)> = tabs.iter().filter_map(|(id, t)| Some((tab_number(id), sessions::Saved { spawned_by: parent_session(t), ..t.saved()? }))).collect();
+            let session_of = |tab: &Option<TabId>| tabs.get(tab.as_ref()?)?.claude_session.clone();
+            let opener = |t: &Tab| t.opened_by.as_ref().map(|_| session_of(&t.opened_by).unwrap_or_default());
+            let mut open: Vec<(u32, sessions::Saved)> =
+                tabs.iter().filter_map(|(id, t)| Some((tab_number(id), sessions::Saved { spawned_by: session_of(&t.spawned_by), opened_by: opener(t), ..t.saved()? }))).collect();
             open.sort_by_key(|(n, _)| *n);
             open.into_iter().map(|(_, s)| s).collect()
         };
@@ -10074,6 +10080,44 @@ pub(crate) mod tests {
         let tabs = after.restore_tabs();
         let parents: Vec<_> = tabs.iter().map(|id| after.view(id).unwrap().spawned_by).collect();
         assert_eq!(parents, [None, Some(tabs[0].clone()), Some(tabs[1].clone())], "the restored tabs nest under their restored parents");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A tab an agent's act opened is one still after a restart, never one the user opened: its
+    /// opener, restored too, is its opener again, and one whose opener was on another machine
+    /// stays opened from there.
+    #[test]
+    #[cfg(unix)]
+    fn a_tab_an_agents_act_opened_stays_one_after_a_restart() {
+        let root = temp("restore-opened");
+        let app = root.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        let before = accounts_machine(&root);
+        let open = |session: &str, env: Vec<(String, String)>, by: Option<&str>| {
+            let tab = before.add_tab(app.clone(), Account::builtin(Provider::Claude), vec![], env, true, Some(session.into()));
+            before.tab(&tab, |t| t.opened_by = by.map(str::to_owned)).unwrap();
+            tab
+        };
+        let captain = open("s-captain", role_env(Role::Orchestrator, &app), None);
+        open("s-opened", vec![], Some(&captain));
+        open("s-remote", vec![], Some(""));
+        open("s-plain", vec![], None);
+        before.quit();
+
+        let after = accounts_machine(&root);
+        let tabs = after.restore_tabs();
+        let opened: Vec<_> = tabs.iter().map(|id| after.tab(id, |t| (t.claude_session.clone().unwrap(), t.opened_by.clone(), t.opened_by_user())).unwrap()).collect();
+        assert_eq!(
+            opened,
+            [
+                ("s-captain".to_owned(), None, false),
+                ("s-opened".to_owned(), Some(tabs[0].clone()), false),
+                ("s-remote".to_owned(), Some(String::new()), false),
+                ("s-plain".to_owned(), None, true),
+            ],
+            "a tab an agent opened came back as one the user opened"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -15125,6 +15169,7 @@ echo '{"type":"result","result":"ok"}'
                 permission_mode: Some("plan".into()),
                 cut_by_sleep: None,
                 spawned_by: None,
+                opened_by: None,
                 read_only: false,
             }],
         )
@@ -15155,6 +15200,7 @@ echo '{"type":"result","result":"ok"}'
             permission_mode: Some("bypassPermissions".into()),
             cut_by_sleep: None,
             spawned_by: None,
+            opened_by: None,
             read_only: false,
         };
         sessions::save(&root.join("sessions.json"), &[saved("s-plain", vec![]), saved("s-worker", role_env(Role::Worker, &repo)), saved("s-captain", role_env(Role::Orchestrator, &repo))]).unwrap();
