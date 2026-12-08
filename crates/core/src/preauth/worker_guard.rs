@@ -168,7 +168,7 @@ fn hold(payload: &str, env: &GuardEnv) -> Option<Hold> {
         let line = clear(command).filter(|_| !owners);
         let (work, scratch) = (walk(&worktree), scratch.as_deref().map(walk));
         let inside = |p: &Path| p.starts_with(&work) || scratch.as_ref().is_some_and(|s| p.starts_with(s));
-        let escalation = line.and_then(|cmds| delete_route(command, &named(&cmds, &cwd, &env.home), &found, inside, env));
+        let escalation = line.and_then(|cmds| delete_route(command, &named(&cmds, &cwd, &env.home)?, &found, inside, env));
         (NeverItem::DeleteOutside.label(), escalation)
     } else if is(NeverItem::ForcePush) {
         (NeverItem::ForcePush.label(), None)
@@ -247,8 +247,10 @@ impl Named {
 }
 
 /// What the `rm` and `rmdir` of a clear line name: each word after the flags, unquoted, its `~`
-/// the home, from the folder of the `cd` before it, else from `cwd`.
-fn named(cmds: &[Simple], cwd: &Path, home: &Path) -> Vec<Named> {
+/// the home, from the folder of the `cd` before it, else from `cwd`. `None` when a word that starts
+/// with `-` follows an operand: the BSD `rm` of macOS stops reading flags at the first operand, so
+/// it deletes that word, and the never list reads it as a flag.
+fn named(cmds: &[Simple], cwd: &Path, home: &Path) -> Option<Vec<Named>> {
     let mut dir = cwd.to_owned();
     let mut out = vec![];
     for c in cmds {
@@ -258,9 +260,12 @@ fn named(cmds: &[Simple], cwd: &Path, home: &Path) -> Vec<Named> {
         if !DELETES.contains(&c.words[0]) {
             continue;
         }
-        let mut operands = false;
+        let (mut operands, mut seen) = (false, false);
         for word in &c.words[1..] {
             let text = word.replace(['\'', '"'], "");
+            if !operands && text.starts_with('-') && seen {
+                return None;
+            }
             if !operands && text == "--" {
                 operands = true;
                 continue;
@@ -268,6 +273,7 @@ fn named(cmds: &[Simple], cwd: &Path, home: &Path) -> Vec<Named> {
             if !operands && text.starts_with('-') && text.len() > 1 {
                 continue;
             }
+            seen = true;
             let text = match text.strip_prefix('~') {
                 Some(rest) => format!("{}{rest}", home.display()),
                 None => text,
@@ -281,7 +287,7 @@ fn named(cmds: &[Simple], cwd: &Path, home: &Path) -> Vec<Named> {
             });
         }
     }
-    out
+    Some(out)
 }
 
 /// Whether the `cd` at `k` goes where its one word says or stops the line: an absolute path with
@@ -829,6 +835,23 @@ mod tests {
             ("rm -rf /tmp/x/old 1>/dev/null 2>&1", Route::Up(Decider::Captain)),
         ] {
             assert_eq!(route(&f, &env, command), want, "{command}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_dash_word_after_an_operand_that_macos_rm_deletes_keeps_the_line_with_the_owner() {
+        let f = fx(false);
+        std::fs::create_dir_all(f.home.join("Documents")).unwrap();
+        let up = "../../../../../../../../../../../..";
+        for command in [
+            "mkdir -p -- -d && rm -rf {tmpdir}/x -d/{up}{home}/Documents",
+            "mkdir -p -- -d && rm -rf /tmp/x -d/{up}{home}/Documents",
+            "cd {home}/Documents || exit 1; rm -rf {tmpdir}/x -*",
+            "cd {home}/Documents || exit 1; rm -rf /tmp/x -*",
+        ] {
+            let command = sub(&f, &command.replace("{up}", up));
+            assert_eq!(route(&f, &f.env, &command), Route::Owner, "{command}");
         }
     }
 
