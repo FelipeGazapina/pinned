@@ -105,7 +105,7 @@ const listed = (machines) => (machines.length < 2 ? machines.join("") : `${machi
  * removal. A hub before `have` and `unanswered` counts every machine it names as having it. */
 function tokenKeptOf(id, name, answer) {
   const have = answer.have ?? answer.machines ?? [];
-  return { id, name, why: answer.box_claude_token_kept, have, unanswered: answer.have ? (answer.unanswered ?? []) : [] };
+  return { id, name, why: answer.box_claude_token_kept, have, unanswered: answer.have ? (answer.unanswered ?? []) : [], boxes: answer.boxes ?? [] };
 }
 
 /** The account the hub removed while its box Claude token stayed: kept for the machines that have
@@ -118,9 +118,11 @@ function tokenKeptHtml(accounts) {
   const where = esc(accountsWhere());
   if (kept.have.length) return `<div class="card token-kept" data-account="${esc(kept.id)}"><p>${esc(kept.name)} is removed from ${where}. The hub keeps its box Claude token: ${esc(kept.why)}.</p></div>`;
   const one = kept.unanswered.length === 1;
-  const why = kept.unanswered.length
-    ? `${esc(kept.name)} is removed from ${where}. The hub keeps its box Claude token for now: ${esc(listed(kept.unanswered))} did not answer, so it cannot tell whether ${one ? "it still has" : "they still have"} ${esc(kept.name)}. Delete the token again once ${one ? "it is" : "they are"} online.`
-    : `${esc(kept.name)} is removed from ${where}, but the hub could not delete its box Claude token: ${esc(kept.why)}`;
+  const why = kept.boxes?.length
+    ? `${esc(kept.name)} is removed from ${where}. The hub keeps its box Claude token for now: ${esc(kept.why)}.`
+    : kept.unanswered.length
+      ? `${esc(kept.name)} is removed from ${where}. The hub keeps its box Claude token for now: ${esc(listed(kept.unanswered))} did not answer, so it cannot tell whether ${one ? "it still has" : "they still have"} ${esc(kept.name)}. Delete the token again once ${one ? "it is" : "they are"} online.`
+      : `${esc(kept.name)} is removed from ${where}, but the hub could not delete its box Claude token: ${esc(kept.why)}`;
   const { sending, retryingToken } = accountsUi;
   const ask = retryingToken
     ? `<div class="confirm">Delete the box Claude token kept for ${esc(kept.name)}? Boxes can no longer sign in as ${esc(kept.name)}.

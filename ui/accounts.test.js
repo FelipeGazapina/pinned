@@ -325,6 +325,28 @@ test("a token kept only for machines that did not answer names them and can be d
   assert.equal(two.context.ui({}).tokenKept, null, "once they answer without it, the token goes");
 });
 
+test("a token kept while a live box still signs in as it says so and can be deleted again", async () => {
+  const liveBox = {
+    box_claude_token_kept: "Box · Fix login still signs in as work, and a box reads the token when it boots and when it reconnects",
+    machines: [],
+    have: [],
+    unanswered: [],
+    boxes: ["Box · Fix login"],
+  };
+  const { context, calls, hubCalls, list } = await tokenKeptPage(liveBox);
+  assert.match(list.innerHTML, /keeps its box Claude token for now/);
+  assert.match(
+    plain(list.innerHTML),
+    /Cursor is removed from this computer\. The hub keeps its box Claude token for now: Box · Fix login still signs in as work, and a box reads the token when it boots and when it reconnects\. Delete the token again/,
+  );
+  assert.doesNotMatch(list.innerHTML, /could not delete/);
+  assert.match(list.innerHTML, /data-action="retry-remove-account-token"/);
+  await context.actions["retry-remove-account-token"]();
+  await context.actions["confirm-remove-account-token"]();
+  assert.equal(removals(hubCalls, calls), 2);
+  assert.equal(context.ui({}).tokenKept, null);
+});
+
 test("on another machine the page names it, not this computer", () => {
   const { context } = page();
   context.ui({ machine: "mini", tokenKept: { id: "work", name: "Work", why: "the store is unreadable", have: [], unanswered: [] } });
