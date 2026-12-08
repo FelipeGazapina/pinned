@@ -1214,6 +1214,12 @@ impl Tab {
             && self.task.is_none()
     }
 
+    /// A Captain, the global orchestrator, a taste chat or a connector's session: what it may do
+    /// comes with its env, which a copy of it would run with too.
+    fn has_a_standing(&self) -> bool {
+        matches!(role_of(&self.env), Some((Role::Orchestrator, _))) || global::is_global(&self.env) || taste::is_chat(&self.env) || self.env.iter().any(|(k, _)| k == CONNECTOR_ENV)
+    }
+
     /// The session's mode reads only: plan, or the mode a read-only worker runs in.
     fn reads_only(&self) -> bool {
         match self.permission_mode.as_deref() {
@@ -5329,6 +5335,9 @@ impl Machine {
         match call {
             Call::OpenTab { bypass: true, .. } | Call::OpenScratch { bypass: true } if !asker.full => return Err(format!("{cmd} with bypass opens a session that skips its permission prompts, and only a Captain, the global orchestrator or a session the user opened, in Full access, may open one")),
             Call::OpenOrchestrator { path } => return json(self.open_captain_for(&asker, &path)?),
+            Call::Fork { tab, .. } if self.tab(&tab, |t| t.has_a_standing()).unwrap_or(false) => {
+                return Err(format!("fork is refused: {tab} is a Captain, the global orchestrator, a taste chat or a connector's session, and its copy would run as one; only the user forks it, from the app"))
+            }
             Call::Fork { tab, through } => return json(self.opened_for(&by, self.fork(&tab, &through, asker.full)?)),
             Call::OpenTab { path, bypass } => return json(self.opened_for(&by, self.open_tab(path, bypass)?)),
             Call::OpenScratch { bypass } => return json(self.opened_for(&by, self.open_scratch(bypass)?)),
@@ -17498,6 +17507,39 @@ while True:
         assert_eq!(m.view(&owner).unwrap().cwd, path, "a refused move moved it");
         let moved = act_with(&m, "", true, true, moving).unwrap();
         assert_eq!(m.view(&owner).unwrap().cwd, moved.as_str().unwrap());
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An agent's act forks no Captain, global orchestrator, taste chat or connector's session,
+    /// whose copy would run with its env: even a session the user opened in Full access is
+    /// refused, and no tab opens. A plain session it forks.
+    #[test]
+    #[cfg(unix)]
+    fn an_agents_act_forks_no_session_with_a_standing() {
+        let (m, dir, _, path, owner, auto) = full_and_auto("fork-standing");
+        let work = m.accounts.get("work").unwrap();
+        let projects = m.accounts.home(&work).join("projects").join("app");
+        std::fs::create_dir_all(&projects).unwrap();
+        let line = |kind: &str, uuid: &str| json!({ "type": kind, "uuid": uuid, "sessionId": "sess-1", "timestamp": "2026-11-09T10:00:00Z", "message": { "role": kind, "content": "hi" } }).to_string();
+        std::fs::write(projects.join("sess-1.jsonl"), [line("user", "u1"), line("assistant", "a1")].join("\n") + "\n").unwrap();
+        let with_transcript = |tab: TabId| {
+            m.tab(&tab, |t| (t.account, t.claude_session) = (work.clone(), Some("sess-1".into()))).unwrap();
+            tab
+        };
+        let captain = with_transcript(m.open_orchestrator(&path, true).unwrap());
+        let global = with_transcript(m.open_global_orchestrator().unwrap());
+        let chat = with_transcript(m.add_tab(path.clone().into(), work.clone(), vec![], taste::chat_env(), true, None));
+        let connector = with_transcript(m.add_tab(path.clone().into(), work.clone(), vec![], vec![(CONNECTOR_ENV.into(), "linear".into())], true, None));
+        let plain = with_transcript(auto);
+        let fork = |tab: &str| act_with(&m, &owner, false, false, json!({ "cmd": "fork", "tab": tab, "through": "a1" }));
+        let tabs = m.tabs().len();
+        for tab in [&captain, &global, &chat, &connector] {
+            assert_eq!(fork(tab), Err(format!("fork is refused: {tab} is a Captain, the global orchestrator, a taste chat or a connector's session, and its copy would run as one; only the user forks it, from the app")));
+        }
+        assert_eq!(m.tabs().len(), tabs, "a refused fork opened a tab");
+        let copy = fork(&plain).unwrap().as_str().unwrap().to_owned();
+        assert_eq!(m.view(&copy).unwrap().opened_by.as_deref(), Some(owner.as_str()));
         m.quit();
         let _ = std::fs::remove_dir_all(dir);
     }
