@@ -514,11 +514,11 @@ async fn run(hub: &Arc<Hub>, account: &Arc<Account>, caller_tab: &str, full: boo
 
 /// How a machine hears an agent's `Call`: as `act_for`, the one place a machine decides what an
 /// agent may do to a tab. On the origin machine it names the asking session; elsewhere it names
-/// none and carries the hub's word on it, `full` and `global`. A read changes no tab, and goes to
-/// another machine bare, as to one with no `act_for`.
+/// none and carries the hub's word on it, `full` and `global`. A read changes no tab, and a call
+/// the owner approved is the owner's: either goes to another machine bare, as to one with no `act_for`.
 fn stamped(call: Call, caller_tab: &str, full: bool, global: bool, on_origin: bool) -> Result<Call, String> {
-    let reads = surface::of_cmd(Side::Node, &surface::cmd_of(&call)).is_some_and(|action| action.class == Class::Read);
-    Ok(match (on_origin, reads) {
+    let bare = surface::of_cmd(Side::Node, &surface::cmd_of(&call)).is_some_and(|action| matches!(action.class, Class::Read | Class::Confirm));
+    Ok(match (on_origin, bare) {
         (true, _) => Call::ActFor { caller: caller_tab.to_owned(), call: json(&call)?, full: false, global: false },
         (false, true) => call,
         (false, false) => Call::ActFor { caller: String::new(), call: json(&call)?, full, global },
