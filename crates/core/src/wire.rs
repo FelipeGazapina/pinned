@@ -986,6 +986,7 @@ impl Call {
                 | Call::Checkout { .. }
                 | Call::ListProjects
                 | Call::ListAccounts
+                | Call::AccountIds
                 | Call::AddAccount { .. }
                 | Call::SetAccountKey { .. }
                 | Call::RemoveAccount { .. }

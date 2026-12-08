@@ -1301,6 +1301,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn the_hub_hears_the_account_ids_while_the_call_queue_waits_on_a_starting_session() {
+        let dir = std::env::temp_dir().join(format!("pinned-link-{}-account-ids", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let machine = Machine::new(crate::machine::tests::launch(), Some(dir.clone()), None, |_| {});
+        let shared = Arc::new(Shared::default());
+        let (out, mut frames) = channel::unbounded_channel();
+        shared.connect_out(out.clone());
+        let (calls, _held_by_a_start) = mpsc::channel();
+        let frame = serde_json::to_string(&ToMachine::Call { id: 2, call: Call::AccountIds }).unwrap();
+        super::answer(&shared, &machine, &out, &calls, &frame, "0.0.0-test");
+        let start = Instant::now();
+        let reply = loop {
+            match frames.try_recv() {
+                Ok(sent) => break Some(serde_json::from_str::<Value>(&sent.text).unwrap()),
+                Err(_) if start.elapsed() > Duration::from_secs(10) => break None,
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        assert_eq!(reply, Some(serde_json::json!({ "type": "reply", "id": 2, "ok": ["claude", "codex", "cursor", "antigravity"] })));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     type Fixture = (std::path::PathBuf, std::path::PathBuf, Arc<Machine>, Shared, channel::UnboundedReceiver<Outgoing>);
 
     fn stopped_sync_fixture(name: &str) -> Fixture {
