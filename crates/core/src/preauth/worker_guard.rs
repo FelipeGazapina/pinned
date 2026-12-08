@@ -87,8 +87,6 @@ const KEPT_NAMES: [&str; 7] = [".config", "application support", ".claude", ".co
 /// The start of a folder name a local database server keeps its data in.
 const DATABASE_DIRS: [&str; 5] = ["postgres", "pgdata", "mysql", "mongodb", "redis"];
 const DATABASE_FILES: [&str; 4] = [".db", ".sqlite", ".sqlite3", ".duckdb"];
-/// Bash's extended globs: the lexer reads none of them as a glob.
-const EXTGLOBS: [&str; 5] = ["!(", "@(", "+(", "?(", "*("];
 
 /// What the hook knows besides the payload.
 #[derive(Debug, Clone, Default)]
@@ -191,8 +189,9 @@ fn hold(payload: &str, env: &GuardEnv) -> Option<Hold> {
 /// A delete the owner need not see: the escalation that names the lowest tier that may allow it.
 /// `None` when a target is the owner's alone, or the line hides it.
 fn delete_route(command: &str, found: &[NeverHit], env: &GuardEnv) -> Option<Subject> {
-    // The scan reads an extended glob as no glob at all.
-    if EXTGLOBS.iter().any(|glob| command.contains(glob)) {
+    // The scan reads no brace expansion, extended glob, zsh `^` glob or `(:h)` qualifier in a
+    // target, and `~` as the home a line that names `HOME` may have moved.
+    if command.contains(['{', '}', '(', ')', '^']) || command.contains("HOME") {
         return None;
     }
     let roots = scratch_roots(env);
@@ -541,6 +540,10 @@ mod tests {
             "python3 -c 'import os; os.symlink(\"/\", \"/tmp/l\")' && rm -rf /tmp/l/*",
             "python3 -c 'import os; os.symlink(\"/\", \"{tmpdir}/l\")' && rm -rf {tmpdir}/l/projetos",
             "cd {tmpdir}/x & rm -rf ../src",
+            "S='ln -s ~ {tmpdir}/x/l'; bash -c \"$S\" && rm -rf {tmpdir}/x/l/projetos",
+            "rm -rf {tmpdir}/x/build(:h:h:h)",
+            "setopt extended_glob glob_dots; rm -rf {home}/^nothing",
+            "export HOME=~/Documents; rm -rf ~/old",
         ] {
             assert_eq!(route(&f, &f.env, &sub(&f, command)), Route::Owner, "{command}");
         }
@@ -643,6 +646,12 @@ mod tests {
             "git --work-tree={home}/Documents clean -fdx",
             "git --work-tree {home}/Documents clean -fdx",
             "cd ~ && git clean -fdx",
+            "GIT_WORK_TREE=$HOME/Documents git clean -fdx",
+            "find -- ~/Documents -delete",
+            "find ~/Documents -exec env rm -rf {} +",
+            "=rm -rf ~/Documents",
+            "bash -c -e 'rm -rf ~/Documents'",
+            "bash -c -- 'rm -rf ~/Documents'",
         ] {
             assert_eq!(route(&f, &f.env, &sub(&f, command)), Route::Owner, "{command}");
         }
@@ -720,29 +729,64 @@ mod tests {
         let f = fx(false);
         let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
         // `command cd` in zsh and `env cd` anywhere run `/usr/bin/cd`, which moves no one.
-        for command in ["builtin cd ~/Documents || exit; rm -rf old", "command cd ~/Documents && rm -rf old", "env cd ~/Documents && rm -rf old", "nohup cd ~/Documents && rm -rf old"] {
-            assert_eq!(route(&f, &real_tmp, command), Route::Owner, "{command}");
+        for command in [
+            "builtin cd ~/Documents || exit; rm -rf old",
+            "command cd ~/Documents && rm -rf old",
+            "env cd ~/Documents && rm -rf old",
+            "nohup cd ~/Documents && rm -rf old",
+            "cd ~/Documents || exit 1; command cd {work} && rm -rf old",
+            "cd ~/Documents || exit 1; builtin cd {work} || exit 1; rm -rf old",
+        ] {
+            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), Route::Owner, "{command}");
         }
-        assert_ne!(route(&f, &real_tmp, "builtin cd /tmp/x || exit; rm -rf build"), Route::Free);
     }
 
     #[test]
     #[cfg(unix)]
-    fn a_subshell_starts_where_its_parent_is_after_the_separator_before_it() {
+    fn outside_a_simple_line_a_relative_delete_has_no_folder() {
         let f = fx(false);
         let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
-        for (command, want) in [
-            ("cd {work}; (rm -rf build)", Route::Owner),
-            ("cd {work}; echo $(rm -rf build)", Route::Owner),
-            ("cd {work}; echo `rm -rf build`", Route::Owner),
-            ("cd ~/Documents || exit 1; cd {work} & (rm -rf old)", Route::Owner),
-            ("cd ~/Documents || exit 1; cd {work}/missing || (true) && rm -rf old", Route::Owner),
-            ("cd ~/Documents || exit 1; cd {work}/missing || (exit 1); rm -rf old", Route::Owner),
-            ("cd {work} && (rm -rf build)", Route::Free),
-            ("cd {work} || exit 1; (rm -rf build)", Route::Free),
-            ("cd {work} || exit 1; echo $(rm -rf build)", Route::Free),
+        for command in [
+            // A substitution, a subshell, a group, a body, a pipe or a `&`.
+            "cd {work}; (rm -rf build)",
+            "cd {work}; echo $(rm -rf build)",
+            "cd {work}; echo `rm -rf build`",
+            "cd {work} && (rm -rf build)",
+            "cd {work} || exit 1; (rm -rf build)",
+            "cd {work} || exit 1; echo $(rm -rf build)",
+            "cd {work} || exit 1; for i in 1 2; do rm -rf build; done",
+            "cd {work} || exit 1; f() { rm -rf build; }; f",
+            "cd {work} || exit 1; if true; then rm -rf build; fi",
+            "cargo build 2>&1 | tail -3; rm -rf target",
+            "cd ~/Documents || exit 1; cd {work} & (rm -rf old)",
+            "cd ~/Documents || exit 1; cd {work}/missing || (true) && rm -rf old",
+            "cd ~/Documents || exit 1; cd {work}/missing || (exit 1); rm -rf old",
+            "cd ~/Documents || exit 1; cd {work} || exit 1 & echo $(rm -rf old)",
+            "cd ~/Documents || exit 1; cd {work} || exit 1 && echo $(true) & rm -rf old",
+            "cd ~/Documents || exit 1; true || { :; cd {work} || exit 1; }; rm -rf old",
+            "cd ~/Documents || exit 1; { :; cd {work} || exit 1; } & rm -rf old",
+            "{ :; cd {work} || exit 1; } | cat; rm -rf old",
+            "cd ~/Documents || exit 1; echo $(ca\\\nse x in x) cd {work} || exit 1 ;; esac); rm -rf old",
+            "cd ~/Documents || exit 1; echo $(case x { x) cd {work} || exit 1 ;; }); rm -rf old",
+            // A descriptor or a here-document skips the `exit`.
+            "cd ~/Documents || exit 1; cd {work}/missing || exit 1 >&9; rm -rf old",
+            "cd ~/Documents || exit 1; cd {work}/missing || exit 1 <<EOF; rm -rf old",
+            // zsh's `chdir`, `auto_cd` and aliases move the shell too.
+            "chdir ~/Documents && rm -rf old",
+            "cd /tmp/x || exit 1; chdir ~/Documents; rm -rf old",
+            "setopt auto_cd; ~/Documents && rm -rf old",
+            "setopt auto_cd; ~/Documents && bash -c 'rm -rf old'",
+            "alias go='cd ~/Documents'\ngo && rm -rf old",
+            "~/Documents && rm -rf old",
+            "echo cd; $_ ~/Documents && rm -rf old",
+            "trap 'cd ~/Documents' DEBUG; rm -rf old",
+            "builtin trap 'cd ~/Documents' DEBUG; rm -rf old",
+            "cd ~/Documents || exit 1; =cd {work} && rm -rf old",
+            // The shell reads the `'` in a comment as no quote.
+            "# it's\n{ cd ~/Documents; }\n# '\nrm -rf old",
+            "$'\\''; cd ~/Documents; { cd {work}; }; rm -rf old",
         ] {
-            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), want, "{command}");
+            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), Route::Owner, "{command}");
         }
     }
 
@@ -799,9 +843,7 @@ mod tests {
             ("cd -P {work} || exit 1; rm -rf build", Route::Free),
             ("cd -- {work} || exit 1; rm -rf build", Route::Free),
             ("cd {elsewhere} || exit 1 && cd {work} && rm -rf build", Route::Free),
-            ("cd {work} || exit 1; for i in 1 2; do rm -rf build; done", Route::Free),
-            ("cd {work} || exit 1; f() { rm -rf build; }; f", Route::Free),
-            ("cd {work} || exit 1; if true; then rm -rf build; fi", Route::Free),
+            ("git commit -m 'fix (x)' && rm -rf build", Route::Free),
         ] {
             assert_eq!(route(&f, &real_tmp, &sub(&f, command)), want, "{command}");
         }
@@ -848,6 +890,8 @@ mod tests {
         assert_eq!(route(&f, &real_tmp, "rm -rf /tmp/y; cd .; cat .env.example"), Route::Owner);
         assert_eq!(route(&f, &real_tmp, "rm -rf /tmp/y; cat .env.example"), Route::Owner);
         assert_eq!(route(&f, &real_tmp, "rm -rf /tmp/y; cd .; cat notes.example"), Route::Up(Decider::Captain));
+        std::os::unix::fs::symlink(f.home.join(".ssh"), f.work.join("ssh-link")).unwrap();
+        assert_eq!(route(&f, &real_tmp, &sub(&f, "rm -rf /tmp/y; cd {work}; cat ssh-link/config")), Route::Owner);
     }
 
     #[test]
