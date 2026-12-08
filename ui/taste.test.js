@@ -12,7 +12,7 @@ const taste = () => {
   const context = {};
   vm.createContext(context);
   vm.runInContext(
-    `${read("taste.js")}\nthis.api = { TASTE_PRESETS, tasteProfile, tasteResolve, tasteBrief, tasteSetField, tasteResetField, tasteBoxSize, tasteApplyProfile, tasteSaveCalls, tasteRebase, tasteSetProfiles, tasteCost, tasteSpeed, tasteModelTier, tasteCatalog, tasteProjectTabs, placementMachines, placementAdd, placementRemove, placementMove, placementRows, placementLoad, tasteProposal, tasteValueText };`,
+    `${read("taste.js")}\nthis.api = { TASTE_PRESETS, tasteProfile, tasteResolve, tasteBrief, tasteSetField, tasteResetField, tasteBoxSize, tasteApplyProfile, tasteSaveCalls, tasteRebase, tasteSetProfiles, tasteCost, tasteSpeed, tasteModelTier, tasteCatalog, tasteProjectTabs, placementMachines, placementAdd, placementRemove, placementMove, placementRows, placementLoad, tasteProposal, tasteValueText, tasteStep };`,
     context,
   );
   return context.api;
@@ -555,4 +555,24 @@ test("an agent's change of the Claude Code memory switches reads as their labels
     { field: "claude_memory", label: "Claude Code memory", now: "On", next: "Off" },
     { field: "worker_claude_memory", label: "Claude Code memory for workers", now: "On", next: "Off" },
   ]);
+});
+
+test("the box budget stepper goes from no cap up to US$ 0.20 first", () => {
+  const { tasteStep } = taste();
+  assert.equal(tasteStep("box_budget_cents", 0, 1), 20);
+});
+
+test("the box budget stepper goes from US$ 0.20 up to US$ 0.50", () => {
+  const { tasteStep } = taste();
+  assert.equal(tasteStep("box_budget_cents", 20, 1), 50);
+});
+
+test("the box budget stepper goes from US$ 0.50 down to US$ 0.20", () => {
+  const { tasteStep } = taste();
+  assert.equal(tasteStep("box_budget_cents", 50, -1), 20);
+});
+
+test("the box budget stepper goes from US$ 0.20 down to no cap", () => {
+  const { tasteStep } = taste();
+  assert.equal(tasteStep("box_budget_cents", 20, -1), 0);
 });
