@@ -5463,6 +5463,9 @@ impl Machine {
         let mut answer = self.call_hub(HubCall::Relay { request_id: request_id.to_owned(), to }).map_err(needs_update)?;
         if let Some(answer) = answer.as_object_mut() {
             answer.insert("reason".into(), Value::String(format!("{} memory pressure is critical, so this Captain opened in a box", memory.os)));
+            // An orchestrator from before boxes reads this answer to `Call::Enqueue` as a `Handoff`,
+            // which names a tab: the box's Capitão has none yet while the box boots.
+            answer.entry("tab").or_insert_with(|| Value::String(String::new()));
         }
         Ok(answer)
     }
@@ -12503,7 +12506,7 @@ pub(crate) mod tests {
         }));
         assert_eq!(
             send(&m, &caller, &path),
-            Ok(json!({ "outcome": "iniciado", "machine": "m-box", "machineName": "Box · app", "box": "b1", "reason": "macOS memory pressure is critical, so this Captain opened in a box" }))
+            Ok(json!({ "outcome": "iniciado", "machine": "m-box", "machineName": "Box · app", "box": "b1", "reason": "macOS memory pressure is critical, so this Captain opened in a box", "tab": "" }))
         );
         assert_eq!(*asked.lock().unwrap(), [("r-1".to_owned(), "https://github.com/acme/app.git".to_owned(), "Ship it.".to_owned(), Some(path.clone()))], "the hub hears which project of this machine it is for");
         assert!(!m.view(&captain).unwrap().running, "the Captain here does not start");
@@ -12638,8 +12641,24 @@ pub(crate) mod tests {
 
         let from_go = m.project_tool(&go, ProjectTool::SendToCaptain { project: path.clone(), message: "Ship it.".into(), request_id: "r-1".into(), machine: None, boxed: None }).map(|text| serde_json::from_str::<Value>(&text).unwrap());
         let relayed = m.call(Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-2".into(), sender: "Orchestrator".into(), busy: None });
-        let boxed = Ok(json!({ "outcome": "iniciado", "machine": "m-box", "machineName": "Box · app", "box": "b1", "reason": "Linux memory pressure is critical, so this Captain opened in a box" }));
-        assert_eq!([from_go, relayed], [boxed.clone(), boxed]);
+        let boxed = Ok(json!({ "outcome": "iniciado", "machine": "m-box", "machineName": "Box · app", "box": "b1", "reason": "Linux memory pressure is critical, so this Captain opened in a box", "tab": "" }));
+        assert_eq!([from_go, relayed.clone()], [boxed.clone(), boxed]);
+        /// `Handoff` as main has it, which an orchestrator from before boxes reads the relayed answer as.
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        #[serde(tag = "outcome")]
+        enum MainHandoff {
+            #[serde(rename = "entregue")]
+            Delivered { tab: String },
+            #[serde(rename = "na_fila")]
+            Queued { tab: String, position: usize },
+            #[serde(rename = "iniciado")]
+            Started { tab: String },
+            #[serde(rename = "ocupado")]
+            Busy { tab: String },
+            #[serde(rename = "cancelado")]
+            Cancelled { tab: String },
+        }
+        assert_eq!(serde_json::from_value::<MainHandoff>(relayed.unwrap()).map_err(|e| e.to_string()), Ok(MainHandoff::Started { tab: String::new() }));
         let repo = "https://github.com/acme/app.git".to_owned();
         assert_eq!(*asked.lock().unwrap(), [("r-1".to_owned(), repo.clone(), Some(path.clone())), ("r-2".to_owned(), repo, Some(path.clone()))]);
         assert!(!m.view(&captain).unwrap().running, "the Captain here does not start");
@@ -12667,7 +12686,7 @@ pub(crate) mod tests {
             _ => Err("not this test's".into()),
         }));
         reads_critical(&m, true);
-        let boxed = json!({ "outcome": "iniciado", "machine": "m-box", "machineName": "Box · app", "box": "b1", "reason": "Linux memory pressure is critical, so this Captain opened in a box" });
+        let boxed = json!({ "outcome": "iniciado", "machine": "m-box", "machineName": "Box · app", "box": "b1", "reason": "Linux memory pressure is critical, so this Captain opened in a box", "tab": "" });
 
         let at_once: Vec<_> = std::thread::scope(|scope| {
             let sends: Vec<_> = (0..2).map(|_| scope.spawn(|| enqueue(&m, &path, "Ship it.", "r-1"))).collect();
