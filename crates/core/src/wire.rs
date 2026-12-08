@@ -1571,7 +1571,7 @@ pub enum HubCall {
     /// From a machine: the started task's JSON. Runs `request` on the machine or in the Upstash Box
     /// its target names, for the asking machine's tab `tab`, whose own id for the task is `task`.
     /// `repo` is the caller's git origin, which the worker's checkout is found or cloned by;
-    /// `access` is the widest the caller may hand a child; `delegator` and `limits` are who asked
+    /// `access` is the one the caller settled for this worker from its request; `delegator` and `limits` are who asked
     /// and the limits it runs under, which the worker is held to and recorded with.
     Delegate {
         tab: TabId,

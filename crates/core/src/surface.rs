@@ -167,7 +167,7 @@ pub const ACTIONS: &[Action] = &[
     n("remove_account", Confirm, "Removes an agent account from the machine; its projects fall back to the default account.").wired(),
     n("set_project_account", Write, "Runs the project at path under another agent account, or the default one with null.").wired(),
     n("open_orchestrator", Write, "Opens the Captain tab of the project at path, not started, and answers its id. A new one opens in Full access only for a Captain or the global orchestrator in Full access.").wired(),
-    n("enqueue", Write, "Hands text to the Captain of the project at path: typed when it is idle, its first prompt when stopped, else queued. It is signed with your own role. Starting a stopped Captain is held to the project's tier, effort and workers-at-once limits.").wired().starts_work(),
+    n("enqueue", Write, "Hands text to the Captain of the project at path: typed when it is idle, its first prompt when stopped, else queued. It is signed with your own role. Starting a stopped Captain is held to the project's tier, effort and workers-at-once limits, and one in Full access starts only for a Captain or the global orchestrator in Full access. A Captain it opens follows your own session's access.").wired().starts_work().checks(enqueue_check),
     n("captain_queue", Excluded, "the global orchestrator's look at a Captain's queue: it calls captain_queue, which the hub relays"),
     n("unqueue", Excluded, "the global orchestrator takes its own queued message back with unqueue, which the hub relays"),
     n("orchestrator_report", Excluded, "a Captain's report to the global orchestrator: a Captain calls tell_orchestrator"),
@@ -475,6 +475,15 @@ pub fn parse(action: &Action, args: &Value) -> Result<Parsed, String> {
         check(&parsed)?;
     }
     Ok(parsed)
+}
+
+/// `enqueue`'s `bypass` is the global orchestrator's own, which its machine sends: through `act` a
+/// Captain it opens follows the caller's session, so an agent that asks for it is told so.
+fn enqueue_check(call: &Parsed) -> Result<(), String> {
+    match call {
+        Parsed::Node(Call::Enqueue { bypass: true, .. }) => Err("enqueue: bypass is not an act argument: a Captain an enqueue opens follows your own session's access".into()),
+        _ => Ok(()),
+    }
 }
 
 /// `args` without the action's asked fields, as a confirmation keeps them.
@@ -1233,6 +1242,14 @@ mod tests {
         assert!(find("enqueue").is_some_and(|a| a.starts_work), "a message that starts a Captain goes through the limits");
         assert!(find("run_workflow").is_some_and(|a| a.starts_work && a.class == Write), "a Run now goes through the limits, with no approval");
         assert_eq!(find("run_now").map(|a| a.class), Some(Excluded), "only the hub starts a Run now on a machine");
+    }
+
+    #[test]
+    fn an_agents_enqueue_asks_for_no_bypass_of_its_own() {
+        let enqueue = find("enqueue").unwrap();
+        let sent = |bypass: Value| parse(enqueue, &json!({ "path": "/w/site", "text": "Ship it.", "request_id": "r-1", "bypass": bypass })).map(|_| ());
+        assert_eq!(sent(json!(true)), Err("enqueue: bypass is not an act argument: a Captain an enqueue opens follows your own session's access".into()));
+        assert_eq!(sent(json!(false)), Ok(()));
     }
 
     #[test]

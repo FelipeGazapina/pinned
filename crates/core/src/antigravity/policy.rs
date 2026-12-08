@@ -486,8 +486,14 @@ mod tests {
             for file in [".mcp.json", ".claude/settings.json", ".claude/settings.local.json", "sub/.mcp.json", "sub/.claude/settings.local.json"] {
                 assert_eq!([verdict(settings, &file_call("Edit", file)), verdict(settings, &file_call("Write", file))], [denied("Edit"), denied("Write")], "{file}");
             }
+            for file in [dir.path().join("other/.mcp.json"), Path::new("/srv/site/.claude/settings.json").to_path_buf()] {
+                let outside = |tool: &str| call(tool, json!({ "file_path": file.display().to_string() }));
+                assert_eq!([verdict(settings, &outside("Edit")), verdict(settings, &outside("Write"))], [denied("Edit"), denied("Write")], "{} is outside the session's folder", file.display());
+            }
             assert_eq!(verdict(settings, &file_call("Edit", "src/a.rs")), Verdict::Allow, "every other file stays open in bypass mode");
         }
+        let notebook = call("NotebookEdit", json!({ "notebook_path": cwd.join("a.ipynb").display().to_string() }));
+        assert_eq!(verdict(&global, &notebook), denied("NotebookEdit"), "the global orchestrator edits no notebook at all");
         for command in ["echo {} > .mcp.json", "tee .claude/settings.json", "sed -i s/a/b/ .claude/settings.local.json", "cp /tmp/x .mcp.json", "mv new.json sub/.claude/settings.json"] {
             assert_eq!(verdict(&captain, &bash(command)), denied("Bash"), "{command}");
         }

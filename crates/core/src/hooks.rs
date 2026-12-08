@@ -39,13 +39,19 @@ const GUARDED: &str = "Read|Write|Edit|MultiEdit|Grep|Glob|LS";
 const PROTECTED: [&str; 3] = [".mcp.json", ".claude/settings.local.json", ".claude/settings.json"];
 
 /// Whether `path` is one of the `PROTECTED` files, in any folder. macOS and Windows find a file
-/// under any case of its name, so there `.MCP.json` is `.mcp.json`.
+/// under any case of its name, so there `.MCP.json` is `.mcp.json`, and Windows drops the dots
+/// and spaces a name ends in, so there `.mcp.json. ` is `.mcp.json` too.
 pub fn protected(path: &Path) -> bool {
-    protected_by_case(path, cfg!(any(target_os = "macos", windows)))
+    protected_on(path, cfg!(any(target_os = "macos", windows)), cfg!(windows))
 }
 
-fn protected_by_case(path: &Path, any_case: bool) -> bool {
-    let same = |a: &std::ffi::OsStr, b: &std::ffi::OsStr| if any_case { a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase() } else { a == b };
+fn protected_on(path: &Path, any_case: bool, trims_end: bool) -> bool {
+    let name = |part: &std::ffi::OsStr| {
+        let name = part.to_string_lossy();
+        let name = if trims_end { name.trim_end_matches(['.', ' ']) } else { &name };
+        if any_case { name.to_lowercase() } else { name.to_owned() }
+    };
+    let same = |a: &std::ffi::OsStr, b: &std::ffi::OsStr| if any_case || trims_end { name(a) == name(b) } else { a == b };
     PROTECTED.iter().any(|file| {
         let file: Vec<_> = Path::new(file).iter().collect();
         let tail: Vec<_> = path.iter().collect();
@@ -1046,13 +1052,28 @@ mod tests {
     #[test]
     fn a_protected_file_is_protected_under_any_case_where_the_file_system_finds_it_by_any_case() {
         for path in ["/w/.MCP.JSON", "/w/.Claude/settings.local.json", "/w/sub/.claude/Settings.json"] {
-            assert!(protected_by_case(Path::new(path), true), "{path}");
-            assert!(!protected_by_case(Path::new(path), false), "{path} is another file where case tells names apart");
+            assert!(protected_on(Path::new(path), true, false), "{path}");
+            assert!(!protected_on(Path::new(path), false, false), "{path} is another file where case tells names apart");
         }
         for path in ["/w/old.mcp.json", "/w/claude/settings.json", "/w/.claude/settings.json.bak"] {
-            assert!(!protected_by_case(Path::new(path), true), "{path}");
+            assert!(!protected_on(Path::new(path), true, true), "{path}");
         }
-        assert_eq!(protected(Path::new("/w/.MCP.json")), cfg!(any(target_os = "macos", windows)));
+        #[cfg(any(target_os = "macos", windows))]
+        assert!(protected(Path::new("/w/.MCP.json")));
+        #[cfg(not(any(target_os = "macos", windows)))]
+        assert!(!protected(Path::new("/w/.MCP.json")));
+    }
+
+    #[test]
+    fn a_protected_file_is_protected_under_the_trailing_dots_and_spaces_windows_drops() {
+        for path in ["/w/.mcp.json.", "/w/.MCP.json. .", "/w/.claude/settings.json ", "/w/.claude./settings.local.json", "/w/.claude /settings.json.."] {
+            assert!(protected_on(Path::new(path), true, true), "{path}");
+            assert!(!protected_on(Path::new(path), true, false), "{path} is another file where names keep their dots and spaces");
+        }
+        #[cfg(windows)]
+        assert!(protected(Path::new("C:\\w\\.mcp.json.")));
+        #[cfg(not(windows))]
+        assert!(!protected(Path::new("/w/.mcp.json.")));
     }
 
     #[cfg(unix)]
@@ -1061,6 +1082,11 @@ mod tests {
         let file = std::env::temp_dir().join(format!("pinned-global-settings-{}.json", std::process::id()));
         write_global_settings(&file, Path::new("/Applications/pinned.app/Contents/MacOS/pinned")).unwrap();
         let settings: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        // Claude Code's `Edit` rules hold Write, MultiEdit and NotebookEdit too, in any folder by `//**/`.
+        assert_eq!(
+            settings["permissions"]["deny"],
+            serde_json::json!(["Bash", "NotebookEdit", "Edit(//**/.mcp.json)", "Edit(//**/.claude/settings.local.json)", "Edit(//**/.claude/settings.json)"])
+        );
         assert_eq!(
             settings["hooks"]["PreToolUse"],
             serde_json::json!([{ "matcher": "Read|Write|Edit|MultiEdit|Grep|Glob|LS", "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' guard" }] }])

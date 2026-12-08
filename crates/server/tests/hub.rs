@@ -4449,6 +4449,52 @@ fn tabs_with(machine: &Machine, connector: &str) -> Vec<pinned_core::wire::TabVi
 
 use std::collections::HashMap;
 
+/// An outside agent is in no Full access: its message starts no Captain that skips its permission
+/// prompts, and on a machine before 0.17.22, which has no `act_for`, it opens the Captain as the
+/// app does, which opens a new one asking for permissions there.
+#[test]
+fn an_outside_agent_starts_no_captain_in_full_access_and_opens_one_on_a_machine_without_act_for() {
+    let hub = TestHub::start("agent_captain_access");
+    let url = hub.url.clone();
+    let http = agent_http();
+    let client_id = register_agent(&url, &http);
+    let (token, _) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let captain = |bypass: bool| json!([{ "id": "tab-cap", "cwd": "/w/app", "role": "orchestrator", "bypass": bypass, "running": false, "status": null, "title": null, "message": null, "resume_at": null, "opened": 1 }]);
+    let machine = |name: &str, act_for: RawReply, bypass: bool| {
+        let (machine, machine_token) = account::register_machine(&url, &token, name, "linux").unwrap();
+        let act_for = Mutex::new(Some(act_for));
+        let raw = RawMachine::start(&url, &machine_token, move |call| match call["cmd"].as_str() {
+            Some("list_projects") => RawReply::Ok(json!([{ "path": "/w/app", "name": "app", "account": "claude" }])),
+            Some("act_for") => act_for.lock().unwrap().take().unwrap_or(RawReply::Ok(json!("tab-cap"))),
+            Some("open_orchestrator") => RawReply::Ok(json!("tab-cap")),
+            Some("tabs") => RawReply::Ok(captain(bypass)),
+            _ => RawReply::Ok(Value::Null),
+        });
+        (machine.id, raw)
+    };
+    let (full, full_raw) = machine("mac", RawReply::Ok(json!("tab-cap")), true);
+    let old_act_for = RawReply::Err("this machine runs pinned 0.17.21, which can't answer that: unknown variant `act_for`".into());
+    let (old, old_raw) = machine("old-mac", old_act_for, false);
+    client.wait_machines(&[("mac", true), ("old-mac", true)]);
+    let (access, _) = connect_agent(&url, &http, &mut client, &client_id, &["orchestrator"], json!([{ "machine": full, "path": "/w/app" }, { "machine": old, "path": "/w/app" }]));
+    let projects = tool(&url, &http, &access, "list_projects", json!({})).unwrap();
+    let project_on = |name: &str| projects["projects"].as_array().unwrap().iter().find(|p| p["machine"] == name).unwrap()["id"].as_str().unwrap().to_owned();
+    let cmds = |raw: &RawMachine| {
+        let asked = ["act_for", "open_orchestrator", "tabs", "start_claude", "prompt"];
+        raw.calls.lock().unwrap().iter().filter_map(|c| c["cmd"].as_str().filter(|cmd| asked.contains(cmd)).map(str::to_owned)).collect::<Vec<_>>()
+    };
+
+    let refused = tool(&url, &http, &access, "message_orchestrator", json!({ "project": project_on("mac"), "message": "plan the release", "request_id": "o-1" }));
+    assert_eq!(refused, Err("the project's orchestrator is stopped in Full access, and an outside agent starts no session that skips its permission prompts: the user starts it in pinned, then send this message again with the same request_id".into()));
+    assert!(!cmds(&full_raw).iter().any(|cmd| cmd == "start_claude"), "it started the Captain in Full access: {:?}", cmds(&full_raw));
+
+    let told = tool(&url, &http, &access, "message_orchestrator", json!({ "project": project_on("old-mac"), "message": "plan the release", "request_id": "o-2" })).unwrap();
+    assert_eq!((told["started"].as_bool(), told["state"].as_str()), (Some(true), Some("starting")), "{told}");
+    assert_eq!(cmds(&old_raw), ["act_for", "open_orchestrator", "tabs", "start_claude"]);
+}
+
 #[test]
 fn an_external_agent_connects_through_oauth_and_works_only_where_it_was_let_in() {
     let hub = TestHub::start("agent_e2e");
@@ -5006,13 +5052,13 @@ fn the_global_orchestrator_reaches_a_capitao_on_another_machine_and_hears_back()
     );
 }
 
-/// Whether the hub has heard that the global orchestrator `global` on `machine` skips its
-/// permission prompts and, by `read_only`, whether its mode reads only.
-fn orchestrator_mode(frame: &Value, machine: &str, global: &str, read_only: bool) -> bool {
+/// Whether the hub has heard, by `bypass`, whether the global orchestrator `global` on `machine`
+/// skips its permission prompts and, by `read_only`, whether its mode reads only.
+fn orchestrator_mode(frame: &Value, machine: &str, global: &str, bypass: bool, read_only: bool) -> bool {
     frame["type"] == "event"
         && frame["machine"] == machine
         && frame["event"]["kind"] == "tabs"
-        && frame["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == global && t["bypass"] == true && t["read_only"].as_bool().unwrap_or(false) == read_only)
+        && frame["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == global && t["bypass"] == bypass && t["read_only"].as_bool().unwrap_or(false) == read_only)
 }
 
 /// A Capitão the global orchestrator opens on another machine takes the orchestrator's own access,
@@ -5028,11 +5074,17 @@ fn the_global_orchestrator_opens_a_capitao_on_another_machine_in_full_access_onl
         fleet.mac.machine.view(sent["tab"].as_str().unwrap()).unwrap().bypass
     };
 
-    fleet.client.wait("the global orchestrator in Full access at the hub", |f| orchestrator_mode(f, &mini, &global, false));
+    fleet.client.wait("the global orchestrator in Full access at the hub", |f| orchestrator_mode(f, &mini, &global, true, false));
     assert!(opened(&fleet, "site"), "an orchestrator in Full access opens its Capitão in Full access");
     report_mode(&fleet.mini_dir, &global, "plan");
-    fleet.client.wait("the global orchestrator in plan mode at the hub", |f| orchestrator_mode(f, &mini, &global, true));
+    fleet.client.wait("the global orchestrator in plan mode at the hub", |f| orchestrator_mode(f, &mini, &global, false, true));
     assert!(!opened(&fleet, "docs"), "an orchestrator in plan mode opened a Capitão in Full access on another machine");
+    report_mode(&fleet.mini_dir, &global, "acceptEdits");
+    fleet.client.wait("the global orchestrator out of Full access at the hub", |f| orchestrator_mode(f, &mini, &global, false, false));
+    assert!(!opened(&fleet, "shop"), "an orchestrator that left Full access with Shift+Tab opened a Capitão in Full access on another machine");
+    report_mode(&fleet.mini_dir, &global, "bypassPermissions");
+    fleet.client.wait("the global orchestrator back in Full access at the hub", |f| orchestrator_mode(f, &mini, &global, true, false));
+    assert!(opened(&fleet, "blog"), "an orchestrator back in Full access opens its Capitão in Full access");
 }
 
 #[test]
@@ -7009,7 +7061,7 @@ fn the_global_orchestrator_opens_a_captain_in_a_box_with_the_accounts_connection
     assert_eq!(send("r-0", "Ship the form."), Err("Upstash Box is off for Captains: choose a box permission for Captains in Connectors settings".into()));
     let fresh = json!({ "workflow": { "mode": "fresh" }, "session": { "mode": "off" }, "worker": { "mode": "off" }, "orchestrator": { "mode": "fresh" } });
     ana.client.hub(json!({ "cmd": "set_box_access", "access": fresh })).unwrap();
-    ana.client.wait("the global orchestrator in Full access at the hub", |f| orchestrator_mode(f, &mini_id, &global, false));
+    ana.client.wait("the global orchestrator in Full access at the hub", |f| orchestrator_mode(f, &mini_id, &global, true, false));
     let sent = send("r-1", "Ship the form.").unwrap();
     assert_eq!((sent["outcome"].as_str(), sent["machineName"].as_str()), (Some("iniciado"), Some("Box · Captain site")), "{sent}");
     wait_for("a Captain on the box", || box_tabs(&hub.boxes).iter().any(|t| t.role == Some(Role::Orchestrator) && t.running));
@@ -7040,7 +7092,7 @@ fn a_global_orchestrator_in_plan_mode_opens_its_captain_in_a_box_asking_for_perm
     let fresh = json!({ "workflow": { "mode": "fresh" }, "session": { "mode": "off" }, "worker": { "mode": "off" }, "orchestrator": { "mode": "fresh" } });
     ana.client.hub(json!({ "cmd": "set_box_access", "access": fresh })).unwrap();
     report_mode(&mini_dir, &global, "plan");
-    ana.client.wait("the global orchestrator in plan mode at the hub", |f| orchestrator_mode(f, &mini_id, &global, true));
+    ana.client.wait("the global orchestrator in plan mode at the hub", |f| orchestrator_mode(f, &mini_id, &global, false, true));
 
     let sent = session_tool(&mini_dir, &global, json!({ "name": "send_to_captain", "project": "github.com/acme/site", "message": "Ship the form.", "request_id": "r-1", "box": true })).unwrap();
     assert_eq!(sent["outcome"], "iniciado", "{sent}");
@@ -7111,19 +7163,22 @@ fn a_worker_on_another_machine_gets_full_access_only_from_a_captain_in_full_acce
     let target = RawMachine::start(&url, &to_token, |_| RawReply::Ok(json!({ "taskId": "task-w", "tabId": "tab-w", "workState": "working" })));
     ana.wait_machines(&[("ana-mac", true), ("ana-mini", true)]);
     ana.wait("the tabs", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f.to_string().contains("tab-plan"));
-    let handed = |tab: &str| {
-        let task = format!("task-{tab}");
-        let call = json!({ "cmd": "delegate", "tab": tab, "task": task, "request": request(json!({ "task": "Fix it.", "target": { "machine": to.id } })), "access": "full" });
+    let handed_as = |tab: &str, task: &str, asked: Value| {
+        let call = json!({ "cmd": "delegate", "tab": tab, "task": task, "request": request(asked), "access": "full" });
         from.ask(call).unwrap();
         let calls = target.calls.lock().unwrap();
-        calls.iter().find(|c| c["cmd"] == "delegate" && c["origin"]["task"] == task.as_str()).unwrap()["origin"]["access"].clone()
+        calls.iter().find(|c| c["cmd"] == "delegate" && c["origin"]["task"] == task).unwrap()["origin"]["access"].clone()
     };
+    let handed = |tab: &str| handed_as(tab, &format!("task-{tab}"), json!({ "task": "Fix it.", "runtimeMode": "full-access", "target": { "machine": to.id } }));
 
     assert_eq!(handed("tab-session"), "auto", "a session in Full access is no Captain");
     assert_eq!(handed("tab-worker"), "auto", "nor is a worker in Full access");
     assert_eq!(handed("tab-unknown"), "auto", "a tab its machine never reported");
     assert_eq!(handed("tab-plan"), "read_only", "a Captain in plan mode");
     assert_eq!(handed("tab-captain"), "full");
+    // A machine up to 0.18.20 sends its tab's widest access, and one that runs the worker starts a
+    // request that names no runtimeMode in it.
+    assert_eq!(handed_as("tab-captain", "task-unnamed", json!({ "task": "Fix it.", "target": { "machine": to.id } })), "auto", "a request that names no runtimeMode");
 }
 
 #[test]

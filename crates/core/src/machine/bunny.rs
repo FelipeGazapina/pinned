@@ -313,12 +313,7 @@ impl Machine {
         let (cwd, global, tab_bypass, read_only) = self.tab(tab_id, |t| {
             let global = super::global::is_global(&t.env);
             let ro = t.read_only || t.reads_only() || t.permission_unknown;
-            // A workflow's run starts in its own mode without `bypass`, and Shift+Tab leaves the mode a tab started in.
-            let bypass = match t.permission_mode.as_deref().filter(|_| t.mode_live) {
-                Some(mode) => mode == "bypassPermissions",
-                None => t.bypass,
-            };
-            (t.cwd.clone(), global, bypass, ro)
+            (t.cwd.clone(), global, t.has_full_access(), ro)
         })?;
         let bypass = tab_bypass && !read_only && !global;
         Ok(CallerContext { owning_tab: tab_id.to_owned(), task: None, cwd, global, bypass, read_only })
@@ -360,8 +355,13 @@ impl Machine {
             }
         }
         // Full access does not reach the files that say which MCP servers and settings a session loads.
-        if write && (crate::hooks::protected(&resolved) || crate::repo_look::resolve(&resolved).is_some_and(|real| crate::hooks::protected(&real))) {
-            return Err(format!("`{raw_path}` says which MCP servers or settings a session loads, which Bunny tools never write"));
+        // A `..` after a folder that does not exist yet leaves no real path to check, and the write
+        // would make that folder and climb back out of it, so it is refused.
+        if write {
+            let real = crate::repo_look::resolve(&resolved).ok_or_else(|| format!("`{raw_path}` climbs out of a folder that does not exist yet with `..`, which Bunny tools never write through"))?;
+            if crate::hooks::protected(&resolved) || crate::hooks::protected(&real) {
+                return Err(format!("`{raw_path}` says which MCP servers or settings a session loads, which Bunny tools never write"));
+            }
         }
         Ok(resolved)
     }
@@ -1324,6 +1324,10 @@ mod tests {
             assert_eq!(fetch(&tab, linked), Err(format!("`{linked}` says which MCP servers or settings a session loads, which Bunny tools never write")), "a folder linked to .claude reaches it");
             assert!(!workspace.join(".claude/settings.local.json").exists());
         }
+        fs::create_dir_all(workspace.join(".claude")).unwrap();
+        let climbed = ".claude/missing/../settings.json";
+        assert_eq!(fetch(&tab, climbed), Err(format!("`{climbed}` climbs out of a folder that does not exist yet with `..`, which Bunny tools never write through")), "a `..` after a missing folder reaches it");
+        assert!(!workspace.join(".claude/settings.json").exists() && !workspace.join(".claude/missing").exists());
         fetch(&tab, &outside_drop).expect("a run in full access reaches any path");
         let full_tab = m.open_tab(Some(workspace.display().to_string()), true).unwrap();
         fetch(&full_tab, &outside_drop).expect("a tab started in full access reaches any path");
