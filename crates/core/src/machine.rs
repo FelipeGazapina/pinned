@@ -20093,6 +20093,45 @@ Review each worker's diff before you accept its work.";
 
     #[test]
     #[cfg(unix)]
+    fn a_worker_that_replied_and_sleeps_held_by_memory_is_not_ended_as_quiet_and_its_quiet_resumes_after() {
+        let (m, dir, captain) = limited_captain("worker-held-quiet", TastePatch::default());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        let worker = m.open_tab(Some(path.clone()), false).unwrap();
+        assert_eq!(m.call(Call::ActFor { caller: captain.clone(), call: json!({ "cmd": "start_claude", "tab": worker, "cols": 80, "rows": 24 }) }), Ok(json!(path)));
+        let task = m.tab(&worker, |t| t.task.clone()).unwrap().unwrap();
+        // An earlier turn replied, and the task goes on for the next.
+        m.delegates.turn_finished(&task, Some("Half done; the build runs next.".into()), vec![]);
+        let session = m.tab(&worker, |t| {
+            (t.claude_session, t.asleep) = (Some("s-worker".into()), true);
+            t.screen.lock().unwrap().session += 1;
+            t.session.take()
+        });
+        drop(session);
+        reads_critical(&m, true);
+        assert!(m.notice(&worker, None, "[pinned] The build is green.".into(), "n-1"));
+        // The delegate pass is held, so only this test moves the clock.
+        m.quitting.store(true, Ordering::Relaxed);
+        let state = || m.delegates.get(&task).unwrap().state.as_str().to_owned();
+        let minutes = |n: u64| Duration::from_secs(n * 60);
+
+        let now = Instant::now();
+        m.note_user_waits(now);
+        m.delegates.enforce_limits(now + minutes(45), None);
+        assert_eq!(state(), "working", "45 min held by memory is no quiet after its reply");
+
+        reads_critical(&m, false);
+        m.note_user_waits(now + minutes(45));
+        m.delegates.enforce_limits(now + minutes(45 + 29), None);
+        assert_eq!(state(), "working", "29 min of quiet once memory let it wake");
+        m.delegates.enforce_limits(now + minutes(45 + 31), None);
+        assert_eq!(state(), "result_available", "31 min of quiet ends it with its reply, as without the wait");
+        assert_eq!(m.delegates.get(&task).unwrap().summary.as_deref(), Some("Half done; the build runs next."));
+        m.quitting.store(false, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn start_claude_on_a_sleeping_worker_whose_task_still_works_waits_for_memory_as_a_new_one_does() {
         let (m, dir, captain) = limited_captain("worker-woken-held", TastePatch::default());
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();

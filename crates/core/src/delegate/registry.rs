@@ -490,6 +490,8 @@ impl Delegates {
                     (false, Some(since)) => {
                         task.run.paused += now.saturating_duration_since(since);
                         task.run.user_wait = None;
+                        // The quiet after a reply did not run during the wait either.
+                        task.run.last_line += now.saturating_duration_since(since.max(task.run.last_line));
                     }
                     _ => {}
                 }
@@ -1766,9 +1768,12 @@ impl Task {
         }
     }
 
+    /// Whether the task replied and has been quiet `QUIET_AFTER_REPLY_MS` since, not counting a
+    /// wait on the user or on memory (`note_user_waits`).
     fn quiet_after_reply(&self, now: Instant) -> bool {
         self.state == WorkState::Working
             && self.summary.is_some()
+            && self.run.user_wait.is_none()
             && self.run.open_turns == 0
             && self.run.background.iter().all(|work| work.kind == SHELL_TASK)
             && millis(now.saturating_duration_since(self.run.last_line)) >= QUIET_AFTER_REPLY_MS
