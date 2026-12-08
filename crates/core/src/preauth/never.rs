@@ -1956,30 +1956,53 @@ impl<'c, 'a> Scan<'c, 'a> {
                 self.cmd(cwd, &sub, nest, false);
             }
         }
-        if deletes {
-            // Skips the options before the start points: `-H`, `-L`, `-P`, BSD's `-E`, `-X`, `-d`,
-            // `-s`, `-x` and `-f point`, and GNU's `-D debugopts` and `-O3`.
-            let mut i = 0;
-            while let Some(t) = c.args.get(i).map(|w| w.text.as_str()) {
-                match t {
-                    "--" => {
-                        i += 1;
+        if !deletes {
+            return;
+        }
+        if c.args.iter().any(|w| w.text == "-files0-from") {
+            return self.delete_hit("find -files0-from: start points unknown".into(), None);
+        }
+        // Skips the options before the start points: `-H`, `-L`, `-P`, BSD's `-E`, `-X`, `-d`,
+        // `-s`, `-x` and `-f point`, alone, in a group or stuck to its point, and GNU's
+        // `-D debugopts` and `-O3`.
+        let mut points: Vec<Word> = vec![];
+        let mut i = 0;
+        while let Some(w) = c.args.get(i) {
+            let t = w.text.as_str();
+            i += 1;
+            match t {
+                "--" => break,
+                "-D" => i += 1,
+                _ if t.starts_with("-O") => {}
+                _ if t.len() > 1 && t.starts_with('-') && !t.starts_with("--") => {
+                    let Some(f) = t[1..].find(|f: char| !"HLPEXdsx".contains(f)).map(|k| k + 1) else { continue };
+                    if !t[f..].starts_with('f') {
+                        i -= 1;
                         break;
                     }
-                    "-f" | "-D" => i += 2,
-                    _ if t.starts_with("-O") || (t.len() > 1 && t.starts_with('-') && t[1..].chars().all(|f| "HLPEXdsx".contains(f))) => i += 1,
-                    _ => break,
+                    let mut point = if f + 1 < t.len() { w.after(f + 1) } else { c.args.get(i).cloned().unwrap_or_default() };
+                    i += usize::from(f + 1 == t.len());
+                    // The shell leaves a `~` stuck to the flag as it is, and a home may stand for it all the same.
+                    if point.text.starts_with('~') {
+                        point.var_at = Some(0);
+                    }
+                    points.push(point);
+                }
+                _ => {
+                    i -= 1;
+                    break;
                 }
             }
-            let mut starts: Vec<&Word> = c.args.iter().skip(i).take_while(|w| !(w.text.starts_with('-') || w.text == "(" || w.text == "!")).collect();
-            // BSD's `-f point`, wherever it stands.
-            starts.extend(c.args.windows(2).filter(|pair| pair[0].text == "-f").map(|pair| &pair[1]));
-            let dot = Word { text: ".".into(), ..Word::default() };
-            if starts.is_empty() {
-                starts.push(&dot);
-            }
-            self.delete(cwd, &starts, false, "find -delete");
         }
+        let mut starts: Vec<&Word> = c.args.iter().skip(i).take_while(|w| !(w.text.starts_with('-') || w.text == "(" || w.text == "!")).collect();
+        // BSD's `-f point`, wherever else it stands.
+        starts.extend(c.args[i..].windows(2).filter(|pair| pair[0].text == "-f").map(|pair| &pair[1]));
+        starts.extend(&points);
+        let dot = Word { text: ".".into(), ..Word::default() };
+        if starts.is_empty() {
+            starts.push(&dot);
+        }
+        self.delete(cwd, &starts, false, "find -delete");
     }
 
     // -- git and gh ---------------------------------------------------------------------------

@@ -851,6 +851,25 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn bsd_find_reads_f_in_a_group_or_stuck_to_its_point() {
+        let f = fx(false);
+        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
+        for (command, want) in [
+            ("find -Lf ~/Documents -delete", Route::Owner),
+            ("find -f~/Documents -delete", Route::Owner),
+            ("find -files0-from /tmp/list -delete", Route::Owner),
+            ("find -Lf /tmp/x -delete", Route::Up(Decider::Captain)),
+            ("find -f/tmp/x -delete", Route::Up(Decider::Captain)),
+            ("find -L -f /tmp/x -name '*.o' -delete", Route::Up(Decider::Captain)),
+            ("find -L . -name '*.o' -delete", Route::Free),
+            ("find -delete", Route::Free),
+        ] {
+            assert_eq!(route(&f, &real_tmp, command), want, "{command}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn return_does_not_stop_a_top_level_shell() {
         let f = fx(false);
         let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
