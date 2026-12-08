@@ -807,6 +807,9 @@ mod tests {
         let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
         for command in [
             "export H\\OME=~/.ssh; rm -rf ~/authorized_keys",
+            // A target that names no key: only the moved home can make it the owner's.
+            "export H\\OME=~/Documents; rm -rf ~/old",
+            "export H\\OME=~/Documents/x; rm -rf ~/../work",
             "export 'HO''ME'=~/Documents; rm -rf ~/old",
             "export CD\\PATH=/Users/owner; cd Documents || exit 1; rm -rf old",
             "export GIT_WORK_\\TREE=/Users/owner/Documents; git clean -fdx",
