@@ -1896,7 +1896,7 @@ impl Machine {
                 }
             }
             Call::SetAccountKey { account, key } => {
-                let account = self.accounts.get(&account).ok_or_else(|| format!("no account {account} on this machine"))?;
+                let account = self.accounts.get(&account).ok_or_else(|| accounts::no_account(&account))?;
                 if account.auth != Auth::OpenCodeGo {
                     return Err(format!("{id} signs in through its CLI. Replace the API key under Settings > Accounts.", id = account.id));
                 }
@@ -14226,6 +14226,7 @@ pub(crate) mod tests {
         wait_for("the login", || text(&seen).contains('\n'));
         assert_eq!(text(&seen), format!("codex|login||{config}/accounts/side|side\r\n"));
         assert_eq!(m.call(Call::SignIn { account: "home".into() }), Err("no account home on this machine".into()));
+        assert_eq!(m.call(Call::SetAccountKey { account: "home".into(), key: "k".into() }), Err("no account home on this machine".into()));
         assert_eq!(m.tabs().len(), 2);
         let _ = std::fs::remove_dir_all(root);
     }

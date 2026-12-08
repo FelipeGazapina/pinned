@@ -23,8 +23,8 @@ const FILE: &str = "accounts.json";
 /// The providers whose built-in account the user removed from this machine.
 const REMOVED_FILE: &str = "removed-accounts.json";
 
-/// What removing `id` answers on a machine that has no such account.
-pub fn no_account(id: &str) -> String {
+/// What a call naming account `id` answers on a machine that has no such account.
+pub(crate) fn no_account(id: &str) -> String {
     format!("no account {id} on this machine")
 }
 
