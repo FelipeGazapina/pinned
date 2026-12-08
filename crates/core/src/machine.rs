@@ -4248,10 +4248,23 @@ impl Machine {
         let sender = signed_as(sender, settings.name);
         let line = format!("[{sender}] {}", pinned_lines::guard(text));
         // The reason the caller found may be stale; it is kept only while memory still holds the start.
-        let waiting_for_memory = match self.tab(&tab, |t| t.runs())? {
+        let runs = self.tab(&tab, |t| t.runs())?;
+        let waiting_for_memory = match runs {
             true => None,
             false => self.captain_memory_short(&self.memory_now()).map(|now| waiting_for_memory.map_or(now, str::to_owned)),
         };
+        // A stopped Capitão that memory lets start, with messages still queued, starts on them all with this one last.
+        if waiting_for_memory.is_none() && !runs && sent.queued_on(&tab) > 0 {
+            let handoff = self.queue_line(&tab, line, request_id, sent.queued_on(&tab) + 1)?;
+            sent.record(global::Sent { request_id: request_id.to_owned(), sender, project: project.clone(), handoff, progress: Progress::Queued, at: unix_now(), waiting_for_memory: None, boxed: None });
+            if let Err(e) = self.start_on_queue(&mut sent, &tab) {
+                eprintln!("pinned: could not start the Capitão of {} on its queue: {e}", project.display());
+            }
+            let answer = sent.find(request_id).map(global::Sent::answer).unwrap_or_default();
+            drop(sent);
+            self.emit_tabs();
+            return Ok(answer);
+        }
         let handoff = match waiting_for_memory {
             None => self.hand_to(&tab, &line, request_id, busy.unwrap_or(settings.busy), &sent)?,
             Some(_) => self.queue_line(&tab, line, request_id, sent.queued_on(&tab) + 1)?,
@@ -4480,22 +4493,30 @@ impl Machine {
             if !free || self.tab(&tab, |t| t.runs()).unwrap_or(true) {
                 continue;
             }
-            let Some((text, ids, claim)) = self.delegates.claim_news(&tab) else { continue };
-            match self.start_on(&tab, &text, false) {
-                Ok(()) => {
-                    self.delegates.confirm_notice(&ids);
-                    let typed = self.delegates.confirm_claim(claim);
-                    sent.started_on(&typed, &tab);
+            match self.start_on_queue(&mut sent, &tab) {
+                Ok(true) => {
                     drop(sent);
                     self.emit_tabs();
                 }
-                Err(e) => {
-                    self.delegates.release_notice(&ids);
-                    self.delegates.release_claim(claim);
-                    eprintln!("pinned: could not start the Capitão of {} on the messages that waited for memory: {e}", project.display());
-                }
+                Ok(false) => {}
+                Err(e) => eprintln!("pinned: could not start the Capitão of {} on the messages that waited for memory: {e}", project.display()),
             }
         }
+    }
+
+    /// Starts the stopped Capitão of `tab` on everything its queue holds, in order, as its first
+    /// prompt, and marks each message of `sent` it started on. Whether its queue held any.
+    fn start_on_queue(&self, sent: &mut global::Ledger, tab: &str) -> Result<bool, String> {
+        let Some((text, ids, claim)) = self.delegates.claim_news(tab) else { return Ok(false) };
+        if let Err(e) = self.start_on(tab, &text, false) {
+            self.delegates.release_notice(&ids);
+            self.delegates.release_claim(claim);
+            return Err(e);
+        }
+        self.delegates.confirm_notice(&ids);
+        let typed = self.delegates.confirm_claim(claim);
+        sent.started_on(&typed, tab);
+        Ok(true)
     }
 
     /// Resolves a permission, startup screen, or open question through Tier 0 (auto) -> Tier 1
@@ -12846,6 +12867,30 @@ pub(crate) mod tests {
         assert!(args.iter().any(|arg| arg == "[Orchestrator] Ship it.\n[Session] Rebase first."), "both messages are its first prompt: {args:?}");
         assert_eq!(from_go("r-1"), Ok(json!({ "outcome": "iniciado", "tab": captain })), "a repeat now answers that it started the Captain");
         assert_eq!(m.captain_queue(&path)["queue"], json!([]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_message_handed_once_memory_lets_a_stopped_capitao_start_starts_it_behind_what_waited() {
+        let (m, dir, captain) = limited_captain("held-first", TastePatch::default());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        reads_critical(&m, true);
+        let waiting = enqueue(&m, &path, "Ship it.", "r-1").unwrap();
+        assert!(waiting["waiting_for_memory"].is_string(), "{waiting}");
+
+        // Memory frees between two passes of `start_held_captains`, and the next message comes first.
+        m.quitting.store(true, Ordering::Relaxed);
+        reads_critical(&m, false);
+        let second = enqueue(&m, &path, "Rebase first.", "r-2");
+        m.quitting.store(false, Ordering::Relaxed);
+        assert_eq!(second, Ok(json!({ "outcome": "iniciado", "tab": captain })));
+        let args = started(&dir.join("claude"), &captain);
+        assert!(args.iter().any(|arg| arg == "[Orchestrator] Ship it.\n[Orchestrator] Rebase first."), "one start on both, in the order they came: {args:?}");
+        assert_eq!(enqueue(&m, &path, "Ship it.", "r-1"), Ok(json!({ "outcome": "iniciado", "tab": captain })), "what waited no longer waits for memory");
+        assert_eq!(held_queue(&m, &path), []);
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert!(!dir.join(format!("claude.{captain}")).exists(), "the Capitão starts once");
         let _ = std::fs::remove_dir_all(dir);
     }
 
