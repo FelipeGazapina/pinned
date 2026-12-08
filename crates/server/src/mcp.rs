@@ -659,7 +659,7 @@ async fn message_orchestrator(ctx: &Ctx<'_>, args: &Value) -> Result<Value, Stri
     // An outside agent is in no Full access: as `act_for` with no session, a Captain it opens asks for permissions.
     // A machine before 0.17.22 has no `act_for`, and opens a new Captain that asks for permissions anyway.
     let open = json!({ "cmd": "open_orchestrator", "path": project.path });
-    let opened = match ctx.hub.call_machine(&ctx.account, machine, Call::ActFor { caller: String::new(), call: open, global: false }, CALL_WAIT).await {
+    let opened = match ctx.hub.call_machine(&ctx.account, machine, Call::ActFor { caller: String::new(), call: open, full: false, global: false }, CALL_WAIT).await {
         Err(Unanswered::Refused(e)) if is_unknown_command(&e) => ctx.hub.call_machine(&ctx.account, machine, Call::OpenOrchestrator { path: project.path.clone() }, CALL_WAIT).await,
         opened => opened,
     };
@@ -778,6 +778,7 @@ mod tests {
             role: None,
             spawned_by: None,
             spawned_on: None,
+            opened_by: None,
             orchestrator_global: false,
             taste_chat: false,
             orchestrator_turn: false,

@@ -65,12 +65,12 @@ impl Caller {
 }
 
 /// Whether the session in `tab`, as its machine last reported it, may hand on Full access: a
-/// Captain, the global orchestrator or a session the user opened (no thread of a delegated task)
-/// whose session skips its own permission prompts.
+/// Captain, the global orchestrator or a session the user opened (no thread of a delegated task,
+/// nor a tab an agent opened) whose session skips its own permission prompts.
 pub fn hands_on_full(tab: &TabView) -> bool {
     let by_right = match ActorRole::of(tab) {
         ActorRole::Captain | ActorRole::GlobalOrchestrator => true,
-        ActorRole::Session => tab.spawned_by.is_none(),
+        ActorRole::Session => tab.spawned_by.is_none() && tab.opened_by.is_none(),
         _ => false,
     };
     by_right && tab.bypass && !tab.read_only
@@ -341,17 +341,6 @@ async fn admit(hub: &Hub, account: &Account, origin: &str, boxed: bool, caller: 
     if action.starts_work && !on_origin {
         return Err(format!("{name} starts work only on this session's own machine for now"));
     }
-    // Another machine hears no session it can check, and one before this check has none of its own.
-    if let (false, Parsed::Node(node)) = (on_origin, &call) {
-        if let Some(tab) = drives(node) {
-            let full = matches!(node, Call::SetBypass { on: true, .. }) || account.tab(&target, tab).is_some_and(|view| view.bypass);
-            if full && !(caller.role == ActorRole::GlobalOrchestrator && caller.bypass) {
-                return Err(format!(
-                    "{name} is refused: {tab} runs in Full access on that machine, skipping its permission prompts, and from another machine only the user's global orchestrator in Full access may type into it, wake, start or restart it"
-                ));
-            }
-        }
-    }
     // A box may only pull the account's files: its sessions' acts are held to `box_gate` as its
     // own calls are, and on the account's other machines they only read.
     if crate::box_gate::is_box(boxed, account, origin) {
@@ -491,9 +480,9 @@ async fn waiting_extends(hub: &Hub, account: &Account) -> Result<Vec<(Option<Uui
 }
 
 /// Runs the call as the app runs it: a `HubCall` through the hub's own path, a `Call` on its
-/// machine, where the origin machine hears which session asked. Another machine hears no session
-/// for a call that checks one, which then refuses what needs the asking session's own. `full`: the
-/// caller may hand on Full access.
+/// machine, where the origin machine hears which session asked. Another machine hears the hub's
+/// word on it instead: `full`, it may hand on Full access, and whether it is the user's global
+/// orchestrator in Full access on the machine that hosts it.
 async fn run(hub: &Arc<Hub>, account: &Arc<Account>, caller_tab: &str, full: bool, actor: Actor, call: Parsed, target: &str, on_origin: bool) -> Result<Value, String> {
     match call {
         Parsed::Hub(call) if schedule::is_schedule_call(&call) => Box::pin(hub.schedule_call(account, call, actor)).await,
@@ -513,43 +502,27 @@ async fn run(hub: &Arc<Hub>, account: &Arc<Account>, caller_tab: &str, full: boo
         Parsed::Hub(HubCall::ReportIssue { draft, shown, draft_id, request_id }) => hub.report_issue(account, draft, shown, draft_id, request_id, true).await,
         Parsed::Hub(call) => Box::pin(hub.hub_call(account, call)).await,
         Parsed::Node(call) => {
-            let global = full && matches!(actor, Actor::Agent { role: ActorRole::GlobalOrchestrator, .. });
+            let global = match &actor {
+                Actor::Agent { role: ActorRole::GlobalOrchestrator, machine, .. } if full && !on_origin => crate::relay::only_host(hub, account, &crate::relay::Source::Machine(machine), "").await.is_ok(),
+                _ => false,
+            };
             let call = stamped(call, caller_tab, full, global, on_origin)?;
             hub.call_machine(account, target, call, ACT_WAIT).await.map_err(String::from)
         }
     }
 }
 
-/// How a machine hears an agent's `Call`: on the origin machine as `act_for` the asking session,
-/// elsewhere bare, except a guarded one, which goes as `act_for` with no session. `Enqueue` is
-/// guarded: a bare one types its own `sender`, while `act_for` stamps the caller's role. A call
-/// that opens a tab in Full access is guarded unless the caller may hand that on (`full`): as
-/// `act_for` with no session, it opens the tab asking for permissions. `global`: the caller is the
-/// user's global orchestrator in Full access, which the other machine hears as the hub's word.
+/// How a machine hears an agent's `Call`: as `act_for`, the one place a machine decides what an
+/// agent may do to a tab. On the origin machine it names the asking session; elsewhere it names
+/// none and carries the hub's word on it, `full` and `global`. A read changes no tab, and goes to
+/// another machine bare, as to one with no `act_for`.
 fn stamped(call: Call, caller_tab: &str, full: bool, global: bool, on_origin: bool) -> Result<Call, String> {
-    let opens_bypass = matches!(call, Call::OpenTab { .. } | Call::OpenScratch { .. } | Call::OpenOrchestrator { .. } | Call::Fork { .. });
-    let guarded = (opens_bypass && !full) || matches!(call, Call::Prompt { .. } | Call::Enqueue { .. } | Call::OpenGlobalOrchestrator | Call::RestartClaude { .. } | Call::SetModel { .. } | Call::SetBypass { .. } | Call::Rewind { .. } | Call::SwitchAccount { .. } | Call::SetWorkspace { .. });
-    Ok(match (on_origin, guarded) {
-        (true, _) => Call::ActFor { caller: caller_tab.to_owned(), call: json(&call)?, global: false },
-        (false, true) => Call::ActFor { caller: String::new(), call: json(&call)?, global },
-        (false, false) => call,
+    let reads = surface::of_cmd(Side::Node, &surface::cmd_of(&call)).is_some_and(|action| action.class == Class::Read);
+    Ok(match (on_origin, reads) {
+        (true, _) => Call::ActFor { caller: caller_tab.to_owned(), call: json(&call)?, full: false, global: false },
+        (false, true) => call,
+        (false, false) => Call::ActFor { caller: String::new(), call: json(&call)?, full, global },
     })
-}
-
-/// The tab a call types into, wakes, starts or restarts, which on another machine than the asking
-/// session's the hub keeps from all but the user's global orchestrator while it is in Full access.
-fn drives(call: &Call) -> Option<&str> {
-    match call {
-        Call::Prompt { tab, .. }
-        | Call::StartClaude { tab, .. }
-        | Call::RestartClaude { tab, .. }
-        | Call::SetModel { tab, .. }
-        | Call::SetBypass { tab, .. }
-        | Call::Rewind { tab, .. }
-        | Call::SwitchAccount { tab, .. }
-        | Call::SetWorkspace { tab, .. } => Some(tab),
-        _ => None,
-    }
 }
 
 /// Runs a hub action that starts work (`surface::HUB_LIMITS`) through the limits the hub holds it
@@ -587,7 +560,7 @@ async fn run_workflow(hub: &Arc<Hub>, account: &Arc<Account>, caller: &Caller, i
     if !caller.bypass && spec.args.windows(2).any(|pair| pair[0] == "--permission-mode" && pair[1] == "bypassPermissions") {
         return Err("run_workflow would run a session that skips its permission prompts, and your own session asks for them".into());
     }
-    let call = Call::ActFor { caller: caller.tab.clone(), call: json(crate::hub::run_call(spec, &run.subject))?, global: false };
+    let call = Call::ActFor { caller: caller.tab.clone(), call: json(crate::hub::run_call(spec, &run.subject))?, full: false, global: false };
     let tab = hub.call_machine(account, &origin, call, ACT_WAIT).await.map_err(String::from)?;
     let tab = tab.as_str().ok_or("the machine started the session without a tab id")?.to_owned();
     Ok(account.started(id, Placement { machine: origin, tab }))

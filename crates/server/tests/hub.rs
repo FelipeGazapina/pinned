@@ -9041,6 +9041,56 @@ fn a_session_in_auto_opens_no_tab_in_full_access_through_act_on_any_machine_of_i
     assert!(!shop.bypass, "{shop:?}");
 }
 
+/// A tab an agent in Full access opens on another machine of the account is no session the user
+/// opened there: in Full access it hands Full access on to no one.
+#[test]
+fn a_tab_an_agent_opens_on_another_machine_hands_full_access_on_to_no_one() {
+    let hub = TestHub::start("act_opened_elsewhere");
+    let url = hub.url.clone();
+    let (token, _) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
+    let mut a = agent_of(&url, &token, "ana@acme.dev", "act-opened-a");
+    let b_dir = node_dir("surface-act-opened-b");
+    let (b_machine, b_token) = account::register_machine(&url, &token, "act-opened-b", "linux").unwrap();
+    let creds = Credentials { hub: url.clone(), email: "ana@acme.dev".into(), user_token: token.clone(), machine_id: b_machine.id.clone(), machine_token: b_token };
+    creds.save(&b_dir).unwrap();
+    let b = Node::start(&b_dir, creds);
+    b.machine.listen(|_| Err("unexpected".into())).unwrap();
+    std::fs::create_dir_all(a.dir.join("docs")).unwrap();
+    std::fs::create_dir_all(b_dir.join("site")).unwrap();
+    a.client.wait_machines(&[("act-opened-a", true), ("act-opened-b", true)]);
+    let docs = a.dir.join("docs").canonicalize().unwrap().display().to_string();
+    let site = b_dir.join("site").canonicalize().unwrap().display().to_string();
+    let captain = a.client.call(&a.machine, json!({ "cmd": "open_orchestrator", "path": docs })).unwrap().as_str().unwrap().to_owned();
+    a.client.wait("the Captain in Full access at the hub", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == captain.as_str() && t["bypass"] == true));
+
+    let opened = ran(act_on(&a.dir, &captain, "act-opened-b", "open_tab", json!({ "path": site, "bypass": true })));
+    let opened = opened.as_str().unwrap().to_owned();
+    assert!(b.machine.view(&opened).unwrap().bypass, "a Captain in Full access hands it on");
+    a.client.wait("the opened tab at the hub", |f| f["type"] == "event" && f["machine"] == b_machine.id.as_str() && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == opened.as_str()));
+    let refused = "open_tab with bypass opens a session that skips its permission prompts, and only a Captain, the global orchestrator or a session the user opened, in Full access, may open one";
+    assert_eq!(act(&b_dir, &opened, "open_tab", json!({ "path": site, "bypass": true })), Err(refused.into()));
+}
+
+/// A global orchestrator's tab on a machine that no longer hosts it is no global orchestrator to
+/// another machine: it drives no tab in Full access there.
+#[test]
+fn a_global_orchestrator_on_a_machine_that_no_longer_hosts_it_drives_no_tab_in_full_access_elsewhere() {
+    let mut fleet = Fleet::start("drive_full_not_host");
+    let (mac, mini, global) = (fleet.mac_id.clone(), fleet.mini_id.clone(), fleet.global.clone());
+    fleet.client.wait("the global orchestrator in Full access at the hub", |f| orchestrator_mode(f, &mini, &global, true, false));
+    let owner = fleet.mac.machine.open_tab(Some(fleet.site.clone()), true).unwrap();
+    fleet.mac.machine.start_claude(&owner, 80, 24).unwrap();
+    assert!(started_skipping(&fleet, &owner));
+    fleet.client.wait("mac's tab in Full access at the hub", |f| f["type"] == "event" && f["machine"] == mac.as_str() && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == owner.as_str() && t["bypass"] == true));
+    fleet.set_host(&mini, false);
+    assert_eq!(
+        act_on(&fleet.mini_dir, &global, &mac, "prompt", json!({ "tab": owner, "text": "Ship it." })),
+        Err(format!(
+            "prompt is refused: {owner} runs in Full access on that machine, skipping its permission prompts, and from another machine only the user's global orchestrator in Full access may type into it, wake, start or restart it"
+        ))
+    );
+}
+
 /// What `act` ran and answered, which must have run.
 fn ran(answer: Result<Value, String>) -> Value {
     let answer = answer.unwrap();

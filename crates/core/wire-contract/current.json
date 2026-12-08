@@ -3504,7 +3504,7 @@
                 ]
               },
               {
-                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).\n`global` is the hub's word that the session asking from another machine, which `caller`\ncannot name here, is the user's global orchestrator in Full access.",
+                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).\nA session asking from another machine is no tab here, so `caller` is empty and the hub says\nwho it is: `full`, it may hand on Full access; `global`, it is the user's global orchestrator\nin Full access, on the machine that hosts it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -3515,6 +3515,9 @@
                     "type": "string"
                   },
                   "call": true,
+                  "full": {
+                    "type": "boolean"
+                  },
                   "global": {
                     "type": "boolean"
                   }
@@ -19617,7 +19620,7 @@
                 ]
               },
               {
-                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).\n`global` is the hub's word that the session asking from another machine, which `caller`\ncannot name here, is the user's global orchestrator in Full access.",
+                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).\nA session asking from another machine is no tab here, so `caller` is empty and the hub says\nwho it is: `full`, it may hand on Full access; `global`, it is the user's global orchestrator\nin Full access, on the machine that hosts it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -19628,6 +19631,9 @@
                     "type": "string"
                   },
                   "call": true,
+                  "full": {
+                    "type": "boolean"
+                  },
                   "global": {
                     "type": "boolean"
                   }
@@ -32595,6 +32601,13 @@
                   "null"
                 ]
               },
+              "opened_by": {
+                "description": "The agent session whose act opened this tab: its tab on this machine, or empty for one on\nanother machine. Such a tab is no session the user opened.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "orchestrator_global": {
                 "description": "The tab is the account's global orchestrator, the chat above every project's Capitão. Its\n`role` is empty, so an older app shows it as a plain thread.",
                 "type": "boolean"
@@ -45450,6 +45463,13 @@
               },
               "spawned_on": {
                 "description": "The machine whose tab `spawned_by` names, when that tab is on another machine: a worker a\nthread there delegated here.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "opened_by": {
+                "description": "The agent session whose act opened this tab: its tab on this machine, or empty for one on\nanother machine. Such a tab is no session the user opened.",
                 "type": [
                   "string",
                   "null"
@@ -77388,6 +77408,13 @@
               "null"
             ]
           },
+          "opened_by": {
+            "description": "The agent session whose act opened this tab: its tab on this machine, or empty for one on\nanother machine. Such a tab is no session the user opened.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "orchestrator_global": {
             "description": "The tab is the account's global orchestrator, the chat above every project's Capitão. Its\n`role` is empty, so an older app shows it as a plain thread.",
             "type": "boolean"
@@ -78060,6 +78087,13 @@
           },
           "spawned_on": {
             "description": "The machine whose tab `spawned_by` names, when that tab is on another machine: a worker a\nthread there delegated here.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "opened_by": {
+            "description": "The agent session whose act opened this tab: its tab on this machine, or empty for one on\nanother machine. Such a tab is no session the user opened.",
             "type": [
               "string",
               "null"
@@ -83079,6 +83113,13 @@
               },
               "spawned_on": {
                 "description": "The machine whose tab `spawned_by` names, when that tab is on another machine: a worker a\nthread there delegated here.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "opened_by": {
+                "description": "The agent session whose act opened this tab: its tab on this machine, or empty for one on\nanother machine. Such a tab is no session the user opened.",
                 "type": [
                   "string",
                   "null"
@@ -88863,6 +88904,13 @@
               },
               "spawned_on": {
                 "description": "The machine whose tab `spawned_by` names, when that tab is on another machine: a worker a\nthread there delegated here.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "opened_by": {
+                "description": "The agent session whose act opened this tab: its tab on this machine, or empty for one on\nanother machine. Such a tab is no session the user opened.",
                 "type": [
                   "string",
                   "null"
@@ -97569,7 +97617,7 @@
                 ]
               },
               {
-                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).\n`global` is the hub's word that the session asking from another machine, which `caller`\ncannot name here, is the user's global orchestrator in Full access.",
+                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).\nA session asking from another machine is no tab here, so `caller` is empty and the hub says\nwho it is: `full`, it may hand on Full access; `global`, it is the user's global orchestrator\nin Full access, on the machine that hosts it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -97580,6 +97628,9 @@
                     "type": "string"
                   },
                   "call": true,
+                  "full": {
+                    "type": "boolean"
+                  },
                   "global": {
                     "type": "boolean"
                   }
@@ -103650,7 +103701,7 @@
                 ]
               },
               {
-                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).\n`global` is the hub's word that the session asking from another machine, which `caller`\ncannot name here, is the user's global orchestrator in Full access.",
+                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).\nA session asking from another machine is no tab here, so `caller` is empty and the hub says\nwho it is: `full`, it may hand on Full access; `global`, it is the user's global orchestrator\nin Full access, on the machine that hosts it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -103661,6 +103712,9 @@
                     "type": "string"
                   },
                   "call": true,
+                  "full": {
+                    "type": "boolean"
+                  },
                   "global": {
                     "type": "boolean"
                   }

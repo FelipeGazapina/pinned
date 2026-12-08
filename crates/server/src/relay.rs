@@ -435,7 +435,7 @@ async fn tabs(hub: &Hub, account: &Account, machine: &str, wait: Duration) -> Re
 }
 
 /// Refuses a machine that does not host the global orchestrator. A signed-in client may anyway.
-async fn only_host(hub: &Hub, account: &Account, from: &Source<'_>, what: &str) -> Result<(), String> {
+pub(crate) async fn only_host(hub: &Hub, account: &Account, from: &Source<'_>, what: &str) -> Result<(), String> {
     let Source::Machine(from) = from else { return Ok(()) };
     let (host, host_name) = host(hub, account).await?;
     match host == *from {

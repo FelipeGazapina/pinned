@@ -175,6 +175,10 @@ pub struct TabView {
     /// thread there delegated here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawned_on: Option<MachineId>,
+    /// The agent session whose act opened this tab: its tab on this machine, or empty for one on
+    /// another machine. Such a tab is no session the user opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_by: Option<TabId>,
     /// The tab is the account's global orchestrator, the chat above every project's Capitão. Its
     /// `role` is empty, so an older app shows it as a plain thread.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -868,11 +872,14 @@ pub enum Call {
     /// What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this
     /// machine, as the hub passes on that session's `act`. A call that starts a session holds it to
     /// the caller's delegation limits (`surface::Action::starts_work`).
-    /// `global` is the hub's word that the session asking from another machine, which `caller`
-    /// cannot name here, is the user's global orchestrator in Full access.
+    /// A session asking from another machine is no tab here, so `caller` is empty and the hub says
+    /// who it is: `full`, it may hand on Full access; `global`, it is the user's global orchestrator
+    /// in Full access, on the machine that hosts it.
     ActFor {
         caller: TabId,
         call: Value,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        full: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         global: bool,
     },
@@ -2238,6 +2245,7 @@ mod tests {
             role: None,
             spawned_by: None,
             spawned_on: None,
+            opened_by: None,
             orchestrator_global: false,
             taste_chat: false,
             orchestrator_turn: false,

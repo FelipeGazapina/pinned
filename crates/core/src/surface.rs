@@ -595,7 +595,7 @@ fn args_schema(action: &Action) -> Value {
     schemas.get(action.cmd).cloned().unwrap_or_else(|| serde_json::json!({ "type": "object", "properties": {} }))
 }
 
-fn node_schemas() -> &'static BTreeMap<String, Value> {
+pub(crate) fn node_schemas() -> &'static BTreeMap<String, Value> {
     static SCHEMAS: OnceLock<BTreeMap<String, Value>> = OnceLock::new();
     SCHEMAS.get_or_init(variant_schemas::<Call>)
 }
