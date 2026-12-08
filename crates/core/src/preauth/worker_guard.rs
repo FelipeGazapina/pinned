@@ -778,6 +778,8 @@ mod tests {
             "alias go='cd ~/Documents'\ngo && rm -rf old",
             "~/Documents && rm -rf old",
             "echo cd; $_ ~/Documents && rm -rf old",
+            "echo cd; builtin $_ ~/Documents && rm -rf old",
+            "echo cd; command c? ~/Documents && rm -rf old",
             "trap 'cd ~/Documents' DEBUG; rm -rf old",
             "builtin trap 'cd ~/Documents' DEBUG; rm -rf old",
             // zsh reads `=w` as the path the command hash table holds for `w`.
