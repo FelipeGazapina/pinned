@@ -5526,9 +5526,9 @@ fn the_global_orchestrator_starts_a_stopped_capitao_on_another_machine_in_its_fu
 }
 
 /// From another machine nothing but the user's own global orchestrator in Full access starts a
-/// Capitão left in Full access in it: a session there that is no global orchestrator, even one the
-/// user opened in Full access, starts no Capitão on this machine, and the global orchestrator out
-/// of Full access starts it asking for permissions.
+/// Capitão left in Full access: a session there that is no global orchestrator, even one the user
+/// opened in Full access, starts no Capitão on this machine, and the global orchestrator out of
+/// Full access is refused, and the Capitão stays in Full access, not started.
 #[test]
 fn from_another_machine_only_the_global_orchestrator_in_full_access_starts_a_capitao_in_it() {
     let mut fleet = Fleet::start("wake_by_other");
@@ -5542,9 +5542,11 @@ fn from_another_machine_only_the_global_orchestrator_in_full_access_starts_a_cap
 
     report_mode(&fleet.mini_dir, &global, "acceptEdits");
     fleet.client.wait("the global orchestrator out of Full access at the hub", |f| orchestrator_mode(f, &mini, &global, false, false));
-    let sent = fleet.send_to_captain(&format!("{mac}:{path}"), "Ship it.", "r-1").unwrap();
-    assert_eq!(sent["tab"], json!(captain), "{sent}");
-    assert!(!started_skipping(&fleet, &captain), "{}", launches(&fleet.mac_dir, &captain));
+    let sent = fleet.send_to_captain(&format!("{mac}:{path}"), "Ship it.", "r-1");
+    assert_eq!(sent, Err(format!("the Capitão of {path} runs in Full access, skipping its permission prompts, and takes a message only from the user or their global orchestrator in Full access on the machine that hosts it: ask the user to send it, or to put the global orchestrator in Full access")));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(launches(&fleet.mac_dir, &captain).is_empty(), "{}", launches(&fleet.mac_dir, &captain));
+    assert!(fleet.mac.machine.tabs().iter().any(|t| t.id == captain && t.bypass && !t.running), "the Capitão left Full access");
 }
 
 /// An outside agent is in no Full access: its message starts no Capitão left in Full access, in

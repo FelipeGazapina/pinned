@@ -1014,7 +1014,7 @@
                     ]
                   },
                   "bypass": {
-                    "description": "A Capitão it opens, or one open that runs no session and starts on it, skips its\npermission prompts, as the orchestrator that sends it does. Through `act` one it opens\nfollows the caller's own session and one it starts asks. A running Capitão keeps its mode.",
+                    "description": "The sender is the user, or their global orchestrator in Full access on the machine that\nhosts it: a Capitão it opens, or one open that runs no session and starts on it, skips\nits permission prompts. Without it, a Capitão in Full access refuses the message and\nkeeps its mode. Through `act` one it opens follows the caller's own session. A running\nCapitão keeps its mode.",
                     "type": "boolean"
                   }
                 },
@@ -17152,7 +17152,7 @@
                     ]
                   },
                   "bypass": {
-                    "description": "A Capitão it opens, or one open that runs no session and starts on it, skips its\npermission prompts, as the orchestrator that sends it does. Through `act` one it opens\nfollows the caller's own session and one it starts asks. A running Capitão keeps its mode.",
+                    "description": "The sender is the user, or their global orchestrator in Full access on the machine that\nhosts it: a Capitão it opens, or one open that runs no session and starts on it, skips\nits permission prompts. Without it, a Capitão in Full access refuses the message and\nkeeps its mode. Through `act` one it opens follows the caller's own session. A running\nCapitão keeps its mode.",
                     "type": "boolean"
                   }
                 },
@@ -95127,7 +95127,7 @@
                     ]
                   },
                   "bypass": {
-                    "description": "A Capitão it opens, or one open that runs no session and starts on it, skips its\npermission prompts, as the orchestrator that sends it does. Through `act` one it opens\nfollows the caller's own session and one it starts asks. A running Capitão keeps its mode.",
+                    "description": "The sender is the user, or their global orchestrator in Full access on the machine that\nhosts it: a Capitão it opens, or one open that runs no session and starts on it, skips\nits permission prompts. Without it, a Capitão in Full access refuses the message and\nkeeps its mode. Through `act` one it opens follows the caller's own session. A running\nCapitão keeps its mode.",
                     "type": "boolean"
                   }
                 },
@@ -101233,7 +101233,7 @@
                     ]
                   },
                   "bypass": {
-                    "description": "A Capitão it opens, or one open that runs no session and starts on it, skips its\npermission prompts, as the orchestrator that sends it does. Through `act` one it opens\nfollows the caller's own session and one it starts asks. A running Capitão keeps its mode.",
+                    "description": "The sender is the user, or their global orchestrator in Full access on the machine that\nhosts it: a Capitão it opens, or one open that runs no session and starts on it, skips\nits permission prompts. Without it, a Capitão in Full access refuses the message and\nkeeps its mode. Through `act` one it opens follows the caller's own session. A running\nCapitão keeps its mode.",
                     "type": "boolean"
                   }
                 },

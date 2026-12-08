@@ -399,9 +399,11 @@ pub enum Call {
         sender: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         busy: Option<BusyPolicy>,
-        /// A Capitão it opens, or one open that runs no session and starts on it, skips its
-        /// permission prompts, as the orchestrator that sends it does. Through `act` one it opens
-        /// follows the caller's own session and one it starts asks. A running Capitão keeps its mode.
+        /// The sender is the user, or their global orchestrator in Full access on the machine that
+        /// hosts it: a Capitão it opens, or one open that runs no session and starts on it, skips
+        /// its permission prompts. Without it, a Capitão in Full access refuses the message and
+        /// keeps its mode. Through `act` one it opens follows the caller's own session. A running
+        /// Capitão keeps its mode.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         bypass: bool,
     },

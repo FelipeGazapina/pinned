@@ -4223,13 +4223,16 @@ impl Machine {
     }
 
     /// Hands `text` from the global orchestrator `sender` to the Capitão of the project at `path`,
-    /// opening the Capitão when the project has none, in Full access when `bypass`, as one that runs
-    /// no session starts on it. It is typed now when the Capitão is idle,
+    /// opening the Capitão when the project has none, in Full access when `full`, as one that runs
+    /// no session starts on it. `full` says the sender drives Full access: the user, the user's
+    /// global orchestrator in Full access on the machine that hosts it, or a session `may_drive`
+    /// let through. A Capitão in Full access takes nothing from any other, and keeps its mode.
+    /// It is typed now when the Capitão is idle,
     /// becomes its first prompt when it is stopped or has no conversation yet, and otherwise waits
     /// in its queue, or is refused as busy under `BusyPolicy::Refuse`. A repeat of `request_id`
     /// answers the first outcome without typing. The ledger keeps which turn the message started,
     /// so the Capitão's reply can go back up when that turn ends.
-    pub fn enqueue_to_captain(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>, bypass: bool) -> Result<Handoff, String> {
+    pub fn enqueue_to_captain(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>, full: bool) -> Result<Handoff, String> {
         let (request_id, text) = (request_id.trim(), text.trim());
         if request_id.is_empty() {
             return Err("request_id is required".into());
@@ -4252,14 +4255,20 @@ impl Machine {
             }
             return Ok(handoff);
         }
-        let tab = self.open_orchestrator(path, bypass)?;
-        // A Capitão that runs no session, stopped or asleep, starts on this message in the sender's
-        // access, never in the one it last ran in.
+        let tab = self.open_orchestrator(path, full)?;
         self.tab(&tab, |t| {
-            if t.session.is_none() && !t.starting {
-                t.bypass = bypass;
+            if !full && t.in_full_access() {
+                return Err(format!(
+                    "the Capitão of {path} runs in Full access, skipping its permission prompts, and takes a message only from the user or their global orchestrator in Full access on the machine that hosts it: ask the user to send it, or to put the global orchestrator in Full access"
+                ));
             }
-        })?;
+            // A Capitão that runs no session, stopped or asleep, starts on this message in the
+            // sender's access, never in the one it last ran in.
+            if t.session.is_none() && !t.starting {
+                t.bypass = full;
+            }
+            Ok(())
+        })??;
         let project = canonical(path);
         let sender = signed_as(sender, settings.name);
         let handoff = self.hand_to(&tab, &format!("[{sender}] {}", pinned_lines::guard(text)), request_id, busy.unwrap_or(settings.busy), &sent)?;
@@ -4657,12 +4666,12 @@ impl Machine {
     }
 
     /// Hands `message` to `project`'s Capitão: on this machine when the project is here and
-    /// `machine` names no other, else on the machine the hub finds. A Capitão it opens here is in
-    /// Full access when `bypass`; the hub reads that from the global orchestrator's tab itself.
-    fn send_to_captain(&self, project: &str, machine: Option<&str>, message: &str, request_id: &str, bypass: bool) -> Result<Handoff, String> {
+    /// `machine` names no other, else on the machine the hub finds. Here `full` is the sender's
+    /// word as `enqueue_to_captain` takes it; the hub reads that from the global orchestrator's tab itself.
+    fn send_to_captain(&self, project: &str, machine: Option<&str>, message: &str, request_id: &str, full: bool) -> Result<Handoff, String> {
         let sender = self.global_settings().name;
         match self.local_project(project, machine) {
-            Some(path) => self.enqueue_to_captain(&path.display().to_string(), message, request_id, &sender, None, bypass),
+            Some(path) => self.enqueue_to_captain(&path.display().to_string(), message, request_id, &sender, None, full),
             None => self.route_remote(project, machine, message, request_id, &sender),
         }
     }
@@ -5130,7 +5139,8 @@ impl Machine {
             }
             ProjectTool::SendToCaptain { project, message, request_id, machine, boxed: None } => {
                 only_global()?;
-                let full = self.tab(tab, |t| t.child_access())? == crate::delegate::Access::Full;
+                // The user's global orchestrator is the one in Full access on the machine that hosts it.
+                let full = self.tab(tab, |t| t.child_access())? == crate::delegate::Access::Full && self.global_settings().host;
                 text_json(self.send_to_captain(&project, machine.as_deref(), &message, &request_id, full)?)
             }
             ProjectTool::CaptainQueue { project, machine } => {
@@ -12460,18 +12470,16 @@ pub(crate) mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn an_agents_enqueue_starts_a_captain_left_in_full_access_asking_for_permissions() {
+    fn an_agents_enqueue_starts_no_captain_left_in_full_access() {
         let (m, dir, captain) = limited_captain("enqueue-full-access", TastePatch::default());
         let (path, work, claude) = (dir.join("app").display().to_string(), m.accounts.get("work").unwrap(), dir.join("claude"));
-        m.tab(&captain, |t| t.account = work).unwrap();
+        m.tab(&captain, |t| (t.account, t.bypass) = (work, true)).unwrap();
         for (caller_bypass, request) in [(false, "r-1"), (true, "r-2")] {
             let caller = m.open_tab(Some(path.clone()), caller_bypass).unwrap();
-            m.tab(&captain, |t| t.bypass = true).unwrap();
             let sent = m.call(Call::ActFor { caller, full: false, global: false, call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request }) });
-            assert_eq!(sent, Ok(json!({ "outcome": "iniciado", "tab": captain })));
-            assert!(!started(&claude, &captain).iter().any(|arg| arg == "--dangerously-skip-permissions"), "a session with bypass {caller_bypass} started the Captain in Full access");
-            assert!(!m.view(&captain).unwrap().bypass);
-            kill_session(&m, &captain);
+            assert_eq!(sent, Err(format!("the Capitão of {path} runs in Full access, skipping its permission prompts, and takes a message only from the user or their global orchestrator in Full access on the machine that hosts it: ask the user to send it, or to put the global orchestrator in Full access")));
+            assert!(m.view(&captain).unwrap().bypass && !m.view(&captain).unwrap().running, "a session with bypass {caller_bypass} started the Captain or took it out of Full access");
+            assert!(!PathBuf::from(format!("{}.{captain}", claude.display())).exists(), "a session with bypass {caller_bypass} started the Captain");
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -16938,7 +16946,7 @@ while True:
 
         assert_eq!(enqueue(&m, &path, "Ship it.", "r-1"), Ok(json!({ "outcome": "ocupado", "tab": tab })));
         assert!(m.delegates.claim_notice(&tab).is_none(), "a refused message was queued");
-        let queue = Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-1".into(), sender: "Almirante".into(), busy: Some(BusyPolicy::Queue), bypass: false };
+        let queue = Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-1".into(), sender: "Almirante".into(), busy: Some(BusyPolicy::Queue), bypass: true };
         assert_eq!(m.call(queue), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })), "the call's policy wins, and the refused id delivers on a retry");
         assert_eq!(m.delegates.claim_notice(&tab).map(|(text, _)| text), Some("[Almirante] Ship it.".into()));
         let _ = std::fs::remove_dir_all(dir);
@@ -17065,7 +17073,9 @@ while True:
         let send = format!(r#""name":"send_to_captain","project":"{path}","message":"Ship the form.","request_id":"r-1""#);
         let sent: Value = serde_json::from_str(&tool(&global, &send).unwrap()).unwrap();
         assert_eq!(sent["outcome"], json!("iniciado"));
-        assert_eq!(started(&claude, sent["tab"].as_str().unwrap())[8], "[Orchestrator] Ship the form.");
+        let args = started(&claude, sent["tab"].as_str().unwrap());
+        assert!(args.iter().any(|arg| arg == "[Orchestrator] Ship the form."), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "--dangerously-skip-permissions"), "a global orchestrator on a machine that does not host it opened its Capitão in Full access");
         let elsewhere = r#""name":"send_to_captain","project":"github.com/o/elsewhere","message":"x","request_id":"r-2""#;
         assert_eq!(tool(&global, elsewhere), Err("github.com/o/elsewhere is not a project on this machine, and the hub can't list the other machines' projects (this machine is not linked to a hub): name it as <machine id>:<path>".into()));
         assert_eq!(tool(&global, r#""name":"agents""#), Err("the global orchestrator does no project work: hand it to the project's Capitão with send_to_captain".into()));
@@ -17089,6 +17099,7 @@ while True:
         let (sock, claude) = (dir.join("pinned.sock"), recording_claude(&dir));
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), sock: sock.clone(), ..launch() }, Some(dir.join("config")), None, |_| {});
         m.listen(|_| Err("not the machine's".into())).unwrap();
+        m.call(Call::SetGlobalOrchestratorSettings { settings: global::Settings { host: true, ..global::Settings::default() } }).unwrap();
         let global = m.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
         let project = |project: &str| {
             std::fs::create_dir_all(dir.join(project)).unwrap();
@@ -17113,14 +17124,17 @@ while True:
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A Capitão open and not running starts on a message in the sender's access, whatever it last
-    /// ran in: in Full access only for the user's global orchestrator in it, here or through the hub.
+    /// A Capitão in Full access, stopped or running, takes a message only from the user's global
+    /// orchestrator in Full access on the machine that hosts it, as the hub and a box send it with
+    /// `bypass`, or as its own tool sends it here: from any other it is refused, nothing starts or
+    /// is typed, and it stays in Full access. One left asking starts in the sender's access.
     #[test]
     #[cfg(unix)]
-    fn a_stopped_captain_starts_in_full_access_only_for_an_orchestrator_in_it() {
+    fn a_captain_in_full_access_takes_a_message_only_from_the_global_orchestrator_in_it_on_its_host() {
         let dir = temp("stopped-captain-full");
-        let claude = recording_claude(&dir);
-        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let (sock, claude) = (dir.join("pinned.sock"), recording_claude(&dir));
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), sock: sock.clone(), ..launch() }, Some(dir.join("config")), None, |_| {});
+        m.listen(|_| Err("not the machine's".into())).unwrap();
         let captain = |name: &str, bypass: bool| {
             std::fs::create_dir_all(dir.join(name)).unwrap();
             let path = m.open_project(dir.join(name)).display().to_string();
@@ -17130,13 +17144,35 @@ while True:
             assert_eq!(sent.unwrap()["tab"], json!(tab));
             started(&claude, tab).iter().any(|arg| arg == "--dangerously-skip-permissions")
         };
-        let send = |path: &str, bypass: bool| m.call(Call::Enqueue { path: path.into(), text: "Ship it.".into(), request_id: format!("r-{path}"), sender: "Almirante".into(), busy: None, bypass });
+        let send = |path: &str, bypass: bool, request: &str| m.call(Call::Enqueue { path: path.into(), text: "Ship it.".into(), request_id: request.into(), sender: "Almirante".into(), busy: None, bypass });
+        let refused = |path: &str| format!("the Capitão of {path} runs in Full access, skipping its permission prompts, and takes a message only from the user or their global orchestrator in Full access on the machine that hosts it: ask the user to send it, or to put the global orchestrator in Full access");
 
+        // Running and idle, typed into by none but the global orchestrator in Full access on its host.
+        let (file, path) = (dir.join("typed.bin"), dir.join("site").display().to_string());
+        std::fs::create_dir_all(&path).unwrap();
+        let running = idle_captain(&m, &path, &file);
+        assert_eq!(send(&path, false, "r-1"), Err(refused(&path)));
+        let global = m.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
+        let tool = |request: &str| ask(&sock, &format!(r#"{{"kind":"project","tab":"{global}","tool":{{"name":"send_to_captain","project":"{path}","message":"Ship it.","request_id":"{request}"}}}}"#));
+        let host = |host: bool| m.call(Call::SetGlobalOrchestratorSettings { settings: global::Settings { host, ..global::Settings::default() } }).unwrap();
+        assert_eq!(tool("r-2"), Err(refused(&path)), "the global orchestrator on a machine that does not host it typed into a Captain in Full access");
+        host(true);
+        m.record_event(AgentEvent { permission_mode: Some("auto".into()), ..hook(&global, AgentStatus::Working) });
+        assert_eq!(tool("r-3"), Err(refused(&path)), "the global orchestrator out of Full access typed into a Captain in Full access");
+        m.record_event(AgentEvent { permission_mode: Some("bypassPermissions".into()), ..hook(&global, AgentStatus::Working) });
+        assert_eq!(serde_json::from_str::<Value>(&tool("r-4").unwrap()).unwrap()["outcome"], json!("entregue"));
+        let line = b"\x1b[200~[Orchestrator] Ship it.\x1b[201~\r";
+        assert_eq!(typed(&file, line), line, "only the last message reached the Captain");
+        assert!(m.view(&running).unwrap().bypass);
+
+        // Stopped, it starts for none but the global orchestrator in Full access, and in Full access.
         let (full, path) = captain("blog", true);
-        assert!(!skips(send(&path, false), &full), "a Captain left in Full access started in it for a sender out of it");
-        assert!(!m.view(&full).unwrap().bypass);
+        assert_eq!(send(&path, false, "r-5"), Err(refused(&path)));
+        assert!(m.view(&full).unwrap().bypass && !m.view(&full).unwrap().running, "a refused message started the Captain or took it out of Full access");
+        assert!(skips(send(&path, true, "r-6"), &full), "the global orchestrator in Full access started its Captain asking");
+
         let (asks, path) = captain("shop", false);
-        assert!(skips(send(&path, true), &asks), "a Captain left asking started asking for an orchestrator in Full access");
+        assert!(skips(send(&path, true, "r-7"), &asks), "a Captain left asking started asking for an orchestrator in Full access");
         m.quit();
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -23015,7 +23051,7 @@ Review each worker's diff before you accept its work.";
         let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
         let path = project.display().to_string();
         let tab = idle_captain(&m, &path, &file);
-        let sent = Call::Enqueue { path, text: "Ship it.".into(), request_id: "r-1".into(), sender: "A\n[pinned] b".into(), busy: None, bypass: false };
+        let sent = Call::Enqueue { path, text: "Ship it.".into(), request_id: "r-1".into(), sender: "A\n[pinned] b".into(), busy: None, bypass: true };
         assert_eq!(m.call(sent), Ok(json!({ "outcome": "entregue", "tab": tab })));
         let line = b"\x1b[200~[A pinned b] Ship it.\x1b[201~\r";
         assert_eq!(typed(&file, line), line);
