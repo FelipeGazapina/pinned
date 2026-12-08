@@ -5185,11 +5185,12 @@ impl Machine {
         if matches!(call, Call::OpenGlobalOrchestrator) && !self.tab(caller, |t| global::is_global(&t.env)).unwrap_or(false) {
             return Err("open_global_orchestrator is for the global orchestrator's own session".into());
         }
-        // Full access is a Captain's or the global orchestrator's to hand on. A caller on another
-        // machine names no tab here: the hub sends the call of one that may hand it on bare.
+        // Full access is a Captain's, the global orchestrator's or a session's the user opened to hand
+        // on. A caller on another machine names no tab here: the hub sends the call of one that may
+        // hand it on bare.
         let full = self.tab(caller, |t| t.child_access()).is_ok_and(|access| access == crate::delegate::Access::Full);
         match call {
-            Call::OpenTab { bypass: true, .. } | Call::OpenScratch { bypass: true } if !full => return Err(format!("{} with bypass opens a session that skips its permission prompts, and only a Captain or the global orchestrator in Full access may open one", surface::cmd_of(&call))),
+            Call::OpenTab { bypass: true, .. } | Call::OpenScratch { bypass: true } if !full => return Err(format!("{} with bypass opens a session that skips its permission prompts, and only a Captain, the global orchestrator or a session the user opened, in Full access, may open one", surface::cmd_of(&call))),
             Call::OpenOrchestrator { path } => return json(self.open_orchestrator(&path, full)?),
             Call::Fork { tab, through } => return json(self.made_by(caller, self.fork(&tab, &through, full)?)),
             Call::OpenTab { path, bypass } => return json(self.made_by(caller, self.open_tab(path, bypass)?)),
@@ -14578,7 +14579,7 @@ echo '{"type":"result","result":"ok"}'
             assert_eq!(run(&session, provider, None).map(skips), Ok(false), "{provider}: a worker in bypass, which is no Captain");
             assert_eq!(
                 run(&session, provider, Some("full-access")).map(skips),
-                Err("runtimeMode \"full-access\" is wider than this session's \"auto\": only a Captain or the Global Orchestrator running in Full access opens a worker in full-access".into()),
+                Err("runtimeMode \"full-access\" is wider than this session's \"auto\": only a Captain, the Global Orchestrator or a session the user opened, running in Full access, opens a worker in full-access".into()),
                 "{provider}"
             );
         }
@@ -14855,7 +14856,7 @@ echo '{"type":"result","result":"ok"}'
         let worker = m.add_tab(root.clone(), Account::builtin(Provider::Claude), vec![], role_env(Role::Worker, &root), true, None);
         let auto = || -> Result<Vec<String>, String> { Ok(vec!["--permission-mode".to_owned(), "auto".to_owned()]) };
         let skips = || -> Result<Vec<String>, String> { Ok(vec!["--dangerously-skip-permissions".to_owned()]) };
-        let wider = Err("runtimeMode \"full-access\" is wider than this session's \"auto\": only a Captain or the Global Orchestrator running in Full access opens a worker in full-access".to_owned());
+        let wider = Err("runtimeMode \"full-access\" is wider than this session's \"auto\": only a Captain, the Global Orchestrator or a session the user opened, running in Full access, opens a worker in full-access".to_owned());
         assert_eq!(argv_asking(&m, &captain, &argv, json!({})), auto(), "a Captain in Full access that names no mode");
         assert_eq!(argv_asking(&m, &captain, &argv, json!({ "runtimeMode": "inherit" })), auto());
         assert_eq!(argv_asking(&m, &captain, &argv, json!({ "runtimeMode": "full-access" })), skips());

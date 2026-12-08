@@ -37,9 +37,9 @@ struct Caller {
     role: ActorRole,
     session: Option<String>,
     title: String,
-    /// It may hand on Full access, read as the node reads it for a child: a Captain or the global
-    /// orchestrator whose session skips its own permission prompts. A session in plan mode, or in a
-    /// mode its node does not know yet, does not.
+    /// It may hand on Full access, read as the node reads it for a child: a Captain, the global
+    /// orchestrator or a session the user opened, whose session skips its own permission prompts. A
+    /// session in plan mode, or in a mode its node does not know yet, does not.
     bypass: bool,
 }
 
@@ -311,7 +311,7 @@ async fn admit(hub: &Hub, account: &Account, origin: &str, boxed: bool, caller: 
         return Err(format!("{name} would run a session that skips its permission prompts, and your own session asks for them"));
     }
     if matches!(call, Parsed::Node(Call::OpenTab { bypass: true, .. } | Call::OpenScratch { bypass: true })) && !caller.bypass {
-        return Err(format!("{name} with bypass opens a session that skips its permission prompts, and only a Captain or the global orchestrator in Full access may open one"));
+        return Err(format!("{name} with bypass opens a session that skips its permission prompts, and only a Captain, the global orchestrator or a session the user opened, in Full access, may open one"));
     }
     if let Parsed::Hub(HubCall::SaveConnector { connector }) = &call {
         let connectors = hub.connectors(account).await?;

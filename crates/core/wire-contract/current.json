@@ -4530,7 +4530,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain or the Global Orchestrator in Full access asks.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain, the Global Orchestrator or a session the user\nopened asks, in Full access.",
             "type": "string",
             "enum": [
               "full-access",
@@ -20622,7 +20622,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain or the Global Orchestrator in Full access asks.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain, the Global Orchestrator or a session the user\nopened asks, in Full access.",
             "type": "string",
             "enum": [
               "full-access",
@@ -41148,7 +41148,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain or the Global Orchestrator in Full access asks.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain, the Global Orchestrator or a session the user\nopened asks, in Full access.",
             "type": "string",
             "enum": [
               "full-access",
@@ -53755,7 +53755,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain or the Global Orchestrator in Full access asks.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain, the Global Orchestrator or a session the user\nopened asks, in Full access.",
             "type": "string",
             "enum": [
               "full-access",
@@ -98595,7 +98595,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain or the Global Orchestrator in Full access asks.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain, the Global Orchestrator or a session the user\nopened asks, in Full access.",
             "type": "string",
             "enum": [
               "full-access",
@@ -104655,7 +104655,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain or the Global Orchestrator in Full access asks.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain, the Global Orchestrator or a session the user\nopened asks, in Full access.",
             "type": "string",
             "enum": [
               "full-access",

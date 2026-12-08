@@ -8515,7 +8515,7 @@ fn an_agent_acts_as_its_own_account_audited_and_a_confirm_runs_once_its_owner_ap
     assert_eq!(keyed(&global, "machines"), "done", "another session's request_id is its own");
     assert_eq!(keyed(&ana.tab, "confirmations"), "done", "and so is another action's");
 
-    let refused = "open_tab with bypass opens a session that skips its permission prompts, and only a Captain or the global orchestrator in Full access may open one";
+    let refused = "open_tab with bypass opens a session that skips its permission prompts, and only a Captain, the global orchestrator or a session the user opened, in Full access, may open one";
     assert_eq!(act(&ana.dir, &ana.tab, "open_tab", json!({ "path": docs, "bypass": true })), Err(refused.into()), "a session in auto");
     assert_eq!(act(&ana.dir, &global, "open_tab", json!({ "path": docs, "bypass": true })).unwrap()["outcome"], "done");
     let latest = &ana.client.hub(json!({ "cmd": "agent_audit", "limit": 1 })).unwrap()[0];
@@ -8995,7 +8995,7 @@ fn a_session_in_auto_opens_no_tab_in_full_access_through_act_on_any_machine_of_i
     for (machine, node, dir, captain) in [(None, &a.node, &a.dir, &a_captain), (Some("act-bypass-b"), &b, &b_dir, &b_captain)] {
         let tabs = node.machine.tabs().len();
         for (action, args) in [("open_tab", json!({ "path": folder(dir, "site"), "bypass": true })), ("open_scratch", json!({ "bypass": true }))] {
-            let refused = format!("{action} with bypass opens a session that skips its permission prompts, and only a Captain or the global orchestrator in Full access may open one");
+            let refused = format!("{action} with bypass opens a session that skips its permission prompts, and only a Captain, the global orchestrator or a session the user opened, in Full access, may open one");
             assert_eq!(on(machine, &a.tab, action, args), Err(refused), "{action} on {machine:?}");
         }
         assert_eq!(node.machine.tabs().len(), tabs, "a refused open leaves no tab on {machine:?}");
@@ -9014,7 +9014,7 @@ fn a_session_in_auto_opens_no_tab_in_full_access_through_act_on_any_machine_of_i
     a.client.wait("the worker in Full access at the hub", |f| {
         f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == worker.as_str() && t["role"] == "worker" && t["bypass"] == true)
     });
-    let refused = "open_tab with bypass opens a session that skips its permission prompts, and only a Captain or the global orchestrator in Full access may open one";
+    let refused = "open_tab with bypass opens a session that skips its permission prompts, and only a Captain, the global orchestrator or a session the user opened, in Full access, may open one";
     assert_eq!(act(&a.dir, &worker, "open_tab", json!({ "path": folder(&a.dir, "site"), "bypass": true })), Err(refused.into()));
     std::fs::create_dir_all(a.dir.join("blog")).unwrap();
     assert!(!bypass_of(&a.node, act(&a.dir, &worker, "open_orchestrator", json!({ "path": folder(&a.dir, "blog") }))), "a worker in Full access opens a new Captain in auto");

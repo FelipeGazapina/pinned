@@ -165,14 +165,15 @@ pub fn granted_brief(task: &str, tools: &[String]) -> String {
 
 /// The access a child opens with. An omitted mode, or `inherit`, opens it in auto, or read-only
 /// under a read-only `ceiling`: a child never takes its parent's bypass unasked. `full-access`
-/// needs a `ceiling` of full, which only a Captain or the Global Orchestrator running with bypass holds.
+/// needs a `ceiling` of full, which only a Captain, the Global Orchestrator or a session the user
+/// opened holds, while it runs with bypass.
 pub fn resolve_access(ceiling: Access, request: &Request) -> Result<Access, String> {
     if request.interaction == Interaction::Plan {
         return Ok(Access::ReadOnly);
     }
     match request.runtime {
         Some(RuntimeMode::FullAccess) if ceiling != Access::Full => Err(format!(
-            "runtimeMode \"full-access\" is wider than this session's \"{}\": only a Captain or the Global Orchestrator running in Full access opens a worker in full-access",
+            "runtimeMode \"full-access\" is wider than this session's \"{}\": only a Captain, the Global Orchestrator or a session the user opened, running in Full access, opens a worker in full-access",
             ceiling.as_str()
         )),
         Some(RuntimeMode::FullAccess) => Ok(Access::Full),
@@ -204,7 +205,8 @@ pub enum Mode {
 }
 
 /// How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent
-/// that reads only; `full-access` only when a Captain or the Global Orchestrator in Full access asks.
+/// that reads only; `full-access` only when a Captain, the Global Orchestrator or a session the user
+/// opened asks, in Full access.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum RuntimeMode {
@@ -2904,11 +2906,11 @@ exec '{real}' "$@"
         assert_eq!(resolve_access(Access::Full, &request).unwrap(), Access::Full);
         assert_eq!(
             resolve_access(Access::Auto, &request).unwrap_err(),
-            "runtimeMode \"full-access\" is wider than this session's \"auto\": only a Captain or the Global Orchestrator running in Full access opens a worker in full-access"
+            "runtimeMode \"full-access\" is wider than this session's \"auto\": only a Captain, the Global Orchestrator or a session the user opened, running in Full access, opens a worker in full-access"
         );
         assert_eq!(
             resolve_access(Access::ReadOnly, &request).unwrap_err(),
-            "runtimeMode \"full-access\" is wider than this session's \"read-only\": only a Captain or the Global Orchestrator running in Full access opens a worker in full-access"
+            "runtimeMode \"full-access\" is wider than this session's \"read-only\": only a Captain, the Global Orchestrator or a session the user opened, running in Full access, opens a worker in full-access"
         );
         request.runtime = Some(RuntimeMode::Auto);
         assert_eq!(resolve_access(Access::Full, &request).unwrap(), Access::Auto);

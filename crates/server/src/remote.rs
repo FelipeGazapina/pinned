@@ -35,7 +35,7 @@ pub async fn serve(hub: &Arc<Hub>, account: &Arc<Account>, from: &str, call: Hub
 }
 
 /// `access` held to what the tab `tab` of `from`, as that machine last reported it, may hand a
-/// child: Full only from a Captain or the global orchestrator in Full access, and no more than
+/// child: Full only from a Captain, the global orchestrator or a session the user opened, in Full access, and no more than
 /// read-only from a session whose mode reads only. It is held to what `request` asks for too: a
 /// machine up to 0.18.20 sends its tab's widest access, and one that runs the worker starts it in
 /// that access when the request names no runtimeMode.
