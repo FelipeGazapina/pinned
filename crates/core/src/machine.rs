@@ -4218,9 +4218,12 @@ impl Machine {
         tabs.iter().filter(|(_, t)| role_of(&t.env).is_some_and(|(role, of)| role == Role::Orchestrator && of == project)).map(|(id, _)| id.clone()).min_by_key(|id| tab_number(id))
     }
 
-    /// Hands `text` to the Capitão of `path`, opening its tab when the project has none, as
-    /// `enqueue_to_captain` decided: as `hand_to` does, or, with `waiting_for_memory`, into its
-    /// queue until memory lets the stopped Capitão start on it.
+    /// Hands `text` to the Capitão of `path`, opening its tab when the project has none: as
+    /// `hand_to` does, or into its queue until memory lets the stopped Capitão start on it. Memory
+    /// held its start for `waiting_for_memory` when `enqueue_to_captain` looked, which may have
+    /// taken a box's wait, so it is looked at again under the ledger's lock, which every hand-off
+    /// takes: a Capitão that started since takes it under `busy`, and one that is still stopped
+    /// waits while memory holds it.
     fn hand_captain(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>, waiting_for_memory: Option<&str>) -> Result<Value, String> {
         let settings = self.global_settings();
         let mut sent = self.sent.lock().unwrap();
@@ -4228,6 +4231,11 @@ impl Machine {
         let project = canonical(path);
         let sender = signed_as(sender, settings.name);
         let line = format!("[{sender}] {}", pinned_lines::guard(text));
+        let waiting_for_memory = match (self.tab(&tab, |t| t.runs())?, waiting_for_memory) {
+            (true, _) => None,
+            (false, Some(why)) => Some(why.to_owned()),
+            (false, None) => self.captain_memory_short(&self.memory_now()),
+        };
         let handoff = match waiting_for_memory {
             None => self.hand_to(&tab, &line, request_id, busy.unwrap_or(settings.busy), &sent)?,
             Some(_) => {
@@ -4243,7 +4251,7 @@ impl Machine {
             Handoff::Queued { .. } => Progress::Queued,
             Handoff::Delivered { .. } | Handoff::Started { .. } => Progress::InFlight,
         };
-        let handed = global::Sent { request_id: request_id.to_owned(), sender, project, handoff, progress, at: unix_now(), waiting_for_memory: waiting_for_memory.map(str::to_owned), boxed: None };
+        let handed = global::Sent { request_id: request_id.to_owned(), sender, project, handoff, progress, at: unix_now(), waiting_for_memory, boxed: None };
         let answer = handed.answer();
         sent.record(handed);
         drop(sent);
@@ -12844,6 +12852,68 @@ pub(crate) mod tests {
         assert_eq!(held_queue(&m, &path), []);
         std::thread::sleep(Duration::from_millis(1_500));
         assert!(!dir.join(format!("claude.{tab}")).exists(), "the Capitão starts on it once");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_message_memory_holds_that_neither_a_box_nor_the_queue_can_take_is_refused_with_why() {
+        let (m, dir, _) = limited_captain("held-refused", TastePatch::default());
+        let web = dir.join("web");
+        std::fs::create_dir_all(&web).unwrap();
+        let path = m.open_project(web).display().to_string();
+        let codex = m.accounts.list().into_iter().find(|a| a.provider == Provider::Codex).unwrap().id;
+        m.call(Call::SetProjectAccount { path: path.clone(), account: Some(codex.clone()) }).unwrap();
+        reads_critical(&m, true);
+
+        let refused = enqueue(&m, &path, "Ship it.", "r-1").unwrap_err();
+        let (name, web) = (m.machine_ids().1, canonical(&path));
+        assert!(refused.starts_with(&format!("Linux memory pressure is critical on {name}")), "{refused}");
+        let tail = format!(
+            " It could not open in a box instead: {} has no git origin, so no box can clone it Nor can the message wait here until memory lets the Capitão start: account {codex} runs Codex, which can't be a project's orchestrator. Free memory on this machine, or open the Capitão in a box, and send it again.",
+            web.display()
+        );
+        assert!(refused.ends_with(&tail), "{refused}");
+        assert_eq!(m.sent.lock().unwrap().find("r-1"), None, "nothing was handed, so a retry tries again");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_capitao_that_started_while_a_box_was_asked_for_takes_the_message_under_its_busy_policy_and_one_still_stopped_waits_for_memory() {
+        let (m, dir, captain) = limited_captain("held-race", TastePatch::default());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/acme/app.git"]] {
+            assert!(process::command("git").arg("-C").arg(&path).args(args).status().unwrap().success());
+        }
+        let (me, starts) = (Arc::downgrade(&m), captain.clone());
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::Relay { to: global::RelayTo::CaptainBox { .. }, .. } => {
+                // The Capitão starts, and gets to work, while the hub answers.
+                let m = me.upgrade().unwrap();
+                m.start_claude(&starts, 80, 24).unwrap();
+                m.record_event(hook(&starts, AgentStatus::Working));
+                Err("Upstash Box is off for Captains: choose a box permission for Captains in Connectors settings".into())
+            }
+            _ => Err("not this test's".into()),
+        }));
+        reads_critical(&m, true);
+        let refuse = Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-1".into(), sender: String::new(), busy: Some(BusyPolicy::Refuse) };
+        assert_eq!(m.call(refuse), Ok(json!({ "outcome": "ocupado", "tab": captain })), "the Capitão that runs now refuses as busy");
+        kill_session(&m, &captain);
+
+        // Memory reads normal when the message comes in, and critical once it is handed.
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let read = reads.clone();
+        *m.memory.lock().unwrap() = Arc::new(move || {
+            use crate::load::{Memory, Pressure};
+            let pressure = if read.fetch_add(1, Ordering::SeqCst) == 0 { Pressure::Normal } else { Pressure::Critical };
+            Memory { total_mb: Some(32_768), available_mb: Some(10_240), pressure: Some(pressure), os: "Linux" }
+        });
+        let waiting = enqueue(&m, &path, "Ship it.", "r-2").unwrap();
+        assert_eq!((&waiting["outcome"], &waiting["tab"]), (&json!("na_fila"), &json!(captain)), "{waiting}");
+        assert!(waiting["waiting_for_memory"].as_str().unwrap().starts_with("Linux memory pressure is critical on "), "{waiting}");
+        assert!(!m.view(&captain).unwrap().running, "a stopped Capitão does not start under critical pressure");
         let _ = std::fs::remove_dir_all(dir);
     }
 
