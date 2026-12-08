@@ -175,6 +175,7 @@ fn hub(args: &[String]) -> Result<(), String> {
         reports: reports_config(dev_mode),
         telemetry: pinned_server::telemetry::Config::from_env(dev_mode, &|name| std::env::var(name).ok(), &mut |warning| eprintln!("pinned-server: {warning}")),
         sync_limits,
+        silent: pinned_server::http::SILENT,
     };
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     runtime.block_on(async {

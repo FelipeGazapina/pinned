@@ -78,6 +78,7 @@ function app({ answer, machines = [] } = {}) {
     save() {},
     listen() {},
     LOCAL: "local",
+    DEFAULT_ACCOUNT: "claude",
     account: { machine_id: "this-mac", email: "ana@acme.dev" },
     machines: new Map([["local", { view: { online: true }, hubView: { name: "MacBook" } }], ...machines]),
     hub: { hub: (call) => (calls.push(call), answer(call)) },
@@ -234,6 +235,15 @@ test("Approve on set_account_key opens that machine's Accounts page with the rep
   assert.deepEqual(here(calls), [{ cmd: "decide_confirmation", id: "c-5", approve: true, entered: { key: "oc_sk_new" } }]);
   assert.deepEqual(here(context.machines.get("imac-id").accounts), [saved]);
   assert.equal(state("accountsUi.replacing"), null);
+});
+
+test("Approve on an account action opens the Accounts page as fresh, whatever the page was left doing", async () => {
+  const imac = ["imac-id", { view: { online: true, name: "iMac" }, accounts: [goWork] }];
+  const { context, state } = app({ machines: [imac], answer: async () => ({}) });
+  vm.runInContext(`accountsUi = { machine: "local", removing: "go-work", sending: true, replacing: null, error: "refused", tokenKept: { id: "spare", name: "Spare", why: "the store is unreadable", have: [], unanswered: [] }, retryingToken: true }`, context);
+  context.onAgentConfirmations([{ ...asked, action: "set_account_key", args: { account: "go-work" }, target: "imac-id" }]);
+  await click(context, "approve", "c-5");
+  assert.deepEqual(here(state("accountsUi")), { machine: "imac-id", removing: null, sending: false, replacing: "go-work", error: "", tokenKept: null, retryingToken: false });
 });
 
 test("Approve on add_account fills the Add an account form with the name and provider asked for, and adding sends only the key", async () => {

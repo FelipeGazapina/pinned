@@ -34,7 +34,7 @@ use uuid::Uuid;
 #[path = "copies.rs"]
 pub mod copies;
 
-const MACHINE_CALL_WAIT: Duration = Duration::from_secs(300);
+pub(crate) const MACHINE_CALL_WAIT: Duration = Duration::from_secs(300);
 /// Longer than a machine's `claude setup-token` waits for the user's approval in the browser.
 const MINT_WAIT: Duration = Duration::from_secs(pinned_core::setup_token::WAIT.as_secs() + 30);
 /// How long importing an MCP server waits for the machine to read its account's config.
@@ -63,6 +63,71 @@ impl From<Unanswered> for String {
         match failure {
             Unanswered::Refused(e) | Unanswered::Lost(e) => e,
         }
+    }
+}
+
+/// What removing an account answers once the machine removed it and the hub tried to delete its
+/// box Claude token: `null` once the token is gone, also when another removal or Integrations
+/// deleted it first, else why it is still kept.
+fn removal_answer(token_deleted: Result<Value, String>, still_kept: bool) -> Value {
+    match token_deleted {
+        Err(why) if still_kept => serde_json::json!({ "box_claude_token_kept": why }),
+        _ => Value::Null,
+    }
+}
+
+/// How long removing an account waits for each other machine to name its accounts.
+const ACCOUNTS_WAIT: Duration = Duration::from_secs(10);
+
+/// How long it waits for an app too old to name them, which lists them only with what each CLI
+/// says: past the slowest CLI's status check.
+fn listed_accounts_wait() -> Duration {
+    pinned_core::accounts::Provider::ALL.iter().map(|p| p.spec().status_wait).max().unwrap_or_default() + ACCOUNTS_WAIT
+}
+
+/// One machine of the account and whether it lists an agent account: None when it did not answer.
+struct Listed {
+    id: String,
+    name: String,
+    has: Option<bool>,
+}
+
+/// What the account's other machines said of an agent account: those that still have it, and
+/// those that did not answer, which may. And the account's `boxes` that are starting or running
+/// signed in as it, each of which reads its box Claude token when it boots and when it reconnects.
+#[derive(Debug, Default, PartialEq)]
+struct OtherMachines {
+    have: Vec<String>,
+    unanswered: Vec<String>,
+    boxes: Vec<String>,
+}
+
+impl OtherMachines {
+    /// What removing `id` answers while another machine has or may have it, or a live box signs in
+    /// as it, so the hub keeps its box Claude token: why, the machines that `have` it, those
+    /// `unanswered`, both as `machines` for a page older than the split, and the `boxes`. None when
+    /// nothing needs it.
+    fn token_kept(&self, id: &str) -> Option<Value> {
+        let names = |machines: &[String]| match machines {
+            [] => String::new(),
+            [one] => one.clone(),
+            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        };
+        let has = |machines: &[String]| if machines.len() == 1 { "has" } else { "have" };
+        let mut why = Vec::new();
+        if !self.have.is_empty() {
+            why.push(format!("{} still {} the account {id}", names(&self.have), has(&self.have)));
+        }
+        if !self.unanswered.is_empty() {
+            let they = if self.unanswered.len() == 1 { "it" } else { "they" };
+            why.push(format!("the hub cannot tell whether {} still {} the account {id}: {they} did not answer", names(&self.unanswered), has(&self.unanswered)));
+        }
+        if !self.boxes.is_empty() {
+            let sign = if self.boxes.len() == 1 { "signs" } else { "sign" };
+            why.push(format!("{} still {sign} in as {id}, and a box reads the token when it boots and when it reconnects", names(&self.boxes)));
+        }
+        let machines: Vec<&String> = self.have.iter().chain(&self.unanswered).collect();
+        (!why.is_empty()).then(|| serde_json::json!({ "box_claude_token_kept": why.join("; "), "machines": machines, "have": self.have, "unanswered": self.unanswered, "boxes": self.boxes }))
     }
 }
 
@@ -919,6 +984,112 @@ impl Hub {
         self.answer(account, machine, sent, wait).await
     }
 
+    /// Removes the agent account `id` from `machine`, sent as `send` makes it, then deletes the box
+    /// Claude token kept for it once no other machine of this account has `id`. The hub refuses
+    /// while one of this account's workflows runs on it, even to an app too old to send that on,
+    /// and the machine refuses while something there does, or when it has no `id`. A token another
+    /// machine has or may have the account for stays, and the answer says which machines `have` it
+    /// and which went `unanswered`. So does one a box that is starting or running signs in with,
+    /// which the answer names in `boxes`. A token the hub could not delete, or could not tell is
+    /// unneeded, leaves the account removed and answers `{"box_claude_token_kept": why}`; one
+    /// already gone answers `null`. `token_only` deletes such a token later, refused like a removal
+    /// while a workflow runs on `id`, and never sends the removal, so an account added back on
+    /// `machine` stays, and so does its token. A machine's own link may neither read the workflows
+    /// nor delete a token, so the hub does both here.
+    pub async fn remove_account(
+        self: &Arc<Self>,
+        account: &Arc<Account>,
+        machine: &str,
+        id: String,
+        token_only: bool,
+        wait: Duration,
+        send: impl FnOnce(Call) -> Result<Call, String>,
+    ) -> Result<Value, String> {
+        let connectors = self.connectors(account).await?;
+        let kept = connectors.get_settings().box_claude_tokens.contains_key(&id);
+        if token_only && !kept {
+            return Ok(Value::Null);
+        }
+        let workflows = connectors.workflows_on(&id);
+        if id != pinned_core::accounts::DEFAULT && !workflows.is_empty() {
+            let users: Vec<String> = workflows.iter().map(|name| format!("workflow {name}")).collect();
+            return Err(pinned_core::accounts::used_by(&id, &users));
+        }
+        if token_only {
+            let machines = self.machines_with(account, &id, machine, true).await?;
+            match machines.iter().find(|m| m.id == machine) {
+                Some(Listed { has: Some(false), .. }) => {}
+                Some(Listed { name, has: Some(true), .. }) => return Err(format!("{id} is on {name} again, so the hub keeps its box Claude token.")),
+                Some(Listed { name, has: None, .. }) => return Err(format!("The hub cannot tell whether {name} has {id} again: it did not answer. Try again once it is online.")),
+                None => return Err(format!("no machine {machine}")),
+            }
+            return Ok(self.remove_unneeded_token(account, machine, id, machines).await);
+        }
+        let call = send(Call::RemoveAccount { workflows: Some(workflows), account: id.clone(), token_only: false })?;
+        self.call_machine(account, machine, call, wait).await?;
+        if !kept {
+            return Ok(Value::Null);
+        }
+        match self.machines_with(account, &id, machine, false).await {
+            Ok(machines) => Ok(self.remove_unneeded_token(account, machine, id, machines).await),
+            Err(e) => Ok(serde_json::json!({ "box_claude_token_kept": format!("the hub could not list this account's machines: {e}") })),
+        }
+    }
+
+    /// Deletes the box Claude token kept for the agent account `id`, gone from `machine`, unless
+    /// another of `machines` has or may have it, or a box that has not ended signs in as `id`.
+    async fn remove_unneeded_token(self: &Arc<Self>, account: &Arc<Account>, machine: &str, id: String, machines: Vec<Listed>) -> Value {
+        let rows = match self.db.boxes(account.id).await {
+            Ok(rows) => rows,
+            Err(e) => return serde_json::json!({ "box_claude_token_kept": format!("the hub could not list this account's boxes: {e}") }),
+        };
+        let live = rows.into_iter().flatten().filter(|row| !matches!(row.phase, boxes::Phase::Ending(_)) && row.signs_in_as() == id);
+        let mut others = OtherMachines { boxes: live.map(|row| row.name()).collect(), ..OtherMachines::default() };
+        for m in machines.into_iter().filter(|m| m.id != machine) {
+            match m.has {
+                Some(true) => others.have.push(m.name),
+                Some(false) => {}
+                None => others.unanswered.push(m.name),
+            }
+        }
+        if let Some(answer) = others.token_kept(&id) {
+            return answer;
+        }
+        let deleted = Box::pin(self.hub_call(account, HubCall::RemoveBoxClaudeToken { name: id.clone() })).await;
+        let still_kept = deleted.is_err() && self.connectors(account).await.map_or(true, |c| c.get_settings().box_claude_tokens.contains_key(&id));
+        removal_answer(deleted, still_kept)
+    }
+
+    /// The account's machines whose answer counts for the box Claude token of `id`, each with
+    /// whether it lists `id` now: every machine but `target` unless `ask_target`, and but a box,
+    /// whose own machine signs in with the token rather than needing it kept. A machine is asked
+    /// for its account ids, which no CLI holds up, and an app too old for that for its accounts.
+    async fn machines_with(&self, account: &Arc<Account>, id: &str, target: &str, ask_target: bool) -> Result<Vec<Listed>, String> {
+        let machines = self.machines(account).await?;
+        let asked = machines.into_iter().filter(|m| if m.id == target { ask_target } else { m.upstash_box.is_none() });
+        Ok(futures_util::future::join_all(asked.map(|m| async move {
+            let has = match m.online {
+                true => self.lists_account(account, &m.id, id).await,
+                false => None,
+            };
+            Listed { has, id: m.id, name: m.name }
+        }))
+        .await)
+    }
+
+    /// Whether `machine` lists the agent account `id`: None when it did not answer.
+    async fn lists_account(&self, account: &Account, machine: &str, id: &str) -> Option<bool> {
+        let ids: Vec<String> = match self.call_machine(account, machine, Call::AccountIds, ACCOUNTS_WAIT).await {
+            Ok(ids) => serde_json::from_value(ids).ok()?,
+            Err(Unanswered::Refused(e)) if pinned_core::link::is_unknown_command(&e) => {
+                let listed = self.call_machine(account, machine, Call::ListAccounts, listed_accounts_wait()).await.ok()?;
+                serde_json::from_value::<Vec<Value>>(listed).ok()?.iter().filter_map(|a| a["id"].as_str().map(str::to_owned)).collect()
+            }
+            Err(_) => return None,
+        };
+        Some(ids.iter().any(|listed| listed == id))
+    }
+
     pub async fn client_call(&self, account: &Account, machine: &str, sent: Option<Sent>) -> Result<Value, String> {
         Ok(self.answer(account, machine, sent, MACHINE_CALL_WAIT).await?)
     }
@@ -1459,41 +1630,21 @@ impl Hub {
         Ok((view, session))
     }
 
-    /// Archives as the app does: the thread goes to the archive with its name and pin, then its tab
-    /// closes. A tab that does not close gets its marks back.
-    async fn archive_session(&self, account: &Account, machine: &str, tab: &str) -> Result<SessionMarks, String> {
-        let (view, session) = Self::open_tab(account, machine, tab)?;
-        if view.status == Some(AgentStatus::Working) {
-            return Err("the thread is working; stop its turn first".into());
-        }
-        let (was, row) = {
-            let _held = account.marks.lock().await;
-            let was = self.db.session_marks_of(account.id, &session).await?;
-            let archived = Archived {
-                machine: machine.into(),
-                name: was.title.clone().or(view.title).or(view.prompt_title).unwrap_or_else(|| "New thread".into()),
-                project: project_name(&account.last_listed(machine), &view.cwd),
-                cwd: view.cwd,
-                at: pinned_core::connectors::unix_millis() as f64 / 1000.0,
-                created: None,
-                title: was.title.clone(),
-                pinned: was.pin.is_some(),
-            };
-            let mark = |mark| MarkChange { session: session.clone(), mark };
-            let row = self.write_marks(account, vec![mark(Mark::Clear), mark(Mark::Archived(Some(archived)))]).await?.remove(0);
-            (was, row)
-        };
-        if let Err(e) = self.call_machine(account, machine, Call::CloseTab { tab: tab.into() }, MACHINE_CALL_WAIT).await {
-            let _held = account.marks.lock().await;
-            self.write_marks(account, was.rebuild()).await?;
-            return Err(format!("the thread's tab did not close: {}", String::from(e)));
-        }
-        Ok(row)
+    async fn archive_session(&self, account: &Account, machine: &str, tab: &str) -> Result<Option<SessionMarks>, String> {
+        archive_session_with(
+            account,
+            machine,
+            tab,
+            |session| async move { self.db.session_marks_of(account.id, &session).await },
+            |changes| async move { self.write_marks(account, changes).await },
+            |call| async move { self.call_machine(account, machine, call, MACHINE_CALL_WAIT).await },
+        )
+        .await
     }
 
     /// Archives the thread of `tab` for `machine`, which found it finished (`auto_archive::keeps`).
     /// The hub knows what the machine can't: a pinned thread, an orchestrator and a working one stay.
-    pub(crate) async fn auto_archive(&self, account: &Account, machine: &str, tab: &str) -> Result<SessionMarks, String> {
+    pub(crate) async fn auto_archive(&self, account: &Account, machine: &str, tab: &str) -> Result<Option<SessionMarks>, String> {
         let (view, session) = Self::open_tab(account, machine, tab)?;
         let marks = self.db.session_marks_of(account.id, &session).await?;
         if let Some(keeps) = pinned_core::auto_archive::hub_keeps(&view, &marks) {
@@ -2702,9 +2853,116 @@ pub(crate) fn task_key(id: &str) -> Result<Uuid, String> {
     Uuid::parse_str(id.trim()).map_err(|_| format!("this account has no task {id}"))
 }
 
+async fn archive_session_with<Read, ReadFut, Write, WriteFut, Close, CloseFut>(
+    account: &Account,
+    machine: &str,
+    tab: &str,
+    read_marks: Read,
+    write_marks: Write,
+    close_tab: Close,
+) -> Result<Option<SessionMarks>, String>
+where
+    Read: FnOnce(String) -> ReadFut,
+    ReadFut: std::future::Future<Output = Result<SessionMarks, String>>,
+    Write: Fn(Vec<MarkChange>) -> WriteFut,
+    WriteFut: std::future::Future<Output = Result<Vec<SessionMarks>, String>>,
+    Close: FnOnce(Call) -> CloseFut,
+    CloseFut: std::future::Future<Output = Result<Value, Unanswered>>,
+{
+    let view = account.tab(machine, tab).ok_or_else(|| format!("this account has no tab {tab} on machine {machine}"))?;
+    if view.status == Some(AgentStatus::Working) {
+        return Err("the thread is working; stop its turn first".into());
+    }
+    // An older node does not say which conversation an ended session leaves, so a tab of its
+    // without a session stays open.
+    let conversation = match &view.conversation {
+        Some(conversation) => conversation.clone(),
+        None => Some(view.session.clone().ok_or_else(|| format!("tab {tab} has no conversation yet"))?),
+    };
+    let Some(session) = conversation else {
+        // A starting tab has no conversation until its first hook; closing it cannot be undone.
+        if view.alive || view.starting || view.interrupted {
+            return Err("the thread is still active; stop its turn first".into());
+        }
+        close_tab(Call::CloseTab { tab: tab.into() }).await.map_err(|e| format!("the thread's tab did not close: {}", String::from(e)))?;
+        return Ok(None);
+    };
+    let (was, row) = {
+        let _held = account.marks.lock().await;
+        let was = read_marks(session.clone()).await?;
+        let archived = Archived {
+            machine: machine.into(),
+            name: was.title.clone().or(view.title).or(view.prompt_title).unwrap_or_else(|| "New thread".into()),
+            project: project_name(&account.last_listed(machine), &view.cwd),
+            cwd: view.cwd,
+            at: pinned_core::connectors::unix_millis() as f64 / 1000.0,
+            created: None,
+            title: was.title.clone(),
+            pinned: was.pin.is_some(),
+        };
+        let mark = |mark| MarkChange { session: session.clone(), mark };
+        let row = write_marks(vec![mark(Mark::Clear), mark(Mark::Archived(Some(archived)))]).await?.remove(0);
+        (was, row)
+    };
+    if let Err(e) = close_tab(Call::CloseTab { tab: tab.into() }).await {
+        let _held = account.marks.lock().await;
+        write_marks(was.rebuild()).await?;
+        return Err(format!("the thread's tab did not close: {}", String::from(e)));
+    }
+    Ok(Some(row))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_removed_account_whose_token_the_hub_could_not_delete_says_so() {
+        assert_eq!(removal_answer(Ok(serde_json::json!({ "bloom": "…oken" })), false), Value::Null);
+        assert_eq!(removal_answer(Err("the store is unreadable".into()), true), serde_json::json!({ "box_claude_token_kept": "the store is unreadable" }));
+        assert_eq!(removal_answer(Err("no Claude token is kept for work".into()), false), Value::Null, "a token another removal deleted first is gone, as asked");
+    }
+
+    #[test]
+    fn a_box_claude_token_stays_while_another_machine_has_or_may_have_its_account_or_a_live_box_signs_in_as_it() {
+        let names = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let others = |have: &[&str], unanswered: &[&str], boxes: &[&str]| OtherMachines { have: names(have), unanswered: names(unanswered), boxes: names(boxes) };
+        assert_eq!(others(&[], &[], &[]).token_kept("work"), None);
+        assert_eq!(
+            others(&["Mac mini"], &[], &[]).token_kept("work"),
+            Some(serde_json::json!({ "box_claude_token_kept": "Mac mini still has the account work", "machines": ["Mac mini"], "have": ["Mac mini"], "unanswered": [], "boxes": [] }))
+        );
+        assert_eq!(
+            others(&["Mac mini", "iMac", "Studio"], &["MacBook"], &[]).token_kept("work"),
+            Some(serde_json::json!({
+                "box_claude_token_kept": "Mac mini, iMac and Studio still have the account work; the hub cannot tell whether MacBook still has the account work: it did not answer",
+                "machines": ["Mac mini", "iMac", "Studio", "MacBook"],
+                "have": ["Mac mini", "iMac", "Studio"],
+                "unanswered": ["MacBook"],
+                "boxes": [],
+            }))
+        );
+        assert_eq!(
+            others(&[], &["MacBook", "iMac"], &[]).token_kept("work"),
+            Some(serde_json::json!({
+                "box_claude_token_kept": "the hub cannot tell whether MacBook and iMac still have the account work: they did not answer",
+                "machines": ["MacBook", "iMac"],
+                "have": [],
+                "unanswered": ["MacBook", "iMac"],
+                "boxes": [],
+            }))
+        );
+        assert_eq!(
+            others(&[], &[], &["Box · Fix login", "Box · pinned"]).token_kept("work"),
+            Some(serde_json::json!({
+                "box_claude_token_kept": "Box · Fix login and Box · pinned still sign in as work, and a box reads the token when it boots and when it reconnects",
+                "machines": [],
+                "have": [],
+                "unanswered": [],
+                "boxes": ["Box · Fix login", "Box · pinned"],
+            }))
+        );
+    }
 
     #[test]
     fn a_missed_head_read_still_tells_and_an_unchanged_head_does_not() {
@@ -3459,5 +3717,263 @@ mod tests {
         storage.save_runs(runs.as_bytes()).unwrap();
         assert!(storage.0.writes.flush(Duration::from_secs(5)).await);
         assert_eq!(written.lock().unwrap().last().unwrap(), &(Some(store.as_bytes().to_vec()), runs.as_bytes().to_vec()));
+    }
+
+    fn tab_view(id: &str, status: Option<AgentStatus>, session: Option<&str>, role: Option<pinned_core::agent::Role>, headless: bool, message: Option<&str>) -> TabView {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "cwd": "/work/pinned",
+            "bypass": false,
+            "running": false,
+            "status": status,
+            "title": "Cursor worker",
+            "message": message,
+            "opened": 1,
+            "session": session,
+            "conversation": session,
+            "role": role,
+            "headless": headless,
+        }))
+        .unwrap()
+    }
+
+    fn online_account_with_tabs(machine: &str, tabs: Vec<TabView>) -> (Arc<Account>, OutboxQueue) {
+        let account = Arc::new(account_with(Uuid::nil(), None, false));
+        let (out, queue, _) = Outbox::new();
+        account.came_online(machine, 1, "macbook".into(), false, "0.18.20".into(), out);
+        account.machine_event(machine, 1, MachineEvent::Tabs { tabs });
+        (account, queue)
+    }
+
+    async fn close_through_account(account: &Arc<Account>, machine: &str, queue: &mut OutboxQueue, call: Call, fail: Option<&str>) -> Result<Value, Unanswered> {
+        let sent = account.send_call(machine, call).expect("machine online");
+        let raw = queue.recv().await.expect("call frame");
+        let frame: Value = serde_json::from_str(&raw).unwrap();
+        let id = frame["id"].as_u64().unwrap();
+        let tab = frame["call"]["tab"].as_str().unwrap().to_owned();
+        assert_eq!(frame["call"]["cmd"], "close_tab");
+        if let Some(error) = fail {
+            account.answered(machine, 1, Reply::new(id, Err(error.to_owned())));
+        } else {
+            let remaining: Vec<TabView> = account.tabs_of(machine).unwrap_or_default().into_iter().filter(|t| t.id != tab).collect();
+            account.machine_event(machine, 1, MachineEvent::Tabs { tabs: remaining });
+            account.answered(machine, 1, Reply::new(id, Ok(Value::Null)));
+        }
+        match sent.1.await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(e)) => Err(Unanswered::Refused(e)),
+            Err(_) => Err(Unanswered::Lost("offline".into())),
+        }
+    }
+
+    #[tokio::test]
+    async fn archiving_a_failed_worker_tab_without_a_conversation_closes_it_without_archiving() {
+        let worker = tab_view(
+            "tab-worker-1",
+            Some(AgentStatus::Failed),
+            None,
+            Some(pinned_core::agent::Role::Worker),
+            true,
+            Some("ActionRequiredError: Model unavailable on Free"),
+        );
+        let captain = tab_view("tab-captain", Some(AgentStatus::Done), Some("conv-captain"), Some(pinned_core::agent::Role::Orchestrator), false, None);
+        let (account, mut queue) = online_account_with_tabs("m1", vec![captain, worker]);
+        let marks_written = Arc::new(Mutex::new(Vec::<Vec<MarkChange>>::new()));
+        let wrote = marks_written.clone();
+        let acc = account.clone();
+        let result = archive_session_with(
+            &account,
+            "m1",
+            "tab-worker-1",
+            |_| async { panic!("must not read marks for a tab with no conversation") },
+            move |changes| {
+                let wrote = wrote.clone();
+                async move {
+                    wrote.lock().unwrap().push(changes);
+                    Ok(vec![])
+                }
+            },
+            |call| async move { close_through_account(&acc, "m1", &mut queue, call, None).await },
+        )
+        .await;
+
+        assert_eq!(result, Ok(None));
+        let remaining: Vec<String> = account.tabs_of("m1").unwrap().into_iter().map(|t| t.id).collect();
+        assert_eq!(remaining, vec!["tab-captain"]);
+        assert!(marks_written.lock().unwrap().is_empty(), "nothing added to the archive");
+    }
+
+    #[tokio::test]
+    async fn archiving_a_tab_without_a_conversation_keeps_it_when_its_close_fails() {
+        let failed = tab_view("tab-worker-1", Some(AgentStatus::Failed), None, Some(pinned_core::agent::Role::Worker), true, None);
+        let (account, mut queue) = online_account_with_tabs("m1", vec![failed]);
+        let acc = account.clone();
+        let result = archive_session_with(
+            &account,
+            "m1",
+            "tab-worker-1",
+            |_| async { panic!("must not read marks for a tab with no conversation") },
+            |_| async { panic!("must not write marks for a tab with no conversation") },
+            |call| async move { close_through_account(&acc, "m1", &mut queue, call, Some("boom")).await },
+        )
+        .await;
+
+        assert_eq!(result, Err("the thread's tab did not close: boom".into()));
+        let remaining: Vec<String> = account.tabs_of("m1").unwrap().into_iter().map(|t| t.id).collect();
+        assert_eq!(remaining, vec!["tab-worker-1"]);
+    }
+
+    #[tokio::test]
+    async fn archiving_a_tab_whose_session_ended_archives_the_conversation_it_goes_on_with() {
+        let mut ended = tab_view("tab-1", Some(AgentStatus::Done), None, Some(pinned_core::agent::Role::Worker), false, None);
+        ended.conversation = Some(Some("conv-ended".into()));
+        let (account, mut queue) = online_account_with_tabs("m1", vec![ended]);
+        let saved = Arc::new(Mutex::new(BTreeMap::from([("conv-ended".to_owned(), SessionMarks { session: "conv-ended".into(), pin: Some(1), ..SessionMarks::default() })])));
+        let (s_read, s_write) = (saved.clone(), saved.clone());
+        let acc = account.clone();
+        let row = archive_session_with(
+            &account,
+            "m1",
+            "tab-1",
+            move |session| async move { Ok(s_read.lock().unwrap().get(&session).cloned().unwrap_or_else(|| SessionMarks::new(&session))) },
+            move |changes| {
+                let s_write = s_write.clone();
+                async move { Ok(marks::apply(&mut s_write.lock().unwrap(), changes)) }
+            },
+            |call| async move { close_through_account(&acc, "m1", &mut queue, call, None).await },
+        )
+        .await
+        .unwrap()
+        .expect("archive row returned");
+
+        assert_eq!(row.session, "conv-ended");
+        let archived = row.archived.expect("archived entry");
+        assert_eq!((archived.machine.as_str(), archived.name.as_str(), archived.title, archived.pinned), ("m1", "Cursor worker", None, true));
+        assert!(account.tabs_of("m1").unwrap().is_empty());
+        assert!(saved.lock().unwrap()["conv-ended"].archived.is_some(), "Settings › Archive keeps it to bring back");
+    }
+
+    #[tokio::test]
+    async fn archiving_an_older_nodes_tab_without_a_session_is_refused_without_closing() {
+        let mut old = tab_view("tab-old", Some(AgentStatus::Done), None, Some(pinned_core::agent::Role::Worker), false, None);
+        old.conversation = None;
+        let (account, mut queue) = online_account_with_tabs("m1", vec![old]);
+        let result = archive_session_with(
+            &account,
+            "m1",
+            "tab-old",
+            |_| async { panic!("must not read marks") },
+            |_| async { panic!("must not write marks") },
+            |_| async { panic!("must not close a tab an older node may hold a conversation in") },
+        )
+        .await;
+
+        assert_eq!(result, Err("tab tab-old has no conversation yet".into()));
+        assert_eq!(account.tabs_of("m1").unwrap().len(), 1);
+        assert!(queue.try_recv().is_err(), "no close_tab sent");
+    }
+
+    #[tokio::test]
+    async fn archiving_a_tab_without_a_conversation_still_refuses_while_a_turn_runs() {
+        let working = tab_view("tab-worker-live", Some(AgentStatus::Working), None, Some(pinned_core::agent::Role::Worker), true, None);
+        let (account, mut queue) = online_account_with_tabs("m1", vec![working]);
+        let result = archive_session_with(
+            &account,
+            "m1",
+            "tab-worker-live",
+            |_| async { panic!("must not read marks while working") },
+            |_| async { panic!("must not write marks while working") },
+            |_| async { panic!("must not close tab while working") },
+        )
+        .await;
+
+        assert_eq!(result, Err("the thread is working; stop its turn first".into()));
+        let remaining: Vec<String> = account.tabs_of("m1").unwrap().into_iter().map(|t| t.id).collect();
+        assert_eq!(remaining, vec!["tab-worker-live"]);
+        assert!(queue.try_recv().is_err(), "no close_tab sent");
+    }
+
+    #[tokio::test]
+    async fn archiving_a_live_starting_or_interrupted_tab_without_a_conversation_is_refused_without_closing() {
+        for (id, alive, starting, interrupted) in [("tab-alive", true, false, false), ("tab-starting", false, true, false), ("tab-interrupted", false, false, true)] {
+            let mut tab = tab_view(id, None, None, Some(pinned_core::agent::Role::Worker), false, None);
+            (tab.alive, tab.starting, tab.interrupted) = (alive, starting, interrupted);
+            let (account, mut queue) = online_account_with_tabs("m1", vec![tab]);
+            let close_calls = Arc::new(Mutex::new(Vec::<Call>::new()));
+            let calls = close_calls.clone();
+            let result = archive_session_with(
+                &account,
+                "m1",
+                id,
+                |_| async { panic!("must not read marks for a tab with no conversation") },
+                |_| async { panic!("must not write marks for a tab with no conversation") },
+                move |call| {
+                    let calls = calls.clone();
+                    async move {
+                        calls.lock().unwrap().push(call);
+                        Ok(Value::Null)
+                    }
+                },
+            )
+            .await;
+
+            assert_eq!(result, Err("the thread is still active; stop its turn first".into()), "{id} (alive={alive}, starting={starting}, interrupted={interrupted})");
+            let remaining: Vec<String> = account.tabs_of("m1").unwrap().into_iter().map(|t| t.id).collect();
+            assert_eq!(remaining, vec![id]);
+            assert!(close_calls.lock().unwrap().is_empty(), "no close_tab called for {id}");
+            assert!(queue.try_recv().is_err(), "no close_tab sent for {id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn archiving_a_tab_with_a_conversation_keeps_writing_archive_marks_and_rolls_back_on_close_error() {
+        let done = tab_view("tab-1", Some(AgentStatus::Done), Some("conv-1"), Some(pinned_core::agent::Role::Worker), false, None);
+        let (account, mut queue) = online_account_with_tabs("m1", vec![done.clone()]);
+        let saved = Arc::new(Mutex::new(BTreeMap::from([("conv-1".to_owned(), SessionMarks { session: "conv-1".into(), title: Some("Fix login".into()), pin: Some(2), ..SessionMarks::default() })])));
+        let s_read = saved.clone();
+        let s_write = saved.clone();
+        let acc = account.clone();
+        let row = archive_session_with(
+            &account,
+            "m1",
+            "tab-1",
+            move |session| async move { Ok(s_read.lock().unwrap().get(&session).cloned().unwrap_or_else(|| SessionMarks::new(&session))) },
+            move |changes| {
+                let s_write = s_write.clone();
+                async move { Ok(marks::apply(&mut s_write.lock().unwrap(), changes)) }
+            },
+            |call| async move { close_through_account(&acc, "m1", &mut queue, call, None).await },
+        )
+        .await
+        .unwrap()
+        .expect("archive row returned");
+
+        assert_eq!(row.session, "conv-1");
+        assert_eq!((row.title.as_deref(), row.pin), (None, None));
+        let archived = row.archived.expect("archived entry");
+        assert_eq!((archived.machine.as_str(), archived.cwd.as_str(), archived.name.as_str(), archived.project.as_str(), archived.title.as_deref(), archived.pinned), ("m1", "/work/pinned", "Fix login", "pinned", Some("Fix login"), true));
+        assert!(account.tabs_of("m1").unwrap().is_empty());
+
+        let (account2, mut queue2) = online_account_with_tabs("m1", vec![done]);
+        let saved2 = Arc::new(Mutex::new(BTreeMap::from([("conv-1".to_owned(), SessionMarks { session: "conv-1".into(), title: Some("Fix login".into()), pin: Some(2), ..SessionMarks::default() })])));
+        let s_read2 = saved2.clone();
+        let s_write2 = saved2.clone();
+        let acc2 = account2.clone();
+        let err = archive_session_with(
+            &account2,
+            "m1",
+            "tab-1",
+            move |session| async move { Ok(s_read2.lock().unwrap().get(&session).cloned().unwrap_or_else(|| SessionMarks::new(&session))) },
+            move |changes| {
+                let s_write2 = s_write2.clone();
+                async move { Ok(marks::apply(&mut s_write2.lock().unwrap(), changes)) }
+            },
+            |call| async move { close_through_account(&acc2, "m1", &mut queue2, call, Some("boom")).await },
+        )
+        .await;
+
+        assert_eq!(err, Err("the thread's tab did not close: boom".into()));
+        let restored = saved2.lock().unwrap().get("conv-1").cloned().unwrap();
+        assert_eq!((restored.title.as_deref(), restored.pin, restored.archived), (Some("Fix login"), Some(2), None));
     }
 }

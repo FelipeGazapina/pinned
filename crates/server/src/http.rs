@@ -1,6 +1,6 @@
 use crate::db;
 use crate::{bunny, mcp, oauth};
-use crate::hub::{Account, Hub, Outbox};
+use crate::hub::{Account, Hub, Outbox, OutboxQueue};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
 use axum::handler::Handler;
@@ -10,6 +10,7 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use pinned_core::agent::Subject;
+use pinned_core::heard::{Heard, LastHeard};
 use pinned_core::account::{DictationFeedback, Failure, NewMachine, NewPassword, Paired, Pairing, Registered, Session, SignIn, Signup, SignupInfo};
 use pinned_core::link::UNAUTHORIZED;
 use pinned_core::surface::{self, Side};
@@ -78,8 +79,12 @@ const BUSY: &str = "pinned is busy; try again in a minute";
 const AUTH_WAIT: Duration = Duration::from_secs(15);
 /// Keeps sockets alive through proxies that close idle ones, such as nginx after 60s.
 const PING: Duration = Duration::from_secs(25);
-/// A machine pings every 20s; one silent this long is gone.
-const MACHINE_SILENT: Duration = Duration::from_secs(60);
+/// A machine pings every 20s and a browser answers the hub's pings, so a socket that hears nothing
+/// from its peer this long is gone. A big frame still crossing, either way, is not silence.
+/// `Config::silent` in production.
+pub const SILENT: Duration = Duration::from_secs(60);
+/// How long a socket may take to send its close frame and close.
+pub const CLOSE_WAIT: Duration = Duration::from_secs(5);
 const INSTALL: &str = include_str!("install.sh");
 /// Bounds on one shared dictation, checked before it reaches the learning database.
 const DICTATION_TEXT_CHARS: usize = 20_000;
@@ -130,6 +135,39 @@ pub struct Server {
     class_said: Mutex<Option<Instant>>,
     hashing: Hashing,
     learning: Option<db::Learning>,
+    silent: Duration,
+}
+
+/// The hub's listener. Each connection notes when it last heard from its peer: a read that brought
+/// bytes, or a write that made progress after waiting on the peer. Its socket's silence check reads
+/// that (`Peer::heard`).
+pub struct Hearing(pub tokio::net::TcpListener);
+
+impl axum::serve::Listener for Hearing {
+    type Io = Heard<tokio::net::TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, SocketAddr) {
+        let (stream, addr) = axum::serve::Listener::accept(&mut self.0).await;
+        (Heard::new(stream), addr)
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
+}
+
+/// Who sent a request: the address it came from, and when its connection last heard from it.
+#[derive(Clone)]
+pub struct Peer {
+    pub(crate) addr: SocketAddr,
+    heard: LastHeard,
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Hearing>> for Peer {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, Hearing>) -> Peer {
+        Peer { addr: *stream.remote_addr(), heard: stream.io().last() }
+    }
 }
 
 /// Routes a released hub keeps serving. Dropping one breaks apps that still call it.
@@ -168,9 +206,9 @@ fn route(spec: &str) -> &str {
     spec.split_once(' ').expect("METHOD /path").1
 }
 
-pub fn router(hub: Arc<Hub>, ui: PathBuf, downloads: PathBuf, learning: Option<db::Learning>, access: Access) -> Router {
+pub fn router(hub: Arc<Hub>, ui: PathBuf, downloads: PathBuf, learning: Option<db::Learning>, access: Access, silent: Duration) -> Router {
     let hashing = access.hashing.clone().unwrap_or_else(|| Hashing::new(CONCURRENT_HASHES, HASH_QUEUE, HASH_WAIT));
-    let server = Arc::new(Server { hub, access, signups: tokio::sync::Mutex::new(()), downloads, attempts: Mutex::new(Limiter::new(ATTEMPT_KEYS)), class_said: Mutex::default(), hashing, learning });
+    let server = Arc::new(Server { hub, access, signups: tokio::sync::Mutex::new(()), downloads, attempts: Mutex::new(Limiter::new(ATTEMPT_KEYS)), class_said: Mutex::default(), hashing, learning, silent });
     Router::new()
         .route(route("POST /api/signup"), post(signup))
         // The app's sign-in form reads it from whichever hub the user types, so any origin may.
@@ -445,7 +483,7 @@ async fn at_cap(server: &Server) -> Result<bool, Error> {
     Ok(server.hub.db.account_count().await.map_err(internal)? >= i64::from(cap))
 }
 
-async fn signup(State(server): State<Arc<Server>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(body): Json<SignIn>) -> Answer<Session> {
+async fn signup(State(server): State<Arc<Server>>, ConnectInfo(Peer { addr: peer, .. }): ConnectInfo<Peer>, headers: HeaderMap, Json(body): Json<SignIn>) -> Answer<Session> {
     let email = email(&body.email)?;
     new_password(&body.password)?;
     // Refused before the email or the code is looked at, so a closed hub tells nobody which accounts it has.
@@ -710,7 +748,7 @@ impl Remembered {
     }
 }
 
-async fn login(State(server): State<Arc<Server>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(body): Json<SignIn>) -> Answer<Session> {
+async fn login(State(server): State<Arc<Server>>, ConnectInfo(Peer { addr: peer, .. }): ConnectInfo<Peer>, headers: HeaderMap, Json(body): Json<SignIn>) -> Answer<Session> {
     let email = email(&body.email)?;
     let address = server.client_address(peer, &headers);
     // Guesses from addresses that never signed in to this email share one bound, so changing address
@@ -903,15 +941,68 @@ fn unknown_call(id: u64, e: serde_json::Error) -> Reply {
     Reply::new(id, Err(format!("this hub runs pinned {}, which can't answer that: {e}", env!("CARGO_PKG_VERSION"))))
 }
 
-async fn client_socket(State(server): State<Arc<Server>>, upgrade: WebSocketUpgrade) -> Response {
+async fn client_socket(State(server): State<Arc<Server>>, ConnectInfo(peer): ConnectInfo<Peer>, upgrade: WebSocketUpgrade) -> Response {
     // A browser sends each message as one frame, and an upload is one message.
     upgrade
         .max_message_size(sync::MESSAGE_LIMIT)
         .max_frame_size(sync::MESSAGE_LIMIT)
-        .on_upgrade(move |socket| serve_client(server, socket))
+        .on_upgrade(move |socket| serve_client(server, socket, peer.heard))
 }
 
-async fn serve_client(server: Arc<Server>, mut socket: WebSocket) {
+/// Serves a signed-in socket until its peer leaves, falls silent, falls behind or the hub goes
+/// away: writes what `outbox` holds and a ping now and then, and hands each text frame it reads to
+/// `text`. The peer is silent once `heard` hears nothing from it for `silent`, so a peer still
+/// sending or still taking one big frame is not. Reading and writing run side by side: a frame that
+/// waits on a peer that is not reading never stops the hub from reading the peer's frames,
+/// answering its pings or noticing its silence, a full outbox or the hub going away. `ended` is the
+/// close sent once `outbox` ends.
+#[allow(clippy::too_many_arguments)]
+async fn pump(hub: &Hub, socket: WebSocket, mut outbox: OutboxQueue, overflowed: &tokio::sync::Notify, heard: &LastHeard, silent: Duration, ended: Option<Message>, mut text: impl FnMut(&str)) {
+    let (mut sink, mut stream) = socket.split();
+    let mut going_away = hub.watch_going_away();
+    let writing = async {
+        let mut ping = tokio::time::interval(PING);
+        loop {
+            let frame = tokio::select! {
+                text = outbox.recv() => match text {
+                    Some(text) => Message::Text(text.into()),
+                    None => return ended,
+                },
+                _ = ping.tick() => Message::Ping(Default::default()),
+            };
+            if sink.send(frame).await.is_err() {
+                return None;
+            }
+        }
+    };
+    let reading = async {
+        while let Some(Ok(frame)) = stream.next().await {
+            match frame {
+                Message::Text(frame) => text(&frame),
+                Message::Close(_) => return,
+                _ => {}
+            }
+        }
+    };
+    let close = tokio::select! {
+        close = writing => close,
+        _ = reading => None,
+        _ = heard.silence(silent) => None,
+        _ = hub_going_away(&mut going_away) => Some(close_going_away()),
+        _ = overflowed.notified() => Some(close_behind()),
+    };
+    // The close waits behind any frame left half written, for a peer that may never read it. It
+    // also answers a client's close frame, so the client sees a clean close instead of 1006.
+    let _ = tokio::time::timeout(CLOSE_WAIT, async {
+        if let Some(close) = close {
+            let _ = sink.send(close).await;
+        }
+        let _ = sink.close().await;
+    })
+    .await;
+}
+
+async fn serve_client(server: Arc<Server>, mut socket: WebSocket, heard: LastHeard) {
     let hub = server.hub.clone();
     let (token, lock, unlock) = match first_text(&mut socket).await.map(|t| serde_json::from_str::<ClientFrame>(&t)) {
         Some(Ok(ClientFrame::Auth { token, lock, unlock })) => (token, lock, unlock),
@@ -931,7 +1022,7 @@ async fn serve_client(server: Arc<Server>, mut socket: WebSocket) {
         Err(e) => return eprintln!("pinned-server: client sign in failed: {e}"),
     };
     let id = hub.next_socket();
-    let (out, mut outbox, overflowed) = Outbox::new();
+    let (out, outbox, overflowed) = Outbox::new();
     let login = db::hash(&token);
     let unlocked = unlock.and_then(|unlock| hub.unlocked_until(&unlock, &login));
     account.client_connected(id, login, locked, unlocked, out, machines);
@@ -939,36 +1030,7 @@ async fn serve_client(server: Arc<Server>, mut socket: WebSocket) {
     let (pushing, to) = (hub.clone(), account.clone());
     tokio::spawn(async move { crate::surface::send_confirmations(&pushing, &to, id).await });
 
-    let (mut sink, mut stream) = socket.split();
-    let mut ping = tokio::time::interval(PING);
-    let mut going_away = hub.watch_going_away();
-    loop {
-        tokio::select! {
-            text = outbox.recv() => match text {
-                Some(text) => if sink.send(Message::Text(text.into())).await.is_err() { break },
-                None => {
-                    let _ = sink.send(close_unauthorized()).await;
-                    break;
-                }
-            },
-            _ = hub_going_away(&mut going_away) => {
-                let _ = sink.send(close_going_away()).await;
-                break;
-            }
-            frame = stream.next() => match frame {
-                Some(Ok(Message::Text(text))) => client_frame(&server, &account, id, &text),
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                Some(Ok(_)) => {}
-            },
-            _ = ping.tick() => if sink.send(Message::Ping(Default::default())).await.is_err() { break },
-            _ = overflowed.notified() => {
-                let _ = sink.send(close_behind()).await;
-                break;
-            }
-        }
-    }
-    // Answers a client's close frame, so the client sees a clean close instead of 1006.
-    let _ = sink.close().await;
+    pump(&hub, socket, outbox, &overflowed, &heard, server.silent, Some(close_unauthorized()), |text| client_frame(&server, &account, id, text)).await;
     account.client_gone(id);
     eprintln!("pinned-server: client {id} of account {} disconnected", account.id);
 }
@@ -1049,6 +1111,16 @@ fn client_frame(server: &Arc<Server>, account: &Arc<Account>, client: u64, text:
                 let (hub, account) = (hub.clone(), account.clone());
                 tokio::spawn(async move { hub.push_machines(&account).await });
             }
+            Call::RemoveAccount { account: removed, token_only, .. } => {
+                let (hub, account) = (hub.clone(), account.clone());
+                tokio::spawn(async move {
+                    let result = hub.remove_account(&account, &machine, removed, token_only, crate::hub::MACHINE_CALL_WAIT, Ok).await;
+                    if let Err(e) = &result {
+                        eprintln!("pinned-server: client {client}'s call to {machine} failed: {e}");
+                    }
+                    account.to_client(client, &ToClient::Reply(Reply::new(id, result)));
+                });
+            }
             call => {
                 // Sent before anything is spawned, so fast typing reaches the machine in order.
                 let sent = account.send_call(&machine, call);
@@ -1090,14 +1162,14 @@ fn client_frame(server: &Arc<Server>, account: &Arc<Account>, client: u64, text:
     }
 }
 
-async fn machine_socket(State(server): State<Arc<Server>>, upgrade: WebSocketUpgrade) -> Response {
+async fn machine_socket(State(server): State<Arc<Server>>, ConnectInfo(peer): ConnectInfo<Peer>, upgrade: WebSocketUpgrade) -> Response {
     upgrade
         .max_message_size(sync::MESSAGE_LIMIT)
         .max_frame_size(sync::MESSAGE_LIMIT)
-        .on_upgrade(move |socket| serve_machine(server.hub.clone(), socket))
+        .on_upgrade(move |socket| serve_machine(server.hub.clone(), socket, peer.heard, server.silent))
 }
 
-async fn serve_machine(hub: Arc<Hub>, mut socket: WebSocket) {
+async fn serve_machine(hub: Arc<Hub>, mut socket: WebSocket, heard: LastHeard, silent: Duration) {
     let (token, os, version) = match first_text(&mut socket).await.map(|t| serde_json::from_str::<MachineFrame>(&t)) {
         Some(Ok(MachineFrame::Auth { token, os, version, .. })) => (token, os, version),
         _ => return drop(socket.send(close_no_sign_in()).await),
@@ -1117,7 +1189,7 @@ async fn serve_machine(hub: Arc<Hub>, mut socket: WebSocket) {
         Err(e) => return eprintln!("pinned-server: machine sign in failed: {e}"),
     };
     let (machine, socket_id) = (row.id.to_string(), hub.next_socket());
-    let (out, mut outbox, overflowed) = Outbox::new();
+    let (out, outbox, overflowed) = Outbox::new();
     let view = MachineView { id: machine.clone(), name: row.name.clone(), os, online: true, last_seen: 0, upstash_box: None, version: version.clone(), update: None, state: None, background: None };
     let _ = out.send(crate::hub::frame(&ToMachine::Hello { machine: view }));
     // A machine that reconnects before its old socket timed out goes offline and back, so clients attach again.
@@ -1131,32 +1203,7 @@ async fn serve_machine(hub: Arc<Hub>, mut socket: WebSocket) {
     tokio::spawn(crate::global_settings::deliver(hub.clone(), account.clone(), machine.clone()));
     eprintln!("pinned-server: machine {machine} of account {} connected (pinned {version})", account.id);
 
-    let (mut sink, mut stream) = socket.split();
-    let mut ping = tokio::time::interval(PING);
-    let mut going_away = hub.watch_going_away();
-    loop {
-        tokio::select! {
-            text = outbox.recv() => match text {
-                Some(text) => if sink.send(Message::Text(text.into())).await.is_err() { break },
-                None => break,
-            },
-            _ = hub_going_away(&mut going_away) => {
-                let _ = sink.send(close_going_away()).await;
-                break;
-            }
-            frame = tokio::time::timeout(MACHINE_SILENT, stream.next()) => match frame {
-                Ok(Some(Ok(Message::Text(text)))) => machine_frame(&hub, &account, &machine, socket_id, team, row.dedicated, &text),
-                Ok(Some(Ok(Message::Close(_)) | Err(_)) | None) | Err(_) => break,
-                Ok(Some(Ok(_))) => {}
-            },
-            _ = ping.tick() => if sink.send(Message::Ping(Default::default())).await.is_err() { break },
-            _ = overflowed.notified() => {
-                let _ = sink.send(close_behind()).await;
-                break;
-            }
-        }
-    }
-    let _ = sink.close().await;
+    pump(&hub, socket, outbox, &overflowed, &heard, silent, None, |text| machine_frame(&hub, &account, &machine, socket_id, team, row.dedicated, text)).await;
     if account.went_offline(&machine, Some(socket_id)) {
         if let Err(e) = hub.db.machine_seen(account.id, row.id).await {
             eprintln!("pinned-server: could not record when machine {machine} was last seen: {e}");

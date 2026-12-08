@@ -165,8 +165,17 @@ pub enum PrAction {
     DeleteBranch,
 }
 
-pub fn pr_action(cwd: &Path, pr: &str, action: PrAction, path: Option<&str>) -> Result<(), String> {
+/// Runs `action` on the pull request `pr`. A merge, now or auto, holds to `head`, the commit the user
+/// saw, or without one to the head gh reads just before it: `merge_at`.
+pub fn pr_action(cwd: &Path, pr: &str, action: PrAction, head: Option<&str>, path: Option<&str>) -> Result<(), String> {
     check_pr(pr)?;
+    if merge_flags(action).is_some() {
+        let head = match head {
+            Some(head) => head.to_owned(),
+            None => head_now(cwd, pr, path)?,
+        };
+        return merge_at(cwd, pr, action, &head, path);
+    }
     if action == PrAction::DeleteBranch {
         let view: Value = serde_json::from_str(&gh(cwd, path, &["pr", "view", "--json", "headRefName,headRepository,headRepositoryOwner", "--", pr])?).map_err(|e| format!("gh sent a bad answer: {e}"))?;
         let (owner, repo, branch) = (view["headRepositoryOwner"]["login"].as_str().unwrap_or(""), view["headRepository"]["name"].as_str().unwrap_or(""), view["headRefName"].as_str().unwrap_or(""));
@@ -176,21 +185,47 @@ pub fn pr_action(cwd: &Path, pr: &str, action: PrAction, path: Option<&str>) -> 
         return gh(cwd, path, &["api", "-X", "DELETE", &format!("repos/{owner}/{repo}/git/refs/heads/{branch}")]).map(drop);
     }
     let args: &[&str] = match action {
-        PrAction::Merge => &["pr", "merge", "--merge", "--", pr],
-        PrAction::Squash => &["pr", "merge", "--squash", "--", pr],
-        PrAction::Rebase => &["pr", "merge", "--rebase", "--", pr],
         PrAction::Ready => &["pr", "ready", "--", pr],
         PrAction::Draft => &["pr", "ready", "--undo", "--", pr],
         PrAction::Close => &["pr", "close", "--", pr],
         PrAction::Reopen => &["pr", "reopen", "--", pr],
         PrAction::Revert => &["pr", "revert", "--", pr],
-        PrAction::AutoMerge => &["pr", "merge", "--auto", "--merge", "--", pr],
-        PrAction::AutoSquash => &["pr", "merge", "--auto", "--squash", "--", pr],
-        PrAction::AutoRebase => &["pr", "merge", "--auto", "--rebase", "--", pr],
         PrAction::DisableAuto => &["pr", "merge", "--disable-auto", "--", pr],
-        PrAction::DeleteBranch => unreachable!("answered above"),
+        PrAction::Merge | PrAction::Squash | PrAction::Rebase | PrAction::AutoMerge | PrAction::AutoSquash | PrAction::AutoRebase | PrAction::DeleteBranch => unreachable!("answered above"),
     };
     gh(cwd, path, args).map(drop)
+}
+
+/// The commit at the head of the pull request `pr` now, as gh reads it.
+fn head_now(cwd: &Path, pr: &str, path: Option<&str>) -> Result<String, String> {
+    let refused = |why: String| format!("pinned did not merge: it could not read the pull request's head commit ({why})");
+    let view: Value = serde_json::from_str(&gh(cwd, path, &["pr", "view", "--json", "headRefOid", "--", pr]).map_err(refused)?).map_err(|e| refused(format!("gh sent a bad answer: {e}")))?;
+    view["headRefOid"].as_str().filter(|head| !head.is_empty()).map(str::to_owned).ok_or_else(|| refused("gh named no commit".into()))
+}
+
+/// The `gh pr merge` flags of `action`, when it merges.
+fn merge_flags(action: PrAction) -> Option<&'static [&'static str]> {
+    Some(match action {
+        PrAction::Merge => &["--merge"],
+        PrAction::Squash => &["--squash"],
+        PrAction::Rebase => &["--rebase"],
+        PrAction::AutoMerge => &["--auto", "--merge"],
+        PrAction::AutoSquash => &["--auto", "--squash"],
+        PrAction::AutoRebase => &["--auto", "--rebase"],
+        PrAction::Ready | PrAction::Draft | PrAction::Close | PrAction::Reopen | PrAction::Revert | PrAction::DisableAuto | PrAction::DeleteBranch => return None,
+    })
+}
+
+/// Merges the pull request `pr` by `method`, now or by GitHub auto-merge, only while its head is the
+/// commit `head`: a push after that leaves it unmerged. Every merge pinned runs is built here.
+pub fn merge_at(cwd: &Path, pr: &str, method: PrAction, head: &str, path: Option<&str>) -> Result<(), String> {
+    check_pr(pr)?;
+    if head.is_empty() || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{head:?} is not a commit"));
+    }
+    let flags = merge_flags(method).ok_or_else(|| format!("{method:?} does not merge"))?;
+    let args: Vec<&str> = ["pr", "merge"].into_iter().chain(flags.iter().copied()).chain(["--match-head-commit", head, "--", pr]).collect();
+    gh(cwd, path, &args).map(drop)
 }
 
 fn check_pr(pr: &str) -> Result<(), String> {
@@ -577,13 +612,15 @@ pub(crate) enum Failure {
     Said(String),
 }
 
+/// Runs `program` in `cwd`. `Missing` when the program is not there; a `cwd` that is not there
+/// says so instead.
 pub(crate) fn run(cwd: &Path, path: Option<&str>, program: &str, args: &[&str]) -> Result<String, Failure> {
     let mut command = crate::process::command(program);
     command.args(args).current_dir(cwd).stdin(Stdio::null());
     if let Some(path) = path {
         command.env("PATH", path);
     }
-    let out = command.output().map_err(|_| Failure::Missing)?;
+    let out = command.output().map_err(|_| if cwd.is_dir() { Failure::Missing } else { Failure::Said(format!("the folder {} is not on this machine", cwd.display())) })?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
@@ -633,6 +670,80 @@ mod tests {
         let order: Vec<u64> = prs.as_array().unwrap().iter().map(|p| p["number"].as_u64().unwrap()).collect();
         assert_eq!(order, [4, 2, 5, 3]);
         assert_eq!(std::fs::read_to_string(dir.path().join("args")).unwrap().trim(), "pr list --state all --limit 50 --json number,title,state,isDraft,url,headRefName");
+    }
+
+    /// A fake gh in its own folder that logs each call to `log` and answers `pr view` with `view`,
+    /// a shell line. It answers the folder, the log, and the PATH that finds it.
+    #[cfg(unix)]
+    fn fake_gh(view: &str) -> (tempfile::TempDir, std::path::PathBuf, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let gh = dir.path().join("gh");
+        std::fs::write(&gh, format!("#!/bin/sh\necho \"$@\" >> '{}'\nif [ \"$1 $2\" = 'pr view' ]; then {view}; fi\n", log.display())).unwrap();
+        std::fs::set_permissions(&gh, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", dir.path().display());
+        (dir, log, path)
+    }
+
+    /// Each merge action and the `gh pr merge` flags it runs, the immediate ones first.
+    const MERGES: [(PrAction, &str); 6] = [
+        (PrAction::Merge, "--merge"),
+        (PrAction::Squash, "--squash"),
+        (PrAction::Rebase, "--rebase"),
+        (PrAction::AutoMerge, "--auto --merge"),
+        (PrAction::AutoSquash, "--auto --squash"),
+        (PrAction::AutoRebase, "--auto --rebase"),
+    ];
+
+    #[cfg(unix)]
+    #[test]
+    fn each_merge_now_or_auto_holds_to_the_head_the_app_showed() {
+        for (action, how) in MERGES {
+            let (dir, log, path) = fake_gh("echo '{\"headRefOid\":\"0000000\"}'");
+            pr_action(dir.path(), "12", action, Some("9f2c1ab"), Some(&path)).unwrap();
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), format!("pr merge {how} --match-head-commit 9f2c1ab -- 12\n"), "{action:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_merge_with_no_head_holds_to_the_head_gh_reads_just_before() {
+        for (action, how) in MERGES {
+            let (dir, log, path) = fake_gh("echo '{\"headRefOid\":\"4e7d0c2\"}'");
+            pr_action(dir.path(), "https://github.com/acme/site/pull/12", action, None, Some(&path)).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap(),
+                format!("pr view --json headRefOid -- https://github.com/acme/site/pull/12\npr merge {how} --match-head-commit 4e7d0c2 -- https://github.com/acme/site/pull/12\n"),
+                "{action:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_merge_whose_head_gh_cannot_read_is_refused_and_never_merges() {
+        for (action, _) in MERGES {
+            for (view, why) in [
+                ("echo 'HTTP 502: Bad Gateway' >&2; exit 1", "pinned did not merge: it could not read the pull request's head commit (gh: HTTP 502: Bad Gateway)"),
+                ("echo '{}'", "pinned did not merge: it could not read the pull request's head commit (gh named no commit)"),
+                ("echo '{\"headRefOid\":\"\"}'", "pinned did not merge: it could not read the pull request's head commit (gh named no commit)"),
+            ] {
+                let (dir, log, path) = fake_gh(view);
+                assert_eq!(pr_action(dir.path(), "12", action, None, Some(&path)), Err(why.to_owned()), "{action:?} {view}");
+                assert_eq!(std::fs::read_to_string(&log).unwrap(), "pr view --json headRefOid -- 12\n", "{action:?} {view}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_is_gone_is_not_taken_for_a_missing_gh() {
+        let (dir, log, path) = fake_gh("echo '{\"headRefOid\":\"4e7d0c2\"}'");
+        let gone = dir.path().join("gone");
+        assert_eq!(pr_action(&gone, "12", PrAction::Squash, Some("9f2c1ab"), Some(&path)), Err(format!("gh: the folder {} is not on this machine", gone.display())));
+        assert!(!log.exists(), "gh never ran");
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(pr_action(dir.path(), "12", PrAction::Squash, Some("9f2c1ab"), Some(&empty.path().display().to_string())), Err("the GitHub CLI isn't installed on this machine. Install gh and run `gh auth login`.".to_owned()));
     }
 
     #[test]
@@ -774,7 +885,7 @@ mod tests {
             let err = open_in(dir.path(), "default", Some(path), OpenHow { folder: true, reveal: true }, dir.path(), Some(empty));
             assert!(err.unwrap_err().contains("not a path inside"), "{path}");
         }
-        assert!(pr_action(dir.path(), "--admin", PrAction::Merge, None).unwrap_err().contains("is not a pull request"));
+        assert!(pr_action(dir.path(), "--admin", PrAction::Merge, None, None).unwrap_err().contains("is not a pull request"));
     }
 
     #[test]

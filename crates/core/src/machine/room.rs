@@ -281,7 +281,9 @@ impl Machine {
         }
     }
 
-    /// Cancels every seat task still running, except `keep`'s.
+    /// Cancels every seat task still running, except `keep`'s. The room no longer holds a seat's
+    /// worker open, so a push its turn made while the room was open goes to the Approver: taken
+    /// before the cancel, which ends the seat's session and drops what its tab read.
     fn stop_seats(&self, id: &str, keep: Option<&str>) {
         let (owner, tasks) = {
             let rooms = self.rooms.lock().unwrap();
@@ -289,10 +291,14 @@ impl Machine {
             let kept = saved.seats.iter().find(|seat| Some(seat.name.as_str()) == keep).map(|seat| seat.task.clone());
             (saved.owner_tab.clone(), rooms.seat_tasks(id).into_iter().filter(|task| Some(task) != kept.as_ref()).collect::<Vec<_>>())
         };
+        let pushes: Vec<_> = tasks.iter().filter_map(|task| self.delegates.get(task)?.thread).filter_map(|thread| self.take_push(&thread.tab)).collect();
         for task in tasks {
             if self.delegates.get(&task).is_some_and(|info| !info.state.terminal()) {
                 let _ = self.task_cancel(Some(owner.clone()), None, &task, "the room closed");
             }
+        }
+        for live in pushes {
+            self.start_approval_in_background(live);
         }
     }
 

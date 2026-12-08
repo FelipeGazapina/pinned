@@ -44,7 +44,7 @@ chrono-tz = "0.10"
 croner = "4"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt", "test-util"] }
+tokio = { version = "1", features = ["rt", "test-util", "io-util"] }
 # Only the ignored live test reaches the network, and reqwest needs a provider for it.
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 

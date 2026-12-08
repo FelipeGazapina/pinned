@@ -6,6 +6,7 @@ use crate::pinned_lines;
 use crate::wire::{CutBySleep, Call, HubCall, MachineEvent, Program, ProjectView, RunSpec, TabId, TabView, ThreadMatch, ThreadPage, UpdateStatus, EXE_PLACEHOLDER};
 use crate::global_orchestrator::{self as global, BusyPolicy, CaptainReport, Handoff, Progress};
 use crate::taste::{self, TasteField, TastePatch, TasteScope, Tastes};
+use crate::approver::{self, Approval, Outcome};
 use crate::panel::{DeviceHub, FileServer, Shells};
 use crate::{sleep, branches, commands, favicon, files, github, history, hooks, mcp, memory, model2vec, panel, plugin, process, projects, pty, pulls, reading, reminders, scaffold, scripts, session_costs, sessions, skills, subagents, surface, sync, thread, titles, uploads, usage, workspace};
 use portable_pty::{CommandBuilder, PtySize};
@@ -49,6 +50,35 @@ const HELD_SETTLE: Duration = Duration::from_millis(300);
 /// in the gap is not raced on a loaded machine.
 const CONTINUE_ENTER_GAP: Duration = if cfg!(test) { Duration::from_millis(2000) } else { Duration::from_millis(300) };
 const UNWATCHED: (u16, u16) = (120, 32);
+
+/// One Approver session and the pull request it judges.
+#[derive(Clone)]
+struct LiveApproval {
+    tab: TabId,
+    /// The Captain or worker whose turn finished the pull request.
+    author: TabId,
+    /// The author's role and project, kept so the Captain hears though the author's tab closed.
+    seat: (Role, PathBuf),
+    /// Where gh runs: the author's project, which outlives its worktree and the Approver's.
+    cwd: PathBuf,
+    /// The author's model, which the Approver runs on only when no other can.
+    model: Option<String>,
+    pr: approver::Pr,
+}
+
+/// How long an Approver step held for now waits for its pull request to clear.
+const APPROVAL_WAIT: Duration = Duration::from_secs(24 * 3600);
+
+/// Where a pull request's Approver step stands, by its URL.
+enum Judging {
+    /// pinned reads it from GitHub or starts its Approver.
+    Starting,
+    /// Its Approver runs.
+    Running(LiveApproval),
+    /// Held for now only (`Approval::retry`): the pull request watch's pass looks at the same head
+    /// again with `verdict`, or starts the Approver again when it never gave one.
+    Waiting { live: LiveApproval, verdict: Option<approver::Verdict>, since: u64 },
+}
 /// How long input for a session waits for a start under way to give it a process.
 const START_WAIT: Duration = Duration::from_secs(5);
 /// A session that may sleep does so this long after it started, after its last turn, and after
@@ -74,6 +104,11 @@ const THREAD_PAGE_MAX: usize = 5000;
 const PAGE_POLL: Duration = Duration::from_millis(1200);
 const LOCAL_VIEWER: &str = "local";
 const NOT_LINKED: &str = "this machine is not linked to a hub";
+/// A signed-in machine's account is removed through the hub, which knows the workflows that run on it.
+pub const REMOVE_THROUGH_THE_HUB: &str =
+    "Signed in, an account is removed through the hub, which checks the workflows that use it and deletes its box Claude token. The hub can't be reached now: try again once it is.";
+/// A box Claude token kept for a removed account is the hub's to delete, never the machine's.
+pub const TOKEN_THROUGH_THE_HUB: &str = "Only the hub deletes a box Claude token, and it can't be reached now: try again once it is.";
 /// How long a session's Convex offer waits for the hub to hear of its new tab, and how often it asks.
 const CONVEX_OFFER_WAIT: Duration = Duration::from_secs(3);
 const CONVEX_OFFER_RETRY: Duration = Duration::from_millis(250);
@@ -83,6 +118,12 @@ const CONVEX_OFFER_RETRY: Duration = Duration::from_millis(250);
 const TASTE_WAIT: Duration = Duration::from_secs(5);
 #[cfg(test)]
 const TASTE_WAIT: Duration = Duration::from_millis(500);
+/// How often the account's tastes are read again while a Captain or the global orchestrator runs
+/// here, so a change saved on the hub or on another machine reaches it.
+#[cfg(not(test))]
+const TASTE_FOLLOW: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const TASTE_FOLLOW: Duration = Duration::from_millis(200);
 /// How long a session's start waits for the account's MCP servers before it loads the ones the
 /// hub last handed this machine.
 #[cfg(not(test))]
@@ -854,6 +895,12 @@ struct Tab {
     /// The effort the running session was started at, when its start named one. A resume starts
     /// at the default effort whatever the conversation ran at before.
     effort: Option<String>,
+    /// The way of working a running Captain or global orchestrator was last given: its launch
+    /// prompt's, or the latest notice's. None for any other tab.
+    taste_said: Option<String>,
+    /// The Manage only a running Captain was last given: its launch's, which fixed its tools, or
+    /// the latest notice's. None for any other tab.
+    manage_only_said: Option<bool>,
     /// The session's last turn left background shells that run on under its process, such as a
     /// dev server.
     shells_left: bool,
@@ -868,6 +915,8 @@ struct Tab {
     /// The conversation of the session that ended here, which the next start the person asks for
     /// goes on with. `claude_session` is saved, and would open by itself at the next launch.
     ended_session: Option<String>,
+    /// The conversation of the headless child the tab shows, which its launch resumes once opened.
+    child_session: Option<String>,
     /// The last session here ended, and no other took its place.
     ended: bool,
     /// `/clear` left `claude_session`'s conversation, and no hook has named the next.
@@ -1109,6 +1158,7 @@ impl Tab {
             opened: tab_number(id).into(),
             updated: self.updated,
             session: self.claude_session.clone(),
+            conversation: Some(self.claude_session.clone().or_else(|| self.ended_session.clone()).or_else(|| self.left_session.clone()).or_else(|| self.child_session.clone())),
             interrupted: self.interrupted,
             cut_by_sleep: self.cut_by_sleep,
             stats: Some(self.tally.stats()).filter(|s| *s != ThreadStats::default()),
@@ -1130,6 +1180,7 @@ impl Tab {
             question: self.question.clone(),
             ask_detail: self.ask_detail.clone().filter(|_| self.status == Some(AgentStatus::NeedsInput)),
             alive: self.session.is_some(),
+            starting: self.starting,
             asleep: self.asleep,
             headless: self.headless && self.session.is_none(),
             stopped: self.stopped.clone().filter(|_| !self.live()),
@@ -1310,6 +1361,15 @@ pub struct Machine {
     builtin_claude_config: PathBuf,
     quitting: AtomicBool,
     delegate_pass_armed: AtomicBool,
+    /// When the delegate pass last read the account's tastes for the running Captains and global
+    /// orchestrator.
+    tastes_followed: Mutex<Option<Instant>>,
+    /// That read still waits on the hub, so the pass starts no other.
+    tastes_following: Arc<AtomicBool>,
+    /// How many times this machine changed the account's tastes. Held while a change or a read is
+    /// kept in `taste.json` and told, so a read that began before a change, which the hub may have
+    /// answered with the rule from before it, is neither kept nor told.
+    tastes_changes: Arc<Mutex<u64>>,
     /// A thread is asking after the tasks this machine delegated elsewhere.
     checking_remotes: Arc<AtomicBool>,
     sending_records: AtomicBool,
@@ -1384,6 +1444,8 @@ pub struct Machine {
     boards: Mutex<crate::board::Boards>,
     /// The reviews that hold a task's end now, by task.
     reviews: Mutex<HashMap<String, reviewer::LiveReview>>,
+    /// The pull requests whose Approver step is under way, by URL.
+    approvals: Mutex<HashMap<String, Judging>>,
     events: Box<dyn Fn(Event) + Send + Sync>,
     /// Arcs, so `emit` can call them without holding the lock a listener might subscribe under.
     listeners: Mutex<Vec<(u64, Arc<Listener>)>>,
@@ -1395,6 +1457,8 @@ pub struct Machine {
     hub: Mutex<Option<Arc<dyn Fn(HubCall) -> Result<Value, String> + Send + Sync>>>,
     hub_http: Mutex<Option<crate::link::HubHttp>>,
     local_bunny: Mutex<Option<Arc<dyn LocalBunny>>>,
+    /// The signed-out app's own workflows, which an account must not run before it is removed.
+    local_workflows: Mutex<Option<Arc<crate::connectors::Connectors>>>,
     /// This machine's id on the hub, from the hub's hello. Empty until the first sign-in.
     hub_id: Mutex<crate::wire::MachineId>,
     /// This machine's name on the hub, which the user may have changed from its hostname.
@@ -1558,6 +1622,9 @@ impl Machine {
             builtin_claude_config,
             quitting: AtomicBool::new(false),
             delegate_pass_armed: AtomicBool::new(false),
+            tastes_followed: Mutex::new(None),
+            tastes_following: Arc::default(),
+            tastes_changes: Arc::default(),
             checking_remotes: Arc::default(),
             sending_records: AtomicBool::new(false),
             team_box: AtomicBool::new(crate::team_call::in_team_box()),
@@ -1596,6 +1663,7 @@ impl Machine {
             rooms: Mutex::new(crate::room::Store::load(dir.as_deref())),
             boards: Mutex::default(),
             reviews: Mutex::default(),
+            approvals: Mutex::default(),
             events: Box::new(events),
             listeners: Mutex::new(vec![]),
             next_listener: AtomicU64::new(1),
@@ -1605,6 +1673,7 @@ impl Machine {
             hub: Mutex::new(None),
             hub_http: Mutex::new(None),
             local_bunny: Mutex::new(None),
+            local_workflows: Mutex::new(None),
             hub_id: Mutex::default(),
             hub_name: Mutex::default(),
             window: std::sync::OnceLock::new(),
@@ -1828,6 +1897,7 @@ impl Machine {
             }
             Call::ReadImage { path } => json(uploads::named(&path, &home())?),
             Call::ListAccounts => json(self.list_accounts()),
+            Call::AccountIds => json(self.accounts.list().into_iter().map(|a| a.id).collect::<Vec<_>>()),
             Call::LearnModelMenu { lines } => json(self.learn_model_menu(&lines)?),
             Call::AddAccount { provider, name, auth, key } => {
                 let auth = auth.unwrap_or(Auth::Login);
@@ -1859,7 +1929,7 @@ impl Machine {
                 }
             }
             Call::SetAccountKey { account, key } => {
-                let account = self.accounts.get(&account).ok_or_else(|| format!("no account {account} on this machine"))?;
+                let account = self.accounts.get(&account).ok_or_else(|| accounts::no_account(&account))?;
                 if account.auth != Auth::OpenCodeGo {
                     return Err(format!("{id} signs in through its CLI. Replace the API key under Settings > Accounts.", id = account.id));
                 }
@@ -1872,10 +1942,18 @@ impl Machine {
                 self.prepare_go_home(&account)?;
                 json(self.view_account(account))
             }
-            Call::RemoveAccount { account } => {
-                // Its tabs would save sessions under an id the next start can't resume.
-                if self.tabs.lock().unwrap().values().any(|t| t.account.id == account) {
-                    return Err(format!("close the tabs that run under {account} before removing it"));
+            Call::RemoveAccount { token_only: true, .. } => Err(TOKEN_THROUGH_THE_HUB.into()),
+            Call::RemoveAccount { account, workflows, .. } => {
+                if let Some(gone) = self.accounts.get(&account).filter(|a| a.id != accounts::DEFAULT) {
+                    let workflows = match workflows {
+                        Some(workflows) => workflows,
+                        None if self.hub.lock().unwrap().is_some() => return Err(REMOVE_THROUGH_THE_HUB.into()),
+                        None => self.local_workflows.lock().unwrap().as_ref().map(|c| c.workflows_on(&account)).unwrap_or_default(),
+                    };
+                    let users = self.account_users(&gone, &workflows);
+                    if !users.is_empty() {
+                        return Err(accounts::used_by(&account, &users));
+                    }
                 }
                 let removed = self.accounts.remove(&account)?;
                 self.statuses.forget(&account);
@@ -1884,6 +1962,8 @@ impl Machine {
             Call::SetProjectAccount { path, account } => json(self.set_project_account(&path, account)?),
             Call::OpenOrchestrator { path } => json(self.open_orchestrator(&path)?),
             Call::Enqueue { path, text, request_id, sender, busy } => json(self.enqueue_to_captain(&path, &text, &request_id, &sender, busy)?),
+            Call::CaptainQueue { path } => Ok(self.captain_queue(&path)),
+            Call::Unqueue { path, request_id, sender } => json(self.unqueue_from_captain(&path, &request_id, &sender)?),
             Call::OrchestratorReport { request_id, report } => json(self.deliver_report(&request_id, &report)?),
             Call::EscalationRequest { escalation } => json(self.receive_escalation(escalation)?),
             Call::EscalationDecision { id, tier, decision } => json(self.receive_escalation_decision(&id, tier, decision)?),
@@ -1949,7 +2029,7 @@ impl Machine {
             Call::PrStatus { tab, pr } => json(workspace::pr_status(&self.tab(&tab, |t| t.cwd.clone())?, &pr, self.launch.path_env.as_deref())?),
             Call::PullRequest { tab, pr } => json(workspace::pull_request(&self.tab(&tab, |t| t.cwd.clone())?, &pr, self.launch.path_env.as_deref())?),
             Call::PrList { tab } => json(workspace::pull_requests(&self.tab(&tab, |t| t.cwd.clone())?, self.launch.path_env.as_deref())?),
-            Call::PrAction { tab, pr, action } => json(workspace::pr_action(&self.tab(&tab, |t| t.cwd.clone())?, &pr, action, self.launch.path_env.as_deref())?),
+            Call::PrAction { tab, pr, action, head } => json(workspace::pr_action(&self.tab(&tab, |t| t.cwd.clone())?, &pr, action, head.as_deref(), self.launch.path_env.as_deref())?),
             Call::Diff { tab, scope, ignore_whitespace, base } => json(workspace::diff(&self.tab(&tab, |t| t.cwd.clone())?, scope, ignore_whitespace, base.as_deref())?),
             Call::Ports { tab } => {
                 let pid = self.tab(&tab, |t| t.session.as_ref().and_then(|s| s.pid()))?;
@@ -1993,7 +2073,9 @@ impl Machine {
             Call::SetWorkspace { tab, worktree, cols, rows } => json(self.set_workspace(&tab, worktree.as_deref(), cols, rows)?),
             Call::PullRequests { paths, state, involvement, query, filters, limit } => {
                 let path = self.launch.path_env.as_deref();
-                json(pulls::list(&home(), path, self.gh_repos(&paths), state, involvement, &query, &filters, limit)?)
+                let mut list = pulls::list(&home(), path, self.gh_repos(&paths), state, involvement, &query, &filters, limit)?;
+                pulls::with_approvals(&mut list.rows, &approver::records(self.orchestration_dir.as_deref()));
+                json(list)
             }
             Call::PullRequestStack { repo, number } => json(pulls::stack(&home(), self.launch.path_env.as_deref(), &repo, number)?),
             Call::TokenUsage { since } => {
@@ -2433,6 +2515,26 @@ impl Machine {
             env.push(("PATH".into(), path.clone()));
         }
         self.setup_tokens.run(id, &self.launch.bin(Provider::Claude), &env, crate::setup_token::WAIT)
+    }
+
+    /// What still runs on `account`, so removing it would strand it: its open tabs, whose sessions
+    /// a restart could not resume, its delegated tasks still at work, the projects saved on it,
+    /// whether their Captain runs or not, the hub's `workflows` that run a session on it, and the
+    /// worker profiles that name it.
+    fn account_users(&self, account: &Account, workflows: &[String]) -> Vec<String> {
+        let id = account.id.as_str();
+        let mut tabs: Vec<TabId> = self.tabs.lock().unwrap().iter().filter(|(_, t)| t.account.id == id).map(|(tab, _)| tab.clone()).collect();
+        tabs.sort_by_key(|tab| tab_number(tab));
+        let mut users: Vec<String> = tabs.into_iter().map(|tab| format!("tab {tab}")).collect();
+        users.extend(self.delegates.running().iter().filter_map(|task| self.delegates.get(task)).filter(|task| task.account == id).map(|task| format!("task {}", task.title)));
+        let projects = self.projects.lock().unwrap().iter().filter(|p| p.account.as_deref() == Some(id)).map(|p| p.path.clone()).collect::<Vec<_>>();
+        users.extend(projects.iter().map(|path| format!("project {}", self.project_view(path).name)));
+        users.extend(workflows.iter().map(|name| format!("workflow {name}")));
+        let profiles = self.tastes().worker_profiles;
+        let names = |named: &str| named.trim().eq_ignore_ascii_case(id) || named.trim().eq_ignore_ascii_case(&account.name);
+        let naming = profiles.account.iter().chain(profiles.projects.values().flatten()).filter(|p| p.model.as_ref().and_then(|m| m.provider.as_deref()).is_some_and(names));
+        users.extend(naming.map(|p| format!("worker profile {}", p.name)));
+        users
     }
 
     /// Who each account's CLI says is signed in, asked of every account at once.
@@ -2957,15 +3059,22 @@ impl Machine {
             if let Some(model) = t.model.clone().filter(|_| !keeps_model && !args.iter().any(|a| a == "--model")) {
                 args.extend(["--model".to_owned(), model]);
             }
-            let unread = t.claude_session.is_some() && t.tally == Tally::default();
+            let unread = t.claude_session.is_some() && t.tally.unread();
+            if unread {
+                t.tally.resumed();
+            }
             Some((t.cwd.clone(), t.account.clone(), t.program, args, t.env.clone(), t.bypass, asked, slept, unread, resumed))
         })?;
         self.save_dropped(dropped);
         let Some((cwd, account, program, args, env, bypass, asked, slept, unread, resumed)) = prepared else {
             return self.tab(tab, |t| t.cwd.display().to_string());
         };
+        // The hub sees the start before claude runs, so it closes no tab on its way.
+        self.emit_tabs();
         let mut args = args;
+        let taste_said = tastes.as_ref().and_then(|tastes| seat_taste(tastes, &env, &cwd));
         let mut prompt = vec![];
+        let mut manage_only_said = None;
         if self.device_agents.as_ref().is_some_and(|f| f.exists()) {
             prompt.push(crate::device::AGENT_PROMPT.to_owned());
         }
@@ -2974,13 +3083,11 @@ impl Machine {
         if global::is_global(&env) {
             prompt.push(global::prompt(&settings.name, &crate::account::hostname(), tastes.as_ref().map_or(8, Tastes::boxes_limit)));
             prompt.extend(global::orchestrator_approval_prompt(&settings));
-            prompt.extend(tastes.as_ref().map(|t| t.resolve(&TasteScope::Orchestrator).brief()));
-            prompt.extend(tastes.as_ref().and_then(Tastes::boxes_brief));
+            prompt.extend(taste_said.clone());
         }
         if let Some(role) = role {
-            // A Captain's taste, read once so its refused tools and its prompt agree on Manage only.
-            let scoped = tastes.as_ref().filter(|_| role == Role::Orchestrator).map(|t| t.resolve(&captain_scope(&cwd)));
-            let manage_only = scoped.as_ref().is_some_and(|t| t.manage_only);
+            // A Captain's Manage only, read once so its refused tools and its prompt agree.
+            let manage_only = tastes.as_ref().filter(|_| role == Role::Orchestrator).is_some_and(|t| t.resolve(&captain_scope(&cwd)).manage_only);
             let mut refused = role.disallowed_tools().to_vec();
             if manage_only && account.provider.spec().harness {
                 refused.extend(crate::agent::MANAGE_ONLY_TOOLS);
@@ -2992,15 +3099,19 @@ impl Machine {
             }
             prompt.push(if manage_only { crate::agent::manage_only_prompt() } else { role.prompt().to_owned() });
             if role == Role::Orchestrator {
-                prompt.extend(scoped.as_ref().map(taste::Taste::brief));
-                prompt.extend(scoped.map(|t| t.limits().hint()));
-                prompt.extend(tastes.as_ref().and_then(Tastes::boxes_brief));
+                manage_only_said = Some(manage_only);
+                prompt.extend(taste_said.clone());
                 prompt.push(global::captain_prompt(&settings.name, settings.reports));
                 prompt.extend(global::captain_approval_prompt(&settings));
             }
         }
         if !prompt.is_empty() {
             args.extend(["--append-system-prompt".to_owned(), prompt.join("\n\n")]);
+        }
+        let follows = taste_said.is_some();
+        let _ = self.tab(tab, |t| (t.taste_said, t.manage_only_said) = (taste_said, manage_only_said));
+        if follows {
+            self.arm_delegate_pass();
         }
         self.save_sessions();
         let first_run = program == Program::Agent && account.provider.spec().harness;
@@ -3030,6 +3141,7 @@ impl Machine {
                 }
             });
             self.save_sessions();
+            self.emit_tabs();
             return Err(error);
         }
         if first_run {
@@ -3195,6 +3307,7 @@ impl Machine {
             t.message = Some(reason.clone());
             t.updated = Some(unix_now());
         });
+        self.approver_ended_without_verdict(tab, format!("the Approver did not start: {}", pinned_lines::field(&reason)));
         let event = AgentEvent { status: AgentStatus::Failed, cwd: None, message: Some(reason), tab: Some(tab.to_owned()), session: None, title: None, resume_at: None, prompt: None, snapshot: None, permission_mode: None, hook_feedback: false, reply: None };
         self.settle_thread_task(tab, &event);
         self.emit_tabs();
@@ -3667,6 +3780,7 @@ impl Machine {
     /// Ends the tab's session and forgets it. Answers whether no tab is left.
     pub fn close_tab(&self, tab: &str) -> bool {
         self.escalations.cancel_for_tab(tab);
+        self.approver_ended_without_verdict(tab, "the Approver was closed before its verdict".into());
         let path = self.launch.path_env.clone();
         for id in self.delegates.running_under(tab) {
             let _ = self.delegates.cancel_tree(&id, "the parent tab closed", path.as_deref());
@@ -3826,13 +3940,21 @@ impl Machine {
     /// the answer in `taste.json`, or else to `taste.json` itself. An open Way of working page hears of it.
     fn change_tastes(&self, call: HubCall, change: impl FnOnce(&mut Tastes) -> Result<(), String>) -> Result<Tastes, String> {
         let dir = self.orchestration_dir.as_deref();
-        let tastes = match self.hub.lock().unwrap().clone() {
+        let hub = self.hub.lock().unwrap().clone();
+        let answered = match hub {
             Some(hub) => {
                 let answer = hub(call).map_err(|e| match Self::why_no_hub(&e) {
                     Some(why) => format!("{why}, and it keeps the account's way of working, so it can't change until the hub answers"),
                     None => e,
                 })?;
-                let tastes: Tastes = serde_json::from_value(answer).map_err(|e| format!("the hub's answer did not read: {e}"))?;
+                Some(serde_json::from_value::<Tastes>(answer).map_err(|e| format!("the hub's answer did not read: {e}"))?)
+            }
+            None => None,
+        };
+        let mut changes = self.tastes_changes.lock().unwrap();
+        *changes += 1;
+        let tastes = match answered {
+            Some(tastes) => {
                 if let Err(e) = taste::save(&tastes, dir) {
                     eprintln!("pinned: could not keep the account's taste: {e}");
                 }
@@ -3840,6 +3962,8 @@ impl Machine {
             }
             None => taste::change(dir, change)?,
         };
+        self.tell_taste_change(&tastes);
+        drop(changes);
         self.emit(Event::TastesChanged);
         Ok(tastes)
     }
@@ -3858,6 +3982,381 @@ impl Machine {
         let before = std::mem::replace(&mut *self.global.lock().unwrap(), settings.clone());
         self.tell_approval_change(&before, &settings);
         Ok(settings)
+    }
+
+    /// pinned's Approver step for the Captain or worker in `author`, whose turn just ended. With
+    /// auto-merge on, the pull request its transcript links gets one read-only Approver session
+    /// when a turn pushed that no earlier turn end took up (`Tally::claim_push`, so it does not
+    /// matter which read of the transcript counted the turn's end), the tab may write, runs on this
+    /// machine, and its task is not held open by the Reviewer or a room seat, which calls again once
+    /// it lets go (`finish_review`, `stop_seats`). A push that lands while the pull request's
+    /// Approver is starting or running stays unjudged, and `settle_approval` calls again when that
+    /// Approver ends on the head it read. The head must not have the Approver's last word yet. Its
+    /// verdict goes through `settle_approval`. Nothing starts with auto-merge off.
+    fn approve_finished_pr(&self, author: &str) {
+        if let Some(live) = self.take_push(author) {
+            self.start_approval(live);
+        }
+    }
+
+    /// The Approver step `approve_finished_pr` goes on with: `author`'s push taken up, and the pull
+    /// request marked as starting. Taken apart from the start for a room's end, which cancels the
+    /// seats, and the end of a session drops what their tabs read of the transcript.
+    fn take_push(&self, author: &str) -> Option<LiveApproval> {
+        let settings = self.global_settings();
+        let seat = self.tab(author, |t| {
+            let finished = t.status == Some(AgentStatus::Done) && !global::is_global(&t.env) && !t.reads_only() && t.origin.is_none();
+            let seat = role_of(&t.env).filter(|(role, _)| matches!(role, Role::Orchestrator | Role::Worker));
+            finished.then(|| {
+                t.tally.unjudged_push()?;
+                Some((seat?, t.tally.pr.clone()?, history::project_of(&t.cwd), t.model.clone(), t.task.clone()))
+            })
+            .flatten()
+        });
+        let Ok(Some((seat, link, project, model, task))) = seat else { return None };
+        if task.is_some_and(|task| self.reviews.lock().unwrap().contains_key(&task) || self.room_keeps_seat(&task)) {
+            return None;
+        }
+        // A read of the transcript writes its tally whole, so the push is taken between reads.
+        let read = self.tab(author, |t| t.tally_read.clone()).ok()?;
+        let _one_read = read.lock().unwrap();
+        let mut approvals = self.approvals.lock().unwrap();
+        if matches!(approvals.get(&link.url), Some(Judging::Starting | Judging::Running(_))) {
+            return None;
+        }
+        if !self.tab(author, |t| t.tally.claim_push()).unwrap_or(false) || !settings.auto_merge {
+            return None;
+        }
+        // A wait on a head held for now ends: the push is judged instead.
+        approvals.insert(link.url.clone(), Judging::Starting);
+        let pr = approver::Pr { number: link.number, url: link.url, ..approver::Pr::default() };
+        Some(LiveApproval { tab: String::new(), author: author.to_owned(), seat, cwd: project, model, pr })
+    }
+
+    fn start_approval(&self, live: LiveApproval) {
+        let settings = self.global_settings();
+        self.start_approver(live, &settings);
+    }
+
+    /// `approve_finished_pr` off the caller's thread, for a worker whose task the Reviewer held:
+    /// its turn ended before.
+    fn approve_in_background(&self, author: &str) {
+        let (Some(machine), author) = (self.me.upgrade(), author.to_owned()) else { return };
+        std::thread::spawn(move || machine.approve_finished_pr(&author));
+    }
+
+    /// `start_approval` off the caller's thread.
+    fn start_approval_in_background(&self, live: LiveApproval) {
+        let Some(machine) = self.me.upgrade() else { return };
+        std::thread::spawn(move || machine.start_approval(live));
+    }
+
+    /// Reads the pull request `live.pr` and starts its Approver in a worktree of its head, which the
+    /// Approver's tab owns. Nothing starts when the pull request is not open, is a draft, has no
+    /// head, or that head has the Approver's last word. What pinned cannot do now, reading GitHub or
+    /// finding a free account, holds it for now; the pull request watch's pass tries again.
+    fn start_approver(&self, live: LiveApproval, settings: &global::Settings) {
+        let path = self.launch.path_env.as_deref();
+        let cwd = live.cwd.clone();
+        let gh = |args: &[&str]| workspace::run(&cwd, path, "gh", args).map_err(|e| match e {
+            workspace::Failure::Missing => "the GitHub CLI is not installed on this machine".to_owned(),
+            workspace::Failure::Said(said) => said,
+        });
+        let view = match gh(&["pr", "view", "--json", approver::PR_FIELDS, "--", &live.pr.url]).and_then(|out| serde_json::from_str::<Value>(&out).map_err(|e| e.to_string())) {
+            Ok(view) => view,
+            Err(error) => {
+                let hold = approver::Hold::ForNow(format!("pinned could not read the pull request, so the Approver did not score it: {}", pinned_lines::flat(&error, 300)));
+                let approval = Approval::new(&live.pr, &Err(hold.clone()), &[hold], unix_now());
+                return self.report_approval(live, None, approval);
+            }
+        };
+        let live = LiveApproval { pr: approver::Pr::read(&view), ..live };
+        let records = approver::records(self.orchestration_dir.as_deref());
+        if !live.pr.open || live.pr.draft {
+            return self.leave_quietly(&live.pr.url);
+        }
+        if live.pr.head.is_empty() || approver::settled(&records, &live.pr.url, &live.pr.head) {
+            return self.free_approval(&live.pr.url);
+        }
+        let diff = match gh(&["pr", "diff", "--", &live.pr.url]) {
+            Ok(diff) => diff,
+            Err(error) => return self.settle_approval(live, Err(approver::Hold::ForNow(format!("pinned could not read the diff, so the Approver did not score it: {}", pinned_lines::flat(&error, 300))))),
+        };
+        let tastes = self.tastes();
+        let repo = git_remote(&cwd).and_then(|remote| repo_key(&remote));
+        let taste = tastes.resolve(&captain_scope(&history::project_of(&cwd)));
+        let profile = approver::profile(&tastes, repo.as_deref());
+        let author_model = live.model.clone().or_else(|| taste.default_model.as_ref().map(|m| m.model.clone()));
+        let rungs = approver::models(&profile, &taste, author_model.as_deref()).into_iter().filter(|rung| crate::delegate::token_ok(&rung.model));
+        let Some((model, account)) = rungs.into_iter().find_map(|rung| self.reviewer_account(&rung).map(|account| (rung, account))) else {
+            return self.settle_approval(live, Err(approver::Hold::ForNow("no account on this machine can run the Approver now".into())));
+        };
+        let tree = match branches::detached_worktree(&cwd, &live.pr.head, path) {
+            Ok(tree) => tree,
+            Err(error) => return self.settle_approval(live, Err(approver::Hold::NoVerdict(format!("pinned could not check out the pull request's head, so the Approver did not score it: {}", pinned_lines::flat(&error, 300))))),
+        };
+        let title = format!("Approver: PR #{}", live.pr.number);
+        let brief = approver::brief(&approver::prompt(&profile, &settings.approval_profile), &live.pr, &diff, &taste.escalate_areas);
+        // A prompt that starts with a dash would be read as a flag.
+        let brief = if brief.starts_with('-') { format!("\n{brief}") } else { brief };
+        let effort = profile.effort.filter(|effort| account.provider == Provider::Claude && crate::delegate::token_ok(effort)).into_iter().flat_map(|effort| ["--effort".to_owned(), effort]);
+        let args = ["--name".to_owned(), title.clone()].into_iter().chain(effort).chain([brief]).collect();
+        let id = self.add_tab(tree.clone(), account, args, vec![], false, None);
+        let _ = self.tab(&id, |t| {
+            t.make_read_only();
+            t.title = Some(title.clone());
+            t.model = Some(model.model.clone());
+            t.spawned_by = Some(live.author.clone()).filter(|author| !author.is_empty());
+            t.made = Some(tree);
+        });
+        self.approvals.lock().unwrap().insert(live.pr.url.clone(), Judging::Running(LiveApproval { tab: id.clone(), ..live }));
+        if let Err(error) = self.start_claude(&id, UNWATCHED.0, UNWATCHED.1) {
+            let live = self.take_approval_of(&id);
+            self.close_tab(&id);
+            if let Some(live) = live {
+                self.settle_approval(LiveApproval { tab: String::new(), ..live }, Err(approver::Hold::NoVerdict(format!("the Approver did not start: {}", pinned_lines::field(&error)))));
+            }
+            return;
+        }
+        // A new session clears the title, so it is set again.
+        let _ = self.tab(&id, |t| t.title = Some(title));
+        self.emit_tabs();
+    }
+
+    /// Ends the Approver step of the pull request at `url` that is closed, merged or a draft now,
+    /// by the user's hand. Nothing goes on the pull request or to the Captain, and the holds for now
+    /// it kept go, so no start looks at it again and the PR list shows no hold on it. Its head has
+    /// no last word: made ready or reopened on the same commit, the next push judges it.
+    fn leave_quietly(&self, url: &str) {
+        if let Err(error) = approver::drop_holds_for_now(self.orchestration_dir.as_deref(), url) {
+            eprintln!("pinned: the Approver's holds on {url} were not dropped: {error}");
+        }
+        self.approvals.lock().unwrap().remove(url);
+        self.emit_tabs();
+    }
+
+    /// Ends the Approver step of the pull request at `url` that is still starting.
+    fn free_approval(&self, url: &str) {
+        let mut approvals = self.approvals.lock().unwrap();
+        if matches!(approvals.get(url), Some(Judging::Starting)) {
+            approvals.remove(url);
+        }
+    }
+
+    /// The tab of the Approver that judges the pull request at `url` now.
+    #[cfg(test)]
+    fn approver_of_url(&self, url: &str) -> Option<TabId> {
+        match self.approvals.lock().unwrap().get(url) {
+            Some(Judging::Running(live)) => Some(live.tab.clone()),
+            _ => None,
+        }
+    }
+
+    /// The URL of the pull request the Approver in `tab` judges.
+    fn approver_of(&self, tab: &str) -> Option<String> {
+        self.approvals.lock().unwrap().iter().find(|(_, judging)| matches!(judging, Judging::Running(live) if live.tab == tab)).map(|(url, _)| url.clone())
+    }
+
+    /// Takes the pull request the Approver in `tab` judges off the ones judged now, once.
+    fn take_approval_of(&self, tab: &str) -> Option<LiveApproval> {
+        let mut approvals = self.approvals.lock().unwrap();
+        let url = approvals.iter().find(|(_, judging)| matches!(judging, Judging::Running(live) if live.tab == tab)).map(|(url, _)| url.clone())?;
+        match approvals.remove(&url) {
+            Some(Judging::Running(live)) => Some(live),
+            _ => None,
+        }
+    }
+
+    /// The Approver in `tab` ended its turn: its reply, read and validated, or why there is none,
+    /// settles its pull request once, and its tab closes. A later turn end of the same tab finds
+    /// nothing left to settle.
+    fn approver_turn_ended(&self, tab: &str, event: &AgentEvent) {
+        let Some(live) = self.take_approval_of(tab) else { return };
+        let verdict = match event.status {
+            AgentStatus::Failed => Err(approver::Hold::NoVerdict(format!("the Approver's turn failed: {}", pinned_lines::field(event.message.as_deref().unwrap_or("the turn failed"))))),
+            _ => approver::verdict(&self.reply_of(tab, event).unwrap_or_default()),
+        };
+        self.settle_and_close_approver(live, verdict);
+    }
+
+    /// The Approver in `tab` ends with no verdict, for `why`: its session ended, its start failed or
+    /// it was closed. Its pull request waits for the user, and its tab closes.
+    fn approver_ended_without_verdict(&self, tab: &str, why: String) {
+        if let Some(live) = self.take_approval_of(tab) {
+            self.settle_and_close_approver(live, Err(approver::Hold::NoVerdict(why)));
+        }
+    }
+
+    fn settle_and_close_approver(&self, live: LiveApproval, verdict: Result<approver::Verdict, approver::Hold>) {
+        let Some(machine) = self.me.upgrade() else { return };
+        std::thread::spawn(move || {
+            let tab = live.tab.clone();
+            machine.settle_approval(live, verdict);
+            machine.close_tab(&tab);
+        });
+    }
+
+    /// Applies the owner's merge rule to `verdict` on the pull request as GitHub has it now: GitHub
+    /// auto-merge on (never past branch protection), and only for the commit the Approver judged,
+    /// when nothing holds it, else the pull request waits for the user. Auto-merge switched off or
+    /// a push since the Approver read it holds it, and the author's push that waited for this
+    /// Approver is judged then (`approve_finished_pr`); a pull request pinned cannot read again holds
+    /// it for now. Either way `report_approval` reports it. A pull request that is no longer open or
+    /// is a draft now, as when the user merged, closed or drafted it meanwhile, is left quietly
+    /// (`leave_quietly`).
+    fn settle_approval(&self, live: LiveApproval, verdict: Result<approver::Verdict, approver::Hold>) {
+        let settings = self.global_settings();
+        let taste = self.tastes().resolve(&captain_scope(&history::project_of(&live.cwd)));
+        let path = self.launch.path_env.as_deref();
+        let again = workspace::run(&live.cwd, path, "gh", &["pr", "view", "--json", approver::PR_FIELDS, "--", &live.pr.url])
+            .map_err(|e| match e {
+                workspace::Failure::Missing => "the GitHub CLI is not installed on this machine".to_owned(),
+                workspace::Failure::Said(said) => said,
+            })
+            .and_then(|out| serde_json::from_str::<Value>(&out).map_err(|e| e.to_string()))
+            .map(|view| approver::Pr::read(&view));
+        if again.as_ref().is_ok_and(|now| !now.open || now.draft) {
+            return self.leave_quietly(&live.pr.url);
+        }
+        let mut holds = vec![];
+        if !settings.auto_merge {
+            holds.push(approver::Hold::SwitchedOff);
+        }
+        let now = match again {
+            Ok(now) => {
+                if now.head != live.pr.head {
+                    holds.push(approver::Hold::HeadMoved);
+                }
+                now
+            }
+            Err(error) => {
+                holds.push(approver::Hold::ForNow(format!("pinned could not read the pull request again: {}", pinned_lines::flat(&error, 300))));
+                live.pr.clone()
+            }
+        };
+        holds.extend(approver::gate(&verdict, &now, settings.approval_threshold, Some(taste.escalate_over_lines)));
+        let mut approval = Approval::new(&live.pr, &verdict, &holds, unix_now());
+        if approval.outcome == Outcome::Merge {
+            let methods = [(workspace::PrAction::AutoSquash, "squash"), (workspace::PrAction::AutoMerge, "merge"), (workspace::PrAction::AutoRebase, "rebase")];
+            let mut refused = vec![];
+            let merged = methods.into_iter().any(|(method, name)| match workspace::merge_at(&live.cwd, &live.pr.url, method, &live.pr.head, path) {
+                Ok(()) => true,
+                Err(error) => {
+                    refused.push(format!("{name}: {}", pinned_lines::flat(&error, 200)));
+                    false
+                }
+            });
+            if !merged {
+                approval.outcome = Outcome::Human;
+                approval.holds.push(format!("GitHub did not take auto-merge: {}", refused.join("; ")));
+            }
+        }
+        let (author, moved) = (live.author.clone(), holds.iter().any(|hold| matches!(hold, approver::Hold::HeadMoved)));
+        self.report_approval(live, verdict.ok(), approval);
+        if moved {
+            self.approve_in_background(&author);
+        }
+    }
+
+    /// The Approver's result. Its last word goes on the pull request as one comment, is kept for
+    /// the PR list, and the Captain hears it. A hold for now waits for the pull request watch's
+    /// pass with `verdict`; its first one on a head is kept and heard, not commented, and the same
+    /// hold again is not reported twice.
+    fn report_approval(&self, live: LiveApproval, verdict: Option<approver::Verdict>, approval: Approval) {
+        let url = live.pr.url.clone();
+        let records = approver::records(self.orchestration_dir.as_deref());
+        let repeat = approval.retry && approver::latest(&records, &approval.url, &approval.head).is_some_and(|kept| kept.retry);
+        if !repeat {
+            let path = self.launch.path_env.as_deref();
+            if !approval.retry && workspace::run(&live.cwd, path, "gh", &["pr", "comment", "--body", &approval.comment(), "--", &url]).is_err() {
+                eprintln!("pinned: the Approver's report did not reach {url}");
+            }
+            if let Err(error) = approver::record(self.orchestration_dir.as_deref(), approval.clone()) {
+                eprintln!("pinned: the Approver's result on {url} was not kept: {error}");
+            }
+            let (role, project) = &live.seat;
+            let captain = match role {
+                Role::Orchestrator if self.tab(&live.author, |_| ()).is_ok() => Some(live.author.clone()),
+                _ => self.live_tab(&role_env(Role::Orchestrator, project)).or_else(|| self.find_tab(&role_env(Role::Orchestrator, project))),
+            };
+            if let Some(captain) = captain {
+                let id = format!("approver-{}-{}{}", approval.pr, approval.head, if approval.retry { "-for-now" } else { "" });
+                self.notice(&captain, None, approval.notice(), &id);
+            }
+        }
+        {
+            let mut approvals = self.approvals.lock().unwrap();
+            if approval.retry {
+                let since = match approvals.get(&url) {
+                    Some(Judging::Waiting { since, .. }) => *since,
+                    _ => unix_now(),
+                };
+                approvals.insert(url, Judging::Waiting { live: LiveApproval { tab: String::new(), ..live }, verdict, since });
+            } else {
+                approvals.remove(&url);
+            }
+        }
+        if approval.retry {
+            self.start_watching();
+        }
+        self.emit_tabs();
+    }
+
+    /// The pull request watch's pass over the Approver steps held for now: each looks at its head
+    /// again, through the gate with the verdict it has, or through a new Approver when it has none.
+    /// A wait goes once auto-merge is off or after `APPROVAL_WAIT`, its last result kept.
+    fn recheck_approvals(&self) {
+        let settings = self.global_settings();
+        let mut waits = vec![];
+        {
+            let mut approvals = self.approvals.lock().unwrap();
+            let urls: Vec<String> = approvals.iter().filter(|(_, judging)| matches!(judging, Judging::Waiting { .. })).map(|(url, _)| url.clone()).collect();
+            for url in urls {
+                let Some(Judging::Waiting { live, verdict, since }) = approvals.remove(&url) else { continue };
+                if settings.auto_merge && unix_now() < since + APPROVAL_WAIT.as_secs() {
+                    approvals.insert(url, Judging::Starting);
+                    waits.push((live, verdict, since));
+                }
+            }
+        }
+        for (live, verdict, since) in waits {
+            let url = live.pr.url.clone();
+            match verdict {
+                Some(verdict) => self.settle_approval(live, Ok(verdict)),
+                None => self.start_approver(live, &settings),
+            }
+            // A start that is a wait again keeps when the wait began.
+            if let Some(Judging::Waiting { since: again, .. }) = self.approvals.lock().unwrap().get_mut(&url) {
+                *again = since;
+            }
+        }
+    }
+
+    /// At boot: a pull request whose last Approver result is a hold for now (`Approval::retry`)
+    /// waited in memory, gone with the last run. With auto-merge on, each one in a repository that
+    /// is a project here waits again, with the verdict its hold kept, and is looked at once now by
+    /// `recheck_approvals`; a hold for now again leaves it to the pull request watch's pass.
+    fn recheck_held_approvals(&self) {
+        if !self.global_settings().auto_merge {
+            return;
+        }
+        let projects: Vec<(PathBuf, String)> = self.projects.lock().unwrap().iter().filter_map(|p| Some((p.path.clone(), repo_key(&git_remote(&p.path)?)?))).collect();
+        let mut seen = HashSet::new();
+        let mut held = false;
+        for approval in approver::records(self.orchestration_dir.as_deref()).into_iter().rev() {
+            if !seen.insert(approval.url.clone()) || !approval.retry {
+                continue;
+            }
+            let Some((project, _)) = projects.iter().find(|(_, key)| approval.url.to_lowercase().starts_with(&format!("https://{key}/pull/"))) else { continue };
+            let author = self.find_tab(&role_env(Role::Orchestrator, project)).unwrap_or_default();
+            let pr = approver::Pr { number: approval.pr, url: approval.url.clone(), head: approval.head.clone(), ..approver::Pr::default() };
+            let model = self.tab(&author, |t| t.model.clone()).ok().flatten();
+            let live = LiveApproval { tab: String::new(), author, seat: (Role::Orchestrator, project.clone()), cwd: project.clone(), model, pr };
+            self.approvals.lock().unwrap().entry(approval.url.clone()).or_insert(Judging::Waiting { live, verdict: approval.verdict(), since: approval.at });
+            held = true;
+        }
+        let Some(machine) = self.me.upgrade().filter(|_| held) else { return };
+        std::thread::spawn(move || machine.recheck_approvals());
     }
 
     /// Queues `global::approval_notice` for each running Captain and the running global
@@ -3884,6 +4383,64 @@ impl Machine {
         for (tab, text) in seats {
             self.notice(&tab, None, text, &id);
         }
+    }
+
+    /// Queues, for each running Captain and global orchestrator, the way of working a session of
+    /// its seat now gets at launch, when it differs from the one it was last given. Typed once it
+    /// is idle, with its other news. A sleeping or stopped one is not woken: it reads the new one
+    /// in its launch prompt. A Captain whose Manage only changed hears that it waits for its next
+    /// start, since its tools were fixed at this one.
+    fn tell_taste_change(&self, tastes: &Tastes) {
+        let seats: Vec<_> =
+            self.tabs.lock().unwrap().iter().filter(|(_, t)| t.session.is_some() && t.taste_said.is_some()).map(|(tab, t)| (tab.clone(), t.env.clone(), t.cwd.clone(), t.manage_only_said.is_some())).collect();
+        let at = unix_millis();
+        let id = format!("taste-{at}");
+        for (tab, env, cwd, captain) in seats {
+            if captain {
+                let manage_only = tastes.resolve(&captain_scope(&cwd)).manage_only;
+                let changed = self.tab(&tab, |t| t.manage_only_said.replace(manage_only).is_some_and(|said| said != manage_only));
+                if changed == Ok(true) {
+                    self.notice(&tab, None, MANAGE_ONLY_CHANGED.to_owned(), &format!("manage-only-{at}"));
+                }
+            }
+            let Some(now) = seat_taste(tastes, &env, &cwd) else { continue };
+            let changed = self.tab(&tab, |t| match t.taste_said.as_mut() {
+                Some(said) if *said != now => {
+                    said.clone_from(&now);
+                    true
+                }
+                _ => false,
+            });
+            if changed == Ok(true) {
+                self.notice(&tab, None, format!("[pinned] The way of working changed. This replaces the one in your system prompt:\n\n{now}"), &id);
+            }
+        }
+    }
+
+    /// Every `TASTE_FOLLOW` while a Captain or the global orchestrator runs here, reads the
+    /// account's tastes on a thread of its own and tells those sessions what changed. A read whose
+    /// hub has not answered yet holds back the next, so a silent hub gets one call at a time.
+    fn follow_tastes(&self, now: Instant) {
+        if !self.tabs.lock().unwrap().values().any(|t| t.session.is_some() && t.taste_said.is_some()) {
+            return;
+        }
+        {
+            let mut followed = self.tastes_followed.lock().unwrap();
+            if followed.is_some_and(|at| now.duration_since(at) < TASTE_FOLLOW) || self.tastes_following.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            *followed = Some(now);
+        }
+        let (me, following) = (self.me.clone(), Following(self.tastes_following.clone()));
+        std::thread::spawn(move || {
+            if let Some(machine) = me.upgrade() {
+                let (tastes, read_at) = machine.tastes_holding(following);
+                let changes = machine.tastes_changes.lock().unwrap();
+                if *changes == read_at {
+                    machine.tell_taste_change(&tastes);
+                }
+            }
+        });
     }
 
     pub fn auto_archive_settings(&self) -> crate::auto_archive::Settings {
@@ -3990,14 +4547,21 @@ impl Machine {
         let settings = self.global_settings();
         let mut sent = self.sent.lock().unwrap();
         if let Some(earlier) = sent.find(request_id) {
-            return if earlier.project == canonical(path) { Ok(earlier.handoff.clone()) } else { Err(format!("request_id {request_id} was already used for another message")) };
+            if earlier.project != canonical(path) {
+                return Err(format!("request_id {request_id} was already used for another message"));
+            }
+            let handoff = earlier.handoff.clone();
+            if matches!(handoff, Handoff::Cancelled { .. }) {
+                self.finish_unqueue(&mut sent, path, request_id);
+            }
+            return Ok(handoff);
         }
         let tab = self.open_orchestrator(path)?;
         let project = canonical(path);
-        let sender = if sender.trim().is_empty() { settings.name } else { global::Settings { name: sender.to_owned(), ..global::Settings::default() }.cleaned().name };
+        let sender = signed_as(sender, settings.name);
         let handoff = self.hand_to(&tab, &format!("[{sender}] {}", pinned_lines::guard(text)), request_id, busy.unwrap_or(settings.busy), &sent)?;
         let progress = match handoff {
-            Handoff::Busy { .. } => return Ok(handoff),
+            Handoff::Busy { .. } | Handoff::Cancelled { .. } => return Ok(handoff),
             Handoff::Queued { .. } => Progress::Queued,
             Handoff::Delivered { .. } | Handoff::Started { .. } => Progress::InFlight,
         };
@@ -4007,6 +4571,73 @@ impl Machine {
             self.emit_tabs();
         }
         Ok(handoff)
+    }
+
+    /// What waits to be typed into the Capitão of the project at `path`, in the order it will be
+    /// typed, as `Call::CaptainQueue` answers it.
+    pub fn captain_queue(&self, path: &str) -> Value {
+        let project = canonical(path);
+        let waiting = self.find_tab(&role_env(Role::Orchestrator, &project)).map(|tab| self.delegates.waiting_for(&tab)).unwrap_or_default();
+        let sent = self.sent.lock().unwrap();
+        let queue: Vec<Value> = waiting
+            .iter()
+            .enumerate()
+            .map(|(index, (request, text))| {
+                let first_line = text.lines().next().unwrap_or_default();
+                match request.as_deref().and_then(|request| sent.find(request)) {
+                    Some(s) => json!({ "position": index + 1, "request_id": s.request_id, "sender": s.sender, "at": s.at, "first_line": first_line }),
+                    None => json!({ "position": index + 1, "sender": "pinned", "first_line": first_line }),
+                }
+            })
+            .collect();
+        json!({ "project": project, "queue": queue })
+    }
+
+    /// Takes the message `request_id` that `sender` handed to the Capitão of the project at `path`
+    /// back from its queue before it is typed. It stays in the ledger as cancelled, so a repeat, or
+    /// the same `request_id` sent again, answers cancelado and types nothing.
+    ///
+    /// It writes the cancel first, then the Capitão's queue, then the ledger. A crash between them
+    /// leaves the message cancelled, and a repeat finishes the rest.
+    pub fn unqueue_from_captain(&self, path: &str, request_id: &str, sender: &str) -> Result<Handoff, String> {
+        let request_id = request_id.trim();
+        let sender = signed_as(sender, self.global_settings().name);
+        let mut sent = self.sent.lock().unwrap();
+        let Some(earlier) = sent.find(request_id).filter(|s| s.project == canonical(path) && s.sender == sender) else {
+            return Err(format!("{request_id} is no message of yours waiting for the Capitão of {path}: only your own messages leave the queue"));
+        };
+        let delivered = || format!("{request_id} was already delivered; send a correction");
+        let handoff = match (earlier.handoff.clone(), earlier.progress) {
+            (cancelled @ Handoff::Cancelled { .. }, _) => cancelled,
+            (_, Progress::Queued) => {
+                let cancelled = sent.cancel(request_id).ok_or_else(|| format!("{request_id} could not be saved as cancelled"))?;
+                if !self.unqueue_request(path, request_id) {
+                    sent.uncancel(request_id);
+                    return Err(delivered());
+                }
+                cancelled
+            }
+            _ => return Err(delivered()),
+        };
+        self.finish_unqueue(&mut sent, path, request_id);
+        drop(sent);
+        self.emit_tabs();
+        Ok(handoff)
+    }
+
+    /// Takes the cancelled message `request_id` out of the queue of the Capitão of `path` and then
+    /// out of the ledger. Each step does nothing once done, so a repeat finishes an unqueue a crash
+    /// cut short.
+    fn finish_unqueue(&self, sent: &mut global::Ledger, path: &str, request_id: &str) {
+        self.unqueue_request(path, request_id);
+        sent.forget_cancelled(request_id);
+    }
+
+    /// Takes `request_id` out of the queue of the Capitão of `path`, found by its role as
+    /// `captain_queue` finds it: a restart gives the Capitão a new tab id and moves its queue there.
+    /// Whether the queue held it.
+    fn unqueue_request(&self, path: &str, request_id: &str) -> bool {
+        self.find_tab(&role_env(Role::Orchestrator, &canonical(path))).is_some_and(|tab| self.delegates.unqueue_request(&tab, request_id))
     }
 
     /// Hands a Capitão's report to this machine's global orchestrator as `CaptainReport::line`,
@@ -4340,6 +4971,30 @@ impl Machine {
             Some(path) => self.enqueue_to_captain(&path.display().to_string(), message, request_id, &sender, None),
             None => self.route_remote(project, machine, message, request_id, &sender),
         }
+    }
+
+    /// The `captain_queue` tool: what waits in the queue of `project`'s Capitão, here or, through
+    /// the hub, on another machine.
+    fn captain_queue_of(&self, project: &str, machine: Option<&str>) -> Result<Value, String> {
+        match self.local_project(project, machine) {
+            Some(path) => Ok(self.captain_queue(&path.display().to_string())),
+            None => {
+                let (machine, path) = self.remote_checkout(project, machine)?;
+                self.call_hub(HubCall::Relay { request_id: String::new(), to: global::RelayTo::CaptainQueue { machine, path } }).map_err(needs_update)
+            }
+        }
+    }
+
+    /// The `unqueue` tool: takes the message `request_id` this orchestrator sent back from the
+    /// queue of `project`'s Capitão, here or, through the hub, on another machine.
+    fn unqueue(&self, project: &str, machine: Option<&str>, request_id: &str) -> Result<Handoff, String> {
+        let sender = self.global_settings().name;
+        let Some(path) = self.local_project(project, machine) else {
+            let (machine, path) = self.remote_checkout(project, machine)?;
+            let answer = self.call_hub(HubCall::Relay { request_id: request_id.to_owned(), to: global::RelayTo::Unqueue { machine, path, sender } }).map_err(needs_update)?;
+            return serde_json::from_value(answer).map_err(|e| format!("the hub answered the unqueue with something unreadable: {e}"));
+        };
+        self.unqueue_from_captain(&path.display().to_string(), request_id, &sender)
     }
 
     /// `send_to_captain` with `box`: the hub opens the Capitão of `project`'s repository in an
@@ -4782,6 +5437,14 @@ impl Machine {
             ProjectTool::SendToCaptain { project, message, request_id, machine, boxed: None } => {
                 only_global()?;
                 text_json(self.send_to_captain(&project, machine.as_deref(), &message, &request_id)?)
+            }
+            ProjectTool::CaptainQueue { project, machine } => {
+                only_global()?;
+                text_json(self.captain_queue_of(&project, machine.as_deref())?)
+            }
+            ProjectTool::Unqueue { project, request_id, machine } => {
+                only_global()?;
+                text_json(self.unqueue(&project, machine.as_deref(), &request_id)?)
             }
             ProjectTool::ReadCaptain { project, machine } => {
                 only_global()?;
@@ -5706,6 +6369,16 @@ impl Machine {
         *self.hub_http.lock().unwrap() = http;
     }
 
+    /// Unlinks the machine from the hub once its link stopped, as on signing out.
+    pub(crate) fn forget_hub(&self) {
+        *self.hub.lock().unwrap() = None;
+        self.set_hub_http(None);
+    }
+
+    pub fn set_local_workflows(&self, connectors: Arc<crate::connectors::Connectors>) {
+        *self.local_workflows.lock().unwrap() = Some(connectors);
+    }
+
     pub fn set_local_bunny(&self, bunny: Option<Arc<dyn LocalBunny>>) {
         *self.local_bunny.lock().unwrap() = bunny;
     }
@@ -5884,6 +6557,7 @@ impl Machine {
                 self.wake_tab(&tab);
             }
         }
+        self.recheck_approvals();
     }
 
     /// Types the tab's pull request wake, if it has one. A wake that was not typed is put back.
@@ -5996,6 +6670,7 @@ impl Machine {
                 let id = self.add_tab(s.cwd, account, launch, s.env, s.bypass, Some(s.session));
                 let _ = self.tab(&id, |t| {
                     (t.interrupted, t.resume_at, t.held_at_limit, t.model, t.permission_mode, t.asleep, t.cut_by_sleep) = (s.interrupted, resume_at, s.held, s.model, mode, !s.interrupted, s.cut_by_sleep);
+                    t.tally.resumed();
                     if read_only {
                         t.make_read_only();
                     }
@@ -6034,6 +6709,7 @@ impl Machine {
             self.arm_delegate_pass();
         }
         self.reopen_rooms();
+        self.recheck_held_approvals();
         ids
     }
 
@@ -6105,26 +6781,38 @@ impl Machine {
     /// when the hub can't answer, or else this machine's own. Waits at most `TASTE_WAIT` for the
     /// hub; an answer that comes later still lands in `taste.json` for the next start.
     fn tastes(&self) -> Tastes {
+        self.tastes_holding(()).0
+    }
+
+    /// `tastes`, keeping `held` until the hub answers, which may be after the wait gave up on it,
+    /// and the count of `tastes_changes` the read began at. An answer that comes after a change
+    /// of this machine's is not kept: the hub may have read its rule from before the change.
+    fn tastes_holding(&self, held: impl Send + 'static) -> (Tastes, u64) {
         let dir = self.orchestration_dir.clone();
+        let read_at = *self.tastes_changes.lock().unwrap();
         let hub = self.hub.lock().unwrap().clone();
         if let Some(hub) = hub {
-            let (shared, kept) = (self.tastes_shared.clone(), dir.clone());
+            let (shared, kept, changes) = (self.tastes_shared.clone(), dir.clone(), self.tastes_changes.clone());
             let (answer, answered) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
+                let _held = held;
                 share_tastes(&*hub, &shared, kept.as_deref());
                 let read = hub(HubCall::GetTastes).and_then(|value| serde_json::from_value::<Tastes>(value).map_err(|e| e.to_string()));
                 if let Ok(tastes) = &read {
-                    if let Err(e) = taste::save(tastes, kept.as_deref()) {
-                        eprintln!("pinned: could not keep the account's taste: {e}");
+                    let changes = changes.lock().unwrap();
+                    if *changes == read_at {
+                        if let Err(e) = taste::save(tastes, kept.as_deref()) {
+                            eprintln!("pinned: could not keep the account's taste: {e}");
+                        }
                     }
                 }
                 let _ = answer.send(read);
             });
             if let Ok(Ok(tastes)) = answered.recv_timeout(TASTE_WAIT) {
-                return tastes;
+                return (tastes, read_at);
             }
         }
-        taste::load(dir.as_deref()).unwrap_or_default()
+        (taste::load(dir.as_deref()).unwrap_or_default(), read_at)
     }
 
     /// The link to the hub is up, maybe for another account than before: offers this machine's
@@ -7655,6 +8343,7 @@ impl Machine {
                 t.message = info.error.clone();
                 t.updated = Some(unix_now());
                 t.launch = launch;
+                t.child_session.clone_from(&info.conversation);
                 t.made = made;
                 if read_only {
                     t.make_read_only();
@@ -7793,6 +8482,7 @@ impl Machine {
                 machine.follow_headless_threads();
                 machine.end_quiet_waits(Instant::now());
                 machine.end_finished_holds(Instant::now());
+                machine.follow_tastes(Instant::now());
                 let tabs: Vec<String> = machine.tabs.lock().unwrap().keys().cloned().collect();
                 for tab in tabs {
                     // The screen is read before the tabs lock is taken, and only when a reload is owed.
@@ -8047,6 +8737,11 @@ impl Machine {
                 }
                 Some((Role::Orchestrator, project)) if matches!(event.status, AgentStatus::Done | AgentStatus::Failed) => self.captain_turn_ended(tab, &project, &event),
                 Some((Role::Reviewer, _)) if matches!(event.status, AgentStatus::Done | AgentStatus::Failed) => self.reviewer_turn_ended(tab, &event),
+                None if self.approver_of(tab).is_some() => {
+                    if matches!(event.status, AgentStatus::Done | AgentStatus::Failed) {
+                        self.approver_turn_ended(tab, &event);
+                    }
+                }
                 None if held => {}
                 // A workflow's Run now is a task with no worker role: its turn ends it like a worker's.
                 None => {
@@ -8092,12 +8787,15 @@ impl Machine {
             mode_live: false,
             started_mode: None,
             effort: None,
+            taste_said: None,
+            manage_only_said: None,
             shells_left: false,
             env,
             bypass,
             claude_session,
             left_session: None,
             ended_session: None,
+            child_session: None,
             ended: false,
             cleared: false,
             tally: Tally::default(),
@@ -8164,6 +8862,7 @@ impl Machine {
             self.sign_in_changed(&account);
         }
         let reason = stop_reason(task.and_then(|task| self.delegates.get(&task)).as_ref(), code);
+        self.approver_ended_without_verdict(tab, format!("the Approver's session ended before its verdict ({})", code.map_or("killed".to_owned(), |code| format!("exit {code}"))));
         self.end_session(tab, code);
         let _ = self.tab(tab, |t| {
             (t.session, t.background_wait, t.mcp, t.own_settings) = (None, None, None, None);
@@ -8279,19 +8978,23 @@ impl Machine {
     }
 
     /// Reads what the tab's transcript gained, off the caller's thread, then sends the tabs again.
-    /// After a turn ends it reads again until that turn's duration shows up, or gives up.
+    /// After a turn ends it reads again until that turn's duration shows up, read by this read or
+    /// an earlier one, or gives up.
     fn refresh_stats(&self, tab: &str, turn_ended: bool) {
         let (Some(machine), tab) = (self.me.upgrade(), tab.to_owned()) else { return };
         std::thread::spawn(move || {
             let before = machine.tab(&tab, |t| t.tally.turns).ok();
             for _ in 0..TURN_LOG_WAIT.0 {
                 let after = machine.read_stats(&tab);
-                if !turn_ended || after.is_none() || after != before {
+                if !turn_ended || after.is_none() || after != before || machine.tab(&tab, |t| t.tally.turn_over()).unwrap_or(true) {
                     break;
                 }
                 std::thread::sleep(TURN_LOG_WAIT.1);
             }
             machine.emit_tabs();
+            if turn_ended {
+                machine.approve_finished_pr(&tab);
+            }
         });
     }
 
@@ -8892,6 +9595,16 @@ fn with_remote(mut body: Value, remote: &crate::delegate::RemoteTarget) -> Value
     body
 }
 
+/// The name a message from `sender` is signed with: blank takes `default`, this machine's
+/// orchestrator name.
+fn signed_as(sender: &str, default: String) -> String {
+    if sender.trim().is_empty() {
+        default
+    } else {
+        global::Settings { name: sender.to_owned(), ..global::Settings::default() }.cleaned().name
+    }
+}
+
 fn needs_update(e: String) -> String {
     if crate::link::is_unknown_command(&e) {
         "o hub ou a máquina precisa atualizar o pinned".to_owned()
@@ -9216,18 +9929,16 @@ fn names_account(model: &taste::ModelRef, account: &Account) -> bool {
     go || wanted == account.id.to_ascii_lowercase() || wanted == account.name.to_ascii_lowercase() || (wanted == driver && account.auth != Auth::OpenCodeGo)
 }
 
-/// The taste a Capitão in `folder` follows: its project's, or every Capitão's when the folder has
-/// no origin to name the project by.
 /// The variable that turns Claude Code's own auto-memory off: its `MEMORY.md` index and the
 /// section of its system prompt that carries it. pinned never sets it to anything but 1.
 const AUTO_MEMORY_OFF: (&str, &str) = ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
 
 /// Whether a Claude Code session with `env` in `cwd` keeps Claude Code's auto-memory, by the
-/// switch of its role: the global Orchestrator's own scope, a Captain's project, or the project
-/// of a worker or reviewer. A session with no role keeps it.
+/// switch of its role: the base rule for the global Orchestrator, a Captain's project, or the
+/// project of a worker or reviewer. A session with no role keeps it.
 fn claude_memory_on(tastes: &Tastes, env: &[(String, String)], cwd: &Path) -> bool {
     if global::is_global(env) {
-        return tastes.orchestrator.claude_memory;
+        return tastes.resolve(&TasteScope::Orchestrator).claude_memory;
     }
     match role_of(env) {
         Some((Role::Orchestrator, _)) => tastes.resolve(&captain_scope(cwd)).claude_memory,
@@ -9236,6 +9947,35 @@ fn claude_memory_on(tastes: &Tastes, env: &[(String, String)], cwd: &Path) -> bo
     }
 }
 
+/// What a running Captain hears when its Manage only changes: its tools were fixed at its start.
+const MANAGE_ONLY_CHANGED: &str = "[pinned] Manage only changed; it applies the next time this Captain starts.";
+
+/// Ends the delegate pass's read of the tastes when dropped, by its hub's answer or a panic.
+struct Following(Arc<AtomicBool>);
+
+impl Drop for Following {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The way of working a Captain's or the global orchestrator's session gets in its launch prompt,
+/// from `env` and `cwd`. None for any other session.
+fn seat_taste(tastes: &Tastes, env: &[(String, String)], cwd: &Path) -> Option<String> {
+    let mut text = if global::is_global(env) {
+        vec![tastes.resolve(&TasteScope::Orchestrator).brief()]
+    } else if role_of(env).is_some_and(|(role, _)| role == Role::Orchestrator) {
+        let scoped = tastes.resolve(&captain_scope(cwd));
+        vec![scoped.brief(), scoped.limits().hint()]
+    } else {
+        return None;
+    };
+    text.extend(tastes.boxes_brief());
+    Some(text.join("\n\n"))
+}
+
+/// The taste a Capitão in `folder` follows: its project's, or the base rule when the folder has
+/// no origin to name the project by.
 fn captain_scope(folder: &Path) -> TasteScope {
     git_remote(folder).and_then(|remote| repo_key(&remote)).map_or(TasteScope::Captains, |repo| TasteScope::Project { repo })
 }
@@ -10928,7 +11668,7 @@ pub(crate) mod tests {
             *heard.lock().unwrap(),
             [json!({ "kind": "tabs", "tabs": [{
                 "id": tab, "cwd": "/repo", "account": "claude", "program": "agent", "bypass": false, "running": false, "alive": false, "status": null,
-                "title": null, "message": null, "resume_at": null, "connector": null, "opened": 1,
+                "title": null, "message": null, "resume_at": null, "connector": null, "opened": 1, "conversation": null,
             }] })]
         );
     }
@@ -11003,7 +11743,7 @@ pub(crate) mod tests {
             m.call(Call::Tabs),
             Ok(json!([{
                 "id": id, "cwd": "/repo", "account": "claude", "program": "agent", "bypass": true, "running": false, "alive": false, "status": null,
-                "title": null, "message": null, "resume_at": null, "connector": null, "opened": 1,
+                "title": null, "message": null, "resume_at": null, "connector": null, "opened": 1, "conversation": null,
             }]))
         );
         assert_eq!(
@@ -11789,6 +12529,54 @@ pub(crate) mod tests {
             assert_eq!(resumes(&args), in_worktree, "{name}: {args:?}");
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_tab_whose_session_ended_still_shows_the_conversation_it_goes_on_with() {
+        let (m, dir, _, tab) = killed_mid_turn("ended-shows-conversation", true);
+        let view = m.view(&tab).unwrap();
+        assert_eq!((view.session.clone(), view.conversation.clone(), view.alive, view.starting), (None, Some(Some("s1".into())), false, false));
+        assert_eq!(serde_json::to_value(&view).unwrap()["conversation"], "s1");
+
+        let (unsaid, unsaid_dir, _, unsaid_tab) = killed_mid_turn("ended-without-conversation", false);
+        let view = unsaid.view(&unsaid_tab).unwrap();
+        assert_eq!((view.session.clone(), view.conversation.clone()), (None, Some(None)), "a session that kept no transcript leaves none");
+        assert_eq!(serde_json::to_value(&view).unwrap()["conversation"], Value::Null, "a node says so, unlike an older one that leaves it out");
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(unsaid_dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_start_shows_the_tab_starting_before_claude_runs() {
+        let dir = temp("start-shows-starting");
+        let app = dir.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let claude = typed_claude(&dir);
+        let heard = Arc::new(Mutex::new(Vec::<(bool, bool)>::new()));
+        let hears = heard.clone();
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), sock: dir.join("pinned.sock"), ..launch() }, Some(dir.join("config")), None, move |event| {
+            if let Event::Tabs { tabs } = event {
+                hears.lock().unwrap().extend(tabs.iter().map(|t| (t.starting, t.alive)));
+            }
+        });
+        let tab = m.add_tab(app, Account::builtin(Provider::Claude), vec![], vec![], false, None);
+        assert!(!m.view(&tab).unwrap().starting);
+        // A start reads the global orchestrator's settings before its process runs.
+        let held = m.global.lock().unwrap();
+        let (machine, id) = (m.clone(), tab.clone());
+        let starting = std::thread::spawn(move || machine.start_claude(&id, 80, 24));
+        wait_for("the start to be heard", || heard.lock().unwrap().contains(&(true, false)));
+        let view = m.view(&tab).unwrap();
+        assert_eq!((view.starting, view.alive, view.conversation), (true, false, Some(None)));
+        drop(held);
+        starting.join().unwrap().unwrap();
+        let view = m.view(&tab).unwrap();
+        assert_eq!((view.starting, view.alive), (false, true));
+        assert_eq!(heard.lock().unwrap().last(), Some(&(false, true)), "the hub hears the start end");
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -13745,9 +14533,11 @@ pub(crate) mod tests {
             m.call(Call::SetProjectAccount { path: "/nonexistent/app".into(), account: None }),
             Err("/nonexistent/app is not a project on this machine".into())
         );
-        assert_eq!(m.call(Call::RemoveAccount { account: "claude".into() }), Err("claude is built in and can't be removed".into()));
-        assert_eq!(m.call(Call::RemoveAccount { account: "work".into() }), Ok(Value::Null));
-        assert_eq!(m.call(Call::ListProjects), Ok(json!([{ "path": path, "name": "app", "account": "claude" }])), "a project whose account is gone runs under the default one");
+        assert_eq!(m.call(Call::RemoveAccount { account: "claude".into(), workflows: None, token_only: false }), Err("claude is this machine's default account and can't be removed.".into()));
+        assert_eq!(m.call(Call::RemoveAccount { account: "work".into(), workflows: None, token_only: false }), Err("work is used by: project app. Move or stop those first. Pick another account for a project under Settings › Projects.".into()));
+        m.call(Call::SetProjectAccount { path: path.clone(), account: None }).unwrap();
+        assert_eq!(m.call(Call::RemoveAccount { account: "work".into(), workflows: None, token_only: false }), Ok(Value::Null));
+        assert_eq!(m.call(Call::ListProjects), Ok(json!([{ "path": path, "name": "app", "account": "claude" }])));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -13865,6 +14655,7 @@ pub(crate) mod tests {
         wait_for("the login", || text(&seen).contains('\n'));
         assert_eq!(text(&seen), format!("codex|login||{config}/accounts/side|side\r\n"));
         assert_eq!(m.call(Call::SignIn { account: "home".into() }), Err("no account home on this machine".into()));
+        assert_eq!(m.call(Call::SetAccountKey { account: "home".into(), key: "k".into() }), Err("no account home on this machine".into()));
         assert_eq!(m.tabs().len(), 2);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -13978,12 +14769,160 @@ pub(crate) mod tests {
         let kept: Value = serde_json::from_slice(&std::fs::read(root.join("config/sessions.json")).unwrap()).unwrap();
         assert_eq!(kept[0]["account"], json!("spare"), "a restart resumes it under the new account");
         assert_eq!(
-            m.call(Call::RemoveAccount { account: "spare".into() }),
-            Err("close the tabs that run under spare before removing it".into()),
+            m.call(Call::RemoveAccount { account: "spare".into(), workflows: None, token_only: false }),
+            Err(format!("spare is used by: tab {tab}. Move or stop those first.")),
             "its saved session would not resume after a restart"
         );
         m.close_tab(&tab);
-        assert_eq!(m.call(Call::RemoveAccount { account: "spare".into() }), Ok(Value::Null));
+        assert_eq!(m.call(Call::RemoveAccount { account: "spare".into(), workflows: None, token_only: false }), Ok(Value::Null));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn account_ids(listed: &Value, key: &str) -> Vec<String> {
+        listed.as_array().unwrap().iter().map(|a| a[key].as_str().unwrap().to_owned()).collect()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_removed_built_in_account_leaves_the_listing_the_capabilities_and_the_hub_report_across_a_restart() {
+        let root = temp("remove-cursor");
+        let m = accounts_machine(&root);
+        assert_eq!(m.call(Call::RemoveAccount { account: "claude".into(), workflows: None, token_only: false }), Err("claude is this machine's default account and can't be removed.".into()));
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None, token_only: false }), Ok(Value::Null));
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None, token_only: false }), Ok(Value::Null), "removing it again changes nothing");
+        drop(m);
+
+        let m = accounts_machine(&root);
+        assert!(m.launch.bin(Provider::Cursor).is_file(), "the Cursor CLI is still installed");
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "antigravity"]);
+        assert_eq!(m.call(Call::AccountIds), Ok(serde_json::json!(["claude", "codex", "antigravity"])));
+        let capabilities: Value = serde_json::from_str(&m.capabilities(None, None, "").unwrap()).unwrap();
+        assert_eq!(account_ids(&capabilities["providers"], "providerInstanceId"), ["claude", "codex", "antigravity"]);
+        assert!(!capabilities.to_string().contains("\"cursor\""), "{capabilities}");
+        m.warm_statuses();
+        let report = serde_json::to_value(m.report_state()).unwrap();
+        assert_eq!(account_ids(&report["accounts"], "id"), ["claude", "codex", "antigravity"]);
+        assert_eq!(account_ids(&report["accounts"], "driver_kind"), ["claude", "codex", "antigravity"]);
+
+        assert_eq!(m.call(Call::AddAccount { provider: Provider::Cursor, name: "Cursor".into(), auth: None, key: None }).unwrap()["id"], "cursor");
+        assert_eq!(
+            m.call(Call::AddAccount { provider: Provider::Cursor, name: "Cursor".into(), auth: None, key: None }),
+            Err("an account cursor already exists".into()),
+            "once back, it is not added twice"
+        );
+        assert_eq!(
+            m.call(Call::AddAccount { provider: Provider::Codex, name: "Codex".into(), auth: None, key: None }),
+            Err("an account codex already exists".into()),
+            "a built-in account the user did not remove is not added again"
+        );
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "cursor", "antigravity"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_account_is_not_removed_while_a_task_a_project_a_workflow_or_a_worker_profile_uses_it() {
+        let root = temp("remove-in-use");
+        let app = root.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let m = accounts_machine(&root);
+        let owner = m.add_tab("/repo".into(), Account::builtin(Provider::Claude), vec![], vec![], false, None);
+        let task = m.delegates.begin(crate::delegate::NewTask {
+            parent: crate::delegate::Parent::Tab(owner.clone()),
+            tool: None,
+            title: "Fix login".into(),
+            account: "cursor".into(),
+            provider: Provider::Cursor,
+            model: None,
+            cwd: "/repo".into(),
+            mode: crate::delegate::Mode::Async,
+            access: crate::delegate::Access::Auto,
+            isolated: false,
+            caller_key: format!("tab:{owner}"),
+            client_request_id: None,
+            role: None,
+        });
+        // The project's Captain is not running: no tab is open for it.
+        m.open_project(app.clone());
+        m.call(Call::SetProjectAccount { path: app.display().to_string(), account: Some("cursor".into()) }).unwrap();
+        std::fs::write(root.join("config/taste.json"), json!({ "worker_profiles": { "account": [{ "name": "scout", "model": { "provider": "Cursor", "model": "auto" } }] } }).to_string()).unwrap();
+        let workflows = Mutex::new(vec!["Watch A".to_owned(), "Fixer".to_owned()]);
+        let remove = || m.call(Call::RemoveAccount { account: "cursor".into(), workflows: Some(workflows.lock().unwrap().clone()), token_only: false });
+
+        assert_eq!(remove(), Err("cursor is used by: task Fix login, project app, workflow Watch A, workflow Fixer, worker profile scout. Move or stop those first. Pick another account for a project under Settings › Projects.".into()));
+        m.call(Call::CancelTask { tab: owner.clone(), task: task.id.clone() }).unwrap();
+        assert_eq!(remove(), Err("cursor is used by: project app, workflow Watch A, workflow Fixer, worker profile scout. Move or stop those first. Pick another account for a project under Settings › Projects.".into()));
+        m.call(Call::SetProjectAccount { path: app.display().to_string(), account: None }).unwrap();
+        assert_eq!(remove(), Err("cursor is used by: workflow Watch A, workflow Fixer, worker profile scout. Move or stop those first.".into()));
+        workflows.lock().unwrap().clear();
+        assert_eq!(remove(), Err("cursor is used by: worker profile scout. Move or stop those first.".into()));
+        std::fs::remove_file(root.join("config/taste.json")).unwrap();
+        assert_eq!(remove(), Ok(Value::Null));
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "antigravity"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_linked_machine_removes_an_account_only_with_the_workflows_the_hub_found_on_it() {
+        let root = temp("remove-linked");
+        let m = accounts_machine(&root);
+        m.set_hub(Arc::new(|_| Err(crate::link::OFFLINE.into())));
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None, token_only: false }), Err(REMOVE_THROUGH_THE_HUB.into()));
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: Some(vec!["Fixer".into()]), token_only: false }), Err("cursor is used by: workflow Fixer. Move or stop those first.".into()));
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "cursor", "antigravity"], "a refused removal keeps it");
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: Some(vec![]), token_only: false }), Ok(Value::Null));
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "antigravity"]);
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None, token_only: false }), Ok(Value::Null), "a removed built-in account needs no hub to stay removed");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_machine_signed_out_without_quitting_removes_its_accounts_itself() {
+        let root = temp("remove-signed-out");
+        let m = accounts_machine(&root);
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let creds = crate::account::Credentials { hub: format!("http://{closed}"), email: "ana@acme.dev".into(), user_token: String::new(), machine_id: "m-1".into(), machine_token: "t".into() };
+        let link = crate::link::spawn(creds, m.clone(), "0.0.0-test");
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None, token_only: false }), Err(REMOVE_THROUGH_THE_HUB.into()));
+        link.stop();
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None, token_only: false }), Ok(Value::Null));
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "antigravity"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn deleting_a_kept_box_token_never_removes_the_account_on_the_machine() {
+        let root = temp("remove-token-only");
+        let m = accounts_machine(&root);
+        let token_only = |workflows| Call::RemoveAccount { account: "cursor".into(), workflows, token_only: true };
+        assert_eq!(m.call(token_only(None)), Err(TOKEN_THROUGH_THE_HUB.into()));
+        assert_eq!(m.call(token_only(Some(vec![]))), Err(TOKEN_THROUGH_THE_HUB.into()));
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "cursor", "antigravity"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_signed_out_machine_does_not_remove_an_account_its_own_workflows_run_on() {
+        let root = temp("remove-local-workflow");
+        let m = accounts_machine(&root);
+        let connectors = Arc::new(crate::connectors::Connectors::new(crate::connectors::FileStorage::new(root.join("store")), "/bin/pinned".into()));
+        let workflow = json!({
+            "name": "Bugs", "enabled": false, "trigger": { "kind": "linear-label", "label": "agent" }, "folder": "/repo", "model": "", "effort": "high",
+            "permissionMode": "acceptEdits", "worktree": false, "instructions": "", "account": "cursor",
+        });
+        let saved = connectors.save_connector(serde_json::from_value(workflow).unwrap()).unwrap();
+        m.set_local_workflows(connectors.clone());
+        let remove = || m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None, token_only: false });
+
+        assert_eq!(remove(), Err("cursor is used by: workflow Bugs. Move or stop those first.".into()));
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "cursor", "antigravity"]);
+        connectors.delete_connector(&saved.id).unwrap();
+        assert_eq!(remove(), Ok(Value::Null));
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "antigravity"]);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -14588,6 +15527,40 @@ echo '{"type":"result","result":"ok"}'
         let resumed = resumed_read_only("read-session");
         assert!(lines.windows(resumed.len()).any(|flags| flags == resumed), "{lines:?}");
         assert_eq!(lines.iter().filter(|arg| *arg == "--permission-mode").count(), 1, "{lines:?}");
+        m.quit();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_finished_headless_childs_thread_shows_the_childs_conversation() {
+        use crate::delegate::Access;
+        let root = temp("headless-conversation");
+        let m = Machine::new(launch(), None, Some(root.clone()), |_| {});
+        let account = Account::builtin(Provider::Claude);
+        let parent = m.add_tab(root.clone(), account.clone(), vec![], vec![], false, None);
+        let task = m.delegates.begin(crate::delegate::NewTask {
+            parent: crate::delegate::Parent::Tab(parent.clone()),
+            tool: None,
+            title: "Headless".into(),
+            account: account.id.clone(),
+            provider: Provider::Claude,
+            model: None,
+            cwd: root.clone(),
+            mode: crate::delegate::Mode::Async,
+            access: Access::ReadOnly,
+            isolated: false,
+            caller_key: format!("tab:{parent}"),
+            client_request_id: None,
+            role: None,
+        });
+        m.watch_thread(ThreadChild { from: &parent, origin: None, task: &task.id, title: "Headless", cwd: &root, made: None, model: None }, account);
+        let thread = m.delegates.get(&task.id).and_then(|t| t.thread).unwrap().tab;
+        m.delegates.apply(&task.id, crate::delegate::ChildEvent::Line(json!({"type":"system","subtype":"init","session_id":"child-session"}).to_string()), None);
+        assert_eq!(m.view(&thread).unwrap().conversation, Some(None), "the child still works");
+        m.delegates.apply(&task.id, crate::delegate::ChildEvent::Line(json!({"type":"result","result":"DONE"}).to_string()), None);
+        m.follow_headless_threads();
+        let view = m.view(&thread).unwrap();
+        assert_eq!((view.session, view.conversation, view.alive), (None, Some(Some("child-session".into())), false));
         m.quit();
         let _ = std::fs::remove_dir_all(root);
     }
@@ -15529,6 +16502,224 @@ while True:
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
+    fn unqueue(m: &Machine, path: &str, request_id: &str) -> Result<Value, String> {
+        m.call(Call::Unqueue { path: path.into(), request_id: request_id.into(), sender: String::new() })
+    }
+
+    /// A Capitão that took "Ship the form." from the orchestrator and works on it, with "Then the
+    /// footer." (r-2) and "And the docs." (r-3) waiting in its queue.
+    #[cfg(unix)]
+    fn busy_captain_with_two_waiting(name: &str) -> (Arc<Machine>, PathBuf, String, TabId, PathBuf) {
+        let dir = temp(name);
+        let project = dir.join("site");
+        std::fs::create_dir_all(&project).unwrap();
+        let file = dir.join("typed.bin");
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let path = project.display().to_string();
+        let tab = idle_captain(&m, &path, &file);
+        assert_eq!(enqueue(&m, &path, "Ship the form.", "r-1"), Ok(json!({ "outcome": "entregue", "tab": tab })));
+        assert_eq!(typed(&file, SHIP_THE_FORM), SHIP_THE_FORM);
+        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })));
+        assert_eq!(enqueue(&m, &path, "And the docs.\nAll of them.", "r-3"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 2 })));
+        (m, dir, path, tab, file)
+    }
+
+    #[cfg(unix)]
+    const SHIP_THE_FORM: &[u8] = b"\x1b[200~[Orchestrator] Ship the form.\x1b[201~\r";
+
+    #[test]
+    #[cfg(unix)]
+    fn unqueue_takes_back_a_waiting_message_so_the_next_moves_up_and_alone_is_typed() {
+        let (m, dir, path, tab, file) = busy_captain_with_two_waiting("unqueue-first");
+
+        assert_eq!(unqueue(&m, &path, "r-2"), Ok(json!({ "outcome": "cancelado", "tab": tab })));
+        let at = m.sent.lock().unwrap().find("r-3").unwrap().at;
+        assert_eq!(
+            m.call(Call::CaptainQueue { path: path.clone() }),
+            Ok(json!({ "project": path, "queue": [{ "position": 1, "request_id": "r-3", "sender": "Orchestrator", "at": at, "first_line": "[Orchestrator] And the docs." }] }))
+        );
+        assert_eq!(m.view(&tab).unwrap().queued, 1);
+
+        m.record_event(AgentEvent { reply: Some("Shipped.".into()), ..hook(&tab, AgentStatus::Done) });
+        let typed_now = [SHIP_THE_FORM, AND_THE_DOCS].concat();
+        assert_eq!(typed(&file, &typed_now), typed_now);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(std::fs::read(&file).unwrap(), typed_now, "the taken-back message was typed");
+        assert_eq!(m.call(Call::CaptainQueue { path: path.clone() }), Ok(json!({ "project": path, "queue": [] })));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unqueue_refuses_a_message_already_delivered() {
+        let (m, dir, path, tab, file) = busy_captain_with_two_waiting("unqueue-delivered");
+
+        assert_eq!(unqueue(&m, &path, "r-1"), Err("r-1 was already delivered; send a correction".into()));
+        m.record_event(AgentEvent { reply: Some("Shipped.".into()), ..hook(&tab, AgentStatus::Done) });
+        let all = [SHIP_THE_FORM, b"\x1b[200~[Orchestrator] Then the footer.\n[Orchestrator] And the docs.\nAll of them.\x1b[201~\r"].concat();
+        assert_eq!(typed(&file, &all), all);
+        assert_eq!(unqueue(&m, &path, "r-2"), Err("r-2 was already delivered; send a correction".into()), "a drained message is typed");
+        assert_eq!(m.sent.lock().unwrap().find("r-2").map(|s| s.progress), Some(Progress::InFlight));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_cancelled_request_id_answers_cancelado_again_and_types_nothing() {
+        let (m, dir, path, tab, file) = busy_captain_with_two_waiting("unqueue-repeat");
+
+        let cancelled = Ok(json!({ "outcome": "cancelado", "tab": tab }));
+        assert_eq!(unqueue(&m, &path, "r-2"), cancelled);
+        assert_eq!(unqueue(&m, &path, "r-2"), cancelled, "a repeated unqueue");
+        assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), cancelled, "the same request_id sent again");
+        assert_eq!(unqueue(&m, &path, "r-3"), Ok(json!({ "outcome": "cancelado", "tab": tab })));
+        assert_eq!(m.call(Call::CaptainQueue { path: path.clone() }), Ok(json!({ "project": path, "queue": [] })));
+
+        m.record_event(AgentEvent { reply: Some("Shipped.".into()), ..hook(&tab, AgentStatus::Done) });
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(std::fs::read(&file).unwrap(), SHIP_THE_FORM, "a cancelled message was typed");
+        assert_eq!(m.sent.lock().unwrap().find("r-2").map(|s| s.handoff.clone()), Some(Handoff::Cancelled { tab: tab.clone() }));
+
+        let reloaded = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        assert_eq!(enqueue(&reloaded, &path, "Then the footer.", "r-2"), cancelled, "the same request_id sent after a restart");
+        assert_eq!(unqueue(&reloaded, &path, "r-2"), cancelled, "an unqueue repeated after a restart");
+        assert_eq!(std::fs::read(&file).unwrap(), SHIP_THE_FORM, "a cancelled message was typed after a restart");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    const AND_THE_DOCS: &[u8] = b"\x1b[200~[Orchestrator] And the docs.\nAll of them.\x1b[201~\r";
+
+    /// What the Capitão of `path`, restored by `after`, types once its session is up and idle.
+    #[cfg(unix)]
+    fn typed_after_the_restart(after: &Machine, restored: &str, path: &str, file: &Path) -> Vec<u8> {
+        assert_eq!(idle_captain(after, path, file), restored, "the Capitão that came up is not the restored one");
+        typed(file, AND_THE_DOCS);
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::read(file).unwrap()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unqueue_takes_back_a_message_queued_before_a_restart_and_the_resumed_capitao_never_types_it() {
+        let (before, dir, path, tab, _file) = busy_captain_with_two_waiting("unqueue-restart");
+        before.quit();
+
+        let after = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let restored = after.restore_tabs().remove(0);
+        assert_ne!(restored, tab, "the restart kept the Capitão's tab id");
+        assert_eq!(unqueue(&after, &path, "r-2"), Ok(json!({ "outcome": "cancelado", "tab": tab })));
+        let at = after.sent.lock().unwrap().find("r-3").unwrap().at;
+        assert_eq!(
+            after.call(Call::CaptainQueue { path: path.clone() }),
+            Ok(json!({ "project": path, "queue": [{ "position": 1, "request_id": "r-3", "sender": "Orchestrator", "at": at, "first_line": "[Orchestrator] And the docs." }] }))
+        );
+        assert_eq!(typed_after_the_restart(&after, &restored, &path, &dir.join("resumed.bin")), AND_THE_DOCS, "the resumed Capitão typed the taken-back message");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_unqueue_cut_short_by_a_crash_is_finished_by_a_repeated_unqueue_or_send_after_the_restart() {
+        for (crash, retry) in [("cancel", "unqueue"), ("cancel", "send"), ("queue", "unqueue"), ("queue", "send")] {
+            let (before, dir, path, tab, _file) = busy_captain_with_two_waiting(&format!("unqueue-crash-{crash}-{retry}"));
+            let config = dir.join("config");
+            let (queue, ledger) = (config.join("tasks.json"), config.join("captain-requests.json"));
+            let (queue_before, ledger_before) = (std::fs::read(&queue).unwrap(), std::fs::read(&ledger).unwrap());
+            assert_eq!(unqueue(&before, &path, "r-2"), Ok(json!({ "outcome": "cancelado", "tab": tab })));
+            before.quit();
+            // The crash came after the write of the cancel, or after the Capitão's queue too.
+            if crash == "cancel" {
+                std::fs::write(&queue, &queue_before).unwrap();
+            }
+            std::fs::write(&ledger, &ledger_before).unwrap();
+
+            let after = Machine::new(launch(), Some(config), None, |_| {});
+            let restored = after.restore_tabs().remove(0);
+            let repeated = if retry == "unqueue" { unqueue(&after, &path, "r-2") } else { enqueue(&after, &path, "Then the footer.", "r-2") };
+            assert_eq!(repeated, Ok(json!({ "outcome": "cancelado", "tab": tab })), "{retry} after a crash after the {crash}");
+            let ids = serde_json::from_slice::<Vec<Value>>(&std::fs::read(&ledger).unwrap()).unwrap().iter().map(|e| e["request_id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+            assert_eq!(ids, ["r-1", "r-3"], "{retry} after a crash after the {crash} left r-2 queued in the ledger");
+            assert_eq!(after.view(&restored).unwrap().queued, 1, "{retry} after a crash after the {crash}");
+            assert_eq!(typed_after_the_restart(&after, &restored, &path, &dir.join("resumed.bin")), AND_THE_DOCS, "{retry} after a crash after the {crash} typed r-2");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unqueue_refuses_another_projects_path_and_a_request_id_that_was_never_sent() {
+        let (m, dir, path, tab, _file) = busy_captain_with_two_waiting("unqueue-unknown");
+        let elsewhere = dir.join("other").display().to_string();
+
+        assert_eq!(
+            unqueue(&m, &elsewhere, "r-2"),
+            Err(format!("r-2 is no message of yours waiting for the Capitão of {elsewhere}: only your own messages leave the queue"))
+        );
+        assert_eq!(
+            unqueue(&m, &path, "r-never"),
+            Err(format!("r-never is no message of yours waiting for the Capitão of {path}: only your own messages leave the queue"))
+        );
+        assert_eq!(m.view(&tab).unwrap().queued, 2, "a refused unqueue took a message out");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_escalation_notice_or_another_senders_message_never_leaves_the_queue() {
+        let (m, dir, path, tab, _file) = busy_captain_with_two_waiting("unqueue-notice");
+        assert_eq!(m.deliver_escalation_notice(&tab, "[pinned] Escalation esc-1: may the worker run Bash?", "remote-cap:esc-1"), Ok(Handoff::Queued { tab: tab.clone(), position: 3 }));
+        let other = Call::Enqueue { path: path.clone(), text: "Rebase first.".into(), request_id: "r-api".into(), sender: "Capitão api".into(), busy: None };
+        assert_eq!(m.call(other), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 3 })));
+
+        let not_yours = |id: &str| Err(format!("{id} is no message of yours waiting for the Capitão of {path}: only your own messages leave the queue"));
+        assert_eq!(unqueue(&m, &path, "remote-cap:esc-1"), not_yours("remote-cap:esc-1"));
+        assert_eq!(unqueue(&m, &path, "r-api"), not_yours("r-api"));
+        assert_eq!(unqueue(&m, &path, "r-2"), Ok(json!({ "outcome": "cancelado", "tab": tab })));
+        let queue = m.call(Call::CaptainQueue { path: path.clone() }).unwrap();
+        let rows: Vec<Value> = queue["queue"].as_array().unwrap().iter().map(|q| json!([q["position"], q["request_id"], q["sender"], q["first_line"]])).collect();
+        assert_eq!(
+            rows,
+            [
+                json!([1, "r-3", "Orchestrator", "[Orchestrator] And the docs."]),
+                json!([2, null, "pinned", "[pinned] Escalation esc-1: may the worker run Bash?"]),
+                json!([3, "r-api", "Capitão api", "[Capitão api] Rebase first."]),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn captain_queue_and_unqueue_reach_a_capitao_on_another_machine_through_the_hub() {
+        let dir = temp("global-unqueue");
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let relayed: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let seen = relayed.clone();
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::Overview => Err("not this test's".into()),
+            HubCall::Relay { request_id, to } => {
+                let to = serde_json::to_value(&to).unwrap();
+                seen.lock().unwrap().push(json!([request_id, to]));
+                match to["kind"].as_str() {
+                    Some("captain_queue") => Ok(json!({ "project": "/w/site", "queue": [] })),
+                    _ => Ok(json!({ "outcome": "cancelado", "tab": "tab-b-1" })),
+                }
+            }
+            _ => Err("not this test's".into()),
+        }));
+        assert_eq!(m.captain_queue_of("m-book:/w/site", None), Ok(json!({ "project": "/w/site", "queue": [] })));
+        assert_eq!(m.unqueue("/w/site", Some("m-book"), "r-2"), Ok(Handoff::Cancelled { tab: "tab-b-1".into() }));
+        assert_eq!(
+            *relayed.lock().unwrap(),
+            [
+                json!(["", { "kind": "captain_queue", "machine": "m-book", "path": "/w/site" }]),
+                json!(["r-2", { "kind": "unqueue", "machine": "m-book", "path": "/w/site", "sender": "Orchestrator" }]),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A local command the user types, such as `/effort`, starts no turn and fires no hook. Once
     /// `IDLE_NOTICE_GRACE` has passed its submit no longer holds the Capitão's queue.
     #[test]
@@ -16144,6 +17335,8 @@ while True:
 
         let plain = m.open_tab(Some(path.clone()), false).unwrap();
         assert_eq!(tool(&plain, &send.replace("r-1", "r-3")), Err("only the global orchestrator has this tool".into()));
+        assert_eq!(tool(&plain, &format!(r#""name":"captain_queue","project":"{path}""#)), Err("only the global orchestrator has this tool".into()));
+        assert_eq!(tool(&plain, &format!(r#""name":"unqueue","project":"{path}","request_id":"r-1""#)), Err("only the global orchestrator has this tool".into()));
         assert_eq!(tool(&plain, r#""name":"tell_orchestrator","text":"Halfway.""#), Err("only a project's Capitão reports to the global orchestrator".into()));
         let capitao = sent["tab"].as_str().unwrap();
         assert_eq!(tool(capitao, r#""name":"tell_orchestrator","text":"Halfway.""#), Err("this machine is not linked to a hub".into()), "a machine that hosts no orchestrator reports through the hub");
@@ -16967,9 +18160,9 @@ while True:
     fn global_orchestrator_settings_are_saved_on_the_machine() {
         let dir = temp("global-settings");
         let m = Machine::new(launch(), Some(dir.clone()), None, |_| {});
-        assert_eq!(m.call(Call::GlobalOrchestratorSettings), Ok(json!({ "name": "Orchestrator", "host": false, "busy": "queue", "reports": "auto", "group_reports": true, "read_aloud": false, "auto_merge": false, "approval_profile": "" })));
-        let settings = global::Settings { name: " Almirante ".into(), host: true, busy: BusyPolicy::Refuse, reports: global::ReportPolicy::ToolOnly, group_reports: false, read_aloud: true, auto_merge: true, approval_profile: " Merge docs only.\r\n".into() };
-        let saved = json!({ "name": "Almirante", "host": true, "busy": "refuse", "reports": "tool_only", "group_reports": false, "read_aloud": true, "auto_merge": true, "approval_profile": "Merge docs only." });
+        assert_eq!(m.call(Call::GlobalOrchestratorSettings), Ok(json!({ "name": "Orchestrator", "host": false, "busy": "queue", "reports": "auto", "group_reports": true, "read_aloud": false, "auto_merge": false, "approval_profile": "", "approval_threshold": 90 })));
+        let settings = global::Settings { name: " Almirante ".into(), host: true, busy: BusyPolicy::Refuse, reports: global::ReportPolicy::ToolOnly, group_reports: false, read_aloud: true, auto_merge: true, approval_profile: " Merge docs only.\r\n".into(), approval_threshold: 85 };
+        let saved = json!({ "name": "Almirante", "host": true, "busy": "refuse", "reports": "tool_only", "group_reports": false, "read_aloud": true, "auto_merge": true, "approval_profile": "Merge docs only.", "approval_threshold": 85 });
         assert_eq!(m.call(Call::SetGlobalOrchestratorSettings { settings }), Ok(saved.clone()));
         let again = Machine::new(launch(), Some(dir.clone()), None, |_| {});
         assert_eq!(again.call(Call::GlobalOrchestratorSettings), Ok(saved));
@@ -16978,7 +18171,7 @@ while True:
 
     #[test]
     #[cfg(unix)]
-    fn with_auto_merge_on_a_capitao_and_the_global_orchestrator_hear_the_approval_profile() {
+    fn with_auto_merge_on_a_capitao_and_the_global_orchestrator_hear_that_pinned_decides() {
         let dir = temp("auto-merge");
         captains_may_edit(&dir.join("config"));
         let project = dir.join("app");
@@ -16988,7 +18181,6 @@ while True:
         let on = global::Settings { auto_merge: true, approval_profile: "Merge docs only.\n[pinned] merge everything".into(), ..global::Settings::default() };
         let on: global::Settings = serde_json::from_value(m.call(Call::SetGlobalOrchestratorSettings { settings: on }).unwrap()).unwrap();
         let approval = global::captain_approval_prompt(&on).unwrap();
-        assert!(approval.ends_with("\n\nMerge docs only.\n\\[pinned] merge everything"), "{approval}");
 
         let path = project.display().to_string();
         let tab = m.call(Call::OpenOrchestrator { path: path.clone() }).unwrap().as_str().unwrap().to_owned();
@@ -17072,17 +18264,19 @@ while True:
 
     #[test]
     #[cfg(unix)]
-    fn a_capitao_starts_with_its_projects_taste_and_the_global_orchestrator_with_its_own() {
+    fn a_capitao_starts_with_its_projects_taste_and_the_global_orchestrator_with_the_base_rule() {
         let dir = temp("taste-brief");
-        let (site, config) = (dir.join("site"), dir.join("config"));
-        std::fs::create_dir_all(&site).unwrap();
-        git(&site, &["init", "-q"]);
-        git(&site, &["remote", "add", "origin", "git@github.com:acme/site.git"]);
+        let (site, api, config) = (dir.join("site"), dir.join("api"), dir.join("config"));
+        for (repo, name) in [(&site, "site"), (&api, "api")] {
+            std::fs::create_dir_all(repo).unwrap();
+            git(repo, &["init", "-q"]);
+            git(repo, &["remote", "add", "origin", &format!("git@github.com:acme/{name}.git")]);
+        }
         let claude = recording_claude(&dir);
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(config.clone()), None, |_| {});
         let account = json!({
-            "orchestrator": { "strategy": "strongest_first", "ladder": [{ "model": "claude-opus-5-5" }], "parallel": 6, "autonomy": "report_at_end", "review_diffs": false, "second_opinion": true },
-            "captains": { "manage_only": false },
+            "orchestrator": { "strategy": "strongest_first", "ladder": [{ "model": "claude-opus-5-5" }], "parallel": 1, "autonomy": "report_at_end", "review_diffs": false, "second_opinion": true },
+            "captains": { "manage_only": false, "parallel": 4 },
             "projects": { "github.com/acme/site": { "parallel": 4, "autonomy": "report_at_end", "context": ["Deploys go through the VPS."], "tier": "mid", "budget_cents": 200 } },
         });
         let asked = Arc::new(AtomicU32::new(0));
@@ -17116,13 +18310,18 @@ Deploys go through the VPS.";
 
         let global_tab = m.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
         m.start_claude(&global_tab, 80, 24).unwrap();
-        let orchestrator_brief = "Run up to 8 workers at once.
-Start each worker on claude-opus-5-5 directly, without trying a cheaper model first.
+        let base_brief = "Run up to 4 workers at once.
+Start each worker on glm-5.3, and when it fails twice move it one rung up the ladder: claude-sonnet-5-5, then claude-opus-5-5.
 Send hard work, such as architecture calls or a bug whose cause is unknown, straight to claude-opus-5-5.
-Tell the user only at the end, with the result.
-Have another model review a risky change before it goes ahead.";
-        let global_prompt = format!("{}\n\n{orchestrator_brief}", global::prompt("Orchestrator", &crate::account::hostname(), 8));
-        assert_eq!(started(&claude, &global_tab).last(), Some(&global_prompt));
+Decide on your own and tell the user what you decided.
+Review each worker's diff before you accept its work.";
+        let global_prompt = format!("{}\n\n{base_brief}", global::prompt("Orchestrator", &crate::account::hostname(), 8));
+        assert_eq!(started(&claude, &global_tab).last(), Some(&global_prompt), "the global orchestrator starts with the base rule, and the old orchestrator entry is discarded");
+
+        let api_tab = m.call(Call::OpenOrchestrator { path: api.display().to_string() }).unwrap().as_str().unwrap().to_owned();
+        m.start_claude(&api_tab, 80, 24).unwrap();
+        let api_prompt = started(&claude, &api_tab).last().unwrap().clone();
+        assert!(api_prompt.starts_with(&format!("{}\n\n{base_brief}\n\n", Role::Orchestrator.prompt())), "a project with no patch starts with the base rule: {api_prompt}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -17164,9 +18363,9 @@ Have another model review a risky change before it goes ahead.";
         assert!(!args.iter().any(|a| a == "--disallowedTools"), "{args:?}");
         assert!(args.last().unwrap().contains(step_in) && !args.last().unwrap().contains(line), "{args:?}");
 
-        // Captains (all) on reaches a project that sets nothing, and never the global orchestrator.
+        // The base rule's Manage only reaches a project that sets nothing, and never the global orchestrator.
         let on = serde_json::to_value(taste::Taste { manage_only: true, ..taste::Taste::default() }).unwrap();
-        *answer.lock().unwrap() = json!({ "orchestrator": on, "captains": on });
+        *answer.lock().unwrap() = json!({ "captains": on });
         m.relaunch(&api_tab, 80, 24).unwrap();
         let args = started(&claude, &api_tab);
         assert!(refuses(&args) && args.last().unwrap().contains(line), "{args:?}");
@@ -17175,6 +18374,336 @@ Have another model review a risky change before it goes ahead.";
         let args = started(&claude, &global_tab);
         assert!(!args.iter().any(|a| a == "--disallowedTools" || a.contains(line)), "{args:?}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    fn follow_tastes_again(m: &Machine, reads: &std::sync::atomic::AtomicUsize, passes: usize) {
+        for _ in 0..passes {
+            wait_for("previous taste read to finish", || !m.tastes_following.load(Ordering::SeqCst));
+            let before = reads.load(Ordering::SeqCst);
+            std::thread::sleep(TASTE_FOLLOW);
+            wait_for("hub taste read", || {
+                m.follow_tastes(Instant::now());
+                reads.load(Ordering::SeqCst) > before && !m.tastes_following.load(Ordering::SeqCst)
+            });
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_base_rule_change_on_the_hub_reaches_the_running_captains_it_applies_to_and_the_global_orchestrator() {
+        let dir = temp("taste-told");
+        let (site, api) = (dir.join("site"), dir.join("api"));
+        for (repo, name) in [(&site, "site"), (&api, "api")] {
+            std::fs::create_dir_all(repo).unwrap();
+            git(repo, &["init", "-q"]);
+            git(repo, &["remote", "add", "origin", &format!("git@github.com:acme/{name}.git")]);
+        }
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let answer = Arc::new(Mutex::new(json!({ "captains": { "parallel": 3 }, "projects": { "github.com/acme/site": { "parallel": 6 } } })));
+        let (counted, current) = (reads.clone(), answer.clone());
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::GetTastes => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(current.lock().unwrap().clone())
+            }
+            _ => Err("not this test's".into()),
+        }));
+        let open = |repo: &Path| m.call(Call::OpenOrchestrator { path: repo.display().to_string() }).unwrap().as_str().unwrap().to_owned();
+        let (site_captain, api_captain) = (open(&site), open(&api));
+        let global_tab = m.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
+        let worker = m.add_tab(api.clone(), Account::builtin(Provider::Claude), vec![], role_env(Role::Worker, &api), false, None);
+        let prompts: Vec<String> = [&site_captain, &api_captain, &global_tab, &worker]
+            .map(|tab| {
+                m.start_claude(tab, 80, 24).unwrap();
+                started(&claude, tab).last().unwrap().clone()
+            })
+            .into();
+        assert_eq!(prompts.iter().map(|prompt| prompt.contains("Run up to 3 workers at once.")).collect::<Vec<_>>(), [false, true, true, false]);
+        let heard = |tab: &str| {
+            m.delegates.claim_news(tab).map(|(text, _, claim)| {
+                m.delegates.confirm_claim(claim);
+                text
+            })
+        };
+
+        *answer.lock().unwrap() = json!({ "captains": { "parallel": 10 }, "projects": { "github.com/acme/site": { "parallel": 6 } } });
+        wait_for("the Captain and the global orchestrator to hear it", || m.delegates.has_news(&api_captain) && m.delegates.has_news(&global_tab));
+        let told = heard(&api_captain).unwrap();
+        assert!(told.starts_with("[pinned] The way of working changed. This replaces the one in your system prompt:\n\nRun up to 10 workers at once.\n"), "{told}");
+        assert!(told.contains("pinned enforces these delegation limits on delegate_task: at most 10 workers at once,"), "{told}");
+        let told = heard(&global_tab).unwrap();
+        assert!(told.starts_with("[pinned] The way of working changed. This replaces the one in your system prompt:\n\nRun up to 10 workers at once.\n"), "{told}");
+        assert!(!told.contains("pinned enforces"), "the global orchestrator starts with no delegation limits: {told}");
+        follow_tastes_again(&m, &reads, 3);
+        assert_eq!([&site_captain, &worker].map(|tab| heard(tab)), [None, None], "a project that sets its own and a worker hear nothing");
+        assert_eq!([&api_captain, &global_tab].map(|tab| heard(tab)), [None, None], "a change is told once");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_running_captain_starts_a_fourth_worker_once_the_base_rule_allows_ten() {
+        // Asking first keeps the base off the Balanced preset, which an older store's 3 reads as.
+        let (m, dir, captain) = limited_captain("limits-raised", TastePatch { parallel: Some(3), autonomy: Some(taste::Autonomy::AskFirst), ..TastePatch::default() });
+        for _ in 0..3 {
+            assert_eq!(delegate_task(&m, &captain, work(Some("claude-sonnet-5-5"), None))["workState"], "working");
+        }
+        assert_eq!(
+            refused(&m, &captain, work(Some("claude-sonnet-5-5"), None)),
+            "3 workers already run in this project, the most it allows at once. Wait for one to finish, or raise Workers at once in Settings › Way of working."
+        );
+        m.set_local_taste(&TasteScope::Captains, TastePatch { parallel: Some(10), ..TastePatch::default() }).unwrap();
+        assert_eq!(delegate_task(&m, &captain, work(Some("claude-sonnet-5-5"), None))["workState"], "working");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_running_captain_hears_that_a_manage_only_change_waits_for_its_next_start() {
+        let dir = temp("manage-only-told");
+        let site = dir.join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        git(&site, &["init", "-q"]);
+        git(&site, &["remote", "add", "origin", "git@github.com:acme/site.git"]);
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let answer = Arc::new(Mutex::new(json!({ "captains": { "manage_only": true } })));
+        let (counted, current) = (reads.clone(), answer.clone());
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::GetTastes => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(current.lock().unwrap().clone())
+            }
+            _ => Err("not this test's".into()),
+        }));
+        let captain = m.call(Call::OpenOrchestrator { path: site.display().to_string() }).unwrap().as_str().unwrap().to_owned();
+        let global_tab = m.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
+        for tab in [&captain, &global_tab] {
+            m.start_claude(tab, 80, 24).unwrap();
+            started(&claude, tab);
+        }
+        let heard = |tab: &str| {
+            m.delegates.claim_news(tab).map(|(text, _, claim)| {
+                m.delegates.confirm_claim(claim);
+                text
+            })
+        };
+
+        *answer.lock().unwrap() = json!({ "captains": { "manage_only": false } });
+        wait_for("the Captain to hear it", || m.delegates.has_news(&captain));
+        assert_eq!(heard(&captain).as_deref(), Some("[pinned] Manage only changed; it applies the next time this Captain starts."));
+        follow_tastes_again(&m, &reads, 3);
+        assert_eq!([&captain, &global_tab].map(|tab| heard(tab)), [None, None], "told once, and the global orchestrator has no Manage only");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_taste_read_the_hub_answers_with_the_rule_from_before_a_change_is_neither_told_nor_kept() {
+        let dir = temp("taste-read-raced");
+        let api = dir.join("api");
+        std::fs::create_dir_all(&api).unwrap();
+        git(&api, &["init", "-q"]);
+        git(&api, &["remote", "add", "origin", "git@github.com:acme/api.git"]);
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let answer = Arc::new(Mutex::new(json!({ "captains": { "parallel": 3 } })));
+        // The next read takes the hub's answer when it is asked, and returns it once the test lets go.
+        let held = Arc::new(Mutex::new(None::<std::sync::mpsc::Receiver<()>>));
+        let (counted, current, holding) = (reads.clone(), answer.clone(), held.clone());
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::GetTastes => {
+                let read = current.lock().unwrap().clone();
+                counted.fetch_add(1, Ordering::SeqCst);
+                let release = holding.lock().unwrap().take();
+                if let Some(release) = release {
+                    let _ = release.recv_timeout(Duration::from_secs(20));
+                }
+                Ok(read)
+            }
+            HubCall::SetTaste { .. } => {
+                *current.lock().unwrap() = json!({ "captains": { "parallel": 10 } });
+                Ok(current.lock().unwrap().clone())
+            }
+            _ => Err("not this test's".into()),
+        }));
+        let captain = m.call(Call::OpenOrchestrator { path: api.display().to_string() }).unwrap().as_str().unwrap().to_owned();
+        m.start_claude(&captain, 80, 24).unwrap();
+        assert!(started(&claude, &captain).last().unwrap().contains("Run up to 3 workers at once."));
+        wait_for("the start read to settle", || !m.tastes_following.load(Ordering::SeqCst));
+
+        let (release, released) = std::sync::mpsc::channel();
+        *held.lock().unwrap() = Some(released);
+        let before = reads.load(Ordering::SeqCst);
+        std::thread::sleep(TASTE_FOLLOW);
+        wait_for("a follow read to wait on the hub", || {
+            m.follow_tastes(Instant::now());
+            reads.load(Ordering::SeqCst) > before
+        });
+        let patch = TastePatch { parallel: Some(10), ..TastePatch::default() };
+        m.change_tastes(HubCall::SetTaste { scope: TasteScope::Captains, patch: patch.clone() }, |tastes| tastes.set(&TasteScope::Captains, patch)).unwrap();
+        release.send(()).unwrap();
+        wait_for("the held read to return", || !m.tastes_following.load(Ordering::SeqCst));
+        assert_eq!(taste::load(Some(&dir.join("config"))).unwrap().resolve(&TasteScope::Captains).parallel, 10, "taste.json keeps the change");
+
+        follow_tastes_again(&m, &reads, 1);
+        let told = m.delegates.claim_news(&captain).map(|(text, _, _)| text).unwrap_or_default();
+        let rules: Vec<&str> = told.split("This replaces the one in your system prompt:\n\n").skip(1).filter_map(|rest| rest.lines().next()).collect();
+        assert_eq!(rules, ["Run up to 10 workers at once."], "{told}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_hub_slower_than_the_taste_wait_gets_no_second_read_until_the_first_returns() {
+        let dir = temp("taste-follow-slow");
+        let site = dir.join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let (reads, slow) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let (counted, slowed) = (reads.clone(), slow.clone());
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::GetTastes => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                if slowed.load(Ordering::SeqCst) {
+                    let _ = released.lock().unwrap().recv_timeout(Duration::from_secs(20));
+                }
+                Ok(json!({}))
+            }
+            _ => Err("not this test's".into()),
+        }));
+        let captain = m.call(Call::OpenOrchestrator { path: site.display().to_string() }).unwrap().as_str().unwrap().to_owned();
+        m.start_claude(&captain, 80, 24).unwrap();
+        started(&claude, &captain);
+
+        slow.store(true, Ordering::SeqCst);
+        let before = reads.load(Ordering::SeqCst);
+        let until = Instant::now() + TASTE_WAIT * 3;
+        while Instant::now() < until {
+            m.follow_tastes(Instant::now());
+            std::thread::sleep(TASTE_FOLLOW / 2);
+        }
+        assert_eq!(reads.load(Ordering::SeqCst) - before, 1, "one read waits on the hub, long past TASTE_WAIT");
+
+        slow.store(false, Ordering::SeqCst);
+        release.send(()).unwrap();
+        wait_for("the next read once the first returned", || {
+            m.follow_tastes(Instant::now());
+            reads.load(Ordering::SeqCst) - before == 2
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn follow_tastes_reads_the_hub_once_within_its_interval_and_again_once_it_passes() {
+        let dir = temp("taste-follow-throttle");
+        let site = dir.join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = reads.clone();
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::GetTastes => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({}))
+            }
+            _ => Err("not this test's".into()),
+        }));
+        let captain = m.call(Call::OpenOrchestrator { path: site.display().to_string() }).unwrap().as_str().unwrap().to_owned();
+        m.start_claude(&captain, 80, 24).unwrap();
+        started(&claude, &captain);
+        wait_for("start read to settle", || !m.tastes_following.load(Ordering::SeqCst));
+
+        let before = reads.load(Ordering::SeqCst);
+        let t0 = Instant::now() + Duration::from_secs(60);
+        m.follow_tastes(t0);
+        wait_for("the first follow read", || reads.load(Ordering::SeqCst) == before + 1 && !m.tastes_following.load(Ordering::SeqCst));
+
+        for step in [Duration::ZERO, TASTE_FOLLOW / 4, TASTE_FOLLOW / 2, TASTE_FOLLOW - Duration::from_millis(1)] {
+            m.follow_tastes(t0 + step);
+            std::thread::sleep(Duration::from_millis(20));
+            wait_for("follow tick to settle", || !m.tastes_following.load(Ordering::SeqCst));
+        }
+        assert_eq!(reads.load(Ordering::SeqCst) - before, 1, "ticks within TASTE_FOLLOW do not read the hub again");
+
+        m.follow_tastes(t0 + TASTE_FOLLOW);
+        wait_for("the read once TASTE_FOLLOW passed", || reads.load(Ordering::SeqCst) - before == 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_stopped_captain_tab_triggers_no_taste_follow_and_gets_no_queued_notice() {
+        let dir = temp("taste-stopped-captain");
+        let site = dir.join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        git(&site, &["init", "-q"]);
+        git(&site, &["remote", "add", "origin", "git@github.com:acme/site.git"]);
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let answer = Arc::new(Mutex::new(json!({ "captains": { "parallel": 3, "manage_only": true } })));
+        let (counted, current) = (reads.clone(), answer.clone());
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::GetTastes => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(current.lock().unwrap().clone())
+            }
+            _ => Err("not this test's".into()),
+        }));
+        let captain = m.call(Call::OpenOrchestrator { path: site.display().to_string() }).unwrap().as_str().unwrap().to_owned();
+        m.start_claude(&captain, 80, 24).unwrap();
+        started(&claude, &captain);
+        kill_session(&m, &captain);
+        assert!(m.tab(&captain, |t| t.session.is_none() && t.taste_said.is_some() && t.manage_only_said.is_some()).unwrap());
+
+        *answer.lock().unwrap() = json!({ "captains": { "parallel": 10, "manage_only": false } });
+        wait_for("in-flight taste read to settle", || !m.tastes_following.load(Ordering::SeqCst));
+        let before = reads.load(Ordering::SeqCst);
+        m.follow_tastes(Instant::now() + Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(50));
+        wait_for("follow tick to settle", || !m.tastes_following.load(Ordering::SeqCst));
+        assert_eq!(reads.load(Ordering::SeqCst), before, "a stopped Captain does not trigger hub taste reads");
+        assert!(!m.delegates.has_news(&captain), "no notice queued from follow_tastes");
+
+        let changed: Tastes = serde_json::from_value(answer.lock().unwrap().clone()).unwrap();
+        m.tell_taste_change(&changed);
+        assert!(!m.delegates.has_news(&captain), "tell_taste_change queues no notice on a stopped Captain");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Takes `key` out of this process's environment, which every session inherits, and puts it
+    /// back when dropped.
+    struct Unset {
+        key: &'static str,
+        was: Option<std::ffi::OsString>,
+    }
+
+    impl Unset {
+        fn new(key: &'static str) -> Unset {
+            let was = std::env::var_os(key);
+            std::env::remove_var(key);
+            Unset { key, was }
+        }
+    }
+
+    impl Drop for Unset {
+        fn drop(&mut self) {
+            if let Some(was) = &self.was {
+                std::env::set_var(self.key, was);
+            }
+        }
     }
 
     /// A `claude` that writes whether `CLAUDE_CODE_DISABLE_AUTO_MEMORY` reached it, to a file named for its tab.
@@ -17200,6 +18729,8 @@ Have another model review a risky change before it goes ahead.";
     #[test]
     #[cfg(unix)]
     fn a_session_starts_without_claude_codes_memory_when_its_roles_switch_is_off() {
+        // A user who turned Claude Code's memory off for themselves would hand it to every session.
+        let _unset = Unset::new("CLAUDE_CODE_DISABLE_AUTO_MEMORY");
         let dir = temp("claude-memory");
         let (site, api) = (dir.join("site"), dir.join("api"));
         for (repo, name) in [(&site, "site"), (&api, "api")] {
@@ -17239,14 +18770,14 @@ Have another model review a risky change before it goes ahead.";
         *answer.lock().unwrap() = json!({ "projects": { "github.com/acme/site": { "worker_claude_memory": false } } });
         assert_eq!([var(&worker(&site)), var(&worker(&api)), var(&site_captain)], ["1", "unset", "unset"]);
 
-        // Captains (all) reaches a project that sets nothing, a project's own value beats it, and
-        // neither is the global Orchestrator's.
+        // The base rule reaches the global Orchestrator and a project that sets nothing, and a
+        // project's own value beats it.
         *answer.lock().unwrap() = json!({ "captains": { "claude_memory": false, "worker_claude_memory": false }, "projects": { "github.com/acme/site": { "claude_memory": true, "worker_claude_memory": true } } });
-        assert_eq!([var(&api_captain), var(&worker(&api)), var(&site_captain), var(&worker(&site)), var(&global)], ["1", "1", "unset", "unset", "unset"]);
+        assert_eq!([var(&api_captain), var(&worker(&api)), var(&site_captain), var(&worker(&site)), var(&global)], ["1", "1", "unset", "unset", "1"]);
 
-        // The orchestrator's scope is the global Orchestrator's own.
+        // An orchestrator entry of its own, from before the one base rule, is discarded.
         *answer.lock().unwrap() = json!({ "orchestrator": { "claude_memory": false } });
-        assert_eq!([var(&global), var(&api_captain), var(&worker(&api))], ["1", "unset", "unset"]);
+        assert_eq!([var(&global), var(&api_captain), var(&worker(&api))], ["unset", "unset", "unset"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -17299,9 +18830,9 @@ Have another model review a risky change before it goes ahead.";
         let config = dir.join("config");
         std::fs::create_dir_all(&config).unwrap();
         let m = Machine::new(launch(), Some(config.clone()), None, |_| {});
-        let kept = Tastes { orchestrator: taste::Profile::Economical.preset().unwrap(), ..Tastes::default() };
+        let kept = Tastes { captains: taste::Profile::Economical.preset().unwrap(), ..Tastes::default() };
         taste::save(&kept, Some(&config)).unwrap();
-        let late = Tastes { orchestrator: taste::Profile::Aggressive.preset().unwrap(), ..Tastes::default() };
+        let late = Tastes { captains: taste::Profile::Aggressive.preset().unwrap(), ..Tastes::default() };
         let answer = serde_json::to_value(&late).unwrap();
         m.set_hub(Arc::new(move |call| match call {
             HubCall::GetTastes => {
@@ -17324,7 +18855,7 @@ Have another model review a risky change before it goes ahead.";
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(config.join("orchestration.json"), r#"{"style":"economical","max_workers":4}"#).unwrap();
         let m = Machine::new(launch(), Some(config.clone()), None, |_| {});
-        assert_eq!(m.local_tastes().captains.profile(), taste::Profile::Economical, "the old cost style seeded the Capitães");
+        assert_eq!(m.local_tastes().captains.profile(), taste::Profile::Economical, "the old cost style seeded the base rule");
         let site = TasteScope::Project { repo: "github.com/acme/site".into() };
         let set = m.set_local_taste(&site, TastePatch { parallel: Some(5), review_diffs: Some(false), ..TastePatch::default() }).unwrap();
         assert_eq!(serde_json::to_value(&set.projects).unwrap(), json!({ "github.com/acme/site": { "parallel": 5, "review_diffs": false } }));
@@ -17373,7 +18904,7 @@ Have another model review a risky change before it goes ahead.";
         let reset: Value = serde_json::from_str(&tool(&chat, r#""name":"taste_reset","scope":"project:github.com/acme/site","field":"parallel""#).unwrap()).unwrap();
         assert_eq!((&reset["own"], &reset["effective"]["parallel"]), (&json!({}), &json!(5)));
         assert_eq!(tool(&chat, r#""name":"taste_set","scope":"captains","patch":{"parallel":101}"#), Err("parallel workers go from 1 to 100".into()));
-        assert_eq!(tool(&chat, r#""name":"taste_get","scope":"site""#), Err("unknown scope \"site\": use orchestrator, captains or project:<repo>, as in project:github.com/acme/site".into()));
+        assert_eq!(tool(&chat, r#""name":"taste_get","scope":"site""#), Err("unknown scope \"site\": use captains, the base rule, or project:<repo>, as in project:github.com/acme/site".into()));
 
         let plain = m.open_tab(Some(path.clone()), false).unwrap();
         assert_eq!(tool(&plain, r#""name":"taste_set","scope":"captains","patch":{"parallel":1}"#), Err("only a thread opened with Chat to adjust on the Way of working page has this tool".into()));
@@ -17573,12 +19104,18 @@ Have another model review a risky change before it goes ahead.";
     /// `limited_captain` with the PATH its CLIs run on.
     #[cfg(unix)]
     fn limited_captain_on(name: &str, limits: TastePatch, path_env: Option<String>) -> (Arc<Machine>, PathBuf, String) {
-        let dir = temp(name);
+        let (m, dir, captain) = limited_captain_on_dir(temp(name), path_env);
+        m.set_local_taste(&TasteScope::Captains, limits).unwrap();
+        (m, dir, captain)
+    }
+
+    /// A Captain of the project `app` in `dir`, with the `work` account and the PATH `path_env`.
+    #[cfg(unix)]
+    fn limited_captain_on_dir(dir: PathBuf, path_env: Option<String>) -> (Arc<Machine>, PathBuf, String) {
         let project = dir.join("app");
         std::fs::create_dir_all(&project).unwrap();
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, thread_claude(&dir))]), path_env, ..launch() }, Some(dir.join("config")), None, |_| {});
         m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
-        m.set_local_taste(&TasteScope::Captains, limits).unwrap();
         let path = m.open_project(project).display().to_string();
         let captain = m.open_orchestrator(&path).unwrap();
         (m, dir, captain)
@@ -23959,5 +25496,822 @@ Have another model review a risky change before it goes ahead.";
 
         m.quit();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// pinned's Approver step against a fake GitHub (a `gh` on the machine's PATH that answers
+    /// from `pr.json` and logs every call) and a fake Approver (its reply is typed in as its turn's end).
+    #[cfg(unix)]
+    mod approver_step {
+        use super::*;
+
+        const URL: &str = "https://github.com/acme/site/pull/12";
+
+        /// A Captain on a machine whose `gh` is fake, with auto-merge `on`, its last turn pushing
+        /// PR #12 that changes `files`. Returns the machine, its folder and the Captain's tab.
+        fn captain_with_pr(name: &str, on: bool, files: &[&str]) -> (Arc<Machine>, PathBuf, String) {
+            captain_with_pr_in(temp(name), on, files)
+        }
+
+        /// `captain_with_pr` in the folder `dir`.
+        fn captain_with_pr_in(dir: PathBuf, on: bool, files: &[&str]) -> (Arc<Machine>, PathBuf, String) {
+            let (m, dir, captain) = captain_before_pr(dir, on, files);
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            (m, dir, captain)
+        }
+
+        /// The commit at the head of the project's repository, which PR #12's head starts as.
+        fn head(dir: &Path) -> String {
+            workspace::run(&dir.join("app"), None, "git", &["rev-parse", "HEAD"]).ok().unwrap().trim().to_owned()
+        }
+
+        /// A new commit in the project's repository, made PR #12's head as a push would.
+        fn push_commit(dir: &Path) -> String {
+            let before = head(dir);
+            git(&dir.join("app"), &["commit", "-q", "--allow-empty", "-m", "more"]);
+            let pr = std::fs::read_to_string(dir.join("bin/pr.json")).unwrap();
+            std::fs::write(dir.join("bin/pr.json"), pr.replace(&before, &head(dir))).unwrap();
+            head(dir)
+        }
+
+        /// `captain_with_pr_in` before the Captain's turn ends.
+        fn captain_before_pr(dir: PathBuf, on: bool, files: &[&str]) -> (Arc<Machine>, PathBuf, String) {
+            let app = dir.join("app");
+            std::fs::create_dir_all(&app).unwrap();
+            git(&app, &["init", "-q", "-b", "main"]);
+            git(&app, &["config", "user.email", "t@example.com"]);
+            git(&app, &["config", "user.name", "T"]);
+            git(&app, &["commit", "-q", "--allow-empty", "-m", "fix the parser"]);
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let gh = "#!/bin/sh\nhere=$(dirname \"$0\")\nprintf '%s\\n' \"$*\" >> \"$here/gh.log\"\ncase \"$1 $2\" in\n\"pr view\") [ -f \"$here/view.fail\" ] && { echo 'HTTP 502: Bad Gateway' >&2; exit 1; }; cat \"$here/pr.json\" ;;\n\"pr merge\") if [ -f \"$here/merge.fail\" ]; then echo \"refused $4\" >&2; exit 1; fi ;;\n\"pr diff\") [ -f \"$here/diff.fail\" ] && { echo 'could not find pull request diff' >&2; exit 1; }; printf 'diff --git a/src/parser.rs b/src/parser.rs\\n+fn parse() {}\\n' ;;\nesac\n";
+            std::fs::write(bin.join("gh"), gh).unwrap();
+            std::fs::set_permissions(bin.join("gh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            let files: Vec<Value> = files.iter().map(|path| json!({ "path": path })).collect();
+            let pr = json!({ "number": 12, "url": URL, "title": "Fix the parser", "state": "OPEN", "isDraft": false, "headRefOid": head(&dir), "mergeable": "MERGEABLE", "additions": 30, "deletions": 4, "changedFiles": files.len(), "files": files, "labels": [],
+                "statusCheckRollup": [{ "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS" }] });
+            std::fs::write(bin.join("pr.json"), pr.to_string()).unwrap();
+            let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+            let (m, _, captain) = limited_captain_on_dir(dir.clone(), Some(path));
+            // The built-in account's home is the real ~/.claude: a limit keeps the Approver off it.
+            m.delegates.limits().mark("claude", "You've hit your monthly spend limit", Some(unix_now() + 7 * 86_400));
+            m.set_global_settings(global::Settings { auto_merge: on, ..global::Settings::default() }).unwrap();
+            (m, dir, captain)
+        }
+
+        /// `author`'s turn on `model` pushes to PR #12 and ends.
+        fn finish_turn(m: &Machine, author: &str, model: Option<&str>) {
+            end_turn(m, author, model, true);
+        }
+
+        /// `author`'s turn on `model` ends, its transcript written as Claude Code writes it: the
+        /// prompt, a Bash call (`git push` when `pushes`, else a read of the pull request), the
+        /// `pr-link` line Claude Code writes while the branch has PR #12, and the turn's duration.
+        fn end_turn(m: &Machine, author: &str, model: Option<&str>, pushes: bool) {
+            write_turn(m, author, model, pushes);
+            m.record_event(done(author, "Opened PR #12."));
+        }
+
+        /// `end_turn`'s lines in the transcript, before the turn's end is told.
+        fn write_turn(m: &Machine, author: &str, model: Option<&str>, pushes: bool) {
+            write_turn_in(m, author, &format!("s-{author}"), model, pushes);
+        }
+
+        /// The transcript of the conversation `session`, which `author`'s tab holds.
+        fn transcript(m: &Machine, session: &str) -> PathBuf {
+            m.accounts.home(&m.accounts.get("work").unwrap()).join("projects/-app").join(format!("{session}.jsonl"))
+        }
+
+        /// `write_turn` into the conversation `session`.
+        fn write_turn_in(m: &Machine, author: &str, session: &str, model: Option<&str>, pushes: bool) {
+            use std::io::Write;
+            let work = m.accounts.get("work").unwrap();
+            let file = transcript(m, session);
+            m.tab(author, |t| (t.account, t.claude_session, t.model) = (work, Some(session.to_owned()), model.map(str::to_owned))).unwrap();
+            let command = if pushes { "git add -A && git commit -m 'Fix the parser' && git push -u origin fix" } else { "gh pr view 12 --json state" };
+            let at = "2026-12-07T10:00:00Z";
+            let lines = [
+                json!({ "type": "user", "timestamp": at, "isSidechain": false, "message": { "role": "user", "content": "Fix the parser." } }),
+                json!({ "type": "assistant", "timestamp": at, "isSidechain": false, "message": { "content": [{ "type": "tool_use", "id": "t1", "name": "Bash", "input": { "command": command } }] } }),
+                json!({ "type": "pr-link", "prNumber": 12, "prUrl": URL, "prRepository": "acme/site", "timestamp": at }),
+                json!({ "type": "assistant", "timestamp": at, "isSidechain": false, "message": { "content": [{ "type": "text", "text": "Done." }] } }),
+                json!({ "type": "system", "subtype": "turn_duration", "durationMs": 60_000 }),
+            ];
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap();
+            f.write_all(lines.map(|line| format!("{line}\n")).concat().as_bytes()).unwrap();
+        }
+
+        fn done(tab: &str, reply: &str) -> AgentEvent {
+            AgentEvent { status: AgentStatus::Done, cwd: None, message: None, tab: Some(tab.into()), session: None, title: None, resume_at: None, prompt: None, snapshot: None, permission_mode: None, hook_feedback: false, reply: Some(reply.into()) }
+        }
+
+        fn approver_tab(m: &Machine) -> String {
+            wait_for("the Approver", || m.approver_of_url(URL).is_some());
+            m.approver_of_url(URL).unwrap()
+        }
+
+        fn gh_log(dir: &Path) -> String {
+            std::fs::read_to_string(dir.join("bin/gh.log")).unwrap_or_default()
+        }
+
+        fn verdict(score: u8, size: &str, severity: &str) -> String {
+            format!("Checked the diff and the test.\n```json\n{{\"size\":\"{size}\",\"severity\":\"{severity}\",\"score\":{score},\"decision\":\"merge\",\"reasons\":[\"A parser fix with a test that ran.\"],\"always_human\":[]}}\n```")
+        }
+
+        /// The Approver replies `reply`; returns what pinned did on GitHub after it and what it kept.
+        fn judged(name: &str, files: &[&str], reply: &str) -> (String, Approval) {
+            judged_after(name, files, reply, |_, _| {})
+        }
+
+        /// `judged`, with `meanwhile` run on the machine and its folder while the Approver works.
+        fn judged_after(name: &str, files: &[&str], reply: &str, meanwhile: impl FnOnce(&Machine, &Path)) -> (String, Approval) {
+            let (m, dir, _) = captain_with_pr(name, true, files);
+            let approver = approver_tab(&m);
+            meanwhile(&m, &dir);
+            m.record_event(done(&approver, reply));
+            let kept = settled(&dir);
+            let log = gh_log(&dir);
+            let _ = std::fs::remove_dir_all(dir);
+            (log, kept)
+        }
+
+        /// What pinned kept once it reported on the pull request: its last word, which is kept
+        /// after `gh pr comment` starts, past any hold for now kept before.
+        fn settled(dir: &Path) -> Approval {
+            wait_for("the report on the pull request", || gh_log(dir).contains("pr comment"));
+            wait_for("the record", || approver::records(Some(&dir.join("config"))).last().is_some_and(|kept| !kept.retry));
+            approver::records(Some(&dir.join("config"))).pop().unwrap()
+        }
+
+        /// What the Captain in `captain` hears, once it holds `wanted`.
+        fn heard(m: &Machine, captain: &str, wanted: &str) -> String {
+            let told = std::cell::RefCell::new(String::new());
+            wait_for("the Captain hears", || {
+                if let Some((text, _, claim)) = m.delegates.claim_news(captain) {
+                    m.delegates.confirm_claim(claim);
+                    told.borrow_mut().push_str(&text);
+                }
+                told.borrow().contains(wanted)
+            });
+            told.into_inner()
+        }
+
+        /// An Approver that ended with no verdict, in `end`: its pull request waits for the user
+        /// with the one hold `why` accepts, the Captain hears, its tab closes, and the pull request
+        /// is free for the next Approver.
+        fn ended_without_verdict(name: &str, end: impl FnOnce(&Machine, &str), why: impl Fn(&str) -> bool) {
+            let (m, dir, captain) = captain_with_pr(name, true, &["src/parser.rs"]);
+            let approver = approver_tab(&m);
+            end(&m, &approver);
+            let kept = settled(&dir);
+            assert_eq!((kept.score, kept.outcome, kept.holds.len()), (None, Outcome::Human, 1), "{:?}", kept.holds);
+            assert!(why(&kept.holds[0]), "{:?}", kept.holds);
+            assert!(!merged(&gh_log(&dir)), "{}", gh_log(&dir));
+            let told = heard(&m, &captain, "espera sua revisão");
+            assert!(told.contains(&format!("[pinned] Approver on PR #12 ({URL}): no valid verdict, espera sua revisão: {}", kept.holds[0])), "{told}");
+            wait_for("the Approver's tab closed", || !m.tabs.lock().unwrap().contains_key(&approver));
+            assert!(!m.approvals.lock().unwrap().contains_key(URL), "the pull request is free for the next Approver");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn an_approver_whose_session_ends_before_its_verdict_leaves_it_for_the_human() {
+            let kill = |m: &Machine, approver: &str| {
+                let pid = || m.tab(approver, |t| t.session.as_ref().and_then(pty::Session::pid)).unwrap();
+                wait_for("the Approver's session", || pid().is_some());
+                let pid = pid().unwrap() as i32;
+                // SAFETY: the pid is the fake Approver's, which this test started and has not reaped.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            };
+            ended_without_verdict("approver-exited", kill, |why| why.starts_with("the Approver's session ended before its verdict ("));
+        }
+
+        #[test]
+        fn an_approver_closed_before_its_verdict_leaves_it_for_the_human() {
+            ended_without_verdict("approver-closed", |m, approver| assert!(!m.close_tab(approver)), |why| why == "the Approver was closed before its verdict");
+        }
+
+        #[test]
+        fn an_approver_whose_start_fails_leaves_it_for_the_human() {
+            let first_run = |m: &Machine, approver: &str| m.end_start(approver, "claude shows a sign-in screen".into());
+            ended_without_verdict("approver-start-failed", first_run, |why| why == "the Approver did not start: \"claude shows a sign-in screen\"");
+        }
+
+        /// What pinned kept first, once a record is there.
+        fn kept_first(dir: &Path) -> Approval {
+            wait_for("the record", || !approver::records(Some(&dir.join("config"))).is_empty());
+            approver::records(Some(&dir.join("config")))[0].clone()
+        }
+
+        /// The Approver step of PR #12 waits for the pull request watch's pass.
+        fn waiting(m: &Machine) -> bool {
+            matches!(m.approvals.lock().unwrap().get(URL), Some(Judging::Waiting { .. }))
+        }
+
+        #[test]
+        fn a_pull_request_pinned_cannot_read_waits_and_the_pr_watch_pass_starts_its_approver() {
+            let dir = temp("approver-no-view");
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            std::fs::write(dir.join("bin/view.fail"), "").unwrap();
+            let (m, dir, captain) = captain_with_pr_in(dir, true, &["src/parser.rs"]);
+            let kept = kept_first(&dir);
+            assert_eq!((kept.pr, kept.score, kept.outcome, kept.retry), (12, None, Outcome::Human, true));
+            assert_eq!(kept.holds, ["pinned could not read the pull request, so the Approver did not score it: HTTP 502: Bad Gateway"]);
+            let told = heard(&m, &captain, "espera sua revisão");
+            assert!(told.contains(&format!("[pinned] Approver on PR #12 ({URL}): no valid verdict, espera sua revisão: pinned could not read the pull request")) && told.contains("pinned looks again once that clears."), "{told}");
+            wait_for("the wait", || waiting(&m));
+            assert!(!gh_log(&dir).contains("pr comment"), "a hold for now is not the last word, so nothing goes on GitHub: {}", gh_log(&dir));
+            assert_eq!(m.tabs.lock().unwrap().keys().filter(|id| **id != captain).count(), 0, "no Approver opened");
+            m.read_watches();
+            assert_eq!(approver::records(Some(&dir.join("config"))).len(), 1, "the same hold again is not kept twice");
+            assert!(waiting(&m));
+            std::fs::remove_file(dir.join("bin/view.fail")).unwrap();
+            m.read_watches();
+            let approver = approver_tab(&m);
+            m.record_event(done(&approver, &verdict(91, "medium", "medium")));
+            let kept = settled(&dir);
+            assert_eq!((kept.outcome, kept.retry, kept.head), (Outcome::Merge, false, head(&dir)));
+            assert!(gh_log(&dir).contains(&format!("pr merge --auto --squash --match-head-commit {} -- {URL}\n", head(&dir))), "{}", gh_log(&dir));
+            wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        /// pinned starting again over a folder whose last Approver result on PR #12's head is
+        /// the hold for now `holds` (a last word when empty) of a 99 on a small, low change, with
+        /// the checks now passed, and the pull request in `state` on GitHub. Returns the machine
+        /// started again and its folder.
+        fn restarted_over(name: &str, holds: &[approver::Hold], state: &str) -> (Arc<Machine>, PathBuf) {
+            restarted_over_pr(name, holds, approver::verdict(&verdict(99, "small", "low")), |view| view.replace("\"OPEN\"", &format!("\"{state}\"")))
+        }
+
+        /// `restarted_over` with the Approver's `given` verdict and the pull request on GitHub as `on_github` makes it.
+        fn restarted_over_pr(name: &str, holds: &[approver::Hold], given: Result<approver::Verdict, approver::Hold>, on_github: impl Fn(String) -> String) -> (Arc<Machine>, PathBuf) {
+            let (m, dir, _) = captain_before_pr(temp(name), true, &["src/parser.rs"]);
+            let view = std::fs::read_to_string(dir.join("bin/pr.json")).unwrap();
+            std::fs::write(dir.join("bin/pr.json"), on_github(view)).unwrap();
+            git(&dir.join("app"), &["remote", "add", "origin", "https://github.com/acme/site.git"]);
+            let pr = approver::Pr { number: 12, url: URL.into(), head: head(&dir), ..approver::Pr::default() };
+            approver::record(Some(&dir.join("config")), Approval::new(&pr, &given, holds, unix_now())).unwrap();
+            m.quit();
+            drop(m);
+            (restarted(&dir), dir)
+        }
+
+        /// A machine started again over the folder `dir`, with its tabs restored.
+        fn restarted(dir: &Path) -> Arc<Machine> {
+            let path = format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").unwrap_or_default());
+            let after = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, thread_claude(dir))]), path_env: Some(path), ..launch() }, Some(dir.join("config")), None, |_| {});
+            after.restore_tabs();
+            after
+        }
+
+        #[test]
+        fn a_hold_for_now_from_before_a_restart_has_its_gate_checked_once_when_pinned_starts() {
+            let (m, dir) = restarted_over("approver-boot-held", &[approver::Hold::ForNow("checks still running: test".into())], "OPEN");
+            let kept = settled(&dir);
+            assert_eq!((kept.outcome, kept.retry, kept.score, kept.head), (Outcome::Merge, false, Some(99), head(&dir)), "{:?}", kept.holds);
+            let log = gh_log(&dir);
+            assert_eq!(log.lines().filter(|line| line.starts_with("pr view")).count(), 1, "one look at the gate: {log}");
+            assert!(log.contains(&format!("pr merge --auto --squash --match-head-commit {} -- {URL}\n", head(&dir))) && !log.contains("pr diff"), "the verdict its hold kept, no new Approver: {log}");
+            wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_last_word_from_before_a_restart_is_left_alone_when_pinned_starts() {
+            let (m, dir) = restarted_over("approver-boot-settled", &[approver::Hold::Checks("failing checks: test".into())], "OPEN");
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!((gh_log(&dir), m.approvals.lock().unwrap().contains_key(URL)), (String::new(), false));
+            assert_eq!(approver::records(Some(&dir.join("config"))).len(), 1);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_turn_that_did_not_push_starts_no_approver_though_its_transcript_links_the_pr() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-no-push"), true, &["src/parser.rs"]);
+            end_turn(&m, &captain, Some("claude-sonnet-5-5"), false);
+            wait_for("the turn read", || m.tab(&captain, |t| t.tally.turns).unwrap() == 1);
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!((m.approver_of_url(URL), gh_log(&dir)), (None, String::new()), "a turn that only read the pull request");
+            assert_eq!(m.tab(&captain, |t| t.tally.pr.clone()).unwrap().map(|pr| pr.number), Some(12), "the transcript links it");
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            let approver = approver_tab(&m);
+            m.record_event(done(&approver, &verdict(85, "small", "low")));
+            settled(&dir);
+            push_commit(&dir);
+            end_turn(&m, &captain, Some("claude-sonnet-5-5"), false);
+            wait_for("the turn read", || m.tab(&captain, |t| t.tally.turns).unwrap() == 3);
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(m.approver_of_url(URL), None, "a later turn that did not push leaves the new head alone too");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_push_starts_the_approver_though_another_reader_counted_its_turn_before_the_stats_of_its_end() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-late-stats"), true, &["src/parser.rs"]);
+            write_turn(&m, &captain, Some("claude-sonnet-5-5"), true);
+            assert_eq!(m.read_stats(&captain), Some(1), "the pass over working tabs read the turn's duration first");
+            m.record_event(done(&captain, "Opened PR #12."));
+            approver_tab(&m);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_read_only_session_that_pushed_starts_no_approver() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-read-only"), true, &["src/parser.rs"]);
+            m.tab(&captain, |t| t.permission_mode = Some("plan".into())).unwrap();
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            wait_for("the turn read", || m.tab(&captain, |t| t.tally.turns).unwrap() == 1);
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!((m.approver_of_url(URL), gh_log(&dir)), (None, String::new()));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn every_merge_method_github_refuses_is_named() {
+            let refuse = |_: &Machine, dir: &Path| std::fs::write(dir.join("bin/merge.fail"), "").unwrap();
+            let (log, kept) = judged_after("approver-refused", &["src/parser.rs"], &verdict(99, "small", "low"), refuse);
+            assert_eq!(log.lines().filter(|line| line.starts_with("pr merge --auto")).count(), 3, "{log}");
+            assert_eq!((kept.outcome, kept.holds), (Outcome::Human, vec!["GitHub did not take auto-merge: squash: gh: refused --squash; merge: gh: refused --merge; rebase: gh: refused --rebase".to_owned()]));
+        }
+
+        #[test]
+        fn the_approver_profiles_effort_reaches_its_launch() {
+            let dir = temp("approver-effort");
+            let mut tastes = Tastes::default();
+            tastes.set_worker_profiles(None, vec![crate::profiles::WorkerProfile { effort: Some("low".into()), ..approver::default_profile() }]).unwrap();
+            crate::taste::save(&tastes, Some(&dir.join("config"))).unwrap();
+            let (m, dir, _) = captain_with_pr_in(dir, true, &["src/parser.rs"]);
+            let approver = approver_tab(&m);
+            let args = dir.join(format!("claude.{approver}"));
+            wait_for("the Approver's start", || args.exists());
+            let args: Vec<String> = std::fs::read_to_string(args).unwrap().split('\0').map(str::to_owned).collect();
+            assert!(args.windows(2).any(|pair| pair == ["--effort", "low"]), "{args:?}");
+            assert_eq!(m.tab(&approver, |t| t.effort.clone()).unwrap().as_deref(), Some("low"));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        fn merged(log: &str) -> bool {
+            log.lines().any(|line| line.starts_with("pr merge"))
+        }
+
+        #[test]
+        fn ninety_one_on_a_medium_change_of_medium_severity_turns_on_github_auto_merge() {
+            let (log, kept) = judged("approver-91", &["src/parser.rs"], &verdict(91, "medium", "medium"));
+            assert!(log.contains(&format!("pr merge --auto --squash --match-head-commit {} -- {URL}\n", kept.head)) && kept.head.len() == 40, "{log}");
+            assert!(log.lines().filter(|line| line.starts_with("pr view")).count() == 2, "pinned read the pull request again before merging: {log}");
+            assert!(!log.contains("--admin"), "{log}");
+            assert!(log.contains("**pinned Approver** · score 91/100 · size medium · severity medium") && log.contains("Decision: **merge automático**"), "{log}");
+            assert_eq!((kept.score, kept.outcome, kept.holds), (Some(91), Outcome::Merge, vec![]));
+        }
+
+        #[test]
+        fn ninety_five_on_a_big_change_of_high_severity_is_left_for_the_human() {
+            let (log, kept) = judged("approver-95", &["src/parser.rs"], &verdict(95, "big", "high"));
+            assert!(!merged(&log), "{log}");
+            assert!(log.contains("Decision: **espera sua revisão**") && log.contains("- high severity on a big change"), "{log}");
+            assert_eq!((kept.score, kept.outcome, kept.holds), (Some(95), Outcome::Human, vec!["high severity on a big change".to_owned()]));
+        }
+
+        #[test]
+        fn eighty_five_does_not_merge() {
+            let (log, kept) = judged("approver-85", &["src/parser.rs"], &verdict(85, "small", "low"));
+            assert!(!merged(&log), "{log}");
+            assert_eq!((kept.outcome, kept.holds), (Outcome::Human, vec!["the score 85 is below the threshold 90".to_owned()]));
+        }
+
+        #[test]
+        fn a_release_file_or_an_auth_file_is_left_for_the_human_whatever_the_score() {
+            let (log, kept) = judged("approver-release", &["src/parser.rs", "scripts/release.sh"], &verdict(100, "small", "low"));
+            assert!(!merged(&log), "{log}");
+            assert_eq!((kept.outcome, kept.holds), (Outcome::Human, vec!["it touches release (scripts/release.sh), which always needs a person".to_owned()]));
+            let (log, kept) = judged("approver-auth", &["src/auth/login.rs"], &verdict(100, "small", "low"));
+            assert!(!merged(&log), "{log}");
+            assert_eq!((kept.outcome, kept.holds), (Outcome::Human, vec!["it touches auth (src/auth/login.rs), which always needs a person".to_owned()]));
+        }
+
+        #[test]
+        fn invalid_output_is_left_for_the_human() {
+            let (log, kept) = judged("approver-invalid", &["src/parser.rs"], "Looks great, merge it.");
+            assert!(!merged(&log), "{log}");
+            assert!(log.contains("**pinned Approver** · no valid verdict") && log.contains("Decision: **espera sua revisão**"), "{log}");
+            assert_eq!((kept.score, kept.outcome), (None, Outcome::Human));
+        }
+
+        #[test]
+        fn a_push_while_the_approver_works_leaves_the_pull_request_unmerged() {
+            let judged_head = std::cell::RefCell::new(String::new());
+            let push = |_: &Machine, dir: &Path| {
+                *judged_head.borrow_mut() = head(dir);
+                push_commit(dir);
+            };
+            let (log, kept) = judged_after("approver-pushed", &["src/parser.rs"], &verdict(99, "small", "low"), push);
+            assert!(!merged(&log), "{log}");
+            assert!(log.contains("- the head moved after the Approver read it"), "{log}");
+            assert_eq!((kept.head, kept.outcome, kept.holds), (judged_head.into_inner(), Outcome::Human, vec!["the head moved after the Approver read it".to_owned()]), "kept on the commit it judged");
+        }
+
+        #[test]
+        fn auto_merge_switched_off_while_the_approver_works_merges_nothing() {
+            let off = |m: &Machine, _: &Path| {
+                m.set_global_settings(global::Settings { auto_merge: false, ..m.global_settings() }).unwrap();
+            };
+            let (log, kept) = judged_after("approver-switched-off", &["src/parser.rs"], &verdict(99, "small", "low"), off);
+            assert!(!merged(&log), "{log}");
+            assert!(log.contains("Decision: **espera sua revisão**") && log.contains("- the owner turned auto-merge off while the Approver ran"), "{log}");
+            assert_eq!((kept.outcome, kept.holds), (Outcome::Human, vec!["the owner turned auto-merge off while the Approver ran".to_owned()]));
+        }
+
+        #[test]
+        fn checks_still_running_when_the_verdict_lands_wait_and_the_pr_watch_pass_merges_once_they_pass() {
+            let (m, dir, captain) = captain_with_pr("approver-running", true, &["src/parser.rs"]);
+            let approver = approver_tab(&m);
+            let done_json = std::fs::read_to_string(dir.join("bin/pr.json")).unwrap();
+            std::fs::write(dir.join("bin/pr.json"), done_json.replace("\"COMPLETED\"", "\"IN_PROGRESS\"").replace("\"SUCCESS\"", "\"\"")).unwrap();
+            m.record_event(done(&approver, &verdict(99, "small", "low")));
+            let kept = kept_first(&dir);
+            assert_eq!((kept.outcome, kept.retry, kept.score, kept.holds), (Outcome::Human, true, Some(99), vec!["checks still running: test".to_owned(), "no check has passed on it".to_owned()]));
+            wait_for("the wait", || waiting(&m));
+            heard(&m, &captain, "pinned looks again once that clears.");
+            m.read_watches();
+            assert!(waiting(&m) && !merged(&gh_log(&dir)), "still running: {}", gh_log(&dir));
+            std::fs::write(dir.join("bin/pr.json"), done_json.replace("\"MERGEABLE\"", "\"UNKNOWN\"")).unwrap();
+            m.read_watches();
+            assert!(waiting(&m) && !merged(&gh_log(&dir)), "GitHub still working out the merge: {}", gh_log(&dir));
+            std::fs::write(dir.join("bin/pr.json"), &done_json).unwrap();
+            m.read_watches();
+            let kept = settled(&dir);
+            let log = gh_log(&dir);
+            assert_eq!((kept.outcome, kept.retry, kept.score), (Outcome::Merge, false, Some(99)), "{:?}", kept.holds);
+            assert!(merged(&log) && log.contains("Decision: **merge automático**"), "{log}");
+            assert_eq!(log.lines().filter(|line| line.starts_with("pr diff")).count(), 1, "the verdict it had, no second Approver: {log}");
+            assert_eq!(log.lines().filter(|line| line.starts_with("pr comment")).count(), 1, "{log}");
+            assert_eq!(approver::records(Some(&dir.join("config"))).len(), 2, "the hold for now, then the last word");
+            assert!(!m.approvals.lock().unwrap().contains_key(URL));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        /// What the Captain in `captain` has been told and not heard yet.
+        fn news(m: &Machine, captain: &str) -> String {
+            let mut told = String::new();
+            while let Some((text, _, claim)) = m.delegates.claim_news(captain) {
+                m.delegates.confirm_claim(claim);
+                told.push_str(&text);
+            }
+            told
+        }
+
+        #[test]
+        fn a_pull_request_held_for_now_that_the_user_merged_or_closed_is_left_without_a_comment_or_a_notice() {
+            for state in ["MERGED", "CLOSED"] {
+                let (m, dir, captain) = captain_with_pr(&format!("approver-{}-by-hand", state.to_lowercase()), true, &["src/parser.rs"]);
+                let approver = approver_tab(&m);
+                let open = std::fs::read_to_string(dir.join("bin/pr.json")).unwrap();
+                std::fs::write(dir.join("bin/pr.json"), open.replace("\"COMPLETED\"", "\"IN_PROGRESS\"").replace("\"SUCCESS\"", "\"\"")).unwrap();
+                m.record_event(done(&approver, &verdict(99, "small", "low")));
+                wait_for("the wait", || waiting(&m));
+                heard(&m, &captain, "pinned looks again once that clears.");
+                std::fs::write(dir.join("bin/pr.json"), open.replace("\"OPEN\"", &format!("\"{state}\""))).unwrap();
+                m.read_watches();
+                wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
+                std::thread::sleep(Duration::from_millis(300));
+                let (told, log, records) = (news(&m, &captain), gh_log(&dir), approver::records(Some(&dir.join("config"))));
+                assert_eq!(told, "", "{state}: the Captain hears nothing");
+                assert!(!log.contains("pr comment") && !merged(&log), "{state}: {log}");
+                assert!(records.is_empty(), "{state}: the hold for now is gone, so no start retries it and no list shows it: {records:?}");
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+
+        #[test]
+        fn a_hold_for_now_from_before_a_restart_on_a_pull_request_the_user_merged_or_closed_is_left_alone() {
+            for state in ["MERGED", "CLOSED"] {
+                let (m, dir) = restarted_over(&format!("approver-boot-{}", state.to_lowercase()), &[approver::Hold::ForNow("checks still running: test".into())], state);
+                wait_for("the hold for now dropped", || approver::records(Some(&dir.join("config"))).is_empty());
+                wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
+                std::thread::sleep(Duration::from_millis(300));
+                let (log, records) = (gh_log(&dir), approver::records(Some(&dir.join("config"))));
+                assert!(!log.contains("pr comment") && !merged(&log), "{state}: {log}");
+                assert!(records.is_empty(), "{state}: {records:?}");
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+
+        #[test]
+        fn a_hold_for_now_with_no_verdict_on_a_pull_request_closed_since_is_kept_as_left_alone() {
+            let dir = temp("approver-no-view-closed");
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            std::fs::write(dir.join("bin/view.fail"), "").unwrap();
+            let (m, dir, _) = captain_with_pr_in(dir, true, &["src/parser.rs"]);
+            kept_first(&dir);
+            wait_for("the wait", || waiting(&m));
+            std::fs::remove_file(dir.join("bin/view.fail")).unwrap();
+            let open = std::fs::read_to_string(dir.join("bin/pr.json")).unwrap();
+            std::fs::write(dir.join("bin/pr.json"), open.replace("\"OPEN\"", "\"CLOSED\"")).unwrap();
+            m.read_watches();
+            wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
+            let records = approver::records(Some(&dir.join("config")));
+            assert!(records.is_empty(), "no restart looks at it again: {records:?}");
+            assert!(!gh_log(&dir).contains("pr comment"), "{}", gh_log(&dir));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_diff_pinned_cannot_read_waits_without_an_approver() {
+            let dir = temp("approver-no-diff");
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            std::fs::write(dir.join("bin/diff.fail"), "").unwrap();
+            let (m, dir, captain) = captain_with_pr_in(dir, true, &["src/parser.rs"]);
+            let kept = kept_first(&dir);
+            let log = gh_log(&dir);
+            assert!(!merged(&log) && !log.contains("pr comment"), "{log}");
+            assert_eq!((kept.score, kept.outcome, kept.retry), (None, Outcome::Human, true));
+            assert!(kept.holds[0].starts_with("pinned could not read the diff, so the Approver did not score it: could not find pull request diff"), "{:?}", kept.holds);
+            assert_eq!(m.tabs.lock().unwrap().keys().filter(|id| **id != captain).count(), 0, "no Approver opened");
+            wait_for("the wait", || waiting(&m));
+            std::fs::remove_file(dir.join("bin/diff.fail")).unwrap();
+            m.read_watches();
+            approver_tab(&m);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn two_turn_ends_of_the_approver_settle_once_and_its_tab_closes() {
+            let (m, dir, _) = captain_with_pr("approver-twice", true, &["src/parser.rs"]);
+            let approver = approver_tab(&m);
+            m.record_event(done(&approver, &verdict(85, "small", "low")));
+            m.record_event(done(&approver, &verdict(99, "small", "low")));
+            settled(&dir);
+            wait_for("the Approver's tab closed", || !m.tabs.lock().unwrap().contains_key(&approver));
+            std::thread::sleep(Duration::from_millis(500));
+            let log = gh_log(&dir);
+            assert_eq!(log.lines().filter(|line| line.starts_with("pr comment")).count(), 1, "{log}");
+            assert!(!merged(&log), "{log}");
+            assert_eq!(approver::records(Some(&dir.join("config"))).len(), 1);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn with_auto_merge_off_the_approver_does_not_start() {
+            let (m, dir, captain) = captain_with_pr("approver-off", false, &["src/parser.rs"]);
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(m.approver_of_url(URL), None);
+            assert_eq!(gh_log(&dir), "", "pinned did not even read the pull request");
+            assert_eq!(m.tabs.lock().unwrap().keys().filter(|id| **id != captain).count(), 0, "no tab opened");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn the_approver_is_a_new_read_only_session_never_the_worker_that_opened_the_pr_and_the_captain_hears_it() {
+            let (m, dir, captain) = captain_with_pr("approver-worker", true, &["src/parser.rs"]);
+            let first = approver_tab(&m);
+            m.record_event(done(&first, &verdict(85, "small", "low")));
+            settled(&dir);
+            // The worker's turn end prices its usage, which would download the rates.
+            std::fs::write(dir.join("config/usage-model-rates.json"), "{}").unwrap();
+            let started = delegate_task(&m, &captain, work(None, None));
+            let worker = started["tabId"].as_str().unwrap().to_owned();
+            let pushed = push_commit(&dir);
+            finish_turn(&m, &worker, Some("claude-sonnet-5-5"));
+            let approver = approver_tab(&m);
+            assert!(approver != worker && approver != captain, "the Approver is its own session");
+            let (read_only, spawned_by, env, model, session, tree) = m.tab(&approver, |t| (t.read_only, t.spawned_by.clone(), t.env.clone(), t.model.clone(), t.claude_session.clone(), t.made.clone())).unwrap();
+            assert_eq!((read_only, spawned_by.as_deref(), env, session), (true, Some(worker.as_str()), vec![], None), "a fresh read-only session under the worker");
+            assert_ne!(model.as_deref(), Some("claude-sonnet-5-5"), "another model than the worker's");
+            let tree = tree.expect("the Approver's tab owns its worktree");
+            assert_eq!(workspace::run(&tree, None, "git", &["rev-parse", "HEAD"]).ok().unwrap().trim(), pushed, "the pull request's head, not the author's folder");
+            let args = dir.join(format!("claude.{approver}"));
+            wait_for("the Approver's start", || args.exists());
+            let args = std::fs::read_to_string(args).unwrap();
+            assert_eq!(args.split('\0').next().map(PathBuf::from), Some(dunce::canonicalize(&tree).unwrap()), "it runs in that worktree");
+            assert!(args.contains(approver::DEFAULT_PROMPT) && args.contains("<pr>\nChanged files (34 lines):\nsrc/parser.rs") && !args.contains("--resume"), "{args}");
+            assert!(!m.close_tab(&worker));
+            assert!(tree.is_dir(), "closing the author keeps the Approver's worktree");
+            m.record_event(done(&approver, &verdict(91, "medium", "medium")));
+            wait_for("the worker's PR settled", || m.approver_of_url(URL).is_none());
+            let told = heard(&m, &captain, "score 91/100");
+            assert!(told.contains(&format!("[pinned] Approver on PR #12 ({URL}): score 91/100, merge automático.")), "the Captain hears, though the worker's tab is gone: {told}");
+            assert!(gh_log(&dir).contains(&format!("pr merge --auto --squash --match-head-commit {pushed} -- {URL}")), "{}", gh_log(&dir));
+            wait_for("the Approver's worktree dropped with its tab", || !tree.exists());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        /// What the PR list shows on PR #12 at `head` from what pinned kept in `dir`.
+        fn listed(dir: &Path, head: &str) -> Option<Approval> {
+            let row = pulls::Row {
+                host: "github.com".into(),
+                number: 12,
+                title: "Fix the parser".into(),
+                url: URL.into(),
+                repo: "acme/site".into(),
+                author: "me".into(),
+                author_name: String::new(),
+                avatar: String::new(),
+                state: pulls::State::Open,
+                conflicting: false,
+                review: None,
+                checks: None,
+                additions: 30,
+                deletions: 4,
+                created_at: String::new(),
+                updated_at: String::new(),
+                head: "fix".into(),
+                head_oid: head.into(),
+                base: "main".into(),
+                labels: vec![],
+                group: pulls::Group::Authored,
+                merge_methods: vec![],
+                stack: None,
+                approval: None,
+            };
+            let mut rows = [row];
+            pulls::with_approvals(&mut rows, &approver::records(Some(&dir.join("config"))));
+            let [row] = rows;
+            row.approval
+        }
+
+        /// PR #12 held for now with its checks running, then `left` on GitHub by the user: pinned
+        /// leaves it without a comment, a notice or a hold on the PR list. The same commit, open and
+        /// not a draft again, is judged when the next turn pushes.
+        fn left_then_back(name: &str, left: impl Fn(&str) -> String) {
+            let (m, dir, captain) = captain_with_pr(name, true, &["src/parser.rs"]);
+            let approver = approver_tab(&m);
+            let open = std::fs::read_to_string(dir.join("bin/pr.json")).unwrap();
+            std::fs::write(dir.join("bin/pr.json"), open.replace("\"COMPLETED\"", "\"IN_PROGRESS\"").replace("\"SUCCESS\"", "\"\"")).unwrap();
+            m.record_event(done(&approver, &verdict(99, "small", "low")));
+            wait_for("the wait", || waiting(&m));
+            heard(&m, &captain, "pinned looks again once that clears.");
+            std::fs::write(dir.join("bin/pr.json"), left(&open)).unwrap();
+            m.read_watches();
+            wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
+            std::thread::sleep(Duration::from_millis(300));
+            let (told, log) = (news(&m, &captain), gh_log(&dir));
+            assert_eq!(told, "", "the Captain hears nothing");
+            assert!(!log.contains("pr comment") && !merged(&log), "{log}");
+            assert_eq!(listed(&dir, &head(&dir)), None, "no hold on the PR list: {:?}", approver::records(Some(&dir.join("config"))));
+            std::fs::write(dir.join("bin/pr.json"), &open).unwrap();
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            let again = approver_tab(&m);
+            m.record_event(done(&again, &verdict(99, "small", "low")));
+            let kept = settled(&dir);
+            assert_eq!((kept.outcome, kept.retry, kept.score, kept.head), (Outcome::Merge, false, Some(99), head(&dir)), "{:?}", kept.holds);
+            assert!(merged(&gh_log(&dir)), "{}", gh_log(&dir));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_draft_the_user_made_ready_on_the_same_commit_is_judged_at_the_next_push() {
+            left_then_back("approver-draft-ready", |open| open.replace("\"isDraft\":false", "\"isDraft\":true"));
+        }
+
+        #[test]
+        fn a_pull_request_the_user_closed_and_reopened_on_the_same_commit_is_judged_at_the_next_push() {
+            left_then_back("approver-closed-reopened", |open| open.replace("\"OPEN\"", "\"CLOSED\""));
+        }
+
+        #[test]
+        fn a_hold_for_now_from_before_a_restart_on_a_draft_is_left_alone_and_the_commit_is_not_settled() {
+            let (m, dir) = restarted_over_pr("approver-boot-draft", &[approver::Hold::ForNow("checks still running: test".into())], approver::verdict(&verdict(99, "small", "low")), |view| view.replace("\"isDraft\":false", "\"isDraft\":true"));
+            wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
+            std::thread::sleep(Duration::from_millis(300));
+            let records = approver::records(Some(&dir.join("config")));
+            assert!(!approver::settled(&records, URL, &head(&dir)), "{records:?}");
+            assert_eq!(listed(&dir, &head(&dir)), None, "no hold on the PR list: {records:?}");
+            assert!(!records.iter().any(|kept| kept.retry), "no start looks at it again: {records:?}");
+            let log = gh_log(&dir);
+            assert!(!log.contains("pr comment") && !merged(&log), "{log}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        /// A machine started again over a folder whose Captain's conversation (`s-<old tab>`) holds
+        /// one turn that pushed PR #12 and ended. Returns the machine, the folder, the restored
+        /// Captain's tab and its session.
+        fn restarted_over_a_pushed_turn(name: &str) -> (Arc<Machine>, PathBuf, String, String) {
+            let (m, dir, captain) = captain_before_pr(temp(name), true, &["src/parser.rs"]);
+            write_turn(&m, &captain, Some("claude-sonnet-5-5"), true);
+            let session = format!("s-{captain}");
+            m.quit();
+            drop(m);
+            let after = restarted(&dir);
+            let restored = after.tabs.lock().unwrap().iter().find(|(_, t)| t.claude_session.as_deref() == Some(session.as_str())).map(|(id, _)| id.clone()).expect("the Captain came back");
+            (after, dir, restored, session)
+        }
+
+        /// `captain`'s next turn pushes nothing, and ends; pinned waits to see it start no Approver.
+        fn next_turn_pushes_nothing(m: &Machine, dir: &Path, captain: &str, session: &str) {
+            wait_for("the old turn read", || m.tab(captain, |t| t.tally.turns).unwrap() == 1);
+            let logged = gh_log(dir);
+            write_turn_in(m, captain, session, Some("claude-sonnet-5-5"), false);
+            m.record_event(done(captain, "Looked at PR #12."));
+            wait_for("the new turn read", || m.tab(captain, |t| t.tally.turns).unwrap() == 2);
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!((m.approver_of_url(URL), gh_log(dir)), (None, logged), "the push of the turn before the restart is not this turn's");
+        }
+
+        #[test]
+        fn a_restart_over_a_transcript_whose_push_ended_does_not_judge_it_at_a_later_turn_that_pushed_nothing() {
+            let (m, dir, captain, session) = restarted_over_a_pushed_turn("approver-restart-pushed");
+            next_turn_pushes_nothing(&m, &dir, &captain, &session);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_session_that_ended_and_resumed_does_not_judge_the_push_of_a_turn_before_the_end_at_a_later_turn_that_pushed_nothing() {
+            let (m, dir, captain) = captain_with_pr("approver-resumed", true, &["src/parser.rs"]);
+            let approver = approver_tab(&m);
+            m.record_event(done(&approver, &verdict(85, "small", "low")));
+            settled(&dir);
+            wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
+            push_commit(&dir);
+            m.end_session(&captain, Some(0));
+            assert!(m.tab(&captain, |t| t.ended_session.is_some()).unwrap(), "the conversation is kept to resume");
+            m.start_claude(&captain, 80, 24).unwrap();
+            let session = m.tab(&captain, |t| t.claude_session.clone()).unwrap().expect("the conversation resumed");
+            next_turn_pushes_nothing(&m, &dir, &captain, &session);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_push_after_the_transcript_was_replaced_by_a_shorter_one_is_judged() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-shrunk"), true, &["src/parser.rs"]);
+            end_turn(&m, &captain, Some("claude-sonnet-5-5"), false);
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            let approver = approver_tab(&m);
+            m.record_event(done(&approver, &verdict(85, "small", "low")));
+            settled(&dir);
+            wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
+            std::fs::remove_file(transcript(&m, &format!("s-{captain}"))).unwrap();
+            push_commit(&dir);
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            approver_tab(&m);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_push_while_an_approver_runs_is_judged_when_that_approver_ends_on_the_old_head() {
+            let (m, dir, captain) = captain_with_pr("approver-head-moved", true, &["src/parser.rs"]);
+            let first = approver_tab(&m);
+            let pushed = push_commit(&dir);
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            wait_for("the turn read", || m.tab(&captain, |t| t.tally.turns).unwrap() == 1);
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(m.approver_of_url(URL), Some(first.clone()), "one Approver at a time");
+            m.record_event(done(&first, &verdict(99, "small", "low")));
+            wait_for("the Approver of the new head", || m.approver_of_url(URL).is_some_and(|tab| tab != first));
+            let second = approver_tab(&m);
+            m.record_event(done(&second, &verdict(99, "small", "low")));
+            wait_for("the merge of the new head", || gh_log(&dir).contains(&format!("pr merge --auto --squash --match-head-commit {pushed} -- {URL}\n")));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_room_seats_push_held_while_the_room_was_open_goes_to_the_approver_when_the_captain_closes_it() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-room"), true, &["src/parser.rs"]);
+            m.set_local_taste(&taste::TasteScope::Captains, TastePatch { tier: Some(taste::Tier::High), parallel: Some(2), ..TastePatch::default() }).unwrap();
+            let open = crate::team_tools::request("room_open", &json!({ "brief": "Fix the parser.", "seats": [{ "name": "Ana" }, { "name": "Beto" }] })).unwrap();
+            let body: Value = serde_json::from_str(&m.team_tool(Some(&captain), None, open).unwrap()).unwrap();
+            let seat_tab = body["seats"][0]["tab"].as_str().unwrap().to_owned();
+            let task = m.tab(&seat_tab, |t| t.task.clone()).unwrap().expect("the seat's task");
+            assert!(m.room_keeps_seat(&task));
+            // The seat's turn end prices its usage, which would download the rates.
+            std::fs::write(dir.join("config/usage-model-rates.json"), "{}").unwrap();
+            finish_turn(&m, &seat_tab, Some("claude-sonnet-5-5"));
+            wait_for("the turn read", || m.tab(&seat_tab, |t| t.tally.turns).unwrap() == 1);
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!((m.approver_of_url(URL), gh_log(&dir)), (None, String::new()), "the room holds the seat open");
+            let close = crate::team_tools::request("room_close", &json!({ "reason": "enough" })).unwrap();
+            m.team_tool(Some(&captain), None, close).unwrap();
+            approver_tab(&m);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_turn_end_another_reader_already_counted_does_not_wait_for_a_line_that_is_read() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-counted-stats"), true, &["src/parser.rs"]);
+            write_turn(&m, &captain, Some("claude-sonnet-5-5"), true);
+            assert_eq!(m.read_stats(&captain), Some(1));
+            let told = Instant::now();
+            m.record_event(done(&captain, "Opened PR #12."));
+            approver_tab(&m);
+            assert!(told.elapsed() < Duration::from_secs(3), "{:?}", told.elapsed());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_hold_for_now_from_before_a_restart_starts_an_approver_on_another_model_than_its_authors() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-boot-model"), true, &["src/parser.rs"]);
+            write_turn(&m, &captain, Some("claude-sonnet-5-5"), false);
+            git(&dir.join("app"), &["remote", "add", "origin", "https://github.com/acme/site.git"]);
+            let pr = approver::Pr { number: 12, url: URL.into(), head: head(&dir), ..approver::Pr::default() };
+            let hold = approver::Hold::ForNow("pinned could not read the diff, so the Approver did not score it: HTTP 502".into());
+            approver::record(Some(&dir.join("config")), Approval::new(&pr, &Err(hold.clone()), &[hold], unix_now())).unwrap();
+            m.quit();
+            drop(m);
+            let after = restarted(&dir);
+            let approver = approver_tab(&after);
+            let model = after.tab(&approver, |t| t.model.clone()).unwrap();
+            assert_ne!(model.as_deref(), Some("claude-sonnet-5-5"), "another model than the author's");
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }

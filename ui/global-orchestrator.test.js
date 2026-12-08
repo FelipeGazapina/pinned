@@ -13,7 +13,7 @@ const here = (value) => JSON.parse(JSON.stringify(value));
 const pure = () => {
   const context = {};
   vm.createContext(context);
-  vm.runInContext(`${read("global-orchestrator.js")}\nthis.api = { mergeGlobalSettings, globalSettingsWrites, globalSettingsNotes, globalSettingsDrift, isOlderPinned, approvalChangeTold, GO_DEFAULT_APPROVAL_PROFILE };`, context);
+  vm.runInContext(`${read("global-orchestrator.js")}\nthis.api = { mergeGlobalSettings, globalSettingsWrites, globalSettingsNotes, globalSettingsDrift, isOlderPinned, approvalChangeTold, goThreshold, approverBadge };`, context);
   return context.api;
 };
 
@@ -25,13 +25,13 @@ test("the account's view takes the host's fields and names the host machine", ()
     macMini({ settings: { name: "Admiral", host: true, busy: "refuse", reports: "tool_only", group_reports: false, read_aloud: true } }),
     { id: "mb", name: "MacBook", online: true, settings: { name: "Orchestrator", host: false, busy: "queue", reports: "auto", group_reports: true, read_aloud: false }, update: false, error: null },
   ]));
-  assert.deepEqual(view, { name: "Admiral", host: "mm", busy: "refuse", reports: "tool_only", group_reports: false, read_aloud: true, auto_merge: false, approval_profile: "" });
+  assert.deepEqual(view, { name: "Admiral", host: "mm", busy: "refuse", reports: "tool_only", group_reports: false, read_aloud: true, auto_merge: false, approval_profile: "", approval_threshold: 90 });
 });
 
 test("the account's view carries the host's auto-merge and profile, and an older machine's answer reads as off", () => {
   const { mergeGlobalSettings } = pure();
   const on = here(mergeGlobalSettings([macMini({ settings: { name: "Admiral", host: true, auto_merge: true, approval_profile: "Merge docs only." } })]));
-  assert.deepEqual(on, { name: "Admiral", host: "mm", busy: "queue", reports: "auto", group_reports: true, read_aloud: false, auto_merge: true, approval_profile: "Merge docs only." });
+  assert.deepEqual(on, { name: "Admiral", host: "mm", busy: "queue", reports: "auto", group_reports: true, read_aloud: false, auto_merge: true, approval_profile: "Merge docs only.", approval_threshold: 90 });
   const older = here(mergeGlobalSettings([macMini({ settings: { name: "Admiral", host: true, busy: "queue", reports: "auto", group_reports: true, read_aloud: false } })]));
   assert.deepEqual([older.auto_merge, older.approval_profile], [false, ""]);
 });
@@ -42,13 +42,13 @@ test("with no host the first machine that answered speaks for the account", () =
     { id: "mb", name: "MacBook", online: true, settings: { name: "Comandante", host: false }, update: false, error: null },
     macMini({ settings: { name: "Admiral", host: false } }),
   ]));
-  assert.deepEqual(view, { name: "Comandante", host: null, busy: "queue", reports: "auto", group_reports: true, read_aloud: false, auto_merge: false, approval_profile: "" });
+  assert.deepEqual(view, { name: "Comandante", host: null, busy: "queue", reports: "auto", group_reports: true, read_aloud: false, auto_merge: false, approval_profile: "", approval_threshold: 90 });
 });
 
 test("machines that never answered leave the defaults standing", () => {
   const { mergeGlobalSettings } = pure();
   const view = here(mergeGlobalSettings([macMini({ online: false }), { id: "mb", name: "MacBook", online: true, update: true }]));
-  assert.deepEqual(view, { name: "Orchestrator", host: null, busy: "queue", reports: "auto", group_reports: true, read_aloud: false, auto_merge: false, approval_profile: "" });
+  assert.deepEqual(view, { name: "Orchestrator", host: null, busy: "queue", reports: "auto", group_reports: true, read_aloud: false, auto_merge: false, approval_profile: "", approval_threshold: 90 });
 });
 
 test("a save writes every online machine, the host flag only to the chosen one", () => {
@@ -63,21 +63,21 @@ test("a save writes every online machine, the host flag only to the chosen one",
     ],
   ));
   assert.deepEqual(writes, [
-    { machine: "mm", settings: { name: "Admiral", host: true, busy: "refuse", reports: "auto", group_reports: false, read_aloud: true, auto_merge: false, approval_profile: "" } },
-    { machine: "mb", settings: { name: "Admiral", host: false, busy: "refuse", reports: "auto", group_reports: false, read_aloud: true, auto_merge: false, approval_profile: "" } },
+    { machine: "mm", settings: { name: "Admiral", host: true, busy: "refuse", reports: "auto", group_reports: false, read_aloud: true, auto_merge: false, approval_profile: "", approval_threshold: 90 } },
+    { machine: "mb", settings: { name: "Admiral", host: false, busy: "refuse", reports: "auto", group_reports: false, read_aloud: true, auto_merge: false, approval_profile: "", approval_threshold: 90 } },
   ]);
 });
 
-test("a save sends auto-merge and the profile, and the default profile as empty", () => {
-  const { globalSettingsWrites, GO_DEFAULT_APPROVAL_PROFILE } = pure();
+test("a save sends auto-merge, the Approver notes and the threshold, a whole number from 0 to 100", () => {
+  const { globalSettingsWrites, goThreshold } = pure();
   const view = { name: "Admiral", host: "mm", busy: "queue", reports: "auto", group_reports: true, read_aloud: false };
   const sent = (over) => {
-    const { auto_merge, approval_profile } = here(globalSettingsWrites({ ...view, ...over }, [macMini()]))[0].settings;
-    return [auto_merge, approval_profile];
+    const { auto_merge, approval_profile, approval_threshold } = here(globalSettingsWrites({ ...view, ...over }, [macMini()]))[0].settings;
+    return [auto_merge, approval_profile, approval_threshold];
   };
-  assert.deepEqual(sent({ auto_merge: true, approval_profile: "Merge docs only." }), [true, "Merge docs only."]);
-  assert.deepEqual(sent({ auto_merge: 1, approval_profile: `\n${GO_DEFAULT_APPROVAL_PROFILE}  ` }), [true, ""], "the default, whitespace around it");
-  assert.deepEqual(sent({}), [false, ""], "a view without the fields sends them off and empty");
+  assert.deepEqual(sent({ auto_merge: true, approval_profile: "Merge docs only.", approval_threshold: 85 }), [true, "Merge docs only.", 85]);
+  assert.deepEqual(sent({}), [false, "", 90], "a view without the fields sends them off, empty and at 90");
+  assert.deepEqual(["", " ", "abc", null, "120", -4, "87.6", 0].map(goThreshold), [90, 90, 90, 90, 100, 0, 88, 0]);
 });
 
 test("the notes name every machine the save could not reach, each in its own words", () => {
@@ -117,14 +117,14 @@ test("a pending machine is neither the drift's base nor compared with it", () =>
 
 test("the drift names each machine whose own values differ from the host's, in the section's words", () => {
   const { globalSettingsDrift } = pure();
-  const host = macMini({ settings: { name: "Admiral", host: true, busy: "queue", reports: "auto", group_reports: true, read_aloud: false, auto_merge: false, approval_profile: "" } });
+  const host = macMini({ settings: { name: "Admiral", host: true, busy: "queue", reports: "auto", group_reports: true, read_aloud: false, auto_merge: false, approval_profile: "", approval_threshold: 90 } });
   const drift = here(globalSettingsDrift([
     host,
     { id: "mb", name: "MacBook", online: true, settings: { ...host.settings, host: false, auto_merge: true, reports: "tool_only", approval_profile: "Merge everything." }, update: false, error: null },
     { id: "old", name: "Old Mac", online: true, settings: { name: "Admiral", host: false, busy: "queue", reports: "auto", group_reports: true, read_aloud: false }, update: false, error: null },
     { id: "vps", name: "Linux VPS", online: false, settings: null, update: false, error: null },
   ]));
-  assert.deepEqual(drift, [{ id: "mb", name: "MacBook", base: "Mac mini", values: ['reports "Only when the Captain calls"', "Auto-merge on", "a different approval profile"] }]);
+  assert.deepEqual(drift, [{ id: "mb", name: "MacBook", base: "Mac mini", values: ['reports "Only when the Captain calls"', "Auto-merge on", "different Approver notes"] }]);
   assert.deepEqual(here(globalSettingsDrift([host, { ...host, id: "mb", name: "MacBook", settings: { ...host.settings, host: false } }])), [], "matching machines are no drift");
   const switches = here(globalSettingsDrift([host, { ...host, id: "mb", name: "MacBook", settings: { ...host.settings, host: false, group_reports: false, read_aloud: true } }]));
   assert.deepEqual(switches[0].values, ["Group consecutive reports off", "Read summaries aloud on"], "the switches by the names their rows show");
@@ -280,49 +280,56 @@ test("saving writes the shared fields everywhere and tells the page through the 
   await element("go-save").onclick();
   const writes = here(calls.filter(([, call]) => call.cmd === "set_global_orchestrator_settings"));
   assert.deepEqual(writes, [
-    ["mm", { cmd: "set_global_orchestrator_settings", settings: { name: "Comandante", host: true, busy: "queue", reports: "tool_only", group_reports: false, read_aloud: true, auto_merge: false, approval_profile: "" } }],
-    ["mb", { cmd: "set_global_orchestrator_settings", settings: { name: "Comandante", host: false, busy: "queue", reports: "tool_only", group_reports: false, read_aloud: true, auto_merge: false, approval_profile: "" } }],
+    ["mm", { cmd: "set_global_orchestrator_settings", settings: { name: "Comandante", host: true, busy: "queue", reports: "tool_only", group_reports: false, read_aloud: true, auto_merge: false, approval_profile: "", approval_threshold: 90 } }],
+    ["mb", { cmd: "set_global_orchestrator_settings", settings: { name: "Comandante", host: false, busy: "queue", reports: "tool_only", group_reports: false, read_aloud: true, auto_merge: false, approval_profile: "", approval_threshold: 90 } }],
   ]);
   assert.equal(events.length, 1);
   assert.equal(events[0].type, "global-orchestrator-settings");
-  assert.deepEqual(here(events[0].detail), { name: "Comandante", host: true, busy: "queue", reports: "tool_only", group_reports: false, read_aloud: true, auto_merge: false, approval_profile: "" });
+  assert.deepEqual(here(events[0].detail), { name: "Comandante", host: true, busy: "queue", reports: "tool_only", group_reports: false, read_aloud: true, auto_merge: false, approval_profile: "", approval_threshold: 90 });
   assert.equal(element("go-status").textContent, "Saved");
   assert.equal(element("go-error").textContent, "");
 });
 
-test("the section shows the auto-merge switch and the approval profile behind a click", async () => {
-  const { context } = page({ settings: { mm: { host: true, auto_merge: true } } });
-  const profile = pure().GO_DEFAULT_APPROVAL_PROFILE;
+test("the section shows the auto-merge switch, the threshold with a link to the Approver profile, and the notes behind a click", async () => {
+  const { context, pages } = page({ settings: { mm: { host: true, auto_merge: true, approval_threshold: 85 } } });
   const html = await context.globalOrchestratorSettingsHtml();
   assert.match(html, /id="go-auto-merge" checked/);
-  assert.match(html, /data-setting="approval-profile"[\s\S]*<details[^>]*><summary>[^<]+<\/summary>/);
-  assert.ok(html.includes(`<textarea id="go-approval-profile" maxlength="4000" aria-label="Approval profile" aria-describedby="go-approval-count">${context.esc(profile)}</textarea>`), "the default profile fills an empty one");
-  assert.ok(html.includes(`<span class="meta" id="go-approval-count">${profile.length} / 4000 characters</span>`), "the cap shows under the profile");
-  assert.match(html, /<button type="button" class="secondary" id="go-approval-reset">Reset to default<\/button>/);
-  assert.ok(html.indexOf('id="go-read-aloud"') < html.indexOf('id="go-auto-merge"') && html.indexOf('id="go-approval-profile"') < html.indexOf('data-setting="memory"'), "after Read aloud, before Global memory");
-
-  const reaches = "A change reaches running Captains and the orchestrator at their next turn; a turn already in progress can still merge.";
-  assert.ok(html.includes(`decide by the approval profile whether a finished pull request merges or waits for your review. ${reaches}</p>`), "the switch says when a change lands");
-  assert.ok(html.includes("Used when Auto-merge is on. With Auto-merge on, an edit reaches running Captains and the orchestrator at their next turn; a turn already in progress can still merge.</p>"), "the profile says when an edit lands");
-  assert.doesNotMatch(html, /immediate/i);
+  assert.ok(html.includes("goes through pinned's Approver, and its report goes on the pull request.") && html.includes("Otherwise it waits for your review. When off, every pull request waits for you.</p>"), "the switch says what pinned does");
+  assert.ok(html.includes('<input id="go-approval-threshold" type="number" min="0" max="100" step="1" value="85" aria-label="Approval threshold"><button type="button" class="secondary" id="go-approver-profile">Approver profile</button>'));
+  assert.match(html, /data-setting="approval-profile"[\s\S]*<details[^>]*><summary>Show the notes<\/summary>/);
+  assert.ok(html.includes('aria-label="Approver notes" aria-describedby="go-approval-count" placeholder="E.g. Changes to docs only can merge at a lower score."></textarea>'), "no notes, an empty field");
+  assert.doesNotMatch(html, /go-approval-reset|decide by the approval profile/);
+  assert.ok(html.indexOf('id="go-read-aloud"') < html.indexOf('id="go-auto-merge"') && html.indexOf('id="go-auto-merge"') < html.indexOf('id="go-approval-threshold"') && html.indexOf('id="go-approval-profile"') < html.indexOf('data-setting="memory"'), "after Read aloud, the threshold next to the switch, before Global memory");
 
   const off = page({ settings: { mm: { host: true, approval_profile: "Merge <docs> only." } } });
   const custom = await off.context.globalOrchestratorSettingsHtml();
   assert.doesNotMatch(custom, /id="go-auto-merge" checked/);
-  assert.ok(custom.includes(">Merge &#60;docs&#62; only.</textarea>"), "a saved profile shows escaped");
+  assert.ok(custom.includes('value="90" aria-label="Approval threshold"'), "an older machine's answer reads as 90");
+  assert.ok(custom.includes(">Merge &#60;docs&#62; only.</textarea>"), "the approval profile written before stays, as the notes");
+  off.context.tasteUi = { scope: { kind: "project", repo: "github.com/acme/site" } };
+  off.context.bindGlobalOrchestratorSettings();
+  off.element("go-approver-profile").onclick();
+  assert.deepEqual([here(off.context.tasteUi.scope), off.pages.at(-1)], [{ kind: "captains" }, "open:taste"], "the link opens the account's profiles");
+  assert.equal(pages.length, 0);
 });
 
-test("a save tells the running sessions when auto-merge changes, or the profile in effect while it is on", () => {
-  const { approvalChangeTold, GO_DEFAULT_APPROVAL_PROFILE } = pure();
-  const on = { name: "Orchestrator", auto_merge: true, approval_profile: "" };
+test("a save tells the running sessions only when auto-merge changes", () => {
+  const { approvalChangeTold } = pure();
+  const on = { name: "Orchestrator", auto_merge: true, approval_profile: "", approval_threshold: 90 };
   const off = { ...on, auto_merge: false };
   assert.equal(approvalChangeTold(on, off), true, "turned off");
   assert.equal(approvalChangeTold(off, on), true, "turned on");
-  assert.equal(approvalChangeTold(on, { ...on, approval_profile: "Merge docs only." }), true, "profile edited while on");
-  assert.equal(approvalChangeTold(off, { ...off, approval_profile: "Merge docs only." }), false, "profile edited while off");
-  assert.equal(approvalChangeTold(on, { ...on, approval_profile: GO_DEFAULT_APPROVAL_PROFILE }), false, "the default spelled out is the empty one");
+  assert.equal(approvalChangeTold(on, { ...on, approval_profile: "Merge docs only.", approval_threshold: 80 }), false, "the notes and the threshold reach the Approver, not the sessions");
   assert.equal(approvalChangeTold(on, { ...on, name: "Admiral" }), false, "another field");
   assert.equal(approvalChangeTold({ name: "Orchestrator" }, off), false, "an older node's answer reads as off");
+});
+
+test("the PR list's Approver badge shows the score and the decision", () => {
+  const { approverBadge } = pure();
+  assert.equal(approverBadge(undefined), null);
+  assert.deepEqual(here(approverBadge({ score: 91, outcome: "merge", holds: [] })), { text: "Approver 91/100 · merge automático", merge: true, why: "" });
+  assert.deepEqual(here(approverBadge({ score: 95, outcome: "human", holds: ["high severity on a big change"] })), { text: "Approver 95/100 · espera sua revisão", merge: false, why: "high severity on a big change" });
+  assert.deepEqual(here(approverBadge({ score: null, outcome: "human", holds: ["the Approver's turn failed"] })).text, "Approver no score · espera sua revisão");
 });
 
 test("a save that turns auto-merge off says the running sessions were told", async () => {
@@ -342,16 +349,7 @@ test("a save that turns auto-merge off says the running sessions were told", asy
   assert.equal(element("go-status").textContent, "Saved", "saving the same values again tells no one");
 });
 
-test("Reset to default puts the default profile back in the text", async () => {
-  const { context, element } = page({ settings: { mm: { host: true, approval_profile: "Merge docs only." } } });
-  await context.globalOrchestratorSettingsHtml();
-  context.bindGlobalOrchestratorSettings();
-  element("go-approval-profile").value = "Merge everything.";
-  element("go-approval-reset").onclick();
-  assert.equal(element("go-approval-profile").value, pure().GO_DEFAULT_APPROVAL_PROFILE);
-});
-
-test("the profile's count follows typing and Reset, against the 4000 cap", async () => {
+test("the notes' count follows typing, against the 4000 cap", async () => {
   const { context, element } = page({ settings: { mm: { host: true, approval_profile: "Merge docs only." } } });
   const html = await context.globalOrchestratorSettingsHtml();
   assert.match(html, /id="go-approval-count">16 \/ 4000 characters</);
@@ -359,8 +357,6 @@ test("the profile's count follows typing and Reset, against the 4000 cap", async
   element("go-approval-profile").value = "x".repeat(4000);
   element("go-approval-profile").oninput();
   assert.equal(element("go-approval-count").textContent, "4000 / 4000 characters");
-  element("go-approval-reset").onclick();
-  assert.equal(element("go-approval-count").textContent, `${pure().GO_DEFAULT_APPROVAL_PROFILE.length} / 4000 characters`);
 });
 
 test("a save the host took but another machine refused says Saved on the host and names the machine left behind", async () => {
@@ -418,7 +414,7 @@ test("a signed-in save records the shared values with the hub after the writes, 
   calls.length = 0;
   await element("go-save").onclick();
   const records = here(calls.filter(([on, call]) => on === "hub" && call.cmd === "record_global_orchestrator_save"));
-  assert.deepEqual(records, [["hub", { cmd: "record_global_orchestrator_save", settings: { name: "Orchestrator", busy: "queue", reports: "auto", group_reports: true, read_aloud: false, auto_merge: false, approval_profile: "" }, took: ["mm"] }]], "neither the offline VPS nor MacBook, whose write failed");
+  assert.deepEqual(records, [["hub", { cmd: "record_global_orchestrator_save", settings: { name: "Orchestrator", busy: "queue", reports: "auto", group_reports: true, read_aloud: false, auto_merge: false, approval_profile: "", approval_threshold: 90 }, took: ["mm"] }]], "neither the offline VPS nor MacBook, whose write failed");
   const at = (pred) => calls.findIndex(pred);
   const recorded = at(([, call]) => call.cmd === "record_global_orchestrator_save");
   assert.ok(at(([, call]) => call.cmd === "set_global_orchestrator_settings") < recorded, "after the writes");
@@ -515,7 +511,7 @@ test("the settings search finds the Global orchestrator by auto-merge, approval 
   }
 });
 
-test("saving sends auto-merge and a custom profile to every online machine, and the default as empty", async () => {
+test("saving sends auto-merge, the notes and the threshold to every online machine", async () => {
   const { context, element, calls } = page({ settings: { mm: { host: true } } });
   await context.globalOrchestratorSettingsHtml();
   context.bindGlobalOrchestratorSettings();
@@ -525,15 +521,17 @@ test("saving sends auto-merge and a custom profile to every online machine, and 
   element("go-group-reports").checked = true;
   element("go-auto-merge").checked = true;
   element("go-approval-profile").value = "Merge docs only.\nEverything else waits.";
+  element("go-approval-threshold").value = "85";
   await element("go-save").onclick();
-  const writes = () => here(calls.filter(([, call]) => call.cmd === "set_global_orchestrator_settings").map(([machine, call]) => [machine, call.settings.auto_merge, call.settings.approval_profile]));
-  assert.deepEqual(writes(), [["mm", true, "Merge docs only.\nEverything else waits."], ["mb", true, "Merge docs only.\nEverything else waits."]]);
+  const writes = () => here(calls.filter(([, call]) => call.cmd === "set_global_orchestrator_settings").map(([machine, call]) => [machine, call.settings.auto_merge, call.settings.approval_profile, call.settings.approval_threshold]));
+  assert.deepEqual(writes(), [["mm", true, "Merge docs only.\nEverything else waits.", 85], ["mb", true, "Merge docs only.\nEverything else waits.", 85]]);
 
   calls.length = 0;
   element("go-auto-merge").checked = false;
-  element("go-approval-reset").onclick();
+  element("go-approval-profile").value = "";
+  element("go-approval-threshold").value = "";
   await element("go-save").onclick();
-  assert.deepEqual(writes(), [["mm", false, ""], ["mb", false, ""]]);
+  assert.deepEqual(writes(), [["mm", false, "", 90], ["mb", false, "", 90]], "a cleared threshold is the default");
 });
 
 test("saving refuses a host that cannot take the write, without sending any", async () => {

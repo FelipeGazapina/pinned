@@ -283,7 +283,7 @@ test("a waiting way of working change reads as its scope, a row per field from n
   assert.equal(
     tight(context.asksHtml()),
     `<div class="agent-confirm" data-confirmation="c-t" role="group" aria-label="Approve set_taste?"><span class="dot"></span><div class="texts">` +
-      `<b class="title" title="Changes fields of one scope of the account&#39;s way of working.">Change the way of working of Captains (all)</b>` +
+      `<b class="title" title="Changes fields of one scope of the account&#39;s way of working.">Change the way of working of the base rule</b>` +
       `<ul class="agent-taste"><li aria-label="Workers at once: from 5 to 3"><span class="label">Workers at once:</span> 5 → 3</li>` +
       `<li aria-label="Autonomy: from Decide and tell to Ask first"><span class="label">Autonomy:</span> Decide and tell → Ask first</li></ul>` +
       `<p class="agent-reason">Reason: Workers keep timing out on site.</p>` +

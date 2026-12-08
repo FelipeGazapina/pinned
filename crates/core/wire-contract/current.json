@@ -833,12 +833,25 @@
                 ]
               },
               {
-                "description": "`Vec<accounts::View>`: the built-in accounts, then the added ones, each as its CLI reports it.",
+                "description": "`Vec<accounts::View>`: the built-in accounts the user did not remove, then the added ones,\neach as its CLI reports it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
                     "type": "string",
                     "const": "list_accounts"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`Vec<AccountId>`: the ids of the accounts `ListAccounts` lists, at once, since no CLI is asked.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "account_ids"
                   }
                 },
                 "required": [
@@ -866,7 +879,7 @@
                 ]
               },
               {
-                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key.",
+                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key. A login named as the provider's built-in account, or\nany login of Cursor, is that built-in account, back on this machine if it was removed.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -924,7 +937,7 @@
                 ]
               },
               {
-                "description": "`null`. Projects that ran under it fall back to the default account.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub. `token_only` asks the hub to delete\nonly the box Claude token it kept for an account already removed, and never the account.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -933,6 +946,18 @@
                   },
                   "account": {
                     "type": "string"
+                  },
+                  "workflows": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "token_only": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -1018,6 +1043,50 @@
                   "cmd",
                   "path",
                   "text",
+                  "request_id",
+                  "sender"
+                ]
+              },
+              {
+                "description": "`{ project, queue }`: what waits to be typed into the Capitão of the project at `path`, in\nthe order it will be typed. Each item has its `position`, `request_id`, `sender`, `at` (Unix\nseconds) and `first_line`; a notice pinned queued has no `request_id` or `at`.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "captain_queue"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "path"
+                ]
+              },
+              {
+                "description": "`global_orchestrator::Handoff`, `cancelado`. Takes the message `request_id` that `sender`\nhanded to the Capitão of the project at `path` back from its queue before it is typed. A\nmessage already typed, or one another sender queued, is refused. A repeat answers the same.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "unqueue"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "request_id": {
+                    "type": "string"
+                  },
+                  "sender": {
+                    "description": "The orchestrator's name; blank takes this machine's.",
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "path",
                   "request_id",
                   "sender"
                 ]
@@ -1846,7 +1915,7 @@
                 ]
               },
               {
-                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder.",
+                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder. Every merge holds to\n`head`, the commit the app showed, or with none to the head gh reads just before it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -1861,6 +1930,12 @@
                   },
                   "action": {
                     "$ref": "#/$defs/PrAction"
+                  },
+                  "head": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -4016,7 +4091,7 @@
           "TasteScope": {
             "oneOf": [
               {
-                "description": "The global orchestrator.",
+                "description": "The base rule, as an older app names its global orchestrator's own: the same as `Captains`.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -4029,7 +4104,7 @@
                 ]
               },
               {
-                "description": "Every project's Capitão.",
+                "description": "The account's base rule, which the global orchestrator, every Capitão and every project use.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -4653,14 +4728,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             },
             "required": [
@@ -4671,7 +4754,8 @@
               "group_reports",
               "read_aloud",
               "auto_merge",
-              "approval_profile"
+              "approval_profile",
+              "approval_threshold"
             ]
           },
           "ReportPolicy": {
@@ -7754,7 +7838,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. Refused while\nits turn runs.",
+                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. `null` once the\ntab closed when it never held a conversation, which leaves nothing to archive. Refused while\nits turn runs or its session starts.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -7775,7 +7859,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open.",
+                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open. Refused for a tab with no\nsession.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -11611,6 +11695,53 @@
                   "tier",
                   "decision"
                 ]
+              },
+              {
+                "description": "What waits in the queue of the Capitão of the project at `path` on `machine`, as\n`Call::CaptainQueue` answers it. Taken only from the global orchestrator's host.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "captain_queue"
+                  },
+                  "machine": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine",
+                  "path"
+                ]
+              },
+              {
+                "description": "Takes the relay's `request_id`, sent by `sender`, back from the queue of the Capitão of the\nproject at `path` on `machine`, as `Call::Unqueue` does. Taken only from the global\norchestrator's host.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "unqueue"
+                  },
+                  "machine": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "sender": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine",
+                  "path",
+                  "sender"
+                ]
               }
             ]
           },
@@ -11706,7 +11837,7 @@
                 ]
               },
               "default_model": {
-                "description": "A project's default model over the Captains'. A patch can set it but not clear it;\nresetting the field clears it.",
+                "description": "A project's default model over the base rule's. A patch can set it but not clear it;\nresetting the field clears it.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/ModelRef"
@@ -11773,7 +11904,7 @@
                 ]
               },
               "placement": {
-                "description": "The account's placement policy. Only the Captains' and the orchestrator's scope take it:\nit belongs to the account, and a project's own comes later.",
+                "description": "The account's placement policy. Only the base rule takes it: it belongs to the account, and\na project's own comes later.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/Placement"
@@ -11784,7 +11915,7 @@
                 ]
               },
               "boxes_at_once": {
-                "description": "The account's Boxes at once. Only the Captains' and the orchestrator's scope take it, and\nonly the user's own app sets it.",
+                "description": "The account's Boxes at once. Only the base rule takes it, and only the user's own app sets\nit.",
                 "type": [
                   "integer",
                   "null"
@@ -11793,7 +11924,7 @@
                 "minimum": 0
               },
               "keep_free_memory": {
-                "description": "The account's Keep memory free, a percent. Only the Captains' and the orchestrator's scope\ntake it, and only the user's own app sets it.",
+                "description": "The account's Keep memory free, a percent. Only the base rule takes it, and only the user's\nown app sets it.",
                 "type": [
                   "integer",
                   "null"
@@ -12168,10 +12299,11 @@
             ]
           },
           "Tastes": {
-            "description": "An account's tastes.",
+            "description": "An account's tastes. A saved `orchestrator` from before the one base rule is discarded on read,\nand `Serialize` writes the base rule there too, for an older app that reads its orchestrator's\nown settings from it.",
             "type": "object",
             "properties": {
               "orchestrator": {
+                "description": "The base rule again, where an older app reads its global orchestrator's own settings.",
                 "$ref": "#/$defs/Taste",
                 "default": {
                   "strategy": "escalate_on_failure",
@@ -12217,6 +12349,7 @@
                 }
               },
               "captains": {
+                "description": "The base rule: the global orchestrator, every Capitão and every project use it.",
                 "$ref": "#/$defs/Taste",
                 "default": {
                   "strategy": "escalate_on_failure",
@@ -12262,7 +12395,7 @@
                 }
               },
               "projects": {
-                "description": "Each project's changes over `captains`, by repo.",
+                "description": "Each project's changes over the base rule, by repo.",
                 "type": "object",
                 "additionalProperties": {
                   "$ref": "#/$defs/TastePatch"
@@ -12460,7 +12593,7 @@
                 "default": 0
               },
               "box_size": {
-                "description": "The size of a box opened with none named: the Captains' is the account's default, a\nproject's overrides it. None is the built-in default, small. The orchestrator's is never\nset, since every box belongs to a project. Always written, null included, so a page tells a\nhub that has it from one that predates it.",
+                "description": "The size of a box opened with none named: the base rule's is the account's default, a\nproject's overrides it. None is the built-in default, small. Always written, null included,\nso a page tells a hub that has it from one that predates it.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/BoxSize"
@@ -12501,17 +12634,17 @@
                 ]
               },
               "manage_only": {
-                "description": "The Captain starts without the file-editing tools and hands every change to a worker. On by\ndefault. Only the Captains' and a project's scope use it.",
+                "description": "The Captain starts without the file-editing tools and hands every change to a worker. On by\ndefault. Only a Captain reads it; the global orchestrator never does.",
                 "type": "boolean",
                 "default": true
               },
               "claude_memory": {
-                "description": "Whether the scope's own session loads Claude Code's auto-memory (`MEMORY.md`) and may\nwrite to it. Off sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY` on its Claude Code process. The\norchestrator's scope holds the Orchestrator's, the Captains' and a project's the Captain's.\npinned's own project memory is a different thing and stays. Only the user sets it.",
+                "description": "Whether the scope's own session loads Claude Code's auto-memory (`MEMORY.md`) and may\nwrite to it. Off sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY` on its Claude Code process. The base\nrule's reaches the Orchestrator and every Captain, a project's its own Captain.\npinned's own project memory is a different thing and stays. Only the user sets it.",
                 "type": "boolean",
                 "default": true
               },
               "worker_claude_memory": {
-                "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the Captains' and a project's scope use it. Only the user sets it.",
+                "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the user sets it.",
                 "type": "boolean",
                 "default": true
               }
@@ -16869,12 +17002,25 @@
                 ]
               },
               {
-                "description": "`Vec<accounts::View>`: the built-in accounts, then the added ones, each as its CLI reports it.",
+                "description": "`Vec<accounts::View>`: the built-in accounts the user did not remove, then the added ones,\neach as its CLI reports it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
                     "type": "string",
                     "const": "list_accounts"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`Vec<AccountId>`: the ids of the accounts `ListAccounts` lists, at once, since no CLI is asked.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "account_ids"
                   }
                 },
                 "required": [
@@ -16902,7 +17048,7 @@
                 ]
               },
               {
-                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key.",
+                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key. A login named as the provider's built-in account, or\nany login of Cursor, is that built-in account, back on this machine if it was removed.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -16960,7 +17106,7 @@
                 ]
               },
               {
-                "description": "`null`. Projects that ran under it fall back to the default account.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub. `token_only` asks the hub to delete\nonly the box Claude token it kept for an account already removed, and never the account.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -16969,6 +17115,18 @@
                   },
                   "account": {
                     "type": "string"
+                  },
+                  "workflows": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "token_only": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -17053,6 +17211,49 @@
                   "cmd",
                   "path",
                   "text",
+                  "request_id"
+                ]
+              },
+              {
+                "description": "`{ project, queue }`: what waits to be typed into the Capitão of the project at `path`, in\nthe order it will be typed. Each item has its `position`, `request_id`, `sender`, `at` (Unix\nseconds) and `first_line`; a notice pinned queued has no `request_id` or `at`.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "captain_queue"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "path"
+                ]
+              },
+              {
+                "description": "`global_orchestrator::Handoff`, `cancelado`. Takes the message `request_id` that `sender`\nhanded to the Capitão of the project at `path` back from its queue before it is typed. A\nmessage already typed, or one another sender queued, is refused. A repeat answers the same.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "unqueue"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "request_id": {
+                    "type": "string"
+                  },
+                  "sender": {
+                    "description": "The orchestrator's name; blank takes this machine's.",
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "path",
                   "request_id"
                 ]
               },
@@ -17880,7 +18081,7 @@
                 ]
               },
               {
-                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder.",
+                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder. Every merge holds to\n`head`, the commit the app showed, or with none to the head gh reads just before it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -17895,6 +18096,12 @@
                   },
                   "action": {
                     "$ref": "#/$defs/PrAction"
+                  },
+                  "head": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -20020,7 +20227,7 @@
           "TasteScope": {
             "oneOf": [
               {
-                "description": "The global orchestrator.",
+                "description": "The base rule, as an older app names its global orchestrator's own: the same as `Captains`.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -20033,7 +20240,7 @@
                 ]
               },
               {
-                "description": "Every project's Capitão.",
+                "description": "The account's base rule, which the global orchestrator, every Capitão and every project use.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -20646,14 +20853,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             }
           },
@@ -23693,7 +23908,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. Refused while\nits turn runs.",
+                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. `null` once the\ntab closed when it never held a conversation, which leaves nothing to archive. Refused while\nits turn runs or its session starts.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -23714,7 +23929,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open.",
+                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open. Refused for a tab with no\nsession.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -27424,6 +27639,52 @@
                   "tier",
                   "decision"
                 ]
+              },
+              {
+                "description": "What waits in the queue of the Capitão of the project at `path` on `machine`, as\n`Call::CaptainQueue` answers it. Taken only from the global orchestrator's host.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "captain_queue"
+                  },
+                  "machine": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine",
+                  "path"
+                ]
+              },
+              {
+                "description": "Takes the relay's `request_id`, sent by `sender`, back from the queue of the Capitão of the\nproject at `path` on `machine`, as `Call::Unqueue` does. Taken only from the global\norchestrator's host.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "unqueue"
+                  },
+                  "machine": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "sender": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine",
+                  "path"
+                ]
               }
             ]
           },
@@ -27519,7 +27780,7 @@
                 ]
               },
               "default_model": {
-                "description": "A project's default model over the Captains'. A patch can set it but not clear it;\nresetting the field clears it.",
+                "description": "A project's default model over the base rule's. A patch can set it but not clear it;\nresetting the field clears it.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/ModelRef"
@@ -27586,7 +27847,7 @@
                 ]
               },
               "placement": {
-                "description": "The account's placement policy. Only the Captains' and the orchestrator's scope take it:\nit belongs to the account, and a project's own comes later.",
+                "description": "The account's placement policy. Only the base rule takes it: it belongs to the account, and\na project's own comes later.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/Placement"
@@ -27597,7 +27858,7 @@
                 ]
               },
               "boxes_at_once": {
-                "description": "The account's Boxes at once. Only the Captains' and the orchestrator's scope take it, and\nonly the user's own app sets it.",
+                "description": "The account's Boxes at once. Only the base rule takes it, and only the user's own app sets\nit.",
                 "type": [
                   "integer",
                   "null"
@@ -27606,7 +27867,7 @@
                 "minimum": 0
               },
               "keep_free_memory": {
-                "description": "The account's Keep memory free, a percent. Only the Captains' and the orchestrator's scope\ntake it, and only the user's own app sets it.",
+                "description": "The account's Keep memory free, a percent. Only the base rule takes it, and only the user's\nown app sets it.",
                 "type": [
                   "integer",
                   "null"
@@ -27970,10 +28231,11 @@
             ]
           },
           "Tastes": {
-            "description": "An account's tastes.",
+            "description": "An account's tastes. A saved `orchestrator` from before the one base rule is discarded on read,\nand `Serialize` writes the base rule there too, for an older app that reads its orchestrator's\nown settings from it.",
             "type": "object",
             "properties": {
               "orchestrator": {
+                "description": "The base rule again, where an older app reads its global orchestrator's own settings.",
                 "$ref": "#/$defs/Taste",
                 "default": {
                   "strategy": "escalate_on_failure",
@@ -28019,6 +28281,7 @@
                 }
               },
               "captains": {
+                "description": "The base rule: the global orchestrator, every Capitão and every project use it.",
                 "$ref": "#/$defs/Taste",
                 "default": {
                   "strategy": "escalate_on_failure",
@@ -28064,7 +28327,7 @@
                 }
               },
               "projects": {
-                "description": "Each project's changes over `captains`, by repo.",
+                "description": "Each project's changes over the base rule, by repo.",
                 "type": "object",
                 "additionalProperties": {
                   "$ref": "#/$defs/TastePatch"
@@ -28251,7 +28514,7 @@
                 "default": 0
               },
               "box_size": {
-                "description": "The size of a box opened with none named: the Captains' is the account's default, a\nproject's overrides it. None is the built-in default, small. The orchestrator's is never\nset, since every box belongs to a project. Always written, null included, so a page tells a\nhub that has it from one that predates it.",
+                "description": "The size of a box opened with none named: the base rule's is the account's default, a\nproject's overrides it. None is the built-in default, small. Always written, null included,\nso a page tells a hub that has it from one that predates it.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/BoxSize"
@@ -28292,17 +28555,17 @@
                 ]
               },
               "manage_only": {
-                "description": "The Captain starts without the file-editing tools and hands every change to a worker. On by\ndefault. Only the Captains' and a project's scope use it.",
+                "description": "The Captain starts without the file-editing tools and hands every change to a worker. On by\ndefault. Only a Captain reads it; the global orchestrator never does.",
                 "type": "boolean",
                 "default": true
               },
               "claude_memory": {
-                "description": "Whether the scope's own session loads Claude Code's auto-memory (`MEMORY.md`) and may\nwrite to it. Off sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY` on its Claude Code process. The\norchestrator's scope holds the Orchestrator's, the Captains' and a project's the Captain's.\npinned's own project memory is a different thing and stays. Only the user sets it.",
+                "description": "Whether the scope's own session loads Claude Code's auto-memory (`MEMORY.md`) and may\nwrite to it. Off sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY` on its Claude Code process. The base\nrule's reaches the Orchestrator and every Captain, a project's its own Captain.\npinned's own project memory is a different thing and stays. Only the user sets it.",
                 "type": "boolean",
                 "default": true
               },
               "worker_claude_memory": {
-                "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the Captains' and a project's scope use it. Only the user sets it.",
+                "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the user sets it.",
                 "type": "boolean",
                 "default": true
               }
@@ -32278,6 +32541,13 @@
                   "null"
                 ]
               },
+              "conversation": {
+                "description": "The conversation the tab goes on with: `session`, else the one that ended or that a fresh\nstart left here, else the headless child's it resumes once opened. Null when the tab never\nheld one. An older node never sends it, which leaves it unknown.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
                 "type": "boolean"
@@ -32437,6 +32707,10 @@
                 "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
                 "type": "boolean",
                 "default": false
+              },
+              "starting": {
+                "description": "A start took the tab and no process runs its session yet.",
+                "type": "boolean"
               },
               "asleep": {
                 "description": "The conversation sleeps with no process: a message wakes it.",
@@ -35312,7 +35586,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. Refused while\nits turn runs.",
+                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. `null` once the\ntab closed when it never held a conversation, which leaves nothing to archive. Refused while\nits turn runs or its session starts.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -35333,7 +35607,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open.",
+                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open. Refused for a tab with no\nsession.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -39143,6 +39417,53 @@
                   "tier",
                   "decision"
                 ]
+              },
+              {
+                "description": "What waits in the queue of the Capitão of the project at `path` on `machine`, as\n`Call::CaptainQueue` answers it. Taken only from the global orchestrator's host.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "captain_queue"
+                  },
+                  "machine": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine",
+                  "path"
+                ]
+              },
+              {
+                "description": "Takes the relay's `request_id`, sent by `sender`, back from the queue of the Capitão of the\nproject at `path` on `machine`, as `Call::Unqueue` does. Taken only from the global\norchestrator's host.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "unqueue"
+                  },
+                  "machine": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "sender": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine",
+                  "path",
+                  "sender"
+                ]
               }
             ]
           },
@@ -39458,7 +39779,7 @@
           "TasteScope": {
             "oneOf": [
               {
-                "description": "The global orchestrator.",
+                "description": "The base rule, as an older app names its global orchestrator's own: the same as `Captains`.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -39471,7 +39792,7 @@
                 ]
               },
               {
-                "description": "Every project's Capitão.",
+                "description": "The account's base rule, which the global orchestrator, every Capitão and every project use.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -39594,7 +39915,7 @@
                 ]
               },
               "default_model": {
-                "description": "A project's default model over the Captains'. A patch can set it but not clear it;\nresetting the field clears it.",
+                "description": "A project's default model over the base rule's. A patch can set it but not clear it;\nresetting the field clears it.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/ModelRef"
@@ -39661,7 +39982,7 @@
                 ]
               },
               "placement": {
-                "description": "The account's placement policy. Only the Captains' and the orchestrator's scope take it:\nit belongs to the account, and a project's own comes later.",
+                "description": "The account's placement policy. Only the base rule takes it: it belongs to the account, and\na project's own comes later.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/Placement"
@@ -39672,7 +39993,7 @@
                 ]
               },
               "boxes_at_once": {
-                "description": "The account's Boxes at once. Only the Captains' and the orchestrator's scope take it, and\nonly the user's own app sets it.",
+                "description": "The account's Boxes at once. Only the base rule takes it, and only the user's own app sets\nit.",
                 "type": [
                   "integer",
                   "null"
@@ -39681,7 +40002,7 @@
                 "minimum": 0
               },
               "keep_free_memory": {
-                "description": "The account's Keep memory free, a percent. Only the Captains' and the orchestrator's scope\ntake it, and only the user's own app sets it.",
+                "description": "The account's Keep memory free, a percent. Only the base rule takes it, and only the user's\nown app sets it.",
                 "type": [
                   "integer",
                   "null"
@@ -40087,10 +40408,11 @@
             ]
           },
           "Tastes": {
-            "description": "An account's tastes.",
+            "description": "An account's tastes. A saved `orchestrator` from before the one base rule is discarded on read,\nand `Serialize` writes the base rule there too, for an older app that reads its orchestrator's\nown settings from it.",
             "type": "object",
             "properties": {
               "orchestrator": {
+                "description": "The base rule again, where an older app reads its global orchestrator's own settings.",
                 "$ref": "#/$defs/Taste",
                 "default": {
                   "strategy": "escalate_on_failure",
@@ -40136,6 +40458,7 @@
                 }
               },
               "captains": {
+                "description": "The base rule: the global orchestrator, every Capitão and every project use it.",
                 "$ref": "#/$defs/Taste",
                 "default": {
                   "strategy": "escalate_on_failure",
@@ -40181,7 +40504,7 @@
                 }
               },
               "projects": {
-                "description": "Each project's changes over `captains`, by repo.",
+                "description": "Each project's changes over the base rule, by repo.",
                 "type": "object",
                 "additionalProperties": {
                   "$ref": "#/$defs/TastePatch"
@@ -40379,7 +40702,7 @@
                 "default": 0
               },
               "box_size": {
-                "description": "The size of a box opened with none named: the Captains' is the account's default, a\nproject's overrides it. None is the built-in default, small. The orchestrator's is never\nset, since every box belongs to a project. Always written, null included, so a page tells a\nhub that has it from one that predates it.",
+                "description": "The size of a box opened with none named: the base rule's is the account's default, a\nproject's overrides it. None is the built-in default, small. Always written, null included,\nso a page tells a hub that has it from one that predates it.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/BoxSize"
@@ -40420,17 +40743,17 @@
                 ]
               },
               "manage_only": {
-                "description": "The Captain starts without the file-editing tools and hands every change to a worker. On by\ndefault. Only the Captains' and a project's scope use it.",
+                "description": "The Captain starts without the file-editing tools and hands every change to a worker. On by\ndefault. Only a Captain reads it; the global orchestrator never does.",
                 "type": "boolean",
                 "default": true
               },
               "claude_memory": {
-                "description": "Whether the scope's own session loads Claude Code's auto-memory (`MEMORY.md`) and may\nwrite to it. Off sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY` on its Claude Code process. The\norchestrator's scope holds the Orchestrator's, the Captains' and a project's the Captain's.\npinned's own project memory is a different thing and stays. Only the user sets it.",
+                "description": "Whether the scope's own session loads Claude Code's auto-memory (`MEMORY.md`) and may\nwrite to it. Off sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY` on its Claude Code process. The base\nrule's reaches the Orchestrator and every Captain, a project's its own Captain.\npinned's own project memory is a different thing and stays. Only the user sets it.",
                 "type": "boolean",
                 "default": true
               },
               "worker_claude_memory": {
-                "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the Captains' and a project's scope use it. Only the user sets it.",
+                "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the user sets it.",
                 "type": "boolean",
                 "default": true
               }
@@ -44562,14 +44885,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             },
             "required": [
@@ -44580,7 +44911,8 @@
               "group_reports",
               "read_aloud",
               "auto_merge",
-              "approval_profile"
+              "approval_profile",
+              "approval_threshold"
             ]
           },
           "ReportPolicy": {
@@ -45078,6 +45410,13 @@
                   "null"
                 ]
               },
+              "conversation": {
+                "description": "The conversation the tab goes on with: `session`, else the one that ended or that a fresh\nstart left here, else the headless child's it resumes once opened. Null when the tab never\nheld one. An older node never sends it, which leaves it unknown.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
                 "type": "boolean"
@@ -45237,6 +45576,10 @@
                 "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
                 "type": "boolean",
                 "default": false
+              },
+              "starting": {
+                "description": "A start took the tab and no process runs its session yet.",
+                "type": "boolean"
               },
               "asleep": {
                 "description": "The conversation sleeps with no process: a message wakes it.",
@@ -48067,7 +48410,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. Refused while\nits turn runs.",
+                "description": "`marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab\nclosed, and Settings › Archive lists it to bring back with its name and pin. `null` once the\ntab closed when it never held a conversation, which leaves nothing to archive. Refused while\nits turn runs or its session starts.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -48088,7 +48431,7 @@
                 ]
               },
               {
-                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open.",
+                "description": "`marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`\ndoes it. Only the machine that runs the tab sends it, from its auto-archive check, and the\nhub keeps a pinned thread, an orchestrator and a working one open. Refused for a tab with no\nsession.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -51772,6 +52115,52 @@
                   "tier",
                   "decision"
                 ]
+              },
+              {
+                "description": "What waits in the queue of the Capitão of the project at `path` on `machine`, as\n`Call::CaptainQueue` answers it. Taken only from the global orchestrator's host.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "captain_queue"
+                  },
+                  "machine": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine",
+                  "path"
+                ]
+              },
+              {
+                "description": "Takes the relay's `request_id`, sent by `sender`, back from the queue of the Capitão of the\nproject at `path` on `machine`, as `Call::Unqueue` does. Taken only from the global\norchestrator's host.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "unqueue"
+                  },
+                  "machine": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "sender": {
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine",
+                  "path"
+                ]
               }
             ]
           },
@@ -52079,7 +52468,7 @@
           "TasteScope": {
             "oneOf": [
               {
-                "description": "The global orchestrator.",
+                "description": "The base rule, as an older app names its global orchestrator's own: the same as `Captains`.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -52092,7 +52481,7 @@
                 ]
               },
               {
-                "description": "Every project's Capitão.",
+                "description": "The account's base rule, which the global orchestrator, every Capitão and every project use.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -52215,7 +52604,7 @@
                 ]
               },
               "default_model": {
-                "description": "A project's default model over the Captains'. A patch can set it but not clear it;\nresetting the field clears it.",
+                "description": "A project's default model over the base rule's. A patch can set it but not clear it;\nresetting the field clears it.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/ModelRef"
@@ -52282,7 +52671,7 @@
                 ]
               },
               "placement": {
-                "description": "The account's placement policy. Only the Captains' and the orchestrator's scope take it:\nit belongs to the account, and a project's own comes later.",
+                "description": "The account's placement policy. Only the base rule takes it: it belongs to the account, and\na project's own comes later.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/Placement"
@@ -52293,7 +52682,7 @@
                 ]
               },
               "boxes_at_once": {
-                "description": "The account's Boxes at once. Only the Captains' and the orchestrator's scope take it, and\nonly the user's own app sets it.",
+                "description": "The account's Boxes at once. Only the base rule takes it, and only the user's own app sets\nit.",
                 "type": [
                   "integer",
                   "null"
@@ -52302,7 +52691,7 @@
                 "minimum": 0
               },
               "keep_free_memory": {
-                "description": "The account's Keep memory free, a percent. Only the Captains' and the orchestrator's scope\ntake it, and only the user's own app sets it.",
+                "description": "The account's Keep memory free, a percent. Only the base rule takes it, and only the user's\nown app sets it.",
                 "type": [
                   "integer",
                   "null"
@@ -52697,10 +53086,11 @@
             ]
           },
           "Tastes": {
-            "description": "An account's tastes.",
+            "description": "An account's tastes. A saved `orchestrator` from before the one base rule is discarded on read,\nand `Serialize` writes the base rule there too, for an older app that reads its orchestrator's\nown settings from it.",
             "type": "object",
             "properties": {
               "orchestrator": {
+                "description": "The base rule again, where an older app reads its global orchestrator's own settings.",
                 "$ref": "#/$defs/Taste",
                 "default": {
                   "strategy": "escalate_on_failure",
@@ -52746,6 +53136,7 @@
                 }
               },
               "captains": {
+                "description": "The base rule: the global orchestrator, every Capitão and every project use it.",
                 "$ref": "#/$defs/Taste",
                 "default": {
                   "strategy": "escalate_on_failure",
@@ -52791,7 +53182,7 @@
                 }
               },
               "projects": {
-                "description": "Each project's changes over `captains`, by repo.",
+                "description": "Each project's changes over the base rule, by repo.",
                 "type": "object",
                 "additionalProperties": {
                   "$ref": "#/$defs/TastePatch"
@@ -52978,7 +53369,7 @@
                 "default": 0
               },
               "box_size": {
-                "description": "The size of a box opened with none named: the Captains' is the account's default, a\nproject's overrides it. None is the built-in default, small. The orchestrator's is never\nset, since every box belongs to a project. Always written, null included, so a page tells a\nhub that has it from one that predates it.",
+                "description": "The size of a box opened with none named: the base rule's is the account's default, a\nproject's overrides it. None is the built-in default, small. Always written, null included,\nso a page tells a hub that has it from one that predates it.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/BoxSize"
@@ -53019,17 +53410,17 @@
                 ]
               },
               "manage_only": {
-                "description": "The Captain starts without the file-editing tools and hands every change to a worker. On by\ndefault. Only the Captains' and a project's scope use it.",
+                "description": "The Captain starts without the file-editing tools and hands every change to a worker. On by\ndefault. Only a Captain reads it; the global orchestrator never does.",
                 "type": "boolean",
                 "default": true
               },
               "claude_memory": {
-                "description": "Whether the scope's own session loads Claude Code's auto-memory (`MEMORY.md`) and may\nwrite to it. Off sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY` on its Claude Code process. The\norchestrator's scope holds the Orchestrator's, the Captains' and a project's the Captain's.\npinned's own project memory is a different thing and stays. Only the user sets it.",
+                "description": "Whether the scope's own session loads Claude Code's auto-memory (`MEMORY.md`) and may\nwrite to it. Off sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY` on its Claude Code process. The base\nrule's reaches the Orchestrator and every Captain, a project's its own Captain.\npinned's own project memory is a different thing and stays. Only the user sets it.",
                 "type": "boolean",
                 "default": true
               },
               "worker_claude_memory": {
-                "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the Captains' and a project's scope use it. Only the user sets it.",
+                "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the user sets it.",
                 "type": "boolean",
                 "default": true
               }
@@ -56972,14 +57363,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             }
           },
@@ -64025,14 +64424,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             },
             "required": [
@@ -64043,7 +64450,8 @@
               "group_reports",
               "read_aloud",
               "auto_merge",
-              "approval_profile"
+              "approval_profile",
+              "approval_threshold"
             ]
           },
           "BusyPolicy": {
@@ -64138,14 +64546,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             }
           },
@@ -64218,14 +64634,22 @@
             "default": false
           },
           "auto_merge": {
-            "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+            "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
             "type": "boolean",
             "default": false
           },
           "approval_profile": {
-            "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+            "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
             "type": "string",
             "default": ""
+          },
+          "approval_threshold": {
+            "description": "The Approver's score a merge needs, 0 to 100.",
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0,
+            "maximum": 255,
+            "default": 90
           }
         },
         "required": [
@@ -64236,7 +64660,8 @@
           "group_reports",
           "read_aloud",
           "auto_merge",
-          "approval_profile"
+          "approval_profile",
+          "approval_threshold"
         ],
         "$defs": {
           "BusyPolicy": {
@@ -64306,14 +64731,22 @@
             "default": false
           },
           "auto_merge": {
-            "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+            "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
             "type": "boolean",
             "default": false
           },
           "approval_profile": {
-            "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+            "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
             "type": "string",
             "default": ""
+          },
+          "approval_threshold": {
+            "description": "The Approver's score a merge needs, 0 to 100.",
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0,
+            "maximum": 255,
+            "default": 90
           }
         },
         "$defs": {
@@ -64429,6 +64862,23 @@
               "outcome",
               "tab"
             ]
+          },
+          {
+            "description": "Taken back by `unqueue` before it was typed. Nothing was or will be typed.",
+            "type": "object",
+            "properties": {
+              "outcome": {
+                "type": "string",
+                "const": "cancelado"
+              },
+              "tab": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome",
+              "tab"
+            ]
           }
         ]
       },
@@ -64501,6 +64951,23 @@
               "outcome": {
                 "type": "string",
                 "const": "ocupado"
+              },
+              "tab": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome",
+              "tab"
+            ]
+          },
+          {
+            "description": "Taken back by `unqueue` before it was typed. Nothing was or will be typed.",
+            "type": "object",
+            "properties": {
+              "outcome": {
+                "type": "string",
+                "const": "cancelado"
               },
               "tab": {
                 "type": "string"
@@ -76918,6 +77385,13 @@
               "null"
             ]
           },
+          "conversation": {
+            "description": "The conversation the tab goes on with: `session`, else the one that ended or that a fresh\nstart left here, else the headless child's it resumes once opened. Null when the tab never\nheld one. An older node never sends it, which leaves it unknown.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "interrupted": {
             "description": "A turn was running when pinned quit, so the tab has work left to continue.",
             "type": "boolean"
@@ -77077,6 +77551,10 @@
             "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
             "type": "boolean",
             "default": false
+          },
+          "starting": {
+            "description": "A start took the tab and no process runs its session yet.",
+            "type": "boolean"
           },
           "asleep": {
             "description": "The conversation sleeps with no process: a message wakes it.",
@@ -77584,6 +78062,13 @@
               "null"
             ]
           },
+          "conversation": {
+            "description": "The conversation the tab goes on with: `session`, else the one that ended or that a fresh\nstart left here, else the headless child's it resumes once opened. Null when the tab never\nheld one. An older node never sends it, which leaves it unknown.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "interrupted": {
             "description": "A turn was running when pinned quit, so the tab has work left to continue.",
             "type": "boolean"
@@ -77743,6 +78228,10 @@
             "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
             "type": "boolean",
             "default": false
+          },
+          "starting": {
+            "description": "A start took the tab and no process runs its session yet.",
+            "type": "boolean"
           },
           "asleep": {
             "description": "The conversation sleeps with no process: a message wakes it.",
@@ -78142,10 +78631,11 @@
       "send": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "Tastes",
-        "description": "An account's tastes.",
+        "description": "An account's tastes. A saved `orchestrator` from before the one base rule is discarded on read,\nand `Serialize` writes the base rule there too, for an older app that reads its orchestrator's\nown settings from it.",
         "type": "object",
         "properties": {
           "orchestrator": {
+            "description": "The base rule again, where an older app reads its global orchestrator's own settings.",
             "$ref": "#/$defs/Taste",
             "default": {
               "strategy": "escalate_on_failure",
@@ -78191,6 +78681,7 @@
             }
           },
           "captains": {
+            "description": "The base rule: the global orchestrator, every Capitão and every project use it.",
             "$ref": "#/$defs/Taste",
             "default": {
               "strategy": "escalate_on_failure",
@@ -78236,7 +78727,7 @@
             }
           },
           "projects": {
-            "description": "Each project's changes over `captains`, by repo.",
+            "description": "Each project's changes over the base rule, by repo.",
             "type": "object",
             "additionalProperties": {
               "$ref": "#/$defs/TastePatch"
@@ -78434,7 +78925,7 @@
                 "default": 0
               },
               "box_size": {
-                "description": "The size of a box opened with none named: the Captains' is the account's default, a\nproject's overrides it. None is the built-in default, small. The orchestrator's is never\nset, since every box belongs to a project. Always written, null included, so a page tells a\nhub that has it from one that predates it.",
+                "description": "The size of a box opened with none named: the base rule's is the account's default, a\nproject's overrides it. None is the built-in default, small. Always written, null included,\nso a page tells a hub that has it from one that predates it.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/BoxSize"
@@ -78475,17 +78966,17 @@
                 ]
               },
               "manage_only": {
-                "description": "The Captain starts without the file-editing tools and hands every change to a worker. On by\ndefault. Only the Captains' and a project's scope use it.",
+                "description": "The Captain starts without the file-editing tools and hands every change to a worker. On by\ndefault. Only a Captain reads it; the global orchestrator never does.",
                 "type": "boolean",
                 "default": true
               },
               "claude_memory": {
-                "description": "Whether the scope's own session loads Claude Code's auto-memory (`MEMORY.md`) and may\nwrite to it. Off sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY` on its Claude Code process. The\norchestrator's scope holds the Orchestrator's, the Captains' and a project's the Captain's.\npinned's own project memory is a different thing and stays. Only the user sets it.",
+                "description": "Whether the scope's own session loads Claude Code's auto-memory (`MEMORY.md`) and may\nwrite to it. Off sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY` on its Claude Code process. The base\nrule's reaches the Orchestrator and every Captain, a project's its own Captain.\npinned's own project memory is a different thing and stays. Only the user sets it.",
                 "type": "boolean",
                 "default": true
               },
               "worker_claude_memory": {
-                "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the Captains' and a project's scope use it. Only the user sets it.",
+                "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the user sets it.",
                 "type": "boolean",
                 "default": true
               }
@@ -78711,7 +79202,7 @@
                 ]
               },
               "default_model": {
-                "description": "A project's default model over the Captains'. A patch can set it but not clear it;\nresetting the field clears it.",
+                "description": "A project's default model over the base rule's. A patch can set it but not clear it;\nresetting the field clears it.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/ModelRef"
@@ -78778,7 +79269,7 @@
                 ]
               },
               "placement": {
-                "description": "The account's placement policy. Only the Captains' and the orchestrator's scope take it:\nit belongs to the account, and a project's own comes later.",
+                "description": "The account's placement policy. Only the base rule takes it: it belongs to the account, and\na project's own comes later.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/Placement"
@@ -78789,7 +79280,7 @@
                 ]
               },
               "boxes_at_once": {
-                "description": "The account's Boxes at once. Only the Captains' and the orchestrator's scope take it, and\nonly the user's own app sets it.",
+                "description": "The account's Boxes at once. Only the base rule takes it, and only the user's own app sets\nit.",
                 "type": [
                   "integer",
                   "null"
@@ -78798,7 +79289,7 @@
                 "minimum": 0
               },
               "keep_free_memory": {
-                "description": "The account's Keep memory free, a percent. Only the Captains' and the orchestrator's scope\ntake it, and only the user's own app sets it.",
+                "description": "The account's Keep memory free, a percent. Only the base rule takes it, and only the user's\nown app sets it.",
                 "type": [
                   "integer",
                   "null"
@@ -79138,10 +79629,11 @@
       "accept": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "Tastes",
-        "description": "An account's tastes.",
+        "description": "An account's tastes. A saved `orchestrator` from before the one base rule is discarded on read,\nand `Serialize` writes the base rule there too, for an older app that reads its orchestrator's\nown settings from it.",
         "type": "object",
         "properties": {
           "orchestrator": {
+            "description": "The base rule again, where an older app reads its global orchestrator's own settings.",
             "$ref": "#/$defs/Taste",
             "default": {
               "strategy": "escalate_on_failure",
@@ -79187,6 +79679,7 @@
             }
           },
           "captains": {
+            "description": "The base rule: the global orchestrator, every Capitão and every project use it.",
             "$ref": "#/$defs/Taste",
             "default": {
               "strategy": "escalate_on_failure",
@@ -79232,7 +79725,7 @@
             }
           },
           "projects": {
-            "description": "Each project's changes over `captains`, by repo.",
+            "description": "Each project's changes over the base rule, by repo.",
             "type": "object",
             "additionalProperties": {
               "$ref": "#/$defs/TastePatch"
@@ -79419,7 +79912,7 @@
                 "default": 0
               },
               "box_size": {
-                "description": "The size of a box opened with none named: the Captains' is the account's default, a\nproject's overrides it. None is the built-in default, small. The orchestrator's is never\nset, since every box belongs to a project. Always written, null included, so a page tells a\nhub that has it from one that predates it.",
+                "description": "The size of a box opened with none named: the base rule's is the account's default, a\nproject's overrides it. None is the built-in default, small. Always written, null included,\nso a page tells a hub that has it from one that predates it.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/BoxSize"
@@ -79460,17 +79953,17 @@
                 ]
               },
               "manage_only": {
-                "description": "The Captain starts without the file-editing tools and hands every change to a worker. On by\ndefault. Only the Captains' and a project's scope use it.",
+                "description": "The Captain starts without the file-editing tools and hands every change to a worker. On by\ndefault. Only a Captain reads it; the global orchestrator never does.",
                 "type": "boolean",
                 "default": true
               },
               "claude_memory": {
-                "description": "Whether the scope's own session loads Claude Code's auto-memory (`MEMORY.md`) and may\nwrite to it. Off sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY` on its Claude Code process. The\norchestrator's scope holds the Orchestrator's, the Captains' and a project's the Captain's.\npinned's own project memory is a different thing and stays. Only the user sets it.",
+                "description": "Whether the scope's own session loads Claude Code's auto-memory (`MEMORY.md`) and may\nwrite to it. Off sets `CLAUDE_CODE_DISABLE_AUTO_MEMORY` on its Claude Code process. The base\nrule's reaches the Orchestrator and every Captain, a project's its own Captain.\npinned's own project memory is a different thing and stays. Only the user sets it.",
                 "type": "boolean",
                 "default": true
               },
               "worker_claude_memory": {
-                "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the Captains' and a project's scope use it. Only the user sets it.",
+                "description": "The same for the project's workers, resolved from its project scope like its other worker\nlimits. Only the user sets it.",
                 "type": "boolean",
                 "default": true
               }
@@ -79670,7 +80163,7 @@
                 ]
               },
               "default_model": {
-                "description": "A project's default model over the Captains'. A patch can set it but not clear it;\nresetting the field clears it.",
+                "description": "A project's default model over the base rule's. A patch can set it but not clear it;\nresetting the field clears it.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/ModelRef"
@@ -79737,7 +80230,7 @@
                 ]
               },
               "placement": {
-                "description": "The account's placement policy. Only the Captains' and the orchestrator's scope take it:\nit belongs to the account, and a project's own comes later.",
+                "description": "The account's placement policy. Only the base rule takes it: it belongs to the account, and\na project's own comes later.",
                 "anyOf": [
                   {
                     "$ref": "#/$defs/Placement"
@@ -79748,7 +80241,7 @@
                 ]
               },
               "boxes_at_once": {
-                "description": "The account's Boxes at once. Only the Captains' and the orchestrator's scope take it, and\nonly the user's own app sets it.",
+                "description": "The account's Boxes at once. Only the base rule takes it, and only the user's own app sets\nit.",
                 "type": [
                   "integer",
                   "null"
@@ -79757,7 +80250,7 @@
                 "minimum": 0
               },
               "keep_free_memory": {
-                "description": "The account's Keep memory free, a percent. Only the Captains' and the orchestrator's scope\ntake it, and only the user's own app sets it.",
+                "description": "The account's Keep memory free, a percent. Only the base rule takes it, and only the user's\nown app sets it.",
                 "type": [
                   "integer",
                   "null"
@@ -82588,6 +83081,13 @@
                   "null"
                 ]
               },
+              "conversation": {
+                "description": "The conversation the tab goes on with: `session`, else the one that ended or that a fresh\nstart left here, else the headless child's it resumes once opened. Null when the tab never\nheld one. An older node never sends it, which leaves it unknown.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
                 "type": "boolean"
@@ -82747,6 +83247,10 @@
                 "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
                 "type": "boolean",
                 "default": false
+              },
+              "starting": {
+                "description": "A start took the tab and no process runs its session yet.",
+                "type": "boolean"
               },
               "asleep": {
                 "description": "The conversation sleeps with no process: a message wakes it.",
@@ -88361,6 +88865,13 @@
                   "null"
                 ]
               },
+              "conversation": {
+                "description": "The conversation the tab goes on with: `session`, else the one that ended or that a fresh\nstart left here, else the headless child's it resumes once opened. Null when the tab never\nheld one. An older node never sends it, which leaves it unknown.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "interrupted": {
                 "description": "A turn was running when pinned quit, so the tab has work left to continue.",
                 "type": "boolean"
@@ -88520,6 +89031,10 @@
                 "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
                 "type": "boolean",
                 "default": false
+              },
+              "starting": {
+                "description": "A start took the tab and no process runs its session yet.",
+                "type": "boolean"
               },
               "asleep": {
                 "description": "The conversation sleeps with no process: a message wakes it.",
@@ -94499,12 +95014,25 @@
                 ]
               },
               {
-                "description": "`Vec<accounts::View>`: the built-in accounts, then the added ones, each as its CLI reports it.",
+                "description": "`Vec<accounts::View>`: the built-in accounts the user did not remove, then the added ones,\neach as its CLI reports it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
                     "type": "string",
                     "const": "list_accounts"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`Vec<AccountId>`: the ids of the accounts `ListAccounts` lists, at once, since no CLI is asked.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "account_ids"
                   }
                 },
                 "required": [
@@ -94532,7 +95060,7 @@
                 ]
               },
               {
-                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key.",
+                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key. A login named as the provider's built-in account, or\nany login of Cursor, is that built-in account, back on this machine if it was removed.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -94590,7 +95118,7 @@
                 ]
               },
               {
-                "description": "`null`. Projects that ran under it fall back to the default account.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub. `token_only` asks the hub to delete\nonly the box Claude token it kept for an account already removed, and never the account.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -94599,6 +95127,18 @@
                   },
                   "account": {
                     "type": "string"
+                  },
+                  "workflows": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "token_only": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -94684,6 +95224,50 @@
                   "cmd",
                   "path",
                   "text",
+                  "request_id",
+                  "sender"
+                ]
+              },
+              {
+                "description": "`{ project, queue }`: what waits to be typed into the Capitão of the project at `path`, in\nthe order it will be typed. Each item has its `position`, `request_id`, `sender`, `at` (Unix\nseconds) and `first_line`; a notice pinned queued has no `request_id` or `at`.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "captain_queue"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "path"
+                ]
+              },
+              {
+                "description": "`global_orchestrator::Handoff`, `cancelado`. Takes the message `request_id` that `sender`\nhanded to the Capitão of the project at `path` back from its queue before it is typed. A\nmessage already typed, or one another sender queued, is refused. A repeat answers the same.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "unqueue"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "request_id": {
+                    "type": "string"
+                  },
+                  "sender": {
+                    "description": "The orchestrator's name; blank takes this machine's.",
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "path",
                   "request_id",
                   "sender"
                 ]
@@ -95512,7 +96096,7 @@
                 ]
               },
               {
-                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder.",
+                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder. Every merge holds to\n`head`, the commit the app showed, or with none to the head gh reads just before it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -95527,6 +96111,12 @@
                   },
                   "action": {
                     "$ref": "#/$defs/PrAction"
+                  },
+                  "head": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -97682,7 +98272,7 @@
           "TasteScope": {
             "oneOf": [
               {
-                "description": "The global orchestrator.",
+                "description": "The base rule, as an older app names its global orchestrator's own: the same as `Captains`.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -97695,7 +98285,7 @@
                 ]
               },
               {
-                "description": "Every project's Capitão.",
+                "description": "The account's base rule, which the global orchestrator, every Capitão and every project use.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -98319,14 +98909,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             },
             "required": [
@@ -98337,7 +98935,8 @@
               "group_reports",
               "read_aloud",
               "auto_merge",
-              "approval_profile"
+              "approval_profile",
+              "approval_threshold"
             ]
           },
           "ReportPolicy": {
@@ -100552,12 +101151,25 @@
                 ]
               },
               {
-                "description": "`Vec<accounts::View>`: the built-in accounts, then the added ones, each as its CLI reports it.",
+                "description": "`Vec<accounts::View>`: the built-in accounts the user did not remove, then the added ones,\neach as its CLI reports it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
                     "type": "string",
                     "const": "list_accounts"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`Vec<AccountId>`: the ids of the accounts `ListAccounts` lists, at once, since no CLI is asked.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "account_ids"
                   }
                 },
                 "required": [
@@ -100585,7 +101197,7 @@
                 ]
               },
               {
-                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key.",
+                "description": "The new account's `accounts::View`. Its id is a slug of `name`. `auth` is `opencode-go`\nwhen `key` is an OpenCode Go API key. A login named as the provider's built-in account, or\nany login of Cursor, is that built-in account, back on this machine if it was removed.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -100643,7 +101255,7 @@
                 ]
               },
               {
-                "description": "`null`. Projects that ran under it fall back to the default account.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub. `token_only` asks the hub to delete\nonly the box Claude token it kept for an account already removed, and never the account.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -100652,6 +101264,18 @@
                   },
                   "account": {
                     "type": "string"
+                  },
+                  "workflows": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "token_only": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -100736,6 +101360,49 @@
                   "cmd",
                   "path",
                   "text",
+                  "request_id"
+                ]
+              },
+              {
+                "description": "`{ project, queue }`: what waits to be typed into the Capitão of the project at `path`, in\nthe order it will be typed. Each item has its `position`, `request_id`, `sender`, `at` (Unix\nseconds) and `first_line`; a notice pinned queued has no `request_id` or `at`.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "captain_queue"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "path"
+                ]
+              },
+              {
+                "description": "`global_orchestrator::Handoff`, `cancelado`. Takes the message `request_id` that `sender`\nhanded to the Capitão of the project at `path` back from its queue before it is typed. A\nmessage already typed, or one another sender queued, is refused. A repeat answers the same.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "unqueue"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "request_id": {
+                    "type": "string"
+                  },
+                  "sender": {
+                    "description": "The orchestrator's name; blank takes this machine's.",
+                    "type": "string",
+                    "default": ""
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "path",
                   "request_id"
                 ]
               },
@@ -101563,7 +102230,7 @@
                 ]
               },
               {
-                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder.",
+                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder. Every merge holds to\n`head`, the commit the app showed, or with none to the head gh reads just before it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -101578,6 +102245,12 @@
                   },
                   "action": {
                     "$ref": "#/$defs/PrAction"
+                  },
+                  "head": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -103703,7 +104376,7 @@
           "TasteScope": {
             "oneOf": [
               {
-                "description": "The global orchestrator.",
+                "description": "The base rule, as an older app names its global orchestrator's own: the same as `Captains`.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -103716,7 +104389,7 @@
                 ]
               },
               {
-                "description": "Every project's Capitão.",
+                "description": "The account's base rule, which the global orchestrator, every Capitão and every project use.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -104329,14 +105002,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             }
           },

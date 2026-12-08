@@ -7,7 +7,7 @@ use pinned_core::connectors::{BoxSize, BoxStep, Delivery, Run, RunsOn, Work};
 use pinned_core::convex::client::Replay;
 use pinned_core::global_orchestrator::{CaptainReport, RelayTo};
 use pinned_core::link::{self, Link};
-use pinned_core::machine::{Launch, Machine};
+use pinned_core::machine::{Launch, Machine, REMOVE_THROUGH_THE_HUB, TOKEN_THROUGH_THE_HUB};
 use pinned_core::surface::{ActorRole, Confirmation};
 use pinned_core::sync;
 use pinned_core::taste::{TastePatch, TasteScope, Tastes};
@@ -57,6 +57,8 @@ struct TestHub {
     telemetry: Option<pinned_server::telemetry::Config>,
     /// What synced projects may take: the hub's default unless `start_with_sync_limits` names others.
     sync_limits: SyncLimits,
+    /// How long a socket may stay silent: the hub's default unless `start_with_silence` names another.
+    silent: Duration,
 }
 
 impl TestHub {
@@ -125,7 +127,7 @@ impl TestHub {
         std::fs::create_dir_all(dir.join("downloads")).unwrap();
         std::fs::write(dir.join("downloads/pinned-server-x86_64-unknown-linux-musl"), "ELF").unwrap();
         let boxes = FakeBoxes::new(dir.join("boxes"));
-        let mut hub = TestHub { runtime: tokio::runtime::Runtime::new().unwrap(), running: None, url: String::new(), database, dir, boxes, policy, learning, signup, access, team_policy, reports, telemetry: None, sync_limits };
+        let mut hub = TestHub { runtime: runtime(), running: None, url: String::new(), database, dir, boxes, policy, learning, signup, access, team_policy, reports, telemetry: None, sync_limits, silent: pinned_server::http::SILENT };
         hub.serve(listen);
         hub
     }
@@ -147,7 +149,7 @@ impl TestHub {
     /// A second hub on this hub's database, key and boxes, as another replica: its runtime and
     /// what it runs. Dropping the runtime stops it.
     fn twin(&self) -> (tokio::runtime::Runtime, pinned_server::Running) {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let runtime = runtime();
         let running = runtime.block_on(pinned_server::start(self.config("127.0.0.1:0"))).unwrap();
         (runtime, running)
     }
@@ -171,7 +173,16 @@ impl TestHub {
             reports: self.reports.clone(),
             telemetry: self.telemetry.clone(),
             sync_limits: self.sync_limits,
+            silent: self.silent,
         }
+    }
+
+    /// A hub that drops a socket silent for `silent`.
+    fn start_with_silence(name: &str, silent: Duration) -> TestHub {
+        let mut hub = TestHub::start(name);
+        hub.silent = silent;
+        hub.restart();
+        hub
     }
 
     /// Kills the hub mid-whatever, as a deploy does, and starts another on its database and address.
@@ -183,7 +194,7 @@ impl TestHub {
     /// Kills the hub mid-whatever, as a deploy does; answers its address for the next (`serve`).
     fn stop(&mut self) -> String {
         let addr = self.running.take().unwrap().addr;
-        let old = std::mem::replace(&mut self.runtime, tokio::runtime::Runtime::new().unwrap());
+        let old = std::mem::replace(&mut self.runtime, runtime());
         old.shutdown_background();
         addr.to_string()
     }
@@ -204,6 +215,10 @@ impl Drop for TestHub {
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap()
 }
 
 fn admin(sql: &str) {
@@ -1023,7 +1038,7 @@ fn the_accounts_taste_lives_on_the_hub_and_a_machines_old_style_seeds_an_empty_a
 
     let site = json!({ "kind": "project", "repo": "github.com/acme/site" });
     let set = client.hub(json!({ "cmd": "set_taste", "scope": site, "patch": { "parallel": 5, "autonomy": "report_at_end" } })).unwrap();
-    assert_eq!(set["projects"], json!({ "github.com/acme/site": { "parallel": 5 } }), "the Capitães already report at the end");
+    assert_eq!(set["projects"], json!({ "github.com/acme/site": { "parallel": 5 } }), "the base rule already reports at the end");
     let set = client.hub(json!({ "cmd": "set_taste", "scope": site, "patch": { "review_diffs": true } })).unwrap();
     assert_eq!(set["projects"], json!({ "github.com/acme/site": { "parallel": 5, "review_diffs": true } }));
     assert_eq!(client.hub(json!({ "cmd": "set_taste", "scope": { "kind": "captains" }, "patch": { "parallel": 101 } })), Err("parallel workers go from 1 to 100".into()));
@@ -1034,7 +1049,10 @@ fn the_accounts_taste_lives_on_the_hub_and_a_machines_old_style_seeds_an_empty_a
     let mut later = Client::connect(&url, &token);
     later.wait("hello", |f| f["type"] == "hello");
     let stored = later.hub(get()).unwrap();
-    assert_eq!((&stored["orchestrator"]["parallel"], &stored["orchestrator"]["context"], &stored["captains"], &stored["projects"]), (&json!(1), &json!(["Releases go out on Fridays."]), &aggressive, &json!({ "github.com/acme/site": { "review_diffs": true } })));
+    let mut base = aggressive.clone();
+    (base["parallel"], base["context"]) = (json!(1), json!(["Releases go out on Fridays."]));
+    assert_eq!((&stored["captains"], &stored["projects"]), (&base, &json!({ "github.com/acme/site": { "review_diffs": true } })), "an older app's set_taste on the orchestrator changes the base rule");
+    assert_eq!(stored["orchestrator"], base, "and the hub writes the base rule where an older app reads its orchestrator's");
 
     let link = node.link.as_ref().unwrap();
     assert_eq!(link.call_hub(HubCall::GetTastes), Ok(stored.clone()), "a machine reads the account's taste");
@@ -2051,6 +2069,347 @@ fn a_session_too_big_for_one_websocket_frame_syncs_without_dropping_the_link() {
     assert!(mac.online() && mini.online(), "both links stay up");
     mac.kill();
     mini.kill();
+}
+
+/// A socket of one account to the hub: whose it is, its path, its sign in, and the frame type its calls go in.
+struct Side {
+    name: &'static str,
+    path: &'static str,
+    auth: Value,
+    calls_in: &'static str,
+}
+
+/// The socket of a machine and the socket of a client, both of one new account on the hub at `url`.
+fn machine_and_client(url: &str) -> [Side; 2] {
+    let (token, _) = account::signup(url, "ana@acme.dev", "correct horse").unwrap();
+    let (_, machine_token) = account::register_machine(url, &token, "mac", "macos").unwrap();
+    [
+        Side { name: "machine", path: "/ws/machine", auth: json!({ "type": "auth", "token": machine_token, "name": "mac", "os": "macos", "version": "test" }), calls_in: "call" },
+        Side { name: "client", path: "/ws/client", auth: json!({ "type": "auth", "token": token }), calls_in: "hub" },
+    ]
+}
+
+impl Side {
+    /// This socket to `url`, signed in and greeted, taking frames as big as a sync call makes.
+    fn connect(&self, url: &str) -> WebSocket<MaybeTlsStream<TcpStream>> {
+        let config = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(sync::MESSAGE_LIMIT)).max_frame_size(Some(sync::MESSAGE_LIMIT));
+        let (mut ws, _) = tungstenite::client::connect_with_config(format!("{}{}", url.replace("http://", "ws://"), self.path), Some(config), 3).unwrap();
+        if let MaybeTlsStream::Plain(stream) = ws.get_mut() {
+            stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+            // A write the hub never reads fails here instead of hanging the test.
+            stream.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+        }
+        ws.send(Message::text(self.auth.to_string())).unwrap();
+        read_machine(&mut ws, |frame| frame["type"] == "hello");
+        ws
+    }
+
+    /// A call `id` from this socket that pushes each `(path, base64 data)` of `files` to project `github.com/acme/app`.
+    fn push(&self, id: u64, files: &[(&str, &str)]) -> Message {
+        let files: Vec<Value> = files.iter().map(|(path, data)| json!({ "path": path, "sha": sha256_hex(data.as_bytes()), "modified": 1, "size": data.len() / 4 * 3, "data": data })).collect();
+        Message::text(json!({ "type": self.calls_in, "id": id, "call": { "cmd": "sync_push", "project": "github.com/acme/app", "files": files } }).to_string())
+    }
+}
+
+/// `side` pushes 40 MB, then leaves the hub's 40 MB reply to its pull unread while it pings and
+/// pushes another 40 MB, far past what loopback's socket buffers hold. Answers what it then hears, sorted.
+fn big_frames_both_ways(url: &str, side: &Side) -> Vec<String> {
+    let data = |byte: u8| base64::engine::general_purpose::STANDARD.encode(vec![byte; 30 << 20]);
+    let mut ws = side.connect(url);
+    ws.send(side.push(1, &[("claude/one.jsonl", &data(1))])).unwrap();
+    assert_push_answered(&read_machine(&mut ws, |frame| frame["type"] == "reply" && frame["id"] == 1));
+
+    ws.send(Message::text(json!({ "type": side.calls_in, "id": 2, "call": { "cmd": "sync_pull", "project": "github.com/acme/app", "paths": ["claude/one.jsonl"] } }).to_string())).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    ws.send(Message::Ping(b"beat".to_vec().into())).unwrap();
+    ws.send(side.push(3, &[("claude/two.jsonl", &data(2))])).unwrap_or_else(|e| panic!("the hub does not read the {}'s push while its own big reply waits: {e}", side.name));
+
+    let mut heard = vec![];
+    let start = Instant::now();
+    while heard.len() < 3 {
+        match ws.read() {
+            Ok(Message::Text(text)) => {
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                match frame["id"].as_u64() {
+                    Some(2) => heard.push(format!("the pull with {} bytes of data", frame["ok"][0]["data"].as_str().unwrap().len())),
+                    Some(3) => {
+                        assert_push_answered(&frame);
+                        heard.push(format!("the push answered {}", frame["ok"]));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Message::Pong(payload)) => heard.push(format!("pong {}", String::from_utf8_lossy(&payload))),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(error)) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                assert!(start.elapsed() < WAIT, "timed out with {heard:?}");
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    heard.sort();
+    heard
+}
+
+#[test]
+fn the_hub_reads_a_machines_big_push_and_answers_its_ping_while_its_big_reply_waits_on_that_machine() {
+    let hub = TestHub::start("big_frames");
+    let [machine, _] = machine_and_client(&hub.url);
+    assert_eq!(big_frames_both_ways(&hub.url, &machine), ["pong beat", "the pull with 41943040 bytes of data", "the push answered null"]);
+}
+
+#[test]
+fn the_hub_reads_a_clients_big_push_and_answers_its_ping_while_its_big_reply_waits_on_that_client() {
+    let hub = TestHub::start("client_big_frames");
+    let [_, client] = machine_and_client(&hub.url);
+    assert_eq!(big_frames_both_ways(&hub.url, &client), ["pong beat", "the pull with 41943040 bytes of data", "the push answered null"]);
+}
+
+/// Which way a `slow_line` is slow: up to the hub, or down from it.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    Up,
+    Down,
+}
+
+/// A line to `upstream` that carries at most 64 KiB every `pause` the `slow` way, and the other way
+/// at full speed. Answers its address and the bytes it has carried down.
+fn slow_line(upstream: std::net::SocketAddr, slow: Way, pause: Duration) -> (String, Arc<AtomicU64>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let carried = Arc::new(AtomicU64::new(0));
+    let down_count = carried.clone();
+    std::thread::spawn(move || {
+        for down in listener.incoming() {
+            let (Ok(down), Ok(up)) = (down, TcpStream::connect(upstream)) else { continue };
+            for (way, mut from, mut to) in [(Way::Up, down.try_clone().unwrap(), up.try_clone().unwrap()), (Way::Down, up, down)] {
+                let carried = down_count.clone();
+                std::thread::spawn(move || {
+                    let mut buf = vec![0u8; 64 << 10];
+                    while let Ok(n @ 1..) = from.read(&mut buf) {
+                        if way == slow {
+                            std::thread::sleep(pause);
+                        }
+                        if to.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                        if way == Way::Down {
+                            carried.fetch_add(n as u64, Ordering::SeqCst);
+                        }
+                    }
+                    let _ = to.shutdown(Shutdown::Write);
+                });
+            }
+        }
+    });
+    (url, carried)
+}
+
+/// `message` as `count` text frames of one size, all but the last unfinished.
+fn fragments(message: Message, count: usize) -> Vec<Message> {
+    use tungstenite::protocol::frame::coding::{Data, OpCode};
+    let data = message.into_data();
+    let size = data.len().div_ceil(count);
+    (0..count)
+        .map(|i| {
+            let opcode = OpCode::Data(if i == 0 { Data::Text } else { Data::Continue });
+            Message::Frame(tungstenite::protocol::frame::Frame::message(data.slice(i * size..data.len().min((i + 1) * size)), opcode, i + 1 == count))
+        })
+        .collect()
+}
+
+/// Pings the hub on `ws` and waits for the pong that carries this ping's payload, not an earlier ping's.
+/// Answers how long the pong took and when it came. The text frames that come first go to `heard`.
+fn ping(ws: &mut WebSocket<MaybeTlsStream<TcpStream>>, heard: &mut Vec<Value>) -> (Duration, Instant) {
+    ws.send(Message::Ping(b"beat".to_vec().into())).unwrap();
+    let start = Instant::now();
+    loop {
+        match ws.read() {
+            Ok(Message::Pong(payload)) if payload.as_ref() == b"beat" => return (start.elapsed(), Instant::now()),
+            Ok(Message::Text(text)) => heard.push(serde_json::from_str(&text).unwrap()),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(error)) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                assert!(start.elapsed() < WAIT, "the hub never answered the ping");
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
+/// The reply to call `id`, from the frames `ping` heard before it or else from the socket.
+fn reply_among(ws: &mut WebSocket<MaybeTlsStream<TcpStream>>, id: u64, heard: Vec<Value>) -> Value {
+    let is_reply = |frame: &Value| frame["type"] == "reply" && frame["id"] == id;
+    match heard.into_iter().find(is_reply) {
+        Some(reply) => reply,
+        None => read_machine(ws, is_reply),
+    }
+}
+
+/// A push is answered when its reply holds no `err` and an `ok` of null.
+fn assert_push_answered(reply: &Value) {
+    assert!(reply.get("err").is_none() && reply.get("ok") == Some(&Value::Null), "the push was not answered with a null ok: {reply}");
+}
+
+#[test]
+fn ping_keeps_a_reply_that_comes_before_its_pong_and_skips_a_pong_that_answers_another_ping() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let hub = std::thread::spawn(move || {
+        let mut ws = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+        ws.send(Message::Pong(b"wait".to_vec().into())).unwrap();
+        ws.send(Message::text(json!({ "type": "reply", "id": 1, "ok": null }).to_string())).unwrap();
+        ws.send(Message::Pong(b"beat".to_vec().into())).unwrap();
+        while ws.read().is_ok() {}
+    });
+    let (mut ws, _) = tungstenite::connect(url).unwrap();
+    if let MaybeTlsStream::Plain(stream) = ws.get_mut() {
+        stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    }
+    let mut heard = vec![];
+    ping(&mut ws, &mut heard);
+    assert_eq!(heard.len(), 1);
+    assert_push_answered(&reply_among(&mut ws, 1, heard));
+    drop(ws);
+    hub.join().unwrap();
+}
+
+#[test]
+#[should_panic(expected = "the push was not answered with a null ok")]
+fn a_push_answered_with_an_error_is_not_answered() {
+    assert_push_answered(&json!({ "type": "reply", "id": 1, "err": "rejected" }));
+}
+
+#[test]
+fn the_hub_keeps_a_socket_whose_frames_take_longer_than_the_silence_window_to_arrive_and_answers_its_pings_between_them() {
+    const WINDOW: Duration = Duration::from_secs(2);
+    let hub = TestHub::start_with_silence("slow_uplink", WINDOW);
+    // At most about 10 MiB/s, so each 26 MiB frame takes over 2.5 s to cross.
+    let (line, _) = slow_line(http_addr(&hub.url), Way::Up, Duration::from_millis(6));
+    // 52 MiB of base64 in one message, about as big as a sync call makes.
+    let data = base64::engine::general_purpose::STANDARD.encode(vec![7u8; 39 << 19]);
+    let mut heard = vec![];
+    for side in machine_and_client(&hub.url) {
+        // Made before the socket opens, since making it takes this test's build longer than the window.
+        let push = side.push(1, &[(&format!("claude/{}-one.jsonl", side.name), &data), (&format!("claude/{}-two.jsonl", side.name), &data)]);
+        let mut ws = side.connect(&line);
+        let mut early = vec![];
+        let mut pongs = vec![ping(&mut ws, &mut early)];
+        for frame in fragments(push, 2) {
+            ws.send(frame).unwrap_or_else(|e| panic!("the hub dropped the {} in the middle of its push: {e}", side.name));
+            pongs.push(ping(&mut ws, &mut early));
+        }
+        let reply = reply_among(&mut ws, 1, early);
+        assert_push_answered(&reply);
+        let crossings: Vec<Duration> = pongs.windows(2).map(|pair| pair[1].1 - pair[0].1).collect();
+        let shortest = *crossings.iter().min().unwrap();
+        assert!(shortest > WINDOW, "a frame of the {}'s push took {shortest:?} between pongs, within the silence window, so it proves nothing", side.name);
+        // The pong after the first fragment, which is not the end of the message, comes back before the rest of it is
+        // sent, so a hub that held its pongs until the whole message was in would time out in that ping.
+        heard.push(format!("the {}'s push answered {} with a pong after each fragment", side.name, reply["ok"]));
+    }
+    assert_eq!(heard, ["the machine's push answered null with a pong after each fragment", "the client's push answered null with a pong after each fragment"]);
+}
+
+/// A client of the hub at `url`, through `line`, that pushes 30 MiB and then asks for it back.
+fn a_client_asking_for_a_big_reply(url: &str, line: &str) -> WebSocket<MaybeTlsStream<TcpStream>> {
+    let [_, client] = machine_and_client(url);
+    // Made before the socket opens, since making it takes this test's build longer than the window.
+    let push = client.push(1, &[("claude/one.jsonl", &base64::engine::general_purpose::STANDARD.encode(vec![7u8; 30 << 20]))]);
+    let mut ws = client.connect(line);
+    ws.send(push).unwrap();
+    assert_push_answered(&read_machine(&mut ws, |frame| frame["type"] == "reply" && frame["id"] == 1));
+    ws.send(Message::text(json!({ "type": "hub", "id": 2, "call": { "cmd": "sync_pull", "project": "github.com/acme/app", "paths": ["claude/one.jsonl"] } }).to_string())).unwrap();
+    ws
+}
+
+#[test]
+fn the_hub_keeps_a_client_that_takes_a_reply_longer_than_the_silence_window_and_sends_nothing() {
+    const WINDOW: Duration = Duration::from_secs(2);
+    let hub = TestHub::start_with_silence("slow_downlink", WINDOW);
+    // At most about 3 MiB/s, so the 40 MiB reply takes over 13 s to come down: a hub that dropped
+    // the client a window after it last sent could not finish the reply in the close wait it gives.
+    let (line, carried) = slow_line(http_addr(&hub.url), Way::Down, Duration::from_millis(20));
+    let mut ws = a_client_asking_for_a_big_reply(&hub.url, &line);
+    // The client pings while the hub makes the reply, which can take a loaded test the whole
+    // window, and sends nothing once a MiB of the reply has gone down the line.
+    let (asked, reply_leaving) = (Instant::now(), carried.load(Ordering::SeqCst) + (1 << 20));
+    let mut sent = Instant::now();
+    let reply = loop {
+        if carried.load(Ordering::SeqCst) < reply_leaving && sent.elapsed() > Duration::from_millis(250) {
+            ws.send(Message::Ping(b"wait".to_vec().into())).unwrap();
+            sent = Instant::now();
+        }
+        match ws.read() {
+            Ok(Message::Text(text)) => {
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                if frame["type"] == "reply" && frame["id"] == 2 {
+                    break format!("the pull with {} bytes of data", frame["ok"][0]["data"].as_str().unwrap().len());
+                }
+            }
+            Ok(Message::Close(close)) => break format!("closed with {close:?}"),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(error)) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                assert!(asked.elapsed() < WAIT * 3, "the reply never came");
+            }
+            Err(error) => break error.to_string(),
+        }
+    };
+    let quiet = sent.elapsed();
+    assert_eq!(reply, "the pull with 41943040 bytes of data");
+    let dropped_and_drained = WINDOW + pinned_server::http::CLOSE_WAIT;
+    assert!(quiet > dropped_and_drained, "the reply came {quiet:?} after the client last sent, within {dropped_and_drained:?}, so it proves nothing");
+    ping(&mut ws, &mut vec![]);
+}
+
+#[test]
+fn the_hub_drops_a_client_that_stops_taking_its_reply_and_sends_nothing_for_the_silence_window() {
+    const WINDOW: Duration = Duration::from_secs(2);
+    let hub = TestHub::start_with_silence("stalled_downlink", WINDOW);
+    let mut ws = a_client_asking_for_a_big_reply(&hub.url, &hub.url);
+    // The 40 MiB reply is far past what loopback's socket buffers hold, so the hub's write waits.
+    std::thread::sleep(WINDOW + Duration::from_secs(1));
+    // Read below WebSocket, where nothing is answered.
+    let MaybeTlsStream::Plain(stream) = ws.get_mut() else { unreachable!() };
+    let (start, mut buf) = (Instant::now(), [0u8; 64 << 10]);
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                assert!(start.elapsed() < WAIT, "the hub kept the client's socket, taking nothing for {:?}", WINDOW + start.elapsed());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
+#[test]
+fn the_hub_drops_a_socket_that_sends_nothing_for_the_silence_window() {
+    const WINDOW: Duration = Duration::from_secs(2);
+    let hub = TestHub::start_with_silence("silent_socket", WINDOW);
+    let mut ended = vec![];
+    for side in machine_and_client(&hub.url) {
+        let mut ws = side.connect(&hub.url);
+        // Nothing read or written, so not even a pong reaches the hub.
+        std::thread::sleep(WINDOW + Duration::from_secs(1));
+        // Read below WebSocket, where a ping still waiting is not answered.
+        let MaybeTlsStream::Plain(stream) = ws.get_mut() else { unreachable!() };
+        let (start, mut buf) = (Instant::now(), [0u8; 64 << 10]);
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    assert!(start.elapsed() < WAIT, "the hub kept the {}'s socket, silent for {:?}", side.name, WINDOW + start.elapsed());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => break,
+                Err(error) => panic!("{error}"),
+            }
+        }
+        ended.push(format!("the hub closed the silent {}'s socket", side.name));
+    }
+    assert_eq!(ended, ["the hub closed the silent machine's socket", "the hub closed the silent client's socket"]);
 }
 
 #[test]
@@ -4951,6 +5310,21 @@ fn the_global_orchestrator_reaches_a_capitao_on_another_machine_and_hears_back()
         Err("mac does not host the global orchestrator (mini does), so it can't send to a Capitão".into())
     );
 
+    let queue = || {
+        let queue = session_tool(&mini_dir, &fleet.global, json!({ "name": "captain_queue", "project": project }))?;
+        Ok::<_, String>(queue["queue"].as_array().unwrap().iter().map(|q| json!([q["position"], q["request_id"], q["first_line"]])).collect::<Vec<_>>())
+    };
+    let unqueue = |id: &str| session_tool(&mini_dir, &fleet.global, json!({ "name": "unqueue", "project": project, "request_id": id }));
+    assert_eq!(queue(), Ok(vec![json!([1, "r-2", "[Orchestrator] Also the footer."]), json!([2, "r-phone", "[Orchestrator] From the phone."])]));
+    assert_eq!(unqueue("r-2"), Ok(json!({ "outcome": "cancelado", "tab": capitao })));
+    assert_eq!(unqueue("r-2"), Ok(json!({ "outcome": "cancelado", "tab": capitao })), "a repeat answers the same");
+    assert_eq!(unqueue("r-1"), Err("r-1 was already delivered; send a correction".into()));
+    assert_eq!(queue(), Ok(vec![json!([1, "r-phone", "[Orchestrator] From the phone."])]));
+    let look = HubCall::Relay { request_id: String::new(), to: RelayTo::CaptainQueue { machine: mac.clone(), path: fleet.site.clone() } };
+    assert_eq!(mac_link.call_hub(look), Err("mac does not host the global orchestrator (mini does), so it can't read a Capitão's queue".into()));
+    let take_back = HubCall::Relay { request_id: "r-phone".into(), to: RelayTo::Unqueue { machine: mac.clone(), path: fleet.site.clone(), sender: "Orchestrator".into() } };
+    assert_eq!(mac_link.call_hub(take_back), Err("mac does not host the global orchestrator (mini does), so it can't take a message back from a Capitão's queue".into()));
+
     fleet.client.wait("mac's Capitão on the hub", |f| {
         f["type"] == "event" && f["machine"] == mac && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == capitao && t["role"] == "orchestrator")
     });
@@ -5608,6 +5982,44 @@ fn a_machine_archives_its_own_finished_thread_but_the_hub_keeps_a_pinned_one_and
     assert_eq!(row["archived"]["machine"], machine.id.as_str());
     assert_eq!(raw.calls("close_tab"), 1, "its tab closed, as the app's Archive closes it");
     assert_eq!(ana.hub(json!({ "cmd": "session_marks" })), Ok(json!([row])), "Settings › Archive lists it to bring back");
+}
+
+#[test]
+fn archiving_a_tab_that_never_held_a_conversation_closes_it_and_one_whose_session_ended_is_archived() {
+    let hub = TestHub::start("archive_no_conversation");
+    let url = hub.url.clone();
+    let (token, _, mut ana) = signed_in(&url, "ana@acme.dev");
+    let (machine, machine_token) = account::register_machine(&url, &token, "ana-mini", "linux").unwrap();
+    let tab = |id: &str, status: Value, more: Value| {
+        let mut tab = json!({ "id": id, "cwd": "/w/site", "bypass": false, "running": false, "status": status, "title": "Cursor worker", "message": null, "resume_at": null, "opened": 1, "role": "worker" });
+        tab.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        tab
+    };
+    let tabs = json!({ "kind": "tabs", "tabs": [
+        tab("tab-empty", json!("failed"), json!({ "conversation": null, "headless": true })),
+        tab("tab-starting", Value::Null, json!({ "conversation": null, "starting": true })),
+        tab("tab-old", json!("done"), json!({})),
+        tab("tab-ended", json!("done"), json!({ "conversation": "conv-ended" })),
+    ] });
+    let raw = RawMachine::start_with(&url, &machine_token, vec![tabs], |_| RawReply::Ok(Value::Null));
+    ana.wait_machines(&[("ana-mini", true)]);
+    ana.wait("the tabs", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f.to_string().contains("conv-ended"));
+    let archive = |tab: &str| json!({ "cmd": "archive_session", "machine": machine.id, "tab": tab });
+
+    assert_eq!(ana.hub(archive("tab-empty")), Ok(Value::Null), "nothing to archive");
+    assert_eq!(raw.calls("close_tab"), 1, "its tab closed");
+    assert_eq!(ana.hub(json!({ "cmd": "session_marks" })), Ok(json!([])), "Settings › Archive gained nothing");
+
+    assert_eq!(ana.hub(archive("tab-starting")), Err("the thread is still active; stop its turn first".into()));
+    assert_eq!(ana.hub(archive("tab-old")), Err("tab tab-old has no conversation yet".into()), "an older node's tab may hold one it does not name");
+    assert_eq!(raw.calls("close_tab"), 1, "neither closed");
+
+    let row = ana.hub(archive("tab-ended")).unwrap();
+    assert_eq!(row["session"], "conv-ended");
+    assert_eq!(row["archived"]["name"], "Cursor worker");
+    assert_eq!(row["archived"]["machine"], machine.id.as_str());
+    assert_eq!(raw.calls("close_tab"), 2);
+    assert_eq!(ana.hub(json!({ "cmd": "session_marks" })), Ok(json!([row])), "the ended conversation waits in Settings › Archive");
 }
 
 #[test]
@@ -7581,6 +7993,8 @@ fn a_client_cannot_send_a_call_only_the_hub_sends_and_a_locked_login_still_needs
         json!({ "cmd": "remote_asked", "from": machine.id, "tab": "tab-1", "task": "task-1" }),
         json!({ "cmd": "repo_look", "path": "/w/site", "look": { "look": "overview" } }),
         json!({ "cmd": "enqueue", "path": "/w/site", "text": "Ship it.", "request_id": "r-1", "sender": "Orchestrator" }),
+        json!({ "cmd": "captain_queue", "path": "/w/site" }),
+        json!({ "cmd": "unqueue", "path": "/w/site", "request_id": "r-1", "sender": "Orchestrator" }),
         json!({ "cmd": "cancel_setup_token", "account": "work" }),
     ];
     for call in &hub_only {
@@ -8693,6 +9107,328 @@ fn an_agent_pairs_machines_and_connects_services_only_with_what_its_owner_types_
             assert!(!text.contains(secret), "{secret} reached {place}: {text}");
         }
     }
+}
+
+/// A linked machine's own link may neither read the workflows nor delete a box token, so the hub
+/// checks the account's workflows, has the machine remove the account, and then deletes its token.
+#[test]
+fn the_app_removes_a_linked_machines_account_through_the_hub_which_checks_its_workflows_and_deletes_its_box_token() {
+    let hub = TestHub::start_with_boxes("remove_account", Signup::Open, fast());
+    let url = hub.url.clone();
+    let (token, _) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
+    let mut ana = agent_of(&url, &token, "ana@acme.dev", "ana-mac");
+    ana.client.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    ana.client.hub(json!({ "cmd": "connect_upstash", "key": BOX_KEY, "claude_token": CLAUDE_TOKEN })).unwrap();
+    assert_eq!(ana.client.call(&ana.machine, json!({ "cmd": "add_account", "provider": "claude", "name": "Side" })).unwrap()["id"], "side");
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "side", "token": "sk-ant-oat01-sidetoken" })).unwrap();
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "bloom", "token": "sk-ant-oat01-bloomtoken" })).unwrap();
+    let saved = ana
+        .client
+        .hub(json!({ "cmd": "save_connector", "connector": {
+            "name": "Bugs", "enabled": false, "trigger": { "kind": "linear-label", "label": "agent" }, "folder": "/repo", "model": "", "effort": "high",
+            "permissionMode": "acceptEdits", "worktree": false, "instructions": "", "account": "side",
+        } }))
+        .unwrap();
+    let remove = |ana: &mut Agent, id: &str| ana.client.call(&ana.machine, json!({ "cmd": "remove_account", "account": id }));
+    let ids = |ana: &mut Agent| ana.client.call(&ana.machine, json!({ "cmd": "list_accounts" })).unwrap().as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let tokens = |ana: &mut Agent| ana.client.hub(json!({ "cmd": "get_settings" })).unwrap()["box_claude_tokens"].clone();
+
+    let docs = ana.dir.join("docs").canonicalize().unwrap().display().to_string();
+    ana.client.call(&ana.machine, json!({ "cmd": "set_project_account", "path": docs, "account": "side" })).unwrap();
+
+    assert_eq!(remove(&mut ana, "side"), Err("side is used by: workflow Bugs. Move or stop those first.".into()), "the hub refuses before the machine, which an older app would not ask");
+    assert_eq!((ids(&mut ana), tokens(&mut ana)), (vec!["claude".into(), "codex".into(), "cursor".into(), "antigravity".into(), "side".into()], json!({ "bloom": "…oken", "side": "…oken" })), "a refused removal keeps the account and its token");
+    ana.client.hub(json!({ "cmd": "delete_connector", "id": saved["id"] })).unwrap();
+    assert_eq!(remove(&mut ana, "side"), Err("side is used by: project docs. Move or stop those first. Pick another account for a project under Settings › Projects.".into()));
+    ana.client.call(&ana.machine, json!({ "cmd": "set_project_account", "path": docs, "account": null })).unwrap();
+    assert_eq!(remove(&mut ana, "side"), Ok(Value::Null));
+    assert_eq!((ids(&mut ana), tokens(&mut ana)), (vec!["claude".into(), "codex".into(), "cursor".into(), "antigravity".into()], json!({ "bloom": "…oken" })));
+    assert_eq!(remove(&mut ana, "side"), Err("no account side on this machine".into()));
+    assert_eq!(remove(&mut ana, "cursor"), Ok(Value::Null), "a built-in account goes too");
+    assert_eq!(ids(&mut ana), ["claude", "codex", "antigravity"]);
+    assert_eq!(remove(&mut ana, "cursor"), Ok(Value::Null), "removing a removed built-in account again changes nothing");
+
+    // The machine removed `spare`, as the hub dropped before it deleted the token: a removal is
+    // refused, and deleting only the token takes it.
+    assert_eq!(ana.client.call(&ana.machine, json!({ "cmd": "add_account", "provider": "claude", "name": "Spare" })).unwrap()["id"], "spare");
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "spare", "token": "sk-ant-oat01-sparetoken" })).unwrap();
+    assert_eq!(ana.node.machine.call(Call::RemoveAccount { account: "spare".into(), workflows: Some(vec![]), token_only: false }), Ok(Value::Null));
+    assert_eq!(tokens(&mut ana), json!({ "bloom": "…oken", "spare": "…oken" }));
+    assert_eq!(remove(&mut ana, "spare"), Err("no account spare on this machine".into()), "a removal never deletes a token on its own");
+    assert_eq!(tokens(&mut ana), json!({ "bloom": "…oken", "spare": "…oken" }));
+    assert_eq!(delete_token(&mut ana, "spare"), Ok(Value::Null));
+    assert_eq!(tokens(&mut ana), json!({ "bloom": "…oken" }));
+    assert_eq!(delete_token(&mut ana, "spare"), Ok(Value::Null), "a token already gone changes nothing");
+    assert_eq!(
+        ana.node.machine.call(Call::RemoveAccount { account: "codex".into(), workflows: None, token_only: false }),
+        Err(REMOVE_THROUGH_THE_HUB.into()),
+        "the machine itself does not skip the hub"
+    );
+    assert_eq!(ana.node.machine.call(Call::RemoveAccount { account: "codex".into(), workflows: None, token_only: true }), Err(TOKEN_THROUGH_THE_HUB.into()));
+}
+
+/// "Delete the token again" on a page that has not seen the account come back: the hub deletes
+/// nothing and never removes the account.
+#[test]
+fn deleting_a_kept_box_token_again_never_removes_an_account_added_back() {
+    let hub = TestHub::start_with_boxes("remove_account_back", Signup::Open, fast());
+    let url = hub.url.clone();
+    let (token, _) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
+    let mut ana = agent_of(&url, &token, "ana@acme.dev", "ana-mac");
+    ana.client.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    ana.client.hub(json!({ "cmd": "connect_upstash", "key": BOX_KEY, "claude_token": CLAUDE_TOKEN })).unwrap();
+    let ids = |ana: &mut Agent| ana.client.call(&ana.machine, json!({ "cmd": "list_accounts" })).unwrap().as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let tokens = |ana: &mut Agent| ana.client.hub(json!({ "cmd": "get_settings" })).unwrap()["box_claude_tokens"].clone();
+
+    assert_eq!(ana.client.call(&ana.machine, json!({ "cmd": "add_account", "provider": "claude", "name": "Spare" })).unwrap()["id"], "spare");
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "spare", "token": "sk-ant-oat01-sparetoken" })).unwrap();
+    assert_eq!(ana.node.machine.call(Call::RemoveAccount { account: "spare".into(), workflows: Some(vec![]), token_only: false }), Ok(Value::Null), "removed, its token left");
+    assert_eq!(ana.client.call(&ana.machine, json!({ "cmd": "add_account", "provider": "claude", "name": "Spare" })).unwrap()["id"], "spare", "added back elsewhere");
+
+    assert_eq!(delete_token(&mut ana, "spare"), Err("spare is on ana-mac again, so the hub keeps its box Claude token.".into()));
+    assert!(ids(&mut ana).contains(&"spare".to_owned()), "the account stays");
+    assert_eq!(tokens(&mut ana), json!({ "spare": "…oken" }), "and so does its token");
+}
+
+/// Asks the hub to delete only the box Claude token kept for `id`, as "Delete the token again" does.
+fn delete_token(ana: &mut Agent, id: &str) -> Result<Value, String> {
+    let machine = ana.machine.clone();
+    ana.client.call(&machine, json!({ "cmd": "remove_account", "account": id, "token_only": true }))
+}
+
+/// Every machine of an account signs its boxes in with the one box Claude token kept per agent
+/// account, so the hub deletes it only once no machine has that account.
+#[test]
+fn removing_an_account_on_one_machine_keeps_the_box_token_another_machine_still_needs() {
+    let hub = TestHub::start_with_boxes("remove_account_machines", Signup::Open, fast());
+    let url = hub.url.clone();
+    let (token, _) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
+    let mut ana = agent_of(&url, &token, "ana@acme.dev", "ana-mac");
+    ana.client.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    ana.client.hub(json!({ "cmd": "connect_upstash", "key": BOX_KEY, "claude_token": CLAUDE_TOKEN })).unwrap();
+    let (mut mini_node, mini_dir, mini, _) = notes_machine(&url, &token, "ana@acme.dev", "ana-mini");
+    let add = |ana: &mut Agent, on: &str, name: &str| assert_eq!(ana.client.call(on, json!({ "cmd": "add_account", "provider": "claude", "name": name })).unwrap()["id"], name.to_lowercase());
+    let remove = |ana: &mut Agent, on: &str, id: &str| ana.client.call(on, json!({ "cmd": "remove_account", "account": id }));
+    let has = |ana: &mut Agent, on: &str, id: &str| ana.client.call(on, json!({ "cmd": "list_accounts" })).unwrap().as_array().unwrap().iter().any(|a| a["id"] == id);
+    let tokens = |ana: &mut Agent| ana.client.hub(json!({ "cmd": "get_settings" })).unwrap()["box_claude_tokens"].clone();
+    let mac = ana.machine.clone();
+
+    add(&mut ana, &mini, "Work");
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "work", "token": "sk-ant-oat01-worktoken" })).unwrap();
+    assert_eq!(remove(&mut ana, &mac, "work"), Err("no account work on this machine".into()), "a machine that never had the account is refused as before");
+    assert_eq!((has(&mut ana, &mini, "work"), tokens(&mut ana)), (true, json!({ "work": "…oken" })), "ana-mini keeps the account and the token");
+
+    add(&mut ana, &mac, "Work");
+    assert_eq!(
+        remove(&mut ana, &mac, "work"),
+        Ok(json!({ "box_claude_token_kept": "ana-mini still has the account work", "machines": ["ana-mini"], "have": ["ana-mini"], "unanswered": [], "boxes": [] }))
+    );
+    assert_eq!((has(&mut ana, &mac, "work"), has(&mut ana, &mini, "work"), tokens(&mut ana)), (false, true, json!({ "work": "…oken" })));
+    assert_eq!(remove(&mut ana, &mac, "work"), Err("no account work on this machine".into()), "asking again deletes nothing while ana-mini has it");
+    assert_eq!(remove(&mut ana, &mini, "work"), Ok(Value::Null), "the last machine with the account takes the token with it");
+    assert_eq!(tokens(&mut ana), Value::Null, "no token is kept");
+
+    add(&mut ana, &mac, "Spare");
+    add(&mut ana, &mini, "Spare");
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "spare", "token": "sk-ant-oat01-sparetoken" })).unwrap();
+    mini_node.kill();
+    wait_for("ana-mini offline", || ana.client.machines().contains(&("ana-mini".into(), false)));
+    let unanswered = json!({
+        "box_claude_token_kept": "the hub cannot tell whether ana-mini still has the account spare: it did not answer",
+        "machines": ["ana-mini"],
+        "have": [],
+        "unanswered": ["ana-mini"],
+        "boxes": [],
+    });
+    assert_eq!(remove(&mut ana, &mac, "spare"), Ok(unanswered.clone()), "an offline machine may still need the token, and it is told apart from one that has the account");
+    assert_eq!((has(&mut ana, &mac, "spare"), tokens(&mut ana)), (false, json!({ "spare": "…oken" })));
+    assert_eq!(remove(&mut ana, &mac, "spare"), Err("no account spare on this machine".into()));
+    assert_eq!(delete_token(&mut ana, "spare"), Ok(unanswered), "deleting the token again waits for ana-mini too");
+    assert_eq!(tokens(&mut ana), json!({ "spare": "…oken" }));
+
+    mini_node = Node::start(&mini_dir, Credentials::load(&mini_dir).unwrap());
+    wait_for("ana-mini online", || mini_node.online());
+    assert_eq!(
+        delete_token(&mut ana, "spare"),
+        Ok(json!({ "box_claude_token_kept": "ana-mini still has the account spare", "machines": ["ana-mini"], "have": ["ana-mini"], "unanswered": [], "boxes": [] })),
+        "the hub asks ana-mini again once it is back"
+    );
+    assert_eq!(mini_node.machine.call(Call::RemoveAccount { account: "spare".into(), workflows: Some(vec![]), token_only: false }), Ok(Value::Null));
+    assert_eq!(delete_token(&mut ana, "spare"), Ok(Value::Null), "once no machine has it, deleting the token again takes it");
+    assert_eq!(tokens(&mut ana), Value::Null);
+}
+
+/// A machine too old to name its account ids lists them with each CLI's status, which can take
+/// longer than the hub waits for a name: it still counts as answered. The machine the account
+/// leaves and a box are not asked at all, since their answers would not count.
+#[test]
+fn a_machine_whose_account_listing_takes_longer_than_ten_seconds_still_counts_as_answered() {
+    // Its box is a row the reaper would end at once at `fast` pace, since Upstash never made it.
+    let hub = TestHub::start("remove_account_slow");
+    let url = hub.url.clone();
+    let (token, account) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
+    let mut ana = agent_of(&url, &token, "ana@acme.dev", "ana-mac");
+    ana.client.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    ana.client.hub(json!({ "cmd": "connect_upstash", "key": BOX_KEY, "claude_token": CLAUDE_TOKEN })).unwrap();
+    let slow_list = || RawReply::Later(Box::new(|| (std::thread::sleep(Duration::from_secs(12)), json!([{ "id": "work", "provider": "claude", "name": "Work" }])).1));
+    let unknown = |cmd: &str| RawReply::Err(format!("this machine runs pinned 0.17.0, which can't answer that: unknown variant `{cmd}`"));
+    let (_, old_token) = account::register_machine(&url, &token, "old", "linux").unwrap();
+    let old = RawMachine::start(&url, &old_token, move |call| match call["cmd"].as_str().unwrap() {
+        "list_accounts" => slow_list(),
+        cmd => unknown(cmd),
+    });
+    let (_, newer_token) = account::register_machine(&url, &token, "newer", "linux").unwrap();
+    let newer = RawMachine::start(&url, &newer_token, move |call| match call["cmd"].as_str().unwrap() {
+        "account_ids" => RawReply::Ok(json!(["claude", "work"])),
+        "list_accounts" => slow_list(),
+        cmd => unknown(cmd),
+    });
+    let (leaving_row, leaving_token) = account::register_machine(&url, &token, "leaving", "linux").unwrap();
+    let leaving = RawMachine::start(&url, &leaving_token, |call| match call["cmd"].as_str().unwrap() {
+        "remove_account" => RawReply::Ok(Value::Null),
+        _ => RawReply::Ok(json!(["claude", "work"])),
+    });
+    let (vps_row, vps_token) = account::register_machine(&url, &token, "vps", "linux").unwrap();
+    admin_on(&hub.database, &format!(
+        "insert into boxes (id, account, machine, upstash, connector, subject, spec, size, phase) values ('box-1', '{}', '{}', 'box_123', 'c1', '{{\"issue\":\"i1\"}}', '{{\"folder\":\"/w\",\"args\":[]}}', 'small', 'running')",
+        account.id, vps_row.id,
+    ));
+    let vps = RawMachine::start(&url, &vps_token, |_| RawReply::Ok(json!(["claude", "work"])));
+    ana.client.wait_machines(&[("ana-mac", true), ("old", true), ("newer", true), ("leaving", true), ("vps", true)]);
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "work", "token": "sk-ant-oat01-worktoken" })).unwrap();
+
+    assert_eq!(
+        ana.client.request_within(Duration::from_secs(60), json!({ "type": "call", "machine": leaving_row.id, "call": { "cmd": "remove_account", "account": "work" } })),
+        Ok(json!({ "box_claude_token_kept": "old and newer still have the account work", "machines": ["old", "newer"], "have": ["old", "newer"], "unanswered": [], "boxes": [] }))
+    );
+    assert_eq!((old.calls("account_ids"), old.calls("list_accounts")), (1, 1), "old is asked the cheap way, then the way it knows");
+    assert_eq!((newer.calls("account_ids"), newer.calls("list_accounts")), (1, 0), "newer answers the cheap way");
+    let asked = |m: &RawMachine| m.calls("account_ids") + m.calls("list_accounts");
+    assert_eq!((asked(&leaving), asked(&vps)), (0, 0), "neither the machine it leaves nor a box is asked");
+}
+
+/// A box that is starting or running signed in as an agent account reads that account's box
+/// Claude token when it boots and again when it reconnects, so the hub keeps the token until the
+/// box ends, and names the box.
+#[test]
+fn a_box_still_starting_or_running_as_an_account_keeps_its_box_token_until_it_ends() {
+    // Its boxes are rows the reaper would end at once at `fast` pace, since Upstash never made them.
+    let hub = TestHub::start("remove_account_live_box");
+    let url = hub.url.clone();
+    let (token, account) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
+    let mut ana = agent_of(&url, &token, "ana@acme.dev", "ana-mac");
+    ana.client.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    ana.client.hub(json!({ "cmd": "connect_upstash", "key": BOX_KEY, "claude_token": CLAUDE_TOKEN })).unwrap();
+    let (target, target_token) = account::register_machine(&url, &token, "target", "linux").unwrap();
+    let _target = RawMachine::start(&url, &target_token, |call| match call["cmd"].as_str().unwrap() {
+        "remove_account" => RawReply::Ok(Value::Null),
+        _ => RawReply::Ok(json!(["claude"])),
+    });
+    let insert = |id: &str, name: &str, signs_in_as: &str, phase: &str, reason: &str| {
+        let spec = json!({ "folder": "/w", "args": ["--name", name], "account": signs_in_as }).to_string();
+        admin_on(&hub.database, &format!(
+            "insert into boxes (id, account, machine, upstash, connector, subject, spec, size, phase, reason) values ('{id}', '{}', '{}', 'box_{id}', 'interactive', '{{\"issue\":\"{id}\"}}', '{spec}', 'small', '{phase}', {reason})",
+            account.id, uuid::Uuid::new_v4(),
+        ));
+    };
+    insert("starting", "Fix login", "work", "booting", "null");
+    insert("ended", "Old fix", "work", "ending", "'done'");
+    insert("other", "Docs", "claude", "running", "null");
+    ana.client.wait_machines(&[("ana-mac", true), ("target", true)]);
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "work", "token": "sk-ant-oat01-worktoken" })).unwrap();
+    let tokens = |ana: &mut Agent| ana.client.hub(json!({ "cmd": "get_settings" })).unwrap()["box_claude_tokens"].clone();
+    let kept = json!({
+        "box_claude_token_kept": "Box · Fix login still signs in as work, and a box reads the token when it boots and when it reconnects",
+        "machines": [],
+        "have": [],
+        "unanswered": [],
+        "boxes": ["Box · Fix login"],
+    });
+
+    assert_eq!(ana.client.call(&target.id, json!({ "cmd": "remove_account", "account": "work" })), Ok(kept.clone()), "an ended box and one signed in as another account need nothing");
+    assert_eq!(tokens(&mut ana), json!({ "work": "…oken" }));
+    assert_eq!(delete_token(&mut ana, "work"), Ok(kept), "deleting the token again waits for the box too");
+    admin_on(&hub.database, "update boxes set phase = 'running' where id = 'starting'");
+    assert_eq!(delete_token(&mut ana, "work").unwrap()["boxes"], json!(["Box · Fix login"]), "a running box reconnects with it");
+    admin_on(&hub.database, "update boxes set phase = 'ending', reason = 'done' where id = 'starting'");
+    assert_eq!(delete_token(&mut ana, "work"), Ok(Value::Null), "once the box ends, the token goes");
+    assert_eq!(tokens(&mut ana), Value::Null);
+}
+
+/// A hub workflow on a fresh box signs in with the box Claude token of its account, so deleting
+/// the token again is refused like a removal while one runs on it.
+#[test]
+fn deleting_a_kept_box_token_again_is_refused_while_a_workflow_runs_on_its_account() {
+    let hub = TestHub::start_with_boxes("remove_account_token_workflow", Signup::Open, fast());
+    let url = hub.url.clone();
+    let (token, _) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
+    let mut ana = agent_of(&url, &token, "ana@acme.dev", "ana-mac");
+    ana.client.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    ana.client.hub(json!({ "cmd": "connect_upstash", "key": BOX_KEY, "claude_token": CLAUDE_TOKEN })).unwrap();
+    let tokens = |ana: &mut Agent| ana.client.hub(json!({ "cmd": "get_settings" })).unwrap()["box_claude_tokens"].clone();
+    assert_eq!(ana.client.call(&ana.machine, json!({ "cmd": "add_account", "provider": "claude", "name": "Spare" })).unwrap()["id"], "spare");
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "spare", "token": "sk-ant-oat01-sparetoken" })).unwrap();
+    assert_eq!(ana.node.machine.call(Call::RemoveAccount { account: "spare".into(), workflows: Some(vec![]), token_only: false }), Ok(Value::Null), "removed, its token left");
+    let saved = ana
+        .client
+        .hub(json!({ "cmd": "save_connector", "connector": {
+            "name": "Bugs", "enabled": false, "trigger": { "kind": "linear-label", "label": "agent" }, "folder": "/repo", "model": "", "effort": "high",
+            "permissionMode": "acceptEdits", "worktree": false, "instructions": "", "account": "spare",
+        } }))
+        .unwrap();
+
+    assert_eq!(delete_token(&mut ana, "spare"), Err("spare is used by: workflow Bugs. Move or stop those first.".into()));
+    assert_eq!(tokens(&mut ana), json!({ "spare": "…oken" }), "the workflow's box still signs in");
+    ana.client.hub(json!({ "cmd": "delete_connector", "id": saved["id"] })).unwrap();
+    assert_eq!(delete_token(&mut ana, "spare"), Ok(Value::Null));
+    assert_eq!(tokens(&mut ana), Value::Null);
+}
+
+/// A hub that keeps the box Claude token `work`, ana's agent, and her machine `target` with its
+/// id, which runs `meanwhile` with the hub's url, ana's token and the hub's database before it
+/// answers that it removed `work`.
+fn removing_work_while(name: &str, meanwhile: fn(&str, &str, &str)) -> (TestHub, Agent, RawMachine, String) {
+    let hub = TestHub::start_with_boxes(name, Signup::Open, fast());
+    let url = hub.url.clone();
+    let (token, _) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
+    let mut ana = agent_of(&url, &token, "ana@acme.dev", "ana-mac");
+    ana.client.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    ana.client.hub(json!({ "cmd": "connect_upstash", "key": BOX_KEY, "claude_token": CLAUDE_TOKEN })).unwrap();
+    let (target, target_token) = account::register_machine(&url, &token, "target", "linux").unwrap();
+    let (hub_url, user, database) = (url.clone(), token.clone(), hub.database.clone());
+    let raw = RawMachine::start(&url, &target_token, move |call| match call["cmd"].as_str().unwrap() {
+        "remove_account" => {
+            let (hub_url, user, database) = (hub_url.clone(), user.clone(), database.clone());
+            RawReply::Later(Box::new(move || (meanwhile(&hub_url, &user, &database), Value::Null).1))
+        }
+        _ => RawReply::Ok(json!(["claude"])),
+    });
+    ana.client.wait_machines(&[("ana-mac", true), ("target", true)]);
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "work", "token": "sk-ant-oat01-worktoken" })).unwrap();
+    (hub, ana, raw, target.id)
+}
+
+/// Once the machine removed the account, a failed look at the other machines keeps its token and
+/// answers with the account gone, so the page drops it and offers to delete the token again.
+#[test]
+fn a_failed_look_at_the_other_machines_after_a_removal_keeps_the_token_and_answers_with_the_account_gone() {
+    let (hub, mut ana, _target, target) = removing_work_while("remove_account_unlisted", |_, _, database| admin_on(database, "alter table boxes rename to boxes_away"));
+    let removed = ana.client.call(&target, json!({ "cmd": "remove_account", "account": "work" }));
+    admin_on(&hub.database, "alter table boxes_away rename to boxes");
+    assert_eq!(removed, Ok(json!({ "box_claude_token_kept": "the hub could not list this account's machines: db error" })));
+    assert_eq!(ana.client.hub(json!({ "cmd": "get_settings" })).unwrap()["box_claude_tokens"], json!({ "work": "…oken" }), "kept, for Delete the token again");
+}
+
+/// Two removals at once, or a delete from Integrations meanwhile: the token is gone, as asked.
+#[test]
+fn a_box_token_deleted_meanwhile_counts_as_deleted() {
+    let (_hub, mut ana, _target, target) = removing_work_while("remove_account_meanwhile", |url, token, _| {
+        let mut integrations = Client::connect(url, token);
+        integrations.wait("hello", |f| f["type"] == "hello");
+        integrations.hub(json!({ "cmd": "remove_box_claude_token", "name": "work" })).unwrap();
+    });
+    assert_eq!(ana.client.call(&target, json!({ "cmd": "remove_account", "account": "work" })), Ok(Value::Null));
+    assert_eq!(ana.client.hub(json!({ "cmd": "get_settings" })).unwrap()["box_claude_tokens"], Value::Null);
 }
 
 /// Another machine of an account, running a node with one tab in its folder `notes`, which holds `todo.md`.
@@ -10718,7 +11454,7 @@ struct StallingPostgres {
 
 impl StallingPostgres {
     fn start() -> StallingPostgres {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let runtime = runtime();
         let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
         let port = listener.local_addr().unwrap().port();
         let stalled = Arc::new(std::sync::atomic::AtomicBool::new(false));

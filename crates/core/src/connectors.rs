@@ -10581,19 +10581,35 @@ impl Connectors {
     pub fn remove_box_claude_token(&self, name: &str) -> Result<BTreeMap<String, String>, String> {
         self.ensure_store_readable()?;
         let mut store = self.store.lock().unwrap();
-        if store.box_claude_tokens.remove(name).is_none() {
-            return Err(format!("no Claude token is kept for {name}"));
+        let Some(hint) = store.box_claude_tokens.remove(name) else { return Err(format!("no Claude token is kept for {name}")) };
+        // Kept when the save fails, so removing the account again finds it.
+        if let Err(e) = self.save(&store) {
+            store.box_claude_tokens.insert(name.to_owned(), hint);
+            return Err(e);
         }
         self.storage.remove_key(&named_claude_key(name));
-        self.save(&store)?;
         Ok(store.box_claude_tokens.clone())
     }
 
-    /// The Claude token a box signs in with for the pinned account `name`: the one kept for it,
-    /// else for the default account the connection's own. None when neither is kept, since a box
-    /// never signs in as another account.
+    /// The Claude token a box signs in with for the pinned account `name`: the one the store lists
+    /// for it, else for the default account the connection's own. None when neither is kept, since
+    /// a box never signs in as another account. A secret the store no longer lists, left by a stop
+    /// between a removal's save and its key's deletion, is not kept.
     pub fn box_claude_token(&self, name: &str) -> Option<String> {
-        self.key(&named_claude_key(name)).or_else(|| (name == crate::accounts::default_account()).then(|| self.key(CLAUDE_TOKEN)).flatten())
+        let listed = self.store.lock().unwrap().box_claude_tokens.contains_key(name);
+        listed
+            .then(|| self.key(&named_claude_key(name)))
+            .flatten()
+            .or_else(|| (name == crate::accounts::default_account()).then(|| self.key(CLAUDE_TOKEN)).flatten())
+    }
+
+    /// The workflows whose sessions run under the agent account `account`, by name: the whole
+    /// workflow, or one of its session steps.
+    pub fn workflows_on(&self, account: &str) -> Vec<String> {
+        let on = |named: &str| named.trim() == account;
+        let store = self.store.lock().unwrap();
+        let steps = |c: &Connector| c.graph.iter().flat_map(|g| &g.nodes).any(|n| matches!(&n.kind, crate::graph::NodeKind::Session(s) if on(&s.account)));
+        store.connectors.iter().filter(|c| on(&c.account) || steps(c)).map(|c| c.name.clone()).collect()
     }
 
     pub fn box_access(&self) -> BoxAccess {
@@ -12830,6 +12846,68 @@ mod tests {
         }
     }
 
+    /// A store whose saves fail while `failing` is set.
+    #[derive(Clone, Default)]
+    struct SavesFail {
+        inner: MemStorage,
+        failing: std::sync::Arc<AtomicBool>,
+    }
+
+    impl Storage for SavesFail {
+        fn load(&self) -> Option<Vec<u8>> {
+            self.inner.load()
+        }
+        fn save(&self, store: &[u8]) -> Result<(), String> {
+            if self.failing.load(Ordering::SeqCst) {
+                return Err("could not save the store: disk full".into());
+            }
+            self.inner.save(store)
+        }
+        fn key(&self, name: &str) -> Option<String> {
+            self.inner.key(name)
+        }
+        fn write_key(&self, name: &str, key: &str) -> Result<(), String> {
+            self.inner.write_key(name, key)
+        }
+        fn remove_key(&self, name: &str) {
+            self.inner.remove_key(name)
+        }
+        fn load_runs(&self) -> Option<Vec<u8>> {
+            None
+        }
+        fn save_runs(&self, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_box_claude_token_whose_removal_could_not_be_saved_stays_kept_for_the_next_removal() {
+        let storage = SavesFail::default();
+        let connectors = Connectors::new(storage.clone(), "/bin/pinned".into());
+        connectors.connect_upstash(&upstash::Keys::parse("box_fake0000", "").unwrap()).unwrap();
+        connectors.set_box_claude_token("side", "sk-ant-oat01-side1111").unwrap();
+        storage.failing.store(true, Ordering::SeqCst);
+        assert_eq!(connectors.remove_box_claude_token("side"), Err("could not save the store: disk full".into()));
+        assert_eq!(connectors.get_settings().box_claude_tokens, BTreeMap::from([("side".to_owned(), "…1111".to_owned())]));
+        assert_eq!(connectors.box_claude_token("side").as_deref(), Some("sk-ant-oat01-side1111"));
+        storage.failing.store(false, Ordering::SeqCst);
+        assert_eq!(connectors.remove_box_claude_token("side"), Ok(BTreeMap::new()));
+        assert_eq!(connectors.box_claude_token("side"), None);
+    }
+
+    #[test]
+    fn a_box_claude_token_secret_the_store_no_longer_lists_is_not_signed_in_with() {
+        let storage = MemStorage::default();
+        let connectors = Connectors::new(storage.clone(), "/bin/pinned".into());
+        connectors.connect_upstash(&upstash::Keys::parse("box_fake0000", "sk-ant-oat01-conn2222").unwrap()).unwrap();
+        connectors.set_box_claude_token("side", "sk-ant-oat01-side1111").unwrap();
+        connectors.set_box_claude_token("claude", "sk-ant-oat01-team1111").unwrap();
+        connectors.store.lock().unwrap().box_claude_tokens.clear();
+        assert_eq!(storage.key(&named_claude_key("side")).as_deref(), Some("sk-ant-oat01-side1111"), "the stop left the secret behind");
+        assert_eq!(connectors.box_claude_token("side"), None);
+        assert_eq!(connectors.box_claude_token("claude").as_deref(), Some("sk-ant-oat01-conn2222"), "the default account falls back to the connection's own");
+    }
+
     #[test]
     fn a_box_end_whose_run_save_fails_is_retried_and_fails_the_run_once() {
         let subject = Subject::LinearIssue { issue: "uuid".into() };
@@ -14669,6 +14747,28 @@ mod tests {
         assert!(connectors.box_claude_token("claude").is_none());
         assert!(connectors.get_settings().upstash.is_none());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_workflows_on_an_account_are_those_that_run_under_it_or_have_a_session_step_on_it() {
+        let connectors = Connectors::new(MemStorage::default(), "/bin/pinned".into());
+        let step = |account: &str| node("s", "Fix", NodeKind::Session(SessionSetup { account: account.into(), ..SessionSetup::default() }));
+        let workflow = |name: &str, account: &str, steps: Vec<Node>| Connector {
+            id: name.to_lowercase(),
+            name: name.into(),
+            account: account.into(),
+            graph: Some(crate::graph::Graph { nodes: steps, edges: vec![] }),
+            ..linear_connector()
+        };
+        connectors.store.lock().unwrap().connectors = vec![
+            workflow("Watch A", "", vec![step(" cursor ")]),
+            workflow("Fixer", "cursor", vec![]),
+            workflow("Other", "codex", vec![step("")]),
+            Connector { account: "cursor".into(), ..linear_connector() },
+        ];
+        assert_eq!(connectors.workflows_on("cursor"), ["Watch A", "Fixer", "Resolve"]);
+        assert_eq!(connectors.workflows_on("codex"), ["Other"]);
+        assert_eq!(connectors.workflows_on("antigravity"), Vec::<String>::new());
     }
 
     #[test]
@@ -19316,6 +19416,7 @@ mod tests {
             opened: 1,
             updated: None,
             session: session.map(str::to_owned),
+            conversation: Some(session.map(str::to_owned)),
             interrupted: false,
             cut_by_sleep: None,
             stats: None,
@@ -19337,6 +19438,7 @@ mod tests {
             question: None,
             ask_detail: None,
             alive: true,
+            starting: false,
             asleep: false,
             headless: false,
             stopped: None,

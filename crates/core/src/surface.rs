@@ -162,17 +162,20 @@ pub const ACTIONS: &[Action] = &[
     n("read_image", Excluded, "the app's picture previews").quiet(),
     n("learn_model_menu", Excluded, "the app's reading of claude's /model menu off a tab's screen").quiet(),
     n("list_accounts", Read, "The agent accounts on the machine (Claude Code, Codex, Cursor, OpenCode Go), each with whether it is signed in.").wired(),
+    n("account_ids", Read, "The ids of the agent accounts on the machine, at once, without asking any CLI whether it is signed in.").wired(),
     n("add_account", Confirm, "Adds an agent account on the machine. The user enters any API key in the app.").wired().asks(&["key"]),
     n("set_account_key", Confirm, "Replaces an agent account's API key. The user enters it in the app.").wired().asks(&["key"]),
-    n("remove_account", Confirm, "Removes an agent account from the machine; its projects fall back to the default account.").wired(),
+    n("remove_account", Confirm, "Removes an agent account from the machine, built-in ones too, and the box Claude token kept for it. Refused while a tab, task, project, workflow or worker profile uses it.").wired(),
     n("set_project_account", Write, "Runs the project at path under another agent account, or the default one with null.").wired(),
     n("open_orchestrator", Write, "Opens the Captain tab of the project at path, not started, and answers its id.").wired(),
     n("enqueue", Write, "Hands text to the Captain of the project at path: typed when it is idle, its first prompt when stopped, else queued. It is signed with your own role. Starting a stopped Captain is held to the project's tier, effort and workers-at-once limits.").wired().starts_work(),
+    n("captain_queue", Excluded, "the global orchestrator's look at a Captain's queue: it calls captain_queue, which the hub relays"),
+    n("unqueue", Excluded, "the global orchestrator takes its own queued message back with unqueue, which the hub relays"),
     n("orchestrator_report", Excluded, "a Captain's report to the global orchestrator: a Captain calls tell_orchestrator"),
     n("open_global_orchestrator", Write, "Opens this machine's global orchestrator tab, not started, and answers its id. Only the global orchestrator's own session may call it.").wired(),
     n("open_taste_chat", Write, "Opens a thread that adjusts a scope's way of working by talking, not started, and answers its id."),
-    n("global_orchestrator_settings", Read, "The machine's global orchestrator settings: its name, whether this machine hosts it, its busy and report policies, and whether auto-merge is on with its approval profile.").wired(),
-    n("set_global_orchestrator_settings", Confirm, "Saves the machine's global orchestrator settings, auto-merge and the approval profile included. The user approves it in the app, since auto-merge lets the Captains merge pull requests the profile clears.").wired(),
+    n("global_orchestrator_settings", Read, "The machine's global orchestrator settings: its name, whether this machine hosts it, its busy and report policies, whether auto-merge is on, the approval notes added to the Approver's prompt, and the approval threshold, the Approver's score a merge needs.").wired(),
+    n("set_global_orchestrator_settings", Confirm, "Saves the machine's global orchestrator settings, auto-merge, the approval notes and the approval threshold included. The user approves it in the app, since with auto-merge on pinned's Approver scores each pull request a Captain or worker pushed, and GitHub auto-merge goes on when the score reaches the threshold and nothing needs a person.").wired(),
     n("auto_archive_settings", Excluded, "the user's own setting for when finished threads archive themselves").quiet(),
     n("set_auto_archive_settings", Excluded, "the user's own setting for when finished threads archive themselves"),
     n("compaction_settings", Read, "The machine's compaction settings: offer_tokens, the context size in tokens from which the app offers to compact a session before the user's next message, or null for never.").wired(),
@@ -367,7 +370,7 @@ pub const ACTIONS: &[Action] = &[
     h("cancel_box_claude_token", Write, "Stops a mint_box_claude_token that still waits on machine for account's approval in the browser.").wired(),
     h("session_marks", Read, "How the user filed each conversation of the account, by Claude session id: title (the name shown in place of its own), pin and order (places, lowest first), settled, unsettled and seen (unix seconds; no seen shows a finished turn as unread), snoozed (until and at, unix seconds), no_auto_settle, and archived.").wired(),
     h("mark_sessions", Write, "Changes marks of conversations, by Claude session id, in order, and answers the rows it touched. Each change is {session, mark}, mark one of {\"title\": \"Fix login\"} or {\"title\": null} to rename, {\"pin\": 0} or {\"pin\": null}, {\"order\": n}, {\"settled\": <unix s>} or null, {\"snoozed\": {\"until\": <unix s>, \"at\": <unix s>}} or null, {\"seen\": null} to mark unread, {\"no_auto_settle\": true}. Every device of the account sees it at once.").wired().checks(crate::marks::agent_check).quiet(),
-    h("archive_session", Write, "Archives the conversation in tab on machine: its tab closes, and Settings › Archive keeps it with its name and pin to bring back. Refused while its turn runs: stop_turn first.").wired(),
+    h("archive_session", Write, "Archives the conversation in tab on machine: its tab closes, and Settings › Archive keeps it with its name and pin to bring back. When the tab never held a conversation, it simply closes, adds no archive entry, and answers null. Refused while its turn runs or its session starts: stop_turn first.").wired(),
     h("auto_archive", Excluded, "a machine's own check archives its finished threads; an agent archives with archive_session"),
     h("unarchive_session", Write, "Brings an archived conversation back, by Claude session id: a new tab on its machine with its name and pin back, not started, and answers {machine, tab}. Resume it with start_claude, which holds it to your limits.").wired(),
     h("delete_session", Confirm, "Closes the conversation in tab on machine and drops its marks, so pinned forgets it for good. Claude Code keeps the transcript.").wired(),
@@ -1336,6 +1339,7 @@ mod tests {
             add_account: Confirm on "machine" => { "provider": "claude", "name": "Side" };
             set_account_key: Confirm on "machine" => { "account": "go" };
             remove_account: Confirm on "machine" => { "account": "side" };
+            account_ids: Read on "machine" => {};
             sign_in: Confirm on "machine" => { "account": "work" };
             device_hub: Write on "machine" => {};
             device_agents: Write on "machine" => { "allow": true };

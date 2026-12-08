@@ -2,6 +2,7 @@
 
 use crate::account::Credentials;
 use crate::agent::Message;
+use crate::heard::{Heard, LastHeard};
 use crate::machine::{Machine, SyncHold, ViewerId};
 use crate::{mirror, skills, sync};
 use crate::wire::{Bytes, Call, HubCall, MachineEvent, MachineFrame, MachineView, Reply, TabId, ToMachine};
@@ -19,7 +20,8 @@ use tokio_tungstenite::tungstenite::Message as Frame;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 const PING: Duration = Duration::from_secs(20);
-/// A hub silent this long, pongs included, is gone even if the socket hasn't said so.
+/// A hub whose socket hears nothing from it this long, pongs included, is gone even if the socket
+/// hasn't said so. A big frame still crossing, either way, is not silence.
 const SILENT: Duration = Duration::from_secs(60);
 /// A dial still unanswered by then sits on a half-open connection TCP itself never times out.
 const DIAL_WAIT: Duration = Duration::from_secs(15);
@@ -258,6 +260,11 @@ pub fn spawn(creds: Credentials, machine: Arc<Machine>, version: &str) -> Link {
 /// [`spawn`] with the copy that answers while the hub cannot. While that copy owes a handback it
 /// also keeps its reads, and the callbacks of runs it started, even though the hub is up.
 pub fn spawn_with(creds: Credentials, machine: Arc<Machine>, version: &str, local: Option<Arc<dyn Local>>) -> Link {
+    start(creds, machine, version, local, SILENT)
+}
+
+/// [`spawn_with`] that takes a hub silent for `silent` as gone. Tests shorten it.
+fn start(creds: Credentials, machine: Arc<Machine>, version: &str, local: Option<Arc<dyn Local>>, silent: Duration) -> Link {
     let shared = Arc::new(Shared::default());
     if let Some(local) = local {
         *shared.local.lock().unwrap() = Some(local);
@@ -286,7 +293,7 @@ pub fn spawn_with(creds: Credentials, machine: Arc<Machine>, version: &str, loca
     let (link, version) = (shared.clone(), version.to_owned());
     let thread = std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("could not start the hub link's runtime");
-        runtime.block_on(run(link, creds, machine, version, stopped, listener));
+        runtime.block_on(run(link, creds, machine, version, stopped, listener, silent));
     });
     Link { shared, stop: StopOnDrop { sender: stop, syncing: syncing.thread().clone() }, thread, syncing }
 }
@@ -842,12 +849,12 @@ fn draw() -> f64 {
     (bits >> 11) as f64 / (1u64 << 53) as f64
 }
 
-async fn run(shared: Arc<Shared>, creds: Credentials, machine: Arc<Machine>, version: String, mut stopped: watch::Receiver<bool>, listener: u64) {
+async fn run(shared: Arc<Shared>, creds: Credentials, machine: Arc<Machine>, version: String, mut stopped: watch::Receiver<bool>, listener: u64, silent: Duration) {
     let mut backoff = Backoff::new();
     loop {
         let mut accepted = None;
         let ended = tokio::select! {
-            ended = connection(&shared, &creds, &machine, &version, &mut accepted) => Some(ended),
+            ended = connection(&shared, &creds, &machine, &version, &mut accepted, silent) => Some(ended),
             _ = stopped.changed() => None,
         };
         shared.disconnected(&machine);
@@ -883,16 +890,16 @@ async fn run(shared: Arc<Shared>, creds: Credentials, machine: Arc<Machine>, ver
             _ = stopped.changed() => break,
         }
     }
-    machine.set_hub_http(None);
+    machine.forget_hub();
     machine.unsubscribe(listener);
 }
 
 /// One connection, from dialing to its end. Ok means the hub closed it with a close frame, as it
 /// does when it restarts. `accepted` is set to the moment the hub accepted the machine.
-async fn connection(shared: &Arc<Shared>, creds: &Credentials, machine: &Arc<Machine>, version: &str, accepted: &mut Option<Instant>) -> Result<(), Fault> {
+async fn connection(shared: &Arc<Shared>, creds: &Credentials, machine: &Arc<Machine>, version: &str, accepted: &mut Option<Instant>, silent: Duration) -> Result<(), Fault> {
     let url = ws_url(&creds.hub).map_err(Fault::Transport)?;
-    let (mut sink, mut stream) = match dial(&url).await {
-        Ok(socket) => socket.split(),
+    let ((mut sink, mut stream), heard) = match dial(&url).await {
+        Ok((socket, heard)) => (socket.split(), heard),
         Err(DialError::Gone) => return Err(Fault::Gone),
         Err(DialError::Other(error)) => return Err(Fault::Transport(error)),
     };
@@ -941,32 +948,37 @@ async fn connection(shared: &Arc<Shared>, creds: &Credentials, machine: &Arc<Mac
         shared.send(&MachineFrame::Event { event: MachineEvent::Background { on } });
     }
 
-    let mut ping = tokio::time::interval(PING);
-    let mut heard = Instant::now();
-    loop {
-        tokio::select! {
-            Some(outgoing) = incoming.recv() => {
-                sink.send(Frame::Text(outgoing.text.into())).await.map_err(transport)?;
-                if let Some(wrote) = outgoing.wrote {
-                    let _ = wrote.send(());
+    // Reading and writing run side by side: a frame that waits on a hub that is not reading never
+    // stops this end from reading the hub's frames, answering its pings or noticing its silence.
+    // A frame from the hub still arriving, or one to it still leaving, keeps the hub heard.
+    let writing = async {
+        let mut ping = tokio::time::interval(PING);
+        loop {
+            tokio::select! {
+                Some(outgoing) = incoming.recv() => {
+                    sink.send(Frame::Text(outgoing.text.into())).await.map_err(transport)?;
+                    if let Some(wrote) = outgoing.wrote {
+                        let _ = wrote.send(());
+                    }
                 }
-            }
-            frame = stream.next() => {
-                heard = Instant::now();
-                match frame {
-                    Some(Ok(Frame::Text(t))) => answer(shared, machine, &out, &calls, &t, version),
-                    Some(Ok(Frame::Close(_))) | None => return Ok(()),
-                    Some(Ok(_)) => {}
-                    Some(Err(e)) => return Err(transport(e)),
-                }
-            }
-            _ = ping.tick() => {
-                if heard.elapsed() > SILENT {
-                    return Err(Fault::Transport("the hub stopped answering".into()));
-                }
-                sink.send(Frame::Ping(Default::default())).await.map_err(transport)?;
+                _ = ping.tick() => sink.send(Frame::Ping(Default::default())).await.map_err(transport)?,
             }
         }
+    };
+    let reading = async {
+        loop {
+            match stream.next().await {
+                Some(Ok(Frame::Text(t))) => answer(shared, machine, &out, &calls, &t, version),
+                Some(Ok(Frame::Close(_))) | None => return Ok(()),
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(transport(e)),
+            }
+        }
+    };
+    tokio::select! {
+        ended = writing => ended,
+        ended = reading => ended,
+        _ = heard.silence(silent) => Err(Fault::Transport("the hub stopped answering".into())),
     }
 }
 
@@ -979,15 +991,26 @@ enum DialError {
 }
 
 /// Opens the machine's socket to the hub at `url`, giving up once the TCP, TLS and WebSocket
-/// handshakes together take longer than `DIAL_WAIT`.
-async fn dial(url: &str) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, DialError> {
+/// handshakes together take longer than `DIAL_WAIT`. Answers it with when its TCP stream last heard
+/// from the hub: a read that brought bytes, or a write that made progress after waiting on the hub.
+async fn dial(url: &str) -> Result<(WebSocketStream<MaybeTlsStream<Heard<TcpStream>>>, LastHeard), DialError> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::error::{Error, UrlError};
     let config = WebSocketConfig::default().max_message_size(Some(sync::MESSAGE_LIMIT)).max_frame_size(Some(sync::MESSAGE_LIMIT));
-    let connecting = tokio_tungstenite::connect_async_with_config(url, Some(config), false);
+    let connecting = async {
+        let request = url.into_client_request()?;
+        let host = request.uri().host().ok_or(Error::Url(UrlError::NoHostName))?.trim_start_matches('[').trim_end_matches(']').to_owned();
+        let port = request.uri().port_u16().unwrap_or(if request.uri().scheme_str() == Some("wss") { 443 } else { 80 });
+        let stream = Heard::new(TcpStream::connect((host.as_str(), port)).await?);
+        let heard = stream.last();
+        let (socket, _) = tokio_tungstenite::client_async_tls_with_config(request, stream, Some(config), None).await?;
+        Ok::<_, Error>((socket, heard))
+    };
     match tokio::time::timeout(DIAL_WAIT, connecting).await {
         Err(_) => Err(DialError::Other(format!("could not connect to {url}: no answer within {}s", DIAL_WAIT.as_secs()))),
         Ok(Err(error)) if http_gone(&error) => Err(DialError::Gone),
         Ok(Err(error)) => Err(DialError::Other(format!("could not connect to {url}: {error}"))),
-        Ok(Ok((socket, _))) => Ok(socket),
+        Ok(Ok(dialed)) => Ok(dialed),
     }
 }
 
@@ -1125,8 +1148,27 @@ pub fn is_unknown_command(err: &str) -> bool {
     err.contains("can't answer that")
 }
 
+/// An account removal the hub sent without the workflows on the account. A hub that checks them
+/// always sends them, so this hub is older and forwards the removal as every hub did before the
+/// check: it goes on held to what this machine sees, with no workflows of the hub's. A removal
+/// without them that does not come from the hub is still refused while the machine is linked.
+fn from_an_older_hub(call: Call) -> Call {
+    match call {
+        Call::RemoveAccount { account, workflows: None, token_only: false } => Call::RemoveAccount { account, workflows: Some(Vec::new()), token_only: false },
+        Call::ActFor { caller, mut call } if matches!(serde_json::from_value(call.clone()), Ok(Call::RemoveAccount { workflows: None, token_only: false, .. })) => {
+            call["workflows"] = Value::Array(Vec::new());
+            Call::ActFor { caller, call }
+        }
+        call => call,
+    }
+}
+
 fn answer(shared: &Arc<Shared>, machine: &Arc<Machine>, out: &channel::UnboundedSender<Outgoing>, calls: &mpsc::Sender<(u64, Call)>, frame: &str, version: &str) {
-    match serde_json::from_str::<ToMachine>(frame) {
+    let parsed = serde_json::from_str::<ToMachine>(frame).map(|frame| match frame {
+        ToMachine::Call { id, call } => ToMachine::Call { id, call: from_an_older_hub(call) },
+        frame => frame,
+    });
+    match parsed {
         // The hub alone gets the token, in its reply: no other caller of this machine does.
         Ok(ToMachine::Call { id, call: Call::SetupToken { account } }) => {
             let (shared, machine) = (shared.clone(), machine.clone());
@@ -1298,6 +1340,66 @@ mod tests {
         let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(saved, serde_json::json!({ "hashes": {}, "agreed": {}, "claude_homes": {} }));
         assert_eq!(std::fs::read(dir.join("sync.json.damaged")).unwrap(), b"");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_hub_hears_the_account_ids_while_the_call_queue_waits_on_a_starting_session() {
+        let dir = std::env::temp_dir().join(format!("pinned-link-{}-account-ids", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let machine = Machine::new(crate::machine::tests::launch(), Some(dir.clone()), None, |_| {});
+        let shared = Arc::new(Shared::default());
+        let (out, mut frames) = channel::unbounded_channel();
+        shared.connect_out(out.clone());
+        let (calls, _held_by_a_start) = mpsc::channel();
+        let frame = serde_json::to_string(&ToMachine::Call { id: 2, call: Call::AccountIds }).unwrap();
+        super::answer(&shared, &machine, &out, &calls, &frame, "0.0.0-test");
+        let start = Instant::now();
+        let reply = loop {
+            match frames.try_recv() {
+                Ok(sent) => break Some(serde_json::from_str::<Value>(&sent.text).unwrap()),
+                Err(_) if start.elapsed() > Duration::from_secs(10) => break None,
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        assert_eq!(reply, Some(serde_json::json!({ "type": "reply", "id": 2, "ok": ["claude", "codex", "cursor", "antigravity"] })));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_hub_older_than_the_workflows_check_still_removes_an_account_as_before() {
+        let dir = std::env::temp_dir().join(format!("pinned-link-{}-older-hub-removes", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let machine = Machine::new(crate::machine::tests::launch(), Some(dir.clone()), None, |_| {});
+        machine.set_hub(Arc::new(|_| Err(OFFLINE.into())));
+        let shared = Arc::new(Shared::default());
+        let (out, mut frames) = channel::unbounded_channel();
+        shared.connect_out(out.clone());
+        let (calls, queued) = mpsc::channel();
+        let mut hub_sends = |id: u64, call: Value| {
+            super::answer(&shared, &machine, &out, &calls, &serde_json::json!({ "type": "call", "id": id, "call": call }).to_string(), "0.0.0-test");
+            while let Ok((id, call)) = queued.try_recv() {
+                finish_call(&shared, &machine, id, call);
+            }
+            let start = Instant::now();
+            loop {
+                match frames.try_recv() {
+                    Ok(sent) => break serde_json::from_str::<Value>(&sent.text).unwrap(),
+                    Err(_) if start.elapsed() > Duration::from_secs(10) => panic!("no reply to {id}"),
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        };
+        let ids = |machine: &Machine| machine.call(Call::AccountIds).unwrap();
+
+        assert_eq!(machine.call(Call::RemoveAccount { account: "codex".into(), workflows: None, token_only: false }), Err(crate::machine::REMOVE_THROUGH_THE_HUB.into()), "not from the hub, the machine still waits for it");
+        assert_eq!(hub_sends(1, serde_json::json!({ "cmd": "remove_account", "account": "codex" })), serde_json::json!({ "type": "reply", "id": 1, "ok": null }));
+        assert_eq!(ids(&machine), serde_json::json!(["claude", "cursor", "antigravity"]));
+        let agent_asks = serde_json::json!({ "cmd": "act_for", "caller": "tab-1", "call": { "cmd": "remove_account", "account": "antigravity" } });
+        assert_eq!(hub_sends(2, agent_asks), serde_json::json!({ "type": "reply", "id": 2, "ok": null }), "an agent's removal the older hub forwards after the owner approved it");
+        assert_eq!(ids(&machine), serde_json::json!(["claude", "cursor"]));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1921,7 +2023,7 @@ mod tests {
             }
         };
         let ended = tokio::select! {
-            _ = run(shared.clone(), creds(hub), machine, "0.0.0-test".into(), stopped, 0) => panic!("the link's run loop ended"),
+            _ = run(shared.clone(), creds(hub), machine, "0.0.0-test".into(), stopped, 0, SILENT) => panic!("the link's run loop ended"),
             _ = wait_refused(shared.refusals.subscribe()) => true,
             _ = watched => false,
             _ = tokio::time::sleep(Duration::from_secs(60)) => panic!("the link did not settle in 60 s"),
@@ -2004,7 +2106,7 @@ mod tests {
         let (_stop, stopped) = watch::channel(false);
         let started = tokio::time::Instant::now();
         let ended = tokio::select! {
-            _ = run(shared.clone(), creds(hub), machine, "0.0.0-test".into(), stopped, 0) => panic!("the link's run loop ended"),
+            _ = run(shared.clone(), creds(hub), machine, "0.0.0-test".into(), stopped, 0, SILENT) => panic!("the link's run loop ended"),
             _ = wait_refused(shared.refusals.subscribe()) => Some(started.elapsed()),
             _ = tokio::time::sleep(for_at_most) => None,
         };
@@ -3137,6 +3239,198 @@ mod tests {
         say.send(Say::Notice("github.com/acme/app".into())).unwrap();
         let third = until_quiet(&calls, "sync_changes");
         assert!(third.iter().any(|(epoch, cmd)| *epoch == 2 && cmd == "sync_changes"), "a new connection asks sync_changes again: {third:?}");
+        link.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Far past what loopback's socket buffers hold, so a frame this big waits on its reader.
+    const BIG: usize = 32 << 20;
+
+    /// A hub that, as `serve_machine` did, writes a frame whole before it reads again. It reads
+    /// until the pull of project `big-frames`, tells `pull_read`, and once `go` fires sends a ping
+    /// and a reply to that pull of `BIG` bytes. Only then does it read again: what it hears goes
+    /// to `heard`, and it answers the push it reads.
+    fn a_hub_that_writes_before_it_reads(pull_read: mpsc::Sender<()>, go: tokio::sync::oneshot::Receiver<()>, heard: mpsc::Sender<String>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async move {
+                let (socket, _) = tokio::net::TcpListener::from_std(listener).unwrap().accept().await.unwrap();
+                let config = WebSocketConfig::default().max_message_size(Some(sync::MESSAGE_LIMIT)).max_frame_size(Some(sync::MESSAGE_LIMIT));
+                let mut socket = tokio_tungstenite::accept_async_with_config(socket, Some(config)).await.unwrap();
+                socket.next().await;
+                let hello = r#"{"type":"hello","machine":{"id":"m-1","name":"mac","os":"macos","online":true,"last_seen":0}}"#;
+                socket.send(Frame::Text(hello.into())).await.unwrap();
+                let pull = loop {
+                    let Some(Ok(Frame::Text(text))) = socket.next().await else { continue };
+                    let sent: Value = serde_json::from_str(&text).unwrap();
+                    if sent["call"]["cmd"] == "sync_pull" && sent["call"]["project"] == "big-frames" {
+                        break sent["id"].as_u64().unwrap();
+                    }
+                };
+                pull_read.send(()).unwrap();
+                go.await.unwrap();
+                socket.send(Frame::Ping(b"beat".to_vec().into())).await.unwrap();
+                let reply = ToMachine::Reply(Reply::new(pull, Ok(Value::String("p".repeat(BIG)))));
+                socket.send(Frame::Text(serde_json::to_string(&reply).unwrap().into())).await.unwrap();
+                while let Some(Ok(frame)) = socket.next().await {
+                    match frame {
+                        Frame::Pong(payload) => heard.send(format!("pong {}", String::from_utf8_lossy(&payload))).unwrap(),
+                        Frame::Text(text) => {
+                            let sent: Value = serde_json::from_str(&text).unwrap();
+                            if sent["call"]["cmd"] == "sync_push" && sent["call"]["project"] == "big-frames" {
+                                heard.send(format!("a push of {} bytes", sent["call"]["files"][0]["data"].as_str().unwrap().len())).unwrap();
+                                let reply = ToMachine::Reply(Reply::new(sent["id"].as_u64().unwrap(), Ok(Value::Null)));
+                                socket.send(Frame::Text(serde_json::to_string(&reply).unwrap().into())).await.unwrap();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        });
+        url
+    }
+
+    #[test]
+    fn the_link_reads_a_big_reply_and_answers_a_ping_while_its_own_big_call_waits_on_a_hub_that_is_not_reading() {
+        let (dir, _file, machine, _shared, _frames) = stopped_sync_fixture("big-frames");
+        let (pull_read, pull_seen) = mpsc::channel();
+        let (go, going) = tokio::sync::oneshot::channel();
+        let (heard, hub_heard) = mpsc::channel();
+        let link = spawn(creds(a_hub_that_writes_before_it_reads(pull_read, going, heard)), machine, "0.0.0-test");
+        let up = Instant::now();
+        while !link.online() {
+            assert!(up.elapsed() < Duration::from_secs(10), "the link never came up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let answered = |call: HubCall| {
+            let (handle, (answer, answered)) = (link.handle(), mpsc::channel());
+            std::thread::spawn(move || answer.send(handle.call_hub(call)));
+            answered
+        };
+        let pulled = answered(HubCall::SyncPull { project: "big-frames".into(), paths: vec!["claude/s.jsonl".into()] });
+        pull_seen.recv_timeout(Duration::from_secs(10)).expect("the hub reads the pull");
+        let entry = sync::Entry { path: "claude/s.jsonl".into(), sha: "s".into(), modified: 1, size: BIG as u64, executable: None };
+        let pushed = answered(HubCall::SyncPush { project: "big-frames".into(), files: vec![sync::File { entry, data: Some("q".repeat(BIG)), agreed: None, base: None }] });
+        // The push is out on the socket, which the hub does not read, when the hub starts its own big reply.
+        std::thread::sleep(Duration::from_millis(500));
+        go.send(()).unwrap();
+
+        let pulled = pulled.recv_timeout(Duration::from_secs(20)).expect("the link reads the hub's reply while its own push is still being written");
+        assert_eq!(pulled.map(|value| value.as_str().map(str::len)), Ok(Some(BIG)));
+        assert_eq!(pushed.recv_timeout(Duration::from_secs(20)).expect("the hub answers the push once its reply is read"), Ok(Value::Null));
+        let mut hub_heard: Vec<String> = (0..2).map(|_| hub_heard.recv_timeout(Duration::from_secs(5)).expect("the hub hears the push and the pong")).collect();
+        hub_heard.sort();
+        assert_eq!(hub_heard, vec!["a push of 33554432 bytes".to_owned(), "pong beat".to_owned()]);
+        link.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The silence window these tests give the link in place of `SILENT`.
+    const WINDOW: Duration = Duration::from_secs(2);
+
+    /// A hub's socket on a slow line: each write sends at most 64 KiB, 5 ms after the last, so the
+    /// biggest frame the link takes needs about 5 s, more than `WINDOW`, with no pause near it.
+    struct SlowLine(std::net::TcpStream);
+
+    impl std::io::Read for SlowLine {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::io::Read::read(&mut self.0, buf)
+        }
+    }
+
+    impl std::io::Write for SlowLine {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(5));
+            std::io::Write::write(&mut self.0, &buf[..buf.len().min(64 << 10)])
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            std::io::Write::flush(&mut self.0)
+        }
+    }
+
+    /// The hub's side of a socket, read until its sign in, and the hello sent back.
+    fn accept_and_greet<S: std::io::Read + std::io::Write>(stream: S) -> tokio_tungstenite::tungstenite::WebSocket<S> {
+        let config = WebSocketConfig::default().max_message_size(Some(sync::MESSAGE_LIMIT)).max_frame_size(Some(sync::MESSAGE_LIMIT));
+        let mut socket = tokio_tungstenite::tungstenite::accept_with_config(stream, Some(config)).unwrap();
+        socket.read().unwrap();
+        let hello = r#"{"type":"hello","machine":{"id":"m-1","name":"mac","os":"macos","online":true,"last_seen":0}}"#;
+        socket.send(Frame::Text(hello.into())).unwrap();
+        socket
+    }
+
+    #[test]
+    fn a_frame_from_the_hub_that_takes_longer_than_the_silence_window_to_arrive_keeps_the_link() {
+        let (dir, _file, machine, _shared, _frames) = stopped_sync_fixture("slow-line");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // The reply to a pull of project `slow-line`: the biggest frame the link takes, all of it on the slow line.
+        // Its data is made before the link dials, since making it takes this test's build a while.
+        let data = "p".repeat(sync::MESSAGE_LIMIT - 1024);
+        std::thread::spawn(move || {
+            let mut socket = accept_and_greet(SlowLine(listener.accept().unwrap().0));
+            let pull = loop {
+                let Frame::Text(text) = socket.read().unwrap() else { continue };
+                let sent: Value = serde_json::from_str(&text).unwrap();
+                if sent["call"]["cmd"] == "sync_pull" && sent["call"]["project"] == "slow-line" {
+                    break sent["id"].as_u64().unwrap();
+                }
+            };
+            socket.send(Frame::Text(format!(r#"{{"type":"reply","id":{pull},"ok":"{data}"}}"#).into())).unwrap();
+            while socket.read().is_ok() {}
+        });
+        let link = start(creds(url), machine, "0.0.0-test", None, WINDOW);
+        let up = Instant::now();
+        while !link.online() {
+            assert!(up.elapsed() < Duration::from_secs(10), "the link never came up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let asked = Instant::now();
+        let pulled = link.call_hub(HubCall::SyncPull { project: "slow-line".into(), paths: vec!["claude/s.jsonl".into()] });
+        let took = asked.elapsed();
+        assert_eq!(pulled.map(|value| value.as_str().map(str::len)), Ok(Some(56_971_608)));
+        assert!(took > WINDOW, "the reply took {took:?}, within the silence window, so it proves nothing");
+        link.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_hub_that_sends_nothing_for_the_silence_window_is_dropped_and_dialed_again() {
+        let (dir, _file, machine, _shared, _frames) = stopped_sync_fixture("silent-hub");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (dialed, dials) = mpsc::channel();
+        // Each socket is greeted and then neither read nor written, so not even a pong reaches the link.
+        std::thread::spawn(move || {
+            let mut kept = vec![];
+            for stream in listener.incoming() {
+                let greeting = Instant::now();
+                kept.push(accept_and_greet(stream.unwrap()));
+                if dialed.send(greeting).is_err() {
+                    return;
+                }
+            }
+        });
+        let link = start(creds(url), machine, "0.0.0-test", None, WINDOW);
+
+        // The link hears the hub last in its hello, sent after `greeting`, so a drop seen less than
+        // a window after `greeting` came early. A stalled thread only sees the drop later.
+        let greeting = dials.recv_timeout(Duration::from_secs(10)).expect("the link dials the hub");
+        while !link.online() {
+            assert!(greeting.elapsed() < Duration::from_secs(10), "the link never came up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        while link.online() {
+            assert!(greeting.elapsed() < Duration::from_secs(20), "the link kept the silent hub");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(greeting.elapsed() >= WINDOW, "the link dropped the hub {:?} after its hello, within the silence window", greeting.elapsed());
+        dials.recv_timeout(Duration::from_secs(20)).expect("the link dials the silent hub again");
         link.stop();
         let _ = std::fs::remove_dir_all(dir);
     }

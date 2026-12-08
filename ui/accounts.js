@@ -1,10 +1,31 @@
 /** The Accounts page: the agent accounts of one machine, each signed in to its CLI in a home of its own. */
 const PROVIDERS = { claude: "Claude Code", antigravity: "Antigravity", codex: "Codex", cursor: "Cursor", "opencode-go": "OpenCode Go" };
+/** The built-in accounts in the order a machine lists them, `Provider::ALL`. */
+const BUILTIN_ORDER = ["claude", "codex", "cursor", "antigravity"];
 
-let accountsUi = { machine: LOCAL, removing: null, replacing: null, error: "" };
+/** The Accounts page on `machine` as it opens. `tokenKept` is the account the hub removed there
+ * while it kept its box Claude token, and `retryingToken` that the user asked to delete it again. */
+const accountsUiOn = (machine) => ({ machine, removing: null, sending: false, replacing: null, error: "", tokenKept: null, retryingToken: false });
+let accountsUi = accountsUiOn(LOCAL);
+
+/** The selected machine as a sentence names it. */
+const accountsWhere = () => (accountsUi.machine === LOCAL ? "this computer" : machineName(accountsUi.machine));
+
+/** The hub checks the workflows that run on an account and deletes its box Claude token, so a
+ * signed-in app removes even this computer's accounts through it. With the hub away, the machine
+ * refuses and says why. */
+const removeAccountOn = (machine, call) => (machine === LOCAL && account?.machine_id && hubUp() ? hub.transport(account.machine_id).call(call) : callOn(machine, call));
+
+/** `list` with `added` where the machine lists it: the built-in accounts first, in their order, then the added ones. */
+function withAccount(list, added) {
+  const rest = list.filter((a) => a.id !== added.id);
+  const rank = (a) => (a.builtin ? BUILTIN_ORDER.indexOf(a.id) : BUILTIN_ORDER.length);
+  const at = rest.findIndex((a) => rank(a) > rank(added));
+  return at < 0 ? [...rest, added] : [...rest.slice(0, at), added, ...rest.slice(at)];
+}
 
 function showAccountsPage() {
-  if (!machines.get(accountsUi.machine)?.view.online) accountsUi.machine = onlineMachines()[0];
+  if (!machines.get(accountsUi.machine)?.view.online) accountsUi = accountsUiOn(onlineMachines()[0]);
   const asked = agentAsking("add_account")?.args;
   const choice = !asked ? "claude" : asked.auth === "opencode-go" ? "opencode-go" : asked.provider;
   settingsPage.innerHTML = `<h2>Accounts</h2>
@@ -46,14 +67,17 @@ async function loadAccountList() {
   } catch (e) {
     accountsUi.error = String(e);
   }
-  if (page === "accounts" && accountsUi.machine === machine) drawAccountList();
+  if (accountsUi.machine !== machine) return;
+  const kept = accountsUi.tokenKept;
+  if (kept && (machines.get(machine).accounts ?? []).some((a) => a.id === kept.id)) accountsUi = { ...accountsUi, tokenKept: null, retryingToken: false };
+  if (page === "accounts") drawAccountList();
 }
 
 function drawAccountList() {
   const list = document.getElementById("account-list");
   if (!list) return;
   const accounts = machines.get(accountsUi.machine)?.accounts ?? [];
-  list.innerHTML = `${accounts.map(accountCardHtml).join("")}<p class="error">${esc(accountsUi.error)}</p>`;
+  list.innerHTML = `${accounts.map(accountCardHtml).join("")}${tokenKeptHtml(accounts)}${removedBuiltinsHtml(accounts)}<p class="error">${esc(accountsUi.error)}</p>`;
   const input = list.querySelector(`[data-account="${accountsUi.replacing}"] [name=key]`);
   input?.focus();
 }
@@ -65,15 +89,70 @@ function limitText(a) {
   return `Limited: ${a.limit_reason || "a usage limit stopped this account"}${next} Delegated tasks go to the next model on the ladder.`;
 }
 
+/** The built-in accounts the user removed from this machine, each a provider's own id, to add back. */
+function removedBuiltinsHtml(accounts) {
+  if (!accounts.length) return "";
+  const removed = BUILTIN_ORDER.filter((p) => !accounts.some((a) => a.id === p));
+  return removed.length
+    ? `<div class="card removed-accounts"><div class="hint">Removed from ${esc(accountsWhere())}. Add one back to use it there again.</div>
+        <div class="actions start">${removed.map((p) => `<button class="secondary" data-action="add-back-account" data-provider="${p}">Add back ${esc(PROVIDERS[p])}</button>`).join("")}</div></div>`
+    : "";
+}
+
+/** `machines` as a sentence lists them. */
+const listed = (machines) => (machines.length < 2 ? machines.join("") : `${machines.slice(0, -1).join(", ")} and ${machines.at(-1)}`);
+
+/** The box Claude token notice for the account `id`, named `name`, from what the hub answered its
+ * removal. A hub before `have` and `unanswered` counts every machine it names as having it. */
+function tokenKeptOf(id, name, answer) {
+  const have = answer.have ?? answer.machines ?? [];
+  return { id, name, why: answer.box_claude_token_kept, have, unanswered: answer.have ? (answer.unanswered ?? []) : [], boxes: answer.boxes ?? [] };
+}
+
+/** The account the hub removed while its box Claude token stayed: kept for the machines that have
+ * the account, else with a way to delete the token again, which asks first and which the hub
+ * checks again, as when it was kept only for machines that did not answer. Gone once the machine
+ * lists the account again. */
+function tokenKeptHtml(accounts) {
+  const kept = accountsUi.tokenKept;
+  if (!kept || accounts.some((a) => a.id === kept.id)) return "";
+  const where = esc(accountsWhere());
+  if (kept.have.length) return `<div class="card token-kept" data-account="${esc(kept.id)}"><p>${esc(kept.name)} is removed from ${where}. The hub keeps its box Claude token: ${esc(kept.why)}.</p></div>`;
+  const one = kept.unanswered.length === 1;
+  const why = kept.boxes?.length
+    ? `${esc(kept.name)} is removed from ${where}. The hub keeps its box Claude token for now: ${esc(kept.why)}.`
+    : kept.unanswered.length
+      ? `${esc(kept.name)} is removed from ${where}. The hub keeps its box Claude token for now: ${esc(listed(kept.unanswered))} did not answer, so it cannot tell whether ${one ? "it still has" : "they still have"} ${esc(kept.name)}. Delete the token again once ${one ? "it is" : "they are"} online.`
+      : `${esc(kept.name)} is removed from ${where}, but the hub could not delete its box Claude token: ${esc(kept.why)}`;
+  const { sending, retryingToken } = accountsUi;
+  const ask = retryingToken
+    ? `<div class="confirm">Delete the box Claude token kept for ${esc(kept.name)}? Boxes can no longer sign in as ${esc(kept.name)}.
+         <span class="actions start"><button class="secondary danger" data-action="confirm-remove-account-token"${sending ? " disabled" : ""}>${sending ? "Deleting…" : "Delete token"}</button>
+         <button class="secondary" data-action="cancel-remove-account-token"${sending ? " disabled" : ""}>Cancel</button></span></div>`
+    : `<div class="actions start"><button class="secondary danger" data-action="retry-remove-account-token">Delete the token again</button></div>`;
+  return `<div class="card token-kept" data-account="${esc(kept.id)}"><p>${why}</p>${ask}</div>`;
+}
+
+/** The accounts of `machine` with `added`, which takes back a box Claude token notice for it. */
+function accountAdded(machine, added) {
+  setAccounts(machine, withAccount(machines.get(machine).accounts ?? [], added));
+  if (accountsUi.machine === machine && accountsUi.tokenKept?.id === added.id) accountsUi = { ...accountsUi, tokenKept: null, retryingToken: false };
+}
+
 function accountCardHtml(a) {
   const go = a.auth === "opencode-go";
   const status = !a.signed_in ? "Not signed in" : a.email ? `Signed in as ${[a.email, a.org, a.plan].filter(Boolean).join(" · ")}` : "Signed in";
-  const kept = go ? "Its API key is deleted from the machine." : "Its login stays on the machine, so adding it again finds it signed in.";
+  const where = esc(accountsWhere());
+  const token = settings.box_claude_tokens?.[a.id] ? "The box Claude token kept for it is deleted once no other computer has it. " : "";
+  const kept = go
+    ? `${token}Its API key is deleted from ${where}.`
+    : `${token}The ${esc(a.provider_name)} CLI's own login stays on ${where}, so adding it again finds it signed in.`;
   const confirm =
     accountsUi.removing === a.id
-      ? `<div class="confirm" data-account="${esc(a.id)}">Remove ${esc(a.name)}? Projects that run under it go back to ${esc(accountName(accountsUi.machine, DEFAULT_ACCOUNT))}. ${kept}
-           <span class="actions start"><button class="secondary danger" data-action="confirm-remove-account">Remove</button>
-           <button class="secondary" data-action="cancel-remove-account">Cancel</button></span></div>`
+      ? `<div class="confirm" data-account="${esc(a.id)}">Remove ${esc(a.name)} on ${where}? Boxes and your other computers keep their own accounts.
+           Running workers and Captains are not stopped: removal is refused while a tab, task, project, workflow or worker profile uses it. ${kept}
+           <span class="actions start"><button class="secondary danger" data-action="confirm-remove-account"${accountsUi.sending ? " disabled" : ""}>${accountsUi.sending ? "Removing…" : "Remove"}</button>
+           <button class="secondary" data-action="cancel-remove-account"${accountsUi.sending ? " disabled" : ""}>Cancel</button></span></div>`
       : "";
   const replace =
     go && accountsUi.replacing === a.id
@@ -92,7 +171,7 @@ function accountCardHtml(a) {
       <p>${esc(status)}</p>
       ${limit}
       <div class="actions start">${action}
-        ${a.builtin ? "" : `<button class="secondary danger" data-action="remove-account">Remove</button>`}</div>
+        ${a.id === DEFAULT_ACCOUNT ? "" : `<button class="secondary danger" data-action="remove-account">Remove</button>`}</div>
       ${replace}
     </div>${confirm}`;
 }
@@ -111,7 +190,7 @@ async function addAccount(form) {
   try {
     const call = { cmd: "add_account", provider: go ? "claude" : choice, name, auth: go ? "opencode-go" : undefined, key: go ? key : undefined };
     const added = await (agentApproval(call) ?? callOn(machine, call));
-    setAccounts(machine, [...(machines.get(machine).accounts ?? []).filter((a) => a.id !== added.id), added]);
+    accountAdded(machine, added);
     form.name.value = "";
     form.key.value = "";
     form.provider.value = "claude";
@@ -128,7 +207,7 @@ const cardAccount = (button) => button.closest("[data-account]").dataset.account
 
 Object.assign(actions, {
   "accounts-machine"(button) {
-    accountsUi = { machine: button.dataset.machine, removing: null, replacing: null, error: "" };
+    accountsUi = accountsUiOn(button.dataset.machine);
     showAccountsPage();
   },
   async "sign-in-account"(button) {
@@ -170,6 +249,21 @@ Object.assign(actions, {
       button.disabled = false;
     }
   },
+  async "add-back-account"(button) {
+    const { machine } = accountsUi;
+    const { provider } = button.dataset;
+    button.disabled = true;
+    accountsUi.error = "";
+    let error = "";
+    try {
+      accountAdded(machine, await callOn(machine, { cmd: "add_account", provider, name: PROVIDERS[provider] }));
+    } catch (e) {
+      error = String(e);
+    }
+    if (accountsUi.machine !== machine) return;
+    accountsUi.error = error;
+    drawAccountList();
+  },
   "remove-account"(button) {
     accountsUi = { ...accountsUi, removing: cardAccount(button), replacing: null };
     drawAccountList();
@@ -178,16 +272,55 @@ Object.assign(actions, {
     accountsUi = { ...accountsUi, removing: null };
     drawAccountList();
   },
-  async "confirm-remove-account"() {
-    const { machine, removing } = accountsUi;
-    accountsUi = { ...accountsUi, removing: null, error: "" };
-    try {
-      await callOn(machine, { cmd: "remove_account", account: removing });
-      setAccounts(machine, machines.get(machine).accounts.filter((a) => a.id !== removing));
-    } catch (e) {
-      accountsUi.error = String(e);
-    }
+  "confirm-remove-account"() {
+    return accountsUi.removing && removeAccount(accountsUi.removing);
+  },
+  "retry-remove-account-token"() {
+    accountsUi = { ...accountsUi, retryingToken: true };
     drawAccountList();
   },
+  "cancel-remove-account-token"() {
+    accountsUi = { ...accountsUi, retryingToken: false };
+    drawAccountList();
+  },
+  "confirm-remove-account-token"() {
+    const kept = accountsUi.tokenKept;
+    if (!accountsUi.retryingToken || !kept || kept.have.length) return;
+    if ((machines.get(accountsUi.machine).accounts ?? []).some((a) => a.id === kept.id)) {
+      accountsUi = { ...accountsUi, tokenKept: null, retryingToken: false };
+      return drawAccountList();
+    }
+    return removeAccount(kept.id, true);
+  },
 });
+
+/** Removes the account `id`, once however often it is asked, or with `tokenOnly` deletes only the
+ * box Claude token the hub kept for it, which never removes the account. A removal whose token the
+ * hub kept still takes the account off the list, and keeps the token's account to try again. A
+ * refused token deletion lists the machine's accounts again, since `id` may be back there, and
+ * then drops the token's notice with it. */
+async function removeAccount(id, tokenOnly = false) {
+  const { machine, sending } = accountsUi;
+  if (sending) return;
+  const name = (machines.get(machine).accounts ?? []).find((a) => a.id === id)?.name ?? accountsUi.tokenKept?.name ?? id;
+  accountsUi = { ...accountsUi, sending: true, error: "" };
+  drawAccountList();
+  let error = "";
+  let tokenKept = accountsUi.tokenKept;
+  try {
+    const answer = await removeAccountOn(machine, tokenOnly ? { cmd: "remove_account", account: id, token_only: true } : { cmd: "remove_account", account: id });
+    if (!tokenOnly) setAccounts(machine, (machines.get(machine).accounts ?? []).filter((a) => a.id !== id));
+    if (answer?.box_claude_token_kept) tokenKept = tokenKeptOf(id, name, answer);
+    else if (tokenKept?.id === id) tokenKept = null;
+  } catch (e) {
+    error = String(e);
+    if (tokenOnly) {
+      await accountsOf(machine, true).catch(() => {});
+      if ((machines.get(machine).accounts ?? []).some((a) => a.id === id)) tokenKept = null;
+    }
+  }
+  if (accountsUi.machine !== machine) return;
+  accountsUi = { ...accountsUi, removing: null, sending: false, error, tokenKept, retryingToken: false };
+  drawAccountList();
+}
 settingsSection({ page: "accounts", label: "Accounts", icon: "users", show: () => showAccountsPage(), search: [{ title: "Accounts", terms: ["claude code antigravity google gemini codex cursor opencode go api key sign in login add remove agent account home"] }] });
