@@ -918,8 +918,6 @@ struct Tab {
     cleared: bool,
     /// `claude_session`'s transcript as read so far, which starts over whenever the session changes.
     tally: Tally,
-    /// The turns of `tally`, counted from the first, whose push the Approver step has taken up.
-    pushes_judged: u32,
     /// Held through each read of the transcript into `tally`, so a slower read never writes an
     /// older tally over a newer one. Never lock it while holding the tabs lock.
     tally_read: Arc<Mutex<()>>,
@@ -1010,7 +1008,6 @@ impl Tab {
     /// Drops the tally, and returns what saves the figures of its session once the tabs lock is let go.
     fn drop_tally(&mut self) -> Option<Dropped> {
         let tally = std::mem::take(&mut self.tally);
-        self.pushes_judged = 0;
         Some(Dropped { session: self.claude_session.clone()?, tally, account: self.account.clone(), title: self.title.clone(), cwd: self.cwd.clone() })
     }
 
@@ -3024,7 +3021,10 @@ impl Machine {
             if let Some(model) = t.model.clone().filter(|_| !keeps_model && !args.iter().any(|a| a == "--model")) {
                 args.extend(["--model".to_owned(), model]);
             }
-            let unread = t.claude_session.is_some() && t.tally == Tally::default();
+            let unread = t.claude_session.is_some() && t.tally.unread();
+            if unread {
+                t.tally.resumed();
+            }
             Some((t.cwd.clone(), t.account.clone(), t.program, args, t.env.clone(), t.bypass, asked, slept, unread, resumed))
         })?;
         self.save_dropped(dropped);
@@ -3948,44 +3948,49 @@ impl Machine {
 
     /// pinned's Approver step for the Captain or worker in `author`, whose turn just ended. With
     /// auto-merge on, the pull request its transcript links gets one read-only Approver session
-    /// when a turn pushed that no earlier turn end took up (`Tally::unjudged_push`, so it does not
+    /// when a turn pushed that no earlier turn end took up (`Tally::claim_push`, so it does not
     /// matter which read of the transcript counted the turn's end), the tab may write, runs on this
     /// machine, and its task is not held open by the Reviewer or a room seat, which calls again once
-    /// it lets go. The head must not have the Approver's last word yet. Its verdict goes through
-    /// `settle_approval`. Nothing starts with auto-merge off.
+    /// it lets go (`finish_review`, `stop_seats`). A push that lands while the pull request's
+    /// Approver is starting or running stays unjudged, and `settle_approval` calls again when that
+    /// Approver ends on the head it read. The head must not have the Approver's last word yet. Its
+    /// verdict goes through `settle_approval`. Nothing starts with auto-merge off.
     fn approve_finished_pr(&self, author: &str) {
         let settings = self.global_settings();
         let seat = self.tab(author, |t| {
             let finished = t.status == Some(AgentStatus::Done) && !global::is_global(&t.env) && !t.reads_only() && t.origin.is_none();
             let seat = role_of(&t.env).filter(|(role, _)| matches!(role, Role::Orchestrator | Role::Worker));
-            finished.then(|| Some((seat?, t.tally.pr.clone()?, history::project_of(&t.cwd), t.model.clone(), t.task.clone(), t.tally.unjudged_push(t.pushes_judged)?))).flatten()
+            finished.then(|| {
+                t.tally.unjudged_push()?;
+                Some((seat?, t.tally.pr.clone()?, history::project_of(&t.cwd), t.model.clone(), t.task.clone()))
+            })
+            .flatten()
         });
-        let Ok(Some((seat, link, project, model, task, push))) = seat else { return };
+        let Ok(Some((seat, link, project, model, task))) = seat else { return };
         if task.is_some_and(|task| self.reviews.lock().unwrap().contains_key(&task) || self.room_keeps_seat(&task)) {
             return;
         }
-        let taken = self.tab(author, |t| {
-            let taken = t.pushes_judged > push;
-            t.pushes_judged = t.pushes_judged.max(push + 1);
-            taken
-        });
-        if taken.unwrap_or(true) || !settings.auto_merge {
-            return;
-        }
+        // A read of the transcript writes its tally whole, so the push is taken between reads.
+        let Ok(read) = self.tab(author, |t| t.tally_read.clone()) else { return };
+        let one_read = read.lock().unwrap();
         {
             let mut approvals = self.approvals.lock().unwrap();
             if matches!(approvals.get(&link.url), Some(Judging::Starting | Judging::Running(_))) {
                 return;
             }
+            if !self.tab(author, |t| t.tally.claim_push()).unwrap_or(false) || !settings.auto_merge {
+                return;
+            }
             // A wait on a head held for now ends: the push is judged instead.
             approvals.insert(link.url.clone(), Judging::Starting);
         }
+        drop(one_read);
         let pr = approver::Pr { number: link.number, url: link.url, ..approver::Pr::default() };
         self.start_approver(LiveApproval { tab: String::new(), author: author.to_owned(), seat, cwd: project, model, pr }, &settings);
     }
 
-    /// `approve_finished_pr` off the caller's thread, for a worker whose task the Reviewer held:
-    /// its turn ended before.
+    /// `approve_finished_pr` off the caller's thread, for a worker whose task the Reviewer held or
+    /// a room seat whose room ended: its turn ended before.
     fn approve_in_background(&self, author: &str) {
         let (Some(machine), author) = (self.me.upgrade(), author.to_owned()) else { return };
         std::thread::spawn(move || machine.approve_finished_pr(&author));
@@ -4013,11 +4018,7 @@ impl Machine {
         let live = LiveApproval { pr: approver::Pr::read(&view), ..live };
         let records = approver::records(self.orchestration_dir.as_deref());
         if !live.pr.open || live.pr.draft {
-            if records.iter().rev().find(|kept| kept.url == live.pr.url).is_some_and(|kept| kept.retry) {
-                let hold = approver::Hold::Checks(if live.pr.open { "it is a draft" } else { "it is not open" }.into());
-                return self.leave_quietly(&live, &Err(hold.clone()), hold);
-            }
-            return self.free_approval(&live.pr.url);
+            return self.leave_quietly(&live.pr.url);
         }
         if live.pr.head.is_empty() || approver::settled(&records, &live.pr.url, &live.pr.head) {
             return self.free_approval(&live.pr.url);
@@ -4071,15 +4072,15 @@ impl Machine {
         self.emit_tabs();
     }
 
-    /// Ends the Approver step of a pull request that is closed or merged now, by the user's hand:
-    /// `hold` is kept as its last word for the PR list, so no start looks at it again, and nothing
-    /// goes on the pull request or to the Captain.
-    fn leave_quietly(&self, live: &LiveApproval, verdict: &Result<approver::Verdict, approver::Hold>, hold: approver::Hold) {
-        let approval = Approval::new(&live.pr, verdict, &[hold], unix_now());
-        if let Err(error) = approver::record(self.orchestration_dir.as_deref(), approval) {
-            eprintln!("pinned: the Approver's result on {} was not kept: {error}", live.pr.url);
+    /// Ends the Approver step of the pull request at `url` that is closed, merged or a draft now,
+    /// by the user's hand. Nothing goes on the pull request or to the Captain, and the holds for now
+    /// it kept go, so no start looks at it again and the PR list shows no hold on it. Its head has
+    /// no last word: made ready or reopened on the same commit, the next push judges it.
+    fn leave_quietly(&self, url: &str) {
+        if let Err(error) = approver::drop_holds_for_now(self.orchestration_dir.as_deref(), url) {
+            eprintln!("pinned: the Approver's holds on {url} were not dropped: {error}");
         }
-        self.approvals.lock().unwrap().remove(&live.pr.url);
+        self.approvals.lock().unwrap().remove(url);
         self.emit_tabs();
     }
 
@@ -4147,9 +4148,11 @@ impl Machine {
     /// Applies the owner's merge rule to `verdict` on the pull request as GitHub has it now: GitHub
     /// auto-merge on (never past branch protection), and only for the commit the Approver judged,
     /// when nothing holds it, else the pull request waits for the user. Auto-merge switched off or
-    /// a push since the Approver read it holds it; a pull request pinned cannot read again holds it
-    /// for now. Either way `report_approval` reports it. A pull request that is no longer open, as
-    /// when the user merged or closed it meanwhile, is left quietly (`leave_quietly`).
+    /// a push since the Approver read it holds it, and the author's push that waited for this
+    /// Approver is judged then (`approve_finished_pr`); a pull request pinned cannot read again holds
+    /// it for now. Either way `report_approval` reports it. A pull request that is no longer open or
+    /// is a draft now, as when the user merged, closed or drafted it meanwhile, is left quietly
+    /// (`leave_quietly`).
     fn settle_approval(&self, live: LiveApproval, verdict: Result<approver::Verdict, approver::Hold>) {
         let settings = self.global_settings();
         let taste = self.tastes().resolve(&captain_scope(&history::project_of(&live.cwd)));
@@ -4161,8 +4164,8 @@ impl Machine {
             })
             .and_then(|out| serde_json::from_str::<Value>(&out).map_err(|e| e.to_string()))
             .map(|view| approver::Pr::read(&view));
-        if again.as_ref().is_ok_and(|now| !now.open) {
-            return self.leave_quietly(&live, &verdict, approver::Hold::Checks("it is not open".into()));
+        if again.as_ref().is_ok_and(|now| !now.open || now.draft) {
+            return self.leave_quietly(&live.pr.url);
         }
         let mut holds = vec![];
         if !settings.auto_merge {
@@ -4197,7 +4200,11 @@ impl Machine {
                 approval.holds.push(format!("GitHub did not take auto-merge: {}", refused.join("; ")));
             }
         }
+        let (author, moved) = (live.author.clone(), holds.iter().any(|hold| matches!(hold, approver::Hold::HeadMoved)));
         self.report_approval(live, verdict.ok(), approval);
+        if moved {
+            self.approve_in_background(&author);
+        }
     }
 
     /// The Approver's result. Its last word goes on the pull request as one comment, is kept for
@@ -6602,6 +6609,7 @@ impl Machine {
                 let id = self.add_tab(s.cwd, account, launch, s.env, s.bypass, Some(s.session));
                 let _ = self.tab(&id, |t| {
                     (t.interrupted, t.resume_at, t.held_at_limit, t.model, t.permission_mode, t.asleep, t.cut_by_sleep) = (s.interrupted, resume_at, s.held, s.model, mode, !s.interrupted, s.cut_by_sleep);
+                    t.tally.resumed();
                     if read_only {
                         t.make_read_only();
                     }
@@ -8730,7 +8738,6 @@ impl Machine {
             ended: false,
             cleared: false,
             tally: Tally::default(),
-            pushes_judged: 0,
             tally_read: Arc::default(),
             last_found_transcript: None,
             interrupted: false,
@@ -8910,14 +8917,15 @@ impl Machine {
     }
 
     /// Reads what the tab's transcript gained, off the caller's thread, then sends the tabs again.
-    /// After a turn ends it reads again until that turn's duration shows up, or gives up.
+    /// After a turn ends it reads again until that turn's duration shows up, read by this read or
+    /// an earlier one, or gives up.
     fn refresh_stats(&self, tab: &str, turn_ended: bool) {
         let (Some(machine), tab) = (self.me.upgrade(), tab.to_owned()) else { return };
         std::thread::spawn(move || {
             let before = machine.tab(&tab, |t| t.tally.turns).ok();
             for _ in 0..TURN_LOG_WAIT.0 {
                 let after = machine.read_stats(&tab);
-                if !turn_ended || after.is_none() || after != before {
+                if !turn_ended || after.is_none() || after != before || machine.tab(&tab, |t| t.tally.turn_over()).unwrap_or(true) {
                     break;
                 }
                 std::thread::sleep(TURN_LOG_WAIT.1);
@@ -25690,8 +25698,7 @@ Review each worker's diff before you accept its work.";
                 let (told, log, records) = (news(&m, &captain), gh_log(&dir), approver::records(Some(&dir.join("config"))));
                 assert_eq!(told, "", "{state}: the Captain hears nothing");
                 assert!(!log.contains("pr comment") && !merged(&log), "{state}: {log}");
-                let last = records.last().unwrap();
-                assert_eq!((records.len(), last.retry, last.outcome, last.holds.clone(), last.head.clone()), (2, false, Outcome::Human, vec!["it is not open".to_owned()], head(&dir)), "{state}: kept as the last word, not retried again");
+                assert!(records.is_empty(), "{state}: the hold for now is gone, so no start retries it and no list shows it: {records:?}");
                 let _ = std::fs::remove_dir_all(dir);
             }
         }
@@ -25700,12 +25707,12 @@ Review each worker's diff before you accept its work.";
         fn a_hold_for_now_from_before_a_restart_on_a_pull_request_the_user_merged_or_closed_is_left_alone() {
             for state in ["MERGED", "CLOSED"] {
                 let (m, dir) = restarted_over(&format!("approver-boot-{}", state.to_lowercase()), &[approver::Hold::ForNow("checks still running: test".into())], state);
-                wait_for("the last word kept", || approver::records(Some(&dir.join("config"))).last().is_some_and(|kept| !kept.retry));
+                wait_for("the hold for now dropped", || approver::records(Some(&dir.join("config"))).is_empty());
                 wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
                 std::thread::sleep(Duration::from_millis(300));
                 let (log, records) = (gh_log(&dir), approver::records(Some(&dir.join("config"))));
                 assert!(!log.contains("pr comment") && !merged(&log), "{state}: {log}");
-                assert_eq!((records.len(), records[1].holds.clone()), (2, vec!["it is not open".to_owned()]), "{state}");
+                assert!(records.is_empty(), "{state}: {records:?}");
                 let _ = std::fs::remove_dir_all(dir);
             }
         }
@@ -25724,7 +25731,7 @@ Review each worker's diff before you accept its work.";
             m.read_watches();
             wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
             let records = approver::records(Some(&dir.join("config")));
-            assert_eq!((records.len(), records[1].retry, records[1].holds.clone()), (2, false, vec!["it is not open".to_owned()]), "no restart looks at it again");
+            assert!(records.is_empty(), "no restart looks at it again: {records:?}");
             assert!(!gh_log(&dir).contains("pr comment"), "{}", gh_log(&dir));
             let _ = std::fs::remove_dir_all(dir);
         }

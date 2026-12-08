@@ -477,6 +477,27 @@ pub fn settled(records: &[Approval], url: &str, head: &str) -> bool {
 /// together write one after the other, each over the file whole, and a file that cannot be read
 /// is left as it is rather than written over.
 pub fn record(dir: Option<&Path>, approval: Approval) -> Result<(), String> {
+    change(dir, |all| {
+        all.push(approval);
+        let extra = all.len().saturating_sub(RECORD_KEEP);
+        all.drain(..extra);
+        true
+    })
+}
+
+/// Drops what pinned kept of the pull request at `url` that is only a hold for now (`retry`): no
+/// start looks at its head again and the PR list shows nothing on it. A last word stays.
+pub fn drop_holds_for_now(dir: Option<&Path>, url: &str) -> Result<(), String> {
+    change(dir, |all| {
+        let before = all.len();
+        all.retain(|kept| kept.url != url || !kept.retry);
+        all.len() != before
+    })
+}
+
+/// Applies `edit` to the approvals kept in `dir`, one writer at a time, and writes the file again
+/// when it says it changed them.
+fn change(dir: Option<&Path>, edit: impl FnOnce(&mut Vec<Approval>) -> bool) -> Result<(), String> {
     static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let Some(dir) = dir else { return Ok(()) };
     let _one = WRITES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -486,9 +507,9 @@ pub fn record(dir: Option<&Path>, approval: Approval) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
         Err(e) => return Err(format!("{} could not be read: {e}", file.display())),
     };
-    all.push(approval);
-    let extra = all.len().saturating_sub(RECORD_KEEP);
-    all.drain(..extra);
+    if !edit(&mut all) {
+        return Ok(());
+    }
     crate::fsx::replace(&file, &serde_json::to_vec_pretty(&all).map_err(|e| e.to_string())?, None, None)
 }
 
@@ -871,6 +892,27 @@ mod tests {
         assert_eq!(latest(&kept, "https://github.com/acme/site/pull/12", "9f2c").map(|a| a.outcome), Some(Outcome::Human), "the result on the head before the push");
         assert_eq!(latest(&kept, "https://github.com/acme/site/pull/12", "c5d6"), None, "nothing judged the head after another push");
         assert_eq!(serde_json::to_value(&second).unwrap()["outcome"], "merge");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dropping_the_holds_for_now_of_a_pull_request_keeps_its_last_words_and_the_others() {
+        let dir = std::env::temp_dir().join(format!("approver-drop-holds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let url = "https://github.com/acme/site/pull/12";
+        assert_eq!(drop_holds_for_now(Some(&dir), url), Ok(()), "nothing kept, nothing written");
+        assert!(!dir.join(RECORD_FILE).exists());
+        let held = Approval::new(&pr(&["a.rs"]), &verdict(&reply(99, "small", "low")), &[Hold::ForNow("checks still running: test".into())], 1);
+        let word = Approval { head: "a1b2".into(), retry: false, outcome: Outcome::Human, holds: vec!["failing checks: test".into()], ..held.clone() };
+        let other = Approval { url: "https://github.com/acme/site/pull/13".into(), pr: 13, ..held.clone() };
+        for kept in [held.clone(), word.clone(), other.clone()] {
+            record(Some(&dir), kept).unwrap();
+        }
+        drop_holds_for_now(Some(&dir), url).unwrap();
+        let kept = records(Some(&dir));
+        assert_eq!(kept, [word, other], "the hold for now of #12 is gone");
+        assert!(!settled(&kept, url, &held.head), "its head has no last word");
+        assert_eq!(latest(&kept, url, &held.head), None, "the PR list shows nothing on it");
         let _ = std::fs::remove_dir_all(dir);
     }
 

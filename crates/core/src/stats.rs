@@ -44,6 +44,13 @@ pub struct Tally {
     pub pr: Option<PrLink>,
     /// The turn, counted as `turns` was while it ran, whose Bash last ran `git push` or `gh pr create`.
     pub pushed_in: Option<u32>,
+    /// The turns, counted from the first, whose push the Approver step has taken up.
+    judged: u32,
+    /// The transcript was written before pinned looked at it: the turns it holds when `advance`
+    /// first reads it are over, and their pushes are not news.
+    resumed: bool,
+    /// The last turn line read is a `turn_duration`: nothing of a turn under way follows it.
+    turn_over: bool,
     /// Unix seconds of the conversation's last message.
     pub last_at: Option<u64>,
     /// The first prompt's first line, cut short, which stands in for a title.
@@ -94,10 +101,31 @@ impl Tally {
             line.clear();
             reader.read_until(b'\n', &mut line)?;
             if line.last() != Some(&b'\n') {
-                return Ok(());
+                break;
             }
             self.scan(&line);
         }
+        if std::mem::take(&mut self.resumed) {
+            self.judged = self.judged.max(self.turns);
+        }
+        Ok(())
+    }
+
+    /// The transcript `advance` reads next was written before pinned looked at it, as after a
+    /// restart or a resume: the pushes of the turns it holds already ended are not judged. A push in
+    /// a turn still under way when it is read is, at that turn's end.
+    pub fn resumed(&mut self) {
+        self.resumed = true;
+    }
+
+    /// Nothing of the transcript has been read yet.
+    pub fn unread(&self) -> bool {
+        self.offset == 0
+    }
+
+    /// The last turn line read ends a turn, so a turn end told now has its `turn_duration` counted.
+    pub fn turn_over(&self) -> bool {
+        self.turn_over
     }
 
     /// Adds the whole lines of `bytes`, which follow `offset`, and moves `offset` past them.
@@ -121,6 +149,7 @@ impl Tally {
                     if let Some(ms) = line.duration {
                         self.active_ms += ms;
                         self.turns += 1;
+                        self.turn_over = true;
                     }
                 }
                 (Some("pr-link"), _) => {
@@ -129,6 +158,7 @@ impl Tally {
                     }
                 }
                 (Some("user" | "assistant"), _) if line.sidechain != Some(true) => {
+                    self.turn_over = false;
                     if let Some(branch) = line.branch.filter(|b| !b.is_empty()) {
                         self.branch = Some(branch);
                     }
@@ -147,10 +177,17 @@ impl Tally {
         self.offset += whole as u64;
     }
 
-    /// The turn that pushed last, unless it is among the first `judged` turns. A turn's lines come
+    /// The turn that pushed last, unless the Approver step took up its push. A turn's lines come
     /// before its `turn_duration` line, so this does not change when that line is read.
-    pub fn unjudged_push(&self, judged: u32) -> Option<u32> {
-        self.pushed_in.filter(|turn| *turn >= judged)
+    pub fn unjudged_push(&self) -> Option<u32> {
+        self.pushed_in.filter(|turn| *turn >= self.judged)
+    }
+
+    /// Takes up the unjudged push, once: true for the caller that took it, false when there is none.
+    pub fn claim_push(&mut self) -> bool {
+        let Some(turn) = self.unjudged_push() else { return false };
+        self.judged = turn + 1;
+        true
     }
 
     pub fn stats(&self) -> ThreadStats {
@@ -281,14 +318,71 @@ mod tests {
         let pr = r#"{"type":"pr-link","prNumber":92,"prUrl":"https://github.com/o/app/pull/92","prRepository":"o/app","timestamp":"2026-11-09T12:05:00.000Z"}"#;
         let (push, create, view) = (call("git add -A && git commit -m fix && git push -u origin fix"), call("gh pr create --fill"), call("gh pr view 92"));
         let (push, create, view) = (push.as_str(), create.as_str(), view.as_str());
-        assert_eq!(tally_of(&[push, pr]).unjudged_push(0), Some(0), "under way, its turn_duration not written yet");
-        assert_eq!(tally_of(&[push, pr, TURN_60S]).unjudged_push(0), Some(0), "the same turn once its duration is read");
-        assert_eq!(tally_of(&[create, pr, TURN_60S]).unjudged_push(0), Some(0));
-        let later = tally_of(&[push, pr, TURN_60S, view, said, pr, TURN_90S]);
-        assert_eq!((later.unjudged_push(0), later.unjudged_push(1)), (Some(0), None), "the next turn only read the pull request, and the first was judged");
-        assert_eq!(tally_of(&[push, pr, TURN_60S, push, pr]).unjudged_push(1), Some(1), "a second push is a new turn to judge");
-        assert_eq!(tally_of(&[said, pr, TURN_60S]).unjudged_push(0), None, "text that names a push is no push");
-        assert_eq!(Tally::default().unjudged_push(0), None);
+        assert_eq!(tally_of(&[push, pr]).unjudged_push(), Some(0), "under way, its turn_duration not written yet");
+        assert_eq!(tally_of(&[push, pr, TURN_60S]).unjudged_push(), Some(0), "the same turn once its duration is read");
+        assert_eq!(tally_of(&[create, pr, TURN_60S]).unjudged_push(), Some(0));
+        let mut later = tally_of(&[push, pr, TURN_60S, view, said, pr, TURN_90S]);
+        assert_eq!(later.unjudged_push(), Some(0), "the next turn only read the pull request");
+        assert!(later.claim_push());
+        assert_eq!((later.unjudged_push(), later.claim_push()), (None, false), "a push is taken up once");
+        let mut second = tally_of(&[push, pr, TURN_60S]);
+        assert!(second.claim_push());
+        second.scan(format!("{push}\n{pr}\n").as_bytes());
+        assert_eq!(second.unjudged_push(), Some(1), "a second push is a new turn to judge");
+        assert_eq!(tally_of(&[said, pr, TURN_60S]).unjudged_push(), None, "text that names a push is no push");
+        assert_eq!((Tally::default().unjudged_push(), Tally::default().claim_push()), (None, false));
+    }
+
+    #[test]
+    fn a_transcript_read_after_a_restart_judges_only_the_push_of_a_turn_still_under_way() {
+        let push = r#"{"type":"assistant","isSidechain":false,"message":{"content":[{"type":"tool_use","id":"t","name":"Bash","input":{"command":"git push"}}]},"timestamp":"2026-11-09T12:00:00.000Z"}"#;
+        let write = |lines: &[&str]| {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), format!("{}\n", lines.join("\n"))).unwrap();
+            file
+        };
+        let ended = write(&[push, TURN_60S]);
+        let mut t = Tally::default();
+        t.resumed();
+        t.advance(ended.path()).unwrap();
+        assert_eq!((t.turns, t.unjudged_push()), (1, None), "the turn that pushed ended before pinned looked");
+        t.scan(format!("{push}\n").as_bytes());
+        assert_eq!(t.unjudged_push(), Some(1), "a push after the first read is news");
+
+        let under_way = write(&[TURN_60S, push]);
+        let mut t = Tally::default();
+        t.resumed();
+        t.advance(under_way.path()).unwrap();
+        assert_eq!(t.unjudged_push(), Some(1), "the turn under way when pinned looked still ends");
+
+        let mut plain = Tally::default();
+        plain.advance(ended.path()).unwrap();
+        assert_eq!(plain.unjudged_push(), Some(0), "a tally nobody called resumed judges what it reads");
+    }
+
+    #[test]
+    fn a_file_replaced_by_a_shorter_one_forgets_what_was_judged() {
+        let push = r#"{"type":"assistant","isSidechain":false,"message":{"content":[{"type":"tool_use","id":"t","name":"Bash","input":{"command":"git push"}}]},"timestamp":"2026-11-09T12:00:00.000Z"}"#;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), format!("{TURN_60S}\n{push}\n{TURN_90S}\n")).unwrap();
+        let mut t = Tally::default();
+        t.advance(file.path()).unwrap();
+        assert!(t.claim_push());
+        assert_eq!(t.unjudged_push(), None);
+        std::fs::write(file.path(), format!("{push}\n")).unwrap();
+        t.advance(file.path()).unwrap();
+        assert_eq!(t.unjudged_push(), Some(0), "the new file's first turn pushed");
+    }
+
+    #[test]
+    fn a_turn_is_over_once_its_duration_is_read_and_until_a_message_follows() {
+        let user = r#"{"type":"user","isSidechain":false,"message":{"content":"go"},"timestamp":"2026-11-09T12:00:00.000Z"}"#;
+        let side = r#"{"type":"assistant","isSidechain":true,"message":{},"timestamp":"2026-11-09T12:00:00.000Z"}"#;
+        assert!(!tally_of(&[user]).turn_over());
+        assert!(tally_of(&[user, TURN_60S]).turn_over());
+        assert!(tally_of(&[user, TURN_60S, side, COST_A1]).turn_over(), "a subagent's line and a cost figure are not the next turn");
+        assert!(!tally_of(&[user, TURN_60S, user]).turn_over());
+        assert!(!Tally::default().turn_over());
     }
 
     #[test]
