@@ -6457,8 +6457,9 @@ impl Machine {
         // A reloaded webview must not duplicate the tabs that are already open.
         let Some(file) = self.sessions_file.as_ref().filter(|_| self.tabs.lock().unwrap().is_empty()) else {
             self.delegates.end_unresumed();
-            self.reopen_rooms();
             self.tabs_restored.store(true, Ordering::Relaxed);
+            self.reopen_rooms();
+            self.arm_if_pending();
             return vec![];
         };
         let now = unix_now();
@@ -6510,12 +6511,18 @@ impl Machine {
         self.delegates.rebind(&sessions);
         self.resume_workers(&sessions);
         self.tabs_restored.store(true, Ordering::Relaxed);
-        // A message that waited for memory before the restart is pending too, for `start_held_captains`.
+        self.reopen_rooms();
+        self.arm_if_pending();
+        ids
+    }
+
+    /// Arms the delegate pass for news that waits to be typed, the posts `reopen_rooms` queued
+    /// among it. A message that waited for memory before the restart is pending too, for
+    /// `start_held_captains`.
+    fn arm_if_pending(&self) {
         if self.delegates.has_pending() {
             self.arm_delegate_pass();
         }
-        self.reopen_rooms();
-        ids
     }
 
     /// Ties each working task that a restart carried over to its worker's restored tab, and ends the
@@ -8189,10 +8196,13 @@ impl Machine {
 
     fn maybe_deliver(&self, tab: &str) {
         if !self.parent_idle(tab) {
-            // A sleeping session starts for its news once memory lets a Capitão start, and a later pass types it.
-            if self.tab(tab, |t| t.asleep).unwrap_or(false) && self.delegates.has_news(tab) && self.captain_memory_short(&self.memory_now()).is_none() {
-                if let Err(error) = self.awake(tab) {
-                    eprintln!("pinned: could not wake {tab} for its news: {error}");
+            // A sleeping session starts for its news once memory lets a Capitão start, and a later
+            // pass types it. The pass is armed while memory holds the wake too, to try it again.
+            if self.tab(tab, |t| t.asleep).unwrap_or(false) && self.delegates.has_news(tab) {
+                if self.captain_memory_short(&self.memory_now()).is_none() {
+                    if let Err(error) = self.awake(tab) {
+                        eprintln!("pinned: could not wake {tab} for its news: {error}");
+                    }
                 }
                 self.arm_delegate_pass();
             }
