@@ -5552,7 +5552,8 @@ impl Machine {
     /// a worker thread: in the caller's project, no wider than the caller's access, a task under the
     /// project's workers-at-once limit and held to its tier, time limit and budget, whose first
     /// finished turn ends it with a notice to the caller and a record in the delegation metrics. A
-    /// tab already running, or the thread of a task still working, just starts.
+    /// tab already running just starts, and so does the thread of a task still working while memory
+    /// lets a process start.
     fn start_for(&self, caller: &str, tab: &str, cols: u16, rows: u16) -> Result<String, String> {
         use crate::delegate::{Access, Caller, Claim, Mode, NewTask, Parent, Thread};
         let (home, global, ceiling) = self.tab(caller, |t| (history::project_of(&t.cwd), global::is_global(&t.env), t.child_access()))?;
@@ -5561,6 +5562,9 @@ impl Machine {
             (t.runs(), matches!(role_of(&t.env), Some((Role::Orchestrator, _))) || global::is_global(&t.env) || taste::is_chat(&t.env), t.cwd.clone(), t.account.clone(), t.model.clone(), t.title.clone(), Access::derive(t.bypass, reads_only), t.launch.iter().any(|a| a == "--resume"))
         })?;
         if running || self.thread_task(tab, false).is_some() {
+            if let Some(short) = (!running).then(|| self.memory_short()).flatten() {
+                return Err(short);
+            }
             return self.start_claude(tab, cols, rows);
         }
         if ruled {
@@ -19964,6 +19968,39 @@ Review each worker's diff before you accept its work.";
             "a day held by memory does not stop it, and its status says why it waits: {status}"
         );
         assert!(status["waiting_for_memory"].as_str().unwrap().starts_with("Linux memory pressure is critical on "), "{status}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn start_claude_on_a_sleeping_worker_whose_task_still_works_waits_for_memory_as_a_new_one_does() {
+        let (m, dir, captain) = limited_captain("worker-woken-held", TastePatch::default());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        let worker = m.open_tab(Some(path.clone()), false).unwrap();
+        let start = || m.call(Call::ActFor { caller: captain.clone(), call: json!({ "cmd": "start_claude", "tab": worker, "cols": 80, "rows": 24 }) });
+        assert_eq!(start(), Ok(json!(path)));
+        started(&dir.join("claude"), &worker);
+        let task = m.tab(&worker, |t| t.task.clone()).unwrap().unwrap();
+        let session = m.tab(&worker, |t| {
+            (t.claude_session, t.asleep) = (Some("s-worker".into()), true);
+            t.screen.lock().unwrap().session += 1;
+            t.session.take()
+        });
+        drop(session);
+        reads_critical(&m, true);
+
+        // The text names what pinned uses, which `ps` measures afresh each time.
+        let held = start().unwrap_err();
+        assert!(held.starts_with(&format!("Linux memory pressure is critical on {}, and pinned with its sessions and workers uses ", m.machine_ids().1)), "{held}");
+        assert!(held.ends_with(" GB, so no new worker, Captain or workflow run starts there now, whatever Keep memory free holds back. Wait for a session to finish and try again."), "{held}");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(m.tab(&worker, |t| (t.asleep, t.runs())).unwrap(), (true, false), "nothing starts");
+        assert!(!dir.join(format!("claude.{worker}")).exists(), "no process started");
+        assert_eq!(m.delegates.get(&task).map(|t| t.state.terminal()), Some(false), "its task still works");
+
+        reads_critical(&m, false);
+        assert_eq!(start(), Ok(json!(path)), "it starts once memory lets it");
+        started(&dir.join("claude"), &worker);
         let _ = std::fs::remove_dir_all(dir);
     }
 
