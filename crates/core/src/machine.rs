@@ -4726,10 +4726,11 @@ impl Machine {
     /// `machine` names no other, else on the machine the hub finds. Either answers as
     /// `enqueue_to_captain` does: a `Handoff`, or the box the Capitão opened in.
     fn send_to_captain(&self, project: &str, machine: Option<&str>, message: &str, request_id: &str) -> Result<Value, String> {
-        let sender = self.global_settings().name;
+        let settings = self.global_settings();
         match self.local_project(project, machine) {
-            Some(path) => self.enqueue_to_captain(&path.display().to_string(), message, request_id, &sender, None),
-            None => self.route_remote(project, machine, message, request_id, &sender),
+            // A box it opens in takes the busy policy of the orchestrator that sends it, as `send_to_captain_box` gives it.
+            Some(path) => self.enqueue_to_captain(&path.display().to_string(), message, request_id, &settings.name, Some(settings.busy)),
+            None => self.route_remote(project, machine, message, request_id, &settings.name),
         }
     }
 
@@ -12644,8 +12645,8 @@ pub(crate) mod tests {
         let asked = Arc::new(Mutex::new(vec![]));
         let seen = asked.clone();
         m.set_hub(Arc::new(move |call| match call {
-            HubCall::Relay { request_id, to: global::RelayTo::CaptainBox { repo, path, .. } } => {
-                seen.lock().unwrap().push((request_id, repo, path));
+            HubCall::Relay { request_id, to: global::RelayTo::CaptainBox { repo, path, busy, .. } } => {
+                seen.lock().unwrap().push((request_id, repo, path, busy));
                 Ok(json!({ "outcome": "iniciado", "machine": "m-box", "machineName": "Box · app", "box": "b1" }))
             }
             _ => Err("not this test's".into()),
@@ -12674,7 +12675,8 @@ pub(crate) mod tests {
         }
         assert_eq!(serde_json::from_value::<MainHandoff>(relayed.unwrap()).map_err(|e| e.to_string()), Ok(MainHandoff::Started { tab: String::new() }));
         let repo = "https://github.com/acme/app.git".to_owned();
-        assert_eq!(*asked.lock().unwrap(), [("r-1".to_owned(), repo.clone(), Some(path.clone())), ("r-2".to_owned(), repo, Some(path.clone()))]);
+        let busy = Some(m.global_settings().busy);
+        assert_eq!(*asked.lock().unwrap(), [("r-1".to_owned(), repo.clone(), Some(path.clone()), busy), ("r-2".to_owned(), repo, Some(path.clone()), None)], "the box takes the busy policy of the orchestrator here, and the relay's, which gave none");
         assert!(!m.view(&captain).unwrap().running, "the Captain here does not start");
         assert_eq!(m.captain_queue(&path)["queue"], json!([]), "nothing waits here");
         let _ = std::fs::remove_dir_all(dir);
