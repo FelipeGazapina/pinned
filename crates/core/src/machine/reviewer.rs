@@ -207,7 +207,7 @@ mod tests {
             git(&app, &["add", "a.rs"]);
             git(&app, &["-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "-m", "first"]);
             // The built-in account's home is the real ~/.claude: a limit keeps the reviewer off it.
-            m.delegates.limits().mark("claude", "You've hit your monthly spend limit", Some(super::super::super::unix_now() + 7 * 86_400));
+            m.delegates.limits().mark("claude", "You've hit your monthly spend limit", Some(super::super::super::unix_now() + 7 * 86_400), None);
             set_review(&m, switch, rules);
             let started = delegate_task(&m, &captain, work(None, None));
             let (task, worker) = (started["taskId"].as_str().unwrap().to_owned(), started["tabId"].as_str().unwrap().to_owned());
@@ -358,7 +358,7 @@ mod tests {
         fn with_no_account_to_run_the_reviewer_the_task_ends_unreviewed() {
             let (m, dir, captain, task, worker) = worker_task("review-no-account", Switch::On, &["No unwrap."]);
             change(&dir);
-            m.delegates.limits().mark("work", "You've hit your monthly spend limit", Some(super::super::super::unix_now() + 7 * 86_400));
+            m.delegates.limits().mark("work", "You've hit your monthly spend limit", Some(super::super::super::unix_now() + 7 * 86_400), None);
             m.record_event(done(&worker, "Fixed it."));
             assert_eq!(reviewer_tab(&m), None);
             let line = notice(&m, &captain);

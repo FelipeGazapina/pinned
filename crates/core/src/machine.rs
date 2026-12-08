@@ -2555,7 +2555,7 @@ impl Machine {
             Provider::Codex | Provider::Cursor => vec![],
         };
         if let Some((limit, true)) = self.standing(&view.account) {
-            (view.limited, view.limit_reason, view.limit_resume_at) = (true, Some(limit.reason), limit.resume_at);
+            (view.limited, view.limit_reason, view.limit_resume_at, view.limit_plan) = (true, Some(limit.reason), limit.resume_at, limit.plan);
         }
         view
     }
@@ -2684,6 +2684,7 @@ impl Machine {
     /// report gets an answer asked after the change.
     fn sign_in_changed(&self, id: &str) {
         self.statuses.forget(id);
+        self.delegates.limits().signed_in_again(id);
         if let Some(account) = self.accounts.get(id) {
             self.refresh_status(account, Duration::ZERO);
         }
@@ -8557,7 +8558,7 @@ impl Machine {
             .collect();
         if let Some(resume_at) = full.iter().map(|(_, window)| window.resets_at).max() {
             let names: Vec<String> = full.iter().map(|(name, window)| format!("{name} usage at {}%", window.used_percentage.round())).collect();
-            return Some((crate::delegate::Limit { reason: names.join(", "), since: 0, resume_at: Some(resume_at), strikes: 0, retry_at: resume_at, trial: None }, true));
+            return Some((crate::delegate::Limit { reason: names.join(", "), since: 0, resume_at: Some(resume_at), strikes: 0, retry_at: resume_at, trial: None, plan: false }, true));
         }
         limits.standing(&account.id)
     }
@@ -8667,7 +8668,7 @@ impl Machine {
             constraints.push(if *blocked { limit.note() } else { format!("{} A task may try it now.", limit.note()) });
         }
         let limited = standing.as_ref().is_some_and(|(_, blocked)| *blocked);
-        let limit = standing.filter(|(_, blocked)| *blocked).map(|(limit, _)| LimitNote { reason: limit.reason, resume_at: limit.resume_at, retry_at: Some(limit.retry_at).filter(|_| limit.resume_at.is_none()) });
+        let limit = standing.filter(|(_, blocked)| *blocked).map(|(limit, _)| LimitNote { reason: limit.reason, resume_at: limit.resume_at, retry_at: Some(limit.retry_at).filter(|_| limit.resume_at.is_none() && !limit.plan) });
         Some(ListedAccount { id: account.id, provider: account.provider, name: account.name, signed_in: status.signed_in, bin_found: found, limited, limit, models, constraints })
     }
 
@@ -8710,7 +8711,7 @@ impl Machine {
                 // A turn that is a delegated task's marks the account when the task ends.
                 let session = self.tab(tab, |t| t.task.is_none().then(|| t.account.id.clone())).ok().flatten();
                 if let (Some(account), Some(message)) = (session, event.message.as_deref()) {
-                    self.delegates.limits().mark(&account, message, event.resume_at);
+                    self.delegates.limits().mark(&account, message, event.resume_at, None);
                 }
             }
             let worker = role.as_ref().is_some_and(|(role, _)| *role == Role::Worker);
@@ -21339,7 +21340,7 @@ Review each worker's diff before you accept its work.";
         let sonnet = taste::ModelRef { provider: None, model: "claude-sonnet-5-5".into() };
         let opus = taste::ModelRef { provider: None, model: "claude-opus-5-5".into() };
         m.set_local_taste(&TasteScope::Captains, TastePatch { ladder: Some(vec![sonnet, opus]), budget_cents: Some(50), ..TastePatch::default() }).unwrap();
-        m.delegates.limits().mark("work", GO_429, None);
+        m.delegates.limits().mark("work", GO_429, None, None);
         let request = crate::delegate::parse_request(&work_on("work", Some("claude-sonnet-5-5"))).unwrap();
         let error = m.start_delegate(Some(captain.clone()), None, None, request).unwrap_err();
         assert!(error.starts_with("work is limited and none of the rungs above it can run it (claude-opus-5-5)."), "{error}: the unpriced rung is skipped, not run");
@@ -23944,8 +23945,76 @@ Review each worker's diff before you accept its work.";
         let (m, dir, captain) = limited_captain(name, TastePatch::default());
         std::fs::write(dir.join("config/usage-model-rates.json"), r#"{"claude-sonnet-5-5": {"input_cost_per_token": 3e-6, "output_cost_per_token": 15e-6}}"#).unwrap();
         m.call(Call::AddAccount { provider: Provider::Claude, name: "Spare".into(), auth: None, key: None }).unwrap();
-        m.delegates.limits().mark("claude", "You've hit your monthly spend limit", Some(unix_now() + 7 * 86_400));
+        m.delegates.limits().mark("claude", "You've hit your monthly spend limit", Some(unix_now() + 7 * 86_400), None);
         (m, dir, captain)
+    }
+
+    const CURSOR_FREE: &str = "ActionRequiredError: Model unavailable on Free Free includes Grok 4.7, Grok 4.6, and Auto with fixed settings. Switch to an included model to continue.";
+
+    /// Starts a headless Cursor task on the built-in `cursor` account and returns its id.
+    #[cfg(unix)]
+    fn cursor_task_starts(m: &Machine) -> String {
+        use crate::delegate::{Mode, NewTask, Parent};
+        m.delegates.begin(NewTask { parent: Parent::Tab("tab-1".into()), tool: None, title: "Parser".into(), account: "cursor".into(), provider: Provider::Cursor, model: Some("claude-opus-5-5".into()), cwd: std::env::temp_dir(), mode: Mode::Async, access: crate::delegate::Access::Auto, isolated: false, caller_key: "tab:tab-1".into(), client_request_id: None, role: None }).id
+    }
+
+    /// The Cursor CLI of task `id` exits 1 printing `stderr`.
+    #[cfg(unix)]
+    fn cursor_task_exits(m: &Machine, id: &str, stderr: &str) {
+        m.delegates.apply(id, crate::delegate::ChildEvent::Exited { code: Some(1), stderr: stderr.into() }, None);
+    }
+
+    #[cfg(unix)]
+    fn cursor_task_fails(m: &Machine, stderr: &str) {
+        let id = cursor_task_starts(m);
+        cursor_task_exits(m, &id, stderr);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_cursor_task_refused_by_the_free_plan_limits_the_account_until_it_is_signed_in_again() {
+        let dir = temp("plan-refused");
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        cursor_task_fails(&m, "error[E0425]: cannot find value `x` in this scope");
+        cursor_task_fails(&m, "ActionRequiredError: Model unavailable on Pro Pro includes Composer 2.5. Switch to an included model to continue.");
+        let cursor = provider(&caps(&m), "cursor").clone();
+        assert_eq!((cursor["limited"].clone(), cursor["limit"].clone()), (json!(false), Value::Null), "a compile error and one model a paid plan leaves out mark nothing: {cursor}");
+
+        cursor_task_fails(&m, CURSOR_FREE);
+        let note = format!("the provider refused this account's plan: {CURSOR_FREE}. pinned sends it no task until it is signed in again.");
+        let cursor = provider(&caps(&m), "cursor").clone();
+        assert_eq!((cursor["limited"].clone(), cursor["limit"].clone()), (json!(true), json!({ "reason": CURSOR_FREE, "resumeAt": null, "retryAt": null })), "{cursor}");
+        assert!(cursor["constraints"].as_array().unwrap().contains(&json!(note)), "{cursor}");
+        let shown = m.list_accounts().into_iter().find(|a| a.account.id == "cursor").unwrap();
+        assert_eq!((shown.limited, shown.limit_reason.as_deref(), shown.limit_resume_at, shown.limit_plan), (true, Some(CURSOR_FREE), None, true));
+
+        m.delegates.limits().set_clock(|| (unix_now() + 30 * 86_400) * 1000);
+        assert_eq!(provider(&caps(&m), "cursor")["limited"], json!(true), "a month later no backoff has let a trial in");
+        m.sign_in_changed("cursor");
+        let cursor = provider(&caps(&m), "cursor").clone();
+        assert_eq!((cursor["limited"].clone(), cursor["limit"].clone()), (json!(false), Value::Null), "signing in again clears it: {cursor}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_plan_refusal_from_a_cursor_task_started_before_a_sign_in_is_ignored_and_one_started_after_it_limits_the_account() {
+        let dir = temp("plan-refused-after-sign-in");
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let before = cursor_task_starts(&m);
+        std::thread::sleep(Duration::from_millis(5));
+        m.sign_in_changed("cursor");
+        cursor_task_exits(&m, &before, CURSOR_FREE);
+        let cursor = provider(&caps(&m), "cursor").clone();
+        assert_eq!((cursor["limited"].clone(), cursor["limit"].clone()), (json!(false), Value::Null), "a task that began before the sign-in says nothing about the plan signed in: {cursor}");
+
+        std::thread::sleep(Duration::from_millis(5));
+        cursor_task_fails(&m, CURSOR_FREE);
+        let cursor = provider(&caps(&m), "cursor").clone();
+        assert_eq!((cursor["limited"].clone(), cursor["limit"].clone()), (json!(true), json!({ "reason": CURSOR_FREE, "resumeAt": null, "retryAt": null })), "a task that began after the sign-in limits it: {cursor}");
+        let shown = m.list_accounts().into_iter().find(|a| a.account.id == "cursor").unwrap();
+        assert_eq!((shown.limited, shown.limit_reason.as_deref(), shown.limit_resume_at, shown.limit_plan), (true, Some(CURSOR_FREE), None, true));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -23968,7 +24037,7 @@ Review each worker's diff before you accept its work.";
         assert!(work["constraints"].as_array().unwrap().iter().any(|c| c.as_str().unwrap().contains(GO_429) && c.as_str().unwrap().contains("pinned lets one task try it again at")), "{work}");
         let accounts = m.list_accounts();
         let shown = accounts.iter().find(|a| a.account.id == "work").unwrap();
-        assert_eq!((shown.limited, shown.limit_reason.as_deref(), shown.limit_resume_at), (true, Some(GO_429), None));
+        assert_eq!((shown.limited, shown.limit_reason.as_deref(), shown.limit_resume_at, shown.limit_plan), (true, Some(GO_429), None, false));
         assert!(!accounts.iter().find(|a| a.account.id == "spare").unwrap().limited, "another account is not limited");
 
         let moved = delegate_task(&m, &captain, work_on("work", Some("claude-sonnet-5-5")));
@@ -24004,7 +24073,7 @@ Review each worker's diff before you accept its work.";
         m.set_local_taste(&TasteScope::Captains, TastePatch { ladder: Some(vec![rung("work", "claude-sonnet-5-5"), rung("side", "gpt-6-luna")]), ..TastePatch::default() }).unwrap();
         let path = m.open_project(dir.join("app")).display().to_string();
         let captain = m.open_orchestrator(&path).unwrap();
-        m.delegates.limits().mark("work", GO_429, None);
+        m.delegates.limits().mark("work", GO_429, None, None);
         let moved = delegate_task(&m, &captain, work_on("work", Some("claude-sonnet-5-5")));
         assert_eq!((moved["providerInstanceId"].as_str(), moved["model"].as_str()), (Some("side"), Some("gpt-6-luna")), "{moved}");
         wait_for("Codex", || std::fs::read_to_string(dir.join("codex.ran")).is_ok_and(|ran| ran == "exec\n"));
@@ -24022,7 +24091,7 @@ Review each worker's diff before you accept its work.";
         let (m, dir, captain) = captain_with_spare("provider-limited-none");
         let sonnet = taste::ModelRef { provider: None, model: "claude-sonnet-5-5".into() };
         m.set_local_taste(&TasteScope::Captains, TastePatch { ladder: Some(vec![sonnet]), ..TastePatch::default() }).unwrap();
-        m.delegates.limits().mark("work", GO_429, None);
+        m.delegates.limits().mark("work", GO_429, None, None);
         let request = crate::delegate::parse_request(&work_on("work", Some("claude-sonnet-5-5"))).unwrap();
         let error = m.start_delegate(Some(captain.clone()), None, None, request).unwrap_err();
         assert!(error.starts_with("work is limited and the ladder has no rung above it."), "{error}");
@@ -24033,7 +24102,7 @@ Review each worker's diff before you accept its work.";
         let opus = taste::ModelRef { provider: None, model: "claude-opus-5-5".into() };
         let sonnet = taste::ModelRef { provider: None, model: "claude-sonnet-5-5".into() };
         m.set_local_taste(&TasteScope::Captains, TastePatch { ladder: Some(vec![sonnet, opus]), ..TastePatch::default() }).unwrap();
-        m.delegates.limits().mark("spare", GO_429, None);
+        m.delegates.limits().mark("spare", GO_429, None, None);
         let request = crate::delegate::parse_request(&work_on("work", Some("claude-sonnet-5-5"))).unwrap();
         let error = m.start_delegate(Some(captain), None, None, request).unwrap_err();
         assert!(error.starts_with("work is limited and none of the rungs above it can run it (claude-opus-5-5)."), "{error}");
@@ -24079,7 +24148,7 @@ Review each worker's diff before you accept its work.";
         };
         let old = task("old");
         std::thread::sleep(Duration::from_millis(5));
-        m.delegates.limits().mark("work", GO_429, None);
+        m.delegates.limits().mark("work", GO_429, None, None);
         finish(&old);
         assert!(provider(&caps(&m), "work")["limited"].as_bool().unwrap(), "a run that began before the 429 proves nothing");
         std::thread::sleep(Duration::from_millis(5));
@@ -25484,7 +25553,7 @@ Review each worker's diff before you accept its work.";
             let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
             let (m, _, captain) = limited_captain_on_dir(dir.clone(), Some(path));
             // The built-in account's home is the real ~/.claude: a limit keeps the Approver off it.
-            m.delegates.limits().mark("claude", "You've hit your monthly spend limit", Some(unix_now() + 7 * 86_400));
+            m.delegates.limits().mark("claude", "You've hit your monthly spend limit", Some(unix_now() + 7 * 86_400), None);
             m.set_global_settings(global::Settings { auto_merge: on, ..global::Settings::default() }).unwrap();
             (m, dir, captain)
         }

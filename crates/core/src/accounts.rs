@@ -291,12 +291,15 @@ pub struct View {
     /// Unix seconds when the limit lifts, when the provider said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_resume_at: Option<u64>,
+    /// The provider refused the account's plan, so only signing in again clears it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub limit_plan: bool,
 }
 
 impl View {
     pub fn new(account: Account, status: Status) -> View {
         let provider_name = if account.auth == Auth::OpenCodeGo { "OpenCode Go" } else { account.provider.spec().name };
-        View { provider_name: provider_name.into(), builtin: account.is_builtin(), account, status, models: vec![], limited: false, limit_reason: None, limit_resume_at: None }
+        View { provider_name: provider_name.into(), builtin: account.is_builtin(), account, status, models: vec![], limited: false, limit_reason: None, limit_resume_at: None, limit_plan: false }
     }
 }
 
