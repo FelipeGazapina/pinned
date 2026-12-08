@@ -147,11 +147,10 @@ impl Tally {
         self.offset += whole as u64;
     }
 
-    /// Whether the turn that ended last pushed. Its lines come before its `turn_duration` line, so
-    /// once that line is read (`logged`) it is the turn before `turns`, else the one `turns` counts to.
-    pub fn pushed_last_turn(&self, logged: bool) -> bool {
-        let turn = if logged { self.turns.checked_sub(1) } else { Some(self.turns) };
-        turn.is_some() && self.pushed_in == turn
+    /// The turn that pushed last, unless it is among the first `judged` turns. A turn's lines come
+    /// before its `turn_duration` line, so this does not change when that line is read.
+    pub fn unjudged_push(&self, judged: u32) -> Option<u32> {
+        self.pushed_in.filter(|turn| *turn >= judged)
     }
 
     pub fn stats(&self) -> ThreadStats {
@@ -282,15 +281,14 @@ mod tests {
         let pr = r#"{"type":"pr-link","prNumber":92,"prUrl":"https://github.com/o/app/pull/92","prRepository":"o/app","timestamp":"2026-11-09T12:05:00.000Z"}"#;
         let (push, create, view) = (call("git add -A && git commit -m fix && git push -u origin fix"), call("gh pr create --fill"), call("gh pr view 92"));
         let (push, create, view) = (push.as_str(), create.as_str(), view.as_str());
-        let pushed = tally_of(&[push, pr]);
-        assert!(pushed.pushed_last_turn(false), "under way, its turn_duration not written yet");
-        let ended = tally_of(&[push, pr, TURN_60S]);
-        assert!(ended.pushed_last_turn(true) && !ended.pushed_last_turn(false));
-        assert!(tally_of(&[create, pr, TURN_60S]).pushed_last_turn(true));
+        assert_eq!(tally_of(&[push, pr]).unjudged_push(0), Some(0), "under way, its turn_duration not written yet");
+        assert_eq!(tally_of(&[push, pr, TURN_60S]).unjudged_push(0), Some(0), "the same turn once its duration is read");
+        assert_eq!(tally_of(&[create, pr, TURN_60S]).unjudged_push(0), Some(0));
         let later = tally_of(&[push, pr, TURN_60S, view, said, pr, TURN_90S]);
-        assert!(!later.pushed_last_turn(true), "the next turn only read the pull request: {:?}", later.pushed_in);
-        assert!(!tally_of(&[said, pr, TURN_60S]).pushed_last_turn(true), "text that names a push is no push");
-        assert!(!Tally::default().pushed_last_turn(true) && !Tally::default().pushed_last_turn(false));
+        assert_eq!((later.unjudged_push(0), later.unjudged_push(1)), (Some(0), None), "the next turn only read the pull request, and the first was judged");
+        assert_eq!(tally_of(&[push, pr, TURN_60S, push, pr]).unjudged_push(1), Some(1), "a second push is a new turn to judge");
+        assert_eq!(tally_of(&[said, pr, TURN_60S]).unjudged_push(0), None, "text that names a push is no push");
+        assert_eq!(Tally::default().unjudged_push(0), None);
     }
 
     #[test]
