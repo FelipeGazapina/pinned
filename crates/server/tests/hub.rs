@@ -456,7 +456,9 @@ fn launched_with(dir: &Path, events: impl Fn(MachineEvent) + Send + Sync + 'stat
         // Each node reads and writes its transcripts under its own folder, never the process's HOME.
         claude_home: Some(dir.join(".claude")),
     };
-    Machine::new(launch, Some(dir.to_owned()), Some(dir.to_owned()), events)
+    let machine = Machine::new(launch, Some(dir.to_owned()), Some(dir.to_owned()), events);
+    machine.set_memory(pinned_core::load::Memory::plenty());
+    machine
 }
 
 impl Node {

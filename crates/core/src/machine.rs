@@ -1620,7 +1620,10 @@ impl Machine {
             worker_unpriced: Mutex::default(),
             meter_rates: Mutex::default(),
             list_rates: Mutex::new(team_box_rates(LIST_DOWNLOAD)),
+            #[cfg(not(test))]
             memory: Mutex::new(Arc::new(crate::load::memory)),
+            #[cfg(test)]
+            memory: Mutex::new(Arc::new(crate::load::Memory::plenty)),
             tastes_shared: Arc::default(),
             mcp_loaded: Mutex::default(),
             mcp_waited: AtomicBool::new(false),
@@ -1683,6 +1686,11 @@ impl Machine {
 
     pub fn set_flusher(&self, flush: Arc<dyn Fn(&MachineEvent) -> bool + Send + Sync>) {
         self.gate.lock().unwrap().flusher = Some(flush);
+    }
+
+    /// Makes this machine read `memory` where it reads its own, for a test of another crate.
+    pub fn set_memory(&self, memory: crate::load::Memory) {
+        *self.memory.lock().unwrap() = Arc::new(move || memory);
     }
 
     pub fn set_window(&self, window: Arc<dyn AppWindow>) {

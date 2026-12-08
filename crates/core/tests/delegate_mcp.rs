@@ -93,6 +93,7 @@ esac"#,
         claude_home: None,
     };
     let machine = Machine::new(launch, Some(dir.clone()), Some(dir.clone()), |_| {});
+    machine.set_memory(pinned_core::load::Memory::plenty());
     machine
         .listen(|_| Err("not a connector callback".into()))
         .unwrap();

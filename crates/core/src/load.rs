@@ -191,6 +191,13 @@ pub struct Memory {
     pub os: &'static str,
 }
 
+impl Memory {
+    /// A machine with room for every session a test starts, whatever the host or its cgroup holds.
+    pub fn plenty() -> Memory {
+        Memory { total_mb: Some(65_536), available_mb: Some(49_152), pressure: Some(Pressure::Normal), os: "Linux" }
+    }
+}
+
 /// The pressure `kern.memorystatus_vm_pressure_level` stands for: 1 normal, 2 warn, 4 critical.
 #[cfg(any(target_os = "macos", test))]
 fn pressure_of(level: u32) -> Option<Pressure> {
