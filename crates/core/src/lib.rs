@@ -29,6 +29,7 @@ pub mod fsx;
 pub mod github;
 pub mod global_orchestrator;
 pub mod graph;
+pub mod heard;
 pub mod history;
 pub mod hooks;
 pub mod ideas;
