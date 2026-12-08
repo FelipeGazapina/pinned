@@ -756,7 +756,6 @@ mod tests {
             "cd {work} || exit 1; for i in 1 2; do rm -rf build; done",
             "cd {work} || exit 1; f() { rm -rf build; }; f",
             "cd {work} || exit 1; if true; then rm -rf build; fi",
-            "cargo build 2>&1 | tail -3; rm -rf target",
             "cd ~/Documents || exit 1; cd {work} & (rm -rf old)",
             "cd ~/Documents || exit 1; cd {work}/missing || (true) && rm -rf old",
             "cd ~/Documents || exit 1; cd {work}/missing || (exit 1); rm -rf old",
@@ -865,6 +864,27 @@ mod tests {
             ("find -delete", Route::Free),
         ] {
             assert_eq!(route(&f, &real_tmp, command), want, "{command}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_line_that_cannot_move_the_shell_keeps_the_folder_it_starts_in() {
+        let f = fx(false);
+        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
+        for (command, want) in [
+            ("rm -rf target && cargo test 2>&1 | tail -20", Route::Free),
+            ("cargo build 2>&1 | tail -3; rm -rf target", Route::Free),
+            ("cargo build |& tee log &> /dev/null <&0 >&2; rm -rf target", Route::Free),
+            ("for d in a b; do rm -rf target/$d; done", Route::Free),
+            ("cd ~/Documents | cat; rm -rf old", Route::Owner),
+            ("echo .(e:'cd ~/Documents':); rm -rf target", Route::Owner),
+            ("cd ~/Documents || exit 1; cd {work} || exit 1; rm -rf x | cat", Route::Owner),
+            ("cargo build & rm -rf target", Route::Owner),
+            ("cat <<EOF\nx\nEOF\nrm -rf target", Route::Owner),
+            ("echo $(true); rm -rf target", Route::Owner),
+        ] {
+            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), want, "{command}");
         }
     }
 

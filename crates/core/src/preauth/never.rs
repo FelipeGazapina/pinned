@@ -1468,12 +1468,13 @@ fn follows(readings: &[Vec<Segment>]) -> bool {
             && !starts.iter().any(named)
             && !seg.words.iter().any(|w| w.text.starts_with('=') || sets_moving_var(w))
     });
+    let moves = |seg: &Segment| commands(&seg.words).iter().any(|c| MOVES.contains(&c.prog.as_str()));
     let simple = |seg: &Segment| {
         let first = seg.words.first().is_none_or(|w| !(w.text.contains('=') || KEYWORDS.contains(&w.text.as_str())));
         let only_cd = commands(&seg.words).iter().enumerate().all(|(k, c)| !MOVES.contains(&c.prog.as_str()) || (k == 0 && seg.words[0].text == "cd"));
         seg.after != Sep::Pipe && !seg.dup && first && only_cd
     };
-    steady && segs().all(simple)
+    steady && (!segs().any(moves) || segs().all(simple))
 }
 
 /// Whether the segment is a plain `exit` or `exit N`, which ends the shell it runs in.
