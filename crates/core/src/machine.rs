@@ -4182,13 +4182,17 @@ impl Machine {
         };
         let reason = match memory.pressure {
             Some(crate::load::Pressure::Critical) => match self.captain_box(&project, text, request_id, sender, busy, &memory) {
-                // The box's Capitão refused it as busy, or it was taken back there: nothing was taken, so a retry tries again.
-                Ok(refused) if matches!(serde_json::from_value(refused.clone()), Ok(Handoff::Busy { .. } | Handoff::Cancelled { .. })) => return Ok(refused),
                 Ok(opened) => {
+                    let handoff = match serde_json::from_value(opened.clone()) {
+                        // The box's Capitão refused it as busy: nothing was taken, so a retry tries again.
+                        Ok(Handoff::Busy { .. }) => return Ok(opened),
+                        // It was taken back there, which a retry once memory frees answers here too.
+                        Ok(cancelled @ Handoff::Cancelled { .. }) => cancelled,
+                        // Nothing runs here for it: the Capitão in the box answers up from there.
+                        _ => Handoff::Started { tab: opened["tab"].as_str().unwrap_or_default().to_owned() },
+                    };
                     let sender = signed_as(sender, self.global_settings().name);
-                    // Nothing runs here for it: the Capitão in the box answers up from there.
-                    let tab = opened["tab"].as_str().unwrap_or_default().to_owned();
-                    let handed = global::Sent { request_id: request_id.to_owned(), sender, project, handoff: Handoff::Started { tab }, progress: Progress::Answered, at: unix_now(), waiting_for_memory: None, boxed: Some(opened.clone()) };
+                    let handed = global::Sent { request_id: request_id.to_owned(), sender, project, handoff, progress: Progress::Answered, at: unix_now(), waiting_for_memory: None, boxed: Some(opened.clone()) };
                     self.sent.lock().unwrap().record(handed);
                     return Ok(opened);
                 }
@@ -4330,14 +4334,14 @@ impl Machine {
         let Some(earlier) = sent.find(request_id).filter(|s| s.project == canonical(path) && s.sender == sender) else {
             return Err(format!("{request_id} is no message of yours waiting for the Capitão of {path}: only your own messages leave the queue"));
         };
-        if let Some(boxed) = &earlier.boxed {
-            let (machine, name) = (boxed["machine"].as_str().unwrap_or_default(), boxed["machineName"].as_str().unwrap_or("its box"));
-            return Err(format!("{request_id} went to the Capitão in the box {name}, whose queue holds it, not this machine's: to take it back, call unqueue with machine \"{machine}\""));
-        }
-        let delivered =|| format!("{request_id} was already delivered; send a correction");
-        let handoff = match (earlier.handoff.clone(), earlier.progress) {
-            (cancelled @ Handoff::Cancelled { .. }, _) => cancelled,
-            (_, Progress::Queued) => {
+        let delivered = || format!("{request_id} was already delivered; send a correction");
+        let handoff = match (earlier.handoff.clone(), earlier.progress, earlier.boxed.clone()) {
+            (cancelled @ Handoff::Cancelled { .. }, ..) => cancelled,
+            (.., Some(boxed)) => {
+                let (machine, name) = (boxed["machine"].as_str().unwrap_or_default(), boxed["machineName"].as_str().unwrap_or("its box"));
+                return Err(format!("{request_id} went to the Capitão in the box {name}, whose queue holds it, not this machine's: to take it back, call unqueue with machine \"{machine}\""));
+            }
+            (_, Progress::Queued, _) => {
                 let cancelled = sent.cancel(request_id).ok_or_else(|| format!("{request_id} could not be saved as cancelled"))?;
                 if !self.unqueue_request(&mut sent, path, request_id) {
                     sent.uncancel(request_id);
@@ -12665,6 +12669,37 @@ pub(crate) mod tests {
         assert_eq!(m.sent.lock().unwrap().find("r-1").map(|s| s.request_id.clone()), None, "a refused message is not kept as taken");
         assert_eq!(send(), Ok(json!({ "outcome": "na_fila", "position": 1, "tab": "tab-box-1", "machine": "m-box", "machineName": "Box · app", "box": "b1", "reason": "Linux memory pressure is critical, so this Captain opened in a box" })));
         assert_eq!((asked.load(Ordering::SeqCst), m.sent.lock().unwrap().find("r-1").and_then(|s| s.boxed.clone()).map(|boxed| boxed["outcome"].clone())), (2, Some(json!("na_fila"))), "the retry asks the box again and keeps what it took");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_message_the_captain_box_answers_cancelled_stays_cancelled_here_once_memory_frees() {
+        let (m, dir, captain) = limited_captain("box-cancelled", TastePatch::default());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/acme/app.git"]] {
+            assert!(process::command("git").arg("-C").arg(&path).args(args).status().unwrap().success());
+        }
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let asks = asked.clone();
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::Relay { to: global::RelayTo::CaptainBox { .. }, .. } => {
+                asks.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "outcome": "cancelado", "tab": "tab-box-1", "machine": "m-box", "machineName": "Box · app", "box": "b1" }))
+            }
+            _ => Err("not this test's".into()),
+        }));
+        reads_critical(&m, true);
+        let cancelled = enqueue(&m, &path, "Ship it.", "r-1");
+        assert_eq!(cancelled.as_ref().map(|answer| answer["outcome"].clone()), Ok(json!("cancelado")));
+
+        reads_critical(&m, false);
+        assert_eq!(enqueue(&m, &path, "Ship it.", "r-1"), cancelled, "a retry once memory frees answers the cancel the box kept");
+        assert_eq!(unqueue(&m, &path, "r-1").map(|handoff| handoff["outcome"].clone()), Ok(json!("cancelado")));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert!(!m.view(&captain).unwrap().running, "the Capitão here never starts on what its owner took back");
+        assert_eq!(m.captain_queue(&path)["queue"], json!([]));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -883,6 +883,19 @@ fn captain_opened(row: &BoxRow) -> serde_json::Value {
     serde_json::json!({ "outcome": "iniciado", "machine": row.machine.to_string(), "machineName": machine_name(&row.spec), "box": row.id })
 }
 
+/// The Captain box `subject` names when `room` refused a new one: another message opened it since
+/// `box_for` looked and may hold the last place under a limit, so this one goes to that box rather
+/// than hear the limit. The refusal when there is none.
+async fn opened_meanwhile(hub: &Hub, account: &Account, subject: &Subject, room: Result<(), String>) -> Result<Option<String>, String> {
+    let Err(full) = room else { return Ok(None) };
+    hub.db.box_for(account.id, CAPTAIN_CONNECTOR, subject).await?.map(Some).ok_or(full)
+}
+
+/// The Captain box row `id`.
+async fn captain_row(hub: &Hub, account: &Account, id: &str) -> Result<BoxRow, String> {
+    hub.db.box_by_id(account.id, id).await?.ok_or("its box just went; send it again")?.map_err(|r| format!("box {} {}", r.id, r.why))
+}
+
 /// A worker box's answer to the `delegate_task` that made it, and to every repeat of it.
 fn started_box(row: &BoxRow) -> serde_json::Value {
     serde_json::json!({ "machine": row.machine.to_string(), "machineName": machine_name(&row.spec), "box": row.id, "workState": "working" })
@@ -1531,23 +1544,27 @@ impl Boxes {
         let key = connectors.box_api_key().ok_or(NOT_CONNECTED)?;
         let repo = origin_repo(repo).ok_or("a box clones a GitHub repository, and this project's origin is none")?;
         let subject = Subject::LinearIssue { issue: format!("the Captain of {repo}") };
-        let existing = hub.db.box_for(account.id, CAPTAIN_CONNECTOR, &subject).await?;
-        if existing.is_none() {
-            self.agents_have_room(hub, account).await?;
-        }
+        let existing = match hub.db.box_for(account.id, CAPTAIN_CONNECTOR, &subject).await? {
+            Some(id) => Some(id),
+            None => opened_meanwhile(hub, account, &subject, self.agents_have_room(hub, account).await).await?,
+        };
         allowed(&connectors, connectors.box_access().orchestrator, "Captains", CAPTAIN_CONNECTOR, &subject).await?;
         let work = BoxWork::Captain { request_id: request_id.clone(), text, sender, busy };
         let row = match existing {
-            Some(id) => hub.db.box_by_id(account.id, &id).await?.ok_or("its box just went; send it again")?.map_err(|r| format!("box {} {}", r.id, r.why))?,
+            Some(id) => captain_row(hub, account, &id).await?,
             None => {
                 let signs_in = project_account(hub, account, None, Some(&repo)).await?;
                 token_kept(&connectors, &signs_in, Some(&project_name(None, Some(&repo))))?;
-                self.within_cap(&hub.db.boxes(account.id).await?)?;
-                let name = machine::repo_name(&repo).unwrap_or("repo").to_owned();
-                let budget_usd = box_budget(hub, account, Some(&repo), None).await?;
-                let spec = RunSpec { folder: String::new(), repo: Some(repo), args: vec!["--name".into(), format!("Captain {name}")], env: vec![], token: None, account: Some(signs_in), budget_usd };
-                // Another message may have opened the project's box since `box_for` looked, and the reserve answers that row.
-                self.reserve_work(hub, account, CAPTAIN_CONNECTOR, subject, spec, size, work.clone(), &key).await?
+                match opened_meanwhile(hub, account, &subject, self.within_cap(&hub.db.boxes(account.id).await?)).await? {
+                    Some(id) => captain_row(hub, account, &id).await?,
+                    None => {
+                        let name = machine::repo_name(&repo).unwrap_or("repo").to_owned();
+                        let budget_usd = box_budget(hub, account, Some(&repo), None).await?;
+                        let spec = RunSpec { folder: String::new(), repo: Some(repo), args: vec!["--name".into(), format!("Captain {name}")], env: vec![], token: None, account: Some(signs_in), budget_usd };
+                        // Another message may have opened the project's box since `box_for` looked, and the reserve answers that row.
+                        self.reserve_work(hub, account, CAPTAIN_CONNECTOR, subject, spec, size, work.clone(), &key).await?
+                    }
+                }
             }
         };
         match row.phase {

@@ -7370,6 +7370,48 @@ fn of_two_messages_that_open_a_captain_box_at_once_one_opens_it_and_the_other_he
 }
 
 #[test]
+fn messages_that_open_a_captain_box_at_once_with_one_place_left_under_the_cap_hear_it_boots_not_the_cap() {
+    let hub = TestHub::start_with_boxes("box_captain_race_cap", Signup::Open, Policy { max_open: 1, ..fast() });
+    let mut ana = BoxAccount::new(&hub);
+    let boot = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut boxes = hub.boxes.state.lock().unwrap();
+        (boxes.checkout, boxes.gate) = (Some(("site".into(), SITE.into())), Some(boot.clone()));
+    }
+    let mini_dir = temp("rcap-race-cap-mini");
+    let creds = pair(&hub.url, &mut ana.client, "mini", &mini_dir);
+    let mini_id = creds.machine_id.clone();
+    let mini = Node::start(&mini_dir, creds);
+    mini.machine.listen(|_| Err("not in this test".into())).unwrap();
+    ana.client.wait_machines(&[("mini", true)]);
+    ana.client.call(&mini_id, json!({ "cmd": "set_global_orchestrator_settings", "settings": { "host": true } })).unwrap();
+    let global = ana.client.call(&mini_id, json!({ "cmd": "open_global_orchestrator" })).unwrap().as_str().unwrap().to_owned();
+    box_mode(&mut ana.client, "orchestrator", "fresh");
+    let send = |request_id: &str| session_tool(&mini_dir, &global, json!({ "name": "send_to_captain", "project": "github.com/acme/site", "message": "Ship the form.", "request_id": request_id, "box": true }));
+
+    let request_ids = ["r-1", "r-2", "r-3", "r-4", "r-5", "r-6"];
+    let all = std::sync::Barrier::new(request_ids.len());
+    let mut outcomes: Vec<Result<String, String>> = std::thread::scope(|scope| {
+        let sends: Vec<_> = request_ids
+            .iter()
+            .map(|request_id| {
+                let (all, send) = (&all, &send);
+                scope.spawn(move || {
+                    all.wait();
+                    send(request_id).map(|answer| answer["outcome"].as_str().unwrap_or_default().to_owned())
+                })
+            })
+            .collect();
+        sends.into_iter().map(|sent| sent.join().unwrap()).collect()
+    });
+    outcomes.sort();
+    let booting = Err("Upstash Box: this project's box is still booting; send it again once projects() lists its Captain".to_owned());
+    assert_eq!(outcomes, [vec![Ok("iniciado".to_owned())], vec![booting; request_ids.len() - 1]].concat(), "the box one of them opened takes the last place, not another of theirs");
+    assert_eq!(hub.boxes.state.lock().unwrap().created.len(), 1, "one box for the project");
+    boot.notify_one();
+}
+
+#[test]
 fn a_captain_box_that_runs_answers_what_its_captain_did_with_the_message_and_refuses_it_as_busy_under_refuse() {
     let hub = TestHub::start_with_boxes("box_captain_busy", Signup::Open, fast());
     let mut ana = BoxAccount::new(&hub);
