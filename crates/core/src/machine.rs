@@ -5410,21 +5410,17 @@ impl Machine {
     /// a session start: it must pass the project's tier and effort limits, and the project must run
     /// fewer than its workers-at-once. A Captain that runs takes the message with no new session.
     /// A Captain it opens follows the caller's access. One in Full access that the caller may not
-    /// drive (`may_drive`) takes no message while a session runs or starts there, and one that runs
-    /// none starts asking for permissions.
+    /// drive (`may_drive`) takes no message, running, asleep or stopped, and keeps its mode.
     fn enqueue_for(&self, asker: &Asker, caller: &str, path: &str, text: &str, request_id: &str, busy: Option<BusyPolicy>) -> Result<Handoff, String> {
         let project = canonical(path);
         let tab = self.open_captain_for(asker, path)?;
         if tab == caller {
             return Err("enqueue hands a message to a Captain; your own session is the one reading this".into());
         }
-        let drives = self.may_drive(asker, &tab, "enqueue", false);
-        let (running, session, bypass, model, account, cwd, resumes, ended, effort) = self.tab(&tab, |t| {
-            (t.live() || t.starting, t.session.is_some() || t.starting, t.bypass, t.model.clone(), t.account.clone(), t.cwd.clone(), t.claude_session.is_some(), t.ended_session.clone(), t.effort.clone())
+        self.may_drive(asker, &tab, "enqueue", false)?;
+        let (running, full, model, account, cwd, resumes, ended, effort) = self.tab(&tab, |t| {
+            (t.live() || t.starting, t.in_full_access(), t.model.clone(), t.account.clone(), t.cwd.clone(), t.claude_session.is_some(), t.ended_session.clone(), t.effort.clone())
         })?;
-        if session {
-            drives.clone()?;
-        }
         if !running {
             let tastes = self.tastes();
             let limits = self.limits_from(&tastes, caller, &project);
@@ -5454,7 +5450,7 @@ impl Machine {
                 return Err(short);
             }
         }
-        self.enqueue_to_captain(path, text, request_id, &self.sender_of(caller), busy, bypass && drives.is_ok())
+        self.enqueue_to_captain(path, text, request_id, &self.sender_of(caller), busy, full)
     }
 
     /// Who the agent in `caller` is, as the stamp on what it types into another session reads:
@@ -12468,17 +12464,22 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A Captain in Full access that runs no session, stopped or asleep, starts for none of the
+    /// sessions that may not drive it, in auto or in Full access: the message is refused, nothing
+    /// starts, and it keeps its Full access, also in what it saves.
     #[test]
     #[cfg(unix)]
     fn an_agents_enqueue_starts_no_captain_left_in_full_access() {
         let (m, dir, captain) = limited_captain("enqueue-full-access", TastePatch::default());
         let (path, work, claude) = (dir.join("app").display().to_string(), m.accounts.get("work").unwrap(), dir.join("claude"));
         m.tab(&captain, |t| (t.account, t.bypass) = (work, true)).unwrap();
-        for (caller_bypass, request) in [(false, "r-1"), (true, "r-2")] {
+        for (caller_bypass, asleep, request) in [(false, false, "r-1"), (true, false, "r-2"), (false, true, "r-3")] {
+            m.tab(&captain, |t| t.asleep = asleep).unwrap();
             let caller = m.open_tab(Some(path.clone()), caller_bypass).unwrap();
             let sent = m.call(Call::ActFor { caller, full: false, global: false, call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request }) });
-            assert_eq!(sent, Err(format!("the Capitão of {path} runs in Full access, skipping its permission prompts, and takes a message only from the user or their global orchestrator in Full access on the machine that hosts it: ask the user to send it, or to put the global orchestrator in Full access")));
-            assert!(m.view(&captain).unwrap().bypass && !m.view(&captain).unwrap().running, "a session with bypass {caller_bypass} started the Captain or took it out of Full access");
+            let why = if caller_bypass { format!("{captain} is no worker your session started") } else { "your own session asks for permissions".to_owned() };
+            assert_eq!(sent, refused_on_full("enqueue", &captain, "runs", &why));
+            assert!(m.view(&captain).unwrap().bypass && m.tab(&captain, |t| t.bypass && t.session.is_none()).unwrap(), "a session with bypass {caller_bypass} started the Captain or took it out of Full access");
             assert!(!PathBuf::from(format!("{}.{captain}", claude.display())).exists(), "a session with bypass {caller_bypass} started the Captain");
         }
         let _ = std::fs::remove_dir_all(dir);
