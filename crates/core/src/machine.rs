@@ -12329,6 +12329,130 @@ pub(crate) mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn a_tab_warms_up_as_the_kind_of_session_it_is() {
+        use crate::agent::role_env;
+        use crate::load::Warmup;
+        let dir = temp("warmup-kinds");
+        let app = dir.join("app");
+        let worktree = app.join(".claude/worktrees/fix");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let m = Machine::new(launch(), None, None, |_| {});
+        let warmup = |cwd: &Path, env: Vec<(String, String)>| {
+            let tab = m.add_tab(cwd.to_owned(), m.account_for(None, &app).unwrap(), vec![], env, false, None);
+            m.tab(&tab, |t| t.warmup()).unwrap()
+        };
+        assert_eq!(warmup(&app, vec![]), Warmup::Captain, "the user's own session");
+        assert_eq!(warmup(&app, role_env(Role::Orchestrator, &app)), Warmup::Captain);
+        assert_eq!(warmup(&worktree, role_env(Role::Worker, &app)), Warmup::HeavyWorker, "a worker in a worktree of its own builds there");
+        assert_eq!(warmup(&app, role_env(Role::Worker, &app)), Warmup::LightWorker, "a worker in its project's folder");
+        assert_eq!(warmup(&worktree, role_env(Role::Reviewer, &app)), Warmup::LightWorker, "a reviewer in a worktree is still light");
+        assert_eq!(warmup(&app, role_env(Role::Reviewer, &app)), Warmup::LightWorker);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn each_warming_session_takes_the_rest_of_its_kinds_peak_over_what_its_process_tree_holds() {
+        use crate::agent::role_env;
+        let dir = temp("warming-accounting");
+        let app = dir.join("app");
+        let worktree = app.join(".claude/worktrees/fix");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, typed_claude(&dir))]), ..launch() }, None, None, |_| {});
+        let tab = |cwd: &Path, env: Vec<(String, String)>| m.add_tab(cwd.to_owned(), m.account_for(None, &app).unwrap(), vec![], env, false, None);
+        let captain = tab(&app, role_env(Role::Orchestrator, &app));
+        let light = tab(&app, role_env(Role::Worker, &app));
+        let heavy = tab(&worktree, role_env(Role::Worker, &app));
+        assert_eq!(m.warming(), Vec::<u64>::new(), "nothing started yet");
+        for id in [&captain, &light, &heavy] {
+            m.start_claude(id, 80, 24).unwrap();
+        }
+        // A shell that waits on `cat` holds a few MB, so each takes its peak less that and no more.
+        let mut warming = m.warming();
+        warming.sort_unstable();
+        assert_eq!(warming.len(), 3);
+        assert!((290..300).contains(&warming[0]), "a light worker takes the rest of 300 MB: {warming:?}");
+        assert!(warming[1..].iter().all(|mb| (590..600).contains(mb)), "a Captain and a heavy worker take the rest of 600 MB: {warming:?}");
+        m.tab(&captain, |t| t.started = Some(SystemTime::now() - crate::load::WARMING - Duration::from_secs(1))).unwrap();
+        m.tab(&heavy, |t| t.started = Some(SystemTime::now() - crate::load::WARMING - Duration::from_secs(1))).unwrap();
+        assert_eq!(m.warming().len(), 1, "a session past the window takes nothing more");
+        assert!((290..300).contains(&m.warming()[0]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_captain_waits_under_warn_pressure_for_the_sessions_warming_up_and_never_under_normal() {
+        use crate::load::{Memory, Pressure};
+        let reads = |m: &Machine, pressure: Option<Pressure>, free: u64| {
+            let memory = Memory { total_mb: Some(32_768), available_mb: Some(free), pressure, os: "macOS" };
+            *m.memory.lock().unwrap() = Arc::new(move || memory);
+        };
+        let send = |m: &Machine, caller: &str, path: &str| m.call(Call::ActFor { caller: caller.to_owned(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": "r-1" }) });
+
+        let (m, dir, captain) = limited_captain("captain-warming", TastePatch::default());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        let caller = m.open_tab(Some(path.clone()), false).unwrap();
+        let name = m.machine_ids().1;
+        let warm: Vec<_> = (0..2).map(|_| m.open_tab(Some(path.clone()), false).unwrap()).collect();
+        for tab in &warm {
+            m.start_claude(tab, 80, 24).unwrap();
+        }
+        assert_eq!(m.warming().len(), 2);
+
+        reads(&m, Some(Pressure::Warn), 1_024);
+        let held = send(&m, &caller, &path).unwrap_err();
+        assert!(held.starts_with(&format!("macOS memory pressure is warn on {name}, and 2 sessions that just started will take about 1.")), "{held}");
+        assert!(held.ends_with(" more of the 1.0 GB it has free, so no new Captain starts there now. Wait for a session to finish and try again."), "{held}");
+        assert!(!m.view(&captain).unwrap().running, "a burst of Captains is not let through together");
+
+        reads(&m, None, 1_024);
+        let floor = send(&m, &caller, &path).unwrap_err();
+        assert!(floor.starts_with(&format!("{name} has 1.0 GB of its 32.0 GB of memory free")) && floor.contains(crate::load::HELD_FOR_MEMORY), "no pressure reading leaves the floor to hold a Captain: {floor}");
+        assert!(!m.view(&captain).unwrap().running);
+
+        reads(&m, Some(Pressure::Normal), 1_024);
+        assert_eq!(send(&m, &caller, &path), Ok(json!({ "outcome": "iniciado", "tab": captain })), "normal pressure never holds a Captain, warming or not");
+        assert!(m.view(&captain).unwrap().running);
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (m, dir, captain) = limited_captain("captain-unread", TastePatch::default());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        let caller = m.open_tab(Some(path.clone()), false).unwrap();
+        reads(&m, None, 10_240);
+        assert_eq!(send(&m, &caller, &path), Ok(json!({ "outcome": "iniciado", "tab": captain })), "with no pressure reading and room above the floor, a Captain starts");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn keep_memory_free_refuses_a_worker_and_a_workflow_run_and_lets_them_start_with_room() {
+        use crate::load::{Memory, Pressure};
+        let (m, dir, captain) = limited_captain("floor-refuses", TastePatch::default());
+        let name = m.machine_ids().1;
+        let reads = |free: u64| {
+            let memory = Memory { total_mb: Some(32_768), available_mb: Some(free), pressure: Some(Pressure::Normal), os: "macOS" };
+            *m.memory.lock().unwrap() = Arc::new(move || memory);
+        };
+        let worker = |title: &str| m.start_delegate(Some(captain.clone()), None, None, crate::delegate::parse_request(&json!({ "title": title, "task": "Fix the form.", "mode": "async", "runtimeMode": "auto" })).unwrap());
+        let run = || m.run(&RunSpec { folder: dir.join("app").display().to_string(), repo: None, args: vec![], env: session_env("wf-1", &Subject::LinearIssue { issue: "ENG-7".into() }), token: None, account: Some("work".into()), budget_usd: None });
+
+        reads(1_024);
+        let floor = format!("{name} has 1.0 GB of its 32.0 GB of memory free");
+        let (refused, held) = (worker("Fix the form").unwrap_err(), run().unwrap_err());
+        for why in [&refused, &held] {
+            assert!(why.starts_with(&floor) && why.contains("Keep memory free holds back 4.8 GB (15%), so no new worker, Captain or workflow run starts there now."), "{why}");
+        }
+        assert_eq!(m.tabs.lock().unwrap().len(), 1, "no session opened for either");
+
+        reads(10_240);
+        assert!(worker("Fix the form").is_ok());
+        assert!(run().is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn an_agents_message_does_not_start_an_ended_antigravity_captain_above_the_projects_tier() {
         let (m, dir, pinned) = antigravity_machine("ended-tier-antigravity");
         let path = dir.join("app").display().to_string();
