@@ -507,14 +507,16 @@ fn owners_alone(path: &Path, env: &GuardEnv) -> bool {
 
 /// Whether a name the glob `pattern` matches could be one only the owner may delete. What stands
 /// from its first glob to its last may be anything, so a doubt counts as a match. A pattern whose
-/// tail is a template's ending, as `*.example`, matches only templates, which hold no secret.
+/// tail is a template's ending, as `*.example`, matches only templates, which hold no env file or
+/// database; an ssh key stays one with such an ending, as `secret` reads it.
 fn may_name_kept(pattern: &str) -> bool {
     let head = &pattern[..pattern.find(['*', '?', '[']).unwrap_or(pattern.len())];
     let tail = &pattern[pattern.rfind(['*', '?', ']']).map_or(pattern.len(), |at| at + 1)..];
     let starts = |name: &str| head.starts_with(name) || name.starts_with(head);
     let ends = |name: &str| tail.ends_with(name) || name.ends_with(tail);
     CREDENTIALS.iter().chain(&KEPT_NAMES).any(|name| starts(name) && ends(name))
-        || (!template(tail) && SSH_KEYS.iter().chain(&DATABASE_DIRS).chain([&ENV_FILE]).any(|name| starts(name)))
+        || SSH_KEYS.iter().any(|name| starts(name))
+        || (!template(tail) && DATABASE_DIRS.iter().chain([&ENV_FILE]).any(|name| starts(name)))
         || KEY_FILES.iter().chain(&DATABASE_FILES).any(|name| ends(name))
 }
 
@@ -1017,9 +1019,11 @@ mod tests {
         for (command, want) in [
             ("rm -f /tmp/x/.env.example", Route::Up(Decider::Captain)),
             ("rm -f /tmp/x/.env.sample /tmp/x/.env.template", Route::Up(Decider::Captain)),
-            ("rm -f /tmp/x/*.example", Route::Up(Decider::Orchestrator)),
+            ("rm -f /tmp/x/*.example", Route::Owner),
+            ("rm -f /tmp/x/app-*.example", Route::Up(Decider::Orchestrator)),
             ("rm -f /tmp/x/.env.*.sample", Route::Up(Decider::Orchestrator)),
-            ("rm -f /tmp/x/id_*.example", Route::Up(Decider::Orchestrator)),
+            ("rm -f /tmp/x/id_*.example", Route::Owner),
+            ("rm -f /tmp/x/id_ed25519*", Route::Owner),
             ("rm -f /tmp/x/.env", Route::Owner),
             ("rm -f /tmp/x/.env.local", Route::Owner),
             ("rm -f /tmp/x/.envrc", Route::Owner),
