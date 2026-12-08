@@ -1266,6 +1266,19 @@ impl Delegates {
         removed
     }
 
+    /// Moves the requests `requests` that wait to be typed, and that no claim took, into the queue
+    /// of `tab`, wherever they wait now.
+    pub fn move_requests(&self, requests: &[String], tab: &str) {
+        let mut moved = false;
+        for report in self.reports.lock().unwrap().iter_mut().filter(|report| !report.claimed && report.tab != tab && report.request.as_ref().is_some_and(|request| requests.contains(request))) {
+            report.tab = tab.to_owned();
+            moved = true;
+        }
+        if moved {
+            self.persist();
+        }
+    }
+
     /// Whether the notice `key` was already taken, queued or typed.
     pub fn took_notice(&self, key: &str) -> bool {
         self.notices.lock().unwrap().iter().any(|taken| taken == key)

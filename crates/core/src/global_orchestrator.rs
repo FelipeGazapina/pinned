@@ -308,6 +308,27 @@ impl Ledger {
         self.sent.iter().filter(|s| s.progress == Progress::Queued && s.waiting_for_memory.is_some()).map(|s| s.project.clone()).collect()
     }
 
+    /// Each queued message that waits on the stopped Capitão of `project` for memory: its request
+    /// id and the tab whose queue holds it.
+    pub fn held_on(&self, project: &Path) -> Vec<(String, TabId)> {
+        let held = |s: &&Sent| s.progress == Progress::Queued && s.waiting_for_memory.is_some() && s.project == project;
+        self.sent.iter().filter(held).map(|s| (s.request_id.clone(), s.handoff.tab().to_owned())).collect()
+    }
+
+    /// The queued messages with these request ids now wait in the queue of `tab`.
+    pub fn moved_to(&mut self, request_ids: &[String], tab: &str) {
+        let mut changed = false;
+        for sent in self.sent.iter_mut().filter(|s| s.progress == Progress::Queued && request_ids.contains(&s.request_id)) {
+            if let Handoff::Queued { tab: on, .. } = &mut sent.handoff {
+                *on = tab.to_owned();
+                changed = true;
+            }
+        }
+        if changed {
+            self.changed();
+        }
+    }
+
     /// The queued messages with these request ids started `tab` as its first prompt: the turn
     /// they start is in flight, and a repeat answers that they started it.
     pub fn started_on(&mut self, request_ids: &[String], tab: &str) {

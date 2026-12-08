@@ -1396,6 +1396,9 @@ pub struct Machine {
     list_rates: Mutex<Arc<dyn Fn() -> usage::RateTable + Send + Sync>>,
     /// Reads this machine's memory: the OS's, or the reading `Launch::memory` gives it.
     memory: Mutex<Arc<dyn Fn() -> crate::load::Memory + Send + Sync>>,
+    /// Whether `restore_tabs` ran, which restores nothing once a tab is open: until then no
+    /// Capitão tab opens for a message that waited for memory.
+    tabs_restored: AtomicBool,
     /// Whether the hub has seen this machine's own tastes since the link last connected, so the
     /// account can take them.
     tastes_shared: Arc<AtomicBool>,
@@ -1637,6 +1640,7 @@ impl Machine {
             meter_rates: Mutex::default(),
             list_rates: Mutex::new(team_box_rates(LIST_DOWNLOAD)),
             memory: Mutex::new(memory),
+            tabs_restored: AtomicBool::new(false),
             tastes_shared: Arc::default(),
             mcp_loaded: Mutex::default(),
             mcp_waited: AtomicBool::new(false),
@@ -1670,10 +1674,6 @@ impl Machine {
         machine.reconcile_rooms();
         machine.start_auto_archive();
         machine.start_live_counts();
-        // A message that waited for memory before the restart still starts its Capitão once memory lets it.
-        if !machine.sent.lock().unwrap().held_for_memory().is_empty() {
-            machine.arm_delegate_pass();
-        }
         machine
     }
 
@@ -4224,8 +4224,8 @@ impl Machine {
     /// typed, as `Call::CaptainQueue` answers it.
     pub fn captain_queue(&self, path: &str) -> Value {
         let project = canonical(path);
-        let waiting = self.find_tab(&role_env(Role::Orchestrator, &project)).map(|tab| self.delegates.waiting_for(&tab)).unwrap_or_default();
-        let sent = self.sent.lock().unwrap();
+        let mut sent = self.sent.lock().unwrap();
+        let waiting = self.captain_queue_tab(&mut sent, &project, false).map(|tab| self.delegates.waiting_for(&tab)).unwrap_or_default();
         let queue: Vec<Value> = waiting
             .iter()
             .enumerate()
@@ -4264,7 +4264,7 @@ impl Machine {
             (cancelled @ Handoff::Cancelled { .. }, _) => cancelled,
             (_, Progress::Queued) => {
                 let cancelled = sent.cancel(request_id).ok_or_else(|| format!("{request_id} could not be saved as cancelled"))?;
-                if !self.unqueue_request(path, request_id) {
+                if !self.unqueue_request(&mut sent, path, request_id) {
                     sent.uncancel(request_id);
                     return Err(delivered());
                 }
@@ -4282,15 +4282,44 @@ impl Machine {
     /// out of the ledger. Each step does nothing once done, so a repeat finishes an unqueue a crash
     /// cut short.
     fn finish_unqueue(&self, sent: &mut global::Ledger, path: &str, request_id: &str) {
-        self.unqueue_request(path, request_id);
+        self.unqueue_request(sent, path, request_id);
         sent.forget_cancelled(request_id);
     }
 
-    /// Takes `request_id` out of the queue of the Capitão of `path`, found by its role as
-    /// `captain_queue` finds it: a restart gives the Capitão a new tab id and moves its queue there.
-    /// Whether the queue held it.
-    fn unqueue_request(&self, path: &str, request_id: &str) -> bool {
-        self.find_tab(&role_env(Role::Orchestrator, &canonical(path))).is_some_and(|tab| self.delegates.unqueue_request(&tab, request_id))
+    /// Takes `request_id` out of the queue of the Capitão of `path`, found as `captain_queue` finds
+    /// it: a restart gives the Capitão a new tab id and moves its queue there. A message that
+    /// waited for memory may still wait on the tab a restart or a close took away, as the ledger
+    /// says. Whether a queue held it.
+    fn unqueue_request(&self, sent: &mut global::Ledger, path: &str, request_id: &str) -> bool {
+        let on = sent.find(request_id).map(|s| s.handoff.tab().to_owned());
+        let captain = self.captain_queue_tab(sent, &canonical(path), false);
+        captain.into_iter().chain(on).any(|tab| self.delegates.unqueue_request(&tab, request_id))
+    }
+
+    /// The tab whose queue holds what waits for the Capitão of `project`: its Capitão tab, into
+    /// which each message that waits for memory moves from a tab a restart or a close took away,
+    /// or, with no Capitão tab, the tab those messages still wait on. `open` opens a Capitão tab
+    /// for them when the project has none.
+    fn captain_queue_tab(&self, sent: &mut global::Ledger, project: &Path, open: bool) -> Option<TabId> {
+        let held = sent.held_on(project);
+        let tab = match self.captain_tab(project) {
+            Some(tab) => tab,
+            None if open && !held.is_empty() => match self.open_orchestrator(&project.display().to_string()) {
+                Ok(tab) => tab,
+                Err(e) => {
+                    eprintln!("pinned: could not open the Capitão of {} for the messages that wait for memory: {e}", project.display());
+                    return held.into_iter().next().map(|(_, tab)| tab);
+                }
+            },
+            None => return held.into_iter().next().map(|(_, tab)| tab),
+        };
+        let moved: Vec<String> = held.into_iter().filter(|(_, on)| *on != tab).map(|(request, _)| request).collect();
+        if !moved.is_empty() {
+            self.delegates.move_requests(&moved, &tab);
+            sent.moved_to(&moved, &tab);
+            self.emit_tabs();
+        }
+        Some(tab)
     }
 
     /// Hands a Capitão's report to this machine's global orchestrator as `CaptainReport::line`,
@@ -4386,12 +4415,12 @@ impl Machine {
     fn start_held_captains(&self) {
         let projects = self.sent.lock().unwrap().held_for_memory();
         for project in projects {
-            let Some(tab) = self.captain_tab(&project) else { continue };
-            if self.tab(&tab, |t| t.live() || t.starting).unwrap_or(true) {
+            let free = self.captain_memory_short(&self.memory_now()).is_none();
+            let open = free && self.tabs_restored.load(Ordering::Relaxed);
+            let Some(tab) = self.captain_queue_tab(&mut self.sent.lock().unwrap(), &project, open) else { continue };
+            // A tab that is gone holds the queue until memory lets a Capitão tab open for it.
+            if !free || self.tab(&tab, |t| t.live() || t.starting).unwrap_or(true) {
                 continue;
-            }
-            if self.captain_memory_short(&self.memory_now()).is_some() {
-                return;
             }
             let Some((text, ids, claim)) = self.delegates.claim_news(&tab) else { continue };
             match self.start_on(&tab, &text, false) {
@@ -6384,6 +6413,7 @@ impl Machine {
         let Some(file) = self.sessions_file.as_ref().filter(|_| self.tabs.lock().unwrap().is_empty()) else {
             self.delegates.end_unresumed();
             self.reopen_rooms();
+            self.tabs_restored.store(true, Ordering::Relaxed);
             return vec![];
         };
         let now = unix_now();
@@ -6434,6 +6464,8 @@ impl Machine {
         self.plans.lock().unwrap().keep_only(&sessions.iter().map(|(session, _)| session.as_str()).collect());
         self.delegates.rebind(&sessions);
         self.resume_workers(&sessions);
+        self.tabs_restored.store(true, Ordering::Relaxed);
+        // A message that waited for memory before the restart is pending too, for `start_held_captains`.
         if self.delegates.has_pending() {
             self.arm_delegate_pass();
         }
@@ -12638,6 +12670,90 @@ pub(crate) mod tests {
         assert!(args.iter().any(|arg| arg == "[Orchestrator] Ship it.\n[Session] Rebase first."), "both messages are its first prompt: {args:?}");
         assert_eq!(from_go("r-1"), Ok(json!({ "outcome": "iniciado", "tab": captain })), "a repeat now answers that it started the Captain");
         assert_eq!(m.captain_queue(&path)["queue"], json!([]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Sets what `m` reads as its memory: critical pressure, or normal.
+    #[cfg(unix)]
+    fn reads_critical(m: &Machine, critical: bool) {
+        use crate::load::{Memory, Pressure};
+        let pressure = if critical { Pressure::Critical } else { Pressure::Normal };
+        let memory = Memory { total_mb: Some(32_768), available_mb: Some(10_240), pressure: Some(pressure), os: "Linux" };
+        *m.memory.lock().unwrap() = Arc::new(move || memory);
+    }
+
+    /// The request ids that wait for the Capitão of `path` on `m`, and whether each waits for memory.
+    #[cfg(unix)]
+    fn held_queue(m: &Machine, path: &str) -> Vec<(Value, bool)> {
+        m.captain_queue(path)["queue"].as_array().unwrap().iter().map(|entry| (entry["request_id"].clone(), entry["waiting_for_memory"].is_string())).collect()
+    }
+
+    /// The one Capitão tab on `m` once it runs, and the arguments its session started with.
+    #[cfg(unix)]
+    fn started_captain(m: &Machine, dir: &Path) -> (String, Vec<String>) {
+        wait_for("a Capitão to start on what waited", || m.tabs().iter().any(|t| t.role == Some(Role::Orchestrator) && t.running));
+        let captains: Vec<String> = m.tabs().into_iter().filter(|t| t.role == Some(Role::Orchestrator)).map(|t| t.id).collect();
+        assert_eq!(captains.len(), 1, "{captains:?}");
+        let args = started(&dir.join("claude"), &captains[0]);
+        (captains[0].clone(), args)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_message_waiting_for_memory_outlives_a_restart_and_starts_a_capitao_once_when_memory_lets_it() {
+        let (m, dir, captain) = limited_captain("held-restart", TastePatch::default());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        reads_critical(&m, true);
+        for (request_id, text) in [("r-1", "Ship it."), ("r-2", "Drop the footer.")] {
+            let waiting = enqueue(&m, &path, text, request_id).unwrap();
+            assert_eq!((&waiting["outcome"], &waiting["tab"]), (&json!("na_fila"), &json!(captain)), "{waiting}");
+        }
+        m.quitting.store(true, Ordering::Relaxed);
+        drop(m);
+
+        let after = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, thread_claude(&dir))]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        reads_critical(&after, true);
+        assert_eq!(after.restore_tabs(), Vec::<TabId>::new(), "a Capitão that never ran has no conversation to restore");
+        assert_eq!(held_queue(&after, &path), [(json!("r-1"), true), (json!("r-2"), true)], "the queue still holds what waits");
+        let unqueue = Call::Unqueue { path: path.clone(), request_id: "r-2".into(), sender: "Orchestrator".into() };
+        assert_eq!(after.call(unqueue), Ok(json!({ "outcome": "cancelado", "tab": captain })));
+        assert_eq!(held_queue(&after, &path), [(json!("r-1"), true)]);
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert!(after.tabs().is_empty(), "no Capitão opens while memory holds it");
+
+        reads_critical(&after, false);
+        let (tab, args) = started_captain(&after, &dir);
+        assert!(args.iter().any(|arg| arg == "[Orchestrator] Ship it."), "{args:?}");
+        assert!(!args.iter().any(|arg| arg.contains("Drop the footer.")), "the message taken back is not typed: {args:?}");
+        assert_eq!(enqueue(&after, &path, "Ship it.", "r-1"), Ok(json!({ "outcome": "iniciado", "tab": tab })), "a repeat answers that it started the Capitão");
+        assert_eq!(held_queue(&after, &path), []);
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert!(!dir.join(format!("claude.{tab}")).exists(), "the Capitão starts on it once");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_message_waiting_for_memory_outlives_its_capitao_tab_closing_and_starts_a_new_one_once_when_memory_lets_it() {
+        let (m, dir, captain) = limited_captain("held-close", TastePatch::default());
+        assert_eq!(m.restore_tabs(), Vec::<TabId>::new());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        reads_critical(&m, true);
+        let waiting = enqueue(&m, &path, "Ship it.", "r-1").unwrap();
+        assert_eq!((&waiting["outcome"], &waiting["tab"]), (&json!("na_fila"), &json!(captain)), "{waiting}");
+        m.close_tab(&captain);
+        assert_eq!(held_queue(&m, &path), [(json!("r-1"), true)], "the queue still holds it with its tab closed");
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert!(m.tabs().is_empty(), "no Capitão opens while memory holds it");
+
+        reads_critical(&m, false);
+        let (tab, args) = started_captain(&m, &dir);
+        assert_ne!(tab, captain);
+        assert!(args.iter().any(|arg| arg == "[Orchestrator] Ship it."), "{args:?}");
+        assert_eq!(enqueue(&m, &path, "Ship it.", "r-1"), Ok(json!({ "outcome": "iniciado", "tab": tab })));
+        assert_eq!(held_queue(&m, &path), []);
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert!(!dir.join(format!("claude.{tab}")).exists(), "the Capitão starts on it once");
         let _ = std::fs::remove_dir_all(dir);
     }
 
