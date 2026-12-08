@@ -4231,12 +4231,14 @@ impl Machine {
         let mut sent = self.sent.lock().unwrap();
         let tab = self.open_orchestrator(path)?;
         let project = canonical(path);
+        // What still waits for memory on a tab a restart or a close took away comes first, ahead of this message.
+        self.captain_queue_tab(&mut sent, &project, false);
         let sender = signed_as(sender, settings.name);
         let line = format!("[{sender}] {}", pinned_lines::guard(text));
-        let waiting_for_memory = match (self.tab(&tab, |t| t.runs())?, waiting_for_memory) {
-            (true, _) => None,
-            (false, Some(why)) => Some(why.to_owned()),
-            (false, None) => self.captain_memory_short(&self.memory_now()),
+        // The reason the caller found may be stale; it is kept only while memory still holds the start.
+        let waiting_for_memory = match self.tab(&tab, |t| t.runs())? {
+            true => None,
+            false => self.captain_memory_short(&self.memory_now()).map(|now| waiting_for_memory.map_or(now, str::to_owned)),
         };
         let handoff = match waiting_for_memory {
             None => self.hand_to(&tab, &line, request_id, busy.unwrap_or(settings.busy), &sent)?,
@@ -12918,6 +12920,45 @@ pub(crate) mod tests {
         assert_eq!(held_queue(&m, &path), []);
         std::thread::sleep(Duration::from_millis(1_500));
         assert!(!dir.join(format!("claude.{tab}")).exists(), "the Capitão starts on it once");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_message_memory_holds_after_its_capitao_tab_closed_on_another_counts_that_one_ahead_of_it() {
+        let (m, dir, captain) = limited_captain("held-position", TastePatch::default());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        reads_critical(&m, true);
+        assert_eq!(enqueue(&m, &path, "Ship it.", "r-1").unwrap()["position"], json!(1));
+        m.close_tab(&captain);
+
+        let waiting = enqueue(&m, &path, "Drop the footer.", "r-2").unwrap();
+        let tab = m.captain_tab(&canonical(&path)).unwrap();
+        assert_eq!((&waiting["outcome"], &waiting["tab"], &waiting["position"]), (&json!("na_fila"), &json!(tab), &json!(2)), "{waiting}");
+        assert_eq!(held_queue(&m, &path), [(json!("r-1"), true), (json!("r-2"), true)]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_stopped_capitao_starts_on_a_message_when_memory_lets_it_by_the_time_a_box_was_refused() {
+        let (m, dir, captain) = limited_captain("held-freed", TastePatch::default());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/acme/app.git"]] {
+            assert!(process::command("git").arg("-C").arg(&path).args(args).status().unwrap().success());
+        }
+        let me = Arc::downgrade(&m);
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::Relay { to: global::RelayTo::CaptainBox { .. }, .. } => {
+                // Memory frees up while the hub answers.
+                reads_critical(&me.upgrade().unwrap(), false);
+                Err("Upstash Box is off for Captains: choose a box permission for Captains in Connectors settings".into())
+            }
+            _ => Err("not this test's".into()),
+        }));
+        reads_critical(&m, true);
+        assert_eq!(enqueue(&m, &path, "Ship it.", "r-1"), Ok(json!({ "outcome": "iniciado", "tab": captain })));
+        assert!(m.view(&captain).unwrap().running);
         let _ = std::fs::remove_dir_all(dir);
     }
 
