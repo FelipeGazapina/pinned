@@ -70,6 +70,7 @@ impl Hub {
             reports: None,
             telemetry: None,
             sync_limits: Default::default(),
+            silent: pinned_server::http::SILENT,
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let running = runtime.block_on(pinned_server::start(config)).unwrap();
