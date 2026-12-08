@@ -93,17 +93,20 @@ struct Listed {
 }
 
 /// What the account's other machines said of an agent account: those that still have it, and
-/// those that did not answer, which may.
+/// those that did not answer, which may. And the account's `boxes` that are starting or running
+/// signed in as it, each of which reads its box Claude token when it boots and when it reconnects.
 #[derive(Debug, Default, PartialEq)]
 struct OtherMachines {
     have: Vec<String>,
     unanswered: Vec<String>,
+    boxes: Vec<String>,
 }
 
 impl OtherMachines {
-    /// What removing `id` answers while another machine has or may have it, so the hub keeps its
-    /// box Claude token: why, the machines that `have` it, those `unanswered`, and both as
-    /// `machines` for a page older than the split. None when no other machine needs it.
+    /// What removing `id` answers while another machine has or may have it, or a live box signs in
+    /// as it, so the hub keeps its box Claude token: why, the machines that `have` it, those
+    /// `unanswered`, both as `machines` for a page older than the split, and the `boxes`. None when
+    /// nothing needs it.
     fn token_kept(&self, id: &str) -> Option<Value> {
         let names = |machines: &[String]| match machines {
             [] => String::new(),
@@ -119,8 +122,12 @@ impl OtherMachines {
             let they = if self.unanswered.len() == 1 { "it" } else { "they" };
             why.push(format!("the hub cannot tell whether {} still {} the account {id}: {they} did not answer", names(&self.unanswered), has(&self.unanswered)));
         }
+        if !self.boxes.is_empty() {
+            let sign = if self.boxes.len() == 1 { "signs" } else { "sign" };
+            why.push(format!("{} still {sign} in as {id}, and a box reads the token when it boots and when it reconnects", names(&self.boxes)));
+        }
         let machines: Vec<&String> = self.have.iter().chain(&self.unanswered).collect();
-        (!why.is_empty()).then(|| serde_json::json!({ "box_claude_token_kept": why.join("; "), "machines": machines, "have": self.have, "unanswered": self.unanswered }))
+        (!why.is_empty()).then(|| serde_json::json!({ "box_claude_token_kept": why.join("; "), "machines": machines, "have": self.have, "unanswered": self.unanswered, "boxes": self.boxes }))
     }
 }
 
@@ -982,7 +989,8 @@ impl Hub {
     /// while one of this account's workflows runs on it, even to an app too old to send that on,
     /// and the machine refuses while something there does, or when it has no `id`. A token another
     /// machine has or may have the account for stays, and the answer says which machines `have` it
-    /// and which went `unanswered`. A token the hub could not delete, or could not tell is
+    /// and which went `unanswered`. So does one a box that is starting or running signs in with,
+    /// which the answer names in `boxes`. A token the hub could not delete, or could not tell is
     /// unneeded, leaves the account removed and answers `{"box_claude_token_kept": why}`; one
     /// already gone answers `null`. `token_only` deletes such a token later, refused like a removal
     /// while a workflow runs on `id`, and never sends the removal, so an account added back on
@@ -1029,9 +1037,14 @@ impl Hub {
     }
 
     /// Deletes the box Claude token kept for the agent account `id`, gone from `machine`, unless
-    /// another of `machines` has or may have it.
+    /// another of `machines` has or may have it, or a box that has not ended signs in as `id`.
     async fn remove_unneeded_token(self: &Arc<Self>, account: &Arc<Account>, machine: &str, id: String, machines: Vec<Listed>) -> Value {
-        let mut others = OtherMachines::default();
+        let rows = match self.db.boxes(account.id).await {
+            Ok(rows) => rows,
+            Err(e) => return serde_json::json!({ "box_claude_token_kept": format!("the hub could not list this account's boxes: {e}") }),
+        };
+        let live = rows.into_iter().flatten().filter(|row| !matches!(row.phase, boxes::Phase::Ending(_)) && row.signs_in_as() == id);
+        let mut others = OtherMachines { boxes: live.map(|row| row.name()).collect(), ..OtherMachines::default() };
         for m in machines.into_iter().filter(|m| m.id != machine) {
             match m.has {
                 Some(true) => others.have.push(m.name),
@@ -2911,29 +2924,42 @@ mod tests {
     }
 
     #[test]
-    fn a_box_claude_token_stays_while_another_machine_has_or_may_have_its_account() {
-        let others = |have: &[&str], unanswered: &[&str]| OtherMachines { have: have.iter().map(|s| s.to_string()).collect(), unanswered: unanswered.iter().map(|s| s.to_string()).collect() };
-        assert_eq!(others(&[], &[]).token_kept("work"), None);
+    fn a_box_claude_token_stays_while_another_machine_has_or_may_have_its_account_or_a_live_box_signs_in_as_it() {
+        let names = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let others = |have: &[&str], unanswered: &[&str], boxes: &[&str]| OtherMachines { have: names(have), unanswered: names(unanswered), boxes: names(boxes) };
+        assert_eq!(others(&[], &[], &[]).token_kept("work"), None);
         assert_eq!(
-            others(&["Mac mini"], &[]).token_kept("work"),
-            Some(serde_json::json!({ "box_claude_token_kept": "Mac mini still has the account work", "machines": ["Mac mini"], "have": ["Mac mini"], "unanswered": [] }))
+            others(&["Mac mini"], &[], &[]).token_kept("work"),
+            Some(serde_json::json!({ "box_claude_token_kept": "Mac mini still has the account work", "machines": ["Mac mini"], "have": ["Mac mini"], "unanswered": [], "boxes": [] }))
         );
         assert_eq!(
-            others(&["Mac mini", "iMac", "Studio"], &["MacBook"]).token_kept("work"),
+            others(&["Mac mini", "iMac", "Studio"], &["MacBook"], &[]).token_kept("work"),
             Some(serde_json::json!({
                 "box_claude_token_kept": "Mac mini, iMac and Studio still have the account work; the hub cannot tell whether MacBook still has the account work: it did not answer",
                 "machines": ["Mac mini", "iMac", "Studio", "MacBook"],
                 "have": ["Mac mini", "iMac", "Studio"],
                 "unanswered": ["MacBook"],
+                "boxes": [],
             }))
         );
         assert_eq!(
-            others(&[], &["MacBook", "iMac"]).token_kept("work"),
+            others(&[], &["MacBook", "iMac"], &[]).token_kept("work"),
             Some(serde_json::json!({
                 "box_claude_token_kept": "the hub cannot tell whether MacBook and iMac still have the account work: they did not answer",
                 "machines": ["MacBook", "iMac"],
                 "have": [],
                 "unanswered": ["MacBook", "iMac"],
+                "boxes": [],
+            }))
+        );
+        assert_eq!(
+            others(&[], &[], &["Box · Fix login", "Box · pinned"]).token_kept("work"),
+            Some(serde_json::json!({
+                "box_claude_token_kept": "Box · Fix login and Box · pinned still sign in as work, and a box reads the token when it boots and when it reconnects",
+                "machines": [],
+                "have": [],
+                "unanswered": [],
+                "boxes": ["Box · Fix login", "Box · pinned"],
             }))
         );
     }
