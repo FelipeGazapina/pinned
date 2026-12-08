@@ -8,7 +8,7 @@ use super::trust::{PLACES, UNASKED};
 use crate::preauth::never::{command_lines, walk};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
@@ -397,15 +397,40 @@ fn file_matches(pattern: &str, file: &str, cwd: &Path, refuses: bool) -> bool {
         _ if !pattern.trim_end_matches('/').contains('/') => cwd.join("**").join(pattern),
         _ => cwd.join(pattern.trim_start_matches("./").trim_start_matches('/')),
     };
-    let names = |path: &Path| -> Vec<String> {
-        let name = |part: Component| part.as_os_str().to_string_lossy().into_owned();
-        let same = |name: String| if refuses && cfg!(any(target_os = "macos", windows)) { name.to_lowercase() } else { name };
-        path.components().map(name).map(same).collect()
-    };
+    let names = |path: &Path| rule_names(&path.to_string_lossy(), cfg!(windows), refuses && cfg!(any(target_os = "macos", windows)));
     let literal: PathBuf = full.components().take_while(|part| !part.as_os_str().to_string_lossy().contains('*')).collect();
     let followed = real(&literal).join(full.strip_prefix(&literal).unwrap_or(Path::new("")));
     let file = cwd.join(file);
-    path_matches(&names(&followed), &names(&real(&file))) || (refuses && path_matches(&names(&full), &names(&file)))
+    let target = real(&file);
+    // On Windows `real` puts a `//` rule on the drive pinned runs from, so a rule that refuses also
+    // holds for where the file leads on any other drive.
+    path_matches(&names(&followed), &names(&target)) || (refuses && [&file, &target].iter().any(|path| path_matches(&names(&full), &names(path))))
+}
+
+/// A path's names as a rule reads them. Windows' `C:\a`, `\\?\C:\a` and `c:/a` are all `/c/a`, as
+/// Claude Code writes a Windows path in a rule, and a Windows name drops the dots and spaces it ends
+/// in. Where the file system finds a file under any case of its name, `any_case` reads one case.
+fn rule_names(path: &str, windows: bool, any_case: bool) -> Vec<String> {
+    let same = |name: &str| if any_case { name.to_lowercase() } else { name.to_owned() };
+    if !windows {
+        return Path::new(path).components().map(|part| same(&part.as_os_str().to_string_lossy())).collect();
+    }
+    let path = match path.strip_prefix(r"\\?\").or(path.strip_prefix(r"\\.\")) {
+        Some(rest) => rest.strip_prefix(r"UNC\").map_or(rest.to_owned(), |share| format!(r"\\{share}")),
+        None => path.to_owned(),
+    };
+    let mut parts = path.split(['\\', '/']).peekable();
+    let mut names = Vec::new();
+    match parts.peek() {
+        Some(&"") => names.push("/".to_owned()),
+        Some(drive) if drive.len() == 2 && drive.ends_with(':') && drive.as_bytes()[0].is_ascii_alphabetic() => {
+            names.extend(["/".to_owned(), drive[..1].to_ascii_lowercase()]);
+            parts.next();
+        }
+        _ => {}
+    }
+    names.extend(parts.filter(|part| !matches!(*part, "" | ".")).map(|part| if part == ".." { part.to_owned() } else { same(part.trim_end_matches(['.', ' '])) }));
+    names
 }
 
 fn path_matches(pattern: &[String], path: &[String]) -> bool {
@@ -613,6 +638,21 @@ mod tests {
         assert_eq!(["src/a/b.rs", "src/new/b.rs", "src/out/key", "src/dangling", ".husky/pre-commit"].map(write), [Verdict::Allow, Verdict::Allow, Verdict::Ask, Verdict::Ask, Verdict::Ask]);
         assert_eq!(["app/.env", ".env", "a/.env.local"].map(|file| of("Edit(.env)", file, true)), [true, true, false]);
         assert!(of("Edit(**/.env)", ".env", true) && of("Edit(secrets)", "secrets/a/b", true) && of(&format!("Edit(/{}/key)", dir.path().display()), "src/out/key", true));
+    }
+
+    /// A rule reads a Windows path as Claude Code writes one, `C:\w` as `/c/w`, so the `//**/` rules
+    /// pinned writes hold for a file on any drive and under every name Windows finds it by.
+    #[test]
+    fn a_rule_reads_a_windows_path_by_its_drive_and_names() {
+        let on_windows = |pattern: &str, file: &str, refuses: bool| path_matches(&rule_names(pattern, true, refuses), &rule_names(file, true, refuses));
+        let protected = |file: &str| ["/**/.mcp.json", "/**/.claude/settings.local.json", "/**/.claude/settings.json"].iter().any(|pattern| on_windows(pattern, file, true));
+        for file in [r"C:\w\app\.mcp.json", r"C:\w\app\sub\.claude\settings.local.json", r"\\?\D:\w\.Claude\Settings.json", r"c:/w/app\.MCP.json. ", r"\\server\share\.mcp.json", r"\\?\UNC\server\share\.claude\settings.json"] {
+            assert!(protected(file), "{file}");
+        }
+        for file in [r"C:\w\app\src\a.rs", r"C:\w\app\old.mcp.json", r"C:\w\claude\settings.json"] {
+            assert!(!protected(file), "{file}");
+        }
+        assert_eq!([r"C:\w\a.rs", r"\\?\c:\w\sub\a.rs", r"D:\w\a.rs", r"C:\other\a.rs"].map(|file| on_windows("/c/w/**", file, false)), [true, true, false, false]);
     }
 
     #[test]

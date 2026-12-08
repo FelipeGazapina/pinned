@@ -1326,7 +1326,10 @@ mod tests {
         }
         fs::create_dir_all(workspace.join(".claude")).unwrap();
         let climbed = ".claude/missing/../settings.json";
-        assert_eq!(fetch(&tab, climbed), Err(format!("`{climbed}` climbs out of a folder that does not exist yet with `..`, which Bunny tools never write through")), "a `..` after a missing folder reaches it");
+        // Windows applies a `..` to the text of a path before it looks at a folder, so there the
+        // write lands in `.claude/settings.json` without making `missing`, and is refused as that file.
+        let refused = if cfg!(windows) { "says which MCP servers or settings a session loads, which Bunny tools never write" } else { "climbs out of a folder that does not exist yet with `..`, which Bunny tools never write through" };
+        assert_eq!(fetch(&tab, climbed), Err(format!("`{climbed}` {refused}")), "a `..` after a missing folder reaches it");
         assert!(!workspace.join(".claude/settings.json").exists() && !workspace.join(".claude/missing").exists());
         fetch(&tab, &outside_drop).expect("a run in full access reaches any path");
         let full_tab = m.open_tab(Some(workspace.display().to_string()), true).unwrap();
