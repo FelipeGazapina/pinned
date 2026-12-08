@@ -1286,6 +1286,7 @@ fn machine_frame(hub: &Arc<Hub>, account: &Arc<Account>, machine: &str, socket: 
                     HubCall::Act { act } => crate::surface::act(&hub, &account, &machine, boxed, act).await,
                     HubCall::Confirmations => hub.hub_call(&account, HubCall::Confirmations).await,
                     HubCall::DecideConfirmation { .. } => Err("only the account's owner decides, in the app".to_owned()),
+                    HubCall::AnswerAsk { .. } => Err("only the account's owner answers a card, in the app".to_owned()),
                     call => return forward(hub, account, machine, socket, boxed, id, call).await,
                 };
                 if let Err(e) = &surfaced {

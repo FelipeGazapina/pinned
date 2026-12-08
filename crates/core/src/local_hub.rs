@@ -455,6 +455,10 @@ impl LocalHub<'_> {
             | HubCall::Act { .. }
             | HubCall::Confirmations
             | HubCall::DecideConfirmation { .. }
+            | HubCall::Ask { .. }
+            | HubCall::Asks { .. }
+            | HubCall::AnswerAsk { .. }
+            | HubCall::CloseAsks { .. }
             | HubCall::Unlock { .. }
             | HubCall::AgentAudit { .. }
             | HubCall::ListIdeas { .. }

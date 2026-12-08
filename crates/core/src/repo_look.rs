@@ -103,29 +103,13 @@ pub fn blocked(rel: &str) -> bool {
     name.contains(".tfstate")
 }
 
-/// Whether a line holds what looks like a token or a key.
-fn secret_line(line: &str) -> bool {
-    const MARKS: [&str; 5] = ["ghp_", "github_pat_", "sk-", "AKIA", "PRIVATE KEY-----"];
-    if MARKS.iter().any(|m| line.contains(m)) {
-        return true;
-    }
-    if ["xoxa-", "xoxb-", "xoxp-"].iter().any(|m| line.contains(m)) {
-        return true;
-    }
-    // A URL with a password: scheme://user:pass@host.
-    line.split("://").skip(1).any(|rest| {
-        let auth = rest.split(['/', ' ', '"', '\'']).next().unwrap_or("");
-        auth.contains('@') && auth.split('@').next().is_some_and(|cred| cred.contains(':'))
-    })
-}
-
 /// `text` with every line that holds a secret replaced by `[redacted]`, and how many were.
 pub fn redact(text: &str) -> (String, usize) {
     let mut count = 0;
     let lines: Vec<&str> = text
         .split_inclusive('\n')
         .map(|line| {
-            if secret_line(line) {
+            if crate::secrets::secret_line(line) {
                 count += 1;
                 if line.ends_with('\n') { "[redacted]\n" } else { "[redacted]" }
             } else {
@@ -508,7 +492,7 @@ mod tests {
         let w = |rel: &str, text: &str| std::fs::write(top.join(rel), text).unwrap();
         w("Cargo.toml", "[package]\nname = \"demo-app\"\n");
         w("AGENTS.md", "Run the wire check before pushing.\n");
-        w("src/main.rs", "fn main() {\n    let token = \"ghp_abcdefabcdef\";\n    println!(\"needle\");\n}\n");
+        w("src/main.rs", "fn main() {\n    let token = \"ghp_abcdefabcdefabcdefabcdefabcdefabcd\";\n    println!(\"needle\");\n}\n");
         w(".env", "API=1\n");
         w(".env.local", "API=2\n");
         w("config/.env.production", "API=3\n");

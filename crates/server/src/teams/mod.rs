@@ -387,6 +387,11 @@ pub fn hub_rule(call: &HubCall) -> Rule {
         | HubCall::Confirmations { .. }
         | HubCall::DecideConfirmation { .. }
         | HubCall::AgentAudit { .. }
+        // Needs you cards, which only a global orchestrator or a Captain puts up: a team has neither yet.
+        | HubCall::Ask { .. }
+        | HubCall::Asks { .. }
+        | HubCall::AnswerAsk { .. }
+        | HubCall::CloseAsks { .. }
         // The global orchestrator, the Capitães, tastes, delegation and its records.
         | HubCall::Relay { .. }
         | HubCall::Overview { .. }
