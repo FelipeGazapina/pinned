@@ -364,6 +364,8 @@ struct Segment {
     after: Sep,
     /// Here-document and here-string bodies.
     heredoc: Vec<String>,
+    /// A `(` follows its words: `name()` defines a function.
+    defines: bool,
 }
 
 struct Pending {
@@ -629,6 +631,7 @@ impl<'h> Lexer<'h> {
                 }
                 '(' if self.at(1) == Some('(') && !(self.shell == Shell::Zsh && self.i > 0 && self.c[self.i - 1] == '=') && self.arithmetic(&mut WordBuilder::default(), d, 2, '(', "))") => {}
                 '(' => {
+                    cur.defines = cur.words.last().is_some_and(|w| !(self.i > 0 && self.c[self.i - 1] == '=' && is_assign(&w.text)));
                     self.i += 1;
                     self.end(&mut cur, d, Sep::List);
                     d += 1;
@@ -769,7 +772,8 @@ impl<'h> Lexer<'h> {
             }
             Some('&') => {
                 self.i += 2;
-                self.word_after_blanks(d);
+                let target = self.word_after_blanks(d);
+                cur.redirs.push(Redir { write: false, target });
             }
             _ => {
                 self.i += 1;
@@ -1337,38 +1341,99 @@ struct Tgt {
     top_glob: bool,
 }
 
+/// Whether a `cd` ran in the and-or list so far, and whether the line goes on when it failed.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum CdState {
+    #[default]
+    None,
+    /// The line goes on where the shell was when it failed: `cd x; rm -rf build`.
+    Unchecked,
+    /// An `|| exit` follows it: the line goes on only when the list before succeeded, every `cd`
+    /// in it included.
+    Checked,
+}
+
 #[derive(Default)]
 struct Frame {
     /// `None` once no one can say where the shell is.
     cwd: Option<PathBuf>,
     /// A `curl` or `wget` ran earlier in this pipeline.
     fetched: bool,
-    /// A `cd` ran in this and-or list.
-    list_cd: bool,
-    /// An `||` joined this and-or list.
-    list_or: bool,
-    /// A `cd` ran in this and-or list and the list may end with it failed: `cd x; rm -rf build`
-    /// runs the `rm` where the shell was when `cd x` fails.
-    shaky: bool,
-    /// A `cd` ran after the first command of this and-or list.
-    late_cd: bool,
+    cd: CdState,
+    /// A `cd` from here on may run never, more than once, later, or as other code: the line opened a
+    /// body, defined a function or an alias, or ran `eval` or `source`.
+    lost: bool,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Stop {
-    Exit,
-    Return,
+impl Frame {
+    /// Takes the separator before this frame's next command. `exits`: that command is a plain
+    /// `exit`, which ends the shell when the list before it failed.
+    fn step(&mut self, after: Sep, exits: bool) {
+        match after {
+            // A failed `cd` leaves the shell where it was, and a list in the background moves no one.
+            Sep::List | Sep::Background => {
+                if self.cd == CdState::Unchecked || (after == Sep::Background && self.cd != CdState::None) {
+                    self.cwd = None;
+                }
+                self.cd = CdState::None;
+            }
+            Sep::Or if exits => {
+                if self.cd == CdState::Unchecked {
+                    self.cd = CdState::Checked;
+                }
+            }
+            // It runs only when a command before it failed, maybe a `cd`.
+            Sep::Or if self.cd != CdState::None => self.cwd = None,
+            Sep::Or | Sep::And | Sep::Pipe => {}
+        }
+    }
 }
 
-/// Whether the words are `exit` or `return`, with a status or none.
-fn stops(words: &[Word]) -> Option<Stop> {
+/// Programs that move the shell, or run code in it that may.
+const MOVES: &[&str] = &["cd", "pushd", "popd", "eval", "source", "."];
+
+/// Programs after which a `cd` or an `exit` may not be the builtin, or a `cd` may go where its words
+/// don't say, and zsh's loops.
+const LOSES: &[&str] = &["eval", "source", ".", "alias", "enable", "disable", "shopt", "setopt", "unsetopt", "emulate", "foreach", "repeat"];
+
+/// Keywords that open a body that may run never, more than once, later, or in another shell.
+const BODIES: &[&str] = &["if", "then", "else", "elif", "while", "until", "do", "for", "case", "select", "function", "coproc"];
+
+/// Keywords and programs of a body that may run more than once or later.
+const REPLAYS: &[&str] = &["while", "until", "do", "for", "select", "function", "foreach", "repeat"];
+
+/// Whether the segment is a plain `exit` or `exit N`, which ends the shell it runs in.
+fn exits(seg: &Segment) -> bool {
     let status = |w: &Word| !w.text.is_empty() && w.text.bytes().all(|b| b.is_ascii_digit());
-    let stop = match words.first()?.text.as_str() {
-        "exit" => Stop::Exit,
-        "return" => Stop::Return,
-        _ => return None,
-    };
-    (words.len() == 1 || (words.len() == 2 && status(&words[1]))).then_some(stop)
+    let plain = seg.redirs.is_empty() && seg.heredoc.is_empty();
+    plain
+        && match seg.words.as_slice() {
+            [exit] => exit.text == "exit",
+            [exit, status_word] => exit.text == "exit" && status(status_word),
+            _ => false,
+        }
+}
+
+/// The keywords before a segment's first command.
+fn leading_keywords(seg: &Segment) -> impl Iterator<Item = &str> {
+    seg.words.iter().map(|w| w.text.as_str()).take_while(|t| is_assign(t) || KEYWORDS.contains(t))
+}
+
+/// Whether after the segment the scan can no longer follow a `cd` in its frame.
+fn loses_track(seg: &Segment, cmds: &[Cmd]) -> bool {
+    seg.defines
+        || leading_keywords(seg).any(|k| BODIES.contains(&k))
+        || cmds.iter().any(|c| LOSES.contains(&c.prog.as_str()))
+        || seg.words.iter().any(|w| w.text.to_ascii_lowercase().contains("cdpath"))
+}
+
+/// Where the first body that may run more than once or later opens, when a command that moves the
+/// shell comes at or after it: from there on a command may run after the move.
+fn replay_start(segs: &[Segment]) -> Option<usize> {
+    let cmds: Vec<Vec<Cmd>> = segs.iter().map(|s| commands(&s.words)).collect();
+    let replays = |k: usize| segs[k].defines || leading_keywords(&segs[k]).any(|w| REPLAYS.contains(&w)) || cmds[k].iter().any(|c| REPLAYS.contains(&c.prog.as_str()));
+    let start = (0..segs.len()).find(|&k| replays(k))?;
+    cmds[start..].iter().flatten().any(|c| MOVES.contains(&c.prog.as_str())).then_some(start)
 }
 
 struct Scan<'c, 'a> {
@@ -1538,18 +1603,28 @@ impl<'c, 'a> Scan<'c, 'a> {
         }
         self.production(line);
         let claude_home = self.ctx.claude_home.map(|c| c.to_string_lossy().into_owned());
-        let Some(readings) = Some(line).filter(|_| nest <= 8).and_then(|line| readings(line, &self.home(), claude_home.as_deref())) else {
+        let Some(readings) = (nest <= 8).then_some(line).and_then(|line| readings(line, &self.home(), claude_home.as_deref())) else {
             // It may do anything, so it is held as the first item, which holds everywhere.
             return self.hit(NeverItem::DeleteOutside, "a line nested too deep to read");
         };
         for segs in readings {
+            let replay = replay_start(&segs);
             let mut frames = vec![Frame { cwd: cwd.clone(), ..Frame::default() }];
             for (k, seg) in segs.iter().enumerate() {
-                while frames.len() <= seg.depth {
-                    let last = frames.last().map(|f| Frame { cwd: f.cwd.clone(), ..Frame::default() });
-                    frames.extend(last);
+                if replay == Some(k) {
+                    for frame in &mut frames {
+                        (frame.cwd, frame.lost) = (None, true);
+                    }
                 }
                 frames.truncate(seg.depth + 1);
+                while frames.len() <= seg.depth {
+                    let Some(parent) = frames.last_mut() else { break };
+                    // A subshell or a substitution starts where its parent is once the separator
+                    // before it ran: `cd x; (rm -rf build)` runs the `rm` where `cd x` left it.
+                    parent.step(seg.after, false);
+                    let child = Frame { cwd: parent.cwd.clone(), lost: parent.lost, ..Frame::default() };
+                    frames.push(child);
+                }
                 let piped_on = segs.get(k + 1).is_some_and(|next| next.after == Sep::Pipe);
                 self.segment(seg, piped_on, &mut frames, nest);
             }
@@ -1567,26 +1642,7 @@ impl<'c, 'a> Scan<'c, 'a> {
     fn segment(&mut self, seg: &Segment, piped_on: bool, frames: &mut [Frame], nest: u8) {
         let d = seg.depth;
         let frame = &mut frames[d];
-        // `cd x || exit`: the line goes on only when the list before the `exit` succeeded, every
-        // `cd` in it included. `cd x || return` holds only when the `cd` opened the list: after
-        // `git status && cd x || return` a failed `git status` skips both.
-        let stop = if seg.after == Sep::Or && !piped_on { stops(&seg.words) } else { None };
-        // A `cd` the list before ran may not hold: that list ran in the background, the `cd` may
-        // have failed or been skipped, or this command runs only when one failed.
-        let unsure = match seg.after {
-            Sep::List => frame.shaky,
-            Sep::Background => frame.list_cd,
-            Sep::Or => frame.list_cd && stop.is_none(),
-            Sep::And | Sep::Pipe => false,
-        };
-        if unsure {
-            frame.cwd = None;
-        }
-        if matches!(seg.after, Sep::List | Sep::Background) {
-            (frame.list_cd, frame.list_or, frame.shaky, frame.late_cd) = (false, false, false, false);
-        }
-        frame.list_or |= seg.after == Sep::Or && stop.is_none();
-        frame.shaky &= !(stop == Some(Stop::Exit) || (stop == Some(Stop::Return) && !frame.late_cd));
+        frame.step(seg.after, seg.after == Sep::Or && !piped_on && exits(seg));
         let cwd = frame.cwd.clone();
         let prior_fetch = seg.after == Sep::Pipe && frame.fetched;
         if seg.after != Sep::Pipe {
@@ -1607,32 +1663,42 @@ impl<'c, 'a> Scan<'c, 'a> {
         for c in &cmds {
             self.cmd(&cwd, c, nest, prior_fetch);
         }
-        if let Some(c) = cmds.first() {
-            if c.prog == "curl" || c.prog == "wget" {
-                frames[d].fetched = true;
-            }
-            if matches!(c.prog.as_str(), "cd" | "pushd" | "popd") {
-                let to = match c.positionals().first() {
-                    _ if c.prog == "popd" => None,
-                    None => Some(walk(Path::new(&self.home()))),
-                    Some(w) if w.text == "-" => None,
-                    Some(w) => self.named(&cwd, w),
-                };
-                let frame = &mut frames[d];
-                // In a pipeline each shell runs its part in a subshell but zsh its last, and
-                // after an `||` the `cd` may be skipped while later commands run.
-                let sure = !(seg.after == Sep::Pipe || piped_on || frame.list_or);
-                frame.cwd = to.filter(|_| sure);
-                frame.shaky = true;
-                frame.late_cd |= !matches!(seg.after, Sep::List | Sep::Background);
-                frame.list_cd = true;
-            }
+        if cmds.first().is_some_and(|c| c.prog == "curl" || c.prog == "wget") {
+            frames[d].fetched = true;
+        }
+        let frame = &mut frames[d];
+        frame.lost |= loses_track(seg, &cmds);
+        if cmds.iter().any(|c| MOVES.contains(&c.prog.as_str())) {
+            frame.cwd = self.cd_to(&cwd, seg, piped_on).filter(|_| !frame.lost);
+            frame.cd = CdState::Unchecked;
         }
         if cmds.iter().any(|c| SHELLS.contains(&c.prog.as_str())) {
             for body in &seg.heredoc {
                 self.line(body, cwd.clone(), nest + 1);
             }
         }
+    }
+
+    /// Where a `cd` the scan follows takes the shell: a plain `cd dir` or `pushd dir` of the shell
+    /// itself, in no pipeline and not after an `||`, to a folder its word names with no `..`, which
+    /// the shell reads through the links the scan does not. Any other form of a command that moves
+    /// the shell leaves it where no one can say.
+    fn cd_to(&self, cwd: &Option<PathBuf>, seg: &Segment, piped_on: bool) -> Option<PathBuf> {
+        if piped_on || matches!(seg.after, Sep::Or | Sep::Pipe) {
+            return None;
+        }
+        let [cd, args @ ..] = seg.words.as_slice() else { return None };
+        if !matches!(cd.text.as_str(), "cd" | "pushd") || cd.var_at.is_some() {
+            return None;
+        }
+        let args: Vec<&Word> = args.iter().skip_while(|w| matches!(w.text.as_str(), "-P" | "-L")).collect();
+        let dir = match args.as_slice() {
+            [dir] => dir,
+            [dashes, dir] if dashes.text == "--" => dir,
+            _ => return None,
+        };
+        let plain = !dir.text.starts_with(['-', '+']) && !Path::new(&dir.text).components().any(|c| c == std::path::Component::ParentDir);
+        self.named(cwd, dir).filter(|_| plain)
     }
 
     /// A word that names a credential, anywhere on the line: `cat ~/.ssh/id_ed25519`, `< ~/.netrc`,
@@ -1651,11 +1717,14 @@ impl<'c, 'a> Scan<'c, 'a> {
                 return;
             }
             if w.var_at.is_none() && w.glob_at.is_none() && !t.starts_with('-') {
-                if let Some(p) = self.resolve(cwd, t) {
-                    if let Some(what) = secret(&path_comps(&p)).or_else(|| self.claude_home_secret(&p)) {
-                        self.hit(NeverItem::Secrets, format!("reads {what}: {}", short(t)));
-                        return;
-                    }
+                let found = match self.resolve(cwd, t) {
+                    Some(p) => secret(&path_comps(&p)).or_else(|| self.claude_home_secret(&p)),
+                    // Where the shell is is unknown, so the template may be a link to what it stands for.
+                    None => TEMPLATES.iter().find_map(|e| t.strip_suffix(e)).and_then(|stands_for| secret(&comps(stands_for))),
+                };
+                if let Some(what) = found {
+                    self.hit(NeverItem::Secrets, format!("reads {what}: {}", short(t)));
+                    return;
                 }
             }
         }
@@ -2575,6 +2644,18 @@ mod tests {
         for (path, want) in [(".env.sample", None), (".env.template", None), ("id_rsa.example", None), (".env.production", Some(Secrets)), (".envrc", Some(Secrets))] {
             assert_eq!(item(&f, FOO, &Ask::Read { path: Path::new(path) }), want, "{path}");
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_template_read_where_the_folder_is_unknown_may_be_a_link_to_the_secret() {
+        let f = fx();
+        std::fs::write(f.work.join(".env"), "TOKEN=x").unwrap();
+        std::os::unix::fs::symlink(f.work.join(".env"), f.work.join(".env.example")).unwrap();
+        assert_eq!(bash(&f, FOO, "cd .; cat .env.example"), Some(Secrets));
+        assert_eq!(bash(&f, FOO, "cd .; cat deploy/id_ed25519.sample"), Some(Secrets));
+        assert_eq!(bash(&f, FOO, "cd .; cat config/settings.example"), None);
+        assert_eq!(bash(&f, FOO, "cat .env.example"), Some(Secrets));
     }
 
     #[test]

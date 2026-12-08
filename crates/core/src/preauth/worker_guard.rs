@@ -675,8 +675,6 @@ mod tests {
         for (command, want) in [
             ("cd /tmp/x || exit; rm -rf build", Route::Up(Decider::Orchestrator)),
             ("cd /tmp/x || exit 1; rm -rf build", Route::Up(Decider::Orchestrator)),
-            ("cd /tmp/x || return; rm -rf build", Route::Up(Decider::Orchestrator)),
-            ("cd /tmp/x || return 2; rm -rf build", Route::Up(Decider::Orchestrator)),
             ("cd /tmp/x || exit 1 && rm -rf build", Route::Up(Decider::Orchestrator)),
             ("cd /tmp/x && rm -rf build", Route::Up(Decider::Orchestrator)),
             ("git status && cd /tmp/x || exit 1\nrm -rf build", Route::Up(Decider::Orchestrator)),
@@ -685,7 +683,6 @@ mod tests {
             ("cd {elsewhere} && cd {work} || exit; rm -rf build", Route::Free),
             ("cd {work} && rm -rf build", Route::Free),
             ("cd {work} || exit; rm -rf build", Route::Free),
-            ("cd {work} || return 1\nrm -rf build", Route::Free),
         ] {
             assert_eq!(route(&f, &real_tmp, &sub(&f, command)), want, "{command}");
         }
@@ -709,8 +706,163 @@ mod tests {
             "cd /tmp/x* || exit 1; rm -rf build",
             // Bash's `return` outside a function fails and the line goes on.
             "git status && cd /tmp/x || return 1; rm -rf build",
+            "cd /tmp/x || return; rm -rf build",
+            "cd /tmp/x || return 2; rm -rf build",
+            "cd {work} || return 1\nrm -rf build",
         ] {
             assert_eq!(route(&f, &real_tmp, &sub(&f, command)), Route::Owner, "{command}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_wrapped_cd_leaves_the_folder_unknown() {
+        let f = fx(false);
+        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
+        // `command cd` in zsh and `env cd` anywhere run `/usr/bin/cd`, which moves no one.
+        for command in ["builtin cd ~/Documents || exit; rm -rf old", "command cd ~/Documents && rm -rf old", "env cd ~/Documents && rm -rf old", "nohup cd ~/Documents && rm -rf old"] {
+            assert_eq!(route(&f, &real_tmp, command), Route::Owner, "{command}");
+        }
+        assert_ne!(route(&f, &real_tmp, "builtin cd /tmp/x || exit; rm -rf build"), Route::Free);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_subshell_starts_where_its_parent_is_after_the_separator_before_it() {
+        let f = fx(false);
+        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
+        for (command, want) in [
+            ("cd {work}; (rm -rf build)", Route::Owner),
+            ("cd {work}; echo $(rm -rf build)", Route::Owner),
+            ("cd {work}; echo `rm -rf build`", Route::Owner),
+            ("cd ~/Documents || exit 1; cd {work} & (rm -rf old)", Route::Owner),
+            ("cd ~/Documents || exit 1; cd {work}/missing || (true) && rm -rf old", Route::Owner),
+            ("cd ~/Documents || exit 1; cd {work}/missing || (exit 1); rm -rf old", Route::Owner),
+            ("cd {work} && (rm -rf build)", Route::Free),
+            ("cd {work} || exit 1; (rm -rf build)", Route::Free),
+            ("cd {work} || exit 1; echo $(rm -rf build)", Route::Free),
+        ] {
+            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), want, "{command}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn return_does_not_stop_a_top_level_shell() {
+        let f = fx(false);
+        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
+        for command in ["cd ~/Documents || exit 1; cd {work}/missing || return 1; rm -rf old", "cd /tmp/missing || return 1; rm -rf build"] {
+            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), Route::Owner, "{command}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_cd_after_a_bang_or_in_a_coproc_moves_the_shell_where_no_one_can_say() {
+        let f = fx(false);
+        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
+        // `!` turns a failed `cd` into a success, and `coproc` runs it in a subshell.
+        for command in [
+            "cd ~/Documents || exit 1; ! cd {work}/missing && rm -rf old",
+            "! cd {work}/missing || exit 1; rm -rf old",
+            "cd ~/Documents || exit 1; coproc cd {work} && rm -rf old",
+        ] {
+            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), Route::Owner, "{command}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_exit_with_a_redirection_may_not_stop_the_line() {
+        let f = fx(false);
+        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
+        // A redirection that fails skips the `exit`.
+        for command in [
+            "cd ~/Documents || exit 1; cd {work}/missing || exit 1 </nonexistent; rm -rf old",
+            "cd ~/Documents || exit 1; cd {work}/missing || exit 1 <&9; rm -rf old",
+            "cd ~/Documents || exit 1; cd {work}/missing || exit 1 >/nonexistent/x; rm -rf old",
+        ] {
+            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), Route::Owner, "{command}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_a_plain_cd_the_shell_runs_once_moves_the_folder() {
+        let f = fx(false);
+        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
+        // A link from outside into the worktree: the shell reads `w/..` as Documents, a path walk as the worktree.
+        std::fs::create_dir_all(f.home.join("Documents")).unwrap();
+        std::fs::create_dir_all(f.work.join("crates")).unwrap();
+        std::os::unix::fs::symlink(f.work.join("crates"), f.home.join("Documents/w")).unwrap();
+        for (command, want) in [
+            ("cd -P {work} || exit 1; rm -rf build", Route::Free),
+            ("cd -- {work} || exit 1; rm -rf build", Route::Free),
+            ("cd {elsewhere} || exit 1 && cd {work} && rm -rf build", Route::Free),
+            ("cd {work} || exit 1; for i in 1 2; do rm -rf build; done", Route::Free),
+            ("cd {work} || exit 1; f() { rm -rf build; }; f", Route::Free),
+            ("cd {work} || exit 1; if true; then rm -rf build; fi", Route::Free),
+        ] {
+            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), want, "{command}");
+        }
+        for command in [
+            // A body may run never, more than once, or later.
+            "cd ~/Documents || exit 1; if false; then\ncd {work} || exit 1\nfi\nrm -rf old",
+            "cd ~/Documents || exit 1; while false; do\ncd {work} || exit 1\ndone\nrm -rf old",
+            "cd {work} || exit 1; for i in 1 2; do rm -rf old; cd ~/Documents || exit 1; done",
+            "cd {work} || exit 1; f() {\nrm -rf old\n}\ncd ~/Documents || exit 1\nf",
+            "cd ~/Documents || exit 1; f() {\ncd {work} || exit 1\n}\nrm -rf old",
+            "cd ~/Documents || exit 1; coproc {\ncd {work} || exit 1\n}\nrm -rf old",
+            // A function, an alias or a builtin turned off may stand for `cd` or `exit`.
+            "cd ~/Documents || exit 1; cd() ( : ); cd {work} || exit 1; rm -rf old",
+            "cd ~/Documents || exit 1; exit() ( : ); cd {work}/missing || exit 1; rm -rf old",
+            "cd ~/Documents || exit 1; alias exit=:\ncd {work}/missing || exit 1; rm -rf old",
+            "cd ~/Documents || exit 1; enable -n cd; cd {work} || exit 1; rm -rf old",
+            // Code the shell runs itself may move it.
+            "cd {work} || exit 1; eval cd ~/Documents; rm -rf old",
+            "cd {work} || exit 1; source ./x.sh; rm -rf old",
+            // `CDPATH` sends a relative `cd` elsewhere, and the shell reads `..` after a link.
+            "export CDPATH=~; cd Documents || exit 1; rm -rf old",
+            "cd {home}/Documents/w/.. || exit 1; rm -rf old",
+            "cd {home}/Documents/w || exit 1; cd .. || exit 1; rm -rf old",
+            // Only one folder, and none from the folder stack.
+            "cd {work} {elsewhere} || exit 1; rm -rf build",
+            "cd +1 || exit 1; rm -rf build",
+            "pushd || exit 1; rm -rf build",
+            "cd {work} || exit 1; popd || exit 1; rm -rf build",
+            "cd {work} || exit 1; cd || exit 1; rm -rf build",
+            "{ cd {work} || exit 1; }; rm -rf build",
+            "X=1 cd {work} || exit 1; rm -rf build",
+        ] {
+            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), Route::Owner, "{command}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_template_read_where_the_folder_is_unknown_may_be_a_link_to_the_secret() {
+        let f = fx(false);
+        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
+        std::fs::write(f.work.join(".env"), "TOKEN=x").unwrap();
+        std::os::unix::fs::symlink(f.work.join(".env"), f.work.join(".env.example")).unwrap();
+        assert_eq!(route(&f, &real_tmp, "rm -rf /tmp/y; cd .; cat .env.example"), Route::Owner);
+        assert_eq!(route(&f, &real_tmp, "rm -rf /tmp/y; cat .env.example"), Route::Owner);
+        assert_eq!(route(&f, &real_tmp, "rm -rf /tmp/y; cd .; cat notes.example"), Route::Up(Decider::Captain));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn each_branch_the_last_round_changed_has_a_row() {
+        let f = fx(false);
+        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
+        assert_eq!(route(&f, &f.env, &sub(&f, "rm -f {elsewhere}/redis.conf.example")), Route::Up(Decider::Orchestrator));
+        assert_eq!(route(&f, &f.env, &sub(&f, "rm -f {elsewhere}/redis.conf")), Route::Owner);
+        for (command, want) in [
+            ("cd {elsewhere} || exit 1 && cd {work} && rm -rf build", Route::Free),
+            ("cd /tmp/x || exit foo; rm -rf build", Route::Owner),
+            ("cd /tmp/x || exit 1 2; rm -rf build", Route::Owner),
+        ] {
+            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), want, "{command}");
         }
     }
 
