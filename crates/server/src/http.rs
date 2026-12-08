@@ -1049,10 +1049,10 @@ fn client_frame(server: &Arc<Server>, account: &Arc<Account>, client: u64, text:
                 let (hub, account) = (hub.clone(), account.clone());
                 tokio::spawn(async move { hub.push_machines(&account).await });
             }
-            Call::RemoveAccount { account: removed, .. } => {
+            Call::RemoveAccount { account: removed, token_only, .. } => {
                 let (hub, account) = (hub.clone(), account.clone());
                 tokio::spawn(async move {
-                    let result = hub.remove_account(&account, &machine, removed, crate::hub::MACHINE_CALL_WAIT, Ok).await;
+                    let result = hub.remove_account(&account, &machine, removed, token_only, crate::hub::MACHINE_CALL_WAIT, Ok).await;
                     if let Err(e) = &result {
                         eprintln!("pinned-server: client {client}'s call to {machine} failed: {e}");
                     }

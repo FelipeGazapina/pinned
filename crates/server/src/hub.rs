@@ -78,6 +78,14 @@ fn removal_answer(token_deleted: Result<Value, String>) -> Value {
 /// How long removing an account waits for each other machine to list its accounts.
 const ACCOUNTS_WAIT: Duration = Duration::from_secs(10);
 
+/// One machine of the account and whether it lists an agent account: None when it did not answer.
+struct Listed {
+    id: String,
+    name: String,
+    upstash_box: bool,
+    has: Option<bool>,
+}
+
 /// What the account's other machines said of an agent account: those that still have it, and
 /// those that did not answer, which may.
 #[derive(Debug, Default, PartialEq)]
@@ -965,60 +973,81 @@ impl Hub {
     /// Removes the agent account `id` from `machine`, sent as `send` makes it, then deletes the box
     /// Claude token kept for it once no other machine of this account has `id`. The hub refuses
     /// while one of this account's workflows runs on it, even to an app too old to send that on,
-    /// and the machine refuses while something there does. A token another machine has or may
-    /// have the account for stays, and the answer says so with `machines`. A token the hub could
-    /// not delete leaves the account removed, answers `{"box_claude_token_kept": why}`, and goes
-    /// with the next removal, which finds the account already gone. A machine's own link may
-    /// neither read the workflows nor delete a token, so the hub does both here.
-    pub async fn remove_account(self: &Arc<Self>, account: &Arc<Account>, machine: &str, id: String, wait: Duration, send: impl FnOnce(Call) -> Result<Call, String>) -> Result<Value, String> {
+    /// and the machine refuses while something there does, or when it has no `id`. A token another
+    /// machine has or may have the account for stays, and the answer says so with `machines`. A
+    /// token the hub could not delete leaves the account removed and answers
+    /// `{"box_claude_token_kept": why}`. `token_only` deletes such a token later and never sends
+    /// the removal, so an account added back on `machine` stays, and so does its token. A
+    /// machine's own link may neither read the workflows nor delete a token, so the hub does both
+    /// here.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn remove_account(
+        self: &Arc<Self>,
+        account: &Arc<Account>,
+        machine: &str,
+        id: String,
+        token_only: bool,
+        wait: Duration,
+        send: impl FnOnce(Call) -> Result<Call, String>,
+    ) -> Result<Value, String> {
         let connectors = self.connectors(account).await?;
+        let kept = connectors.get_settings().box_claude_tokens.contains_key(&id);
+        if token_only {
+            if !kept {
+                return Ok(Value::Null);
+            }
+            let machines = self.machines_with(account, &id).await?;
+            match machines.iter().find(|m| m.id == machine) {
+                Some(Listed { has: Some(false), .. }) => {}
+                Some(Listed { name, has: Some(true), .. }) => return Err(format!("{id} is on {name} again, so the hub keeps its box Claude token.")),
+                Some(Listed { name, has: None, .. }) => return Err(format!("The hub cannot tell whether {name} has {id} again: it did not answer. Try again once it is online.")),
+                None => return Err(format!("no machine {machine}")),
+            }
+            return Ok(self.remove_unneeded_token(account, machine, id, machines).await);
+        }
         let workflows = connectors.workflows_on(&id);
         if id != pinned_core::accounts::DEFAULT && !workflows.is_empty() {
             let users: Vec<String> = workflows.iter().map(|name| format!("workflow {name}")).collect();
             return Err(pinned_core::accounts::used_by(&id, &users));
         }
-        let kept = connectors.get_settings().box_claude_tokens.contains_key(&id);
-        let call = send(Call::RemoveAccount { workflows: Some(workflows), account: id.clone() })?;
-        let refused = match self.call_machine(account, machine, call, wait).await {
-            Ok(_) => None,
-            Err(Unanswered::Refused(gone)) if kept && gone == pinned_core::accounts::no_account(&id) => Some(gone),
-            Err(e) => return Err(e.into()),
-        };
+        let call = send(Call::RemoveAccount { workflows: Some(workflows), account: id.clone(), token_only: false })?;
+        self.call_machine(account, machine, call, wait).await?;
         if !kept {
             return Ok(Value::Null);
         }
-        if let Some(answer) = self.other_machines_with(account, machine, &id).await?.token_kept(&id) {
-            return match refused {
-                Some(gone) => Err(gone),
-                None => Ok(answer),
-            };
-        }
-        Ok(removal_answer(Box::pin(self.hub_call(account, HubCall::RemoveBoxClaudeToken { name: id })).await))
+        let machines = self.machines_with(account, &id).await?;
+        Ok(self.remove_unneeded_token(account, machine, id, machines).await)
     }
 
-    /// Which of the account's machines other than `machine` still have the agent account `id`, as
-    /// each lists its accounts now. A box's own machine signs in with the token rather than needing
-    /// it kept, so it never counts.
-    async fn other_machines_with(&self, account: &Arc<Account>, machine: &str, id: &str) -> Result<OtherMachines, String> {
+    /// Deletes the box Claude token kept for the agent account `id`, gone from `machine`, unless
+    /// another of `machines` has or may have it. A box's own machine signs in with the token rather
+    /// than needing it kept, so it never counts.
+    async fn remove_unneeded_token(self: &Arc<Self>, account: &Arc<Account>, machine: &str, id: String, machines: Vec<Listed>) -> Value {
+        let mut others = OtherMachines::default();
+        for m in machines.into_iter().filter(|m| m.id != machine && !m.upstash_box) {
+            match m.has {
+                Some(true) => others.have.push(m.name),
+                Some(false) => {}
+                None => others.unanswered.push(m.name),
+            }
+        }
+        match others.token_kept(&id) {
+            Some(answer) => answer,
+            None => removal_answer(Box::pin(self.hub_call(account, HubCall::RemoveBoxClaudeToken { name: id })).await),
+        }
+    }
+
+    /// Each of the account's machines, with whether it lists the agent account `id` now.
+    async fn machines_with(&self, account: &Arc<Account>, id: &str) -> Result<Vec<Listed>, String> {
         let machines = self.machines(account).await?;
-        let others = machines.iter().filter(|m| m.id != machine && m.upstash_box.is_none());
-        let asked = futures_util::future::join_all(others.map(|m| async move {
+        Ok(futures_util::future::join_all(machines.into_iter().map(|m| async move {
             let listed = match m.online {
                 true => self.call_machine(account, &m.id, Call::ListAccounts, ACCOUNTS_WAIT).await.ok().and_then(|v| serde_json::from_value::<Vec<pinned_core::accounts::View>>(v).ok()),
                 false => None,
             };
-            (m.name.clone(), listed.map(|accounts| accounts.iter().any(|a| a.account.id == id)))
+            Listed { has: listed.map(|accounts| accounts.iter().any(|a| a.account.id == id)), id: m.id, name: m.name, upstash_box: m.upstash_box.is_some() }
         }))
-        .await;
-        let mut others = OtherMachines::default();
-        for (name, has) in asked {
-            match has {
-                Some(true) => others.have.push(name),
-                Some(false) => {}
-                None => others.unanswered.push(name),
-            }
-        }
-        Ok(others)
+        .await)
     }
 
     pub async fn client_call(&self, account: &Account, machine: &str, sent: Option<Sent>) -> Result<Value, String> {

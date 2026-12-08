@@ -483,7 +483,7 @@ async fn run(hub: &Arc<Hub>, account: &Arc<Account>, caller_tab: &str, actor: Ac
         }
         Parsed::Hub(HubCall::ReportIssue { draft, shown, draft_id, request_id }) => hub.report_issue(account, draft, shown, draft_id, request_id, true).await,
         Parsed::Hub(call) => Box::pin(hub.hub_call(account, call)).await,
-        Parsed::Node(Call::RemoveAccount { account: removed, .. }) => hub.remove_account(account, target, removed, ACT_WAIT, |call| stamped(call, caller_tab, on_origin)).await,
+        Parsed::Node(Call::RemoveAccount { account: removed, token_only, .. }) => hub.remove_account(account, target, removed, token_only, ACT_WAIT, |call| stamped(call, caller_tab, on_origin)).await,
         Parsed::Node(call) => {
             let call = stamped(call, caller_tab, on_origin)?;
             hub.call_machine(account, target, call, ACT_WAIT).await.map_err(String::from)

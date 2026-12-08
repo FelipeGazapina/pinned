@@ -924,7 +924,7 @@
                 ]
               },
               {
-                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub. `token_only` asks the hub to delete\nonly the box Claude token it kept for an account already removed, and never the account.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -942,6 +942,9 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "token_only": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -17062,7 +17065,7 @@
                 ]
               },
               {
-                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub. `token_only` asks the hub to delete\nonly the box Claude token it kept for an account already removed, and never the account.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -17080,6 +17083,9 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "token_only": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -94993,7 +94999,7 @@
                 ]
               },
               {
-                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub. `token_only` asks the hub to delete\nonly the box Claude token it kept for an account already removed, and never the account.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -95011,6 +95017,9 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "token_only": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -101099,7 +101108,7 @@
                 ]
               },
               {
-                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub.",
+                "description": "`null`. Forgets the account on this machine, built-in ones too, and deletes the Go key\npinned kept for it. Refused for the default account, and while a tab, task, project,\nworkflow or worker profile uses it. A removed built-in account stays removed. The hub fills\nin `workflows`, the names of the account's workflows that run on it, and deletes the box\nClaude token kept for it once the machine removed it. A linked machine refuses a call\nwithout `workflows`, which did not go through the hub. `token_only` asks the hub to delete\nonly the box Claude token it kept for an account already removed, and never the account.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -101117,6 +101126,9 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "token_only": {
+                    "type": "boolean"
                   }
                 },
                 "required": [

@@ -269,13 +269,15 @@ Object.assign(actions, {
       accountsUi = { ...accountsUi, tokenKept: null, retryingToken: false };
       return drawAccountList();
     }
-    return removeAccount(kept.id);
+    return removeAccount(kept.id, true);
   },
 });
 
-/** Removes the account `id`, once however often it is asked. A removal whose box Claude token the
- * hub kept still takes the account off the list, and keeps the token's account to try again. */
-async function removeAccount(id) {
+/** Removes the account `id`, once however often it is asked, or with `tokenOnly` deletes only the
+ * box Claude token the hub kept for it, which never removes the account. A removal whose token the
+ * hub kept still takes the account off the list, and keeps the token's account to try again. A
+ * refused token deletion lists the machine's accounts again, since `id` may be back there. */
+async function removeAccount(id, tokenOnly = false) {
   const { machine, sending } = accountsUi;
   if (sending) return;
   const name = (machines.get(machine).accounts ?? []).find((a) => a.id === id)?.name ?? accountsUi.tokenKept?.name ?? id;
@@ -284,12 +286,13 @@ async function removeAccount(id) {
   let error = "";
   let tokenKept = accountsUi.tokenKept;
   try {
-    const answer = await removeAccountOn(machine, { cmd: "remove_account", account: id });
-    setAccounts(machine, (machines.get(machine).accounts ?? []).filter((a) => a.id !== id));
+    const answer = await removeAccountOn(machine, tokenOnly ? { cmd: "remove_account", account: id, token_only: true } : { cmd: "remove_account", account: id });
+    if (!tokenOnly) setAccounts(machine, (machines.get(machine).accounts ?? []).filter((a) => a.id !== id));
     if (answer?.box_claude_token_kept) tokenKept = { id, name, why: answer.box_claude_token_kept, machines: answer.machines ?? null };
     else if (tokenKept?.id === id) tokenKept = null;
   } catch (e) {
     error = String(e);
+    if (tokenOnly) await accountsOf(machine, true).catch(() => {});
   }
   if (accountsUi.machine !== machine) return;
   accountsUi = { ...accountsUi, removing: null, sending: false, error, tokenKept, retryingToken: false };

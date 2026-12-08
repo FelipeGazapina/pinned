@@ -29,6 +29,7 @@ function page(answer = () => null, { signedIn = false, tokens = {} } = {}) {
     hubUp: () => signedIn,
     hub: { transport: (machine) => ({ call: async (call) => (hubCalls.push([machine, call]), answer(call)) }) },
     setAccounts: (machine, list) => (local.accounts = list),
+    accountsOf: async (machine) => (local.accounts = await context.callOn(machine, { cmd: "list_accounts" })),
     esc: (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;"),
     document: { getElementById: (id) => (id === "account-list" ? list : null) },
   };
@@ -160,7 +161,7 @@ test("an account whose box Claude token the hub kept leaves the list, says so, a
   assert.match(plain(list.innerHTML), /Cursor is removed from this computer, but the hub could not delete its box Claude token: the store is unreadable Delete the token again/);
   await context.actions["retry-remove-account-token"]();
   await context.actions["confirm-remove-account-token"]();
-  const removals = [["this-mac", { cmd: "remove_account", account: "cursor" }], ["this-mac", { cmd: "remove_account", account: "cursor" }]];
+  const removals = [["this-mac", { cmd: "remove_account", account: "cursor" }], ["this-mac", { cmd: "remove_account", account: "cursor", token_only: true }]];
   assert.deepEqual(JSON.parse(JSON.stringify([calls, hubCalls])), [[], removals]);
   assert.doesNotMatch(list.innerHTML, /box Claude token|retry-remove-account-token/, "the token went, and so did the notice");
   assert.equal(context.ui({}).error, "");
@@ -210,6 +211,22 @@ test("an account added back takes its token notice with it, and deleting the tok
   assert.equal(removals(stale.hubCalls, stale.calls), 1, "an account the machine lists again is never removed by the token's retry");
   assert.deepEqual([...stale.local.accounts.map((a) => a.id)], ["claude", "cursor"]);
   assert.equal(stale.context.ui({}).tokenKept, null);
+});
+
+test("deleting the token again of an account added back where this page did not see it asks only for the token", async () => {
+  const back = "cursor is on This Mac again, so the hub keeps its box Claude token.";
+  const { context, calls, hubCalls, local, list } = await tokenKeptPage({ box_claude_token_kept: "the store is unreadable" }, (call) => {
+    if (call.cmd === "remove_account") throw back;
+    return call.cmd === "list_accounts" ? [claude, cursor] : null;
+  });
+  assert.deepEqual(local.accounts.map((a) => a.id), ["claude"], "the page has not seen Cursor come back");
+  await context.actions["retry-remove-account-token"]();
+  await context.actions["confirm-remove-account-token"]();
+  const sent = [...hubCalls, ...calls].map(([, call]) => call).filter((call) => call.cmd === "remove_account");
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)), [{ cmd: "remove_account", account: "cursor" }, { cmd: "remove_account", account: "cursor", token_only: true }]);
+  assert.deepEqual(local.accounts.map((a) => a.id), ["claude", "cursor"], "the page lists Cursor again");
+  assert.doesNotMatch(list.innerHTML, /retry-remove-account-token|confirm-remove-account-token/);
+  assert.match(plain(list.innerHTML), /cursor is on This Mac again, so the hub keeps its box Claude token\./);
 });
 
 test("a token another machine still needs is kept with no way to delete it from here", async () => {

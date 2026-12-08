@@ -7,7 +7,7 @@ use pinned_core::connectors::{BoxSize, BoxStep, Delivery, Run, RunsOn, Work};
 use pinned_core::convex::client::Replay;
 use pinned_core::global_orchestrator::{CaptainReport, RelayTo};
 use pinned_core::link::{self, Link};
-use pinned_core::machine::{Launch, Machine, REMOVE_THROUGH_THE_HUB};
+use pinned_core::machine::{Launch, Machine, REMOVE_THROUGH_THE_HUB, TOKEN_THROUGH_THE_HUB};
 use pinned_core::surface::{ActorRole, Confirmation};
 use pinned_core::sync;
 use pinned_core::taste::{TastePatch, TasteScope, Tastes};
@@ -8796,19 +8796,52 @@ fn the_app_removes_a_linked_machines_account_through_the_hub_which_checks_its_wo
     assert_eq!(ids(&mut ana), ["claude", "codex", "antigravity"]);
     assert_eq!(remove(&mut ana, "cursor"), Ok(Value::Null), "removing a removed built-in account again changes nothing");
 
-    // The machine removed `spare`, but its token was left on the hub: the next removal deletes only the token.
+    // The machine removed `spare`, as the hub dropped before it deleted the token: a removal is
+    // refused, and deleting only the token takes it.
     assert_eq!(ana.client.call(&ana.machine, json!({ "cmd": "add_account", "provider": "claude", "name": "Spare" })).unwrap()["id"], "spare");
     ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "spare", "token": "sk-ant-oat01-sparetoken" })).unwrap();
-    assert_eq!(ana.node.machine.call(Call::RemoveAccount { account: "spare".into(), workflows: Some(vec![]) }), Ok(Value::Null));
+    assert_eq!(ana.node.machine.call(Call::RemoveAccount { account: "spare".into(), workflows: Some(vec![]), token_only: false }), Ok(Value::Null));
     assert_eq!(tokens(&mut ana), json!({ "bloom": "…oken", "spare": "…oken" }));
-    assert_eq!(remove(&mut ana, "spare"), Ok(Value::Null), "an account already gone here with a token still kept goes straight to the token");
+    assert_eq!(remove(&mut ana, "spare"), Err("no account spare on this machine".into()), "a removal never deletes a token on its own");
+    assert_eq!(tokens(&mut ana), json!({ "bloom": "…oken", "spare": "…oken" }));
+    assert_eq!(delete_token(&mut ana, "spare"), Ok(Value::Null));
     assert_eq!(tokens(&mut ana), json!({ "bloom": "…oken" }));
-    assert_eq!(remove(&mut ana, "spare"), Err("no account spare on this machine".into()));
+    assert_eq!(delete_token(&mut ana, "spare"), Ok(Value::Null), "a token already gone changes nothing");
     assert_eq!(
-        ana.node.machine.call(Call::RemoveAccount { account: "codex".into(), workflows: None }),
+        ana.node.machine.call(Call::RemoveAccount { account: "codex".into(), workflows: None, token_only: false }),
         Err(REMOVE_THROUGH_THE_HUB.into()),
         "the machine itself does not skip the hub"
     );
+    assert_eq!(ana.node.machine.call(Call::RemoveAccount { account: "codex".into(), workflows: None, token_only: true }), Err(TOKEN_THROUGH_THE_HUB.into()));
+}
+
+/// "Delete the token again" on a page that has not seen the account come back: the hub deletes
+/// nothing and never removes the account.
+#[test]
+fn deleting_a_kept_box_token_again_never_removes_an_account_added_back() {
+    let hub = TestHub::start_with_boxes("remove_account_back", Signup::Open, fast());
+    let url = hub.url.clone();
+    let (token, _) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
+    let mut ana = agent_of(&url, &token, "ana@acme.dev", "ana-mac");
+    ana.client.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    ana.client.hub(json!({ "cmd": "connect_upstash", "key": BOX_KEY, "claude_token": CLAUDE_TOKEN })).unwrap();
+    let ids = |ana: &mut Agent| ana.client.call(&ana.machine, json!({ "cmd": "list_accounts" })).unwrap().as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let tokens = |ana: &mut Agent| ana.client.hub(json!({ "cmd": "get_settings" })).unwrap()["box_claude_tokens"].clone();
+
+    assert_eq!(ana.client.call(&ana.machine, json!({ "cmd": "add_account", "provider": "claude", "name": "Spare" })).unwrap()["id"], "spare");
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "spare", "token": "sk-ant-oat01-sparetoken" })).unwrap();
+    assert_eq!(ana.node.machine.call(Call::RemoveAccount { account: "spare".into(), workflows: Some(vec![]), token_only: false }), Ok(Value::Null), "removed, its token left");
+    assert_eq!(ana.client.call(&ana.machine, json!({ "cmd": "add_account", "provider": "claude", "name": "Spare" })).unwrap()["id"], "spare", "added back elsewhere");
+
+    assert_eq!(delete_token(&mut ana, "spare"), Err("spare is on ana-mac again, so the hub keeps its box Claude token.".into()));
+    assert!(ids(&mut ana).contains(&"spare".to_owned()), "the account stays");
+    assert_eq!(tokens(&mut ana), json!({ "spare": "…oken" }), "and so does its token");
+}
+
+/// Asks the hub to delete only the box Claude token kept for `id`, as "Delete the token again" does.
+fn delete_token(ana: &mut Agent, id: &str) -> Result<Value, String> {
+    let machine = ana.machine.clone();
+    ana.client.call(&machine, json!({ "cmd": "remove_account", "account": id, "token_only": true }))
 }
 
 /// Every machine of an account signs its boxes in with the one box Claude token kept per agent
@@ -8852,6 +8885,11 @@ fn removing_an_account_on_one_machine_keeps_the_box_token_another_machine_still_
     );
     assert_eq!((has(&mut ana, &mac, "spare"), tokens(&mut ana)), (false, json!({ "spare": "…oken" })));
     assert_eq!(remove(&mut ana, &mac, "spare"), Err("no account spare on this machine".into()));
+    assert_eq!(
+        delete_token(&mut ana, "spare"),
+        Ok(json!({ "box_claude_token_kept": "the hub cannot tell whether ana-mini still has the account spare: it did not answer", "machines": ["ana-mini"] })),
+        "deleting the token again waits for ana-mini too"
+    );
     assert_eq!(tokens(&mut ana), json!({ "spare": "…oken" }));
 }
 

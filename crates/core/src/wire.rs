@@ -383,11 +383,14 @@ pub enum Call {
     /// workflow or worker profile uses it. A removed built-in account stays removed. The hub fills
     /// in `workflows`, the names of the account's workflows that run on it, and deletes the box
     /// Claude token kept for it once the machine removed it. A linked machine refuses a call
-    /// without `workflows`, which did not go through the hub.
+    /// without `workflows`, which did not go through the hub. `token_only` asks the hub to delete
+    /// only the box Claude token it kept for an account already removed, and never the account.
     RemoveAccount {
         account: AccountId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workflows: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        token_only: bool,
     },
     /// The project's `ProjectView`. `account: null` runs it under the default account again.
     SetProjectAccount { path: String, account: Option<AccountId> },
@@ -2503,8 +2506,9 @@ mod tests {
             Call::SwitchAccount { tab: "tab-1".into(), account: "spare".into(), cols: 120, rows: 32 },
             json!({ "cmd": "switch_account", "tab": "tab-1", "account": "spare", "cols": 120, "rows": 32 }),
         );
-        round_trip(Call::RemoveAccount { account: "side".into(), workflows: None }, json!({ "cmd": "remove_account", "account": "side" }));
-        round_trip(Call::RemoveAccount { account: "side".into(), workflows: Some(vec!["Fixer".into()]) }, json!({ "cmd": "remove_account", "account": "side", "workflows": ["Fixer"] }));
+        round_trip(Call::RemoveAccount { account: "side".into(), workflows: None, token_only: false }, json!({ "cmd": "remove_account", "account": "side" }));
+        round_trip(Call::RemoveAccount { account: "side".into(), workflows: Some(vec!["Fixer".into()]), token_only: false }, json!({ "cmd": "remove_account", "account": "side", "workflows": ["Fixer"] }));
+        round_trip(Call::RemoveAccount { account: "side".into(), workflows: None, token_only: true }, json!({ "cmd": "remove_account", "account": "side", "token_only": true }));
         round_trip(
             Call::SetProjectAccount { path: "/repo".into(), account: None },
             json!({ "cmd": "set_project_account", "path": "/repo", "account": null }),

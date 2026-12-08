@@ -77,6 +77,8 @@ const NOT_LINKED: &str = "this machine is not linked to a hub";
 /// A signed-in machine's account is removed through the hub, which knows the workflows that run on it.
 pub const REMOVE_THROUGH_THE_HUB: &str =
     "Signed in, an account is removed through the hub, which checks the workflows that use it and deletes its box Claude token. The hub can't be reached now: try again once it is.";
+/// A box Claude token kept for a removed account is the hub's to delete, never the machine's.
+pub const TOKEN_THROUGH_THE_HUB: &str = "Only the hub deletes a box Claude token, and it can't be reached now: try again once it is.";
 /// How long a session's Convex offer waits for the hub to hear of its new tab, and how often it asks.
 const CONVEX_OFFER_WAIT: Duration = Duration::from_secs(3);
 const CONVEX_OFFER_RETRY: Duration = Duration::from_millis(250);
@@ -1906,7 +1908,8 @@ impl Machine {
                 self.prepare_go_home(&account)?;
                 json(self.view_account(account))
             }
-            Call::RemoveAccount { account, workflows } => {
+            Call::RemoveAccount { token_only: true, .. } => Err(TOKEN_THROUGH_THE_HUB.into()),
+            Call::RemoveAccount { account, workflows, .. } => {
                 if let Some(gone) = self.accounts.get(&account).filter(|a| a.id != accounts::DEFAULT) {
                     let workflows = match workflows {
                         Some(workflows) => workflows,
@@ -14100,10 +14103,10 @@ pub(crate) mod tests {
             m.call(Call::SetProjectAccount { path: "/nonexistent/app".into(), account: None }),
             Err("/nonexistent/app is not a project on this machine".into())
         );
-        assert_eq!(m.call(Call::RemoveAccount { account: "claude".into(), workflows: None }), Err("claude is this machine's default account and can't be removed.".into()));
-        assert_eq!(m.call(Call::RemoveAccount { account: "work".into(), workflows: None }), Err("work is used by: project app. Move or stop those first. Pick another account for a project under Settings › Projects.".into()));
+        assert_eq!(m.call(Call::RemoveAccount { account: "claude".into(), workflows: None, token_only: false }), Err("claude is this machine's default account and can't be removed.".into()));
+        assert_eq!(m.call(Call::RemoveAccount { account: "work".into(), workflows: None, token_only: false }), Err("work is used by: project app. Move or stop those first. Pick another account for a project under Settings › Projects.".into()));
         m.call(Call::SetProjectAccount { path: path.clone(), account: None }).unwrap();
-        assert_eq!(m.call(Call::RemoveAccount { account: "work".into(), workflows: None }), Ok(Value::Null));
+        assert_eq!(m.call(Call::RemoveAccount { account: "work".into(), workflows: None, token_only: false }), Ok(Value::Null));
         assert_eq!(m.call(Call::ListProjects), Ok(json!([{ "path": path, "name": "app", "account": "claude" }])));
         let _ = std::fs::remove_dir_all(root);
     }
@@ -14335,12 +14338,12 @@ pub(crate) mod tests {
         let kept: Value = serde_json::from_slice(&std::fs::read(root.join("config/sessions.json")).unwrap()).unwrap();
         assert_eq!(kept[0]["account"], json!("spare"), "a restart resumes it under the new account");
         assert_eq!(
-            m.call(Call::RemoveAccount { account: "spare".into(), workflows: None }),
+            m.call(Call::RemoveAccount { account: "spare".into(), workflows: None, token_only: false }),
             Err(format!("spare is used by: tab {tab}. Move or stop those first.")),
             "its saved session would not resume after a restart"
         );
         m.close_tab(&tab);
-        assert_eq!(m.call(Call::RemoveAccount { account: "spare".into(), workflows: None }), Ok(Value::Null));
+        assert_eq!(m.call(Call::RemoveAccount { account: "spare".into(), workflows: None, token_only: false }), Ok(Value::Null));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -14353,9 +14356,9 @@ pub(crate) mod tests {
     fn a_removed_built_in_account_leaves_the_listing_the_capabilities_and_the_hub_report_across_a_restart() {
         let root = temp("remove-cursor");
         let m = accounts_machine(&root);
-        assert_eq!(m.call(Call::RemoveAccount { account: "claude".into(), workflows: None }), Err("claude is this machine's default account and can't be removed.".into()));
-        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None }), Ok(Value::Null));
-        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None }), Ok(Value::Null), "removing it again changes nothing");
+        assert_eq!(m.call(Call::RemoveAccount { account: "claude".into(), workflows: None, token_only: false }), Err("claude is this machine's default account and can't be removed.".into()));
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None, token_only: false }), Ok(Value::Null));
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None, token_only: false }), Ok(Value::Null), "removing it again changes nothing");
         drop(m);
 
         let m = accounts_machine(&root);
@@ -14412,7 +14415,7 @@ pub(crate) mod tests {
         m.call(Call::SetProjectAccount { path: app.display().to_string(), account: Some("cursor".into()) }).unwrap();
         std::fs::write(root.join("config/taste.json"), json!({ "worker_profiles": { "account": [{ "name": "scout", "model": { "provider": "Cursor", "model": "auto" } }] } }).to_string()).unwrap();
         let workflows = Mutex::new(vec!["Watch A".to_owned(), "Fixer".to_owned()]);
-        let remove = || m.call(Call::RemoveAccount { account: "cursor".into(), workflows: Some(workflows.lock().unwrap().clone()) });
+        let remove = || m.call(Call::RemoveAccount { account: "cursor".into(), workflows: Some(workflows.lock().unwrap().clone()), token_only: false });
 
         assert_eq!(remove(), Err("cursor is used by: task Fix login, project app, workflow Watch A, workflow Fixer, worker profile scout. Move or stop those first. Pick another account for a project under Settings › Projects.".into()));
         m.call(Call::CancelTask { tab: owner.clone(), task: task.id.clone() }).unwrap();
@@ -14433,12 +14436,12 @@ pub(crate) mod tests {
         let root = temp("remove-linked");
         let m = accounts_machine(&root);
         m.set_hub(Arc::new(|_| Err(crate::link::OFFLINE.into())));
-        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None }), Err(REMOVE_THROUGH_THE_HUB.into()));
-        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: Some(vec!["Fixer".into()]) }), Err("cursor is used by: workflow Fixer. Move or stop those first.".into()));
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None, token_only: false }), Err(REMOVE_THROUGH_THE_HUB.into()));
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: Some(vec!["Fixer".into()]), token_only: false }), Err("cursor is used by: workflow Fixer. Move or stop those first.".into()));
         assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "cursor", "antigravity"], "a refused removal keeps it");
-        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: Some(vec![]) }), Ok(Value::Null));
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: Some(vec![]), token_only: false }), Ok(Value::Null));
         assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "antigravity"]);
-        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None }), Ok(Value::Null), "a removed built-in account needs no hub to stay removed");
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None, token_only: false }), Ok(Value::Null), "a removed built-in account needs no hub to stay removed");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -14450,10 +14453,22 @@ pub(crate) mod tests {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let creds = crate::account::Credentials { hub: format!("http://{closed}"), email: "ana@acme.dev".into(), user_token: String::new(), machine_id: "m-1".into(), machine_token: "t".into() };
         let link = crate::link::spawn(creds, m.clone(), "0.0.0-test");
-        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None }), Err(REMOVE_THROUGH_THE_HUB.into()));
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None, token_only: false }), Err(REMOVE_THROUGH_THE_HUB.into()));
         link.stop();
-        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None }), Ok(Value::Null));
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None, token_only: false }), Ok(Value::Null));
         assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "antigravity"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn deleting_a_kept_box_token_never_removes_the_account_on_the_machine() {
+        let root = temp("remove-token-only");
+        let m = accounts_machine(&root);
+        let token_only = |workflows| Call::RemoveAccount { account: "cursor".into(), workflows, token_only: true };
+        assert_eq!(m.call(token_only(None)), Err(TOKEN_THROUGH_THE_HUB.into()));
+        assert_eq!(m.call(token_only(Some(vec![]))), Err(TOKEN_THROUGH_THE_HUB.into()));
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "cursor", "antigravity"]);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -14469,7 +14484,7 @@ pub(crate) mod tests {
         });
         let saved = connectors.save_connector(serde_json::from_value(workflow).unwrap()).unwrap();
         m.set_local_workflows(connectors.clone());
-        let remove = || m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None });
+        let remove = || m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None, token_only: false });
 
         assert_eq!(remove(), Err("cursor is used by: workflow Bugs. Move or stop those first.".into()));
         assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "cursor", "antigravity"]);
