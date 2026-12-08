@@ -20,6 +20,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tower_http::services::{ServeDir, ServeFile};
@@ -83,6 +84,10 @@ const PING: Duration = Duration::from_secs(25);
 /// from its peer this long is gone. A big frame still crossing, either way, is not silence.
 /// `Config::silent` in production.
 pub const SILENT: Duration = Duration::from_secs(60);
+/// The slowest download, in bytes a second, the hub waits on. A proxy such as Railway's takes a
+/// frame from the hub at once, so the pong to a ping sent after it comes only once the peer has read
+/// the frame: the hub gives a peer, beyond `SILENT`, the time to read at this speed what it was handed.
+const SLOWEST: u64 = 16 << 10;
 /// How long a socket may take to send its close frame and close.
 pub const CLOSE_WAIT: Duration = Duration::from_secs(5);
 const INSTALL: &str = include_str!("install.sh");
@@ -951,8 +956,10 @@ async fn client_socket(State(server): State<Arc<Server>>, ConnectInfo(peer): Con
 
 /// Serves a signed-in socket until its peer leaves, falls silent, falls behind or the hub goes
 /// away: writes what `outbox` holds and a ping now and then, and hands each text frame it reads to
-/// `text`. The peer is silent once `heard` hears nothing from it for `silent`, so a peer still
-/// sending or still taking one big frame is not. Reading and writing run side by side: a frame that
+/// `text`. The peer is silent once `heard` hears nothing from it for `silent`, plus the time to
+/// read at `SLOWEST` the bytes no pong has yet said it took, so a peer still sending or still taking
+/// one big frame, even through a proxy that took it all at once, is not. Each ping carries the bytes
+/// handed until then, which its pong echoes. Reading and writing run side by side: a frame that
 /// waits on a peer that is not reading never stops the hub from reading the peer's frames,
 /// answering its pings or noticing its silence, a full outbox or the hub going away. `ended` is the
 /// close sent once `outbox` ends.
@@ -960,34 +967,51 @@ async fn client_socket(State(server): State<Arc<Server>>, ConnectInfo(peer): Con
 async fn pump(hub: &Hub, socket: WebSocket, mut outbox: OutboxQueue, overflowed: &tokio::sync::Notify, heard: &LastHeard, silent: Duration, ended: Option<Message>, mut text: impl FnMut(&str)) {
     let (mut sink, mut stream) = socket.split();
     let mut going_away = hub.watch_going_away();
+    let (handed, taken) = (AtomicU64::new(0), AtomicU64::new(0));
+    let window = || silent + Duration::from_secs(handed.load(Ordering::Relaxed).saturating_sub(taken.load(Ordering::Relaxed)) / SLOWEST);
     let writing = async {
         let mut ping = tokio::time::interval(PING);
         loop {
-            let frame = tokio::select! {
+            let (size, frame) = tokio::select! {
                 text = outbox.recv() => match text {
-                    Some(text) => Message::Text(text.into()),
+                    Some(text) => (text.len() as u64, Message::Text(text.into())),
                     None => return ended,
                 },
-                _ = ping.tick() => Message::Ping(Default::default()),
+                _ = ping.tick() => (0, Message::Ping(handed.load(Ordering::Relaxed).to_be_bytes().to_vec().into())),
             };
             if sink.send(frame).await.is_err() {
                 return None;
             }
+            handed.fetch_add(size, Ordering::Relaxed);
         }
     };
     let reading = async {
         while let Some(Ok(frame)) = stream.next().await {
             match frame {
                 Message::Text(frame) => text(&frame),
+                Message::Pong(echo) => {
+                    if let Ok(echo) = <[u8; 8]>::try_from(echo.as_ref()) {
+                        taken.fetch_max(u64::from_be_bytes(echo), Ordering::Relaxed);
+                    }
+                }
                 Message::Close(_) => return,
                 _ => {}
+            }
+        }
+    };
+    // Looks again at least every `silent`, as a pong shortens the window and a frame handed lengthens it.
+    let silence = async {
+        loop {
+            let waited = window();
+            if tokio::time::timeout(silent, heard.silence(waited)).await.is_ok() && window() <= waited {
+                return;
             }
         }
     };
     let close = tokio::select! {
         close = writing => close,
         _ = reading => None,
-        _ = heard.silence(silent) => None,
+        _ = silence => None,
         _ = hub_going_away(&mut going_away) => Some(close_going_away()),
         _ = overflowed.notified() => Some(close_behind()),
     };
