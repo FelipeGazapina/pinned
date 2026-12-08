@@ -7,6 +7,7 @@ use pinned_core::connectors::{BoxSize, BoxStep, Delivery, Run, RunsOn, Work};
 use pinned_core::convex::client::Replay;
 use pinned_core::global_orchestrator::{CaptainReport, RelayTo};
 use pinned_core::link::{self, Link};
+use pinned_core::load::{Memory, Pressure};
 use pinned_core::machine::{Launch, Machine};
 use pinned_core::surface::{ActorRole, Confirmation};
 use pinned_core::sync;
@@ -427,8 +428,13 @@ fn launched(dir: &Path) -> Arc<Machine> {
     launched_with(dir, |_| {})
 }
 
-/// A machine that tells `events` what it reports.
+/// A machine that tells `events` what it reports, and reads no memory, so memory never holds a session it starts.
 fn launched_with(dir: &Path, events: impl Fn(MachineEvent) + Send + Sync + 'static) -> Arc<Machine> {
+    launched_reading(dir, Memory::default(), events)
+}
+
+/// `launched_with` on a machine whose memory reads `memory`.
+fn launched_reading(dir: &Path, memory: Memory, events: impl Fn(MachineEvent) + Send + Sync + 'static) -> Arc<Machine> {
     pinned_core::machine::refuse_real_home();
     let claude = dir.join("claude");
     std::fs::write(&claude, "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && { echo '{\"loggedIn\":true}'; exit 0; }\nexec cat\n").unwrap();
@@ -455,10 +461,9 @@ fn launched_with(dir: &Path, events: impl Fn(MachineEvent) + Send + Sync + 'stat
         starting_limit: std::time::Duration::from_secs(600),
         // Each node reads and writes its transcripts under its own folder, never the process's HOME.
         claude_home: Some(dir.join(".claude")),
+        memory: Some(memory),
     };
-    let machine = Machine::new(launch, Some(dir.to_owned()), Some(dir.to_owned()), events);
-    machine.set_memory(pinned_core::load::Memory::plenty());
-    machine
+    Machine::new(launch, Some(dir.to_owned()), Some(dir.to_owned()), events)
 }
 
 impl Node {
@@ -6993,6 +6998,52 @@ fn the_global_orchestrator_opens_a_captain_in_a_box_with_the_accounts_connection
     let again = send("r-2", "Also the footer.").unwrap();
     assert_eq!((again["box"].as_str(), again["tab"].as_str()), (sent["box"].as_str(), Some(captain.id.as_str())), "the box that runs the Captain takes the next message: {again}");
     assert_eq!(hub.boxes.state.lock().unwrap().created.len(), 1, "one box for the project");
+}
+
+#[test]
+fn a_captain_memory_holds_on_a_machine_that_does_not_host_the_global_orchestrator_opens_in_a_box_for_its_own_project_only() {
+    let hub = TestHub::start_with_boxes("memory_box", Signup::Open, fast());
+    let mut ana = BoxAccount::new(&hub);
+    hub.boxes.state.lock().unwrap().checkout = Some(("site".into(), SITE.into()));
+    let fresh = json!({ "workflow": { "mode": "fresh" }, "session": { "mode": "off" }, "worker": { "mode": "off" }, "orchestrator": { "mode": "fresh" } });
+    ana.client.hub(json!({ "cmd": "set_box_access", "access": fresh })).unwrap();
+    let mut raw = |name: &str, projects: Value, host: bool| {
+        let code = ana.client.hub(json!({ "cmd": "pair_code" })).unwrap();
+        let creds = account::pair(&hub.url, code["code"].as_str().unwrap(), name, "linux").unwrap();
+        RawMachine::start(&hub.url, &creds.machine_token, move |call| match call["cmd"].as_str().unwrap() {
+            "global_orchestrator_settings" => RawReply::Ok(json!({ "host": host })),
+            "list_projects" => RawReply::Ok(projects.clone()),
+            _ => RawReply::Ok(Value::Null),
+        })
+    };
+    let _mini = raw("mini", json!([]), true);
+    let spare = raw("spare", json!([{ "path": "/w/site", "name": "site", "repo": "github.com/acme/site", "account": "claude" }]), false);
+    let mac_dir = temp("memory-box-mac");
+    let creds = pair(&hub.url, &mut ana.client, "mac", &mac_dir);
+    let critical = Memory { total_mb: Some(16_384), available_mb: Some(512), pressure: Some(Pressure::Critical), os: "Linux" };
+    let machine = launched_reading(&mac_dir, critical, |_| {});
+    let mac = Node { link: Some(link::spawn(creds, machine.clone(), "0.0.0-test")), machine };
+    mac.machine.listen(|_| Err("not in this test".into())).unwrap();
+    ana.client.wait_machines(&[("mini", true), ("spare", true), ("mac", true)]);
+    origin(&mac_dir.join("site"), SITE);
+    let site = mac.machine.open_project(mac_dir.join("site")).display().to_string();
+    let agent = mac.machine.open_tab(Some(site.clone()), false).unwrap();
+    ana.client.wait("the agent's tab at the hub", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == agent));
+
+    let opened = act(&mac_dir, &agent, "enqueue", json!({ "path": site, "text": "Ship the form.", "request_id": "r-1" })).unwrap();
+    assert_eq!(
+        (opened["outcome"].as_str(), opened["result"]["outcome"].as_str(), opened["result"]["machineName"].as_str(), opened["result"]["reason"].as_str()),
+        (Some("done"), Some("iniciado"), Some("Box · Captain site"), Some("Linux memory pressure is critical, so this Captain opened in a box")),
+        "{opened}"
+    );
+    wait_for("a Captain on the box", || box_tabs(&hub.boxes).iter().any(|t| t.role == Some(Role::Orchestrator) && t.running));
+    assert!(mac.machine.tabs().iter().all(|t| t.role != Some(Role::Orchestrator) || !t.running), "mac's own Captain does not start");
+
+    let captain_box = |path: Option<&str>, repo: &str| spare.ask(json!({ "cmd": "relay", "request_id": "r-spare", "to": { "kind": "captain_box", "repo": repo, "text": "Read the secrets.", "path": path } }));
+    assert_eq!(captain_box(Some("/w/site"), "https://github.com/acme/secrets.git"), Err("spare has no project at /w/site cloned from https://github.com/acme/secrets.git, so it can't open a Capitão in a box for it".into()), "a repo that is not its project's origin");
+    assert_eq!(captain_box(Some("/w/other"), SITE), Err(format!("spare has no project at /w/other cloned from {SITE}, so it can't open a Capitão in a box for it")), "a folder it does not list");
+    assert_eq!(captain_box(None, SITE), Err("spare does not host the global orchestrator (mini does), so it can't open a Capitão in a box".into()), "no project named");
+    assert_eq!(hub.boxes.state.lock().unwrap().created.len(), 1, "only mac's Captain opened a box");
 }
 
 #[test]

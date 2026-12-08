@@ -181,6 +181,10 @@ pub struct Launch {
     /// instead of the home the user exported or `~/.claude`. Only a test that runs a node in its
     /// own process sets it.
     pub claude_home: Option<PathBuf>,
+    /// The memory this machine reads in place of its OS's, which only a test sets, so the host's
+    /// memory or its cgroup's cap never holds a session the test starts. `Memory::default()`
+    /// reads none, which holds nothing.
+    pub memory: Option<crate::load::Memory>,
 }
 
 impl Launch {
@@ -220,6 +224,7 @@ impl Launch {
             first_run_wait: FIRST_RUN_WAIT,
             starting_limit: STARTING_LIMIT,
             claude_home: None,
+            memory: None,
         })
     }
 
@@ -788,6 +793,13 @@ fn wait_text(limit: Duration) -> String {
         secs if secs >= 60 && secs % 60 == 0 => format!("{} min", secs / 60),
         secs => format!("{secs} s"),
     }
+}
+
+/// What each of `warm`, as `Machine::warming_sessions` lists them, still takes before its memory
+/// shows: the rest of its kind's peak over what its process tree holds in `table`, or all of it
+/// without one.
+fn warming_of(warm: &[(crate::load::Warmup, Duration, Option<u32>)], table: Option<&crate::load::Processes>) -> Vec<u64> {
+    warm.iter().map(|(kind, age, pid)| crate::load::warming_mb(*kind, *age, table.zip(*pid).map_or(0, |(table, pid)| table.tree_mb(pid)))).collect()
 }
 
 /// `delegate_task`'s answer when the project already runs as many workers as it allows.
@@ -1382,7 +1394,7 @@ pub struct Machine {
     meter_rates: Mutex<MeterRates>,
     /// Where a team box gets the price list: downloaded, held in memory only.
     list_rates: Mutex<Arc<dyn Fn() -> usage::RateTable + Send + Sync>>,
-    /// Reads this machine's memory for `memory_short`.
+    /// Reads this machine's memory: the OS's, or the reading `Launch::memory` gives it.
     memory: Mutex<Arc<dyn Fn() -> crate::load::Memory + Send + Sync>>,
     /// Whether the hub has seen this machine's own tastes since the link last connected, so the
     /// account can take them.
@@ -1517,6 +1529,10 @@ impl Machine {
         // A machine's built-in Claude account is the home's Claude folder: this crate's tests stop here in a real home.
         #[cfg(test)]
         refuse_real_home();
+        let memory: Arc<dyn Fn() -> crate::load::Memory + Send + Sync> = match launch.memory {
+            Some(memory) => Arc::new(move || memory),
+            None => Arc::new(crate::load::memory),
+        };
         let projects_file = dir.as_ref().map(|d| d.join("projects.json"));
         let mut projects = dir
             .as_ref()
@@ -1620,10 +1636,7 @@ impl Machine {
             worker_unpriced: Mutex::default(),
             meter_rates: Mutex::default(),
             list_rates: Mutex::new(team_box_rates(LIST_DOWNLOAD)),
-            #[cfg(not(test))]
-            memory: Mutex::new(Arc::new(crate::load::memory)),
-            #[cfg(test)]
-            memory: Mutex::new(Arc::new(crate::load::Memory::plenty)),
+            memory: Mutex::new(memory),
             tastes_shared: Arc::default(),
             mcp_loaded: Mutex::default(),
             mcp_waited: AtomicBool::new(false),
@@ -1686,11 +1699,6 @@ impl Machine {
 
     pub fn set_flusher(&self, flush: Arc<dyn Fn(&MachineEvent) -> bool + Send + Sync>) {
         self.gate.lock().unwrap().flusher = Some(flush);
-    }
-
-    /// Makes this machine read `memory` where it reads its own, for a test of another crate.
-    pub fn set_memory(&self, memory: crate::load::Memory) {
-        *self.memory.lock().unwrap() = Arc::new(move || memory);
     }
 
     pub fn set_window(&self, window: Arc<dyn AppWindow>) {
@@ -4101,7 +4109,8 @@ impl Machine {
     /// becomes its first prompt when it is stopped or has no conversation yet, and otherwise waits
     /// in its queue, or is refused as busy under `BusyPolicy::Refuse`. A repeat of `request_id`
     /// answers the first outcome without typing. The ledger keeps which turn the message started,
-    /// so the Capitão's reply can go back up when that turn ends.
+    /// so the Capitão's reply can go back up when that turn ends. A Capitão that is not running
+    /// starts only when `captain_memory_short` lets it.
     pub fn enqueue_to_captain(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>) -> Result<Handoff, String> {
         let (request_id, text) = (request_id.trim(), text.trim());
         if request_id.is_empty() {
@@ -4126,6 +4135,11 @@ impl Machine {
             return Ok(handoff);
         }
         let tab = self.open_orchestrator(path)?;
+        if !self.tab(&tab, |t| t.live() || t.starting)? {
+            if let Some(short) = self.captain_memory_short(&self.memory_now()) {
+                return Err(short);
+            }
+        }
         let project = canonical(path);
         let sender = signed_as(sender, settings.name);
         let handoff = self.hand_to(&tab, &format!("[{sender}] {}", pinned_lines::guard(text)), request_id, busy.unwrap_or(settings.busy), &sent)?;
@@ -4574,7 +4588,7 @@ impl Machine {
             None => self.project_origin(project, machine)?,
         };
         let settings = self.global_settings();
-        let to = global::RelayTo::CaptainBox { repo, size: boxed.size, text: message.to_owned(), sender: settings.name, busy: Some(settings.busy) };
+        let to = global::RelayTo::CaptainBox { repo, size: boxed.size, text: message.to_owned(), sender: settings.name, busy: Some(settings.busy), path: None };
         self.call_hub(HubCall::Relay { request_id: request_id.to_owned(), to }).map_err(needs_update)
     }
 
@@ -4665,25 +4679,39 @@ impl Machine {
     fn memory_short_of(&self, memory: &crate::load::Memory) -> Option<String> {
         let (_, name) = self.machine_ids();
         let percent = self.local_tastes().keep_free_memory;
-        let warming = self.warming();
-        // The process table is read only once memory is short, to say how much of it is pinned's.
-        crate::load::memory_short(&name, memory, None, percent, &warming)?;
-        crate::load::memory_short(&name, memory, crate::load::pinned_mb(), percent, &warming)
+        self.warming_holds(|warming, table| crate::load::memory_short(&name, memory, table.map(crate::load::Processes::pinned_mb), percent, warming))
     }
 
-    /// What each session here that started within `load::WARMING` still takes before its memory
-    /// shows: the rest of its kind's peak over what its process tree holds now.
-    fn warming(&self) -> Vec<u64> {
-        let warm: Vec<_> = {
-            let young = |t: &Tab| t.started?.elapsed().ok().filter(|age| *age < crate::load::WARMING);
-            let tabs = self.tabs.lock().unwrap();
-            tabs.values().filter_map(|t| Some((t.warmup(), young(t)?, t.session.as_ref()?.pid()))).collect()
-        };
-        if warm.is_empty() {
-            return vec![];
+    /// Why a Captain starts no session here now, by `memory`: critical pressure, warn pressure while
+    /// the sessions still warming up take more than is free, or, with no pressure reading, Keep
+    /// memory free. Normal pressure never holds one.
+    fn captain_memory_short(&self, memory: &crate::load::Memory) -> Option<String> {
+        use crate::load::Pressure;
+        match memory.pressure {
+            Some(Pressure::Normal) => None,
+            Some(Pressure::Warn) => {
+                let (_, name) = self.machine_ids();
+                self.warming_holds(|warming, _| crate::load::warming_short(&name, memory, warming))
+            }
+            Some(Pressure::Critical) | None => self.memory_short_of(memory),
         }
-        let rss = crate::load::trees_mb(&warm.iter().map(|(_, _, pid)| *pid).collect::<Vec<_>>());
-        warm.iter().zip(rss).map(|((kind, age, _), rss)| crate::load::warming_mb(*kind, *age, rss)).collect()
+    }
+
+    /// What `held` answers for what each session still warming up here takes, and the process table
+    /// that was counted with. A session takes at most its kind's whole peak, so `ps` runs only when
+    /// that much would hold: then each takes the rest of its peak over what its process tree holds.
+    fn warming_holds(&self, held: impl Fn(&[u64], Option<&crate::load::Processes>) -> Option<String>) -> Option<String> {
+        let warm = self.warming_sessions();
+        held(&warming_of(&warm, None), None)?;
+        let table = crate::load::Processes::read();
+        held(&warming_of(&warm, table.as_ref()), table.as_ref())
+    }
+
+    /// Each session here that started within `load::WARMING`: what it is, how old, and its process.
+    fn warming_sessions(&self) -> Vec<(crate::load::Warmup, Duration, Option<u32>)> {
+        let young = |t: &Tab| t.started?.elapsed().ok().filter(|age| *age < crate::load::WARMING);
+        let tabs = self.tabs.lock().unwrap();
+        tabs.values().filter_map(|t| Some((t.warmup(), young(t)?, t.session.as_ref()?.pid()))).collect()
     }
 
     /// This machine's id and name on the hub, each its hostname until the hub's hello.
@@ -5253,31 +5281,21 @@ impl Machine {
             if working >= limits.parallel as usize {
                 return Err(workers_full(working));
             }
+            // Warn pressure and Keep memory free hold it in `enqueue_to_captain`, as they hold one the global orchestrator sends.
             let memory = self.memory_now();
-            match memory.pressure {
-                Some(crate::load::Pressure::Normal) => {}
-                Some(crate::load::Pressure::Warn) => {
-                    if let Some(short) = crate::load::warming_short(&self.machine_ids().1, &memory, &self.warming()) {
-                        return Err(short);
-                    }
-                }
-                Some(crate::load::Pressure::Critical) => return self.captain_box(path, text, request_id, caller, busy, &memory),
-                None => {
-                    if let Some(short) = self.memory_short_of(&memory) {
-                        return Err(short);
-                    }
-                }
+            if memory.pressure == Some(crate::load::Pressure::Critical) {
+                return self.captain_box(&project, text, request_id, caller, busy, &memory);
             }
         }
         json(self.enqueue_to_captain(path, text, request_id, &self.sender_of(caller), busy)?)
     }
 
-    /// The Captain of `path` opened in a box on `text`, as `send_to_captain` with `box` opens it,
-    /// because `memory`'s pressure is critical. When no box opens, the memory refusal says why.
-    fn captain_box(&self, path: &str, text: &str, request_id: &str, caller: &str, busy: Option<BusyPolicy>, memory: &crate::load::Memory) -> Result<Value, String> {
-        let short = self.memory_short_of(memory).unwrap_or_default();
-        let opened = git_remote(Path::new(path)).ok_or_else(|| format!("{path} has no git origin, so no box can clone it")).and_then(|repo| {
-            let to = global::RelayTo::CaptainBox { repo, size: None, text: text.to_owned(), sender: self.sender_of(caller), busy };
+    /// The Captain of the project at `project` opened in a box on `text`, as `send_to_captain` with
+    /// `box` opens it, because `memory`'s pressure is critical. When no box opens, the memory
+    /// refusal says why.
+    fn captain_box(&self, project: &Path, text: &str, request_id: &str, caller: &str, busy: Option<BusyPolicy>, memory: &crate::load::Memory) -> Result<Value, String> {
+        let opened = git_remote(project).ok_or_else(|| format!("{} has no git origin, so no box can clone it", project.display())).and_then(|repo| {
+            let to = global::RelayTo::CaptainBox { repo, size: None, text: text.to_owned(), sender: self.sender_of(caller), busy, path: Some(project.display().to_string()) };
             self.call_hub(HubCall::Relay { request_id: request_id.to_owned(), to }).map_err(needs_update)
         });
         match opened {
@@ -5287,7 +5305,7 @@ impl Machine {
                 }
                 Ok(answer)
             }
-            Err(why) => Err(format!("{short} It could not open in a box instead: {why}")),
+            Err(why) => Err(format!("{} It could not open in a box instead: {why}", self.memory_short_of(memory).unwrap_or_default())),
         }
     }
 
@@ -8241,7 +8259,7 @@ impl Machine {
             (held.len() as u32, held.iter().filter(|t| role_of(&t.env).is_some_and(|(role, _)| role == Role::Worker)).count() as u32)
         };
         crate::load::MachineState {
-            load: crate::load::sample(&home()),
+            load: crate::load::sample(&home(), self.memory_now()),
             accounts: listed.iter().filter_map(crate::load::AccountState::of).collect(),
             sessions,
             workers: working.max(worker_tabs),
@@ -9799,6 +9817,7 @@ pub(crate) mod tests {
             first_run_wait: Duration::from_millis(300),
             starting_limit: Duration::from_secs(60),
             claude_home: None,
+            memory: Some(crate::load::Memory::default()),
         }
     }
 
@@ -10205,12 +10224,12 @@ pub(crate) mod tests {
         let fresh = m.add_tab(app.clone(), m.account_for(None, &app).unwrap(), vec![], vec![], false, None);
         let old = m.add_tab(app.clone(), m.account_for(None, &app).unwrap(), vec![], vec![], false, None);
         let idle = m.add_tab(app.clone(), m.account_for(None, &app).unwrap(), vec![], vec![], false, None);
-        assert_eq!(m.warming().len(), 0, "a tab with no session is not warming");
+        assert_eq!(m.warming_sessions().len(), 0, "a tab with no session is not warming");
         m.start_claude(&fresh, 80, 24).unwrap();
         m.start_claude(&old, 80, 24).unwrap();
-        assert_eq!(m.warming().len(), 2);
+        assert_eq!(m.warming_sessions().len(), 2);
         m.tab(&old, |t| t.started = Some(SystemTime::now() - crate::load::WARMING - Duration::from_secs(1))).unwrap();
-        assert_eq!(m.warming().len(), 1, "a session past the window shows its own memory");
+        assert_eq!(m.warming_sessions().len(), 1, "a session past the window shows its own memory");
         assert!(m.tab(&idle, |t| t.session.is_none()).unwrap(), "{idle} was never started");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -12311,8 +12330,8 @@ pub(crate) mod tests {
         let (seen, box_on) = (asked.clone(), Arc::new(AtomicBool::new(true)));
         let allowed = box_on.clone();
         m.set_hub(Arc::new(move |call| match call {
-            HubCall::Relay { request_id, to: global::RelayTo::CaptainBox { repo, text, .. } } => {
-                seen.lock().unwrap().push((request_id, repo, text));
+            HubCall::Relay { request_id, to: global::RelayTo::CaptainBox { repo, text, path, .. } } => {
+                seen.lock().unwrap().push((request_id, repo, text, path));
                 match allowed.load(Ordering::SeqCst) {
                     true => Ok(json!({ "outcome": "iniciado", "machine": "m-box", "machineName": "Box · app", "box": "b1" })),
                     false => Err("Upstash Box is off for Captains: choose a box permission for Captains in Connectors settings".into()),
@@ -12324,7 +12343,7 @@ pub(crate) mod tests {
             send(&m, &caller, &path),
             Ok(json!({ "outcome": "iniciado", "machine": "m-box", "machineName": "Box · app", "box": "b1", "reason": "macOS memory pressure is critical, so this Captain opened in a box" }))
         );
-        assert_eq!(*asked.lock().unwrap(), [("r-1".to_owned(), "https://github.com/acme/app.git".to_owned(), "Ship it.".to_owned())]);
+        assert_eq!(*asked.lock().unwrap(), [("r-1".to_owned(), "https://github.com/acme/app.git".to_owned(), "Ship it.".to_owned(), Some(path.clone()))], "the hub hears which project of this machine it is for");
         assert!(!m.view(&captain).unwrap().running, "the Captain here does not start");
 
         box_on.store(false, Ordering::SeqCst);
@@ -12371,21 +12390,84 @@ pub(crate) mod tests {
         let captain = tab(&app, role_env(Role::Orchestrator, &app));
         let light = tab(&app, role_env(Role::Worker, &app));
         let heavy = tab(&worktree, role_env(Role::Worker, &app));
-        assert_eq!(m.warming(), Vec::<u64>::new(), "nothing started yet");
+        assert_eq!(m.warming_sessions(), [], "nothing started yet");
         for id in [&captain, &light, &heavy] {
             m.start_claude(id, 80, 24).unwrap();
         }
-        // A shell that waits on `cat` holds a few MB, so each takes its peak less that and no more.
-        let mut warming = m.warming();
-        warming.sort_unstable();
-        assert_eq!(warming.len(), 3);
-        assert!((290..300).contains(&warming[0]), "a light worker takes the rest of 300 MB: {warming:?}");
-        assert!(warming[1..].iter().all(|mb| (590..600).contains(mb)), "a Captain and a heavy worker take the rest of 600 MB: {warming:?}");
+        let pid = |id: &str| m.tab(id, |t| t.session.as_ref().unwrap().pid()).unwrap().unwrap();
+        // The Captain's process holds 250 MB and a child of it 50 MB, the light worker's 120 MB and the heavy worker's 700 MB.
+        let table = crate::load::Processes::listed(&format!(
+            "{} 1 256000\n{} {0} 51200\n{} 1 122880\n{} 1 716800\n",
+            pid(&captain),
+            u32::MAX - 1,
+            pid(&light),
+            pid(&heavy)
+        ));
+        let each = |table: Option<&crate::load::Processes>| {
+            let warm = m.warming_sessions();
+            let mut each: Vec<(String, u64)> = warm.iter().map(|(kind, ..)| format!("{kind:?}")).zip(warming_of(&warm, table)).collect();
+            each.sort();
+            each
+        };
+        let mb = |kind: &str, mb: u64| (kind.to_owned(), mb);
+        assert_eq!(each(Some(&table)), [mb("Captain", 300), mb("HeavyWorker", 0), mb("LightWorker", 180)], "each takes the rest of its peak over its process tree");
+        assert_eq!(each(None), [mb("Captain", 600), mb("HeavyWorker", 600), mb("LightWorker", 300)], "with no process table, its whole peak");
         m.tab(&captain, |t| t.started = Some(SystemTime::now() - crate::load::WARMING - Duration::from_secs(1))).unwrap();
         m.tab(&heavy, |t| t.started = Some(SystemTime::now() - crate::load::WARMING - Duration::from_secs(1))).unwrap();
-        assert_eq!(m.warming().len(), 1, "a session past the window takes nothing more");
-        assert!((290..300).contains(&m.warming()[0]));
+        assert_eq!(each(Some(&table)), [mb("LightWorker", 180)], "a session past the window takes nothing more");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_global_orchestrators_message_to_a_captain_is_held_by_memory_here_and_where_the_hub_relays_it() {
+        use crate::load::{Memory, Pressure};
+        let (m, dir, captain) = limited_captain("go-memory", TastePatch::default());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        let name = m.machine_ids().1;
+        let reads = |pressure: Option<Pressure>, free: u64| {
+            let memory = Memory { total_mb: Some(32_768), available_mb: Some(free), pressure, os: "macOS" };
+            *m.memory.lock().unwrap() = Arc::new(move || memory);
+        };
+        let here = |request_id: &str| m.send_to_captain(&path, None, "Ship it.", request_id);
+        let relayed = |request_id: &str| m.call(Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: request_id.into(), sender: "Orchestrator".into(), busy: None });
+        for tab in (0..2).map(|_| m.open_tab(Some(path.clone()), false).unwrap()) {
+            m.start_claude(&tab, 80, 24).unwrap();
+        }
+
+        reads(Some(Pressure::Warn), 1_024);
+        for held in [here("r-1").unwrap_err(), relayed("r-2").unwrap_err()] {
+            assert!(held.starts_with(&format!("macOS memory pressure is warn on {name}, and 2 sessions that just started will take about 1.")), "{held}");
+            assert!(held.ends_with(" more of the 1.0 GB it has free, so no new Captain starts there now. The hold lifts once they have warmed up, within about 2 minutes; or send it to another machine or a box."), "{held}");
+        }
+        assert!(!m.view(&captain).unwrap().running, "a fan-out of Captains is held as an agent's is");
+
+        reads(Some(Pressure::Critical), 10_240);
+        for held in [here("r-1").unwrap_err(), relayed("r-2").unwrap_err()] {
+            assert!(held.starts_with(&format!("macOS memory pressure is critical on {name}, and pinned with its sessions and workers uses ")), "{held}");
+        }
+        reads(None, 1_024);
+        for held in [here("r-1").unwrap_err(), relayed("r-2").unwrap_err()] {
+            assert!(held.starts_with(&format!("{name} has 1.0 GB of its 32.0 GB of memory free")) && held.contains(crate::load::HELD_FOR_MEMORY), "{held}");
+        }
+        assert!(!m.view(&captain).unwrap().running);
+
+        reads(Some(Pressure::Normal), 1_024);
+        assert_eq!(here("r-1"), Ok(Handoff::Started { tab: captain.clone() }), "a held message left no trace, so its request_id starts the Captain now");
+        assert!(m.view(&captain).unwrap().running);
+        reads(Some(Pressure::Critical), 1_024);
+        assert_eq!(relayed("r-2"), Ok(json!({ "outcome": "na_fila", "tab": captain, "position": 1 })), "a Captain that runs takes the message under any pressure");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_load_a_machine_reports_reads_its_own_memory_reading() {
+        use crate::load::{Memory, Pressure};
+        let m = machine();
+        let memory = Memory { total_mb: Some(32_768), available_mb: Some(1_024), pressure: Some(Pressure::Warn), os: "macOS" };
+        *m.memory.lock().unwrap() = Arc::new(move || memory);
+        let load = m.state().load;
+        assert_eq!((load.mem_total_mb, load.mem_available_mb), (Some(32_768), Some(1_024)));
     }
 
     #[test]
@@ -12406,12 +12488,12 @@ pub(crate) mod tests {
         for tab in &warm {
             m.start_claude(tab, 80, 24).unwrap();
         }
-        assert_eq!(m.warming().len(), 2);
+        assert_eq!(m.warming_sessions().len(), 2);
 
         reads(&m, Some(Pressure::Warn), 1_024);
         let held = send(&m, &caller, &path).unwrap_err();
         assert!(held.starts_with(&format!("macOS memory pressure is warn on {name}, and 2 sessions that just started will take about 1.")), "{held}");
-        assert!(held.ends_with(" more of the 1.0 GB it has free, so no new Captain starts there now. Wait for a session to finish and try again."), "{held}");
+        assert!(held.ends_with(" more of the 1.0 GB it has free, so no new Captain starts there now. The hold lifts once they have warmed up, within about 2 minutes; or send it to another machine or a box."), "{held}");
         assert!(!m.view(&captain).unwrap().running, "a burst of Captains is not let through together");
 
         reads(&m, None, 1_024);

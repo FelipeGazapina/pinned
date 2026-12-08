@@ -1069,7 +1069,8 @@ pub enum RelayTo {
     /// hub takes it only from a machine whose Capitão tab `report.tab` works in `report.path`.
     Orchestrator { report: CaptainReport },
     /// `text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own
-    /// connection, or the box that already runs it. Taken only from the global orchestrator's host.
+    /// connection, or the box that already runs it. Taken from the global orchestrator's host, and
+    /// from another machine for the Capitão of its own project at `path`.
     CaptainBox {
         repo: String,
         /// None follows the project's and the account's default box size.
@@ -1080,6 +1081,11 @@ pub enum RelayTo {
         sender: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         busy: Option<BusyPolicy>,
+        /// The project on the sending machine whose Capitão memory holds there, so it opens in a
+        /// box instead. The hub takes it only when that machine lists the project at `path` with
+        /// `repo` as its origin.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
     },
     /// A permission, startup trust, or open question escalation routed between machines.
     Escalation { escalation: crate::escalation::RelayEscalation },

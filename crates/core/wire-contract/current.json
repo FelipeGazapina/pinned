@@ -11564,7 +11564,7 @@
                 ]
               },
               {
-                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken only from the global orchestrator's host.",
+                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken from the global orchestrator's host, and\nfrom another machine for the Capitão of its own project at `path`.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -11600,6 +11600,13 @@
                       {
                         "type": "null"
                       }
+                    ]
+                  },
+                  "path": {
+                    "description": "The project on the sending machine whose Capitão memory holds there, so it opens in a\nbox instead. The hub takes it only when that machine lists the project at `path` with\n`repo` as its origin.",
+                    "type": [
+                      "string",
+                      "null"
                     ]
                   }
                 },
@@ -27470,7 +27477,7 @@
                 ]
               },
               {
-                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken only from the global orchestrator's host.",
+                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken from the global orchestrator's host, and\nfrom another machine for the Capitão of its own project at `path`.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -27506,6 +27513,13 @@
                       {
                         "type": "null"
                       }
+                    ]
+                  },
+                  "path": {
+                    "description": "The project on the sending machine whose Capitão memory holds there, so it opens in a\nbox instead. The hub takes it only when that machine lists the project at `path` with\n`repo` as its origin.",
+                    "type": [
+                      "string",
+                      "null"
                     ]
                   }
                 },
@@ -39247,7 +39261,7 @@
                 ]
               },
               {
-                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken only from the global orchestrator's host.",
+                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken from the global orchestrator's host, and\nfrom another machine for the Capitão of its own project at `path`.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -39283,6 +39297,13 @@
                       {
                         "type": "null"
                       }
+                    ]
+                  },
+                  "path": {
+                    "description": "The project on the sending machine whose Capitão memory holds there, so it opens in a\nbox instead. The hub takes it only when that machine lists the project at `path` with\n`repo` as its origin.",
+                    "type": [
+                      "string",
+                      "null"
                     ]
                   }
                 },
@@ -51937,7 +51958,7 @@
                 ]
               },
               {
-                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken only from the global orchestrator's host.",
+                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken from the global orchestrator's host, and\nfrom another machine for the Capitão of its own project at `path`.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -51973,6 +51994,13 @@
                       {
                         "type": "null"
                       }
+                    ]
+                  },
+                  "path": {
+                    "description": "The project on the sending machine whose Capitão memory holds there, so it opens in a\nbox instead. The hub takes it only when that machine lists the project at `path` with\n`repo` as its origin.",
+                    "type": [
+                      "string",
+                      "null"
                     ]
                   }
                 },
