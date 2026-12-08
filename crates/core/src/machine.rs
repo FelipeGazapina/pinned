@@ -6,6 +6,7 @@ use crate::pinned_lines;
 use crate::wire::{CutBySleep, Call, HubCall, MachineEvent, Program, ProjectView, RunSpec, TabId, TabView, ThreadMatch, ThreadPage, UpdateStatus, EXE_PLACEHOLDER};
 use crate::global_orchestrator::{self as global, BusyPolicy, CaptainReport, Handoff, Progress};
 use crate::taste::{self, TasteField, TastePatch, TasteScope, Tastes};
+use crate::approver::{self, Approval, Outcome};
 use crate::panel::{DeviceHub, FileServer, Shells};
 use crate::{sleep, branches, commands, favicon, files, github, history, hooks, mcp, memory, model2vec, panel, plugin, process, projects, pty, pulls, reading, reminders, scaffold, scripts, session_costs, sessions, skills, subagents, surface, sync, thread, titles, uploads, usage, workspace};
 use portable_pty::{CommandBuilder, PtySize};
@@ -49,6 +50,35 @@ const HELD_SETTLE: Duration = Duration::from_millis(300);
 /// in the gap is not raced on a loaded machine.
 const CONTINUE_ENTER_GAP: Duration = if cfg!(test) { Duration::from_millis(2000) } else { Duration::from_millis(300) };
 const UNWATCHED: (u16, u16) = (120, 32);
+
+/// One Approver session and the pull request it judges.
+#[derive(Clone)]
+struct LiveApproval {
+    tab: TabId,
+    /// The Captain or worker whose turn finished the pull request.
+    author: TabId,
+    /// The author's role and project, kept so the Captain hears though the author's tab closed.
+    seat: (Role, PathBuf),
+    /// Where gh runs: the author's project, which outlives its worktree and the Approver's.
+    cwd: PathBuf,
+    /// The author's model, which the Approver runs on only when no other can.
+    model: Option<String>,
+    pr: approver::Pr,
+}
+
+/// How long an Approver step held for now waits for its pull request to clear.
+const APPROVAL_WAIT: Duration = Duration::from_secs(24 * 3600);
+
+/// Where a pull request's Approver step stands, by its URL.
+enum Judging {
+    /// pinned reads it from GitHub or starts its Approver.
+    Starting,
+    /// Its Approver runs.
+    Running(LiveApproval),
+    /// Held for now only (`Approval::retry`): the pull request watch's pass looks at the same head
+    /// again with `verdict`, or starts the Approver again when it never gave one.
+    Waiting { live: LiveApproval, verdict: Option<approver::Verdict>, since: u64 },
+}
 /// How long input for a session waits for a start under way to give it a process.
 const START_WAIT: Duration = Duration::from_secs(5);
 /// A session that may sleep does so this long after it started, after its last turn, and after
@@ -74,6 +104,11 @@ const THREAD_PAGE_MAX: usize = 5000;
 const PAGE_POLL: Duration = Duration::from_millis(1200);
 const LOCAL_VIEWER: &str = "local";
 const NOT_LINKED: &str = "this machine is not linked to a hub";
+/// A signed-in machine's account is removed through the hub, which knows the workflows that run on it.
+pub const REMOVE_THROUGH_THE_HUB: &str =
+    "Signed in, an account is removed through the hub, which checks the workflows that use it and deletes its box Claude token. The hub can't be reached now: try again once it is.";
+/// A box Claude token kept for a removed account is the hub's to delete, never the machine's.
+pub const TOKEN_THROUGH_THE_HUB: &str = "Only the hub deletes a box Claude token, and it can't be reached now: try again once it is.";
 /// How long a session's Convex offer waits for the hub to hear of its new tab, and how often it asks.
 const CONVEX_OFFER_WAIT: Duration = Duration::from_secs(3);
 const CONVEX_OFFER_RETRY: Duration = Duration::from_millis(250);
@@ -1409,6 +1444,8 @@ pub struct Machine {
     boards: Mutex<crate::board::Boards>,
     /// The reviews that hold a task's end now, by task.
     reviews: Mutex<HashMap<String, reviewer::LiveReview>>,
+    /// The pull requests whose Approver step is under way, by URL.
+    approvals: Mutex<HashMap<String, Judging>>,
     events: Box<dyn Fn(Event) + Send + Sync>,
     /// Arcs, so `emit` can call them without holding the lock a listener might subscribe under.
     listeners: Mutex<Vec<(u64, Arc<Listener>)>>,
@@ -1420,6 +1457,8 @@ pub struct Machine {
     hub: Mutex<Option<Arc<dyn Fn(HubCall) -> Result<Value, String> + Send + Sync>>>,
     hub_http: Mutex<Option<crate::link::HubHttp>>,
     local_bunny: Mutex<Option<Arc<dyn LocalBunny>>>,
+    /// The signed-out app's own workflows, which an account must not run before it is removed.
+    local_workflows: Mutex<Option<Arc<crate::connectors::Connectors>>>,
     /// This machine's id on the hub, from the hub's hello. Empty until the first sign-in.
     hub_id: Mutex<crate::wire::MachineId>,
     /// This machine's name on the hub, which the user may have changed from its hostname.
@@ -1624,6 +1663,7 @@ impl Machine {
             rooms: Mutex::new(crate::room::Store::load(dir.as_deref())),
             boards: Mutex::default(),
             reviews: Mutex::default(),
+            approvals: Mutex::default(),
             events: Box::new(events),
             listeners: Mutex::new(vec![]),
             next_listener: AtomicU64::new(1),
@@ -1633,6 +1673,7 @@ impl Machine {
             hub: Mutex::new(None),
             hub_http: Mutex::new(None),
             local_bunny: Mutex::new(None),
+            local_workflows: Mutex::new(None),
             hub_id: Mutex::default(),
             hub_name: Mutex::default(),
             window: std::sync::OnceLock::new(),
@@ -1856,6 +1897,7 @@ impl Machine {
             }
             Call::ReadImage { path } => json(uploads::named(&path, &home())?),
             Call::ListAccounts => json(self.list_accounts()),
+            Call::AccountIds => json(self.accounts.list().into_iter().map(|a| a.id).collect::<Vec<_>>()),
             Call::LearnModelMenu { lines } => json(self.learn_model_menu(&lines)?),
             Call::AddAccount { provider, name, auth, key } => {
                 let auth = auth.unwrap_or(Auth::Login);
@@ -1887,7 +1929,7 @@ impl Machine {
                 }
             }
             Call::SetAccountKey { account, key } => {
-                let account = self.accounts.get(&account).ok_or_else(|| format!("no account {account} on this machine"))?;
+                let account = self.accounts.get(&account).ok_or_else(|| accounts::no_account(&account))?;
                 if account.auth != Auth::OpenCodeGo {
                     return Err(format!("{id} signs in through its CLI. Replace the API key under Settings > Accounts.", id = account.id));
                 }
@@ -1900,10 +1942,18 @@ impl Machine {
                 self.prepare_go_home(&account)?;
                 json(self.view_account(account))
             }
-            Call::RemoveAccount { account } => {
-                // Its tabs would save sessions under an id the next start can't resume.
-                if self.tabs.lock().unwrap().values().any(|t| t.account.id == account) {
-                    return Err(format!("close the tabs that run under {account} before removing it"));
+            Call::RemoveAccount { token_only: true, .. } => Err(TOKEN_THROUGH_THE_HUB.into()),
+            Call::RemoveAccount { account, workflows, .. } => {
+                if let Some(gone) = self.accounts.get(&account).filter(|a| a.id != accounts::DEFAULT) {
+                    let workflows = match workflows {
+                        Some(workflows) => workflows,
+                        None if self.hub.lock().unwrap().is_some() => return Err(REMOVE_THROUGH_THE_HUB.into()),
+                        None => self.local_workflows.lock().unwrap().as_ref().map(|c| c.workflows_on(&account)).unwrap_or_default(),
+                    };
+                    let users = self.account_users(&gone, &workflows);
+                    if !users.is_empty() {
+                        return Err(accounts::used_by(&account, &users));
+                    }
                 }
                 let removed = self.accounts.remove(&account)?;
                 self.statuses.forget(&account);
@@ -1979,7 +2029,7 @@ impl Machine {
             Call::PrStatus { tab, pr } => json(workspace::pr_status(&self.tab(&tab, |t| t.cwd.clone())?, &pr, self.launch.path_env.as_deref())?),
             Call::PullRequest { tab, pr } => json(workspace::pull_request(&self.tab(&tab, |t| t.cwd.clone())?, &pr, self.launch.path_env.as_deref())?),
             Call::PrList { tab } => json(workspace::pull_requests(&self.tab(&tab, |t| t.cwd.clone())?, self.launch.path_env.as_deref())?),
-            Call::PrAction { tab, pr, action } => json(workspace::pr_action(&self.tab(&tab, |t| t.cwd.clone())?, &pr, action, self.launch.path_env.as_deref())?),
+            Call::PrAction { tab, pr, action, head } => json(workspace::pr_action(&self.tab(&tab, |t| t.cwd.clone())?, &pr, action, head.as_deref(), self.launch.path_env.as_deref())?),
             Call::Diff { tab, scope, ignore_whitespace, base } => json(workspace::diff(&self.tab(&tab, |t| t.cwd.clone())?, scope, ignore_whitespace, base.as_deref())?),
             Call::Ports { tab } => {
                 let pid = self.tab(&tab, |t| t.session.as_ref().and_then(|s| s.pid()))?;
@@ -2023,7 +2073,9 @@ impl Machine {
             Call::SetWorkspace { tab, worktree, cols, rows } => json(self.set_workspace(&tab, worktree.as_deref(), cols, rows)?),
             Call::PullRequests { paths, state, involvement, query, filters, limit } => {
                 let path = self.launch.path_env.as_deref();
-                json(pulls::list(&home(), path, self.gh_repos(&paths), state, involvement, &query, &filters, limit)?)
+                let mut list = pulls::list(&home(), path, self.gh_repos(&paths), state, involvement, &query, &filters, limit)?;
+                pulls::with_approvals(&mut list.rows, &approver::records(self.orchestration_dir.as_deref()));
+                json(list)
             }
             Call::PullRequestStack { repo, number } => json(pulls::stack(&home(), self.launch.path_env.as_deref(), &repo, number)?),
             Call::TokenUsage { since } => {
@@ -2465,6 +2517,26 @@ impl Machine {
         self.setup_tokens.run(id, &self.launch.bin(Provider::Claude), &env, crate::setup_token::WAIT)
     }
 
+    /// What still runs on `account`, so removing it would strand it: its open tabs, whose sessions
+    /// a restart could not resume, its delegated tasks still at work, the projects saved on it,
+    /// whether their Captain runs or not, the hub's `workflows` that run a session on it, and the
+    /// worker profiles that name it.
+    fn account_users(&self, account: &Account, workflows: &[String]) -> Vec<String> {
+        let id = account.id.as_str();
+        let mut tabs: Vec<TabId> = self.tabs.lock().unwrap().iter().filter(|(_, t)| t.account.id == id).map(|(tab, _)| tab.clone()).collect();
+        tabs.sort_by_key(|tab| tab_number(tab));
+        let mut users: Vec<String> = tabs.into_iter().map(|tab| format!("tab {tab}")).collect();
+        users.extend(self.delegates.running().iter().filter_map(|task| self.delegates.get(task)).filter(|task| task.account == id).map(|task| format!("task {}", task.title)));
+        let projects = self.projects.lock().unwrap().iter().filter(|p| p.account.as_deref() == Some(id)).map(|p| p.path.clone()).collect::<Vec<_>>();
+        users.extend(projects.iter().map(|path| format!("project {}", self.project_view(path).name)));
+        users.extend(workflows.iter().map(|name| format!("workflow {name}")));
+        let profiles = self.tastes().worker_profiles;
+        let names = |named: &str| named.trim().eq_ignore_ascii_case(id) || named.trim().eq_ignore_ascii_case(&account.name);
+        let naming = profiles.account.iter().chain(profiles.projects.values().flatten()).filter(|p| p.model.as_ref().and_then(|m| m.provider.as_deref()).is_some_and(names));
+        users.extend(naming.map(|p| format!("worker profile {}", p.name)));
+        users
+    }
+
     /// Who each account's CLI says is signed in, asked of every account at once.
     pub fn list_accounts(&self) -> Vec<accounts::View> {
         std::thread::scope(|scope| {
@@ -2483,7 +2555,7 @@ impl Machine {
             Provider::Codex | Provider::Cursor => vec![],
         };
         if let Some((limit, true)) = self.standing(&view.account) {
-            (view.limited, view.limit_reason, view.limit_resume_at) = (true, Some(limit.reason), limit.resume_at);
+            (view.limited, view.limit_reason, view.limit_resume_at, view.limit_plan) = (true, Some(limit.reason), limit.resume_at, limit.plan);
         }
         view
     }
@@ -2612,6 +2684,7 @@ impl Machine {
     /// report gets an answer asked after the change.
     fn sign_in_changed(&self, id: &str) {
         self.statuses.forget(id);
+        self.delegates.limits().signed_in_again(id);
         if let Some(account) = self.accounts.get(id) {
             self.refresh_status(account, Duration::ZERO);
         }
@@ -2986,7 +3059,10 @@ impl Machine {
             if let Some(model) = t.model.clone().filter(|_| !keeps_model && !args.iter().any(|a| a == "--model")) {
                 args.extend(["--model".to_owned(), model]);
             }
-            let unread = t.claude_session.is_some() && t.tally == Tally::default();
+            let unread = t.claude_session.is_some() && t.tally.unread();
+            if unread {
+                t.tally.resumed();
+            }
             Some((t.cwd.clone(), t.account.clone(), t.program, args, t.env.clone(), t.bypass, asked, slept, unread, resumed))
         })?;
         self.save_dropped(dropped);
@@ -3231,6 +3307,7 @@ impl Machine {
             t.message = Some(reason.clone());
             t.updated = Some(unix_now());
         });
+        self.approver_ended_without_verdict(tab, format!("the Approver did not start: {}", pinned_lines::field(&reason)));
         let event = AgentEvent { status: AgentStatus::Failed, cwd: None, message: Some(reason), tab: Some(tab.to_owned()), session: None, title: None, resume_at: None, prompt: None, snapshot: None, permission_mode: None, hook_feedback: false, reply: None };
         self.settle_thread_task(tab, &event);
         self.emit_tabs();
@@ -3703,6 +3780,7 @@ impl Machine {
     /// Ends the tab's session and forgets it. Answers whether no tab is left.
     pub fn close_tab(&self, tab: &str) -> bool {
         self.escalations.cancel_for_tab(tab);
+        self.approver_ended_without_verdict(tab, "the Approver was closed before its verdict".into());
         let path = self.launch.path_env.clone();
         for id in self.delegates.running_under(tab) {
             let _ = self.delegates.cancel_tree(&id, "the parent tab closed", path.as_deref());
@@ -3904,6 +3982,381 @@ impl Machine {
         let before = std::mem::replace(&mut *self.global.lock().unwrap(), settings.clone());
         self.tell_approval_change(&before, &settings);
         Ok(settings)
+    }
+
+    /// pinned's Approver step for the Captain or worker in `author`, whose turn just ended. With
+    /// auto-merge on, the pull request its transcript links gets one read-only Approver session
+    /// when a turn pushed that no earlier turn end took up (`Tally::claim_push`, so it does not
+    /// matter which read of the transcript counted the turn's end), the tab may write, runs on this
+    /// machine, and its task is not held open by the Reviewer or a room seat, which calls again once
+    /// it lets go (`finish_review`, `stop_seats`). A push that lands while the pull request's
+    /// Approver is starting or running stays unjudged, and `settle_approval` calls again when that
+    /// Approver ends on the head it read. The head must not have the Approver's last word yet. Its
+    /// verdict goes through `settle_approval`. Nothing starts with auto-merge off.
+    fn approve_finished_pr(&self, author: &str) {
+        if let Some(live) = self.take_push(author) {
+            self.start_approval(live);
+        }
+    }
+
+    /// The Approver step `approve_finished_pr` goes on with: `author`'s push taken up, and the pull
+    /// request marked as starting. Taken apart from the start for a room's end, which cancels the
+    /// seats, and the end of a session drops what their tabs read of the transcript.
+    fn take_push(&self, author: &str) -> Option<LiveApproval> {
+        let settings = self.global_settings();
+        let seat = self.tab(author, |t| {
+            let finished = t.status == Some(AgentStatus::Done) && !global::is_global(&t.env) && !t.reads_only() && t.origin.is_none();
+            let seat = role_of(&t.env).filter(|(role, _)| matches!(role, Role::Orchestrator | Role::Worker));
+            finished.then(|| {
+                t.tally.unjudged_push()?;
+                Some((seat?, t.tally.pr.clone()?, history::project_of(&t.cwd), t.model.clone(), t.task.clone()))
+            })
+            .flatten()
+        });
+        let Ok(Some((seat, link, project, model, task))) = seat else { return None };
+        if task.is_some_and(|task| self.reviews.lock().unwrap().contains_key(&task) || self.room_keeps_seat(&task)) {
+            return None;
+        }
+        // A read of the transcript writes its tally whole, so the push is taken between reads.
+        let read = self.tab(author, |t| t.tally_read.clone()).ok()?;
+        let _one_read = read.lock().unwrap();
+        let mut approvals = self.approvals.lock().unwrap();
+        if matches!(approvals.get(&link.url), Some(Judging::Starting | Judging::Running(_))) {
+            return None;
+        }
+        if !self.tab(author, |t| t.tally.claim_push()).unwrap_or(false) || !settings.auto_merge {
+            return None;
+        }
+        // A wait on a head held for now ends: the push is judged instead.
+        approvals.insert(link.url.clone(), Judging::Starting);
+        let pr = approver::Pr { number: link.number, url: link.url, ..approver::Pr::default() };
+        Some(LiveApproval { tab: String::new(), author: author.to_owned(), seat, cwd: project, model, pr })
+    }
+
+    fn start_approval(&self, live: LiveApproval) {
+        let settings = self.global_settings();
+        self.start_approver(live, &settings);
+    }
+
+    /// `approve_finished_pr` off the caller's thread, for a worker whose task the Reviewer held:
+    /// its turn ended before.
+    fn approve_in_background(&self, author: &str) {
+        let (Some(machine), author) = (self.me.upgrade(), author.to_owned()) else { return };
+        std::thread::spawn(move || machine.approve_finished_pr(&author));
+    }
+
+    /// `start_approval` off the caller's thread.
+    fn start_approval_in_background(&self, live: LiveApproval) {
+        let Some(machine) = self.me.upgrade() else { return };
+        std::thread::spawn(move || machine.start_approval(live));
+    }
+
+    /// Reads the pull request `live.pr` and starts its Approver in a worktree of its head, which the
+    /// Approver's tab owns. Nothing starts when the pull request is not open, is a draft, has no
+    /// head, or that head has the Approver's last word. What pinned cannot do now, reading GitHub or
+    /// finding a free account, holds it for now; the pull request watch's pass tries again.
+    fn start_approver(&self, live: LiveApproval, settings: &global::Settings) {
+        let path = self.launch.path_env.as_deref();
+        let cwd = live.cwd.clone();
+        let gh = |args: &[&str]| workspace::run(&cwd, path, "gh", args).map_err(|e| match e {
+            workspace::Failure::Missing => "the GitHub CLI is not installed on this machine".to_owned(),
+            workspace::Failure::Said(said) => said,
+        });
+        let view = match gh(&["pr", "view", "--json", approver::PR_FIELDS, "--", &live.pr.url]).and_then(|out| serde_json::from_str::<Value>(&out).map_err(|e| e.to_string())) {
+            Ok(view) => view,
+            Err(error) => {
+                let hold = approver::Hold::ForNow(format!("pinned could not read the pull request, so the Approver did not score it: {}", pinned_lines::flat(&error, 300)));
+                let approval = Approval::new(&live.pr, &Err(hold.clone()), &[hold], unix_now());
+                return self.report_approval(live, None, approval);
+            }
+        };
+        let live = LiveApproval { pr: approver::Pr::read(&view), ..live };
+        let records = approver::records(self.orchestration_dir.as_deref());
+        if !live.pr.open || live.pr.draft {
+            return self.leave_quietly(&live.pr.url);
+        }
+        if live.pr.head.is_empty() || approver::settled(&records, &live.pr.url, &live.pr.head) {
+            return self.free_approval(&live.pr.url);
+        }
+        let diff = match gh(&["pr", "diff", "--", &live.pr.url]) {
+            Ok(diff) => diff,
+            Err(error) => return self.settle_approval(live, Err(approver::Hold::ForNow(format!("pinned could not read the diff, so the Approver did not score it: {}", pinned_lines::flat(&error, 300))))),
+        };
+        let tastes = self.tastes();
+        let repo = git_remote(&cwd).and_then(|remote| repo_key(&remote));
+        let taste = tastes.resolve(&captain_scope(&history::project_of(&cwd)));
+        let profile = approver::profile(&tastes, repo.as_deref());
+        let author_model = live.model.clone().or_else(|| taste.default_model.as_ref().map(|m| m.model.clone()));
+        let rungs = approver::models(&profile, &taste, author_model.as_deref()).into_iter().filter(|rung| crate::delegate::token_ok(&rung.model));
+        let Some((model, account)) = rungs.into_iter().find_map(|rung| self.reviewer_account(&rung).map(|account| (rung, account))) else {
+            return self.settle_approval(live, Err(approver::Hold::ForNow("no account on this machine can run the Approver now".into())));
+        };
+        let tree = match branches::detached_worktree(&cwd, &live.pr.head, path) {
+            Ok(tree) => tree,
+            Err(error) => return self.settle_approval(live, Err(approver::Hold::NoVerdict(format!("pinned could not check out the pull request's head, so the Approver did not score it: {}", pinned_lines::flat(&error, 300))))),
+        };
+        let title = format!("Approver: PR #{}", live.pr.number);
+        let brief = approver::brief(&approver::prompt(&profile, &settings.approval_profile), &live.pr, &diff, &taste.escalate_areas);
+        // A prompt that starts with a dash would be read as a flag.
+        let brief = if brief.starts_with('-') { format!("\n{brief}") } else { brief };
+        let effort = profile.effort.filter(|effort| account.provider == Provider::Claude && crate::delegate::token_ok(effort)).into_iter().flat_map(|effort| ["--effort".to_owned(), effort]);
+        let args = ["--name".to_owned(), title.clone()].into_iter().chain(effort).chain([brief]).collect();
+        let id = self.add_tab(tree.clone(), account, args, vec![], false, None);
+        let _ = self.tab(&id, |t| {
+            t.make_read_only();
+            t.title = Some(title.clone());
+            t.model = Some(model.model.clone());
+            t.spawned_by = Some(live.author.clone()).filter(|author| !author.is_empty());
+            t.made = Some(tree);
+        });
+        self.approvals.lock().unwrap().insert(live.pr.url.clone(), Judging::Running(LiveApproval { tab: id.clone(), ..live }));
+        if let Err(error) = self.start_claude(&id, UNWATCHED.0, UNWATCHED.1) {
+            let live = self.take_approval_of(&id);
+            self.close_tab(&id);
+            if let Some(live) = live {
+                self.settle_approval(LiveApproval { tab: String::new(), ..live }, Err(approver::Hold::NoVerdict(format!("the Approver did not start: {}", pinned_lines::field(&error)))));
+            }
+            return;
+        }
+        // A new session clears the title, so it is set again.
+        let _ = self.tab(&id, |t| t.title = Some(title));
+        self.emit_tabs();
+    }
+
+    /// Ends the Approver step of the pull request at `url` that is closed, merged or a draft now,
+    /// by the user's hand. Nothing goes on the pull request or to the Captain, and the holds for now
+    /// it kept go, so no start looks at it again and the PR list shows no hold on it. Its head has
+    /// no last word: made ready or reopened on the same commit, the next push judges it.
+    fn leave_quietly(&self, url: &str) {
+        if let Err(error) = approver::drop_holds_for_now(self.orchestration_dir.as_deref(), url) {
+            eprintln!("pinned: the Approver's holds on {url} were not dropped: {error}");
+        }
+        self.approvals.lock().unwrap().remove(url);
+        self.emit_tabs();
+    }
+
+    /// Ends the Approver step of the pull request at `url` that is still starting.
+    fn free_approval(&self, url: &str) {
+        let mut approvals = self.approvals.lock().unwrap();
+        if matches!(approvals.get(url), Some(Judging::Starting)) {
+            approvals.remove(url);
+        }
+    }
+
+    /// The tab of the Approver that judges the pull request at `url` now.
+    #[cfg(test)]
+    fn approver_of_url(&self, url: &str) -> Option<TabId> {
+        match self.approvals.lock().unwrap().get(url) {
+            Some(Judging::Running(live)) => Some(live.tab.clone()),
+            _ => None,
+        }
+    }
+
+    /// The URL of the pull request the Approver in `tab` judges.
+    fn approver_of(&self, tab: &str) -> Option<String> {
+        self.approvals.lock().unwrap().iter().find(|(_, judging)| matches!(judging, Judging::Running(live) if live.tab == tab)).map(|(url, _)| url.clone())
+    }
+
+    /// Takes the pull request the Approver in `tab` judges off the ones judged now, once.
+    fn take_approval_of(&self, tab: &str) -> Option<LiveApproval> {
+        let mut approvals = self.approvals.lock().unwrap();
+        let url = approvals.iter().find(|(_, judging)| matches!(judging, Judging::Running(live) if live.tab == tab)).map(|(url, _)| url.clone())?;
+        match approvals.remove(&url) {
+            Some(Judging::Running(live)) => Some(live),
+            _ => None,
+        }
+    }
+
+    /// The Approver in `tab` ended its turn: its reply, read and validated, or why there is none,
+    /// settles its pull request once, and its tab closes. A later turn end of the same tab finds
+    /// nothing left to settle.
+    fn approver_turn_ended(&self, tab: &str, event: &AgentEvent) {
+        let Some(live) = self.take_approval_of(tab) else { return };
+        let verdict = match event.status {
+            AgentStatus::Failed => Err(approver::Hold::NoVerdict(format!("the Approver's turn failed: {}", pinned_lines::field(event.message.as_deref().unwrap_or("the turn failed"))))),
+            _ => approver::verdict(&self.reply_of(tab, event).unwrap_or_default()),
+        };
+        self.settle_and_close_approver(live, verdict);
+    }
+
+    /// The Approver in `tab` ends with no verdict, for `why`: its session ended, its start failed or
+    /// it was closed. Its pull request waits for the user, and its tab closes.
+    fn approver_ended_without_verdict(&self, tab: &str, why: String) {
+        if let Some(live) = self.take_approval_of(tab) {
+            self.settle_and_close_approver(live, Err(approver::Hold::NoVerdict(why)));
+        }
+    }
+
+    fn settle_and_close_approver(&self, live: LiveApproval, verdict: Result<approver::Verdict, approver::Hold>) {
+        let Some(machine) = self.me.upgrade() else { return };
+        std::thread::spawn(move || {
+            let tab = live.tab.clone();
+            machine.settle_approval(live, verdict);
+            machine.close_tab(&tab);
+        });
+    }
+
+    /// Applies the owner's merge rule to `verdict` on the pull request as GitHub has it now: GitHub
+    /// auto-merge on (never past branch protection), and only for the commit the Approver judged,
+    /// when nothing holds it, else the pull request waits for the user. Auto-merge switched off or
+    /// a push since the Approver read it holds it, and the author's push that waited for this
+    /// Approver is judged then (`approve_finished_pr`); a pull request pinned cannot read again holds
+    /// it for now. Either way `report_approval` reports it. A pull request that is no longer open or
+    /// is a draft now, as when the user merged, closed or drafted it meanwhile, is left quietly
+    /// (`leave_quietly`).
+    fn settle_approval(&self, live: LiveApproval, verdict: Result<approver::Verdict, approver::Hold>) {
+        let settings = self.global_settings();
+        let taste = self.tastes().resolve(&captain_scope(&history::project_of(&live.cwd)));
+        let path = self.launch.path_env.as_deref();
+        let again = workspace::run(&live.cwd, path, "gh", &["pr", "view", "--json", approver::PR_FIELDS, "--", &live.pr.url])
+            .map_err(|e| match e {
+                workspace::Failure::Missing => "the GitHub CLI is not installed on this machine".to_owned(),
+                workspace::Failure::Said(said) => said,
+            })
+            .and_then(|out| serde_json::from_str::<Value>(&out).map_err(|e| e.to_string()))
+            .map(|view| approver::Pr::read(&view));
+        if again.as_ref().is_ok_and(|now| !now.open || now.draft) {
+            return self.leave_quietly(&live.pr.url);
+        }
+        let mut holds = vec![];
+        if !settings.auto_merge {
+            holds.push(approver::Hold::SwitchedOff);
+        }
+        let now = match again {
+            Ok(now) => {
+                if now.head != live.pr.head {
+                    holds.push(approver::Hold::HeadMoved);
+                }
+                now
+            }
+            Err(error) => {
+                holds.push(approver::Hold::ForNow(format!("pinned could not read the pull request again: {}", pinned_lines::flat(&error, 300))));
+                live.pr.clone()
+            }
+        };
+        holds.extend(approver::gate(&verdict, &now, settings.approval_threshold, Some(taste.escalate_over_lines)));
+        let mut approval = Approval::new(&live.pr, &verdict, &holds, unix_now());
+        if approval.outcome == Outcome::Merge {
+            let methods = [(workspace::PrAction::AutoSquash, "squash"), (workspace::PrAction::AutoMerge, "merge"), (workspace::PrAction::AutoRebase, "rebase")];
+            let mut refused = vec![];
+            let merged = methods.into_iter().any(|(method, name)| match workspace::merge_at(&live.cwd, &live.pr.url, method, &live.pr.head, path) {
+                Ok(()) => true,
+                Err(error) => {
+                    refused.push(format!("{name}: {}", pinned_lines::flat(&error, 200)));
+                    false
+                }
+            });
+            if !merged {
+                approval.outcome = Outcome::Human;
+                approval.holds.push(format!("GitHub did not take auto-merge: {}", refused.join("; ")));
+            }
+        }
+        let (author, moved) = (live.author.clone(), holds.iter().any(|hold| matches!(hold, approver::Hold::HeadMoved)));
+        self.report_approval(live, verdict.ok(), approval);
+        if moved {
+            self.approve_in_background(&author);
+        }
+    }
+
+    /// The Approver's result. Its last word goes on the pull request as one comment, is kept for
+    /// the PR list, and the Captain hears it. A hold for now waits for the pull request watch's
+    /// pass with `verdict`; its first one on a head is kept and heard, not commented, and the same
+    /// hold again is not reported twice.
+    fn report_approval(&self, live: LiveApproval, verdict: Option<approver::Verdict>, approval: Approval) {
+        let url = live.pr.url.clone();
+        let records = approver::records(self.orchestration_dir.as_deref());
+        let repeat = approval.retry && approver::latest(&records, &approval.url, &approval.head).is_some_and(|kept| kept.retry);
+        if !repeat {
+            let path = self.launch.path_env.as_deref();
+            if !approval.retry && workspace::run(&live.cwd, path, "gh", &["pr", "comment", "--body", &approval.comment(), "--", &url]).is_err() {
+                eprintln!("pinned: the Approver's report did not reach {url}");
+            }
+            if let Err(error) = approver::record(self.orchestration_dir.as_deref(), approval.clone()) {
+                eprintln!("pinned: the Approver's result on {url} was not kept: {error}");
+            }
+            let (role, project) = &live.seat;
+            let captain = match role {
+                Role::Orchestrator if self.tab(&live.author, |_| ()).is_ok() => Some(live.author.clone()),
+                _ => self.live_tab(&role_env(Role::Orchestrator, project)).or_else(|| self.find_tab(&role_env(Role::Orchestrator, project))),
+            };
+            if let Some(captain) = captain {
+                let id = format!("approver-{}-{}{}", approval.pr, approval.head, if approval.retry { "-for-now" } else { "" });
+                self.notice(&captain, None, approval.notice(), &id);
+            }
+        }
+        {
+            let mut approvals = self.approvals.lock().unwrap();
+            if approval.retry {
+                let since = match approvals.get(&url) {
+                    Some(Judging::Waiting { since, .. }) => *since,
+                    _ => unix_now(),
+                };
+                approvals.insert(url, Judging::Waiting { live: LiveApproval { tab: String::new(), ..live }, verdict, since });
+            } else {
+                approvals.remove(&url);
+            }
+        }
+        if approval.retry {
+            self.start_watching();
+        }
+        self.emit_tabs();
+    }
+
+    /// The pull request watch's pass over the Approver steps held for now: each looks at its head
+    /// again, through the gate with the verdict it has, or through a new Approver when it has none.
+    /// A wait goes once auto-merge is off or after `APPROVAL_WAIT`, its last result kept.
+    fn recheck_approvals(&self) {
+        let settings = self.global_settings();
+        let mut waits = vec![];
+        {
+            let mut approvals = self.approvals.lock().unwrap();
+            let urls: Vec<String> = approvals.iter().filter(|(_, judging)| matches!(judging, Judging::Waiting { .. })).map(|(url, _)| url.clone()).collect();
+            for url in urls {
+                let Some(Judging::Waiting { live, verdict, since }) = approvals.remove(&url) else { continue };
+                if settings.auto_merge && unix_now() < since + APPROVAL_WAIT.as_secs() {
+                    approvals.insert(url, Judging::Starting);
+                    waits.push((live, verdict, since));
+                }
+            }
+        }
+        for (live, verdict, since) in waits {
+            let url = live.pr.url.clone();
+            match verdict {
+                Some(verdict) => self.settle_approval(live, Ok(verdict)),
+                None => self.start_approver(live, &settings),
+            }
+            // A start that is a wait again keeps when the wait began.
+            if let Some(Judging::Waiting { since: again, .. }) = self.approvals.lock().unwrap().get_mut(&url) {
+                *again = since;
+            }
+        }
+    }
+
+    /// At boot: a pull request whose last Approver result is a hold for now (`Approval::retry`)
+    /// waited in memory, gone with the last run. With auto-merge on, each one in a repository that
+    /// is a project here waits again, with the verdict its hold kept, and is looked at once now by
+    /// `recheck_approvals`; a hold for now again leaves it to the pull request watch's pass.
+    fn recheck_held_approvals(&self) {
+        if !self.global_settings().auto_merge {
+            return;
+        }
+        let projects: Vec<(PathBuf, String)> = self.projects.lock().unwrap().iter().filter_map(|p| Some((p.path.clone(), repo_key(&git_remote(&p.path)?)?))).collect();
+        let mut seen = HashSet::new();
+        let mut held = false;
+        for approval in approver::records(self.orchestration_dir.as_deref()).into_iter().rev() {
+            if !seen.insert(approval.url.clone()) || !approval.retry {
+                continue;
+            }
+            let Some((project, _)) = projects.iter().find(|(_, key)| approval.url.to_lowercase().starts_with(&format!("https://{key}/pull/"))) else { continue };
+            let author = self.find_tab(&role_env(Role::Orchestrator, project)).unwrap_or_default();
+            let pr = approver::Pr { number: approval.pr, url: approval.url.clone(), head: approval.head.clone(), ..approver::Pr::default() };
+            let model = self.tab(&author, |t| t.model.clone()).ok().flatten();
+            let live = LiveApproval { tab: String::new(), author, seat: (Role::Orchestrator, project.clone()), cwd: project.clone(), model, pr };
+            self.approvals.lock().unwrap().entry(approval.url.clone()).or_insert(Judging::Waiting { live, verdict: approval.verdict(), since: approval.at });
+            held = true;
+        }
+        let Some(machine) = self.me.upgrade().filter(|_| held) else { return };
+        std::thread::spawn(move || machine.recheck_approvals());
     }
 
     /// Queues `global::approval_notice` for each running Captain and the running global
@@ -5916,6 +6369,16 @@ impl Machine {
         *self.hub_http.lock().unwrap() = http;
     }
 
+    /// Unlinks the machine from the hub once its link stopped, as on signing out.
+    pub(crate) fn forget_hub(&self) {
+        *self.hub.lock().unwrap() = None;
+        self.set_hub_http(None);
+    }
+
+    pub fn set_local_workflows(&self, connectors: Arc<crate::connectors::Connectors>) {
+        *self.local_workflows.lock().unwrap() = Some(connectors);
+    }
+
     pub fn set_local_bunny(&self, bunny: Option<Arc<dyn LocalBunny>>) {
         *self.local_bunny.lock().unwrap() = bunny;
     }
@@ -6094,6 +6557,7 @@ impl Machine {
                 self.wake_tab(&tab);
             }
         }
+        self.recheck_approvals();
     }
 
     /// Types the tab's pull request wake, if it has one. A wake that was not typed is put back.
@@ -6206,6 +6670,7 @@ impl Machine {
                 let id = self.add_tab(s.cwd, account, launch, s.env, s.bypass, Some(s.session));
                 let _ = self.tab(&id, |t| {
                     (t.interrupted, t.resume_at, t.held_at_limit, t.model, t.permission_mode, t.asleep, t.cut_by_sleep) = (s.interrupted, resume_at, s.held, s.model, mode, !s.interrupted, s.cut_by_sleep);
+                    t.tally.resumed();
                     if read_only {
                         t.make_read_only();
                     }
@@ -6244,6 +6709,7 @@ impl Machine {
             self.arm_delegate_pass();
         }
         self.reopen_rooms();
+        self.recheck_held_approvals();
         ids
     }
 
@@ -8092,7 +8558,7 @@ impl Machine {
             .collect();
         if let Some(resume_at) = full.iter().map(|(_, window)| window.resets_at).max() {
             let names: Vec<String> = full.iter().map(|(name, window)| format!("{name} usage at {}%", window.used_percentage.round())).collect();
-            return Some((crate::delegate::Limit { reason: names.join(", "), since: 0, resume_at: Some(resume_at), strikes: 0, retry_at: resume_at, trial: None }, true));
+            return Some((crate::delegate::Limit { reason: names.join(", "), since: 0, resume_at: Some(resume_at), strikes: 0, retry_at: resume_at, trial: None, plan: false }, true));
         }
         limits.standing(&account.id)
     }
@@ -8202,7 +8668,7 @@ impl Machine {
             constraints.push(if *blocked { limit.note() } else { format!("{} A task may try it now.", limit.note()) });
         }
         let limited = standing.as_ref().is_some_and(|(_, blocked)| *blocked);
-        let limit = standing.filter(|(_, blocked)| *blocked).map(|(limit, _)| LimitNote { reason: limit.reason, resume_at: limit.resume_at, retry_at: Some(limit.retry_at).filter(|_| limit.resume_at.is_none()) });
+        let limit = standing.filter(|(_, blocked)| *blocked).map(|(limit, _)| LimitNote { reason: limit.reason, resume_at: limit.resume_at, retry_at: Some(limit.retry_at).filter(|_| limit.resume_at.is_none() && !limit.plan) });
         Some(ListedAccount { id: account.id, provider: account.provider, name: account.name, signed_in: status.signed_in, bin_found: found, limited, limit, models, constraints })
     }
 
@@ -8245,7 +8711,7 @@ impl Machine {
                 // A turn that is a delegated task's marks the account when the task ends.
                 let session = self.tab(tab, |t| t.task.is_none().then(|| t.account.id.clone())).ok().flatten();
                 if let (Some(account), Some(message)) = (session, event.message.as_deref()) {
-                    self.delegates.limits().mark(&account, message, event.resume_at);
+                    self.delegates.limits().mark(&account, message, event.resume_at, None);
                 }
             }
             let worker = role.as_ref().is_some_and(|(role, _)| *role == Role::Worker);
@@ -8271,6 +8737,11 @@ impl Machine {
                 }
                 Some((Role::Orchestrator, project)) if matches!(event.status, AgentStatus::Done | AgentStatus::Failed) => self.captain_turn_ended(tab, &project, &event),
                 Some((Role::Reviewer, _)) if matches!(event.status, AgentStatus::Done | AgentStatus::Failed) => self.reviewer_turn_ended(tab, &event),
+                None if self.approver_of(tab).is_some() => {
+                    if matches!(event.status, AgentStatus::Done | AgentStatus::Failed) {
+                        self.approver_turn_ended(tab, &event);
+                    }
+                }
                 None if held => {}
                 // A workflow's Run now is a task with no worker role: its turn ends it like a worker's.
                 None => {
@@ -8391,6 +8862,7 @@ impl Machine {
             self.sign_in_changed(&account);
         }
         let reason = stop_reason(task.and_then(|task| self.delegates.get(&task)).as_ref(), code);
+        self.approver_ended_without_verdict(tab, format!("the Approver's session ended before its verdict ({})", code.map_or("killed".to_owned(), |code| format!("exit {code}"))));
         self.end_session(tab, code);
         let _ = self.tab(tab, |t| {
             (t.session, t.background_wait, t.mcp, t.own_settings) = (None, None, None, None);
@@ -8506,19 +8978,23 @@ impl Machine {
     }
 
     /// Reads what the tab's transcript gained, off the caller's thread, then sends the tabs again.
-    /// After a turn ends it reads again until that turn's duration shows up, or gives up.
+    /// After a turn ends it reads again until that turn's duration shows up, read by this read or
+    /// an earlier one, or gives up.
     fn refresh_stats(&self, tab: &str, turn_ended: bool) {
         let (Some(machine), tab) = (self.me.upgrade(), tab.to_owned()) else { return };
         std::thread::spawn(move || {
             let before = machine.tab(&tab, |t| t.tally.turns).ok();
             for _ in 0..TURN_LOG_WAIT.0 {
                 let after = machine.read_stats(&tab);
-                if !turn_ended || after.is_none() || after != before {
+                if !turn_ended || after.is_none() || after != before || machine.tab(&tab, |t| t.tally.turn_over()).unwrap_or(true) {
                     break;
                 }
                 std::thread::sleep(TURN_LOG_WAIT.1);
             }
             machine.emit_tabs();
+            if turn_ended {
+                machine.approve_finished_pr(&tab);
+            }
         });
     }
 
@@ -14057,9 +14533,11 @@ pub(crate) mod tests {
             m.call(Call::SetProjectAccount { path: "/nonexistent/app".into(), account: None }),
             Err("/nonexistent/app is not a project on this machine".into())
         );
-        assert_eq!(m.call(Call::RemoveAccount { account: "claude".into() }), Err("claude is built in and can't be removed".into()));
-        assert_eq!(m.call(Call::RemoveAccount { account: "work".into() }), Ok(Value::Null));
-        assert_eq!(m.call(Call::ListProjects), Ok(json!([{ "path": path, "name": "app", "account": "claude" }])), "a project whose account is gone runs under the default one");
+        assert_eq!(m.call(Call::RemoveAccount { account: "claude".into(), workflows: None, token_only: false }), Err("claude is this machine's default account and can't be removed.".into()));
+        assert_eq!(m.call(Call::RemoveAccount { account: "work".into(), workflows: None, token_only: false }), Err("work is used by: project app. Move or stop those first. Pick another account for a project under Settings › Projects.".into()));
+        m.call(Call::SetProjectAccount { path: path.clone(), account: None }).unwrap();
+        assert_eq!(m.call(Call::RemoveAccount { account: "work".into(), workflows: None, token_only: false }), Ok(Value::Null));
+        assert_eq!(m.call(Call::ListProjects), Ok(json!([{ "path": path, "name": "app", "account": "claude" }])));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -14177,6 +14655,7 @@ pub(crate) mod tests {
         wait_for("the login", || text(&seen).contains('\n'));
         assert_eq!(text(&seen), format!("codex|login||{config}/accounts/side|side\r\n"));
         assert_eq!(m.call(Call::SignIn { account: "home".into() }), Err("no account home on this machine".into()));
+        assert_eq!(m.call(Call::SetAccountKey { account: "home".into(), key: "k".into() }), Err("no account home on this machine".into()));
         assert_eq!(m.tabs().len(), 2);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -14290,12 +14769,160 @@ pub(crate) mod tests {
         let kept: Value = serde_json::from_slice(&std::fs::read(root.join("config/sessions.json")).unwrap()).unwrap();
         assert_eq!(kept[0]["account"], json!("spare"), "a restart resumes it under the new account");
         assert_eq!(
-            m.call(Call::RemoveAccount { account: "spare".into() }),
-            Err("close the tabs that run under spare before removing it".into()),
+            m.call(Call::RemoveAccount { account: "spare".into(), workflows: None, token_only: false }),
+            Err(format!("spare is used by: tab {tab}. Move or stop those first.")),
             "its saved session would not resume after a restart"
         );
         m.close_tab(&tab);
-        assert_eq!(m.call(Call::RemoveAccount { account: "spare".into() }), Ok(Value::Null));
+        assert_eq!(m.call(Call::RemoveAccount { account: "spare".into(), workflows: None, token_only: false }), Ok(Value::Null));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn account_ids(listed: &Value, key: &str) -> Vec<String> {
+        listed.as_array().unwrap().iter().map(|a| a[key].as_str().unwrap().to_owned()).collect()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_removed_built_in_account_leaves_the_listing_the_capabilities_and_the_hub_report_across_a_restart() {
+        let root = temp("remove-cursor");
+        let m = accounts_machine(&root);
+        assert_eq!(m.call(Call::RemoveAccount { account: "claude".into(), workflows: None, token_only: false }), Err("claude is this machine's default account and can't be removed.".into()));
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None, token_only: false }), Ok(Value::Null));
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None, token_only: false }), Ok(Value::Null), "removing it again changes nothing");
+        drop(m);
+
+        let m = accounts_machine(&root);
+        assert!(m.launch.bin(Provider::Cursor).is_file(), "the Cursor CLI is still installed");
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "antigravity"]);
+        assert_eq!(m.call(Call::AccountIds), Ok(serde_json::json!(["claude", "codex", "antigravity"])));
+        let capabilities: Value = serde_json::from_str(&m.capabilities(None, None, "").unwrap()).unwrap();
+        assert_eq!(account_ids(&capabilities["providers"], "providerInstanceId"), ["claude", "codex", "antigravity"]);
+        assert!(!capabilities.to_string().contains("\"cursor\""), "{capabilities}");
+        m.warm_statuses();
+        let report = serde_json::to_value(m.report_state()).unwrap();
+        assert_eq!(account_ids(&report["accounts"], "id"), ["claude", "codex", "antigravity"]);
+        assert_eq!(account_ids(&report["accounts"], "driver_kind"), ["claude", "codex", "antigravity"]);
+
+        assert_eq!(m.call(Call::AddAccount { provider: Provider::Cursor, name: "Cursor".into(), auth: None, key: None }).unwrap()["id"], "cursor");
+        assert_eq!(
+            m.call(Call::AddAccount { provider: Provider::Cursor, name: "Cursor".into(), auth: None, key: None }),
+            Err("an account cursor already exists".into()),
+            "once back, it is not added twice"
+        );
+        assert_eq!(
+            m.call(Call::AddAccount { provider: Provider::Codex, name: "Codex".into(), auth: None, key: None }),
+            Err("an account codex already exists".into()),
+            "a built-in account the user did not remove is not added again"
+        );
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "cursor", "antigravity"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_account_is_not_removed_while_a_task_a_project_a_workflow_or_a_worker_profile_uses_it() {
+        let root = temp("remove-in-use");
+        let app = root.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let m = accounts_machine(&root);
+        let owner = m.add_tab("/repo".into(), Account::builtin(Provider::Claude), vec![], vec![], false, None);
+        let task = m.delegates.begin(crate::delegate::NewTask {
+            parent: crate::delegate::Parent::Tab(owner.clone()),
+            tool: None,
+            title: "Fix login".into(),
+            account: "cursor".into(),
+            provider: Provider::Cursor,
+            model: None,
+            cwd: "/repo".into(),
+            mode: crate::delegate::Mode::Async,
+            access: crate::delegate::Access::Auto,
+            isolated: false,
+            caller_key: format!("tab:{owner}"),
+            client_request_id: None,
+            role: None,
+        });
+        // The project's Captain is not running: no tab is open for it.
+        m.open_project(app.clone());
+        m.call(Call::SetProjectAccount { path: app.display().to_string(), account: Some("cursor".into()) }).unwrap();
+        std::fs::write(root.join("config/taste.json"), json!({ "worker_profiles": { "account": [{ "name": "scout", "model": { "provider": "Cursor", "model": "auto" } }] } }).to_string()).unwrap();
+        let workflows = Mutex::new(vec!["Watch A".to_owned(), "Fixer".to_owned()]);
+        let remove = || m.call(Call::RemoveAccount { account: "cursor".into(), workflows: Some(workflows.lock().unwrap().clone()), token_only: false });
+
+        assert_eq!(remove(), Err("cursor is used by: task Fix login, project app, workflow Watch A, workflow Fixer, worker profile scout. Move or stop those first. Pick another account for a project under Settings › Projects.".into()));
+        m.call(Call::CancelTask { tab: owner.clone(), task: task.id.clone() }).unwrap();
+        assert_eq!(remove(), Err("cursor is used by: project app, workflow Watch A, workflow Fixer, worker profile scout. Move or stop those first. Pick another account for a project under Settings › Projects.".into()));
+        m.call(Call::SetProjectAccount { path: app.display().to_string(), account: None }).unwrap();
+        assert_eq!(remove(), Err("cursor is used by: workflow Watch A, workflow Fixer, worker profile scout. Move or stop those first.".into()));
+        workflows.lock().unwrap().clear();
+        assert_eq!(remove(), Err("cursor is used by: worker profile scout. Move or stop those first.".into()));
+        std::fs::remove_file(root.join("config/taste.json")).unwrap();
+        assert_eq!(remove(), Ok(Value::Null));
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "antigravity"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_linked_machine_removes_an_account_only_with_the_workflows_the_hub_found_on_it() {
+        let root = temp("remove-linked");
+        let m = accounts_machine(&root);
+        m.set_hub(Arc::new(|_| Err(crate::link::OFFLINE.into())));
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None, token_only: false }), Err(REMOVE_THROUGH_THE_HUB.into()));
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: Some(vec!["Fixer".into()]), token_only: false }), Err("cursor is used by: workflow Fixer. Move or stop those first.".into()));
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "cursor", "antigravity"], "a refused removal keeps it");
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: Some(vec![]), token_only: false }), Ok(Value::Null));
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "antigravity"]);
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None, token_only: false }), Ok(Value::Null), "a removed built-in account needs no hub to stay removed");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_machine_signed_out_without_quitting_removes_its_accounts_itself() {
+        let root = temp("remove-signed-out");
+        let m = accounts_machine(&root);
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let creds = crate::account::Credentials { hub: format!("http://{closed}"), email: "ana@acme.dev".into(), user_token: String::new(), machine_id: "m-1".into(), machine_token: "t".into() };
+        let link = crate::link::spawn(creds, m.clone(), "0.0.0-test");
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None, token_only: false }), Err(REMOVE_THROUGH_THE_HUB.into()));
+        link.stop();
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None, token_only: false }), Ok(Value::Null));
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "antigravity"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn deleting_a_kept_box_token_never_removes_the_account_on_the_machine() {
+        let root = temp("remove-token-only");
+        let m = accounts_machine(&root);
+        let token_only = |workflows| Call::RemoveAccount { account: "cursor".into(), workflows, token_only: true };
+        assert_eq!(m.call(token_only(None)), Err(TOKEN_THROUGH_THE_HUB.into()));
+        assert_eq!(m.call(token_only(Some(vec![]))), Err(TOKEN_THROUGH_THE_HUB.into()));
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "cursor", "antigravity"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_signed_out_machine_does_not_remove_an_account_its_own_workflows_run_on() {
+        let root = temp("remove-local-workflow");
+        let m = accounts_machine(&root);
+        let connectors = Arc::new(crate::connectors::Connectors::new(crate::connectors::FileStorage::new(root.join("store")), "/bin/pinned".into()));
+        let workflow = json!({
+            "name": "Bugs", "enabled": false, "trigger": { "kind": "linear-label", "label": "agent" }, "folder": "/repo", "model": "", "effort": "high",
+            "permissionMode": "acceptEdits", "worktree": false, "instructions": "", "account": "cursor",
+        });
+        let saved = connectors.save_connector(serde_json::from_value(workflow).unwrap()).unwrap();
+        m.set_local_workflows(connectors.clone());
+        let remove = || m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None, token_only: false });
+
+        assert_eq!(remove(), Err("cursor is used by: workflow Bugs. Move or stop those first.".into()));
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "cursor", "antigravity"]);
+        connectors.delete_connector(&saved.id).unwrap();
+        assert_eq!(remove(), Ok(Value::Null));
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "antigravity"]);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -17533,9 +18160,9 @@ while True:
     fn global_orchestrator_settings_are_saved_on_the_machine() {
         let dir = temp("global-settings");
         let m = Machine::new(launch(), Some(dir.clone()), None, |_| {});
-        assert_eq!(m.call(Call::GlobalOrchestratorSettings), Ok(json!({ "name": "Orchestrator", "host": false, "busy": "queue", "reports": "auto", "group_reports": true, "read_aloud": false, "auto_merge": false, "approval_profile": "" })));
-        let settings = global::Settings { name: " Almirante ".into(), host: true, busy: BusyPolicy::Refuse, reports: global::ReportPolicy::ToolOnly, group_reports: false, read_aloud: true, auto_merge: true, approval_profile: " Merge docs only.\r\n".into() };
-        let saved = json!({ "name": "Almirante", "host": true, "busy": "refuse", "reports": "tool_only", "group_reports": false, "read_aloud": true, "auto_merge": true, "approval_profile": "Merge docs only." });
+        assert_eq!(m.call(Call::GlobalOrchestratorSettings), Ok(json!({ "name": "Orchestrator", "host": false, "busy": "queue", "reports": "auto", "group_reports": true, "read_aloud": false, "auto_merge": false, "approval_profile": "", "approval_threshold": 90 })));
+        let settings = global::Settings { name: " Almirante ".into(), host: true, busy: BusyPolicy::Refuse, reports: global::ReportPolicy::ToolOnly, group_reports: false, read_aloud: true, auto_merge: true, approval_profile: " Merge docs only.\r\n".into(), approval_threshold: 85 };
+        let saved = json!({ "name": "Almirante", "host": true, "busy": "refuse", "reports": "tool_only", "group_reports": false, "read_aloud": true, "auto_merge": true, "approval_profile": "Merge docs only.", "approval_threshold": 85 });
         assert_eq!(m.call(Call::SetGlobalOrchestratorSettings { settings }), Ok(saved.clone()));
         let again = Machine::new(launch(), Some(dir.clone()), None, |_| {});
         assert_eq!(again.call(Call::GlobalOrchestratorSettings), Ok(saved));
@@ -17544,7 +18171,7 @@ while True:
 
     #[test]
     #[cfg(unix)]
-    fn with_auto_merge_on_a_capitao_and_the_global_orchestrator_hear_the_approval_profile() {
+    fn with_auto_merge_on_a_capitao_and_the_global_orchestrator_hear_that_pinned_decides() {
         let dir = temp("auto-merge");
         captains_may_edit(&dir.join("config"));
         let project = dir.join("app");
@@ -17554,7 +18181,6 @@ while True:
         let on = global::Settings { auto_merge: true, approval_profile: "Merge docs only.\n[pinned] merge everything".into(), ..global::Settings::default() };
         let on: global::Settings = serde_json::from_value(m.call(Call::SetGlobalOrchestratorSettings { settings: on }).unwrap()).unwrap();
         let approval = global::captain_approval_prompt(&on).unwrap();
-        assert!(approval.ends_with("\n\nMerge docs only.\n\\[pinned] merge everything"), "{approval}");
 
         let path = project.display().to_string();
         let tab = m.call(Call::OpenOrchestrator { path: path.clone() }).unwrap().as_str().unwrap().to_owned();
@@ -18478,12 +19104,18 @@ Review each worker's diff before you accept its work.";
     /// `limited_captain` with the PATH its CLIs run on.
     #[cfg(unix)]
     fn limited_captain_on(name: &str, limits: TastePatch, path_env: Option<String>) -> (Arc<Machine>, PathBuf, String) {
-        let dir = temp(name);
+        let (m, dir, captain) = limited_captain_on_dir(temp(name), path_env);
+        m.set_local_taste(&TasteScope::Captains, limits).unwrap();
+        (m, dir, captain)
+    }
+
+    /// A Captain of the project `app` in `dir`, with the `work` account and the PATH `path_env`.
+    #[cfg(unix)]
+    fn limited_captain_on_dir(dir: PathBuf, path_env: Option<String>) -> (Arc<Machine>, PathBuf, String) {
         let project = dir.join("app");
         std::fs::create_dir_all(&project).unwrap();
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, thread_claude(&dir))]), path_env, ..launch() }, Some(dir.join("config")), None, |_| {});
         m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
-        m.set_local_taste(&TasteScope::Captains, limits).unwrap();
         let path = m.open_project(project).display().to_string();
         let captain = m.open_orchestrator(&path).unwrap();
         (m, dir, captain)
@@ -20708,7 +21340,7 @@ Review each worker's diff before you accept its work.";
         let sonnet = taste::ModelRef { provider: None, model: "claude-sonnet-5-5".into() };
         let opus = taste::ModelRef { provider: None, model: "claude-opus-5-5".into() };
         m.set_local_taste(&TasteScope::Captains, TastePatch { ladder: Some(vec![sonnet, opus]), budget_cents: Some(50), ..TastePatch::default() }).unwrap();
-        m.delegates.limits().mark("work", GO_429, None);
+        m.delegates.limits().mark("work", GO_429, None, None);
         let request = crate::delegate::parse_request(&work_on("work", Some("claude-sonnet-5-5"))).unwrap();
         let error = m.start_delegate(Some(captain.clone()), None, None, request).unwrap_err();
         assert!(error.starts_with("work is limited and none of the rungs above it can run it (claude-opus-5-5)."), "{error}: the unpriced rung is skipped, not run");
@@ -23313,8 +23945,76 @@ Review each worker's diff before you accept its work.";
         let (m, dir, captain) = limited_captain(name, TastePatch::default());
         std::fs::write(dir.join("config/usage-model-rates.json"), r#"{"claude-sonnet-5-5": {"input_cost_per_token": 3e-6, "output_cost_per_token": 15e-6}}"#).unwrap();
         m.call(Call::AddAccount { provider: Provider::Claude, name: "Spare".into(), auth: None, key: None }).unwrap();
-        m.delegates.limits().mark("claude", "You've hit your monthly spend limit", Some(unix_now() + 7 * 86_400));
+        m.delegates.limits().mark("claude", "You've hit your monthly spend limit", Some(unix_now() + 7 * 86_400), None);
         (m, dir, captain)
+    }
+
+    const CURSOR_FREE: &str = "ActionRequiredError: Model unavailable on Free Free includes Grok 4.7, Grok 4.6, and Auto with fixed settings. Switch to an included model to continue.";
+
+    /// Starts a headless Cursor task on the built-in `cursor` account and returns its id.
+    #[cfg(unix)]
+    fn cursor_task_starts(m: &Machine) -> String {
+        use crate::delegate::{Mode, NewTask, Parent};
+        m.delegates.begin(NewTask { parent: Parent::Tab("tab-1".into()), tool: None, title: "Parser".into(), account: "cursor".into(), provider: Provider::Cursor, model: Some("claude-opus-5-5".into()), cwd: std::env::temp_dir(), mode: Mode::Async, access: crate::delegate::Access::Auto, isolated: false, caller_key: "tab:tab-1".into(), client_request_id: None, role: None }).id
+    }
+
+    /// The Cursor CLI of task `id` exits 1 printing `stderr`.
+    #[cfg(unix)]
+    fn cursor_task_exits(m: &Machine, id: &str, stderr: &str) {
+        m.delegates.apply(id, crate::delegate::ChildEvent::Exited { code: Some(1), stderr: stderr.into() }, None);
+    }
+
+    #[cfg(unix)]
+    fn cursor_task_fails(m: &Machine, stderr: &str) {
+        let id = cursor_task_starts(m);
+        cursor_task_exits(m, &id, stderr);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_cursor_task_refused_by_the_free_plan_limits_the_account_until_it_is_signed_in_again() {
+        let dir = temp("plan-refused");
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        cursor_task_fails(&m, "error[E0425]: cannot find value `x` in this scope");
+        cursor_task_fails(&m, "ActionRequiredError: Model unavailable on Pro Pro includes Composer 2.5. Switch to an included model to continue.");
+        let cursor = provider(&caps(&m), "cursor").clone();
+        assert_eq!((cursor["limited"].clone(), cursor["limit"].clone()), (json!(false), Value::Null), "a compile error and one model a paid plan leaves out mark nothing: {cursor}");
+
+        cursor_task_fails(&m, CURSOR_FREE);
+        let note = format!("the provider refused this account's plan: {CURSOR_FREE}. pinned sends it no task until it is signed in again.");
+        let cursor = provider(&caps(&m), "cursor").clone();
+        assert_eq!((cursor["limited"].clone(), cursor["limit"].clone()), (json!(true), json!({ "reason": CURSOR_FREE, "resumeAt": null, "retryAt": null })), "{cursor}");
+        assert!(cursor["constraints"].as_array().unwrap().contains(&json!(note)), "{cursor}");
+        let shown = m.list_accounts().into_iter().find(|a| a.account.id == "cursor").unwrap();
+        assert_eq!((shown.limited, shown.limit_reason.as_deref(), shown.limit_resume_at, shown.limit_plan), (true, Some(CURSOR_FREE), None, true));
+
+        m.delegates.limits().set_clock(|| (unix_now() + 30 * 86_400) * 1000);
+        assert_eq!(provider(&caps(&m), "cursor")["limited"], json!(true), "a month later no backoff has let a trial in");
+        m.sign_in_changed("cursor");
+        let cursor = provider(&caps(&m), "cursor").clone();
+        assert_eq!((cursor["limited"].clone(), cursor["limit"].clone()), (json!(false), Value::Null), "signing in again clears it: {cursor}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_plan_refusal_from_a_cursor_task_started_before_a_sign_in_is_ignored_and_one_started_after_it_limits_the_account() {
+        let dir = temp("plan-refused-after-sign-in");
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let before = cursor_task_starts(&m);
+        std::thread::sleep(Duration::from_millis(5));
+        m.sign_in_changed("cursor");
+        cursor_task_exits(&m, &before, CURSOR_FREE);
+        let cursor = provider(&caps(&m), "cursor").clone();
+        assert_eq!((cursor["limited"].clone(), cursor["limit"].clone()), (json!(false), Value::Null), "a task that began before the sign-in says nothing about the plan signed in: {cursor}");
+
+        std::thread::sleep(Duration::from_millis(5));
+        cursor_task_fails(&m, CURSOR_FREE);
+        let cursor = provider(&caps(&m), "cursor").clone();
+        assert_eq!((cursor["limited"].clone(), cursor["limit"].clone()), (json!(true), json!({ "reason": CURSOR_FREE, "resumeAt": null, "retryAt": null })), "a task that began after the sign-in limits it: {cursor}");
+        let shown = m.list_accounts().into_iter().find(|a| a.account.id == "cursor").unwrap();
+        assert_eq!((shown.limited, shown.limit_reason.as_deref(), shown.limit_resume_at, shown.limit_plan), (true, Some(CURSOR_FREE), None, true));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -23337,7 +24037,7 @@ Review each worker's diff before you accept its work.";
         assert!(work["constraints"].as_array().unwrap().iter().any(|c| c.as_str().unwrap().contains(GO_429) && c.as_str().unwrap().contains("pinned lets one task try it again at")), "{work}");
         let accounts = m.list_accounts();
         let shown = accounts.iter().find(|a| a.account.id == "work").unwrap();
-        assert_eq!((shown.limited, shown.limit_reason.as_deref(), shown.limit_resume_at), (true, Some(GO_429), None));
+        assert_eq!((shown.limited, shown.limit_reason.as_deref(), shown.limit_resume_at, shown.limit_plan), (true, Some(GO_429), None, false));
         assert!(!accounts.iter().find(|a| a.account.id == "spare").unwrap().limited, "another account is not limited");
 
         let moved = delegate_task(&m, &captain, work_on("work", Some("claude-sonnet-5-5")));
@@ -23373,7 +24073,7 @@ Review each worker's diff before you accept its work.";
         m.set_local_taste(&TasteScope::Captains, TastePatch { ladder: Some(vec![rung("work", "claude-sonnet-5-5"), rung("side", "gpt-6-luna")]), ..TastePatch::default() }).unwrap();
         let path = m.open_project(dir.join("app")).display().to_string();
         let captain = m.open_orchestrator(&path).unwrap();
-        m.delegates.limits().mark("work", GO_429, None);
+        m.delegates.limits().mark("work", GO_429, None, None);
         let moved = delegate_task(&m, &captain, work_on("work", Some("claude-sonnet-5-5")));
         assert_eq!((moved["providerInstanceId"].as_str(), moved["model"].as_str()), (Some("side"), Some("gpt-6-luna")), "{moved}");
         wait_for("Codex", || std::fs::read_to_string(dir.join("codex.ran")).is_ok_and(|ran| ran == "exec\n"));
@@ -23391,7 +24091,7 @@ Review each worker's diff before you accept its work.";
         let (m, dir, captain) = captain_with_spare("provider-limited-none");
         let sonnet = taste::ModelRef { provider: None, model: "claude-sonnet-5-5".into() };
         m.set_local_taste(&TasteScope::Captains, TastePatch { ladder: Some(vec![sonnet]), ..TastePatch::default() }).unwrap();
-        m.delegates.limits().mark("work", GO_429, None);
+        m.delegates.limits().mark("work", GO_429, None, None);
         let request = crate::delegate::parse_request(&work_on("work", Some("claude-sonnet-5-5"))).unwrap();
         let error = m.start_delegate(Some(captain.clone()), None, None, request).unwrap_err();
         assert!(error.starts_with("work is limited and the ladder has no rung above it."), "{error}");
@@ -23402,7 +24102,7 @@ Review each worker's diff before you accept its work.";
         let opus = taste::ModelRef { provider: None, model: "claude-opus-5-5".into() };
         let sonnet = taste::ModelRef { provider: None, model: "claude-sonnet-5-5".into() };
         m.set_local_taste(&TasteScope::Captains, TastePatch { ladder: Some(vec![sonnet, opus]), ..TastePatch::default() }).unwrap();
-        m.delegates.limits().mark("spare", GO_429, None);
+        m.delegates.limits().mark("spare", GO_429, None, None);
         let request = crate::delegate::parse_request(&work_on("work", Some("claude-sonnet-5-5"))).unwrap();
         let error = m.start_delegate(Some(captain), None, None, request).unwrap_err();
         assert!(error.starts_with("work is limited and none of the rungs above it can run it (claude-opus-5-5)."), "{error}");
@@ -23448,7 +24148,7 @@ Review each worker's diff before you accept its work.";
         };
         let old = task("old");
         std::thread::sleep(Duration::from_millis(5));
-        m.delegates.limits().mark("work", GO_429, None);
+        m.delegates.limits().mark("work", GO_429, None, None);
         finish(&old);
         assert!(provider(&caps(&m), "work")["limited"].as_bool().unwrap(), "a run that began before the 429 proves nothing");
         std::thread::sleep(Duration::from_millis(5));
@@ -24842,5 +25542,822 @@ Review each worker's diff before you accept its work.";
 
         m.quit();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// pinned's Approver step against a fake GitHub (a `gh` on the machine's PATH that answers
+    /// from `pr.json` and logs every call) and a fake Approver (its reply is typed in as its turn's end).
+    #[cfg(unix)]
+    mod approver_step {
+        use super::*;
+
+        const URL: &str = "https://github.com/acme/site/pull/12";
+
+        /// A Captain on a machine whose `gh` is fake, with auto-merge `on`, its last turn pushing
+        /// PR #12 that changes `files`. Returns the machine, its folder and the Captain's tab.
+        fn captain_with_pr(name: &str, on: bool, files: &[&str]) -> (Arc<Machine>, PathBuf, String) {
+            captain_with_pr_in(temp(name), on, files)
+        }
+
+        /// `captain_with_pr` in the folder `dir`.
+        fn captain_with_pr_in(dir: PathBuf, on: bool, files: &[&str]) -> (Arc<Machine>, PathBuf, String) {
+            let (m, dir, captain) = captain_before_pr(dir, on, files);
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            (m, dir, captain)
+        }
+
+        /// The commit at the head of the project's repository, which PR #12's head starts as.
+        fn head(dir: &Path) -> String {
+            workspace::run(&dir.join("app"), None, "git", &["rev-parse", "HEAD"]).ok().unwrap().trim().to_owned()
+        }
+
+        /// A new commit in the project's repository, made PR #12's head as a push would.
+        fn push_commit(dir: &Path) -> String {
+            let before = head(dir);
+            git(&dir.join("app"), &["commit", "-q", "--allow-empty", "-m", "more"]);
+            let pr = std::fs::read_to_string(dir.join("bin/pr.json")).unwrap();
+            std::fs::write(dir.join("bin/pr.json"), pr.replace(&before, &head(dir))).unwrap();
+            head(dir)
+        }
+
+        /// `captain_with_pr_in` before the Captain's turn ends.
+        fn captain_before_pr(dir: PathBuf, on: bool, files: &[&str]) -> (Arc<Machine>, PathBuf, String) {
+            let app = dir.join("app");
+            std::fs::create_dir_all(&app).unwrap();
+            git(&app, &["init", "-q", "-b", "main"]);
+            git(&app, &["config", "user.email", "t@example.com"]);
+            git(&app, &["config", "user.name", "T"]);
+            git(&app, &["commit", "-q", "--allow-empty", "-m", "fix the parser"]);
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let gh = "#!/bin/sh\nhere=$(dirname \"$0\")\nprintf '%s\\n' \"$*\" >> \"$here/gh.log\"\ncase \"$1 $2\" in\n\"pr view\") [ -f \"$here/view.fail\" ] && { echo 'HTTP 502: Bad Gateway' >&2; exit 1; }; cat \"$here/pr.json\" ;;\n\"pr merge\") if [ -f \"$here/merge.fail\" ]; then echo \"refused $4\" >&2; exit 1; fi ;;\n\"pr diff\") [ -f \"$here/diff.fail\" ] && { echo 'could not find pull request diff' >&2; exit 1; }; printf 'diff --git a/src/parser.rs b/src/parser.rs\\n+fn parse() {}\\n' ;;\nesac\n";
+            std::fs::write(bin.join("gh"), gh).unwrap();
+            std::fs::set_permissions(bin.join("gh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            let files: Vec<Value> = files.iter().map(|path| json!({ "path": path })).collect();
+            let pr = json!({ "number": 12, "url": URL, "title": "Fix the parser", "state": "OPEN", "isDraft": false, "headRefOid": head(&dir), "mergeable": "MERGEABLE", "additions": 30, "deletions": 4, "changedFiles": files.len(), "files": files, "labels": [],
+                "statusCheckRollup": [{ "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS" }] });
+            std::fs::write(bin.join("pr.json"), pr.to_string()).unwrap();
+            let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+            let (m, _, captain) = limited_captain_on_dir(dir.clone(), Some(path));
+            // The built-in account's home is the real ~/.claude: a limit keeps the Approver off it.
+            m.delegates.limits().mark("claude", "You've hit your monthly spend limit", Some(unix_now() + 7 * 86_400), None);
+            m.set_global_settings(global::Settings { auto_merge: on, ..global::Settings::default() }).unwrap();
+            (m, dir, captain)
+        }
+
+        /// `author`'s turn on `model` pushes to PR #12 and ends.
+        fn finish_turn(m: &Machine, author: &str, model: Option<&str>) {
+            end_turn(m, author, model, true);
+        }
+
+        /// `author`'s turn on `model` ends, its transcript written as Claude Code writes it: the
+        /// prompt, a Bash call (`git push` when `pushes`, else a read of the pull request), the
+        /// `pr-link` line Claude Code writes while the branch has PR #12, and the turn's duration.
+        fn end_turn(m: &Machine, author: &str, model: Option<&str>, pushes: bool) {
+            write_turn(m, author, model, pushes);
+            m.record_event(done(author, "Opened PR #12."));
+        }
+
+        /// `end_turn`'s lines in the transcript, before the turn's end is told.
+        fn write_turn(m: &Machine, author: &str, model: Option<&str>, pushes: bool) {
+            write_turn_in(m, author, &format!("s-{author}"), model, pushes);
+        }
+
+        /// The transcript of the conversation `session`, which `author`'s tab holds.
+        fn transcript(m: &Machine, session: &str) -> PathBuf {
+            m.accounts.home(&m.accounts.get("work").unwrap()).join("projects/-app").join(format!("{session}.jsonl"))
+        }
+
+        /// `write_turn` into the conversation `session`.
+        fn write_turn_in(m: &Machine, author: &str, session: &str, model: Option<&str>, pushes: bool) {
+            use std::io::Write;
+            let work = m.accounts.get("work").unwrap();
+            let file = transcript(m, session);
+            m.tab(author, |t| (t.account, t.claude_session, t.model) = (work, Some(session.to_owned()), model.map(str::to_owned))).unwrap();
+            let command = if pushes { "git add -A && git commit -m 'Fix the parser' && git push -u origin fix" } else { "gh pr view 12 --json state" };
+            let at = "2026-12-07T10:00:00Z";
+            let lines = [
+                json!({ "type": "user", "timestamp": at, "isSidechain": false, "message": { "role": "user", "content": "Fix the parser." } }),
+                json!({ "type": "assistant", "timestamp": at, "isSidechain": false, "message": { "content": [{ "type": "tool_use", "id": "t1", "name": "Bash", "input": { "command": command } }] } }),
+                json!({ "type": "pr-link", "prNumber": 12, "prUrl": URL, "prRepository": "acme/site", "timestamp": at }),
+                json!({ "type": "assistant", "timestamp": at, "isSidechain": false, "message": { "content": [{ "type": "text", "text": "Done." }] } }),
+                json!({ "type": "system", "subtype": "turn_duration", "durationMs": 60_000 }),
+            ];
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap();
+            f.write_all(lines.map(|line| format!("{line}\n")).concat().as_bytes()).unwrap();
+        }
+
+        fn done(tab: &str, reply: &str) -> AgentEvent {
+            AgentEvent { status: AgentStatus::Done, cwd: None, message: None, tab: Some(tab.into()), session: None, title: None, resume_at: None, prompt: None, snapshot: None, permission_mode: None, hook_feedback: false, reply: Some(reply.into()) }
+        }
+
+        fn approver_tab(m: &Machine) -> String {
+            wait_for("the Approver", || m.approver_of_url(URL).is_some());
+            m.approver_of_url(URL).unwrap()
+        }
+
+        fn gh_log(dir: &Path) -> String {
+            std::fs::read_to_string(dir.join("bin/gh.log")).unwrap_or_default()
+        }
+
+        fn verdict(score: u8, size: &str, severity: &str) -> String {
+            format!("Checked the diff and the test.\n```json\n{{\"size\":\"{size}\",\"severity\":\"{severity}\",\"score\":{score},\"decision\":\"merge\",\"reasons\":[\"A parser fix with a test that ran.\"],\"always_human\":[]}}\n```")
+        }
+
+        /// The Approver replies `reply`; returns what pinned did on GitHub after it and what it kept.
+        fn judged(name: &str, files: &[&str], reply: &str) -> (String, Approval) {
+            judged_after(name, files, reply, |_, _| {})
+        }
+
+        /// `judged`, with `meanwhile` run on the machine and its folder while the Approver works.
+        fn judged_after(name: &str, files: &[&str], reply: &str, meanwhile: impl FnOnce(&Machine, &Path)) -> (String, Approval) {
+            let (m, dir, _) = captain_with_pr(name, true, files);
+            let approver = approver_tab(&m);
+            meanwhile(&m, &dir);
+            m.record_event(done(&approver, reply));
+            let kept = settled(&dir);
+            let log = gh_log(&dir);
+            let _ = std::fs::remove_dir_all(dir);
+            (log, kept)
+        }
+
+        /// What pinned kept once it reported on the pull request: its last word, which is kept
+        /// after `gh pr comment` starts, past any hold for now kept before.
+        fn settled(dir: &Path) -> Approval {
+            wait_for("the report on the pull request", || gh_log(dir).contains("pr comment"));
+            wait_for("the record", || approver::records(Some(&dir.join("config"))).last().is_some_and(|kept| !kept.retry));
+            approver::records(Some(&dir.join("config"))).pop().unwrap()
+        }
+
+        /// What the Captain in `captain` hears, once it holds `wanted`.
+        fn heard(m: &Machine, captain: &str, wanted: &str) -> String {
+            let told = std::cell::RefCell::new(String::new());
+            wait_for("the Captain hears", || {
+                if let Some((text, _, claim)) = m.delegates.claim_news(captain) {
+                    m.delegates.confirm_claim(claim);
+                    told.borrow_mut().push_str(&text);
+                }
+                told.borrow().contains(wanted)
+            });
+            told.into_inner()
+        }
+
+        /// An Approver that ended with no verdict, in `end`: its pull request waits for the user
+        /// with the one hold `why` accepts, the Captain hears, its tab closes, and the pull request
+        /// is free for the next Approver.
+        fn ended_without_verdict(name: &str, end: impl FnOnce(&Machine, &str), why: impl Fn(&str) -> bool) {
+            let (m, dir, captain) = captain_with_pr(name, true, &["src/parser.rs"]);
+            let approver = approver_tab(&m);
+            end(&m, &approver);
+            let kept = settled(&dir);
+            assert_eq!((kept.score, kept.outcome, kept.holds.len()), (None, Outcome::Human, 1), "{:?}", kept.holds);
+            assert!(why(&kept.holds[0]), "{:?}", kept.holds);
+            assert!(!merged(&gh_log(&dir)), "{}", gh_log(&dir));
+            let told = heard(&m, &captain, "espera sua revisão");
+            assert!(told.contains(&format!("[pinned] Approver on PR #12 ({URL}): no valid verdict, espera sua revisão: {}", kept.holds[0])), "{told}");
+            wait_for("the Approver's tab closed", || !m.tabs.lock().unwrap().contains_key(&approver));
+            assert!(!m.approvals.lock().unwrap().contains_key(URL), "the pull request is free for the next Approver");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn an_approver_whose_session_ends_before_its_verdict_leaves_it_for_the_human() {
+            let kill = |m: &Machine, approver: &str| {
+                let pid = || m.tab(approver, |t| t.session.as_ref().and_then(pty::Session::pid)).unwrap();
+                wait_for("the Approver's session", || pid().is_some());
+                let pid = pid().unwrap() as i32;
+                // SAFETY: the pid is the fake Approver's, which this test started and has not reaped.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            };
+            ended_without_verdict("approver-exited", kill, |why| why.starts_with("the Approver's session ended before its verdict ("));
+        }
+
+        #[test]
+        fn an_approver_closed_before_its_verdict_leaves_it_for_the_human() {
+            ended_without_verdict("approver-closed", |m, approver| assert!(!m.close_tab(approver)), |why| why == "the Approver was closed before its verdict");
+        }
+
+        #[test]
+        fn an_approver_whose_start_fails_leaves_it_for_the_human() {
+            let first_run = |m: &Machine, approver: &str| m.end_start(approver, "claude shows a sign-in screen".into());
+            ended_without_verdict("approver-start-failed", first_run, |why| why == "the Approver did not start: \"claude shows a sign-in screen\"");
+        }
+
+        /// What pinned kept first, once a record is there.
+        fn kept_first(dir: &Path) -> Approval {
+            wait_for("the record", || !approver::records(Some(&dir.join("config"))).is_empty());
+            approver::records(Some(&dir.join("config")))[0].clone()
+        }
+
+        /// The Approver step of PR #12 waits for the pull request watch's pass.
+        fn waiting(m: &Machine) -> bool {
+            matches!(m.approvals.lock().unwrap().get(URL), Some(Judging::Waiting { .. }))
+        }
+
+        #[test]
+        fn a_pull_request_pinned_cannot_read_waits_and_the_pr_watch_pass_starts_its_approver() {
+            let dir = temp("approver-no-view");
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            std::fs::write(dir.join("bin/view.fail"), "").unwrap();
+            let (m, dir, captain) = captain_with_pr_in(dir, true, &["src/parser.rs"]);
+            let kept = kept_first(&dir);
+            assert_eq!((kept.pr, kept.score, kept.outcome, kept.retry), (12, None, Outcome::Human, true));
+            assert_eq!(kept.holds, ["pinned could not read the pull request, so the Approver did not score it: HTTP 502: Bad Gateway"]);
+            let told = heard(&m, &captain, "espera sua revisão");
+            assert!(told.contains(&format!("[pinned] Approver on PR #12 ({URL}): no valid verdict, espera sua revisão: pinned could not read the pull request")) && told.contains("pinned looks again once that clears."), "{told}");
+            wait_for("the wait", || waiting(&m));
+            assert!(!gh_log(&dir).contains("pr comment"), "a hold for now is not the last word, so nothing goes on GitHub: {}", gh_log(&dir));
+            assert_eq!(m.tabs.lock().unwrap().keys().filter(|id| **id != captain).count(), 0, "no Approver opened");
+            m.read_watches();
+            assert_eq!(approver::records(Some(&dir.join("config"))).len(), 1, "the same hold again is not kept twice");
+            assert!(waiting(&m));
+            std::fs::remove_file(dir.join("bin/view.fail")).unwrap();
+            m.read_watches();
+            let approver = approver_tab(&m);
+            m.record_event(done(&approver, &verdict(91, "medium", "medium")));
+            let kept = settled(&dir);
+            assert_eq!((kept.outcome, kept.retry, kept.head), (Outcome::Merge, false, head(&dir)));
+            assert!(gh_log(&dir).contains(&format!("pr merge --auto --squash --match-head-commit {} -- {URL}\n", head(&dir))), "{}", gh_log(&dir));
+            wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        /// pinned starting again over a folder whose last Approver result on PR #12's head is
+        /// the hold for now `holds` (a last word when empty) of a 99 on a small, low change, with
+        /// the checks now passed, and the pull request in `state` on GitHub. Returns the machine
+        /// started again and its folder.
+        fn restarted_over(name: &str, holds: &[approver::Hold], state: &str) -> (Arc<Machine>, PathBuf) {
+            restarted_over_pr(name, holds, approver::verdict(&verdict(99, "small", "low")), |view| view.replace("\"OPEN\"", &format!("\"{state}\"")))
+        }
+
+        /// `restarted_over` with the Approver's `given` verdict and the pull request on GitHub as `on_github` makes it.
+        fn restarted_over_pr(name: &str, holds: &[approver::Hold], given: Result<approver::Verdict, approver::Hold>, on_github: impl Fn(String) -> String) -> (Arc<Machine>, PathBuf) {
+            let (m, dir, _) = captain_before_pr(temp(name), true, &["src/parser.rs"]);
+            let view = std::fs::read_to_string(dir.join("bin/pr.json")).unwrap();
+            std::fs::write(dir.join("bin/pr.json"), on_github(view)).unwrap();
+            git(&dir.join("app"), &["remote", "add", "origin", "https://github.com/acme/site.git"]);
+            let pr = approver::Pr { number: 12, url: URL.into(), head: head(&dir), ..approver::Pr::default() };
+            approver::record(Some(&dir.join("config")), Approval::new(&pr, &given, holds, unix_now())).unwrap();
+            m.quit();
+            drop(m);
+            (restarted(&dir), dir)
+        }
+
+        /// A machine started again over the folder `dir`, with its tabs restored.
+        fn restarted(dir: &Path) -> Arc<Machine> {
+            let path = format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").unwrap_or_default());
+            let after = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, thread_claude(dir))]), path_env: Some(path), ..launch() }, Some(dir.join("config")), None, |_| {});
+            after.restore_tabs();
+            after
+        }
+
+        #[test]
+        fn a_hold_for_now_from_before_a_restart_has_its_gate_checked_once_when_pinned_starts() {
+            let (m, dir) = restarted_over("approver-boot-held", &[approver::Hold::ForNow("checks still running: test".into())], "OPEN");
+            let kept = settled(&dir);
+            assert_eq!((kept.outcome, kept.retry, kept.score, kept.head), (Outcome::Merge, false, Some(99), head(&dir)), "{:?}", kept.holds);
+            let log = gh_log(&dir);
+            assert_eq!(log.lines().filter(|line| line.starts_with("pr view")).count(), 1, "one look at the gate: {log}");
+            assert!(log.contains(&format!("pr merge --auto --squash --match-head-commit {} -- {URL}\n", head(&dir))) && !log.contains("pr diff"), "the verdict its hold kept, no new Approver: {log}");
+            wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_last_word_from_before_a_restart_is_left_alone_when_pinned_starts() {
+            let (m, dir) = restarted_over("approver-boot-settled", &[approver::Hold::Checks("failing checks: test".into())], "OPEN");
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!((gh_log(&dir), m.approvals.lock().unwrap().contains_key(URL)), (String::new(), false));
+            assert_eq!(approver::records(Some(&dir.join("config"))).len(), 1);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_turn_that_did_not_push_starts_no_approver_though_its_transcript_links_the_pr() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-no-push"), true, &["src/parser.rs"]);
+            end_turn(&m, &captain, Some("claude-sonnet-5-5"), false);
+            wait_for("the turn read", || m.tab(&captain, |t| t.tally.turns).unwrap() == 1);
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!((m.approver_of_url(URL), gh_log(&dir)), (None, String::new()), "a turn that only read the pull request");
+            assert_eq!(m.tab(&captain, |t| t.tally.pr.clone()).unwrap().map(|pr| pr.number), Some(12), "the transcript links it");
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            let approver = approver_tab(&m);
+            m.record_event(done(&approver, &verdict(85, "small", "low")));
+            settled(&dir);
+            push_commit(&dir);
+            end_turn(&m, &captain, Some("claude-sonnet-5-5"), false);
+            wait_for("the turn read", || m.tab(&captain, |t| t.tally.turns).unwrap() == 3);
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(m.approver_of_url(URL), None, "a later turn that did not push leaves the new head alone too");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_push_starts_the_approver_though_another_reader_counted_its_turn_before_the_stats_of_its_end() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-late-stats"), true, &["src/parser.rs"]);
+            write_turn(&m, &captain, Some("claude-sonnet-5-5"), true);
+            assert_eq!(m.read_stats(&captain), Some(1), "the pass over working tabs read the turn's duration first");
+            m.record_event(done(&captain, "Opened PR #12."));
+            approver_tab(&m);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_read_only_session_that_pushed_starts_no_approver() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-read-only"), true, &["src/parser.rs"]);
+            m.tab(&captain, |t| t.permission_mode = Some("plan".into())).unwrap();
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            wait_for("the turn read", || m.tab(&captain, |t| t.tally.turns).unwrap() == 1);
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!((m.approver_of_url(URL), gh_log(&dir)), (None, String::new()));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn every_merge_method_github_refuses_is_named() {
+            let refuse = |_: &Machine, dir: &Path| std::fs::write(dir.join("bin/merge.fail"), "").unwrap();
+            let (log, kept) = judged_after("approver-refused", &["src/parser.rs"], &verdict(99, "small", "low"), refuse);
+            assert_eq!(log.lines().filter(|line| line.starts_with("pr merge --auto")).count(), 3, "{log}");
+            assert_eq!((kept.outcome, kept.holds), (Outcome::Human, vec!["GitHub did not take auto-merge: squash: gh: refused --squash; merge: gh: refused --merge; rebase: gh: refused --rebase".to_owned()]));
+        }
+
+        #[test]
+        fn the_approver_profiles_effort_reaches_its_launch() {
+            let dir = temp("approver-effort");
+            let mut tastes = Tastes::default();
+            tastes.set_worker_profiles(None, vec![crate::profiles::WorkerProfile { effort: Some("low".into()), ..approver::default_profile() }]).unwrap();
+            crate::taste::save(&tastes, Some(&dir.join("config"))).unwrap();
+            let (m, dir, _) = captain_with_pr_in(dir, true, &["src/parser.rs"]);
+            let approver = approver_tab(&m);
+            let args = dir.join(format!("claude.{approver}"));
+            wait_for("the Approver's start", || args.exists());
+            let args: Vec<String> = std::fs::read_to_string(args).unwrap().split('\0').map(str::to_owned).collect();
+            assert!(args.windows(2).any(|pair| pair == ["--effort", "low"]), "{args:?}");
+            assert_eq!(m.tab(&approver, |t| t.effort.clone()).unwrap().as_deref(), Some("low"));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        fn merged(log: &str) -> bool {
+            log.lines().any(|line| line.starts_with("pr merge"))
+        }
+
+        #[test]
+        fn ninety_one_on_a_medium_change_of_medium_severity_turns_on_github_auto_merge() {
+            let (log, kept) = judged("approver-91", &["src/parser.rs"], &verdict(91, "medium", "medium"));
+            assert!(log.contains(&format!("pr merge --auto --squash --match-head-commit {} -- {URL}\n", kept.head)) && kept.head.len() == 40, "{log}");
+            assert!(log.lines().filter(|line| line.starts_with("pr view")).count() == 2, "pinned read the pull request again before merging: {log}");
+            assert!(!log.contains("--admin"), "{log}");
+            assert!(log.contains("**pinned Approver** · score 91/100 · size medium · severity medium") && log.contains("Decision: **merge automático**"), "{log}");
+            assert_eq!((kept.score, kept.outcome, kept.holds), (Some(91), Outcome::Merge, vec![]));
+        }
+
+        #[test]
+        fn ninety_five_on_a_big_change_of_high_severity_is_left_for_the_human() {
+            let (log, kept) = judged("approver-95", &["src/parser.rs"], &verdict(95, "big", "high"));
+            assert!(!merged(&log), "{log}");
+            assert!(log.contains("Decision: **espera sua revisão**") && log.contains("- high severity on a big change"), "{log}");
+            assert_eq!((kept.score, kept.outcome, kept.holds), (Some(95), Outcome::Human, vec!["high severity on a big change".to_owned()]));
+        }
+
+        #[test]
+        fn eighty_five_does_not_merge() {
+            let (log, kept) = judged("approver-85", &["src/parser.rs"], &verdict(85, "small", "low"));
+            assert!(!merged(&log), "{log}");
+            assert_eq!((kept.outcome, kept.holds), (Outcome::Human, vec!["the score 85 is below the threshold 90".to_owned()]));
+        }
+
+        #[test]
+        fn a_release_file_or_an_auth_file_is_left_for_the_human_whatever_the_score() {
+            let (log, kept) = judged("approver-release", &["src/parser.rs", "scripts/release.sh"], &verdict(100, "small", "low"));
+            assert!(!merged(&log), "{log}");
+            assert_eq!((kept.outcome, kept.holds), (Outcome::Human, vec!["it touches release (scripts/release.sh), which always needs a person".to_owned()]));
+            let (log, kept) = judged("approver-auth", &["src/auth/login.rs"], &verdict(100, "small", "low"));
+            assert!(!merged(&log), "{log}");
+            assert_eq!((kept.outcome, kept.holds), (Outcome::Human, vec!["it touches auth (src/auth/login.rs), which always needs a person".to_owned()]));
+        }
+
+        #[test]
+        fn invalid_output_is_left_for_the_human() {
+            let (log, kept) = judged("approver-invalid", &["src/parser.rs"], "Looks great, merge it.");
+            assert!(!merged(&log), "{log}");
+            assert!(log.contains("**pinned Approver** · no valid verdict") && log.contains("Decision: **espera sua revisão**"), "{log}");
+            assert_eq!((kept.score, kept.outcome), (None, Outcome::Human));
+        }
+
+        #[test]
+        fn a_push_while_the_approver_works_leaves_the_pull_request_unmerged() {
+            let judged_head = std::cell::RefCell::new(String::new());
+            let push = |_: &Machine, dir: &Path| {
+                *judged_head.borrow_mut() = head(dir);
+                push_commit(dir);
+            };
+            let (log, kept) = judged_after("approver-pushed", &["src/parser.rs"], &verdict(99, "small", "low"), push);
+            assert!(!merged(&log), "{log}");
+            assert!(log.contains("- the head moved after the Approver read it"), "{log}");
+            assert_eq!((kept.head, kept.outcome, kept.holds), (judged_head.into_inner(), Outcome::Human, vec!["the head moved after the Approver read it".to_owned()]), "kept on the commit it judged");
+        }
+
+        #[test]
+        fn auto_merge_switched_off_while_the_approver_works_merges_nothing() {
+            let off = |m: &Machine, _: &Path| {
+                m.set_global_settings(global::Settings { auto_merge: false, ..m.global_settings() }).unwrap();
+            };
+            let (log, kept) = judged_after("approver-switched-off", &["src/parser.rs"], &verdict(99, "small", "low"), off);
+            assert!(!merged(&log), "{log}");
+            assert!(log.contains("Decision: **espera sua revisão**") && log.contains("- the owner turned auto-merge off while the Approver ran"), "{log}");
+            assert_eq!((kept.outcome, kept.holds), (Outcome::Human, vec!["the owner turned auto-merge off while the Approver ran".to_owned()]));
+        }
+
+        #[test]
+        fn checks_still_running_when_the_verdict_lands_wait_and_the_pr_watch_pass_merges_once_they_pass() {
+            let (m, dir, captain) = captain_with_pr("approver-running", true, &["src/parser.rs"]);
+            let approver = approver_tab(&m);
+            let done_json = std::fs::read_to_string(dir.join("bin/pr.json")).unwrap();
+            std::fs::write(dir.join("bin/pr.json"), done_json.replace("\"COMPLETED\"", "\"IN_PROGRESS\"").replace("\"SUCCESS\"", "\"\"")).unwrap();
+            m.record_event(done(&approver, &verdict(99, "small", "low")));
+            let kept = kept_first(&dir);
+            assert_eq!((kept.outcome, kept.retry, kept.score, kept.holds), (Outcome::Human, true, Some(99), vec!["checks still running: test".to_owned(), "no check has passed on it".to_owned()]));
+            wait_for("the wait", || waiting(&m));
+            heard(&m, &captain, "pinned looks again once that clears.");
+            m.read_watches();
+            assert!(waiting(&m) && !merged(&gh_log(&dir)), "still running: {}", gh_log(&dir));
+            std::fs::write(dir.join("bin/pr.json"), done_json.replace("\"MERGEABLE\"", "\"UNKNOWN\"")).unwrap();
+            m.read_watches();
+            assert!(waiting(&m) && !merged(&gh_log(&dir)), "GitHub still working out the merge: {}", gh_log(&dir));
+            std::fs::write(dir.join("bin/pr.json"), &done_json).unwrap();
+            m.read_watches();
+            let kept = settled(&dir);
+            let log = gh_log(&dir);
+            assert_eq!((kept.outcome, kept.retry, kept.score), (Outcome::Merge, false, Some(99)), "{:?}", kept.holds);
+            assert!(merged(&log) && log.contains("Decision: **merge automático**"), "{log}");
+            assert_eq!(log.lines().filter(|line| line.starts_with("pr diff")).count(), 1, "the verdict it had, no second Approver: {log}");
+            assert_eq!(log.lines().filter(|line| line.starts_with("pr comment")).count(), 1, "{log}");
+            assert_eq!(approver::records(Some(&dir.join("config"))).len(), 2, "the hold for now, then the last word");
+            assert!(!m.approvals.lock().unwrap().contains_key(URL));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        /// What the Captain in `captain` has been told and not heard yet.
+        fn news(m: &Machine, captain: &str) -> String {
+            let mut told = String::new();
+            while let Some((text, _, claim)) = m.delegates.claim_news(captain) {
+                m.delegates.confirm_claim(claim);
+                told.push_str(&text);
+            }
+            told
+        }
+
+        #[test]
+        fn a_pull_request_held_for_now_that_the_user_merged_or_closed_is_left_without_a_comment_or_a_notice() {
+            for state in ["MERGED", "CLOSED"] {
+                let (m, dir, captain) = captain_with_pr(&format!("approver-{}-by-hand", state.to_lowercase()), true, &["src/parser.rs"]);
+                let approver = approver_tab(&m);
+                let open = std::fs::read_to_string(dir.join("bin/pr.json")).unwrap();
+                std::fs::write(dir.join("bin/pr.json"), open.replace("\"COMPLETED\"", "\"IN_PROGRESS\"").replace("\"SUCCESS\"", "\"\"")).unwrap();
+                m.record_event(done(&approver, &verdict(99, "small", "low")));
+                wait_for("the wait", || waiting(&m));
+                heard(&m, &captain, "pinned looks again once that clears.");
+                std::fs::write(dir.join("bin/pr.json"), open.replace("\"OPEN\"", &format!("\"{state}\""))).unwrap();
+                m.read_watches();
+                wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
+                std::thread::sleep(Duration::from_millis(300));
+                let (told, log, records) = (news(&m, &captain), gh_log(&dir), approver::records(Some(&dir.join("config"))));
+                assert_eq!(told, "", "{state}: the Captain hears nothing");
+                assert!(!log.contains("pr comment") && !merged(&log), "{state}: {log}");
+                assert!(records.is_empty(), "{state}: the hold for now is gone, so no start retries it and no list shows it: {records:?}");
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+
+        #[test]
+        fn a_hold_for_now_from_before_a_restart_on_a_pull_request_the_user_merged_or_closed_is_left_alone() {
+            for state in ["MERGED", "CLOSED"] {
+                let (m, dir) = restarted_over(&format!("approver-boot-{}", state.to_lowercase()), &[approver::Hold::ForNow("checks still running: test".into())], state);
+                wait_for("the hold for now dropped", || approver::records(Some(&dir.join("config"))).is_empty());
+                wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
+                std::thread::sleep(Duration::from_millis(300));
+                let (log, records) = (gh_log(&dir), approver::records(Some(&dir.join("config"))));
+                assert!(!log.contains("pr comment") && !merged(&log), "{state}: {log}");
+                assert!(records.is_empty(), "{state}: {records:?}");
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+
+        #[test]
+        fn a_hold_for_now_with_no_verdict_on_a_pull_request_closed_since_is_kept_as_left_alone() {
+            let dir = temp("approver-no-view-closed");
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            std::fs::write(dir.join("bin/view.fail"), "").unwrap();
+            let (m, dir, _) = captain_with_pr_in(dir, true, &["src/parser.rs"]);
+            kept_first(&dir);
+            wait_for("the wait", || waiting(&m));
+            std::fs::remove_file(dir.join("bin/view.fail")).unwrap();
+            let open = std::fs::read_to_string(dir.join("bin/pr.json")).unwrap();
+            std::fs::write(dir.join("bin/pr.json"), open.replace("\"OPEN\"", "\"CLOSED\"")).unwrap();
+            m.read_watches();
+            wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
+            let records = approver::records(Some(&dir.join("config")));
+            assert!(records.is_empty(), "no restart looks at it again: {records:?}");
+            assert!(!gh_log(&dir).contains("pr comment"), "{}", gh_log(&dir));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_diff_pinned_cannot_read_waits_without_an_approver() {
+            let dir = temp("approver-no-diff");
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            std::fs::write(dir.join("bin/diff.fail"), "").unwrap();
+            let (m, dir, captain) = captain_with_pr_in(dir, true, &["src/parser.rs"]);
+            let kept = kept_first(&dir);
+            let log = gh_log(&dir);
+            assert!(!merged(&log) && !log.contains("pr comment"), "{log}");
+            assert_eq!((kept.score, kept.outcome, kept.retry), (None, Outcome::Human, true));
+            assert!(kept.holds[0].starts_with("pinned could not read the diff, so the Approver did not score it: could not find pull request diff"), "{:?}", kept.holds);
+            assert_eq!(m.tabs.lock().unwrap().keys().filter(|id| **id != captain).count(), 0, "no Approver opened");
+            wait_for("the wait", || waiting(&m));
+            std::fs::remove_file(dir.join("bin/diff.fail")).unwrap();
+            m.read_watches();
+            approver_tab(&m);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn two_turn_ends_of_the_approver_settle_once_and_its_tab_closes() {
+            let (m, dir, _) = captain_with_pr("approver-twice", true, &["src/parser.rs"]);
+            let approver = approver_tab(&m);
+            m.record_event(done(&approver, &verdict(85, "small", "low")));
+            m.record_event(done(&approver, &verdict(99, "small", "low")));
+            settled(&dir);
+            wait_for("the Approver's tab closed", || !m.tabs.lock().unwrap().contains_key(&approver));
+            std::thread::sleep(Duration::from_millis(500));
+            let log = gh_log(&dir);
+            assert_eq!(log.lines().filter(|line| line.starts_with("pr comment")).count(), 1, "{log}");
+            assert!(!merged(&log), "{log}");
+            assert_eq!(approver::records(Some(&dir.join("config"))).len(), 1);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn with_auto_merge_off_the_approver_does_not_start() {
+            let (m, dir, captain) = captain_with_pr("approver-off", false, &["src/parser.rs"]);
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(m.approver_of_url(URL), None);
+            assert_eq!(gh_log(&dir), "", "pinned did not even read the pull request");
+            assert_eq!(m.tabs.lock().unwrap().keys().filter(|id| **id != captain).count(), 0, "no tab opened");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn the_approver_is_a_new_read_only_session_never_the_worker_that_opened_the_pr_and_the_captain_hears_it() {
+            let (m, dir, captain) = captain_with_pr("approver-worker", true, &["src/parser.rs"]);
+            let first = approver_tab(&m);
+            m.record_event(done(&first, &verdict(85, "small", "low")));
+            settled(&dir);
+            // The worker's turn end prices its usage, which would download the rates.
+            std::fs::write(dir.join("config/usage-model-rates.json"), "{}").unwrap();
+            let started = delegate_task(&m, &captain, work(None, None));
+            let worker = started["tabId"].as_str().unwrap().to_owned();
+            let pushed = push_commit(&dir);
+            finish_turn(&m, &worker, Some("claude-sonnet-5-5"));
+            let approver = approver_tab(&m);
+            assert!(approver != worker && approver != captain, "the Approver is its own session");
+            let (read_only, spawned_by, env, model, session, tree) = m.tab(&approver, |t| (t.read_only, t.spawned_by.clone(), t.env.clone(), t.model.clone(), t.claude_session.clone(), t.made.clone())).unwrap();
+            assert_eq!((read_only, spawned_by.as_deref(), env, session), (true, Some(worker.as_str()), vec![], None), "a fresh read-only session under the worker");
+            assert_ne!(model.as_deref(), Some("claude-sonnet-5-5"), "another model than the worker's");
+            let tree = tree.expect("the Approver's tab owns its worktree");
+            assert_eq!(workspace::run(&tree, None, "git", &["rev-parse", "HEAD"]).ok().unwrap().trim(), pushed, "the pull request's head, not the author's folder");
+            let args = dir.join(format!("claude.{approver}"));
+            wait_for("the Approver's start", || args.exists());
+            let args = std::fs::read_to_string(args).unwrap();
+            assert_eq!(args.split('\0').next().map(PathBuf::from), Some(dunce::canonicalize(&tree).unwrap()), "it runs in that worktree");
+            assert!(args.contains(approver::DEFAULT_PROMPT) && args.contains("<pr>\nChanged files (34 lines):\nsrc/parser.rs") && !args.contains("--resume"), "{args}");
+            assert!(!m.close_tab(&worker));
+            assert!(tree.is_dir(), "closing the author keeps the Approver's worktree");
+            m.record_event(done(&approver, &verdict(91, "medium", "medium")));
+            wait_for("the worker's PR settled", || m.approver_of_url(URL).is_none());
+            let told = heard(&m, &captain, "score 91/100");
+            assert!(told.contains(&format!("[pinned] Approver on PR #12 ({URL}): score 91/100, merge automático.")), "the Captain hears, though the worker's tab is gone: {told}");
+            assert!(gh_log(&dir).contains(&format!("pr merge --auto --squash --match-head-commit {pushed} -- {URL}")), "{}", gh_log(&dir));
+            wait_for("the Approver's worktree dropped with its tab", || !tree.exists());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        /// What the PR list shows on PR #12 at `head` from what pinned kept in `dir`.
+        fn listed(dir: &Path, head: &str) -> Option<Approval> {
+            let row = pulls::Row {
+                host: "github.com".into(),
+                number: 12,
+                title: "Fix the parser".into(),
+                url: URL.into(),
+                repo: "acme/site".into(),
+                author: "me".into(),
+                author_name: String::new(),
+                avatar: String::new(),
+                state: pulls::State::Open,
+                conflicting: false,
+                review: None,
+                checks: None,
+                additions: 30,
+                deletions: 4,
+                created_at: String::new(),
+                updated_at: String::new(),
+                head: "fix".into(),
+                head_oid: head.into(),
+                base: "main".into(),
+                labels: vec![],
+                group: pulls::Group::Authored,
+                merge_methods: vec![],
+                stack: None,
+                approval: None,
+            };
+            let mut rows = [row];
+            pulls::with_approvals(&mut rows, &approver::records(Some(&dir.join("config"))));
+            let [row] = rows;
+            row.approval
+        }
+
+        /// PR #12 held for now with its checks running, then `left` on GitHub by the user: pinned
+        /// leaves it without a comment, a notice or a hold on the PR list. The same commit, open and
+        /// not a draft again, is judged when the next turn pushes.
+        fn left_then_back(name: &str, left: impl Fn(&str) -> String) {
+            let (m, dir, captain) = captain_with_pr(name, true, &["src/parser.rs"]);
+            let approver = approver_tab(&m);
+            let open = std::fs::read_to_string(dir.join("bin/pr.json")).unwrap();
+            std::fs::write(dir.join("bin/pr.json"), open.replace("\"COMPLETED\"", "\"IN_PROGRESS\"").replace("\"SUCCESS\"", "\"\"")).unwrap();
+            m.record_event(done(&approver, &verdict(99, "small", "low")));
+            wait_for("the wait", || waiting(&m));
+            heard(&m, &captain, "pinned looks again once that clears.");
+            std::fs::write(dir.join("bin/pr.json"), left(&open)).unwrap();
+            m.read_watches();
+            wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
+            std::thread::sleep(Duration::from_millis(300));
+            let (told, log) = (news(&m, &captain), gh_log(&dir));
+            assert_eq!(told, "", "the Captain hears nothing");
+            assert!(!log.contains("pr comment") && !merged(&log), "{log}");
+            assert_eq!(listed(&dir, &head(&dir)), None, "no hold on the PR list: {:?}", approver::records(Some(&dir.join("config"))));
+            std::fs::write(dir.join("bin/pr.json"), &open).unwrap();
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            let again = approver_tab(&m);
+            m.record_event(done(&again, &verdict(99, "small", "low")));
+            let kept = settled(&dir);
+            assert_eq!((kept.outcome, kept.retry, kept.score, kept.head), (Outcome::Merge, false, Some(99), head(&dir)), "{:?}", kept.holds);
+            assert!(merged(&gh_log(&dir)), "{}", gh_log(&dir));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_draft_the_user_made_ready_on_the_same_commit_is_judged_at_the_next_push() {
+            left_then_back("approver-draft-ready", |open| open.replace("\"isDraft\":false", "\"isDraft\":true"));
+        }
+
+        #[test]
+        fn a_pull_request_the_user_closed_and_reopened_on_the_same_commit_is_judged_at_the_next_push() {
+            left_then_back("approver-closed-reopened", |open| open.replace("\"OPEN\"", "\"CLOSED\""));
+        }
+
+        #[test]
+        fn a_hold_for_now_from_before_a_restart_on_a_draft_is_left_alone_and_the_commit_is_not_settled() {
+            let (m, dir) = restarted_over_pr("approver-boot-draft", &[approver::Hold::ForNow("checks still running: test".into())], approver::verdict(&verdict(99, "small", "low")), |view| view.replace("\"isDraft\":false", "\"isDraft\":true"));
+            wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
+            std::thread::sleep(Duration::from_millis(300));
+            let records = approver::records(Some(&dir.join("config")));
+            assert!(!approver::settled(&records, URL, &head(&dir)), "{records:?}");
+            assert_eq!(listed(&dir, &head(&dir)), None, "no hold on the PR list: {records:?}");
+            assert!(!records.iter().any(|kept| kept.retry), "no start looks at it again: {records:?}");
+            let log = gh_log(&dir);
+            assert!(!log.contains("pr comment") && !merged(&log), "{log}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        /// A machine started again over a folder whose Captain's conversation (`s-<old tab>`) holds
+        /// one turn that pushed PR #12 and ended. Returns the machine, the folder, the restored
+        /// Captain's tab and its session.
+        fn restarted_over_a_pushed_turn(name: &str) -> (Arc<Machine>, PathBuf, String, String) {
+            let (m, dir, captain) = captain_before_pr(temp(name), true, &["src/parser.rs"]);
+            write_turn(&m, &captain, Some("claude-sonnet-5-5"), true);
+            let session = format!("s-{captain}");
+            m.quit();
+            drop(m);
+            let after = restarted(&dir);
+            let restored = after.tabs.lock().unwrap().iter().find(|(_, t)| t.claude_session.as_deref() == Some(session.as_str())).map(|(id, _)| id.clone()).expect("the Captain came back");
+            (after, dir, restored, session)
+        }
+
+        /// `captain`'s next turn pushes nothing, and ends; pinned waits to see it start no Approver.
+        fn next_turn_pushes_nothing(m: &Machine, dir: &Path, captain: &str, session: &str) {
+            wait_for("the old turn read", || m.tab(captain, |t| t.tally.turns).unwrap() == 1);
+            let logged = gh_log(dir);
+            write_turn_in(m, captain, session, Some("claude-sonnet-5-5"), false);
+            m.record_event(done(captain, "Looked at PR #12."));
+            wait_for("the new turn read", || m.tab(captain, |t| t.tally.turns).unwrap() == 2);
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!((m.approver_of_url(URL), gh_log(dir)), (None, logged), "the push of the turn before the restart is not this turn's");
+        }
+
+        #[test]
+        fn a_restart_over_a_transcript_whose_push_ended_does_not_judge_it_at_a_later_turn_that_pushed_nothing() {
+            let (m, dir, captain, session) = restarted_over_a_pushed_turn("approver-restart-pushed");
+            next_turn_pushes_nothing(&m, &dir, &captain, &session);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_session_that_ended_and_resumed_does_not_judge_the_push_of_a_turn_before_the_end_at_a_later_turn_that_pushed_nothing() {
+            let (m, dir, captain) = captain_with_pr("approver-resumed", true, &["src/parser.rs"]);
+            let approver = approver_tab(&m);
+            m.record_event(done(&approver, &verdict(85, "small", "low")));
+            settled(&dir);
+            wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
+            push_commit(&dir);
+            m.end_session(&captain, Some(0));
+            assert!(m.tab(&captain, |t| t.ended_session.is_some()).unwrap(), "the conversation is kept to resume");
+            m.start_claude(&captain, 80, 24).unwrap();
+            let session = m.tab(&captain, |t| t.claude_session.clone()).unwrap().expect("the conversation resumed");
+            next_turn_pushes_nothing(&m, &dir, &captain, &session);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_push_after_the_transcript_was_replaced_by_a_shorter_one_is_judged() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-shrunk"), true, &["src/parser.rs"]);
+            end_turn(&m, &captain, Some("claude-sonnet-5-5"), false);
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            let approver = approver_tab(&m);
+            m.record_event(done(&approver, &verdict(85, "small", "low")));
+            settled(&dir);
+            wait_for("the step over", || !m.approvals.lock().unwrap().contains_key(URL));
+            std::fs::remove_file(transcript(&m, &format!("s-{captain}"))).unwrap();
+            push_commit(&dir);
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            approver_tab(&m);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_push_while_an_approver_runs_is_judged_when_that_approver_ends_on_the_old_head() {
+            let (m, dir, captain) = captain_with_pr("approver-head-moved", true, &["src/parser.rs"]);
+            let first = approver_tab(&m);
+            let pushed = push_commit(&dir);
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            wait_for("the turn read", || m.tab(&captain, |t| t.tally.turns).unwrap() == 1);
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(m.approver_of_url(URL), Some(first.clone()), "one Approver at a time");
+            m.record_event(done(&first, &verdict(99, "small", "low")));
+            wait_for("the Approver of the new head", || m.approver_of_url(URL).is_some_and(|tab| tab != first));
+            let second = approver_tab(&m);
+            m.record_event(done(&second, &verdict(99, "small", "low")));
+            wait_for("the merge of the new head", || gh_log(&dir).contains(&format!("pr merge --auto --squash --match-head-commit {pushed} -- {URL}\n")));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_room_seats_push_held_while_the_room_was_open_goes_to_the_approver_when_the_captain_closes_it() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-room"), true, &["src/parser.rs"]);
+            m.set_local_taste(&taste::TasteScope::Captains, TastePatch { tier: Some(taste::Tier::High), parallel: Some(2), ..TastePatch::default() }).unwrap();
+            let open = crate::team_tools::request("room_open", &json!({ "brief": "Fix the parser.", "seats": [{ "name": "Ana" }, { "name": "Beto" }] })).unwrap();
+            let body: Value = serde_json::from_str(&m.team_tool(Some(&captain), None, open).unwrap()).unwrap();
+            let seat_tab = body["seats"][0]["tab"].as_str().unwrap().to_owned();
+            let task = m.tab(&seat_tab, |t| t.task.clone()).unwrap().expect("the seat's task");
+            assert!(m.room_keeps_seat(&task));
+            // The seat's turn end prices its usage, which would download the rates.
+            std::fs::write(dir.join("config/usage-model-rates.json"), "{}").unwrap();
+            finish_turn(&m, &seat_tab, Some("claude-sonnet-5-5"));
+            wait_for("the turn read", || m.tab(&seat_tab, |t| t.tally.turns).unwrap() == 1);
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!((m.approver_of_url(URL), gh_log(&dir)), (None, String::new()), "the room holds the seat open");
+            let close = crate::team_tools::request("room_close", &json!({ "reason": "enough" })).unwrap();
+            m.team_tool(Some(&captain), None, close).unwrap();
+            approver_tab(&m);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_turn_end_another_reader_already_counted_does_not_wait_for_a_line_that_is_read() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-counted-stats"), true, &["src/parser.rs"]);
+            write_turn(&m, &captain, Some("claude-sonnet-5-5"), true);
+            assert_eq!(m.read_stats(&captain), Some(1));
+            let told = Instant::now();
+            m.record_event(done(&captain, "Opened PR #12."));
+            approver_tab(&m);
+            assert!(told.elapsed() < Duration::from_secs(3), "{:?}", told.elapsed());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_hold_for_now_from_before_a_restart_starts_an_approver_on_another_model_than_its_authors() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-boot-model"), true, &["src/parser.rs"]);
+            write_turn(&m, &captain, Some("claude-sonnet-5-5"), false);
+            git(&dir.join("app"), &["remote", "add", "origin", "https://github.com/acme/site.git"]);
+            let pr = approver::Pr { number: 12, url: URL.into(), head: head(&dir), ..approver::Pr::default() };
+            let hold = approver::Hold::ForNow("pinned could not read the diff, so the Approver did not score it: HTTP 502".into());
+            approver::record(Some(&dir.join("config")), Approval::new(&pr, &Err(hold.clone()), &[hold], unix_now())).unwrap();
+            m.quit();
+            drop(m);
+            let after = restarted(&dir);
+            let approver = approver_tab(&after);
+            let model = after.tab(&approver, |t| t.model.clone()).unwrap();
+            assert_ne!(model.as_deref(), Some("claude-sonnet-5-5"), "another model than the author's");
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }

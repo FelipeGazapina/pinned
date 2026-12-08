@@ -65,7 +65,7 @@ async function readGlobalOrchestratorSettings() {
   return { machines: list, view: mergeGlobalSettings(list), save };
 }
 
-/** The profile's length against the cap, so a paste the textarea cuts short does not pass unnoticed. */
+/** The notes' length against the cap, so a paste the textarea cuts short does not pass unnoticed. */
 const approvalCount = (text) => `${text.length} / ${GO_APPROVAL_PROFILE_MAX} characters`;
 
 /** The "Global orchestrator" section of the General page: one setting for the whole account, saved
@@ -81,8 +81,8 @@ async function globalOrchestratorSettingsHtml() {
     .join("");
   const busy = GO_BUSY_CHOICES.map(([v, label]) => `<option value="${v}"${v === view.busy ? " selected" : ""}>${label}</option>`).join("");
   const reports = GO_REPORT_CHOICES.map(([v, label]) => `<option value="${v}"${v === view.reports ? " selected" : ""}>${label}</option>`).join("");
-  const notes = globalSettingsNotes(machines);
-  const profile = view.approval_profile || GO_DEFAULT_APPROVAL_PROFILE;
+  const machineNotes = globalSettingsNotes(machines);
+  const notes = view.approval_profile ?? "";
   const drift = globalSettingsDrift(machines);
   const many = drift.length > 1;
   const driftHtml = drift.length
@@ -103,15 +103,17 @@ async function globalOrchestratorSettingsHtml() {
       <select id="go-reports" aria-label="Reports">${reports}</select></div>
     ${toggle("group-reports", view.group_reports, "Group consecutive reports", "Reports that arrive one after another become a single row in the chat.")}
     ${toggle("read-aloud", view.read_aloud, "Read summaries aloud on the phone", "The phone reads out the summary of each report that arrives.")}
-    ${toggle("auto-merge", view.auto_merge, "Auto-merge", "When on, the Captains and the orchestrator decide by the approval profile whether a finished pull request merges or waits for your review. A change reaches running Captains and the orchestrator at their next turn; a turn already in progress can still merge.")}
-    <div class="side-setting" data-setting="approval-profile"><div><label for="go-approval-profile">Approval profile</label><p class="meta">What decides whether a pull request merges by itself. Used when Auto-merge is on. With Auto-merge on, an edit reaches running Captains and the orchestrator at their next turn; a turn already in progress can still merge.</p></div>
-      <details class="go-approval"><summary>Show the profile</summary><div class="go-approval-body">
-        <textarea id="go-approval-profile" maxlength="${GO_APPROVAL_PROFILE_MAX}" aria-label="Approval profile" aria-describedby="go-approval-count">${esc(profile)}</textarea>
-        <div class="go-approval-foot"><span class="meta" id="go-approval-count">${approvalCount(profile)}</span><button type="button" class="secondary" id="go-approval-reset">Reset to default</button></div></div></details></div>
+    ${toggle("auto-merge", view.auto_merge, "Auto-merge", "When on, every pull request a Captain or a worker finishes goes through pinned's Approver, and its report goes on the pull request. It merges by GitHub auto-merge only when the score reaches the threshold, it is not both big and high severity, it touches nothing that always needs you (releases, deploys, migrations, auth, secrets, payments, API breaks, what AGENTS.md or CLAUDE.md keep for you) and its checks allow it. Otherwise it waits for your review. When off, every pull request waits for you.")}
+    <div class="side-setting" data-setting="approval-threshold"><div><label for="go-approval-threshold">Approval threshold</label><p class="meta">The Approver's score, from 0 to 100, a pull request needs to merge by itself.</p></div>
+      <div class="go-threshold"><input id="go-approval-threshold" type="number" min="0" max="100" step="1" value="${esc(String(view.approval_threshold))}" aria-label="Approval threshold"><button type="button" class="secondary" id="go-approver-profile">Approver profile</button></div></div>
+    <div class="side-setting" data-setting="approval-profile"><div><label for="go-approval-profile">Approver notes</label><p class="meta">Added to the Approver profile's prompt. The approval profile you wrote before is kept here.</p></div>
+      <details class="go-approval"><summary>Show the notes</summary><div class="go-approval-body">
+        <textarea id="go-approval-profile" maxlength="${GO_APPROVAL_PROFILE_MAX}" aria-label="Approver notes" aria-describedby="go-approval-count" placeholder="E.g. Changes to docs only can merge at a lower score.">${esc(notes)}</textarea>
+        <div class="go-approval-foot"><span class="meta" id="go-approval-count">${approvalCount(notes)}</span></div></div></details></div>
     <div class="side-setting" data-setting="memory"><div><label>Global memory</label><p class="meta">What ${esc(view.name)} remembers about the account, kept on the machine that hosts it.</p></div>
       <button type="button" class="secondary" id="go-memory">${esc(view.name)}'s memory</button></div>
     <div class="actions"><span class="meta" id="go-status" role="status"></span><button type="button" id="go-save">Save</button></div>
-    <p class="meta" id="go-notes">${notes.map((n) => esc(n)).join("<br>")}</p>
+    <p class="meta" id="go-notes">${machineNotes.map((n) => esc(n)).join("<br>")}</p>
     <p class="error" id="go-error"></p></section>`;
 }
 
@@ -137,9 +139,9 @@ function bindGlobalOrchestratorSettings() {
   const profile = document.getElementById("go-approval-profile");
   const paintCount = () => (document.getElementById("go-approval-count").textContent = approvalCount(profile.value));
   profile.oninput = paintCount;
-  document.getElementById("go-approval-reset").onclick = () => {
-    profile.value = GO_DEFAULT_APPROVAL_PROFILE;
-    paintCount();
+  document.getElementById("go-approver-profile").onclick = () => {
+    tasteUi.scope = { kind: "captains" };
+    openPage("taste");
   };
   document.getElementById("go-save").onclick = () => saveGlobalOrchestratorSettings();
   const reapply = document.getElementById("go-reapply");
@@ -158,6 +160,7 @@ function globalOrchestratorForm() {
     read_aloud: document.getElementById("go-read-aloud").checked,
     auto_merge: document.getElementById("go-auto-merge").checked,
     approval_profile: document.getElementById("go-approval-profile").value,
+    approval_threshold: goThreshold(document.getElementById("go-approval-threshold").value),
   };
 }
 

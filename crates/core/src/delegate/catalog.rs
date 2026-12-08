@@ -195,7 +195,7 @@ pub struct ListedAccount {
     pub name: String,
     pub signed_in: bool,
     pub bin_found: bool,
-    /// A usage limit stopped this account; route around it unless nothing else can run.
+    /// A usage limit or a refused plan stopped this account; route around it unless nothing else can run.
     pub limited: bool,
     /// Why and until when, while `limited` is true.
     pub limit: Option<LimitNote>,

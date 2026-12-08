@@ -7,7 +7,7 @@ use pinned_core::connectors::{BoxSize, BoxStep, Delivery, Run, RunsOn, Work};
 use pinned_core::convex::client::Replay;
 use pinned_core::global_orchestrator::{CaptainReport, RelayTo};
 use pinned_core::link::{self, Link};
-use pinned_core::machine::{Launch, Machine};
+use pinned_core::machine::{Launch, Machine, REMOVE_THROUGH_THE_HUB, TOKEN_THROUGH_THE_HUB};
 use pinned_core::surface::{ActorRole, Confirmation};
 use pinned_core::sync;
 use pinned_core::taste::{TastePatch, TasteScope, Tastes};
@@ -9107,6 +9107,328 @@ fn an_agent_pairs_machines_and_connects_services_only_with_what_its_owner_types_
             assert!(!text.contains(secret), "{secret} reached {place}: {text}");
         }
     }
+}
+
+/// A linked machine's own link may neither read the workflows nor delete a box token, so the hub
+/// checks the account's workflows, has the machine remove the account, and then deletes its token.
+#[test]
+fn the_app_removes_a_linked_machines_account_through_the_hub_which_checks_its_workflows_and_deletes_its_box_token() {
+    let hub = TestHub::start_with_boxes("remove_account", Signup::Open, fast());
+    let url = hub.url.clone();
+    let (token, _) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
+    let mut ana = agent_of(&url, &token, "ana@acme.dev", "ana-mac");
+    ana.client.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    ana.client.hub(json!({ "cmd": "connect_upstash", "key": BOX_KEY, "claude_token": CLAUDE_TOKEN })).unwrap();
+    assert_eq!(ana.client.call(&ana.machine, json!({ "cmd": "add_account", "provider": "claude", "name": "Side" })).unwrap()["id"], "side");
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "side", "token": "sk-ant-oat01-sidetoken" })).unwrap();
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "bloom", "token": "sk-ant-oat01-bloomtoken" })).unwrap();
+    let saved = ana
+        .client
+        .hub(json!({ "cmd": "save_connector", "connector": {
+            "name": "Bugs", "enabled": false, "trigger": { "kind": "linear-label", "label": "agent" }, "folder": "/repo", "model": "", "effort": "high",
+            "permissionMode": "acceptEdits", "worktree": false, "instructions": "", "account": "side",
+        } }))
+        .unwrap();
+    let remove = |ana: &mut Agent, id: &str| ana.client.call(&ana.machine, json!({ "cmd": "remove_account", "account": id }));
+    let ids = |ana: &mut Agent| ana.client.call(&ana.machine, json!({ "cmd": "list_accounts" })).unwrap().as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let tokens = |ana: &mut Agent| ana.client.hub(json!({ "cmd": "get_settings" })).unwrap()["box_claude_tokens"].clone();
+
+    let docs = ana.dir.join("docs").canonicalize().unwrap().display().to_string();
+    ana.client.call(&ana.machine, json!({ "cmd": "set_project_account", "path": docs, "account": "side" })).unwrap();
+
+    assert_eq!(remove(&mut ana, "side"), Err("side is used by: workflow Bugs. Move or stop those first.".into()), "the hub refuses before the machine, which an older app would not ask");
+    assert_eq!((ids(&mut ana), tokens(&mut ana)), (vec!["claude".into(), "codex".into(), "cursor".into(), "antigravity".into(), "side".into()], json!({ "bloom": "…oken", "side": "…oken" })), "a refused removal keeps the account and its token");
+    ana.client.hub(json!({ "cmd": "delete_connector", "id": saved["id"] })).unwrap();
+    assert_eq!(remove(&mut ana, "side"), Err("side is used by: project docs. Move or stop those first. Pick another account for a project under Settings › Projects.".into()));
+    ana.client.call(&ana.machine, json!({ "cmd": "set_project_account", "path": docs, "account": null })).unwrap();
+    assert_eq!(remove(&mut ana, "side"), Ok(Value::Null));
+    assert_eq!((ids(&mut ana), tokens(&mut ana)), (vec!["claude".into(), "codex".into(), "cursor".into(), "antigravity".into()], json!({ "bloom": "…oken" })));
+    assert_eq!(remove(&mut ana, "side"), Err("no account side on this machine".into()));
+    assert_eq!(remove(&mut ana, "cursor"), Ok(Value::Null), "a built-in account goes too");
+    assert_eq!(ids(&mut ana), ["claude", "codex", "antigravity"]);
+    assert_eq!(remove(&mut ana, "cursor"), Ok(Value::Null), "removing a removed built-in account again changes nothing");
+
+    // The machine removed `spare`, as the hub dropped before it deleted the token: a removal is
+    // refused, and deleting only the token takes it.
+    assert_eq!(ana.client.call(&ana.machine, json!({ "cmd": "add_account", "provider": "claude", "name": "Spare" })).unwrap()["id"], "spare");
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "spare", "token": "sk-ant-oat01-sparetoken" })).unwrap();
+    assert_eq!(ana.node.machine.call(Call::RemoveAccount { account: "spare".into(), workflows: Some(vec![]), token_only: false }), Ok(Value::Null));
+    assert_eq!(tokens(&mut ana), json!({ "bloom": "…oken", "spare": "…oken" }));
+    assert_eq!(remove(&mut ana, "spare"), Err("no account spare on this machine".into()), "a removal never deletes a token on its own");
+    assert_eq!(tokens(&mut ana), json!({ "bloom": "…oken", "spare": "…oken" }));
+    assert_eq!(delete_token(&mut ana, "spare"), Ok(Value::Null));
+    assert_eq!(tokens(&mut ana), json!({ "bloom": "…oken" }));
+    assert_eq!(delete_token(&mut ana, "spare"), Ok(Value::Null), "a token already gone changes nothing");
+    assert_eq!(
+        ana.node.machine.call(Call::RemoveAccount { account: "codex".into(), workflows: None, token_only: false }),
+        Err(REMOVE_THROUGH_THE_HUB.into()),
+        "the machine itself does not skip the hub"
+    );
+    assert_eq!(ana.node.machine.call(Call::RemoveAccount { account: "codex".into(), workflows: None, token_only: true }), Err(TOKEN_THROUGH_THE_HUB.into()));
+}
+
+/// "Delete the token again" on a page that has not seen the account come back: the hub deletes
+/// nothing and never removes the account.
+#[test]
+fn deleting_a_kept_box_token_again_never_removes_an_account_added_back() {
+    let hub = TestHub::start_with_boxes("remove_account_back", Signup::Open, fast());
+    let url = hub.url.clone();
+    let (token, _) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
+    let mut ana = agent_of(&url, &token, "ana@acme.dev", "ana-mac");
+    ana.client.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    ana.client.hub(json!({ "cmd": "connect_upstash", "key": BOX_KEY, "claude_token": CLAUDE_TOKEN })).unwrap();
+    let ids = |ana: &mut Agent| ana.client.call(&ana.machine, json!({ "cmd": "list_accounts" })).unwrap().as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let tokens = |ana: &mut Agent| ana.client.hub(json!({ "cmd": "get_settings" })).unwrap()["box_claude_tokens"].clone();
+
+    assert_eq!(ana.client.call(&ana.machine, json!({ "cmd": "add_account", "provider": "claude", "name": "Spare" })).unwrap()["id"], "spare");
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "spare", "token": "sk-ant-oat01-sparetoken" })).unwrap();
+    assert_eq!(ana.node.machine.call(Call::RemoveAccount { account: "spare".into(), workflows: Some(vec![]), token_only: false }), Ok(Value::Null), "removed, its token left");
+    assert_eq!(ana.client.call(&ana.machine, json!({ "cmd": "add_account", "provider": "claude", "name": "Spare" })).unwrap()["id"], "spare", "added back elsewhere");
+
+    assert_eq!(delete_token(&mut ana, "spare"), Err("spare is on ana-mac again, so the hub keeps its box Claude token.".into()));
+    assert!(ids(&mut ana).contains(&"spare".to_owned()), "the account stays");
+    assert_eq!(tokens(&mut ana), json!({ "spare": "…oken" }), "and so does its token");
+}
+
+/// Asks the hub to delete only the box Claude token kept for `id`, as "Delete the token again" does.
+fn delete_token(ana: &mut Agent, id: &str) -> Result<Value, String> {
+    let machine = ana.machine.clone();
+    ana.client.call(&machine, json!({ "cmd": "remove_account", "account": id, "token_only": true }))
+}
+
+/// Every machine of an account signs its boxes in with the one box Claude token kept per agent
+/// account, so the hub deletes it only once no machine has that account.
+#[test]
+fn removing_an_account_on_one_machine_keeps_the_box_token_another_machine_still_needs() {
+    let hub = TestHub::start_with_boxes("remove_account_machines", Signup::Open, fast());
+    let url = hub.url.clone();
+    let (token, _) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
+    let mut ana = agent_of(&url, &token, "ana@acme.dev", "ana-mac");
+    ana.client.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    ana.client.hub(json!({ "cmd": "connect_upstash", "key": BOX_KEY, "claude_token": CLAUDE_TOKEN })).unwrap();
+    let (mut mini_node, mini_dir, mini, _) = notes_machine(&url, &token, "ana@acme.dev", "ana-mini");
+    let add = |ana: &mut Agent, on: &str, name: &str| assert_eq!(ana.client.call(on, json!({ "cmd": "add_account", "provider": "claude", "name": name })).unwrap()["id"], name.to_lowercase());
+    let remove = |ana: &mut Agent, on: &str, id: &str| ana.client.call(on, json!({ "cmd": "remove_account", "account": id }));
+    let has = |ana: &mut Agent, on: &str, id: &str| ana.client.call(on, json!({ "cmd": "list_accounts" })).unwrap().as_array().unwrap().iter().any(|a| a["id"] == id);
+    let tokens = |ana: &mut Agent| ana.client.hub(json!({ "cmd": "get_settings" })).unwrap()["box_claude_tokens"].clone();
+    let mac = ana.machine.clone();
+
+    add(&mut ana, &mini, "Work");
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "work", "token": "sk-ant-oat01-worktoken" })).unwrap();
+    assert_eq!(remove(&mut ana, &mac, "work"), Err("no account work on this machine".into()), "a machine that never had the account is refused as before");
+    assert_eq!((has(&mut ana, &mini, "work"), tokens(&mut ana)), (true, json!({ "work": "…oken" })), "ana-mini keeps the account and the token");
+
+    add(&mut ana, &mac, "Work");
+    assert_eq!(
+        remove(&mut ana, &mac, "work"),
+        Ok(json!({ "box_claude_token_kept": "ana-mini still has the account work", "machines": ["ana-mini"], "have": ["ana-mini"], "unanswered": [], "boxes": [] }))
+    );
+    assert_eq!((has(&mut ana, &mac, "work"), has(&mut ana, &mini, "work"), tokens(&mut ana)), (false, true, json!({ "work": "…oken" })));
+    assert_eq!(remove(&mut ana, &mac, "work"), Err("no account work on this machine".into()), "asking again deletes nothing while ana-mini has it");
+    assert_eq!(remove(&mut ana, &mini, "work"), Ok(Value::Null), "the last machine with the account takes the token with it");
+    assert_eq!(tokens(&mut ana), Value::Null, "no token is kept");
+
+    add(&mut ana, &mac, "Spare");
+    add(&mut ana, &mini, "Spare");
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "spare", "token": "sk-ant-oat01-sparetoken" })).unwrap();
+    mini_node.kill();
+    wait_for("ana-mini offline", || ana.client.machines().contains(&("ana-mini".into(), false)));
+    let unanswered = json!({
+        "box_claude_token_kept": "the hub cannot tell whether ana-mini still has the account spare: it did not answer",
+        "machines": ["ana-mini"],
+        "have": [],
+        "unanswered": ["ana-mini"],
+        "boxes": [],
+    });
+    assert_eq!(remove(&mut ana, &mac, "spare"), Ok(unanswered.clone()), "an offline machine may still need the token, and it is told apart from one that has the account");
+    assert_eq!((has(&mut ana, &mac, "spare"), tokens(&mut ana)), (false, json!({ "spare": "…oken" })));
+    assert_eq!(remove(&mut ana, &mac, "spare"), Err("no account spare on this machine".into()));
+    assert_eq!(delete_token(&mut ana, "spare"), Ok(unanswered), "deleting the token again waits for ana-mini too");
+    assert_eq!(tokens(&mut ana), json!({ "spare": "…oken" }));
+
+    mini_node = Node::start(&mini_dir, Credentials::load(&mini_dir).unwrap());
+    wait_for("ana-mini online", || mini_node.online());
+    assert_eq!(
+        delete_token(&mut ana, "spare"),
+        Ok(json!({ "box_claude_token_kept": "ana-mini still has the account spare", "machines": ["ana-mini"], "have": ["ana-mini"], "unanswered": [], "boxes": [] })),
+        "the hub asks ana-mini again once it is back"
+    );
+    assert_eq!(mini_node.machine.call(Call::RemoveAccount { account: "spare".into(), workflows: Some(vec![]), token_only: false }), Ok(Value::Null));
+    assert_eq!(delete_token(&mut ana, "spare"), Ok(Value::Null), "once no machine has it, deleting the token again takes it");
+    assert_eq!(tokens(&mut ana), Value::Null);
+}
+
+/// A machine too old to name its account ids lists them with each CLI's status, which can take
+/// longer than the hub waits for a name: it still counts as answered. The machine the account
+/// leaves and a box are not asked at all, since their answers would not count.
+#[test]
+fn a_machine_whose_account_listing_takes_longer_than_ten_seconds_still_counts_as_answered() {
+    // Its box is a row the reaper would end at once at `fast` pace, since Upstash never made it.
+    let hub = TestHub::start("remove_account_slow");
+    let url = hub.url.clone();
+    let (token, account) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
+    let mut ana = agent_of(&url, &token, "ana@acme.dev", "ana-mac");
+    ana.client.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    ana.client.hub(json!({ "cmd": "connect_upstash", "key": BOX_KEY, "claude_token": CLAUDE_TOKEN })).unwrap();
+    let slow_list = || RawReply::Later(Box::new(|| (std::thread::sleep(Duration::from_secs(12)), json!([{ "id": "work", "provider": "claude", "name": "Work" }])).1));
+    let unknown = |cmd: &str| RawReply::Err(format!("this machine runs pinned 0.17.0, which can't answer that: unknown variant `{cmd}`"));
+    let (_, old_token) = account::register_machine(&url, &token, "old", "linux").unwrap();
+    let old = RawMachine::start(&url, &old_token, move |call| match call["cmd"].as_str().unwrap() {
+        "list_accounts" => slow_list(),
+        cmd => unknown(cmd),
+    });
+    let (_, newer_token) = account::register_machine(&url, &token, "newer", "linux").unwrap();
+    let newer = RawMachine::start(&url, &newer_token, move |call| match call["cmd"].as_str().unwrap() {
+        "account_ids" => RawReply::Ok(json!(["claude", "work"])),
+        "list_accounts" => slow_list(),
+        cmd => unknown(cmd),
+    });
+    let (leaving_row, leaving_token) = account::register_machine(&url, &token, "leaving", "linux").unwrap();
+    let leaving = RawMachine::start(&url, &leaving_token, |call| match call["cmd"].as_str().unwrap() {
+        "remove_account" => RawReply::Ok(Value::Null),
+        _ => RawReply::Ok(json!(["claude", "work"])),
+    });
+    let (vps_row, vps_token) = account::register_machine(&url, &token, "vps", "linux").unwrap();
+    admin_on(&hub.database, &format!(
+        "insert into boxes (id, account, machine, upstash, connector, subject, spec, size, phase) values ('box-1', '{}', '{}', 'box_123', 'c1', '{{\"issue\":\"i1\"}}', '{{\"folder\":\"/w\",\"args\":[]}}', 'small', 'running')",
+        account.id, vps_row.id,
+    ));
+    let vps = RawMachine::start(&url, &vps_token, |_| RawReply::Ok(json!(["claude", "work"])));
+    ana.client.wait_machines(&[("ana-mac", true), ("old", true), ("newer", true), ("leaving", true), ("vps", true)]);
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "work", "token": "sk-ant-oat01-worktoken" })).unwrap();
+
+    assert_eq!(
+        ana.client.request_within(Duration::from_secs(60), json!({ "type": "call", "machine": leaving_row.id, "call": { "cmd": "remove_account", "account": "work" } })),
+        Ok(json!({ "box_claude_token_kept": "old and newer still have the account work", "machines": ["old", "newer"], "have": ["old", "newer"], "unanswered": [], "boxes": [] }))
+    );
+    assert_eq!((old.calls("account_ids"), old.calls("list_accounts")), (1, 1), "old is asked the cheap way, then the way it knows");
+    assert_eq!((newer.calls("account_ids"), newer.calls("list_accounts")), (1, 0), "newer answers the cheap way");
+    let asked = |m: &RawMachine| m.calls("account_ids") + m.calls("list_accounts");
+    assert_eq!((asked(&leaving), asked(&vps)), (0, 0), "neither the machine it leaves nor a box is asked");
+}
+
+/// A box that is starting or running signed in as an agent account reads that account's box
+/// Claude token when it boots and again when it reconnects, so the hub keeps the token until the
+/// box ends, and names the box.
+#[test]
+fn a_box_still_starting_or_running_as_an_account_keeps_its_box_token_until_it_ends() {
+    // Its boxes are rows the reaper would end at once at `fast` pace, since Upstash never made them.
+    let hub = TestHub::start("remove_account_live_box");
+    let url = hub.url.clone();
+    let (token, account) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
+    let mut ana = agent_of(&url, &token, "ana@acme.dev", "ana-mac");
+    ana.client.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    ana.client.hub(json!({ "cmd": "connect_upstash", "key": BOX_KEY, "claude_token": CLAUDE_TOKEN })).unwrap();
+    let (target, target_token) = account::register_machine(&url, &token, "target", "linux").unwrap();
+    let _target = RawMachine::start(&url, &target_token, |call| match call["cmd"].as_str().unwrap() {
+        "remove_account" => RawReply::Ok(Value::Null),
+        _ => RawReply::Ok(json!(["claude"])),
+    });
+    let insert = |id: &str, name: &str, signs_in_as: &str, phase: &str, reason: &str| {
+        let spec = json!({ "folder": "/w", "args": ["--name", name], "account": signs_in_as }).to_string();
+        admin_on(&hub.database, &format!(
+            "insert into boxes (id, account, machine, upstash, connector, subject, spec, size, phase, reason) values ('{id}', '{}', '{}', 'box_{id}', 'interactive', '{{\"issue\":\"{id}\"}}', '{spec}', 'small', '{phase}', {reason})",
+            account.id, uuid::Uuid::new_v4(),
+        ));
+    };
+    insert("starting", "Fix login", "work", "booting", "null");
+    insert("ended", "Old fix", "work", "ending", "'done'");
+    insert("other", "Docs", "claude", "running", "null");
+    ana.client.wait_machines(&[("ana-mac", true), ("target", true)]);
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "work", "token": "sk-ant-oat01-worktoken" })).unwrap();
+    let tokens = |ana: &mut Agent| ana.client.hub(json!({ "cmd": "get_settings" })).unwrap()["box_claude_tokens"].clone();
+    let kept = json!({
+        "box_claude_token_kept": "Box · Fix login still signs in as work, and a box reads the token when it boots and when it reconnects",
+        "machines": [],
+        "have": [],
+        "unanswered": [],
+        "boxes": ["Box · Fix login"],
+    });
+
+    assert_eq!(ana.client.call(&target.id, json!({ "cmd": "remove_account", "account": "work" })), Ok(kept.clone()), "an ended box and one signed in as another account need nothing");
+    assert_eq!(tokens(&mut ana), json!({ "work": "…oken" }));
+    assert_eq!(delete_token(&mut ana, "work"), Ok(kept), "deleting the token again waits for the box too");
+    admin_on(&hub.database, "update boxes set phase = 'running' where id = 'starting'");
+    assert_eq!(delete_token(&mut ana, "work").unwrap()["boxes"], json!(["Box · Fix login"]), "a running box reconnects with it");
+    admin_on(&hub.database, "update boxes set phase = 'ending', reason = 'done' where id = 'starting'");
+    assert_eq!(delete_token(&mut ana, "work"), Ok(Value::Null), "once the box ends, the token goes");
+    assert_eq!(tokens(&mut ana), Value::Null);
+}
+
+/// A hub workflow on a fresh box signs in with the box Claude token of its account, so deleting
+/// the token again is refused like a removal while one runs on it.
+#[test]
+fn deleting_a_kept_box_token_again_is_refused_while_a_workflow_runs_on_its_account() {
+    let hub = TestHub::start_with_boxes("remove_account_token_workflow", Signup::Open, fast());
+    let url = hub.url.clone();
+    let (token, _) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
+    let mut ana = agent_of(&url, &token, "ana@acme.dev", "ana-mac");
+    ana.client.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    ana.client.hub(json!({ "cmd": "connect_upstash", "key": BOX_KEY, "claude_token": CLAUDE_TOKEN })).unwrap();
+    let tokens = |ana: &mut Agent| ana.client.hub(json!({ "cmd": "get_settings" })).unwrap()["box_claude_tokens"].clone();
+    assert_eq!(ana.client.call(&ana.machine, json!({ "cmd": "add_account", "provider": "claude", "name": "Spare" })).unwrap()["id"], "spare");
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "spare", "token": "sk-ant-oat01-sparetoken" })).unwrap();
+    assert_eq!(ana.node.machine.call(Call::RemoveAccount { account: "spare".into(), workflows: Some(vec![]), token_only: false }), Ok(Value::Null), "removed, its token left");
+    let saved = ana
+        .client
+        .hub(json!({ "cmd": "save_connector", "connector": {
+            "name": "Bugs", "enabled": false, "trigger": { "kind": "linear-label", "label": "agent" }, "folder": "/repo", "model": "", "effort": "high",
+            "permissionMode": "acceptEdits", "worktree": false, "instructions": "", "account": "spare",
+        } }))
+        .unwrap();
+
+    assert_eq!(delete_token(&mut ana, "spare"), Err("spare is used by: workflow Bugs. Move or stop those first.".into()));
+    assert_eq!(tokens(&mut ana), json!({ "spare": "…oken" }), "the workflow's box still signs in");
+    ana.client.hub(json!({ "cmd": "delete_connector", "id": saved["id"] })).unwrap();
+    assert_eq!(delete_token(&mut ana, "spare"), Ok(Value::Null));
+    assert_eq!(tokens(&mut ana), Value::Null);
+}
+
+/// A hub that keeps the box Claude token `work`, ana's agent, and her machine `target` with its
+/// id, which runs `meanwhile` with the hub's url, ana's token and the hub's database before it
+/// answers that it removed `work`.
+fn removing_work_while(name: &str, meanwhile: fn(&str, &str, &str)) -> (TestHub, Agent, RawMachine, String) {
+    let hub = TestHub::start_with_boxes(name, Signup::Open, fast());
+    let url = hub.url.clone();
+    let (token, _) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
+    let mut ana = agent_of(&url, &token, "ana@acme.dev", "ana-mac");
+    ana.client.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    ana.client.hub(json!({ "cmd": "connect_upstash", "key": BOX_KEY, "claude_token": CLAUDE_TOKEN })).unwrap();
+    let (target, target_token) = account::register_machine(&url, &token, "target", "linux").unwrap();
+    let (hub_url, user, database) = (url.clone(), token.clone(), hub.database.clone());
+    let raw = RawMachine::start(&url, &target_token, move |call| match call["cmd"].as_str().unwrap() {
+        "remove_account" => {
+            let (hub_url, user, database) = (hub_url.clone(), user.clone(), database.clone());
+            RawReply::Later(Box::new(move || (meanwhile(&hub_url, &user, &database), Value::Null).1))
+        }
+        _ => RawReply::Ok(json!(["claude"])),
+    });
+    ana.client.wait_machines(&[("ana-mac", true), ("target", true)]);
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "work", "token": "sk-ant-oat01-worktoken" })).unwrap();
+    (hub, ana, raw, target.id)
+}
+
+/// Once the machine removed the account, a failed look at the other machines keeps its token and
+/// answers with the account gone, so the page drops it and offers to delete the token again.
+#[test]
+fn a_failed_look_at_the_other_machines_after_a_removal_keeps_the_token_and_answers_with_the_account_gone() {
+    let (hub, mut ana, _target, target) = removing_work_while("remove_account_unlisted", |_, _, database| admin_on(database, "alter table boxes rename to boxes_away"));
+    let removed = ana.client.call(&target, json!({ "cmd": "remove_account", "account": "work" }));
+    admin_on(&hub.database, "alter table boxes_away rename to boxes");
+    assert_eq!(removed, Ok(json!({ "box_claude_token_kept": "the hub could not list this account's machines: db error" })));
+    assert_eq!(ana.client.hub(json!({ "cmd": "get_settings" })).unwrap()["box_claude_tokens"], json!({ "work": "…oken" }), "kept, for Delete the token again");
+}
+
+/// Two removals at once, or a delete from Integrations meanwhile: the token is gone, as asked.
+#[test]
+fn a_box_token_deleted_meanwhile_counts_as_deleted() {
+    let (_hub, mut ana, _target, target) = removing_work_while("remove_account_meanwhile", |url, token, _| {
+        let mut integrations = Client::connect(url, token);
+        integrations.wait("hello", |f| f["type"] == "hello");
+        integrations.hub(json!({ "cmd": "remove_box_claude_token", "name": "work" })).unwrap();
+    });
+    assert_eq!(ana.client.call(&target, json!({ "cmd": "remove_account", "account": "work" })), Ok(Value::Null));
+    assert_eq!(ana.client.hub(json!({ "cmd": "get_settings" })).unwrap()["box_claude_tokens"], Value::Null);
 }
 
 /// Another machine of an account, running a node with one tab in its folder `notes`, which holds `todo.md`.

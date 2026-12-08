@@ -20,6 +20,17 @@ body[data-mode="gui"]:is([data-page="team-create"], [data-page="team-join"], [da
 #account-menu .tm-join { height: 32px; color: var(--g-side-muted); }
 #account-menu .tm-join .tm-plus { border-style: solid; border-color: transparent; }
 #account-menu .tm-sep { height: 1px; margin: 5px 4px; background: var(--g-side-border); }
+/* The same block on the phone's More page (gui-phone.js), drawn as the rows of its first list. */
+.more-list .tm-where { gap: 0; }
+.more-list .tm-where-head { margin: 0; padding: 12px 14px 4px; font-size: 13px; color: var(--g-muted); background: var(--g-raised); }
+.more-list .tm-where button { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 52px; padding: 0 14px; border: 0; border-bottom: 1px solid var(--g-border); border-radius: 0; background: var(--g-raised); color: var(--g-fg); font: inherit; text-align: left; }
+.more-list .tm-where .label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.more-list .tm-where .hint { flex: none; font-size: 14px; color: var(--g-muted); }
+.more-list .tm-where .tm-create { background: var(--g-primary); color: var(--g-on-primary); font-weight: 600; }
+.more-list .tm-where .tm-join { color: var(--g-muted); }
+.more-list .tm-where .tm-plus { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 6px; border: 1px dashed currentColor; font-size: 13px; line-height: 1; opacity: 0.85; }
+.more-list .tm-where .tm-join .tm-plus { border-style: solid; border-color: transparent; }
+.more-list .tm-sep { display: none; }
 .tm-avatar { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 50%; color: #0a0a0a; font-size: 9px; font-weight: 600; letter-spacing: 0; }
 .tm-avatar.big { width: 36px; height: 36px; font-size: 13px; border: 2px solid var(--g-bg); }
 .tm-avatar.big + .tm-avatar.big { margin-left: -8px; }
