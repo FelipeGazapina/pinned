@@ -4330,7 +4330,11 @@ impl Machine {
         let Some(earlier) = sent.find(request_id).filter(|s| s.project == canonical(path) && s.sender == sender) else {
             return Err(format!("{request_id} is no message of yours waiting for the Capitão of {path}: only your own messages leave the queue"));
         };
-        let delivered = || format!("{request_id} was already delivered; send a correction");
+        if let Some(boxed) = &earlier.boxed {
+            let (machine, name) = (boxed["machine"].as_str().unwrap_or_default(), boxed["machineName"].as_str().unwrap_or("its box"));
+            return Err(format!("{request_id} went to the Capitão in the box {name}, whose queue holds it, not this machine's: to take it back, call unqueue with machine \"{machine}\""));
+        }
+        let delivered =|| format!("{request_id} was already delivered; send a correction");
         let handoff = match (earlier.handoff.clone(), earlier.progress) {
             (cancelled @ Handoff::Cancelled { .. }, _) => cancelled,
             (_, Progress::Queued) => {
@@ -12661,6 +12665,28 @@ pub(crate) mod tests {
         assert_eq!(m.sent.lock().unwrap().find("r-1").map(|s| s.request_id.clone()), None, "a refused message is not kept as taken");
         assert_eq!(send(), Ok(json!({ "outcome": "na_fila", "position": 1, "tab": "tab-box-1", "machine": "m-box", "machineName": "Box · app", "box": "b1", "reason": "Linux memory pressure is critical, so this Captain opened in a box" })));
         assert_eq!((asked.load(Ordering::SeqCst), m.sent.lock().unwrap().find("r-1").and_then(|s| s.boxed.clone()).map(|boxed| boxed["outcome"].clone())), (2, Some(json!("na_fila"))), "the retry asks the box again and keeps what it took");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unqueue_here_of_a_message_a_running_captain_box_queued_says_the_box_holds_it_and_how_to_take_it_back() {
+        let (m, dir, captain) = limited_captain("box-unqueue", TastePatch::default());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/acme/app.git"]] {
+            assert!(process::command("git").arg("-C").arg(&path).args(args).status().unwrap().success());
+        }
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::Relay { to: global::RelayTo::CaptainBox { .. }, .. } => Ok(json!({ "outcome": "na_fila", "position": 1, "tab": "tab-box-1", "machine": "m-box", "machineName": "Box · app", "box": "b1" })),
+            _ => Err("not this test's".into()),
+        }));
+        reads_critical(&m, true);
+        assert_eq!(enqueue(&m, &path, "Ship it.", "r-1").unwrap()["outcome"], json!("na_fila"));
+
+        assert_eq!(
+            unqueue(&m, &path, "r-1"),
+            Err("r-1 went to the Capitão in the box Box · app, whose queue holds it, not this machine's: to take it back, call unqueue with machine \"m-box\"".into())
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
