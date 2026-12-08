@@ -6302,7 +6302,10 @@ impl Machine {
                 let (launch, resume_at) = s.reopen(now, account.provider);
                 // A read-only worker resumes in the mode it started in, so its children stay read-only.
                 let read_only = s.read_only;
-                // sessions.json is a file any session can write, so only a Captain or the Global Orchestrator gets its bypass back.
+                // Bypass comes back only for an entry whose env names a Captain or the Global Orchestrator,
+                // so a tab the user opened comes back asking for permissions. sessions.json is a file any
+                // session can write, and the env is read from the same file: this keeps an entry that only
+                // sets its own bypass out of Full access, and does not stop one that also writes that env.
                 let bypass = s.bypass && bypass_by_right(&s.env);
                 let mode = if read_only { Some(crate::delegate::READ_ONLY_MODE.to_owned()) } else { s.permission_mode.filter(|mode| bypass || mode != "bypassPermissions") };
                 let id = self.add_tab(s.cwd, account, launch, s.env, bypass, Some(s.session));
