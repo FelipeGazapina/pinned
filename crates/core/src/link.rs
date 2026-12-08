@@ -20,8 +20,8 @@ use tokio_tungstenite::tungstenite::Message as Frame;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 const PING: Duration = Duration::from_secs(20);
-/// A hub whose socket reads no byte this long, pongs included, is gone even if the socket hasn't
-/// said so. A big frame still arriving is not silence.
+/// A hub whose socket hears nothing from it this long, pongs included, is gone even if the socket
+/// hasn't said so. A big frame still crossing, either way, is not silence.
 const SILENT: Duration = Duration::from_secs(60);
 /// A dial still unanswered by then sits on a half-open connection TCP itself never times out.
 const DIAL_WAIT: Duration = Duration::from_secs(15);
@@ -950,7 +950,7 @@ async fn connection(shared: &Arc<Shared>, creds: &Credentials, machine: &Arc<Mac
 
     // Reading and writing run side by side: a frame that waits on a hub that is not reading never
     // stops this end from reading the hub's frames, answering its pings or noticing its silence.
-    // Silence is no byte read, so a frame from the hub still arriving keeps the hub heard.
+    // A frame from the hub still arriving, or one to it still leaving, keeps the hub heard.
     let writing = async {
         let mut ping = tokio::time::interval(PING);
         loop {
@@ -3329,19 +3329,28 @@ mod tests {
         std::thread::spawn(move || {
             let mut kept = vec![];
             for stream in listener.incoming() {
+                let greeting = Instant::now();
                 kept.push(accept_and_greet(stream.unwrap()));
-                if dialed.send(Instant::now()).is_err() {
+                if dialed.send(greeting).is_err() {
                     return;
                 }
             }
         });
         let link = start(creds(url), machine, "0.0.0-test", None, WINDOW);
 
-        let first = dials.recv_timeout(Duration::from_secs(10)).expect("the link dials the hub");
-        std::thread::sleep(WINDOW / 2);
-        assert!(link.online(), "the link dropped the hub before the silence window ran out");
-        let second = dials.recv_timeout(Duration::from_secs(20)).expect("the link drops the silent hub and dials again");
-        assert!(second - first >= WINDOW, "the link dialed again {:?} after the first dial", second - first);
+        // The link hears the hub last in its hello, sent after `greeting`, so a drop seen less than
+        // a window after `greeting` came early. A stalled thread only sees the drop later.
+        let greeting = dials.recv_timeout(Duration::from_secs(10)).expect("the link dials the hub");
+        while !link.online() {
+            assert!(greeting.elapsed() < Duration::from_secs(10), "the link never came up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        while link.online() {
+            assert!(greeting.elapsed() < Duration::from_secs(20), "the link kept the silent hub");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(greeting.elapsed() >= WINDOW, "the link dropped the hub {:?} after its hello, within the silence window", greeting.elapsed());
+        dials.recv_timeout(Duration::from_secs(20)).expect("the link dials the silent hub again");
         link.stop();
         let _ = std::fs::remove_dir_all(dir);
     }

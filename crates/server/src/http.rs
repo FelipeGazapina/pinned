@@ -79,8 +79,9 @@ const BUSY: &str = "pinned is busy; try again in a minute";
 const AUTH_WAIT: Duration = Duration::from_secs(15);
 /// Keeps sockets alive through proxies that close idle ones, such as nginx after 60s.
 const PING: Duration = Duration::from_secs(25);
-/// A machine pings every 20s and a browser answers the hub's pings, so a socket that reads no byte
-/// this long is gone. A big frame still arriving is not silence. `Config::silent` in production.
+/// A machine pings every 20s and a browser answers the hub's pings, so a socket that hears nothing
+/// from its peer this long is gone. A big frame still crossing, either way, is not silence.
+/// `Config::silent` in production.
 pub const SILENT: Duration = Duration::from_secs(60);
 /// How long a socket may take to send its close frame and close.
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
@@ -481,7 +482,7 @@ async fn at_cap(server: &Server) -> Result<bool, Error> {
     Ok(server.hub.db.account_count().await.map_err(internal)? >= i64::from(cap))
 }
 
-async fn signup(State(server): State<Arc<Server>>, ConnectInfo(Peer { addr: peer, .. }): ConnectInfo<Peer>,headers: HeaderMap, Json(body): Json<SignIn>) -> Answer<Session> {
+async fn signup(State(server): State<Arc<Server>>, ConnectInfo(Peer { addr: peer, .. }): ConnectInfo<Peer>, headers: HeaderMap, Json(body): Json<SignIn>) -> Answer<Session> {
     let email = email(&body.email)?;
     new_password(&body.password)?;
     // Refused before the email or the code is looked at, so a closed hub tells nobody which accounts it has.
@@ -746,7 +747,7 @@ impl Remembered {
     }
 }
 
-async fn login(State(server): State<Arc<Server>>, ConnectInfo(Peer { addr: peer, .. }): ConnectInfo<Peer>,headers: HeaderMap, Json(body): Json<SignIn>) -> Answer<Session> {
+async fn login(State(server): State<Arc<Server>>, ConnectInfo(Peer { addr: peer, .. }): ConnectInfo<Peer>, headers: HeaderMap, Json(body): Json<SignIn>) -> Answer<Session> {
     let email = email(&body.email)?;
     let address = server.client_address(peer, &headers);
     // Guesses from addresses that never signed in to this email share one bound, so changing address
@@ -949,8 +950,8 @@ async fn client_socket(State(server): State<Arc<Server>>, ConnectInfo(peer): Con
 
 /// Serves a signed-in socket until its peer leaves, falls silent, falls behind or the hub goes
 /// away: writes what `outbox` holds and a ping now and then, and hands each text frame it reads to
-/// `text`. The peer is silent once `heard` reads no byte for `silent`, so a peer still sending one
-/// big frame is not. Reading and writing run side by side: a frame that waits on a peer that is
+/// `text`. The peer is silent once `heard` hears nothing from it for `silent`, so a peer still
+/// sending or still taking one big frame is not. Reading and writing run side by side: a frame that waits on a peer that is
 /// not reading never stops the hub from reading the peer's frames, answering its pings or noticing
 /// its silence, a full outbox or the hub going away. `ended` is the close sent once `outbox` ends.
 #[allow(clippy::too_many_arguments)]

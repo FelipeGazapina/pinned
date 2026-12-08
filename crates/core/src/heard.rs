@@ -1,5 +1,6 @@
-//! When a socket last read a byte. A peer still sending one frame too big to finish within a
-//! silence window completes no frame for that long, yet it is not silent: its bytes keep arriving.
+//! When a socket last heard from its peer. A peer still sending, or still taking, one frame too big
+//! to cross within a silence window completes no frame for that long, yet it is not silent: its
+//! bytes keep arriving, or the bytes sent to it keep leaving.
 
 use std::io;
 use std::pin::Pin;
@@ -9,12 +10,12 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
 
-/// When a [`Heard`] stream last read a byte. Clones share it.
+/// When a [`Heard`] stream last heard from its peer. Clones share it.
 #[derive(Clone, Debug)]
 pub struct LastHeard(Arc<Mutex<Instant>>);
 
 impl LastHeard {
-    /// Returns once `window` passes with no byte read.
+    /// Returns once `window` passes without hearing from the peer.
     pub async fn silence(&self, window: Duration) {
         loop {
             let ends = *self.0.lock().unwrap() + window;
@@ -24,22 +25,38 @@ impl LastHeard {
             tokio::time::sleep_until(ends).await;
         }
     }
+
+    fn stamp(&self) {
+        *self.0.lock().unwrap() = Instant::now();
+    }
 }
 
-/// A byte stream that notes in its [`LastHeard`] each read that brings bytes.
+/// A byte stream that hears its peer in each read that brings bytes, and in each write that goes
+/// on after waiting: a full send buffer only frees space as the peer takes bytes. A write that
+/// never waited only filled a buffer, which says nothing of the peer.
 #[derive(Debug)]
 pub struct Heard<S> {
     stream: S,
     last: LastHeard,
+    waited: bool,
 }
 
 impl<S> Heard<S> {
     pub fn new(stream: S) -> Heard<S> {
-        Heard { stream, last: LastHeard(Arc::new(Mutex::new(Instant::now()))) }
+        Heard { stream, last: LastHeard(Arc::new(Mutex::new(Instant::now()))), waited: false }
     }
 
     pub fn last(&self) -> LastHeard {
         self.last.clone()
+    }
+
+    fn wrote(&mut self, wrote: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+        match wrote {
+            Poll::Pending => self.waited = true,
+            Poll::Ready(Ok(1..)) if std::mem::take(&mut self.waited) => self.last.stamp(),
+            Poll::Ready(_) => {}
+        }
+        wrote
     }
 }
 
@@ -48,18 +65,21 @@ impl<S: AsyncRead + Unpin> AsyncRead for Heard<S> {
         let before = buf.filled().len();
         let read = Pin::new(&mut self.stream).poll_read(cx, buf);
         if buf.filled().len() > before {
-            *self.last.0.lock().unwrap() = Instant::now();
-        }        read
+            self.last.stamp();
+        }
+        read
     }
 }
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for Heard<S> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
+        let wrote = Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.wrote(wrote)
     }
 
     fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+        let wrote = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        self.wrote(wrote)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -78,6 +98,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Heard<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Reads at most one byte, answering how many came.
     async fn read_one(stream: &mut Heard<&[u8]>) -> usize {
@@ -101,6 +122,32 @@ mod tests {
         }
         heard.silence(Duration::from_secs(2)).await;
         assert_eq!(read, [1, 1, 1, 0]);
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_comes_a_window_after_the_peer_last_took_bytes_a_write_waited_on() {
+        let (near, mut far) = tokio::io::duplex(8);
+        let mut near = Heard::new(near);
+        let (heard, start) = (near.last(), Instant::now());
+        let second = |at: u64| tokio::time::sleep_until(start + Duration::from_secs(at));
+        let writing = async {
+            second(1).await;
+            near.write_all(&[1; 4]).await.unwrap();
+            second(2).await;
+            near.write_all(&[2; 8]).await.unwrap();
+            second(4).await;
+            near.write_all(&[3]).await.unwrap();
+        };
+        let reading = async {
+            second(3).await;
+            let mut taken = vec![0u8; 12];
+            far.read_exact(&mut taken).await.unwrap();
+            taken
+        };
+        let ((), taken) = tokio::join!(writing, reading);
+        heard.silence(Duration::from_secs(2)).await;
+        assert_eq!(taken, [1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2]);
         assert_eq!(start.elapsed(), Duration::from_secs(5));
     }
 }

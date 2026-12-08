@@ -190,7 +190,7 @@ pub async fn server_metadata(State(server): State<Arc<Server>>) -> Response {
     Json(authorization_server_metadata(&server.hub.public_url)).into_response()
 }
 
-pub async fn register(State(server): State<Arc<Server>>, ConnectInfo(Peer { addr: peer, .. }): ConnectInfo<Peer>,headers: HeaderMap, Json(body): Json<Value>) -> Response {
+pub async fn register(State(server): State<Arc<Server>>, ConnectInfo(Peer { addr: peer, .. }): ConnectInfo<Peer>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let too_many = || oauth_error(StatusCode::TOO_MANY_REQUESTS, "invalid_client_metadata", "too many registrations; try again in 15 minutes");
     if server.attempt(&[(format!("agent-register:{}", server.client_address(peer, &headers)), REGISTRATIONS)]).is_none() {
         return too_many();
@@ -302,7 +302,7 @@ fn tokens(access: String, refresh: String, scopes: &[String]) -> Response {
     )
 }
 
-pub async fn token(State(server): State<Arc<Server>>, ConnectInfo(Peer { addr: peer, .. }): ConnectInfo<Peer>,headers: HeaderMap, body: axum::body::Bytes) -> Response {
+pub async fn token(State(server): State<Arc<Server>>, ConnectInfo(Peer { addr: peer, .. }): ConnectInfo<Peer>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     let address = server.client_address(peer, &headers);
     let params = form(&headers, &body);
     // The hub-wide ceiling refuses only unknown callers: an address an agent got a token from, or a
