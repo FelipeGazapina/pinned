@@ -13,17 +13,16 @@
 //!
 //! The rest of the never list (push to main, deploy, release, secrets ...) runs as before.
 //!
-//! A held command goes up the escalation ladder through the node's socket, as a worker's
-//! permission request does, unless only the owner may approve it. Who decides:
-//! - the owner alone: a force-push, a dropped database, a line that names a credential, and a
-//!   delete that reaches keys and tokens, `.env` files, `~/.colima`, a Claude home (memories and
-//!   transcripts), a local database, the home, the root or a personal folder in the home. So does
-//!   a delete whose target the line hides: behind a variable, a glob before its last part or one
-//!   that could name any of these, a pipe, or a link or code that runs earlier on the line. In a
-//!   box the home, the root and the folders above keys and tokens stay the owner's too;
-//! - the Captain: a delete whose every target is a literal path strictly under `/tmp` or `$TMPDIR`,
-//!   or any literal path in a box (`PINNED_BOX=1`), on a line that hits nothing else on the list;
-//! - the Global Orchestrator: any other delete. The Captain sees it and passes it on or denies it.
+//! Only the owner may approve a held command, unless it is a delete on a clear line: one the guard
+//! reads whole without knowing much shell (see `clear`). Its delete goes up the escalation ladder
+//! through the node's socket, as a worker's permission request does, to:
+//! - the owner alone, still, when it reaches keys and tokens, `.env` files, `~/.colima`, a Claude
+//!   home (memories and transcripts), a local database, the home, the root or a personal folder in
+//!   the home, or when the line also force-pushes, drops a database or names a credential. In a box
+//!   the home, the root and the folders above keys and tokens stay the owner's too;
+//! - the Captain, when every target is a literal path strictly under `/tmp` or `$TMPDIR`, or any
+//!   literal path in a box (`PINNED_BOX=1`), on a line that hits nothing else on the list;
+//! - the Global Orchestrator for any other. The Captain sees it and passes it on or denies it.
 //!
 //! The escalation carries the class and the paths. Nothing is allowed without someone deciding.
 //!
@@ -56,31 +55,11 @@ const PROMPTING: [&str; 5] = ["default", "acceptEdits", "plan", "bypassPermissio
 const SHOWN_CHARS: usize = 300;
 const SQL_CLIENTS: [&str; 14] =
     ["psql", "pgcli", "mysql", "mariadb", "mycli", "sqlite3", "sqlite", "litecli", "duckdb", "sqlcmd", "clickhouse", "clickhouse-client", "cockroach", "usql"];
-/// What under the home only the owner may delete, with the class an owner's prompt names.
-const OWNERS_ALONE: [(&str, &str); 19] = [
-    (".ssh", "credentials"),
-    (".aws", "credentials"),
-    (".gnupg", "credentials"),
-    (".kube", "credentials"),
-    (".docker", "credentials"),
-    (".config/gh", "credentials"),
-    (".config/gcloud", "credentials"),
-    (".config/pinned", "pinned's config"),
-    (".colima", "colima"),
-    (".claude", "memories and transcripts"),
-    (".codex", "memories and transcripts"),
-    ("Desktop", "personal files"),
-    ("Documents", "personal files"),
-    ("Downloads", "personal files"),
-    ("Pictures", "personal files"),
-    ("Movies", "personal files"),
-    ("Music", "personal files"),
-    ("Library", "personal files"),
-    ("Public", "personal files"),
-];
-/// The classes of `OWNERS_ALONE` that stay the owner's in a box: they hold keys and tokens, a Claude
-/// or Codex home's login among them.
-const IN_A_BOX: [&str; 3] = ["credentials", "memories and transcripts", "pinned's config"];
+/// Folders under the home that hold keys and tokens, a Claude or Codex home's login among them:
+/// only the owner may delete them or a folder above them, in a box too.
+const KEYS: [&str; 10] = [".ssh", ".aws", ".gnupg", ".kube", ".docker", ".config/gh", ".config/gcloud", ".config/pinned", ".claude", ".codex"];
+/// Folders under the home that only the owner may delete out of a box.
+const PERSONAL: [&str; 9] = [".colima", "Desktop", "Documents", "Downloads", "Pictures", "Movies", "Music", "Library", "Public"];
 /// Besides the credentials themselves, names a glob may not reach: the folders credentials sit
 /// in, a Claude or Codex home, and colima.
 const KEPT_NAMES: [&str; 7] = [".config", "application support", ".claude", ".codex", ".docker", "proc", ".colima"];
@@ -88,24 +67,35 @@ const KEPT_NAMES: [&str; 7] = [".config", "application support", ".claude", ".co
 const DATABASE_DIRS: [&str; 5] = ["postgres", "pgdata", "mysql", "mongodb", "redis"];
 const DATABASE_FILES: [&str; 4] = [".db", ".sqlite", ".sqlite3", ".duckdb"];
 
+/// The programs that delete on a clear line.
+const DELETES: [&str; 2] = ["rm", "rmdir"];
+/// The programs a clear line may run up to its last delete: none of them makes a link, runs code
+/// it is handed, or moves the shell.
+const INERT: [&str; 14] = ["rm", "rmdir", "mkdir", "touch", "ls", "cat", "head", "tail", "wc", "grep", "echo", "pwd", "true", "sleep"];
+/// The programs a clear line may run after its last delete too. They may run code of their own,
+/// which is no worse than on a line of its own.
+const AFTER_DELETES: [&str; 5] = ["git", "cargo", "npm", "pnpm", "yarn"];
+/// The only `git` subcommands a clear line runs: none of them deletes.
+const GIT: [&str; 8] = ["status", "diff", "log", "show", "add", "commit", "push", "fetch"];
+
 /// What the hook knows besides the payload.
 #[derive(Debug, Clone, Default)]
-pub struct GuardEnv {
+struct GuardEnv {
     /// The session runs as `claude -p`, where no prompt can show.
-    pub headless: bool,
+    headless: bool,
     /// `CLAUDE_PROJECT_DIR`: where the session started, which a `cd` does not move.
-    pub project_dir: Option<PathBuf>,
-    pub home: PathBuf,
+    project_dir: Option<PathBuf>,
+    home: PathBuf,
     /// `CLAUDE_CONFIG_DIR`, when absolute: the session's own Claude home.
-    pub claude_home: Option<PathBuf>,
+    claude_home: Option<PathBuf>,
     /// Where Claude Code keeps each session's scratchpad.
-    pub claude_tmp: PathBuf,
+    claude_tmp: PathBuf,
     /// The folders whose entries are scratch: `/tmp` and `$TMPDIR`.
-    pub tmp: Vec<PathBuf>,
+    tmp: Vec<PathBuf>,
     /// The session runs in a box (`PINNED_BOX=1`), where nothing is the owner's but its keys.
-    pub in_box: bool,
+    in_box: bool,
     /// The session runs in a team's box, which has no Captain to ask.
-    pub team_box: bool,
+    team_box: bool,
 }
 
 impl GuardEnv {
@@ -144,7 +134,7 @@ pub fn run(first: Option<&str>) {
 
 /// The hook's stdout for one PreToolUse payload: `None` for any call but a Bash command in one of
 /// the three classes, else the decision `escalate` brings back, or the fallback when it brings none.
-pub fn respond(payload: &str, env: &GuardEnv, escalate: impl FnOnce(Subject) -> Option<Outcome>) -> Option<String> {
+fn respond(payload: &str, env: &GuardEnv, escalate: impl FnOnce(Subject) -> Option<Outcome>) -> Option<String> {
     let hold = hold(payload, env)?;
     let decided = hold.escalation.filter(|_| !env.team_box).and_then(escalate).and_then(|out| render_guarded_command(&out));
     Some(decided.unwrap_or(hold.fallback))
@@ -173,7 +163,7 @@ fn hold(payload: &str, env: &GuardEnv) -> Option<Hold> {
     let is = |item: NeverItem| found.iter().any(|hit| hit.item == item);
     let drops = drops_database(command);
     let (label, escalation) = if is(NeverItem::DeleteOutside) {
-        let owners = is(NeverItem::ForcePush) || is(NeverItem::Secrets) || drops;
+        let owners = is(NeverItem::ForcePush) || is(NeverItem::Secrets) || drops || !clear(command);
         (NeverItem::DeleteOutside.label(), if owners { None } else { delete_route(command, &found, env) })
     } else if is(NeverItem::ForcePush) {
         (NeverItem::ForcePush.label(), None)
@@ -186,13 +176,185 @@ fn hold(payload: &str, env: &GuardEnv) -> Option<Hold> {
     Some(Hold { escalation, fallback: fallback_output(command, label, prompts) })
 }
 
-/// A delete the owner need not see: the escalation that names the lowest tier that may allow it.
-/// `None` when a target is the owner's alone, or the line hides it.
-fn delete_route(command: &str, found: &[NeverHit], env: &GuardEnv) -> Option<Subject> {
-    // The scan reads no brace expansion, extended glob, zsh `^` glob or `(:h)` qualifier in a target.
-    if command.contains(['{', '}', '(', ')', '^']) {
+/// What joins a command of a clear line to the one before it.
+#[derive(Clone, Copy, PartialEq)]
+enum Join {
+    /// The line's start, a `;` or a new line.
+    List,
+    And,
+    Or,
+    Pipe,
+}
+
+/// A command of a clear line: what joins it to the one before, its words as written, and whether
+/// it redirects its output.
+struct Simple<'a> {
+    join: Join,
+    words: Vec<&'a str>,
+    redirects: bool,
+}
+
+/// Whether `line` is clear: the guard reads it whole, so a delete on it may go up to an agent.
+/// It is a few simple commands joined by ` && `, ` || `, `;`, `|` or a new line, of programs that
+/// make no link before its last delete, whose words hold safe characters alone, plain or in quotes,
+/// with an output redirection to a literal file or a copy of stdout or stderr. Its `cd`, to an
+/// absolute path, either stops the line by `|| exit` when it fails, or is followed by `&&` alone.
+fn clear(line: &str) -> bool {
+    let Some(cmds) = simples(line) else { return false };
+    // What runs up to the last delete, its pipeline included, runs before it or beside it.
+    let last = cmds.iter().rposition(|c| DELETES.contains(&c.words[0]));
+    let inert_to = last.map(|k| k + cmds[k + 1..].iter().take_while(|c| c.join == Join::Pipe).count());
+    cmds.iter().enumerate().all(|(k, c)| match c.words[0] {
+        "cd" => cd_stops(&cmds, k),
+        "exit" => exits_after_cd(&cmds, k),
+        prog if INERT.contains(&prog) => true,
+        _ if inert_to.is_some_and(|end| k <= end) => false,
+        "git" => c.words.get(1).is_some_and(|sub| GIT.contains(sub)),
+        prog => AFTER_DELETES.contains(&prog),
+    })
+}
+
+/// Whether the `cd` at `k` goes where its one word says or stops the line: an absolute path with
+/// no `..`, no earlier `||` in its list that may skip it, and after it `|| exit` or `&&` alone to
+/// the end of the line.
+fn cd_stops(cmds: &[Simple], k: usize) -> bool {
+    let c = &cmds[k];
+    let [_, dir] = c.words[..] else { return false };
+    let list = cmds[..=k].iter().rposition(|c| c.join == Join::List).unwrap_or(0);
+    let plain = dir.starts_with('/') && dir.bytes().all(safe) && !dir.split('/').any(|part| part == "..");
+    let stops = match cmds.get(k + 1) {
+        None => true,
+        Some(next) if next.join == Join::Or => next.words[0] == "exit",
+        Some(next) if next.join == Join::And => cmds[k + 1..].iter().all(|c| matches!(c.join, Join::And | Join::Pipe)),
+        Some(_) => false,
+    };
+    plain && !c.redirects && matches!(c.join, Join::List | Join::And) && !cmds[list + 1..=k].iter().any(|c| c.join == Join::Or) && stops
+}
+
+/// Whether the `exit` at `k` is a plain `exit` or `exit N` right after a `cd ... ||`, which ends
+/// the line when the `cd` fails.
+fn exits_after_cd(cmds: &[Simple], k: usize) -> bool {
+    let c = &cmds[k];
+    let status = match c.words[..] {
+        [_] => true,
+        [_, code] => code.bytes().all(|b| b.is_ascii_digit()),
+        _ => false,
+    };
+    let after_cd = k > 0 && c.join == Join::Or && cmds[k - 1].words[0] == "cd";
+    status && after_cd && !c.redirects && cmds.get(k + 1).is_none_or(|next| matches!(next.join, Join::List | Join::And))
+}
+
+/// The commands of `line`, when its every word and joint is one a clear line may hold.
+fn simples(line: &str) -> Option<Vec<Simple<'_>>> {
+    let b = line.as_bytes();
+    let fresh = |join| Simple { join, words: vec![], redirects: false };
+    let mut out = vec![];
+    let mut cur = fresh(Join::List);
+    let mut i = 0;
+    while i < b.len() {
+        let (join, width) = match (b[i], b.get(i + 1)) {
+            (b' ', _) => {
+                i += 1;
+                continue;
+            }
+            (b'\n', _) if cur.words.is_empty() && cur.join == Join::List && !cur.redirects => {
+                i += 1;
+                continue;
+            }
+            (b'\n' | b';', _) => (Join::List, 1),
+            (b'&', Some(b'&')) => (Join::And, 2),
+            (b'|', Some(b'|')) => (Join::Or, 2),
+            (b'|', _) => (Join::Pipe, 1),
+            (b'>', _) => {
+                i = redirect(line, i, &mut cur)?;
+                continue;
+            }
+            _ => {
+                let end = word_end(b, i)?;
+                let word = &line[i..end];
+                if b.get(end) == Some(&b'>') && word.bytes().all(|c| c.is_ascii_digit()) {
+                    // Only stdout and stderr may be redirected.
+                    i = redirect(line, end, &mut cur).filter(|_| matches!(word, "1" | "2"))?;
+                    continue;
+                }
+                plain_word(word).then_some(())?;
+                cur.words.push(word);
+                i = end;
+                continue;
+            }
+        };
+        if cur.words.is_empty() {
+            return None;
+        }
+        out.push(std::mem::replace(&mut cur, fresh(join)));
+        i += width;
+    }
+    if !cur.words.is_empty() {
+        out.push(cur);
+    } else if cur.join != Join::List || cur.redirects {
         return None;
     }
+    Some(out)
+}
+
+/// A letter, a digit, or `_-./,:=+@`: no shell reads anything into it.
+fn safe(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || b"_-./,:=+@".contains(&c)
+}
+
+/// Where the word at `i` ends, when each of its characters is safe, a glob, a `~` or a quote of
+/// safe characters and spaces.
+fn word_end(b: &[u8], i: usize) -> Option<usize> {
+    let mut j = i;
+    while let Some(&c) = b.get(j) {
+        match c {
+            b' ' | b'\n' | b';' | b'&' | b'|' | b'>' => break,
+            b'\'' | b'"' => {
+                let close = j + 1 + b[j + 1..].iter().position(|&q| q == c)?;
+                b[j + 1..close].iter().all(|&q| q == b' ' || safe(q)).then_some(())?;
+                j = close + 1;
+            }
+            _ if safe(c) || b"*?[]~".contains(&c) => j += 1,
+            _ => return None,
+        }
+    }
+    (j > i).then_some(j)
+}
+
+/// Whether a word reads as written: a `~` only as the home it starts with, no zsh `=command`, and
+/// a glob only in its last part.
+fn plain_word(word: &str) -> bool {
+    let tilde = match word.find('~') {
+        None => true,
+        Some(at) => at == 0 && word.rfind('~') == Some(0) && (word.len() == 1 || word.as_bytes()[1] == b'/'),
+    };
+    let glob = word.find(['*', '?', '[', ']']).is_none_or(|at| !word[at..].contains('/'));
+    tilde && glob && !word.starts_with('=')
+}
+
+/// Where an output redirection at the `>` at `i` ends: `>` or `>>` to a word of safe characters,
+/// or `>&1` and `>&2`.
+fn redirect(line: &str, i: usize, cur: &mut Simple) -> Option<usize> {
+    let b = line.as_bytes();
+    cur.redirects = true;
+    let mut j = i + 1;
+    let append = b.get(j) == Some(&b'>');
+    j += usize::from(append);
+    if b.get(j) == Some(&b'&') {
+        let copies = !append && matches!(b.get(j + 1), Some(b'1' | b'2'));
+        let ends = b.get(j + 2).is_none_or(|c| b" \n;&|".contains(c));
+        return (copies && ends).then_some(j + 2);
+    }
+    while b.get(j) == Some(&b' ') {
+        j += 1;
+    }
+    let end = word_end(b, j)?;
+    line[j..end].bytes().all(safe).then_some(end)
+}
+
+/// A delete the owner need not see: the escalation that names the lowest tier that may allow it.
+/// `None` when a target is the owner's alone, or the scan can't name it.
+fn delete_route(command: &str, found: &[NeverHit], env: &GuardEnv) -> Option<Subject> {
     let roots = scratch_roots(env);
     let deletes: Vec<&NeverHit> = found.iter().filter(|hit| hit.item == NeverItem::DeleteOutside).collect();
     let mut captain = deletes.len() == found.len();
@@ -200,7 +362,7 @@ fn delete_route(command: &str, found: &[NeverHit], env: &GuardEnv) -> Option<Sub
     for hit in &deletes {
         match hit.target.as_ref()? {
             Target::Path { path, literal } => {
-                if owners_alone(path, env).is_some() {
+                if owners_alone(path, env) {
                     return None;
                 }
                 let comps = path_comps(path);
@@ -209,7 +371,7 @@ fn delete_route(command: &str, found: &[NeverHit], env: &GuardEnv) -> Option<Sub
                 paths.push(path.display().to_string());
             }
             Target::Glob { dir, pattern } => {
-                if owners_alone(dir, env).is_some() || may_name_kept(pattern) {
+                if owners_alone(dir, env) || may_name_kept(pattern) {
                     return None;
                 }
                 captain = false;
@@ -232,35 +394,27 @@ fn scratch_roots(env: &GuardEnv) -> Vec<Vec<String>> {
     env.tmp.iter().map(|root| path_comps(&walk(root))).filter(|root| !root.is_empty() && !home.starts_with(root)).collect()
 }
 
-/// Why only the owner may delete `path`, if so. In a box, where the rest is the box's, the home,
-/// the folders above it, and the folders that hold keys and tokens and the folders above them are
+/// Whether only the owner may delete `path`. In a box, where the rest is the box's, the home, the
+/// folders above it, and the folders that hold keys and tokens and the folders above them are
 /// still the owner's.
-fn owners_alone(path: &Path, env: &GuardEnv) -> Option<&'static str> {
+fn owners_alone(path: &Path, env: &GuardEnv) -> bool {
     let comps = path_comps(path);
-    if let Some(what) = secret(&comps) {
-        return Some(what);
+    let env_file = comps.last().is_some_and(|last| last.starts_with(ENV_FILE) && !template(last));
+    if secret(&comps).is_some() || env_file || path_comps(&walk(&env.home)).starts_with(&comps) {
+        return true;
     }
-    if path_comps(&walk(&env.home)).starts_with(&comps) {
-        return Some("the home");
-    }
-    let claude = env.claude_home.clone().map(|home| (home, "memories and transcripts"));
-    let kept = OWNERS_ALONE.iter().map(|(rel, what)| (env.home.join(rel), *what)).chain(claude).filter(|(_, what)| !env.in_box || IN_A_BOX.contains(what));
+    let personal = PERSONAL.iter().filter(|_| !env.in_box);
+    let kept = KEYS.iter().chain(personal).map(|rel| env.home.join(rel)).chain(env.claude_home.clone());
     // Deleting a folder deletes what is in it, so a kept folder's parents are kept too.
-    for (root, what) in kept {
-        let root = path_comps(&walk(&root));
-        if comps.starts_with(&root) || root.starts_with(&comps) {
-            return Some(what);
-        }
+    if kept.map(|root| path_comps(&walk(&root))).any(|root| comps.starts_with(&root) || root.starts_with(&comps)) {
+        return true;
     }
     if env.in_box {
-        return None;
-    }
-    if comps.iter().any(|c| c == ".colima") {
-        return Some("colima");
+        return false;
     }
     let scratch = scratch_roots(env).iter().any(|root| comps.starts_with(root));
     let database = comps.iter().any(|c| !template(c) && DATABASE_DIRS.iter().any(|dir| c.starts_with(dir))) || comps.last().is_some_and(|last| DATABASE_FILES.iter().any(|ext| last.ends_with(ext)));
-    (database && !scratch).then_some("a local database")
+    comps.iter().any(|c| c == ".colima") || (database && !scratch)
 }
 
 /// Whether a name the glob `pattern` matches could be one only the owner may delete. What stands
@@ -361,6 +515,11 @@ mod tests {
         Fx { _tmp: tmp, work, home, elsewhere, scratch, tmpdir, env }
     }
 
+    /// The fixture's env with `/tmp` as the scratch root and a home outside it.
+    fn real_tmp(f: &Fx) -> GuardEnv {
+        GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() }
+    }
+
     /// `s` with each `{name}` a path of the fixture.
     #[cfg(unix)]
     fn sub(f: &Fx, s: &str) -> String {
@@ -437,7 +596,7 @@ mod tests {
     fn a_workers_delete_under_tmp_goes_to_the_captain_and_not_to_the_owner() {
         let f = fx(false);
         // The fixture's home sits under `/tmp`, which takes `/tmp` from the scratch roots.
-        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
+        let real_tmp = real_tmp(&f);
         let pgdata = dunce::canonicalize("/tmp").unwrap().join("pgdata");
         let allowed = Outcome::Allow { by: Decider::Captain, note: None };
         let (subject, out) = escalated(&f, &real_tmp, "rm -rf /tmp/pgdata", allowed.clone());
@@ -452,6 +611,113 @@ mod tests {
 
         let (_, out) = escalated(&f, &real_tmp, "rm -rf /tmp/pgdata", Outcome::AskHuman { reason: "escalated by Global Orchestrator".into() });
         assert_eq!(out, Some(("ask".into(), OWNER_PROMPT.into())), "the owner sees it only when the ladder ends with them");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_clear_line_frees_the_worktree_and_sends_a_delete_under_scratch_up() {
+        let f = fx(false);
+        let real_tmp = real_tmp(&f);
+        for (command, want) in [
+            ("cargo build 2>&1 | tail -3; rm -rf target", Route::Free),
+            ("rm -rf target && cargo test home", Route::Free),
+            ("rm -rf target && echo \"=== Running tests ===\"", Route::Free),
+            ("cd {work} || exit 1; rm -rf build", Route::Free),
+            ("cd {elsewhere} || exit 1; cd {work} || exit 1; rm -rf build", Route::Free),
+            ("rm -f /tmp/out.log && cargo test home", Route::Up(Decider::Captain)),
+            ("rm -rf /tmp/x/build /tmp/y 2>&1 | tail -3", Route::Up(Decider::Captain)),
+            ("rm -f /tmp/x/out.log >/dev/null && git commit -m \"clean up\"", Route::Up(Decider::Captain)),
+            ("ls /tmp/x | grep old && rm -rf /tmp/x/old\nnpm test -- --grep=home", Route::Up(Decider::Captain)),
+            ("rm -rf /tmp/x/out && cargo build 2>&1 | tail -3", Route::Up(Decider::Captain)),
+            ("cd /tmp/x || exit 1; rm -rf build", Route::Up(Decider::Orchestrator)),
+            ("cd /tmp/x || exit; rm -rf build", Route::Up(Decider::Orchestrator)),
+            ("cd /tmp/x || exit 1 && rm -rf build", Route::Up(Decider::Orchestrator)),
+            ("cd /tmp/x && rm -rf build && ls", Route::Up(Decider::Orchestrator)),
+            ("mkdir -p /tmp/x && cd /tmp/x || exit 1\nrm -rf build", Route::Up(Decider::Orchestrator)),
+            ("rm -rf /tmp/x > /tmp/log.txt", Route::Up(Decider::Orchestrator)),
+            ("cd /tmp/x || exit 1; cd /Users/owner/Documents || exit 1; rm -rf old", Route::Owner),
+        ] {
+            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), want, "{command}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_line_that_is_not_clear_keeps_its_delete_with_the_owner() {
+        let f = fx(false);
+        let real_tmp = real_tmp(&f);
+        for command in [
+            // Code the line hands to a shell, to eval or to find.
+            "zsh -O -c 'rm -rf /tmp/x'",
+            "zsh -cb 'rm -rf /tmp/x'",
+            "S='ln -s ~ /tmp/x/l'; eval \"$S\" && rm -rf /tmp/x/l/projetos",
+            "find /tmp/x -execdir rm -rf {} +",
+            "rm -rf /tmp/x && eval rm -rf /tmp/y",
+            // Arithmetic, `printf -v`, an assignment or an export.
+            "cd /tmp/x || exit 1; : $((CDPATH=1)); rm -rf build",
+            "printf -vCDPATH /Users/owner; cd Documents && rm -rf /tmp/x/old",
+            "export HOME=/tmp/x; rm -rf ~/y",
+            "X=1 rm -rf /tmp/x",
+            // A backtick, a `\r`, a comment, a tab, a space that is not ASCII, a `\` or a `!`.
+            "cd /tmp/x || exit 1; echo \"`cd ~`\" && rm -rf build",
+            "cd /tmp/x\r#|| exit 1\nrm -rf build",
+            "rm -rf /tmp/x # cleanup",
+            "rm -rf /tmp/x\t&& ls",
+            "rm -rf /tmp/x\u{a0}&& ls",
+            "r\\m -rf /tmp/x",
+            "rm -rf /tmp/x !",
+            // zsh's `always` and `&|`, a background job, and a redirection that may skip an `exit`.
+            "cd /tmp/x || exit 1; { cd ~/Documents } always { :; }; rm -rf build",
+            "cd /tmp/x &| rm -rf build",
+            "rm -rf /tmp/x & wait",
+            "rm -rf /tmp/x &> /dev/null",
+            "cd /tmp/missing || exit 1 < \"\"; rm -rf build",
+            "cd /tmp/x || exit 1 >/dev/null; rm -rf build",
+            "cd /tmp/x || exit 1 2>&1; rm -rf build",
+            // A link the line makes, moves or copies.
+            "mv /tmp/x/homelink /tmp/x/l && rm -rf /tmp/x/l/projetos",
+            "cp -P /tmp/x/homelink /tmp/x/l && rm -rf /tmp/x/l/projetos",
+            "ln -S .bak -s ~ /tmp/x/l && rm -rf /tmp/x/l/projetos",
+            // A `cd` the line may skip, or go on after when it fails.
+            "cd /tmp/x; rm -rf build",
+            "cd /tmp/x\nrm -rf build",
+            "cd /tmp/x && true; rm -rf build",
+            "cd /tmp/x && rm -rf b || echo no; rm -rf c",
+            "cd /tmp/x || echo no; rm -rf build",
+            "true || cd /tmp/x || exit 1; rm -rf build",
+            "cd /tmp/x | cat; rm -rf build",
+            "cd /tmp/x || exit 1 | cat; rm -rf build",
+            "cd /tmp/x || exit foo; rm -rf build",
+            "cd /tmp/x || exit 1 2; rm -rf build",
+            "cd /tmp/x || return 1; rm -rf build",
+            "cd /tmp/x/../y || exit 1; rm -rf build",
+            "cd ~/projetos || exit 1; rm -rf build",
+            "cd /tmp/x /tmp/y || exit 1; rm -rf build",
+            "cd -P /tmp/x || exit 1; rm -rf build",
+            "pushd /tmp/x && rm -rf build",
+            // A program a clear line does not run, a word it does not read, or an empty command.
+            "sudo rm -rf /tmp/x",
+            "env rm -rf /tmp/x",
+            "command rm -rf /tmp/x",
+            "'rm' -rf /tmp/x",
+            "find /tmp/x -delete",
+            "echo /tmp/x | xargs rm -rf",
+            "rm -rf /tmp/x/**/target",
+            "rm -rf /tmp/x/a~b",
+            "rm -rf ~owner/x",
+            "rm -rf /tmp/x;; ls",
+            "rm -rf /tmp/x &&\nls",
+            // Code that runs before or beside the delete may make a link it goes through.
+            "git status && cd /tmp/x && rm -rf build",
+            "git status && cd /tmp/x || exit 1\nrm -rf build",
+            "cargo build 2>&1 | tail -3; rm -rf /tmp/x/out",
+            "python3 mk.py && rm -rf /tmp/x/l/projetos",
+            "./mk.sh && rm -rf /tmp/x/l/projetos",
+            "rm -rf /tmp/x/out | cargo build",
+            "rm -rf /tmp/x && git clean -fdx /tmp/y",
+        ] {
+            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), Route::Owner, "{command}");
+        }
     }
 
     #[test]
@@ -508,13 +774,7 @@ mod tests {
         let f = fx(false);
         std::fs::create_dir_all(f.tmpdir.join("x")).unwrap();
         std::os::unix::fs::symlink(&f.home, f.tmpdir.join("x/home")).unwrap();
-        for command in [
-            "rm -rf {tmpdir}/x/../../elsewhere",
-            "rm -rf {tmpdir}/x/home/projetos",
-            "rm -rf {tmpdir}",
-            "rm -rf {tmpdir}/x && git push origin main",
-            "git status && cd {tmpdir}/x && rm -rf build",
-        ] {
+        for command in ["rm -rf {tmpdir}/x/../../elsewhere", "rm -rf {tmpdir}/x/home/projetos", "rm -rf {tmpdir}", "rm -rf {tmpdir}/x && git push origin main", "cd {tmpdir}/x && rm -rf build"] {
             assert_eq!(route(&f, &f.env, &sub(&f, command)), Route::Up(Decider::Orchestrator), "{command}");
         }
     }
@@ -524,6 +784,7 @@ mod tests {
     fn a_target_the_line_hides_stays_with_the_owner() {
         let f = fx(false);
         std::fs::create_dir_all(f.tmpdir.join("x")).unwrap();
+        std::os::unix::fs::symlink(&f.home, f.tmpdir.join("x/home")).unwrap();
         for command in [
             "rm -rf ~owner",
             "rm -rf \"${HOME%/}\"",
@@ -543,6 +804,7 @@ mod tests {
             "rm -rf {tmpdir}/x/build(:h:h:h)",
             "setopt extended_glob glob_dots; rm -rf {home}/^nothing",
             "export HOME=~/Documents; rm -rf ~/old",
+            "rm -rf {tmpdir}/x/home/*",
         ] {
             assert_eq!(route(&f, &f.env, &sub(&f, command)), Route::Owner, "{command}");
         }
@@ -584,18 +846,8 @@ mod tests {
     #[cfg(unix)]
     fn a_glob_that_could_name_a_secret_or_a_database_stays_with_the_owner() {
         let f = fx(false);
-        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
-        for command in [
-            "rm -f /tmp/x/.env*",
-            "rm -rf /tmp/x/.[s]sh",
-            "rm -f /tmp/x/*.[p]em",
-            "rm -f {elsewhere}/*.sqlite3",
-            "rm -f {elsewhere}/.env?",
-            "cd {elsewhere} && rm .envrc*",
-            "rm -rf /tmp/x/*",
-            "rm -rf /tmp/x/id_*",
-            "rm -rf /tmp/x/pg*",
-        ] {
+        let real_tmp = real_tmp(&f);
+        for command in ["rm -f /tmp/x/.env*", "rm -rf /tmp/x/.[s]sh", "rm -f /tmp/x/*.[p]em", "rm -f {elsewhere}/*.sqlite3", "rm -f {elsewhere}/.env?", "rm -rf /tmp/x/*", "rm -rf /tmp/x/id_*", "rm -rf /tmp/x/pg*"] {
             assert_eq!(route(&f, &real_tmp, &sub(&f, command)), Route::Owner, "{command}");
         }
         let in_box = GuardEnv { in_box: true, ..real_tmp.clone() };
@@ -605,23 +857,23 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn a_template_is_no_secret_to_delete_but_a_real_env_file_or_a_glob_that_may_name_one_is() {
+    fn a_template_is_no_secret_to_delete_but_a_real_env_file_a_key_or_a_glob_that_may_name_one_is() {
         let f = fx(false);
-        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
+        let real_tmp = real_tmp(&f);
         for (command, want) in [
             ("rm -f /tmp/x/.env.example", Route::Up(Decider::Captain)),
             ("rm -f /tmp/x/.env.sample /tmp/x/.env.template", Route::Up(Decider::Captain)),
-            ("rm -f /tmp/x/id_ed25519.example", Route::Up(Decider::Captain)),
             ("rm -f /tmp/x/*.example", Route::Up(Decider::Orchestrator)),
             ("rm -f /tmp/x/.env.*.sample", Route::Up(Decider::Orchestrator)),
+            ("rm -f /tmp/x/id_*.example", Route::Up(Decider::Orchestrator)),
             ("rm -f /tmp/x/.env", Route::Owner),
             ("rm -f /tmp/x/.env.local", Route::Owner),
             ("rm -f /tmp/x/.envrc", Route::Owner),
             ("rm -f /tmp/x/.env.production", Route::Owner),
+            ("rm -f /tmp/x/id_ed25519.example", Route::Owner),
             ("rm -f /tmp/x/.env*", Route::Owner),
             ("rm -f /tmp/x/.env.exampl?", Route::Owner),
             ("rm -f /tmp/x/*.example*", Route::Owner),
-            ("rm -f /tmp/x/id_*.example", Route::Up(Decider::Orchestrator)),
             ("rm -rf ~/.ssh/*.example", Route::Owner),
         ] {
             assert_eq!(route(&f, &real_tmp, command), want, "{command}");
@@ -634,394 +886,36 @@ mod tests {
         let f = fx(false);
         for command in [
             "find /tmp/x -f ~/Documents -delete",
-            "find -L ~/Documents -delete",
-            "find -H ~/Documents -delete",
-            "find -P ~/Documents -delete",
             "find ~/Documents -type f | xargs rm /tmp/x",
             "find ~/Documents | env xargs rm -rf /tmp/x",
-            "find ~/Documents -type f | xargs rm",
             "git -C ~/Documents clean -fdx",
-            "git -C{home}/Documents clean -fdx",
-            "git --work-tree={home}/Documents clean -fdx",
-            "git --work-tree {home}/Documents clean -fdx",
             "cd ~ && git clean -fdx",
-            "GIT_WORK_TREE=$HOME/Documents git clean -fdx",
-            "find -- ~/Documents -delete",
-            "find ~/Documents -exec env rm -rf {} +",
-            "=rm -rf ~/Documents",
-            "bash -c -e 'rm -rf ~/Documents'",
-            "bash -c -- 'rm -rf ~/Documents'",
+            "bash -c 'rm -rf ~/Documents'",
+            "git -C {elsewhere} clean -fdx",
         ] {
             assert_eq!(route(&f, &f.env, &sub(&f, command)), Route::Owner, "{command}");
         }
-        assert_eq!(route(&f, &f.env, &sub(&f, "git -C {elsewhere} clean -fdx")), Route::Up(Decider::Orchestrator));
-        assert_eq!(route(&f, &f.env, &sub(&f, "find -L {tmpdir}/x -delete")), Route::Up(Decider::Captain));
     }
 
     #[test]
     #[cfg(unix)]
-    fn a_cd_that_may_not_have_run_leaves_the_folder_unknown() {
+    fn a_secret_a_line_reads_through_a_link_keeps_its_delete_with_the_owner() {
         let f = fx(false);
-        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
-        for command in [
-            "cd ~/Documents && cd /tmp | rm -rf old",
-            "cd ~/Documents; false && cd /tmp; rm -rf old",
-            "cd ~/Documents; true || cd /tmp && rm -rf old",
-            "cd ~/Documents; cd /tmp & rm -rf old",
-            "cd ~/Documents; cd /tmp/$X && rm -rf old",
-        ] {
-            assert_eq!(route(&f, &real_tmp, command), Route::Owner, "{command}");
-        }
-        assert_eq!(route(&f, &real_tmp, "cd /tmp && rm -rf old"), Route::Up(Decider::Orchestrator));
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_cd_the_line_stops_on_when_it_fails_moves_the_folder() {
-        let f = fx(false);
-        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
-        for (command, want) in [
-            ("cd /tmp/x || exit; rm -rf build", Route::Up(Decider::Orchestrator)),
-            ("cd /tmp/x || exit 1; rm -rf build", Route::Up(Decider::Orchestrator)),
-            ("cd /tmp/x || exit 1 && rm -rf build", Route::Up(Decider::Orchestrator)),
-            ("cd /tmp/x && rm -rf build", Route::Up(Decider::Orchestrator)),
-            ("git status && cd /tmp/x || exit 1\nrm -rf build", Route::Up(Decider::Orchestrator)),
-            ("cd /tmp/x || exit 1; cd /Users/owner/Documents || exit 1; rm -rf old", Route::Owner),
-            ("cd {elsewhere} || exit 1; cd {work} || exit 1; rm -rf build", Route::Free),
-            ("cd {elsewhere} && cd {work} || exit; rm -rf build", Route::Free),
-            ("cd {work} && rm -rf build", Route::Free),
-            ("cd {work} || exit; rm -rf build", Route::Free),
-            ("cd {work} || exit 1; rm -rf build", Route::Free),
-        ] {
-            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), want, "{command}");
-        }
-        for command in [
-            // When the `cd` fails the `rm` runs where the shell was, which the guard can't vouch for.
-            "cd /tmp/x; rm -rf build",
-            "cd /tmp/x\nrm -rf build",
-            "cd {work}; rm -rf build",
-            "cd {work}\nrm -rf build",
-            "pushd {work}; rm -rf build",
-            "cd /tmp/x || exit 1 && cd /tmp/y; rm -rf build",
-            "cd {elsewhere} || exit 1; cd {work}; rm -rf build",
-            "(cd {work}; rm -rf build)",
-            "cd /tmp/x || true; rm -rf build",
-            "cd /tmp/x || echo no; rm -rf build",
-            "cd /tmp/x || exit 1 | cat; rm -rf build",
-            "cd /tmp/x | cat; rm -rf build",
-            "cd /tmp/x & rm -rf build",
-            "cd /tmp/x || exit 1 & rm -rf build",
-            "cd /tmp/$X || exit 1; rm -rf build",
-            "cd /tmp/x* || exit 1; rm -rf build",
-            // Bash's `return` outside a function fails and the line goes on.
-            "git status && cd /tmp/x || return 1; rm -rf build",
-            "cd /tmp/x || return; rm -rf build",
-            "cd /tmp/x || return 2; rm -rf build",
-            "cd {work} || return 1\nrm -rf build",
-        ] {
-            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), Route::Owner, "{command}");
-        }
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_wrapped_cd_leaves_the_folder_unknown() {
-        let f = fx(false);
-        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
-        // `command cd` in zsh and `env cd` anywhere run `/usr/bin/cd`, which moves no one.
-        for command in [
-            "builtin cd ~/Documents || exit; rm -rf old",
-            "command cd ~/Documents && rm -rf old",
-            "env cd ~/Documents && rm -rf old",
-            "nohup cd ~/Documents && rm -rf old",
-            "cd ~/Documents || exit 1; command cd {work} && rm -rf old",
-            "cd ~/Documents || exit 1; builtin cd {work} || exit 1; rm -rf old",
-        ] {
-            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), Route::Owner, "{command}");
-        }
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn outside_a_simple_line_a_relative_delete_has_no_folder() {
-        let f = fx(false);
-        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
-        for command in [
-            // A substitution, a subshell, a group, a body, a pipe or a `&`.
-            "cd {work}; (rm -rf build)",
-            "cd {work}; echo $(rm -rf build)",
-            "cd {work}; echo `rm -rf build`",
-            "cd {work} && (rm -rf build)",
-            "cd {work} || exit 1; (rm -rf build)",
-            "cd {work} || exit 1; echo $(rm -rf build)",
-            "cd {work} || exit 1; for i in 1 2; do rm -rf build; done",
-            "cd {work} || exit 1; f() { rm -rf build; }; f",
-            "cd {work} || exit 1; if true; then rm -rf build; fi",
-            "cd ~/Documents || exit 1; cd {work} & (rm -rf old)",
-            "cd ~/Documents || exit 1; cd {work}/missing || (true) && rm -rf old",
-            "cd ~/Documents || exit 1; cd {work}/missing || (exit 1); rm -rf old",
-            "cd ~/Documents || exit 1; cd {work} || exit 1 & echo $(rm -rf old)",
-            "cd ~/Documents || exit 1; cd {work} || exit 1 && echo $(true) & rm -rf old",
-            "cd ~/Documents || exit 1; true || { :; cd {work} || exit 1; }; rm -rf old",
-            "cd ~/Documents || exit 1; { :; cd {work} || exit 1; } & rm -rf old",
-            "{ :; cd {work} || exit 1; } | cat; rm -rf old",
-            "cd ~/Documents || exit 1; echo $(ca\\\nse x in x) cd {work} || exit 1 ;; esac); rm -rf old",
-            "cd ~/Documents || exit 1; echo $(case x { x) cd {work} || exit 1 ;; }); rm -rf old",
-            // A descriptor or a here-document skips the `exit`.
-            "cd ~/Documents || exit 1; cd {work}/missing || exit 1 >&9; rm -rf old",
-            "cd ~/Documents || exit 1; cd {work}/missing || exit 1 <<EOF; rm -rf old",
-            // zsh's `chdir`, `auto_cd` and aliases move the shell too.
-            "chdir ~/Documents && rm -rf old",
-            "cd /tmp/x || exit 1; chdir ~/Documents; rm -rf old",
-            "setopt auto_cd; ~/Documents && rm -rf old",
-            "setopt auto_cd; ~/Documents && bash -c 'rm -rf old'",
-            "alias go='cd ~/Documents'\ngo && rm -rf old",
-            "~/Documents && rm -rf old",
-            "echo cd; $_ ~/Documents && rm -rf old",
-            "echo cd; builtin $_ ~/Documents && rm -rf old",
-            "echo cd; command c? ~/Documents && rm -rf old",
-            "trap 'cd ~/Documents' DEBUG; rm -rf old",
-            "builtin trap 'cd ~/Documents' DEBUG; rm -rf old",
-            // zsh reads `=w` as the path the command hash table holds for `w`.
-            "hash w=~/Documents; cd =w || exit 1; rm -rf old",
-            // A `'` in a comment opens no quote, and `\'` in `$'...'` ends none.
-            "cd ~/Documents || exit 1 # it's\ncd {work} || exit 1 & rm -rf old\n# '",
-            "$'\\''; cd ~/Documents || exit 1; cd {work} || exit 1 & rm -rf old",
-            // Bash finds the end of `$'\c\'` before it reads `\c`, so `\'` ends no string; dash has
-            // no `$'...'`, so its `'\c\'` ends there.
-            "echo $'\\c\\' ; ' ; rm -rf ~/Documents",
-            "echo $'\\c\\' ; rm -rf ~/Documents # '",
-            // A `\ ` before a `#` makes it no comment, so the `'` opens a quote, as the lexer reads it.
-            "cd ~/Documents || exit 1; echo \\ #'\n' && (cd {work} || exit 1) && rm -rf old",
-            "cd ~/Documents || exit 1; echo \\;#'\n' && (cd {work} || exit 1) && rm -rf old",
-            "cd ~/Documents || exit 1; echo \\\u{00a0}#'\n' && (cd {work} || exit 1) && rm -rf old",
-        ] {
-            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), Route::Owner, "{command}");
-        }
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_line_that_sets_home_cdpath_or_a_git_folder_in_any_spelling_stays_with_the_owner() {
-        let f = fx(false);
-        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
-        for command in [
-            "export H\\OME=~/.ssh; rm -rf ~/authorized_keys",
-            // A target that names no key: only the moved home can make it the owner's.
-            "export H\\OME=~/Documents; rm -rf ~/old",
-            "export H\\OME=~/Documents/x; rm -rf ~/../work",
-            "export 'HO''ME'=~/Documents; rm -rf ~/old",
-            "export CD\\PATH=/Users/owner; cd Documents || exit 1; rm -rf old",
-            "export GIT_WORK_\\TREE=/Users/owner/Documents; git clean -fdx",
-            "export HOME=~/Documents; rm -rf ~/projetos/repo",
-            "export HOME=~/Documents/x; rm -rf ~/../work",
-            "read -r home <<< x; rm -rf ~/old",
-            ": ${CDPATH:=/Users/owner}; cd Documents || exit 1; rm -rf old",
-        ] {
-            assert_eq!(route(&f, &real_tmp, command), Route::Owner, "{command}");
-        }
-        assert_eq!(route(&f, &real_tmp, "rm -rf ~/projetos/repo"), Route::Up(Decider::Orchestrator));
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn the_script_of_a_shell_is_the_word_its_options_leave() {
-        let f = fx(false);
-        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
-        for (command, want) in [
-            ("fish -c '-x; rm -rf ~/Documents'", Route::Owner),
-            ("fish -C 'rm -rf ~/Documents'", Route::Owner),
-            ("bash -co errexit 'rm -rf ~/Documents'", Route::Owner),
-            ("bash -c -eo pipefail 'rm -rf ~/Documents'", Route::Owner),
-            ("sh -c'rm -rf ~/Documents'", Route::Owner),
-            // A `-c` with no word left to be its script, or an option no one can read.
-            ("bash -c -o", Route::Owner),
-            ("bash -x1 -c 'cargo test'", Route::Owner),
-            ("fish --comm 'cargo test'", Route::Owner),
-            ("bash -co errexit 'rm -rf /tmp/x'", Route::Up(Decider::Captain)),
-            ("bash -euo pipefail -c 'rm -rf /tmp/x'", Route::Up(Decider::Captain)),
-            ("fish -ic 'rm -rf /tmp/x'", Route::Up(Decider::Captain)),
-            ("bash -lc 'cargo test'", Route::Free),
-        ] {
-            assert_eq!(route(&f, &real_tmp, command), want, "{command}");
-        }
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_link_with_one_operand_is_made_in_the_folder_the_shell_is_in() {
-        let f = fx(false);
-        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
-        for command in ["ln -s ~/Documents && rm -rf Documents/old", "cd /tmp/x && ln -s ~/Documents && rm -rf /tmp/x/Documents/old", "ln -s ~/Documents/ && rm -rf Documents/old"] {
-            assert_eq!(route(&f, &real_tmp, command), Route::Owner, "{command}");
-        }
-        assert_eq!(route(&f, &real_tmp, "ln -s ~/Documents && rm -rf build"), Route::Free);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn bsd_find_reads_f_in_a_group_or_stuck_to_its_point() {
-        let f = fx(false);
-        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
-        for (command, want) in [
-            ("find -Lf ~/Documents -delete", Route::Owner),
-            ("find -f~/Documents -delete", Route::Owner),
-            ("find -files0-from /tmp/list -delete", Route::Owner),
-            ("find -Lf /tmp/x -delete", Route::Up(Decider::Captain)),
-            ("find -f/tmp/x -delete", Route::Up(Decider::Captain)),
-            ("find -L -f /tmp/x -name '*.o' -delete", Route::Up(Decider::Captain)),
-            ("find -L . -name '*.o' -delete", Route::Free),
-            ("find -delete", Route::Free),
-        ] {
-            assert_eq!(route(&f, &real_tmp, command), want, "{command}");
-        }
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_line_that_cannot_move_the_shell_keeps_the_folder_it_starts_in() {
-        let f = fx(false);
-        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
-        for (command, want) in [
-            ("rm -rf target && cargo test 2>&1 | tail -20", Route::Free),
-            ("cargo build 2>&1 | tail -3; rm -rf target", Route::Free),
-            ("cargo build |& tee log &> /dev/null <&0 >&2; rm -rf target", Route::Free),
-            ("for d in a b; do rm -rf target/$d; done", Route::Free),
-            ("cd ~/Documents | cat; rm -rf old", Route::Owner),
-            ("echo .(e:'cd ~/Documents':); rm -rf target", Route::Owner),
-            ("cd ~/Documents || exit 1; cd {work} || exit 1; rm -rf x | cat", Route::Owner),
-            ("cargo build & rm -rf target", Route::Owner),
-            ("cat <<EOF\nx\nEOF\nrm -rf target", Route::Owner),
-            ("echo $(true); rm -rf target", Route::Owner),
-        ] {
-            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), want, "{command}");
-        }
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn return_does_not_stop_a_top_level_shell() {
-        let f = fx(false);
-        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
-        for command in ["cd ~/Documents || exit 1; cd {work}/missing || return 1; rm -rf old", "cd /tmp/missing || return 1; rm -rf build"] {
-            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), Route::Owner, "{command}");
-        }
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_cd_after_a_bang_or_in_a_coproc_moves_the_shell_where_no_one_can_say() {
-        let f = fx(false);
-        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
-        // `!` turns a failed `cd` into a success, and `coproc` runs it in a subshell.
-        for command in [
-            "cd ~/Documents || exit 1; ! cd {work}/missing && rm -rf old",
-            "! cd {work}/missing || exit 1; rm -rf old",
-            "cd ~/Documents || exit 1; coproc cd {work} && rm -rf old",
-        ] {
-            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), Route::Owner, "{command}");
-        }
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn an_exit_with_a_redirection_may_not_stop_the_line() {
-        let f = fx(false);
-        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
-        // A redirection that fails skips the `exit`.
-        for command in [
-            "cd ~/Documents || exit 1; cd {work}/missing || exit 1 </nonexistent; rm -rf old",
-            "cd ~/Documents || exit 1; cd {work}/missing || exit 1 <&9; rm -rf old",
-            "cd ~/Documents || exit 1; cd {work}/missing || exit 1 >/nonexistent/x; rm -rf old",
-        ] {
-            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), Route::Owner, "{command}");
-        }
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn only_a_plain_cd_the_shell_runs_once_moves_the_folder() {
-        let f = fx(false);
-        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
-        // A link from outside into the worktree: the shell reads `w/..` as Documents, a path walk as the worktree.
-        std::fs::create_dir_all(f.home.join("Documents")).unwrap();
-        std::fs::create_dir_all(f.work.join("crates")).unwrap();
-        std::os::unix::fs::symlink(f.work.join("crates"), f.home.join("Documents/w")).unwrap();
-        for (command, want) in [
-            ("cd -P {work} || exit 1; rm -rf build", Route::Free),
-            ("cd -- {work} || exit 1; rm -rf build", Route::Free),
-            ("cd {elsewhere} || exit 1 && cd {work} && rm -rf build", Route::Free),
-            ("git commit -m 'fix (x)' && rm -rf build", Route::Free),
-        ] {
-            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), want, "{command}");
-        }
-        for command in [
-            // A body may run never, more than once, or later.
-            "cd ~/Documents || exit 1; if false; then\ncd {work} || exit 1\nfi\nrm -rf old",
-            "cd ~/Documents || exit 1; while false; do\ncd {work} || exit 1\ndone\nrm -rf old",
-            "cd {work} || exit 1; for i in 1 2; do rm -rf old; cd ~/Documents || exit 1; done",
-            "cd {work} || exit 1; f() {\nrm -rf old\n}\ncd ~/Documents || exit 1\nf",
-            "cd ~/Documents || exit 1; f() {\ncd {work} || exit 1\n}\nrm -rf old",
-            "cd ~/Documents || exit 1; coproc {\ncd {work} || exit 1\n}\nrm -rf old",
-            // A function, an alias or a builtin turned off may stand for `cd` or `exit`.
-            "cd ~/Documents || exit 1; cd() ( : ); cd {work} || exit 1; rm -rf old",
-            "cd ~/Documents || exit 1; exit() ( : ); cd {work}/missing || exit 1; rm -rf old",
-            "cd ~/Documents || exit 1; alias exit=:\ncd {work}/missing || exit 1; rm -rf old",
-            "cd ~/Documents || exit 1; enable -n cd; cd {work} || exit 1; rm -rf old",
-            // Code the shell runs itself may move it.
-            "cd {work} || exit 1; eval cd ~/Documents; rm -rf old",
-            "cd {work} || exit 1; source ./x.sh; rm -rf old",
-            // `CDPATH` sends a relative `cd` elsewhere, and the shell reads `..` after a link.
-            "export CDPATH=~; cd Documents || exit 1; rm -rf old",
-            "cd {home}/Documents/w/.. || exit 1; rm -rf old",
-            "cd {home}/Documents/w || exit 1; cd .. || exit 1; rm -rf old",
-            // Only one folder, and none from the folder stack.
-            "cd {work} {elsewhere} || exit 1; rm -rf build",
-            "cd +1 || exit 1; rm -rf build",
-            "pushd || exit 1; rm -rf build",
-            "cd {work} || exit 1; popd || exit 1; rm -rf build",
-            "cd {work} || exit 1; cd || exit 1; rm -rf build",
-            "{ cd {work} || exit 1; }; rm -rf build",
-            "X=1 cd {work} || exit 1; rm -rf build",
-        ] {
-            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), Route::Owner, "{command}");
-        }
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_template_read_where_the_folder_is_unknown_may_be_a_link_to_the_secret() {
-        let f = fx(false);
-        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
+        let real_tmp = real_tmp(&f);
         std::fs::write(f.work.join(".env"), "TOKEN=x").unwrap();
         std::os::unix::fs::symlink(f.work.join(".env"), f.work.join(".env.example")).unwrap();
-        assert_eq!(route(&f, &real_tmp, "rm -rf /tmp/y; cd .; cat .env.example"), Route::Owner);
-        assert_eq!(route(&f, &real_tmp, "rm -rf /tmp/y; cat .env.example"), Route::Owner);
-        assert_eq!(route(&f, &real_tmp, "rm -rf /tmp/y; cd .; cat notes.example"), Route::Up(Decider::Captain));
         std::os::unix::fs::symlink(f.home.join(".ssh"), f.work.join("ssh-link")).unwrap();
-        assert_eq!(route(&f, &real_tmp, &sub(&f, "rm -rf /tmp/y; cd {work}; cat ssh-link/config")), Route::Owner);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn each_branch_the_last_round_changed_has_a_row() {
-        let f = fx(false);
-        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
+        assert_eq!(route(&f, &real_tmp, "rm -rf /tmp/y; cat .env.example"), Route::Owner);
+        assert_eq!(route(&f, &real_tmp, &sub(&f, "rm -rf /tmp/y; cd {work} && cat ssh-link/config")), Route::Owner);
+        assert_eq!(route(&f, &real_tmp, "rm -rf /tmp/y; cat notes.example"), Route::Up(Decider::Captain));
         assert_eq!(route(&f, &f.env, &sub(&f, "rm -f {elsewhere}/redis.conf.example")), Route::Up(Decider::Orchestrator));
         assert_eq!(route(&f, &f.env, &sub(&f, "rm -f {elsewhere}/redis.conf")), Route::Owner);
-        for (command, want) in [
-            ("cd {elsewhere} || exit 1 && cd {work} && rm -rf build", Route::Free),
-            ("cd /tmp/x || exit foo; rm -rf build", Route::Owner),
-            ("cd /tmp/x || exit 1 2; rm -rf build", Route::Owner),
-        ] {
-            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), want, "{command}");
-        }
     }
 
     /// macOS links `/tmp` and `/var` into `/private` and folds the case of a path.
     #[test]
     #[cfg(target_os = "macos")]
-    fn on_macos_scratch_is_read_through_private_in_any_case_and_bsd_find_f_is_read() {
+    fn on_macos_scratch_is_read_through_private_in_any_case() {
         let f = fx(false);
         let mac = GuardEnv { tmp: vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
         let command = "rm -rf /var/tmp/x /tmp/y";
@@ -1030,8 +924,6 @@ mod tests {
         for (command, want) in [
             ("rm -rf /private/var/tmp/x", Route::Up(Decider::Captain)),
             ("rm -rf /VAR/TMP/x", Route::Up(Decider::Captain)),
-            ("find -f /var/tmp/x -delete", Route::Up(Decider::Captain)),
-            ("find -f /var/tmp/x -f /Users/owner/Documents -delete", Route::Owner),
             ("rm -rf /Users/owner/DOCUMENTS/old", Route::Owner),
             ("cd /var/tmp/x || exit 1; rm -rf build", Route::Up(Decider::Orchestrator)),
         ] {

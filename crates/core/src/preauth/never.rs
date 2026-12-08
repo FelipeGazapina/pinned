@@ -1451,7 +1451,7 @@ impl<'c, 'a> Scan<'c, 'a> {
         }
         self.production(line);
         let claude_home = self.ctx.claude_home.map(|c| c.to_string_lossy().into_owned());
-        let Some(readings) = Some(line).filter(|_| nest <= 8).and_then(|line| readings(line, &self.home(), claude_home.as_deref())) else {
+        let Some(readings) = (nest <= 8).then_some(line).and_then(|line| readings(line, &self.home(), claude_home.as_deref())) else {
             // It may do anything, so it is held as the first item, which holds everywhere.
             return self.hit(NeverItem::DeleteOutside, "a line nested too deep to read");
         };
