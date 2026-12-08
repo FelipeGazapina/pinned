@@ -397,7 +397,10 @@ fn file_matches(pattern: &str, file: &str, cwd: &Path, refuses: bool) -> bool {
         _ if !pattern.trim_end_matches('/').contains('/') => cwd.join("**").join(pattern),
         _ => cwd.join(pattern.trim_start_matches("./").trim_start_matches('/')),
     };
-    let names = |path: &Path| rule_names(&path.to_string_lossy(), cfg!(windows), refuses && cfg!(any(target_os = "macos", windows)));
+    // `real` puts every Windows path under `\\?\`, so only the path asked for tells whether Windows
+    // keeps a name's last dots and spaces. A rule that refuses drops them anyway.
+    let trim = refuses || ![r"\\?\", r"\\.\"].iter().any(|verbatim| file.starts_with(verbatim));
+    let names = |path: &Path| rule_names(&path.to_string_lossy(), cfg!(windows), trim, refuses && cfg!(any(target_os = "macos", windows)));
     let literal: PathBuf = full.components().take_while(|part| !part.as_os_str().to_string_lossy().contains('*')).collect();
     let followed = real(&literal).join(full.strip_prefix(&literal).unwrap_or(Path::new("")));
     let file = cwd.join(file);
@@ -408,9 +411,9 @@ fn file_matches(pattern: &str, file: &str, cwd: &Path, refuses: bool) -> bool {
 }
 
 /// A path's names as a rule reads them. Windows' `C:\a`, `\\?\C:\a` and `c:/a` are all `/c/a`, as
-/// Claude Code writes a Windows path in a rule, and a Windows name drops the dots and spaces it ends
-/// in. Where the file system finds a file under any case of its name, `any_case` reads one case.
-fn rule_names(path: &str, windows: bool, any_case: bool) -> Vec<String> {
+/// Claude Code writes a Windows path in a rule, and with `trim` a Windows name drops the dots and
+/// spaces it ends in. Where the file system finds a file under any case of its name, `any_case` reads one case.
+fn rule_names(path: &str, windows: bool, trim: bool, any_case: bool) -> Vec<String> {
     let same = |name: &str| if any_case { name.to_lowercase() } else { name.to_owned() };
     if !windows {
         return Path::new(path).components().map(|part| same(&part.as_os_str().to_string_lossy())).collect();
@@ -429,7 +432,7 @@ fn rule_names(path: &str, windows: bool, any_case: bool) -> Vec<String> {
         }
         _ => {}
     }
-    names.extend(parts.filter(|part| !matches!(*part, "" | ".")).map(|part| if part == ".." { part.to_owned() } else { same(part.trim_end_matches(['.', ' '])) }));
+    names.extend(parts.filter(|part| !matches!(*part, "" | ".")).map(|part| if part == ".." { part.to_owned() } else { same(if trim { part.trim_end_matches(['.', ' ']) } else { part }) }));
     names
 }
 
@@ -644,7 +647,7 @@ mod tests {
     /// pinned writes hold for a file on any drive and under every name Windows finds it by.
     #[test]
     fn a_rule_reads_a_windows_path_by_its_drive_and_names() {
-        let on_windows = |pattern: &str, file: &str, refuses: bool| path_matches(&rule_names(pattern, true, refuses), &rule_names(file, true, refuses));
+        let on_windows = |pattern: &str, file: &str, refuses: bool| path_matches(&rule_names(pattern, true, true, refuses), &rule_names(file, true, true, refuses));
         let protected = |file: &str| ["/**/.mcp.json", "/**/.claude/settings.local.json", "/**/.claude/settings.json"].iter().any(|pattern| on_windows(pattern, file, true));
         for file in [r"C:\w\app\.mcp.json", r"C:\w\app\sub\.claude\settings.local.json", r"\\?\D:\w\.Claude\Settings.json", r"c:/w/app\.MCP.json. ", r"\\server\share\.mcp.json", r"\\?\UNC\server\share\.claude\settings.json"] {
             assert!(protected(file), "{file}");
