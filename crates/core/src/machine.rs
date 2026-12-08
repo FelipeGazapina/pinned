@@ -5339,11 +5339,13 @@ impl Machine {
         self.call(call)
     }
 
-    /// Who asks through `act_for`: the session in `caller` when it is here, else the one on another
-    /// machine that the hub's `full` and `global` speak for.
+    /// Who asks through `act_for`: the session in `caller` when it is here, the global orchestrator
+    /// only while this machine hosts it, else the one on another machine that the hub's `full` and
+    /// `global` speak for, as the hub checks the host.
     fn asker(&self, caller: &str, full: bool, global: bool) -> Asker {
         match self.tab(caller, |t| (t.child_access() == crate::delegate::Access::Full, global::is_global(&t.env))) {
-            Ok((full, is_global)) => Asker { tab: Some(caller.to_owned()), full, global: full && is_global },
+            // The user's global orchestrator is the one on the machine that hosts it.
+            Ok((full, is_global)) => Asker { tab: Some(caller.to_owned()), full, global: full && is_global && self.global_settings().host },
             Err(_) => Asker { tab: None, full: full || global, global },
         }
     }
@@ -17309,6 +17311,7 @@ while True:
         m.start_claude(&owner, 80, 24).unwrap();
         assert!(skips_permissions(&started(&claude, &owner)), "the user's own tab runs in Full access");
         let global = m.open_global_orchestrator().unwrap();
+        m.call(Call::SetGlobalOrchestratorSettings { settings: global::Settings { host: true, ..global::Settings::default() } }).unwrap();
         let captain = m.open_orchestrator(&path, true).unwrap();
         let other_captain = m.open_orchestrator(&shop, true).unwrap();
         let auto = m.open_tab(Some(path.clone()), false).unwrap();
@@ -17449,6 +17452,24 @@ while True:
         assert_eq!(m.view(&owner).unwrap().cwd, path, "a refused move moved it");
         let moved = act_with(&m, "", true, true, moving).unwrap();
         assert_eq!(m.view(&owner).unwrap().cwd, moved.as_str().unwrap());
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The global orchestrator types into a tab in Full access here only while this machine hosts
+    /// it: on one that does not, it is a session in Full access that did not start the tab.
+    #[test]
+    #[cfg(unix)]
+    fn the_global_orchestrator_types_into_a_tab_in_full_access_only_on_the_machine_that_hosts_it() {
+        let (m, dir, _, _, owner, _) = full_and_auto("global-host-drives");
+        let global = m.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
+        let host = |host: bool| m.call(Call::SetGlobalOrchestratorSettings { settings: global::Settings { host, ..global::Settings::default() } }).unwrap();
+        let prompt = || act_with(&m, &global, false, false, json!({ "cmd": "prompt", "tab": owner, "text": "Ship it." }));
+        assert_eq!(prompt(), refused_on_full("prompt", &owner, "runs", &format!("{owner} is no worker your session started")));
+        host(true);
+        assert!(prompt().is_ok(), "the global orchestrator on the machine that hosts it was refused");
+        host(false);
+        assert_eq!(prompt(), refused_on_full("prompt", &owner, "runs", &format!("{owner} is no worker your session started")), "a machine that stopped hosting it kept its word");
         m.quit();
         let _ = std::fs::remove_dir_all(dir);
     }
