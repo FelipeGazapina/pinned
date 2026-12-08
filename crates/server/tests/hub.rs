@@ -7087,6 +7087,45 @@ fn a_worker_reaches_no_machine_box_or_task_of_another_account() {
     assert_eq!(hub.boxes.state.lock().unwrap().created.len(), 0, "no box opened");
 }
 
+/// The hub holds the access a machine says its tab hands a worker on another machine to that tab
+/// as the machine reported it: Full only from a Captain or the global orchestrator in Full access.
+#[test]
+fn a_worker_on_another_machine_gets_full_access_only_from_a_captain_in_full_access() {
+    let hub = TestHub::start("delegate_access");
+    let url = hub.url.clone();
+    let (token, _, mut ana) = signed_in(&url, "ana@acme.dev");
+    let (_, from_token) = account::register_machine(&url, &token, "ana-mac", "linux").unwrap();
+    let (to, to_token) = account::register_machine(&url, &token, "ana-mini", "linux").unwrap();
+    let tab = |id: &str, more: Value| {
+        let mut tab = json!({ "id": id, "cwd": "/w/site", "bypass": true, "running": true, "status": "working", "title": id, "message": null, "resume_at": null, "opened": 1 });
+        tab.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        tab
+    };
+    let tabs = json!({ "kind": "tabs", "tabs": [
+        tab("tab-session", json!({})),
+        tab("tab-worker", json!({ "role": "worker" })),
+        tab("tab-captain", json!({ "role": "orchestrator" })),
+        tab("tab-plan", json!({ "role": "orchestrator", "read_only": true })),
+    ] });
+    let from = RawMachine::start_with(&url, &from_token, vec![tabs], |_| RawReply::Ok(Value::Null));
+    let target = RawMachine::start(&url, &to_token, |_| RawReply::Ok(json!({ "taskId": "task-w", "tabId": "tab-w", "workState": "working" })));
+    ana.wait_machines(&[("ana-mac", true), ("ana-mini", true)]);
+    ana.wait("the tabs", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f.to_string().contains("tab-plan"));
+    let handed = |tab: &str| {
+        let task = format!("task-{tab}");
+        let call = json!({ "cmd": "delegate", "tab": tab, "task": task, "request": request(json!({ "task": "Fix it.", "target": { "machine": to.id } })), "access": "full" });
+        from.ask(call).unwrap();
+        let calls = target.calls.lock().unwrap();
+        calls.iter().find(|c| c["cmd"] == "delegate" && c["origin"]["task"] == task.as_str()).unwrap()["origin"]["access"].clone()
+    };
+
+    assert_eq!(handed("tab-session"), "auto", "a session in Full access is no Captain");
+    assert_eq!(handed("tab-worker"), "auto", "nor is a worker in Full access");
+    assert_eq!(handed("tab-unknown"), "auto", "a tab its machine never reported");
+    assert_eq!(handed("tab-plan"), "read_only", "a Captain in plan mode");
+    assert_eq!(handed("tab-captain"), "full");
+}
+
 #[test]
 fn a_remote_workers_ask_reaches_the_machine_that_delegated_it_stamped_with_the_machine_that_sent_it() {
     let hub = TestHub::start("remote_asked");
@@ -8506,10 +8545,22 @@ fn a_session_in_auto_opens_no_tab_in_full_access_through_act_on_any_machine_of_i
         assert!(bypass_of(node, on(machine, &a_captain, "fork", json!({ "tab": captain, "through": "a1" }))), "{machine:?}");
     }
 
+    // A worker a Captain started in Full access is no Captain: it hands Full access on to no one.
+    let started = delegate_from(&a.dir, &a_captain, json!({ "task": "Fix the footer.", "runtimeMode": "full-access" })).unwrap();
+    let worker = started["tabId"].as_str().unwrap_or_else(|| panic!("no worker thread: {started}")).to_owned();
+    a.client.wait("the worker in Full access at the hub", |f| {
+        f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == worker.as_str() && t["role"] == "worker" && t["bypass"] == true)
+    });
+    let refused = "open_tab with bypass opens a session that skips its permission prompts, and only a Captain or the global orchestrator in Full access may open one";
+    assert_eq!(act(&a.dir, &worker, "open_tab", json!({ "path": folder(&a.dir, "site"), "bypass": true })), Err(refused.into()));
+    std::fs::create_dir_all(a.dir.join("blog")).unwrap();
+    assert!(!bypass_of(&a.node, act(&a.dir, &worker, "open_orchestrator", json!({ "path": folder(&a.dir, "blog") }))), "a worker in Full access opens a new Captain in auto");
+
     // An enqueue that opens the project's Captain opens it in auto too.
     std::fs::create_dir_all(a.dir.join("shop")).unwrap();
-    let _ = act(&a.dir, &a.tab, "enqueue", json!({ "path": folder(&a.dir, "shop"), "text": "Ship it.", "request_id": "r-1" }));
+    let sent = ran(act(&a.dir, &a.tab, "enqueue", json!({ "path": folder(&a.dir, "shop"), "text": "Ship it.", "request_id": "r-1" })));
     let shop = a.node.machine.tabs().into_iter().find(|t| t.role == Some(Role::Orchestrator) && t.cwd == folder(&a.dir, "shop")).unwrap();
+    assert_eq!(sent, json!({ "outcome": "iniciado", "tab": shop.id }));
     assert!(!shop.bypass, "{shop:?}");
 }
 

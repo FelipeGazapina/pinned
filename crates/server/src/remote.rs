@@ -4,7 +4,7 @@
 //! only among that account's own, so a machine reaches no machine, box or task of another account.
 
 use crate::hub::{Account, Hub, Unanswered, RUN_WAIT};
-use pinned_core::delegate::{Origin, RemoteAsk, RemoteEnd, Request, END_SETTLED, END_UNKNOWN};
+use pinned_core::delegate::{tighten, Access, Origin, RemoteAsk, RemoteEnd, Request, END_SETTLED, END_UNKNOWN};
 use pinned_core::github;
 use pinned_core::link::is_unknown_command;
 use pinned_core::placement::{Need, Seen};
@@ -22,6 +22,7 @@ pub async fn serve(hub: &Arc<Hub>, account: &Arc<Account>, from: &str, call: Hub
     match call {
         HubCall::Delegate { tab, task, request, repo, access, delegator, limits } => {
             let machine_name = account.name_of(from).unwrap_or_else(|| from.to_owned());
+            let access = handed_on(account, from, &tab, access);
             let origin = Origin { machine: from.to_owned(), machine_name, tab, task, access, delegator, limits };
             delegate(hub, account, from, origin, *request, repo).await
         }
@@ -31,6 +32,18 @@ pub async fn serve(hub: &Arc<Hub>, account: &Arc<Account>, from: &str, call: Hub
         HubCall::Place { repo, need, exclude } => place(hub, account, from, repo, &need, &exclude).await,
         _ => Err("that is not a delegate call".into()),
     }
+}
+
+/// `access` held to what the tab `tab` of `from`, as that machine last reported it, may hand a
+/// child: Full only from a Captain or the global orchestrator in Full access, and no more than
+/// read-only from a session whose mode reads only.
+fn handed_on(account: &Account, from: &str, tab: &str, access: Access) -> Access {
+    let ceiling = match account.tab(from, tab) {
+        Some(view) if crate::surface::hands_on_full(&view) => Access::Full,
+        Some(view) if view.read_only => Access::ReadOnly,
+        _ => Access::Auto,
+    };
+    tighten(ceiling, access)
 }
 
 async fn delegate(hub: &Arc<Hub>, account: &Arc<Account>, from: &str, origin: Origin, request: Request, repo: Option<String>) -> Result<Value, String> {

@@ -4527,7 +4527,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted means the parent's own mode.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain or the Global Orchestrator in Full access asks.",
             "type": "string",
             "enum": [
               "full-access",
@@ -20616,7 +20616,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted means the parent's own mode.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain or the Global Orchestrator in Full access asks.",
             "type": "string",
             "enum": [
               "full-access",
@@ -41142,7 +41142,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted means the parent's own mode.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain or the Global Orchestrator in Full access asks.",
             "type": "string",
             "enum": [
               "full-access",
@@ -53749,7 +53749,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted means the parent's own mode.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain or the Global Orchestrator in Full access asks.",
             "type": "string",
             "enum": [
               "full-access",
@@ -98586,7 +98586,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted means the parent's own mode.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain or the Global Orchestrator in Full access asks.",
             "type": "string",
             "enum": [
               "full-access",
@@ -104643,7 +104643,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted means the parent's own mode.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain or the Global Orchestrator in Full access asks.",
             "type": "string",
             "enum": [
               "full-access",

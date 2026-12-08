@@ -203,7 +203,8 @@ pub enum Mode {
     Wait,
 }
 
-/// How wide a child may act. Omitted means the parent's own mode.
+/// How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent
+/// that reads only; `full-access` only when a Captain or the Global Orchestrator in Full access asks.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum RuntimeMode {

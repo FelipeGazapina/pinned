@@ -14907,10 +14907,14 @@ echo '{"type":"result","result":"ok"}'
             spawned_by: None,
             read_only: false,
         };
-        sessions::save(&root.join("sessions.json"), &[saved("s-plain", vec![]), saved("s-captain", role_env(Role::Orchestrator, &repo))]).unwrap();
+        sessions::save(&root.join("sessions.json"), &[saved("s-plain", vec![]), saved("s-worker", role_env(Role::Worker, &repo)), saved("s-captain", role_env(Role::Orchestrator, &repo))]).unwrap();
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), ..launch() }, Some(root.clone()), Some(repo.clone()), |_| {});
         let restored: Vec<(Option<String>, bool, bool)> = m.restore_tabs().iter().map(|tab| m.tab(tab, |t| (t.claude_session.clone(), t.bypass, t.has_full_access())).unwrap()).collect();
-        assert_eq!(restored, [(Some("s-plain".to_owned()), false, false), (Some("s-captain".to_owned()), true, true)], "a session that wrote bypass into sessions.json comes back without it");
+        assert_eq!(
+            restored,
+            [(Some("s-plain".to_owned()), false, false), (Some("s-worker".to_owned()), false, false), (Some("s-captain".to_owned()), true, true)],
+            "a session or a worker that wrote bypass into sessions.json comes back without it"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
