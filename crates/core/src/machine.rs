@@ -5379,6 +5379,12 @@ impl Machine {
         }
         if let Call::Prompt { tab, text } = &call {
             self.may_prompt(caller, tab)?;
+            // Typing into a sleeping session wakes it, which takes memory as a start does.
+            if self.tab(tab, |t| t.asleep)? {
+                if let Some(short) = self.memory_short() {
+                    return Err(short);
+                }
+            }
             // Typed text from another agent says who sent it, as enqueue's does.
             return json(self.type_prompt(tab, &format!("[{}] {}", self.sender_of(caller), pinned_lines::guard(text))).map_err(|e| e.for_agent(tab))?);
         }
@@ -5391,7 +5397,7 @@ impl Machine {
         }
         // These start a stopped tab as well as restart a running one, outside the limits.
         if let Call::RestartClaude { tab, .. } | Call::SetModel { tab, .. } | Call::SetBypass { tab, .. } | Call::Rewind { tab, .. } | Call::SwitchAccount { tab, .. } | Call::SetWorkspace { tab, .. } = &call {
-            if !self.tab(tab, |t| t.live())? {
+            if !self.tab(tab, |t| t.runs())? {
                 return Err(format!("{cmd} restarts a running session, and {tab} runs none: start_claude starts it as your worker"));
             }
         }
@@ -5513,7 +5519,7 @@ impl Machine {
         let (home, global, ceiling) = self.tab(caller, |t| (history::project_of(&t.cwd), global::is_global(&t.env), t.child_access()))?;
         let (running, ruled, cwd, account, model, title, access, resumes) = self.tab(tab, |t| {
             let reads_only = t.reads_only();
-            (t.live() || t.starting, matches!(role_of(&t.env), Some((Role::Orchestrator, _))) || global::is_global(&t.env) || taste::is_chat(&t.env), t.cwd.clone(), t.account.clone(), t.model.clone(), t.title.clone(), Access::derive(t.bypass, reads_only), t.launch.iter().any(|a| a == "--resume"))
+            (t.runs(), matches!(role_of(&t.env), Some((Role::Orchestrator, _))) || global::is_global(&t.env) || taste::is_chat(&t.env), t.cwd.clone(), t.account.clone(), t.model.clone(), t.title.clone(), Access::derive(t.bypass, reads_only), t.launch.iter().any(|a| a == "--resume"))
         })?;
         if running || self.thread_task(tab, false).is_some() {
             return self.start_claude(tab, cols, rows);
@@ -19695,6 +19701,33 @@ Review each worker's diff before you accept its work.";
         let plain = m.open_tab(Some(path.clone()), false).unwrap();
         assert_eq!(m.call(Call::ActFor { caller: global, call: json!({ "cmd": "start_claude", "tab": plain, "cols": 80, "rows": 24 }) }), Err(NO_PROJECT_WORK.into()));
         assert!(!m.view(&outside).unwrap().running && !m.view(&wide).unwrap().running && !m.view(&plain).unwrap().running, "a refused start starts nothing");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_agents_start_restart_or_prompt_of_a_sleeping_tab_is_held_as_a_start_of_a_stopped_one_is() {
+        let (m, dir, captain) = limited_captain("act-sleeping", TastePatch { tier: Some(taste::Tier::Mid), ..TastePatch::default() });
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        let caller = m.open_tab(Some(path.clone()), false).unwrap();
+        let act = |call: Value| m.call(Call::ActFor { caller: caller.clone(), call });
+        let plain = m.open_tab(Some(path.clone()), false).unwrap();
+        let work = m.accounts.get("work").unwrap();
+        // Each kept its conversation and let its process go.
+        for (tab, session) in [(&captain, "s-captain"), (&plain, "s-plain")] {
+            m.tab(tab, |t| (t.account, t.claude_session, t.launch, t.asleep, t.model) = (work.clone(), Some(session.into()), crate::delegate::resume_args(Provider::Claude, session), true, Some("claude-opus-5-5".into()))).unwrap();
+        }
+        reads_critical(&m, true);
+        let short = m.memory_short().unwrap();
+        assert!(short.starts_with("Linux memory pressure is critical on "), "{short}");
+
+        assert_eq!(act(json!({ "cmd": "start_claude", "tab": captain, "cols": 80, "rows": 24 })), Err(format!("{captain} is a Captain, the global orchestrator or a taste chat, which start_claude does not start as your worker")));
+        assert_eq!(act(json!({ "cmd": "restart_claude", "tab": plain, "cols": 80, "rows": 24 })), Err(format!("restart_claude restarts a running session, and {plain} runs none: start_claude starts it as your worker")));
+        assert_eq!(act(json!({ "cmd": "start_claude", "tab": plain, "cols": 80, "rows": 24 })), Err("claude-opus-5-5 is a high-tier model; this project allows up to mid. Pick a mid model or raise Tier in Settings › Way of working".into()));
+        m.tab(&plain, |t| t.model = Some("claude-sonnet-5-5".into())).unwrap();
+        assert_eq!(act(json!({ "cmd": "start_claude", "tab": plain, "cols": 80, "rows": 24 })), Err(short.clone()));
+        assert_eq!(act(json!({ "cmd": "prompt", "tab": plain, "text": "Run the tests." })), Err(short));
+        assert_eq!([&captain, &plain].map(|tab| m.tab(tab, |t| (t.asleep, t.runs())).unwrap()), [(true, false), (true, false)], "a refused start starts nothing");
         let _ = std::fs::remove_dir_all(dir);
     }
 
