@@ -8723,12 +8723,16 @@ impl Machine {
             }
             t.message = event.message.clone().filter(|_| event.status == AgentStatus::NeedsInput);
             let mode_before = (t.permission_unknown, t.permission_mode.clone());
-            if event.permission_mode.is_some() {
-                t.permission_mode = event.permission_mode.clone();
+            let bypass_before = t.bypass;
+            if let Some(mode) = &event.permission_mode {
+                t.permission_mode = Some(mode.clone());
                 t.permission_unknown = false;
                 t.mode_live = true;
+                // A session moved out of Full access, as with Shift+Tab, stays out of it through sleep, a
+                // restart and a restore. Only set_bypass, the user's switch, gives it back.
+                t.bypass &= mode == "bypassPermissions";
             }
-            before != (t.interrupted, t.resume_at, t.held_at_limit, t.cut_by_sleep) || mode_before != (t.permission_unknown, t.permission_mode.clone())
+            before != (t.interrupted, t.resume_at, t.held_at_limit, t.cut_by_sleep) || mode_before != (t.permission_unknown, t.permission_mode.clone()) || bypass_before != t.bypass
         });
         if changed == Ok(true) {
             self.save_sessions();
@@ -16972,6 +16976,82 @@ while True:
         }
         reports(&global, "plan");
         assert_eq!(full(&global), (false, Access::ReadOnly));
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A Captain on the account Work, whose conversation s1 is kept, that started in Full access and
+    /// that the user then moved to plan mode with Shift+Tab: (machine, folder, claude, Captain).
+    #[cfg(unix)]
+    fn captain_moved_out_of_full_access(name: &str) -> (Arc<Machine>, PathBuf, PathBuf, TabId) {
+        let dir = temp(name);
+        let (app, config) = (dir.join("app"), dir.join("config"));
+        std::fs::create_dir_all(&app).unwrap();
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(config.clone()), None, |_| {});
+        m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
+        keep_transcript(&config.join("accounts/work"), "s1");
+        let path = m.open_project(app).display().to_string();
+        let captain = m.open_orchestrator(&path, true).unwrap();
+        let work = m.accounts.get("work").unwrap();
+        m.tab(&captain, |t| t.account = work).unwrap();
+        m.start_claude(&captain, 80, 24).unwrap();
+        assert!(skips_permissions(&started(&claude, &captain)), "the Captain opened in Full access");
+        m.record_event(AgentEvent { permission_mode: Some("plan".into()), ..hook(&captain, AgentStatus::Done) });
+        assert!(!m.view(&captain).unwrap().bypass);
+        (m, dir, claude, captain)
+    }
+
+    fn skips_permissions(args: &[String]) -> bool {
+        args.iter().any(|arg| arg == "--dangerously-skip-permissions")
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_captain_moved_out_of_full_access_wakes_from_sleep_out_of_it() {
+        let (m, dir, claude, captain) = captain_moved_out_of_full_access("downgrade-sleep");
+        m.rest(&captain, true, SystemTime::now() + REST_AFTER);
+        assert!(m.tab(&captain, |t| t.asleep).unwrap());
+        m.wake(&captain, 80, 24).unwrap();
+        let args = started(&claude, &captain);
+        assert!(!skips_permissions(&args), "it woke in Full access: {args:?}");
+        assert!(args.windows(4).any(|flags| flags == ["--resume", "s1", "--permission-mode", "plan"]), "it woke out of plan mode: {args:?}");
+        assert!(!m.view(&captain).unwrap().bypass);
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_captain_moved_out_of_full_access_starts_again_out_of_it_after_its_session_ends() {
+        let (m, dir, claude, captain) = captain_moved_out_of_full_access("downgrade-end");
+        kill_session(&m, &captain);
+        m.start_claude(&captain, 80, 24).unwrap();
+        let args = started(&claude, &captain);
+        assert!(!skips_permissions(&args), "it started again in Full access: {args:?}");
+        assert!(!m.view(&captain).unwrap().bypass);
+        // The user's own switch gives it back.
+        m.set_bypass(&captain, true, 80, 24).unwrap();
+        assert!(skips_permissions(&started(&claude, &captain)));
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_captain_moved_out_of_full_access_comes_back_out_of_it_after_a_restart() {
+        let (m, dir, claude, _captain) = captain_moved_out_of_full_access("downgrade-restore");
+        let saved = sessions::load(&dir.join("config/sessions.json"));
+        assert_eq!(saved.iter().map(|s| s.bypass).collect::<Vec<_>>(), [false], "it saved Full access");
+        m.quit();
+        drop(m);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let restored = m.restore_tabs();
+        assert_eq!(restored.len(), 1);
+        assert!(!m.view(&restored[0]).unwrap().bypass);
+        m.wake(&restored[0], 80, 24).unwrap();
+        let args = started(&claude, &restored[0]);
+        assert!(!skips_permissions(&args), "it came back in Full access: {args:?}");
         m.quit();
         let _ = std::fs::remove_dir_all(dir);
     }
