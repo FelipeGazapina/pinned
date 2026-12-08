@@ -691,6 +691,7 @@ mod tests {
             ("cd {elsewhere} && cd {work} || exit; rm -rf build", Route::Free),
             ("cd {work} && rm -rf build", Route::Free),
             ("cd {work} || exit; rm -rf build", Route::Free),
+            ("cd {work} || exit 1; rm -rf build", Route::Free),
         ] {
             assert_eq!(route(&f, &real_tmp, &sub(&f, command)), want, "{command}");
         }
