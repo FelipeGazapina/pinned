@@ -105,10 +105,28 @@ pub struct NeverHit {
     pub item: NeverItem,
     /// Short, for the audit row: "git push --force".
     pub why: String,
+    /// For a delete, what it removes, as the scan reads the word. `None` for any other item, and
+    /// for a delete whose word hides it behind a variable or a glob before its last part.
+    pub(crate) target: Option<Target>,
+}
+
+/// What a delete removes, every link on disk followed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Target {
+    /// `entry`: what `rm` removes, its folder's links followed and its last name not.
+    /// `literal`: the word is an absolute path with no `..`.
+    Path { path: PathBuf, entry: PathBuf, literal: bool },
+    /// The entries of `dir` whose name the glob `pattern` (lowercase) matches.
+    Glob { dir: PathBuf, pattern: String },
 }
 
 /// Whether only the user may approve `ask`, and why.
 pub fn never(ctx: &AskCtx, ask: &Ask) -> Option<NeverHit> {
+    hits(ctx, ask).into_iter().min_by_key(|h| h.item)
+}
+
+/// Every item of the never list `ask` hits, in the order the scan finds them.
+pub(crate) fn hits(ctx: &AskCtx, ask: &Ask) -> Vec<NeverHit> {
     let mut scan = Scan::new(ctx);
     match ask {
         Ask::Bash { command } => {
@@ -126,7 +144,7 @@ pub fn never(ctx: &AskCtx, ask: &Ask) -> Option<NeverHit> {
         }
         Ask::Mcp { name, args } => scan.mcp(name, args),
     }
-    scan.hits.into_iter().min_by_key(|h| h.item)
+    scan.hits
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -194,19 +212,33 @@ fn comps(text: &str) -> Vec<String> {
     text.split(['/', '\\']).filter(|c| !c.is_empty() && *c != ".").map(str::to_ascii_lowercase).collect()
 }
 
-fn path_comps(p: &Path) -> Vec<String> {
+pub(crate) fn path_comps(p: &Path) -> Vec<String> {
     p.components().filter_map(|c| match c {
         Component::Normal(n) => Some(n.to_string_lossy().to_ascii_lowercase()),
         _ => None,
     }).collect()
 }
 
+/// Names that are a credential wherever they sit.
+pub(crate) const CREDENTIALS: [&str; 8] = [".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".git-credentials", ".pypirc", "keychains"];
+/// How an env file's name starts: `.env`, `.env.local`.
+pub(crate) const ENV_FILE: &str = ".env";
+/// How an ssh key's name starts.
+pub(crate) const SSH_KEYS: [&str; 4] = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
+/// How a key file's name ends.
+pub(crate) const KEY_FILES: [&str; 2] = [".pem", ".key"];
+
+/// Whether `name` is a template, as `.env.example`: it holds names, not values.
+pub(crate) fn template(name: &str) -> bool {
+    [".example", ".sample", ".template"].iter().any(|e| name.ends_with(e))
+}
+
 /// Whether the components name a credential: reading one is on the never list.
-fn secret(c: &[String]) -> Option<&'static str> {
+pub(crate) fn secret(c: &[String]) -> Option<&'static str> {
     for (i, s) in c.iter().enumerate() {
         let next = c.get(i + 1).map(String::as_str);
         match s.as_str() {
-            ".ssh" | ".aws" | ".gnupg" | ".kube" | ".netrc" | ".git-credentials" | ".pypirc" | "keychains" => return Some("credentials"),
+            s if CREDENTIALS.contains(&s) => return Some("credentials"),
             ".config" if matches!(next, Some("gh" | "gcloud")) => return Some("credentials"),
             ".config" | "application support" if next == Some("pinned") && c.get(i + 2).map(String::as_str) != Some("uploads") => return Some("pinned's config"),
             // `$CLAUDE_CONFIG_DIR` the scan could not resolve is a Claude home all the same.
@@ -217,14 +249,13 @@ fn secret(c: &[String]) -> Option<&'static str> {
         }
     }
     let last = c.last()?.as_str();
-    let template = [".example", ".sample", ".template"].iter().any(|e| last.ends_with(e));
-    if last == ".env" || (last.starts_with(".env.") && !template) {
+    if last == ENV_FILE || (last.starts_with(".env.") && !template(last)) {
         return Some("an env file");
     }
-    if last.ends_with(".pem") || last.ends_with(".key") {
+    if KEY_FILES.iter().any(|e| last.ends_with(e)) {
         return Some("a key file");
     }
-    if ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"].iter().any(|k| last.starts_with(k)) && !last.ends_with(".pub") {
+    if SSH_KEYS.iter().any(|k| last.starts_with(k)) && !last.ends_with(".pub") {
         return Some("an ssh key");
     }
     None
@@ -1104,7 +1135,7 @@ impl<'h> Lexer<'h> {
 // ---------------------------------------------------------------------------------------------
 // Commands
 
-const KEYWORDS: &[&str] = &["if", "then", "else", "elif", "fi", "while", "until", "do", "done", "for", "case", "esac", "select", "function", "time", "!", "{", "}", "[[", "coproc"];
+pub(crate) const KEYWORDS: &[&str] = &["if", "then", "else", "elif", "fi", "while", "until", "do", "done", "for", "case", "esac", "select", "function", "time", "!", "{", "}", "[[", "coproc"];
 
 /// Keywords that another keyword may follow.
 const BEFORE_KEYWORDS: &[&str] = &["if", "then", "else", "elif", "fi", "while", "until", "do", "done", "esac", "!", "{", "}", "time", "function", "coproc"];
@@ -1316,7 +1347,7 @@ impl<'c, 'a> Scan<'c, 'a> {
     }
 
     fn hit(&mut self, item: NeverItem, why: impl Into<String>) {
-        self.hits.push(NeverHit { item, why: why.into() });
+        self.hits.push(NeverHit { item, why: why.into(), target: None });
     }
 
     fn outside(&self, p: &Path) -> bool {
@@ -1421,7 +1452,7 @@ impl<'c, 'a> Scan<'c, 'a> {
         }
         self.production(line);
         let claude_home = self.ctx.claude_home.map(|c| c.to_string_lossy().into_owned());
-        let Some(readings) = Some(line).filter(|_| nest <= 8).and_then(|line| readings(line, &self.home(), claude_home.as_deref())) else {
+        let Some(readings) = (nest <= 8).then_some(line).and_then(|line| readings(line, &self.home(), claude_home.as_deref())) else {
             // It may do anything, so it is held as the first item, which holds everywhere.
             return self.hit(NeverItem::DeleteOutside, "a line nested too deep to read");
         };
@@ -1564,14 +1595,28 @@ impl<'c, 'a> Scan<'c, 'a> {
     fn delete(&mut self, cwd: &Option<PathBuf>, targets: &[&Word], risky: bool, what: &str) {
         for w in targets {
             let t = self.tgt(cwd, w);
+            let text = w.text.as_str();
+            let plain = w.var_at.is_none() && w.glob_at.is_none();
+            // What `rm` removes: a link outside is the user's to delete, wherever it points.
+            let entry = t.path.as_ref().filter(|_| plain).map(|path| {
+                let word = Path::new(text);
+                let abs = if word.is_absolute() { Some(word.to_owned()) } else { cwd.as_ref().map(|cwd| cwd.join(word)) };
+                abs.as_deref().and_then(|abs| Some(walk(abs.parent()?).join(abs.file_name()?))).unwrap_or_else(|| path.clone())
+            });
             let bad = match &t.path {
                 _ if t.top_var => true,
                 None => true,
                 Some(_) if t.top_glob => risky,
-                Some(p) => self.outside(p) || (risky && w.var_at.is_none() && w.glob_at.is_none() && *p == self.work),
+                Some(p) => self.outside(p) || entry.as_deref().is_some_and(|e| self.outside(e)) || (risky && plain && *p == self.work),
             };
             if bad {
-                self.hit(NeverItem::DeleteOutside, format!("{what} {}", short(&w.text)));
+                let target = t.path.filter(|_| w.var_at.is_none()).and_then(|path| match w.glob_at {
+                    None => entry.map(|entry| Target::Path { path, entry, literal: text.starts_with('/') && !text.split('/').any(|c| c == "..") }),
+                    // A glob in a folder's name hides which folder.
+                    Some(g) if text[g..].contains('/') => None,
+                    Some(_) => Some(Target::Glob { dir: path, pattern: text.rsplit('/').next().unwrap_or(text).to_ascii_lowercase() }),
+                });
+                self.hits.push(NeverHit { item: NeverItem::DeleteOutside, why: format!("{what} {}", short(text)), target });
             }
         }
     }

@@ -346,16 +346,21 @@ function openTeamPage(name) {
   if (name in SHELL_PAGES) openPage(name);
 }
 
-teamsMenu?.addEventListener("click", (e) => {
+/** A tap on the block: a team or Just me picked, or Create a team or Join a team. The account menu and the phone's
+ * More page both draw the block, so both send their taps here. True when the tap was the block's. */
+function teamsWhereClick(e) {
   const pick = e.target.closest("[data-team-pick]");
   if (pick) {
     const id = pick.dataset.teamPick;
     teamsSelect(id ? teamsKnown.find((t) => t.id === id) ?? null : null);
-    return;
+    return true;
   }
   const page = e.target.closest("[data-team-page]");
-  if (page) openTeamPage(page.dataset.teamPage);
-});
+  if (!page) return false;
+  openTeamPage(page.dataset.teamPage);
+  return true;
+}
+teamsMenu?.addEventListener("click", teamsWhereClick);
 // The menu opens through gui-sidebar.js; the block reads the teams again each time it does.
 if (teamsMenu) {
   new MutationObserver(() => {
@@ -928,6 +933,7 @@ function showTeamInvites() {
 
 const teamsPageOpen = () => TEAM_PAGES.includes(document.body.dataset.page);
 pageView.addEventListener("click", (e) => {
+  if (teamsWhereClick(e)) return;
   const el = teamsPageOpen() && e.target.closest("[data-tm]");
   if (!el || el.disabled) return;
   const page = document.body.dataset.page;
