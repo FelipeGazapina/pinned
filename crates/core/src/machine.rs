@@ -5264,16 +5264,6 @@ impl Machine {
         let call: Call = serde_json::from_value(call).map_err(|e| format!("act_for: {e}"))?;
         let cmd = surface::cmd_of(&call);
         let asker = self.asker(caller, full, global);
-        if let Some(tab) = &named {
-            match reach(&cmd) {
-                Reach::Reads => {}
-                Reach::Drives => self.may_drive(&asker, tab, &cmd, matches!(call, Call::SetBypass { on: true, .. }))?,
-                Reach::Own => return Err(format!("{cmd} reaches only your own session, and {tab} is another")),
-            }
-        }
-        if let Call::StartClaude { tab, cols, rows } = call {
-            return json(self.start_for(caller, &tab, cols, rows)?);
-        }
         if let Call::SetModel { tab, model, account, .. } = &call {
             // An agent moves a session only to a model its own project allows, as it starts a worker.
             // The account the session runs on after the call. A tab that is not here is refused by the call itself.
@@ -5286,6 +5276,29 @@ impl Machine {
                 limits.admit(&to, Some(model), None, &self.claude_models())?;
             }
         }
+        if let Call::Prompt { tab, .. } = &call {
+            self.may_prompt(caller, tab)?;
+        }
+        // These start a stopped tab as well as restart a running one, outside the limits.
+        if let Call::RestartClaude { tab, .. } | Call::SetModel { tab, .. } | Call::SetBypass { tab, .. } | Call::Rewind { tab, .. } | Call::SwitchAccount { tab, .. } | Call::SetWorkspace { tab, .. } = &call {
+            if !self.tab(tab, |t| t.live())? {
+                return Err(format!("{cmd} restarts a running session, and {tab} runs none: start_claude starts it as your worker"));
+            }
+        }
+        if matches!(call, Call::SetBypass { on: true, .. }) && !asker.full {
+            return Err("set_bypass on skips a session's permission prompts, and your own session asks for them".into());
+        }
+        // The gate: nothing above changed a tab, and nothing below changes another one unchecked.
+        if let Some(tab) = &named {
+            match reach(&cmd) {
+                Reach::Reads => {}
+                Reach::Drives => self.may_drive(&asker, tab, &cmd, matches!(call, Call::SetBypass { on: true, .. }))?,
+                Reach::Own => return Err(format!("{cmd} reaches only your own session, and {tab} is another")),
+            }
+        }
+        if let Call::StartClaude { tab, cols, rows } = call {
+            return json(self.start_for(caller, &tab, cols, rows)?);
+        }
         if let Call::Enqueue { path, text, request_id, busy, .. } = call {
             return json(self.enqueue_for(&asker, caller, &path, &text, &request_id, busy)?);
         }
@@ -5293,7 +5306,6 @@ impl Machine {
             return json(self.run_now(&run, &title, Some(caller))?);
         }
         if let Call::Prompt { tab, text } = &call {
-            self.may_prompt(caller, tab)?;
             let sender = if asker.tab.is_none() && asker.global { self.global_settings().name } else { self.sender_of(caller) };
             // Typed text from another agent says who sent it, as enqueue's does.
             return json(self.type_prompt(tab, &format!("[{sender}] {}", pinned_lines::guard(text))).map_err(|e| e.for_agent(tab))?);
@@ -5313,15 +5325,6 @@ impl Machine {
         }
         if matches!(call, Call::ActFor { .. }) || surface::of_cmd(surface::Side::Node, &cmd).is_some_and(|action| action.starts_work) {
             return Err(format!("{cmd} starts work, and nothing holds it to the limits yet"));
-        }
-        // These start a stopped tab as well as restart a running one, outside the limits.
-        if let Call::RestartClaude { tab, .. } | Call::SetModel { tab, .. } | Call::SetBypass { tab, .. } | Call::Rewind { tab, .. } | Call::SwitchAccount { tab, .. } | Call::SetWorkspace { tab, .. } = &call {
-            if !self.tab(tab, |t| t.live())? {
-                return Err(format!("{cmd} restarts a running session, and {tab} runs none: start_claude starts it as your worker"));
-            }
-        }
-        if matches!(call, Call::SetBypass { on: true, .. }) && !asker.full {
-            return Err("set_bypass on skips a session's permission prompts, and your own session asks for them".into());
         }
         self.call(call)
     }
@@ -17372,7 +17375,7 @@ while True:
         m.write_input(&owner, b"\x1b[Z").unwrap();
         assert!(m.view(&owner).unwrap().bypass, "the tab reads out of Full access, and its next start skips its permission prompts");
         assert_eq!(act_with(&m, &auto, false, false, prompt.clone()), refused_on_full("prompt", &owner, "runs", asks));
-        assert_eq!(act_with(&m, "", false, false, restart.clone()), refused_from_elsewhere("restart_claude", &owner, "runs"));
+        assert_eq!(act_with(&m, "", false, false, restart), refused_from_elsewhere("restart_claude", &owner, "runs"));
         assert_eq!(act_with(&m, "", false, false, prompt.clone()), refused_from_elsewhere("prompt", &owner, "runs"));
 
         // Asleep, as an outside agent's message reads it before it wakes it.
@@ -17388,7 +17391,7 @@ while True:
         m.write_input(&owner, b"\x1b[Z").unwrap();
         kill_session(&m, &owner);
         assert!(m.view(&owner).unwrap().bypass);
-        assert_eq!(act_with(&m, "", false, false, restart), refused_from_elsewhere("restart_claude", &owner, "runs"));
+        assert_eq!(act_with(&m, "", false, false, prompt), refused_from_elsewhere("prompt", &owner, "runs"));
         m.start_claude(&owner, 80, 24).unwrap();
         assert!(skips_permissions(&started(&claude, &owner)));
         m.quit();
