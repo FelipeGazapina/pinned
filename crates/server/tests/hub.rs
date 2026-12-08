@@ -4752,9 +4752,10 @@ fn tabs_with(machine: &Machine, connector: &str) -> Vec<pinned_core::wire::TabVi
 use std::collections::HashMap;
 
 /// An outside agent let into the project `/w/app` of a raw machine, which reports no version the
-/// hub reads, whose Captain there, `tab-cap`, runs when `running` and skips its permission prompts
-/// when `bypass`, and which answers `act_for` with `act_for`. Answers its message_orchestrator for
-/// `request_id`, and the calls the machine heard about its Captain.
+/// hub reads, whose Captain there, `tab-cap`, runs idle when `running`, as one asleep there reports
+/// itself, and skips its permission prompts when `bypass`, and which answers `act_for` with
+/// `act_for`. Answers its message_orchestrator for `request_id`, and the calls the machine heard
+/// about its Captain.
 fn outside_agent_messages_a_captain(name: &str, act_for: RawReply, bypass: bool, running: bool, request_id: &str) -> (Result<Value, String>, Vec<String>) {
     let hub = TestHub::start(name);
     let url = hub.url.clone();
@@ -4764,7 +4765,7 @@ fn outside_agent_messages_a_captain(name: &str, act_for: RawReply, bypass: bool,
     let mut client = Client::connect(&url, &token);
     client.wait("hello", |f| f["type"] == "hello");
     let (machine, machine_token) = account::register_machine(&url, &token, "mac", "linux").unwrap();
-    let captain = json!([{ "id": "tab-cap", "cwd": "/w/app", "role": "orchestrator", "bypass": bypass, "running": running, "status": null, "title": null, "message": null, "resume_at": null, "opened": 1 }]);
+    let captain = json!([{ "id": "tab-cap", "cwd": "/w/app", "role": "orchestrator", "bypass": bypass, "running": running, "status": if running { json!("done") } else { Value::Null }, "title": null, "message": null, "resume_at": null, "opened": 1 }]);
     let act_for = Mutex::new(Some(act_for));
     let raw = RawMachine::start(&url, &machine_token, move |call| match call["cmd"].as_str() {
         Some("list_projects") => RawReply::Ok(json!([{ "path": "/w/app", "name": "app", "account": "claude" }])),
