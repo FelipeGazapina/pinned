@@ -206,14 +206,16 @@ function moreListHtml(list) {
   }).join("")}</div>`;
 }
 
+/** The Teams block first, the same one the account menu shows, then the usage card and the lists. */
 function drawMore() {
   const body = pageView.querySelector(".more-wrap .more-body");
-  if (body) setHtml(body, `${moreUsageHtml()}${MORE_LISTS.map(moreListHtml).join("")}`);
+  if (body) setHtml(body, `<div class="more-list">${teamsWhereHtml()}</div>${moreUsageHtml()}${MORE_LISTS.map(moreListHtml).join("")}`);
 }
 
 function showMore() {
   setPage(`${headHtml("More")}<div class="page-body"><div class="more-wrap"><div class="more-title"><h1>More</h1></div><div class="more-body"></div></div></div>`);
   drawMore();
+  teamsList().then(drawMore, () => {});
   connectorCall("get_settings").then((s) => {
     phoneMore.workflows = (s?.connectors ?? []).filter((c) => c.enabled).length;
     drawMore();
@@ -223,6 +225,8 @@ function showMore() {
     drawMore();
   }, () => {});
 }
+// Just me or another team picked on More: the block marks the new one.
+document.addEventListener("teams:changed", () => shellPage() === "more" && drawMore());
 pageView.addEventListener("click", (e) => {
   const button = shellPage() === "more" && e.target.closest("[data-more]");
   if (!button) return;

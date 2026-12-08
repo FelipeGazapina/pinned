@@ -17,6 +17,7 @@ function app({ answers = {}, projects = [], pages = [], stored = null, raw = nul
   const frames = [];
   const listeners = {};
   const events = [];
+  const docListeners = {};
   const store = new Map(stored ? [["teams-current", JSON.stringify(stored)]] : raw ? [["teams-current", raw]] : []);
   const shown = [];
   // Fake timers: each pending one by its id, with its wait in ms.
@@ -36,7 +37,11 @@ function app({ answers = {}, projects = [], pages = [], stored = null, raw = nul
     document: {
       body: { dataset: { page: "", ...body } },
       getElementById: () => null,
-      dispatchEvent: (e) => events.push(e),
+      addEventListener: (type, fn) => (docListeners[type] ??= []).push(fn),
+      dispatchEvent: (e) => {
+        events.push(e);
+        for (const fn of docListeners[e.type] ?? []) fn(e);
+      },
       activeElement: null,
       visibilityState: "visible",
     },
@@ -263,6 +268,52 @@ test("the menu block lists Just me, each team with its role, Create a team and J
   const solo = app({ answers: { list: [ACME] } });
   await solo.context.teamsList();
   assert.match(text(solo.run("teamsWhereHtml()")), /Just me you are here NS North Studio Owner/);
+});
+
+const phoneSrc = readFileSync(new URL("./gui-phone.js", import.meta.url), "utf8");
+
+/** The phone's More page (gui-phone.js) over this Teams script, at 390px: the page the app draws when More opens. */
+function phoneMore(opts) {
+  const a = app({ ...opts, pages: ["more", "team-create", "team-calls"] });
+  const body = {};
+  a.context.pageView.querySelector = (sel) => (sel === ".more-wrap .more-body" ? body : null);
+  Object.assign(a.context, {
+    narrow: (px) => 390 <= px,
+    window: {},
+    setHtml: (el, html) => (el.html = html),
+    icon: () => "",
+    navCounts: () => ({ needsYou: 0, reviews: 0, machinesTotal: 0, machinesOnline: 0 }),
+    globalProjectsCatalog: () => ({ projects: [], machines: [] }),
+    machinesToUpdate: () => [],
+    usageNow: () => null,
+    tasteUi: { saved: null },
+    connectorCall: async () => null,
+  });
+  const from = phoneSrc.indexOf("const phoneMore = {");
+  a.run(phoneSrc.slice(from, phoneSrc.indexOf('pageView.addEventListener("click", (e) => {\n  const button', from)));
+  a.run("SHELL_PAGES.more = { show: showMore };");
+  return { ...a, more: () => body.html ?? "", tapTeam: (pick) => a.listeners.click({ target: { closest: (sel) => (sel === "[data-team-pick]" ? { dataset: { teamPick: pick } } : null) } }), tapPage: (page) => a.listeners.click({ target: { closest: (sel) => (sel === "[data-team-page]" ? { dataset: { teamPage: page } } : null) } }) };
+}
+
+test("at phone width the More page carries the same block: Just me, each team with its role, Create a team and Join a team", async () => {
+  const a = phoneMore({ answers: { list: [ACME, SOLO] }, stored: { id: "t2", name: "Side Gig", role: "member", credential: {} } });
+  // The app reads the list at boot, before anyone opens More; the remembered team's Calls page opens then, not on More.
+  await a.context.teamsList();
+  a.show("more");
+  await flush();
+  assert.match(text(a.more()), /^Where you work AP Just me NS North Studio Owner SG Side Gig you are here \+ Create a team → Join a team/);
+  assert.match(a.more(), /data-team-pick="t2"[^>]*aria-current="true"/);
+  // Just me, on More: the block marks it and the personal account is current.
+  a.tapTeam("");
+  assert.equal(a.run("teamsCurrent()"), null);
+  assert.match(text(a.more()), /^Where you work AP Just me you are here NS North Studio Owner SG Side Gig Member \+ Create a team → Join a team/);
+  // A team picked on More is switched to, and its Calls page opens.
+  a.tapTeam("t1");
+  assert.equal(a.run("teamsCurrent().id"), "t1");
+  assert.ok(a.context.opened.includes("team-calls"));
+  // Create a team opens its page from More.
+  a.tapPage("team-create");
+  assert.ok(a.context.opened.includes("team-create"));
 });
 
 test("a team's name typed by a person never lands in the markup raw", async () => {
