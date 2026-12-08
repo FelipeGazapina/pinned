@@ -33,7 +33,8 @@ impl LastHeard {
 
 /// A byte stream that hears its peer in each read that brings bytes, and in each write that goes
 /// on after waiting: a full send buffer only frees space as the peer takes bytes. A write that
-/// never waited only filled a buffer, which says nothing of the peer.
+/// never waited only filled a buffer, which says nothing of the peer, and neither does a write
+/// that waited only because its task spent its turn with tokio.
 #[derive(Debug)]
 pub struct Heard<S> {
     stream: S,
@@ -52,7 +53,7 @@ impl<S> Heard<S> {
 
     fn wrote(&mut self, wrote: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
         match wrote {
-            Poll::Pending => self.waited = true,
+            Poll::Pending => self.waited |= tokio::task::coop::has_budget_remaining(),
             Poll::Ready(Ok(1..)) if std::mem::take(&mut self.waited) => self.last.stamp(),
             Poll::Ready(_) => {}
         }
@@ -149,5 +150,28 @@ mod tests {
         heard.silence(Duration::from_secs(2)).await;
         assert_eq!(taken, [1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2]);
         assert_eq!(start.elapsed(), Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_comes_a_window_after_start_when_writes_wait_only_for_their_turn_and_the_peer_takes_nothing() {
+        let (near, _far) = tokio::io::duplex(1 << 20);
+        let mut near = Heard::new(near);
+        let (heard, start) = (near.last(), Instant::now());
+        let mut written = 0;
+        let writing = async {
+            for round in 0..10 {
+                tokio::time::sleep_until(start + Duration::from_millis(500 + 1000 * round)).await;
+                for _ in 0..1000 {
+                    near.write_all(&[1]).await.unwrap();
+                    written += 1;
+                }
+            }
+        };
+        tokio::select! {
+            () = heard.silence(Duration::from_secs(2)) => {}
+            () = writing => {}
+        }
+        assert_eq!(written, 2000);
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
     }
 }
