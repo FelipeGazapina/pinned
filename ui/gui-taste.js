@@ -1,6 +1,6 @@
-/** The Way of working page: how the orchestrator, the Captains and each project's Captain split
- * work, pick models and ask for input. It edits a draft of the account's tastes and saves what
- * changed; the logic lives in taste.js. */
+/** The Way of working page: the one base rule the orchestrator, every Captain and every project
+ * use to split work, pick models and ask for input, and each project's changes over it. It edits
+ * a draft of the account's tastes and saves what changed; the logic lives in taste.js. */
 
 /** `saved` is the backend's last answer and `draft` the page's edits over it. `projects` holds
  * every online machine's project list, each project with its `machine`, null until it arrives.
@@ -119,10 +119,11 @@ function tasteMoveRung(key, step) {
   tasteEditField("ladder", ladder);
 }
 
-/** On a project tab, whether the field is the project's own or the Captains', and the way back. */
+/** On a project tab, whether the field is the project's own or the base rule's, and the way
+ * back. */
 function tasteTagHtml(field) {
   if (tasteUi.scope.kind !== "project" || tasteUi.draft.projects?.[tasteUi.scope.repo]?.[field] == null) return "";
-  const back = `Inherit ${TASTE_FIELD_LABELS[field].toLowerCase()} from Captains (all)`;
+  const back = `Inherit ${TASTE_FIELD_LABELS[field].toLowerCase()} from the base rule`;
   return `<span class="taste-tag changed">changed here</span><button type="button" class="taste-reset" data-act="reset" data-field="${field}" aria-label="${back}" title="${back}">Reset</button>`;
 }
 const tasteLabelHtml = (field) => `<div class="taste-label"><span>${TASTE_FIELD_LABELS[field]}</span>${tasteTagHtml(field)}</div>`;
@@ -227,7 +228,7 @@ function tasteBoxSizeHtml() {
   const sizes = TASTE_BOX_SIZES.map((s) => `<button type="button" data-act="set" data-field="box_size" data-value="${s}" aria-pressed="${s === size}">${tasteBoxSizeName(s)}</button>`).join("");
   const own = scope.kind === "project" ? draft.projects?.[scope.repo]?.box_size != null : draft.captains.box_size != null;
   const tag = scope.kind === "project" ? tasteTagHtml("box_size") : own ? `<button type="button" class="taste-reset" data-act="reset" data-field="box_size" aria-label="Use the built-in size for the account" title="Use the built-in size for the account">Reset</button>` : "";
-  const inherits = scope.kind === "project" && !own ? `Inherits ${tasteBoxSizeName(size)} from ${from === "account" ? "Captains (all)" : "the built-in default"}. ` : "";
+  const inherits = scope.kind === "project" && !own ? `Inherits ${tasteBoxSizeName(size)} from ${from === "account" ? "the base rule" : "the built-in default"}. ` : "";
   return `<div class="taste-field"><div class="taste-label"><span>${TASTE_FIELD_LABELS.box_size}</span>${tag}</div>
     <div class="taste-seg" role="group" aria-label="Default box size">${sizes}</div>
     <span class="taste-quiet"><output aria-live="polite">${tasteBoxSizeText(draft, scope)}</output>. ${inherits}Boxes opened with no size named start at this size. A size named for one box wins.</span></div>`;
@@ -248,7 +249,6 @@ function tasteDefaultModelHtml(t, catalog, names) {
 
 function tasteLimitsHtml(t, catalog, names) {
   const note = (text, rest = "") => `<section class="taste-section"><div class="taste-heading"><h2>Delegation limits</h2><p>${text}</p></div>${rest}</section>`;
-  if (tasteUi.scope.kind === "orchestrator") return note("The orchestrator starts no workers itself. Each Captain follows the limits under Captains (all) or its project.");
   if (t.tier == null) return note("Update pinned on the hub to set the other delegation limits.", tasteParallelHtml(t));
   const tiers = TASTE_TIERS.map((tier) => `<button type="button" data-act="set" data-field="tier" data-value="${tier}" aria-pressed="${tier === t.tier}" title="${TASTE_TIER_ABOUT[tier]}">${tier[0].toUpperCase()}${tier.slice(1)}</button>`).join("");
   const efforts = (selected, none) => `${none ? `<option value=""${selected == null ? " selected" : ""}>${none}</option>` : ""}${TASTE_EFFORTS.map((e) => `<option value="${e}"${e === selected ? " selected" : ""}>${e}</option>`).join("")}`;
@@ -299,7 +299,7 @@ function tastePlacementListHtml(list, label, hint, policy, all) {
  * that predates placement sends no policy, and a project tab points to the account's. */
 function tastePlacementHtml() {
   const section = (body) => `<section class="taste-section taste-placement"><div class="taste-heading"><h2>Placement</h2><p>Where heavy workers run. A task that names a machine always runs there.</p></div>${body}</section>`;
-  if (tasteUi.scope.kind === "project") return section(`<p class="taste-quiet">This is set for the whole account, under <button type="button" class="taste-link" data-act="scope" data-kind="captains">Captains (all)</button>.</p>`);
+  if (tasteUi.scope.kind === "project") return section(`<p class="taste-quiet">This is set for the whole account, in the <button type="button" class="taste-link" data-act="scope" data-kind="captains">base rule</button>.</p>`);
   const policy = tasteUi.draft.placement;
   if (policy == null) return section(`<p class="taste-quiet">Update pinned on the hub to choose where heavy work runs.</p>`);
   const all = tasteMachines();
@@ -313,6 +313,19 @@ function tastePlacementHtml() {
       <p class="taste-quiet">A machine with under 10 GB of disk free takes no heavy worker.</p></div>`);
 }
 
+/** Whether a running Captain takes its Manage only from `scope`: its tools were fixed at its start. */
+function tasteCaptainRuns(scope) {
+  const repoOf = (tab) => tasteUi.projects?.find((p) => p.machine === tab.machine && p.path === tab.view.cwd)?.repo;
+  const follows = (repo) => (scope.kind === "project" ? repo === scope.repo : tasteUi.draft.projects?.[repo]?.manage_only == null);
+  return tabs.some((tab) => tab.view.role === "orchestrator" && tab.view.alive && follows(repoOf(tab)));
+}
+
+/** Whether the draft moves `scope`'s Manage only off the saved one. */
+const tasteManageOnlyMoved = (scope) => tasteUi.saved != null && tasteResolve(tasteUi.draft, scope).manage_only !== tasteResolve(tasteUi.saved, scope).manage_only;
+
+const tasteManageOnlyNoteHtml = () =>
+  tasteManageOnlyMoved(tasteUi.scope) && tasteCaptainRuns(tasteUi.scope) ? `<p class="taste-quiet" role="status">Manage only changed; it applies the next time this Captain starts.</p>` : "";
+
 /** A switch row for a yes-or-no field, with its tag on a project tab. */
 const tasteToggleHtml = (t, field, title, about) => `<div class="taste-switch-row">
     <button type="button" class="taste-switch" role="switch" aria-checked="${t[field]}" aria-label="${title}" data-act="toggle" data-field="${field}"><span></span></button>
@@ -321,13 +334,12 @@ const tasteToggleHtml = (t, field, title, about) => `<div class="taste-switch-ro
 function tastePaceHtml(t) {
   const autonomies = TASTE_AUTONOMIES.map((a) => `<button type="button" data-act="set" data-field="autonomy" data-value="${a.id}" aria-pressed="${a.id === t.autonomy}">${a.label}</button>`).join("");
   return `<section class="taste-section"><h2>Pace</h2>
-    ${tasteUi.scope.kind === "orchestrator" ? tasteParallelHtml(t) : ""}
     <div class="taste-field">${tasteLabelHtml("autonomy")}<div class="taste-seg" role="group" aria-label="Autonomy">${autonomies}</div></div>
     ${tasteToggleHtml(t, "review_diffs", "Review each diff before accepting", "The Captain reads the worker's diff before merging it in.")}
     ${tasteToggleHtml(t, "second_opinion", "Second opinion on risky changes", "Another model reviews the change before it goes ahead.")}
-    ${tasteUi.scope.kind !== "orchestrator" && t.manage_only != null ? tasteToggleHtml(t, "manage_only", "Manage only", "The Captain starts without Claude Code's Edit, Write and NotebookEdit tools and hands every change to a worker. On by default. Applies from its next start. Bash stays, for reading and checking.") : ""}
-    ${t.claude_memory != null ? tasteToggleHtml(t, "claude_memory", TASTE_FIELD_LABELS.claude_memory, tasteUi.scope.kind === "orchestrator" ? "The Orchestrator loads Claude Code's own memory (MEMORY.md) and may write to it. Off saves tokens; pinned's project memory stays. Applies from its next start." : "The Captain loads Claude Code's own memory (MEMORY.md) and may write to it. Off saves tokens; pinned's project memory stays. Applies from its next start.") : ""}
-    ${tasteUi.scope.kind !== "orchestrator" && t.worker_claude_memory != null ? tasteToggleHtml(t, "worker_claude_memory", TASTE_FIELD_LABELS.worker_claude_memory, "Workers load Claude Code's own memory (MEMORY.md). Off saves tokens; pinned's project memory stays. Applies to workers started after the change.") : ""}
+    ${t.manage_only != null ? tasteToggleHtml(t, "manage_only", "Manage only", "The Captain starts without Claude Code's Edit, Write and NotebookEdit tools and hands every change to a worker. On by default. Applies from its next start. Bash stays, for reading and checking.") + tasteManageOnlyNoteHtml() : ""}
+    ${t.claude_memory != null ? tasteToggleHtml(t, "claude_memory", TASTE_FIELD_LABELS.claude_memory, tasteUi.scope.kind === "project" ? "The Captain loads Claude Code's own memory (MEMORY.md) and may write to it. Off saves tokens; pinned's project memory stays. Applies from its next start." : "The Orchestrator and every Captain load Claude Code's own memory (MEMORY.md) and may write to it. Off saves tokens; pinned's project memory stays. Applies from each one's next start.") : ""}
+    ${t.worker_claude_memory != null ? tasteToggleHtml(t, "worker_claude_memory", TASTE_FIELD_LABELS.worker_claude_memory, "Workers load Claude Code's own memory (MEMORY.md). Off saves tokens; pinned's project memory stays. Applies to workers started after the change.") : ""}
   </section>`;
 }
 
@@ -385,7 +397,7 @@ function tastePreviewHtml(t) {
   const lines = tasteBrief(t).split("\n").map((line) => `<div class="taste-line${tasteUi.flash.has(line) ? " flash" : ""}">${esc(line)}</div>`).join("");
   const speed = tasteSpeed(t);
   const dots = [0, 1, 2].map((i) => `<span${i < speed ? ' class="on"' : ""}></span>`).join("");
-  return `<aside class="taste-preview"><h2>${tasteUi.scope.kind === "orchestrator" ? `What the ${esc(globalSettings.name)} receives` : "What the Captain receives"}</h2>
+  return `<aside class="taste-preview"><h2>${tasteUi.scope.kind === "project" ? "What the Captain receives" : `What the ${esc(globalSettings.name)} and every Captain receive`}</h2>
     <div class="taste-box"><div class="taste-lines">${lines}</div>
       <div class="taste-meters"><div><span>Cost per task</span><span title="A rough estimate from each model's cost tier">${tasteCost(t, (id) => tasteModelTier(id, claudeModels()))}</span></div>
       <div><span>Speed</span><span class="taste-speed" role="img" aria-label="Speed ${speed} of 3">${dots}</span></div></div></div>
@@ -408,7 +420,7 @@ function tasteRender() {
   const toast = tasteUi.toast ? `<span class="taste-toast" role="status">${icon("check")}Saved. New sessions start with it.</span>` : "";
   const chat = `<button type="button" class="outline taste-chat" data-act="chat"${tasteUi.chatting ? " disabled" : ""}>${icon("message-square")}${tasteUi.chatting ? "Opening…" : "Chat to adjust"}</button>`;
   const head = headHtml("Way of working", `<span class="spacer"></span>${toast}${tasteUi.draft ? chat : ""}`);
-  const sub = `<p class="taste-sub">How the ${esc(globalSettings.name)} and the Captains split work, pick models and ask for your input.</p>`;
+  const sub = `<p class="taste-sub">One base rule for how the ${esc(globalSettings.name)}, every Captain and every project split work, pick models and ask for your input. A project changes only what it sets.</p>`;
   if (!tasteUi.draft) {
     setPage(`${head}<div class="page-body"><div class="page-wrap taste">${sub}<p class="taste-state${tasteUi.error ? " error" : ""}">${esc(tasteUi.error ?? "Loading…")}</p></div></div>`);
     return;
@@ -419,8 +431,7 @@ function tasteRender() {
   const names = new Map(catalog.flatMap((group) => group.models.map((m) => [m.slug, m.name])));
   const repos = [...Object.keys(tasteUi.draft.projects ?? {}), ...(scope.kind === "project" ? [scope.repo] : [])];
   const tabs = [
-    { kind: "orchestrator", label: "Orchestrator" },
-    { kind: "captains", label: "Captains (all)" },
+    { kind: "captains", label: "Base rule" },
     ...tasteProjectTabs(tasteUi.projects ?? [], repos).map((p) => ({ kind: "project", repo: p.repo, label: `Captain ${p.name}` })),
   ].map((tab) => {
     const on = tab.kind === scope.kind && tab.repo === scope.repo;
@@ -431,7 +442,7 @@ function tasteRender() {
   const custom = `<div class="taste-card custom${profile === "custom" ? " active" : ""}"><b>Custom</b><span>The fields below, your way. Shows when you change something.</span></div>`;
   const focused = tasteFocusKey(document.activeElement);
   setPage(`${head}<div class="page-body"><div class="page-wrap taste">${sub}
-    <div class="taste-scopes"><div class="taste-seg" role="group" aria-label="Whose way of working">${tabs}</div>${scope.kind === "project" ? `<span class="taste-quiet">Inherits from Captains (all).</span>` : ""}</div>
+    <div class="taste-scopes"><div class="taste-seg" role="group" aria-label="Whose way of working">${tabs}</div><span class="taste-quiet">${scope.kind === "project" ? "Inherits from the base rule." : `The ${esc(globalSettings.name)}, every Captain and every project use it.`}</span></div>
     <div class="taste-split"><div class="taste-controls">
       <section class="taste-section"><div class="taste-heading"><h2>Profile</h2><p>Sets every field below. Changing a field makes it Custom.</p></div><div class="taste-cards">${cards}${custom}</div></section>
       ${tasteModelsHtml(t, catalog, names)}${tastePaceHtml(t)}${tasteEscalateHtml(t)}${tasteLimitsHtml(t, catalog, names)}${tastePlacementHtml()}${tasteSkillsHtml(t)}${tasteContextHtml(t)}${tasteReviewerHtml(t)}${tasteProfilesHtml(t)}

@@ -469,6 +469,17 @@ fn run_probe(app: &tauri::App) {
     });
 }
 
+/// The tray menu top to bottom as `(id, label)`; "opacity" is the submenu of levels.
+fn tray_entries() -> Vec<(&'static str, &'static str)> {
+    let mut entries = Vec::new();
+    // Linux tray icons only open their menu and never report a click, so the menu carries what
+    // the click does elsewhere.
+    #[cfg(not(target_os = "macos"))]
+    entries.push(("show", "Show pinned"));
+    entries.extend([("opacity", "Opacity"), ("restart", "Restart pinned"), ("quit", "Quit pinned")]);
+    entries
+}
+
 fn add_tray(app: &tauri::App) -> tauri::Result<()> {
     let current = app.state::<Panel>().opacity.load(Ordering::Relaxed);
     let levels = OPACITIES
@@ -476,16 +487,15 @@ fn add_tray(app: &tauri::App) -> tauri::Result<()> {
         .map(|&p| CheckMenuItem::with_id(app, format!("opacity-{p}"), format!("{p}%"), true, p == current, None::<&str>))
         .collect::<tauri::Result<Vec<_>>>()?;
     let level_refs: Vec<&dyn tauri::menu::IsMenuItem<_>> = levels.iter().map(|i| i as _).collect();
-    let opacity = Submenu::with_items(app, "Opacity", true, &level_refs)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit pinned", true, None::<&str>)?;
-    // Linux tray icons only open their menu and never report a click, so the menu carries what
-    // the click does elsewhere.
-    #[cfg(not(target_os = "macos"))]
-    let show = MenuItem::with_id(app, "show", "Show pinned", true, None::<&str>)?;
-    #[cfg(not(target_os = "macos"))]
-    let items: [&dyn tauri::menu::IsMenuItem<_>; 3] = [&show, &opacity, &quit];
-    #[cfg(target_os = "macos")]
-    let items: [&dyn tauri::menu::IsMenuItem<_>; 2] = [&opacity, &quit];
+    let mut entries: Vec<Box<dyn tauri::menu::IsMenuItem<_>>> = Vec::new();
+    for (id, label) in tray_entries() {
+        entries.push(if id == "opacity" {
+            Box::new(Submenu::with_id_and_items(app, id, label, true, &level_refs)?)
+        } else {
+            Box::new(MenuItem::with_id(app, id, label, true, None::<&str>)?)
+        });
+    }
+    let items: Vec<&dyn tauri::menu::IsMenuItem<_>> = entries.iter().map(|i| i.as_ref()).collect();
     TrayIconBuilder::new()
         .icon(app.default_window_icon().unwrap().clone())
         .menu(&Menu::with_items(app, &items)?)
@@ -497,6 +507,11 @@ fn add_tray(app: &tauri::App) -> tauri::Result<()> {
         .on_menu_event(move |app, e| {
             if e.id() == "show" {
                 settle(app, Moment::Reopen);
+                return;
+            }
+            if e.id() == "restart" {
+                app.state::<Arc<Machine>>().quit();
+                app.request_restart();
                 return;
             }
             if e.id() == "quit" {
@@ -794,4 +809,15 @@ fn pin_above_fullscreen(window: &WebviewWindow) -> tauri::Result<()> {
     panel.set_hides_on_deactivate(false);
     panel.order_front_regardless();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tray_menu_ends_with_restart_then_quit() {
+        let entries = tray_entries();
+        assert_eq!(entries[entries.len() - 3..], [("opacity", "Opacity"), ("restart", "Restart pinned"), ("quit", "Quit pinned")]);
+    }
 }

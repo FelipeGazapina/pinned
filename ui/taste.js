@@ -1,5 +1,5 @@
 // The way of working, as pure logic: the presets, the profile a taste matches, a project's taste
-// over the Captains', the brief a session receives, the draft edits the page makes and the calls a
+// over the base rule, the brief a session receives, the draft edits the page makes and the calls a
 // save sends. It mirrors crates/core/src/taste.rs; ui/taste.fixture.json holds both to the same
 // presets and briefs. gui-taste.js renders and wires it.
 
@@ -13,7 +13,7 @@ const TASTE_ESCALATION = ["escalate_breaking_change", "escalate_process_failure"
  * own memory (MEMORY.md) off for the scope's session and for its workers. Only the user sets these, and no profile does.
  * `default_model` is the model a new session starts on when it names none; no profile sets it. */
 const TASTE_FIELDS = [...TASTE_KNOBS, "skills", "context", ...TASTE_LIMITS, ...TASTE_ESCALATION, "manage_only", "claude_memory", "worker_claude_memory", "default_model"];
-/** The Captains' fields a save clears with a reset, since a null in a patch means "not set". */
+/** The base rule's fields a save clears with a reset, since a null in a patch means "not set". */
 const TASTE_CAPTAINS_CLEARED = ["box_size", "default_model"];
 const TASTE_FIELD_LABELS = {
   strategy: "Strategy",
@@ -170,9 +170,10 @@ function tasteProfile(taste) {
   return TASTE_PROFILES.find(({ id }) => TASTE_KNOBS.every((k) => tasteSame(taste[k], TASTE_PRESETS[id][k])))?.id ?? "custom";
 }
 
+/** The base rule, which the hub stores as `captains` and an older app still names `orchestrator`
+ * too, with a project's patch on top. */
 function tasteResolve(tastes, scope) {
-  if (scope.kind === "orchestrator") return tastes.orchestrator;
-  if (scope.kind === "captains") return tastes.captains;
+  if (scope.kind !== "project") return tastes.captains;
   return { ...tastes.captains, ...tastes.projects?.[scope.repo] };
 }
 
@@ -207,16 +208,17 @@ function tasteWithPatch(tastes, repo, patch) {
 }
 
 /** The tastes with `fields` set on the scope, as Rust's `Tastes::set`: a project keeps only what
- * differs from the Captains, and a change to the Captains leaves every project's own fields alone. */
+ * differs from the base rule, and a change to the base rule leaves every project's own fields
+ * alone. */
 function tasteSetFields(tastes, scope, fields) {
   if (scope.kind === "project") return tasteWithPatch(tastes, scope.repo, tastePrune({ ...tastes.projects?.[scope.repo], ...fields }, tastes.captains));
-  return { ...tastes, [scope.kind]: { ...tastes[scope.kind], ...fields } };
+  return { ...tastes, captains: { ...tastes.captains, ...fields } };
 }
 
 const tasteSetField = (tastes, scope, field, value) => tasteSetFields(tastes, scope, { [field]: value });
 
 /** The size a box opens at for this scope when no call names one, and which setting chose it: the
- * project's own, else the account's (the Captains'), else small. Rust's `Tastes::box_size`. */
+ * project's own, else the account's (the base rule's), else small. Rust's `Tastes::box_size`. */
 function tasteBoxSize(tastes, scope) {
   const own = scope.kind === "project" ? tastes.projects?.[scope.repo]?.box_size : null;
   if (own != null) return { size: own, from: "project" };
@@ -230,12 +232,10 @@ function tasteBoxSizeText(tastes, scope) {
   return `${tasteBoxSizeName(size)} (${TASTE_BOX_FROM[from]})`;
 }
 
-/** A project inherits the field again. The orchestrator has nothing to inherit, and the Captains
- * have only the box size and the default model to clear: the account goes back to the built-in
- * small and to the CLI's own model. */
+/** A project inherits the field again. The base rule has only the box size and the default model
+ * to clear: the account goes back to the built-in small and to the CLI's own model. */
 function tasteResetField(tastes, scope, field) {
-  if (scope.kind === "captains" && TASTE_CAPTAINS_CLEARED.includes(field)) return tasteSetField(tastes, scope, field, null);
-  if (scope.kind !== "project") return tastes;
+  if (scope.kind !== "project") return TASTE_CAPTAINS_CLEARED.includes(field) ? tasteSetField(tastes, scope, field, null) : tastes;
   const { [field]: _, ...patch } = tastes.projects?.[scope.repo] ?? {};
   return tasteWithPatch(tastes, scope.repo, patch);
 }
@@ -261,21 +261,20 @@ function tasteSetProfiles(tastes, repo, profiles) {
   return { ...tastes, worker_profiles: { ...lists, projects } };
 }
 
-/** The calls that turn `saved` into `draft`, in order: the orchestrator, the Captains, then each
- * project, whose dropped fields reset before its changed ones are set, then the worker profiles
- * that changed, the account's before each project's. Each sends only the fields the draft
- * changed, so a change made elsewhere to another field stands. A hub that predates worker
- * profiles sends none, so none are saved. */
+/** The calls that turn `saved` into `draft`, in order: the base rule, then each project, whose
+ * dropped fields reset before its changed ones are set, then the worker profiles that changed,
+ * the account's before each project's. Each sends only the fields the draft changed, so a change
+ * made elsewhere to another field stands. A hub that predates worker profiles sends none, so none
+ * are saved. */
 function tasteSaveCalls(saved, draft) {
   const calls = [];
-  for (const kind of ["orchestrator", "captains"]) {
-    const patch = tasteChanged(saved[kind], draft[kind]);
-    if (kind === "captains" && draft.placement != null && !tasteSame(saved.placement, draft.placement)) patch.placement = draft.placement;
-    if (kind === "captains" && draft.boxes_at_once != null && draft.boxes_at_once !== saved.boxes_at_once) patch.boxes_at_once = draft.boxes_at_once;
-    if (kind === "captains" && draft.keep_free_memory != null && draft.keep_free_memory !== saved.keep_free_memory) patch.keep_free_memory = draft.keep_free_memory;
-    if (kind === "captains") for (const field of TASTE_CAPTAINS_CLEARED) if (saved.captains[field] != null && draft.captains[field] == null) calls.push({ cmd: "reset_taste_field", scope: { kind }, field });
-    if (Object.keys(patch).length) calls.push({ cmd: "set_taste", scope: { kind }, patch });
-  }
+  const base = { kind: "captains" };
+  const patch = tasteChanged(saved.captains, draft.captains);
+  if (draft.placement != null && !tasteSame(saved.placement, draft.placement)) patch.placement = draft.placement;
+  if (draft.boxes_at_once != null && draft.boxes_at_once !== saved.boxes_at_once) patch.boxes_at_once = draft.boxes_at_once;
+  if (draft.keep_free_memory != null && draft.keep_free_memory !== saved.keep_free_memory) patch.keep_free_memory = draft.keep_free_memory;
+  for (const field of TASTE_CAPTAINS_CLEARED) if (saved.captains[field] != null && draft.captains[field] == null) calls.push({ cmd: "reset_taste_field", scope: base, field });
+  if (Object.keys(patch).length) calls.push({ cmd: "set_taste", scope: base, patch });
   const repos = [...new Set([...Object.keys(saved.projects ?? {}), ...Object.keys(draft.projects ?? {})])].sort();
   for (const repo of repos) {
     const scope = { kind: "project", repo };
@@ -444,14 +443,15 @@ function tasteValueText(field, value) {
 }
 
 /** An agent's `set_taste` or `reset_taste_field` as its card shows it: the scope in words ("the
- * Orchestrator", "Captains (all)" or "Captain <the repo's last segment>"), null when `args.scope`
- * is missing or unknown, and one row per field, `{ field, label, now, next }`, with the scope's
- * current value and the proposed one in the page's words. `tastes` is get_tastes' answer, or null
- * before it arrives. Args it can't read give no rows. */
+ * base rule", which an older app's orchestrator scope is too, or "Captain <the repo's last
+ * segment>"), null when `args.scope` is missing or unknown, and one row per field,
+ * `{ field, label, now, next }`, with the scope's current value and the proposed one in the page's
+ * words. `tastes` is get_tastes' answer, or null before it arrives. Args it can't read give no
+ * rows. */
 function tasteProposal(tastes, action, args) {
   const at = args?.scope;
   const name = at?.kind === "project" && typeof at.repo === "string" ? at.repo.split("/").pop() : "";
-  const scope = at?.kind === "orchestrator" ? "the Orchestrator" : at?.kind === "captains" ? "Captains (all)" : name ? `Captain ${name}` : null;
+  const scope = at?.kind === "orchestrator" || at?.kind === "captains" ? "the base rule" : name ? `Captain ${name}` : null;
   if (!scope) return { scope, rows: [] };
   const patch = action === "set_taste" ? args.patch : action === "reset_taste_field" && typeof args.field === "string" ? { [args.field]: null } : null;
   if (!patch || typeof patch !== "object" || Array.isArray(patch)) return { scope, rows: [] };
@@ -460,8 +460,8 @@ function tasteProposal(tastes, action, args) {
   const next = (field) =>
     action === "set_taste" ? tasteValueText(field, patch[field])
       : at.kind !== "project" ? "Built-in default"
-      : tastes ? `Inherits ${tasteValueText(field, tastes.captains?.[field])} from Captains (all)`
-      : "Inherits from Captains (all)";
+      : tastes ? `Inherits ${tasteValueText(field, tastes.captains?.[field])} from the base rule`
+      : "Inherits from the base rule";
   const label = (field) => (Object.hasOwn(TASTE_FIELD_LABELS, field) ? TASTE_FIELD_LABELS[field] : field);
   return { scope, rows: Object.keys(patch).map((field) => ({ field, label: label(field), now: now(field), next: next(field) })) };
 }
