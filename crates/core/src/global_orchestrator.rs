@@ -244,7 +244,7 @@ impl Sent {
     /// memory, `waiting_for_memory` beside it.
     pub fn answer(&self) -> serde_json::Value {
         let mut answer = serde_json::to_value(&self.handoff).unwrap_or_default();
-        if let (Progress::Queued, Some(why)) = (self.progress, &self.waiting_for_memory) {
+        if let (Handoff::Queued { .. }, Progress::Queued, Some(why)) = (&self.handoff, self.progress, &self.waiting_for_memory) {
             answer["waiting_for_memory"] = serde_json::Value::String(why.clone());
         }
         answer
@@ -1863,6 +1863,10 @@ mod tests {
         let mut ledger = Ledger::load(Some(dir.path()));
         assert_eq!(ledger.held_for_memory(), BTreeSet::from([PathBuf::from("/p")]));
         assert_eq!(ledger.find("r1").map(Sent::answer), Some(serde_json::json!({ "outcome": "na_fila", "tab": "t", "position": 1, "waiting_for_memory": why })));
+        ledger.record(Sent { request_id: "r2".into(), sender: "Orquestrador".into(), project: "/p".into(), handoff: Handoff::Queued { tab: "t".into(), position: 2 }, progress: Progress::Queued, at: 7, waiting_for_memory: Some(why.into()) });
+        ledger.cancel("r2");
+        assert_eq!(ledger.find("r2").map(Sent::answer), Some(serde_json::json!({ "outcome": "cancelado", "tab": "t" })), "one taken back waits for nothing");
+        ledger.forget_cancelled("r2");
         ledger.started_on(&["r1".to_owned()], "t2");
         let ledger = Ledger::load(Some(dir.path()));
         assert_eq!(ledger.held_for_memory(), BTreeSet::new());
