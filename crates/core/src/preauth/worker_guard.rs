@@ -828,6 +828,25 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn a_glob_in_a_folder_a_clear_cd_leaves_the_worktree_for_keeps_the_line_with_the_owner() {
+        let f = fx(false);
+        let env = GuardEnv { home: PathBuf::from("/home/owner"), ..real_tmp(&f) };
+        for (command, want) in [
+            // Without -r or -f the never list holds no glob in the folder a cd went to.
+            ("cd /home/owner/.claude || exit 1; rm .cred*; rm -f /tmp/x", Route::Owner),
+            ("cd /home/owner/Documents || exit 1; rm *; rm -f /tmp/x", Route::Owner),
+            ("cd /tmp/y || exit 1; rm *.log; rm -f /tmp/x", Route::Owner),
+            ("cd /tmp/y || exit 1; rmdir old*; rm -f /tmp/x", Route::Owner),
+            ("cd /tmp/y || exit 1; rm -f build-*.log; rm -f /tmp/x", Route::Up(Decider::Orchestrator)),
+            ("rm *.log; rm -f /tmp/x", Route::Up(Decider::Captain)),
+            ("cd {work} || exit 1; rm *.log; rm -f /tmp/x", Route::Up(Decider::Captain)),
+        ] {
+            assert_eq!(route(&f, &env, &sub(&f, command)), want, "{command}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn a_delete_of_keys_colima_memories_or_personal_files_stays_with_the_owner() {
         let f = fx(false);
         for (command, label) in [
