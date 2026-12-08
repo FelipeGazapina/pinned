@@ -786,6 +786,8 @@ mod tests {
             // A `'` in a comment opens no quote, and `\'` in `$'...'` ends none.
             "cd ~/Documents || exit 1 # it's\ncd {work} || exit 1 & rm -rf old\n# '",
             "$'\\''; cd ~/Documents || exit 1; cd {work} || exit 1 & rm -rf old",
+            // Bash finds the end of `$'\c\'` before it reads `\c`, so `\'` ends no string.
+            "echo $'\\c\\' ; ' ; rm -rf ~/Documents",
             // A `\ ` before a `#` makes it no comment, so the `'` opens a quote, as the lexer reads it.
             "cd ~/Documents || exit 1; echo \\ #'\n' && (cd {work} || exit 1) && rm -rf old",
             "cd ~/Documents || exit 1; echo \\\u{00a0}#'\n' && (cd {work} || exit 1) && rm -rf old",
