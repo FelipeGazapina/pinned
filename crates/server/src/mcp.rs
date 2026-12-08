@@ -34,6 +34,8 @@ const CALL_WAIT: Duration = Duration::from_secs(30);
 const STARTS_PER_HOUR: i64 = 10;
 const MAX_TEXT: usize = 20_000;
 const MAX_ITEMS: usize = 100;
+const OLD_MACHINE_FULL_CAPTAIN: &str =
+    "the orchestrator runs in Full access on a machine with pinned before 0.18.2, which does not say whether it sleeps: update pinned on that machine, then send this message again with the same request_id";
 
 pub async fn not_offered() -> Response {
     (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response()
@@ -684,6 +686,12 @@ async fn message_orchestrator(ctx: &Ctx<'_>, args: &Value) -> Result<Value, Stri
         forget(ctx, key).await;
         return Err("the orchestrator's tab closed before the message reached it; try again".into());
     };
+    // A machine before 0.18.2 sends no `asleep` and reports a Captain that sleeps as running, so one
+    // there in Full access may be asleep, and typing into it would wake it in Full access.
+    if view.bypass && view.running && !view.asleep && ctx.account.runs_before(machine, &semver::Version::new(0, 18, 2)) {
+        forget(ctx, key).await;
+        return Err(OLD_MACHINE_FULL_CAPTAIN.into());
+    }
     // A Captain that runs no session, stopped or asleep, starts for an outside agent asking for
     // permissions: only the user's own global orchestrator starts one in Full access.
     let wakes_full = view.bypass && (!view.running || view.asleep);

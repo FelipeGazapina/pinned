@@ -4751,11 +4751,11 @@ fn tabs_with(machine: &Machine, connector: &str) -> Vec<pinned_core::wire::TabVi
 
 use std::collections::HashMap;
 
-/// An outside agent let into the project `/w/app` of a raw machine whose Captain there, `tab-cap`,
-/// is not running and skips its permission prompts when `bypass`, and which answers `act_for` with
-/// `act_for`. Answers its message_orchestrator for `request_id`, and the calls the machine heard
-/// about its Captain.
-fn outside_agent_messages_a_stopped_captain(name: &str, act_for: RawReply, bypass: bool, request_id: &str) -> (Result<Value, String>, Vec<String>) {
+/// An outside agent let into the project `/w/app` of a raw machine, which reports no version the
+/// hub reads, whose Captain there, `tab-cap`, runs when `running` and skips its permission prompts
+/// when `bypass`, and which answers `act_for` with `act_for`. Answers its message_orchestrator for
+/// `request_id`, and the calls the machine heard about its Captain.
+fn outside_agent_messages_a_captain(name: &str, act_for: RawReply, bypass: bool, running: bool, request_id: &str) -> (Result<Value, String>, Vec<String>) {
     let hub = TestHub::start(name);
     let url = hub.url.clone();
     let http = agent_http();
@@ -4764,7 +4764,7 @@ fn outside_agent_messages_a_stopped_captain(name: &str, act_for: RawReply, bypas
     let mut client = Client::connect(&url, &token);
     client.wait("hello", |f| f["type"] == "hello");
     let (machine, machine_token) = account::register_machine(&url, &token, "mac", "linux").unwrap();
-    let captain = json!([{ "id": "tab-cap", "cwd": "/w/app", "role": "orchestrator", "bypass": bypass, "running": false, "status": null, "title": null, "message": null, "resume_at": null, "opened": 1 }]);
+    let captain = json!([{ "id": "tab-cap", "cwd": "/w/app", "role": "orchestrator", "bypass": bypass, "running": running, "status": null, "title": null, "message": null, "resume_at": null, "opened": 1 }]);
     let act_for = Mutex::new(Some(act_for));
     let raw = RawMachine::start(&url, &machine_token, move |call| match call["cmd"].as_str() {
         Some("list_projects") => RawReply::Ok(json!([{ "path": "/w/app", "name": "app", "account": "claude" }])),
@@ -4786,7 +4786,7 @@ fn outside_agent_messages_a_stopped_captain(name: &str, act_for: RawReply, bypas
 /// with its permission prompts back on, on a machine of any version.
 #[test]
 fn an_outside_agents_message_starts_a_captain_left_in_full_access_without_it() {
-    let (told, heard) = outside_agent_messages_a_stopped_captain("agent_captain_full", RawReply::Ok(json!("tab-cap")), true, "o-1");
+    let (told, heard) = outside_agent_messages_a_captain("agent_captain_full", RawReply::Ok(json!("tab-cap")), true, false, "o-1");
     let told = told.unwrap();
     assert_eq!((told["started"].as_bool(), told["state"].as_str()), (Some(true), Some("starting")), "{told}");
     assert_eq!(heard, ["act_for", "tabs", "set_bypass"], "it started the Captain in Full access");
@@ -4797,10 +4797,23 @@ fn an_outside_agents_message_starts_a_captain_left_in_full_access_without_it() {
 #[test]
 fn an_outside_agent_opens_a_captain_on_a_machine_without_act_for() {
     let older = RawReply::Err("this machine runs pinned 0.17.21, which can't answer that: unknown variant `act_for`".into());
-    let (told, heard) = outside_agent_messages_a_stopped_captain("agent_captain_older", older, false, "o-2");
+    let (told, heard) = outside_agent_messages_a_captain("agent_captain_older", older, false, false, "o-2");
     let told = told.unwrap();
     assert_eq!((told["started"].as_bool(), told["state"].as_str()), (Some(true), Some("starting")), "{told}");
     assert_eq!(heard, ["act_for", "open_orchestrator", "tabs", "start_claude"]);
+}
+
+/// A machine before 0.18.2 sends no `asleep` and reports a Captain that sleeps as running: an
+/// outside agent's message to one there in Full access is refused, as it could wake it in Full
+/// access, and nothing is typed into it or started.
+#[test]
+fn an_outside_agents_message_to_a_captain_in_full_access_on_a_machine_before_0_18_2_is_refused() {
+    let (told, heard) = outside_agent_messages_a_captain("agent_captain_old_full", RawReply::Ok(json!("tab-cap")), true, true, "o-3");
+    assert_eq!(
+        told,
+        Err("the orchestrator runs in Full access on a machine with pinned before 0.18.2, which does not say whether it sleeps: update pinned on that machine, then send this message again with the same request_id".into())
+    );
+    assert_eq!(heard, ["act_for", "tabs"], "it typed into or started the Captain");
 }
 
 #[test]
