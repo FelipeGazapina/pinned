@@ -469,31 +469,36 @@ fn run_probe(app: &tauri::App) {
     });
 }
 
-fn tray_menu<R: tauri::Runtime>(app: &impl Manager<R>, current: u8) -> tauri::Result<(Menu<R>, Vec<CheckMenuItem<R>>)> {
+/// The tray menu top to bottom as `(id, label)`; "opacity" is the submenu of levels.
+fn tray_entries() -> Vec<(&'static str, &'static str)> {
+    let mut entries = Vec::new();
+    // Linux tray icons only open their menu and never report a click, so the menu carries what
+    // the click does elsewhere.
+    #[cfg(not(target_os = "macos"))]
+    entries.push(("show", "Show pinned"));
+    entries.extend([("opacity", "Opacity"), ("restart", "Restart pinned"), ("quit", "Quit pinned")]);
+    entries
+}
+
+fn add_tray(app: &tauri::App) -> tauri::Result<()> {
+    let current = app.state::<Panel>().opacity.load(Ordering::Relaxed);
     let levels = OPACITIES
         .iter()
         .map(|&p| CheckMenuItem::with_id(app, format!("opacity-{p}"), format!("{p}%"), true, p == current, None::<&str>))
         .collect::<tauri::Result<Vec<_>>>()?;
     let level_refs: Vec<&dyn tauri::menu::IsMenuItem<_>> = levels.iter().map(|i| i as _).collect();
-    let opacity = Submenu::with_items(app, "Opacity", true, &level_refs)?;
-    let restart = MenuItem::with_id(app, "restart", "Restart pinned", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit pinned", true, None::<&str>)?;
-    // Linux tray icons only open their menu and never report a click, so the menu carries what
-    // the click does elsewhere.
-    #[cfg(not(target_os = "macos"))]
-    let show = MenuItem::with_id(app, "show", "Show pinned", true, None::<&str>)?;
-    #[cfg(not(target_os = "macos"))]
-    let items: [&dyn tauri::menu::IsMenuItem<_>; 4] = [&show, &opacity, &restart, &quit];
-    #[cfg(target_os = "macos")]
-    let items: [&dyn tauri::menu::IsMenuItem<_>; 3] = [&opacity, &restart, &quit];
-    Ok((Menu::with_items(app, &items)?, levels))
-}
-
-fn add_tray(app: &tauri::App) -> tauri::Result<()> {
-    let (menu, levels) = tray_menu(app, app.state::<Panel>().opacity.load(Ordering::Relaxed))?;
+    let mut entries: Vec<Box<dyn tauri::menu::IsMenuItem<_>>> = Vec::new();
+    for (id, label) in tray_entries() {
+        entries.push(if id == "opacity" {
+            Box::new(Submenu::with_id_and_items(app, id, label, true, &level_refs)?)
+        } else {
+            Box::new(MenuItem::with_id(app, id, label, true, None::<&str>)?)
+        });
+    }
+    let items: Vec<&dyn tauri::menu::IsMenuItem<_>> = entries.iter().map(|i| i.as_ref()).collect();
     TrayIconBuilder::new()
         .icon(app.default_window_icon().unwrap().clone())
-        .menu(&menu)
+        .menu(&Menu::with_items(app, &items)?)
         .on_tray_icon_event(|tray, event| {
             if matches!(event, tauri::tray::TrayIconEvent::Click { button: tauri::tray::MouseButton::Left, .. }) {
                 settle(tray.app_handle(), Moment::Reopen);
@@ -506,7 +511,8 @@ fn add_tray(app: &tauri::App) -> tauri::Result<()> {
             }
             if e.id() == "restart" {
                 app.state::<Arc<Machine>>().quit();
-                app.restart();
+                app.request_restart();
+                return;
             }
             if e.id() == "quit" {
                 app.state::<Arc<Machine>>().quit();
@@ -811,10 +817,7 @@ mod tests {
 
     #[test]
     fn the_tray_menu_ends_with_restart_then_quit() {
-        let app = tauri::test::mock_app();
-        let (menu, _) = tray_menu(&app, 100).unwrap();
-        let items = menu.items().unwrap();
-        let last: Vec<String> = items[items.len() - 2..].iter().map(|item| item.as_menuitem().unwrap().text().unwrap()).collect();
-        assert_eq!(last, ["Restart pinned", "Quit pinned"]);
+        let entries = tray_entries();
+        assert_eq!(entries[entries.len() - 3..], [("opacity", "Opacity"), ("restart", "Restart pinned"), ("quit", "Quit pinned")]);
     }
 }
