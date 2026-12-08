@@ -400,13 +400,15 @@ impl WordBuilder {
     }
 }
 
-/// Those that disagree on what is quoted in arithmetic and in a `"${...}"`.
+/// Those that disagree on what is quoted in arithmetic, in a `"${...}"` and after a `$`.
 #[derive(Clone, Copy, PartialEq)]
 enum Shell {
     /// As a Mac has it.
     Bash3,
     Bash,
     Zsh,
+    /// A POSIX sh with no `$'...'`, as Debian's `/bin/sh` has it: `$` stays, and `'` opens a quote.
+    Dash,
 }
 
 /// How many expansions and commands may be open in one another. No line anyone writes comes near it,
@@ -495,7 +497,7 @@ fn blank(c: char) -> bool {
 /// deep to read.
 fn readings(src: &str, home: &str, claude_home: Option<&str>) -> Option<Vec<Vec<Segment>>> {
     let mut readings = vec![];
-    for shell in [Shell::Bash3, Shell::Bash, Shell::Zsh] {
+    for shell in [Shell::Bash3, Shell::Bash, Shell::Zsh, Shell::Dash] {
         let mut lx = Lexer::new(src, home, claude_home, 0, shell);
         lx.list(0, false);
         if lx.too_deep {
@@ -1063,7 +1065,7 @@ impl<'h> Lexer<'h> {
                     w.push_str(&format!("${name}"));
                 }
             }
-            Some('\'') if !in_dq => {
+            Some('\'') if !in_dq && self.shell != Shell::Dash => {
                 self.i += 2;
                 self.ansi(w);
             }
