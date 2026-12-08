@@ -57,7 +57,7 @@ const TASTE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 /** The values a stepper moves through; a value set elsewhere steps to its neighbours here. */
 const TASTE_STEPS = {
   budget_cents: [0, 50, 100, 150, 200, 300, 500, 1000, 2000, 5000, 10000],
-  box_budget_cents: [0, 50, 100, 200, 300, 500, 1000, 2000, 5000],
+  box_budget_cents: [0, 20, 50, 100, 200, 300, 500, 1000, 2000, 5000],
   time_limit_min: [15, 30, 45, 60, 90, 120, 180, 240, 360, 480, 720, 1440, 2880, 10080],
 };
 
