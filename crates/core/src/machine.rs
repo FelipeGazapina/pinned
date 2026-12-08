@@ -1864,6 +1864,7 @@ impl Machine {
             }
             Call::ReadImage { path } => json(uploads::named(&path, &home())?),
             Call::ListAccounts => json(self.list_accounts()),
+            Call::AccountIds => json(self.accounts.list().into_iter().map(|a| a.id).collect::<Vec<_>>()),
             Call::LearnModelMenu { lines } => json(self.learn_model_menu(&lines)?),
             Call::AddAccount { provider, name, auth, key } => {
                 let auth = auth.unwrap_or(Auth::Login);
@@ -14364,6 +14365,7 @@ pub(crate) mod tests {
         let m = accounts_machine(&root);
         assert!(m.launch.bin(Provider::Cursor).is_file(), "the Cursor CLI is still installed");
         assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "antigravity"]);
+        assert_eq!(m.call(Call::AccountIds), Ok(serde_json::json!(["claude", "codex", "antigravity"])));
         let capabilities: Value = serde_json::from_str(&m.capabilities(None, None, "").unwrap()).unwrap();
         assert_eq!(account_ids(&capabilities["providers"], "providerInstanceId"), ["claude", "codex", "antigravity"]);
         assert!(!capabilities.to_string().contains("\"cursor\""), "{capabilities}");

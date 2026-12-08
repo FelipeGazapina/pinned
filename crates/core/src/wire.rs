@@ -362,6 +362,8 @@ pub enum Call {
     /// `Vec<accounts::View>`: the built-in accounts the user did not remove, then the added ones,
     /// each as its CLI reports it.
     ListAccounts,
+    /// `Vec<AccountId>`: the ids of the accounts `ListAccounts` lists, at once, since no CLI is asked.
+    AccountIds,
     /// `Vec<claude_models::ClaudeModel>`: Claude's models after keeping the rows of claude's
     /// /model menu that `lines`, a tab's screen, shows. Refused when the menu isn't on it.
     LearnModelMenu { lines: Vec<String> },
@@ -2489,6 +2491,7 @@ mod tests {
             }),
         );
         round_trip(Call::ListAccounts, json!({ "cmd": "list_accounts" }));
+        round_trip(Call::AccountIds, json!({ "cmd": "account_ids" }));
         round_trip(Call::AddAccount { provider: Provider::Codex, name: "Side".into(), auth: None, key: None }, json!({ "cmd": "add_account", "provider": "codex", "name": "Side" }));
         round_trip(
             Call::AddAccount { provider: Provider::Claude, name: "Go".into(), auth: Some(Auth::OpenCodeGo), key: Some("oc_sk_test".into()) },

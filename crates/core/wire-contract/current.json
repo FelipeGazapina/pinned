@@ -846,6 +846,19 @@
                 ]
               },
               {
+                "description": "`Vec<AccountId>`: the ids of the accounts `ListAccounts` lists, at once, since no CLI is asked.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "account_ids"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
                 "description": "`Vec<claude_models::ClaudeModel>`: Claude's models after keeping the rows of claude's\n/model menu that `lines`, a tab's screen, shows. Refused when the menu isn't on it.",
                 "type": "object",
                 "properties": {
@@ -16980,6 +16993,19 @@
                   "cmd": {
                     "type": "string",
                     "const": "list_accounts"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`Vec<AccountId>`: the ids of the accounts `ListAccounts` lists, at once, since no CLI is asked.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "account_ids"
                   }
                 },
                 "required": [
@@ -94921,6 +94947,19 @@
                 ]
               },
               {
+                "description": "`Vec<AccountId>`: the ids of the accounts `ListAccounts` lists, at once, since no CLI is asked.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "account_ids"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
                 "description": "`Vec<claude_models::ClaudeModel>`: Claude's models after keeping the rows of claude's\n/model menu that `lines`, a tab's screen, shows. Refused when the menu isn't on it.",
                 "type": "object",
                 "properties": {
@@ -101023,6 +101062,19 @@
                   "cmd": {
                     "type": "string",
                     "const": "list_accounts"
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "`Vec<AccountId>`: the ids of the accounts `ListAccounts` lists, at once, since no CLI is asked.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "account_ids"
                   }
                 },
                 "required": [
