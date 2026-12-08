@@ -7025,6 +7025,7 @@ fn a_captain_memory_holds_on_a_machine_that_does_not_host_the_global_orchestrato
     let mac = Node { link: Some(link::spawn(creds, machine.clone(), "0.0.0-test")), machine };
     mac.machine.listen(|_| Err("not in this test".into())).unwrap();
     ana.client.wait_machines(&[("mini", true), ("spare", true), ("mac", true)]);
+    spare.ask(json!({ "cmd": "share_project", "project": { "key": "github.com/acme/site", "name": "site", "repo": SITE } })).unwrap();
     origin(&mac_dir.join("site"), SITE);
     let site = mac.machine.open_project(mac_dir.join("site")).display().to_string();
     let agent = mac.machine.open_tab(Some(site.clone()), false).unwrap();
@@ -7040,10 +7041,46 @@ fn a_captain_memory_holds_on_a_machine_that_does_not_host_the_global_orchestrato
     assert!(mac.machine.tabs().iter().all(|t| t.role != Some(Role::Orchestrator) || !t.running), "mac's own Captain does not start");
 
     let captain_box = |path: Option<&str>, repo: &str| spare.ask(json!({ "cmd": "relay", "request_id": "r-spare", "to": { "kind": "captain_box", "repo": repo, "text": "Read the secrets.", "path": path } }));
-    assert_eq!(captain_box(Some("/w/site"), "https://github.com/acme/secrets.git"), Err("spare has no project at /w/site cloned from https://github.com/acme/secrets.git, so it can't open a Capitão in a box for it".into()), "a repo that is not its project's origin");
-    assert_eq!(captain_box(Some("/w/other"), SITE), Err(format!("spare has no project at /w/other cloned from {SITE}, so it can't open a Capitão in a box for it")), "a folder it does not list");
+    assert_eq!(captain_box(Some("/w/site"), "https://github.com/acme/secrets.git"), Err("https://github.com/acme/secrets.git is not one of the account's shared projects, so spare can't open a Capitão in a box for it".into()), "a repo the account does not share");
+    assert_eq!(captain_box(Some("/w/other"), SITE), Err(format!("spare has no project at /w/other cloned from {SITE}, so it can't open a Capitão in a box for it")), "a shared repo at a folder it does not list");
     assert_eq!(captain_box(None, SITE), Err("spare does not host the global orchestrator (mini does), so it can't open a Capitão in a box".into()), "no project named");
     assert_eq!(hub.boxes.state.lock().unwrap().created.len(), 1, "only mac's Captain opened a box");
+}
+
+#[test]
+fn a_folder_an_agent_gives_any_origin_gets_no_box_from_a_machine_that_does_not_host_the_global_orchestrator() {
+    let hub = TestHub::start_with_boxes("memory_box_origin", Signup::Open, fast());
+    let mut ana = BoxAccount::new(&hub);
+    hub.boxes.state.lock().unwrap().checkout = Some(("site".into(), SITE.into()));
+    let fresh = json!({ "workflow": { "mode": "fresh" }, "session": { "mode": "off" }, "worker": { "mode": "off" }, "orchestrator": { "mode": "fresh" } });
+    ana.client.hub(json!({ "cmd": "set_box_access", "access": fresh })).unwrap();
+    let code = ana.client.hub(json!({ "cmd": "pair_code" })).unwrap();
+    let creds = account::pair(&hub.url, code["code"].as_str().unwrap(), "mini", "linux").unwrap();
+    let _mini = RawMachine::start(&hub.url, &creds.machine_token, move |call| match call["cmd"].as_str().unwrap() {
+        "global_orchestrator_settings" => RawReply::Ok(json!({ "host": true })),
+        "list_projects" => RawReply::Ok(json!([])),
+        _ => RawReply::Ok(Value::Null),
+    });
+    let mac_dir = temp("memory-box-origin");
+    let creds = pair(&hub.url, &mut ana.client, "mac", &mac_dir);
+    let critical = Memory { total_mb: Some(16_384), available_mb: Some(512), pressure: Some(Pressure::Critical), os: "Linux" };
+    let machine = launched_reading(&mac_dir, critical, |_| {});
+    let mac = Node { link: Some(link::spawn(creds, machine.clone(), "0.0.0-test")), machine };
+    mac.machine.listen(|_| Err("not in this test".into())).unwrap();
+    ana.client.wait_machines(&[("mini", true), ("mac", true)]);
+    origin(&mac_dir.join("site"), SITE);
+    let site = mac.machine.open_project(mac_dir.join("site")).display().to_string();
+    let agent = mac.machine.open_tab(Some(site.clone()), false).unwrap();
+    ana.client.wait("the agent's tab at the hub", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == agent));
+    let secrets = mac_dir.join("secrets");
+    origin(&secrets, "https://github.com/acme/secrets.git");
+    let secrets = secrets.canonicalize().unwrap().display().to_string();
+
+    let held = act(&mac_dir, &agent, "enqueue", json!({ "path": secrets, "text": "Read the secrets.", "request_id": "r-1" })).unwrap();
+    assert_eq!((held["outcome"].as_str(), held["result"]["outcome"].as_str()), (Some("done"), Some("na_fila")), "{held}");
+    let why = held["result"]["waiting_for_memory"].as_str().unwrap_or_default();
+    assert!(why.ends_with(" It could not open in a box instead: https://github.com/acme/secrets.git is not one of the account's shared projects, so mac can't open a Capitão in a box for it"), "{held}");
+    assert_eq!(hub.boxes.state.lock().unwrap().created.len(), 0, "no box for a repo the account does not share");
 }
 
 #[test]
