@@ -162,6 +162,7 @@ pub const ACTIONS: &[Action] = &[
     n("read_image", Excluded, "the app's picture previews").quiet(),
     n("learn_model_menu", Excluded, "the app's reading of claude's /model menu off a tab's screen").quiet(),
     n("list_accounts", Read, "The agent accounts on the machine (Claude Code, Codex, Cursor, OpenCode Go), each with whether it is signed in.").wired(),
+    n("account_ids", Read, "The ids of the agent accounts on the machine, at once, without asking any CLI whether it is signed in.").wired(),
     n("add_account", Confirm, "Adds an agent account on the machine. The user enters any API key in the app.").wired().asks(&["key"]),
     n("set_account_key", Confirm, "Replaces an agent account's API key. The user enters it in the app.").wired().asks(&["key"]),
     n("remove_account", Confirm, "Removes an agent account from the machine, built-in ones too, and the box Claude token kept for it. Refused while a tab, task, project, workflow or worker profile uses it.").wired(),
@@ -1338,6 +1339,7 @@ mod tests {
             add_account: Confirm on "machine" => { "provider": "claude", "name": "Side" };
             set_account_key: Confirm on "machine" => { "account": "go" };
             remove_account: Confirm on "machine" => { "account": "side" };
+            account_ids: Read on "machine" => {};
             sign_in: Confirm on "machine" => { "account": "work" };
             device_hub: Write on "machine" => {};
             device_agents: Write on "machine" => { "allow": true };
