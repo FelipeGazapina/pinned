@@ -4071,13 +4071,9 @@ impl Machine {
             t.spawned_by = Some(live.author.clone()).filter(|author| !author.is_empty());
             t.made = Some(tree);
         });
-        let url = live.pr.url.clone();
-        self.approvals.lock().unwrap().insert(url.clone(), Judging::Running(LiveApproval { tab: id.clone(), ..live }));
+        self.approvals.lock().unwrap().insert(live.pr.url.clone(), Judging::Running(LiveApproval { tab: id.clone(), ..live }));
         if let Err(error) = self.start_claude(&id, UNWATCHED.0, UNWATCHED.1) {
-            let live = match self.approvals.lock().unwrap().remove(&url) {
-                Some(Judging::Running(live)) => Some(live),
-                _ => None,
-            };
+            let live = self.take_approval_of(&id);
             self.close_tab(&id);
             if let Some(live) = live {
                 self.settle_approval(LiveApproval { tab: String::new(), ..live }, Err(approver::Hold::NoVerdict(format!("the Approver did not start: {}", pinned_lines::field(&error)))));
