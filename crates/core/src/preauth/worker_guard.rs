@@ -781,10 +781,11 @@ mod tests {
             "echo cd; $_ ~/Documents && rm -rf old",
             "trap 'cd ~/Documents' DEBUG; rm -rf old",
             "builtin trap 'cd ~/Documents' DEBUG; rm -rf old",
-            "cd ~/Documents || exit 1; =cd {work} && rm -rf old",
-            // The shell reads the `'` in a comment as no quote.
-            "# it's\n{ cd ~/Documents; }\n# '\nrm -rf old",
-            "$'\\''; cd ~/Documents; { cd {work}; }; rm -rf old",
+            // zsh reads `=w` as the path the command hash table holds for `w`.
+            "hash w=~/Documents; cd =w || exit 1; rm -rf old",
+            // A `'` in a comment opens no quote, and `\'` in `$'...'` ends none.
+            "cd ~/Documents || exit 1 # it's\ncd {work} || exit 1 & rm -rf old\n# '",
+            "$'\\''; cd ~/Documents || exit 1; cd {work} || exit 1 & rm -rf old",
         ] {
             assert_eq!(route(&f, &real_tmp, &sub(&f, command)), Route::Owner, "{command}");
         }
