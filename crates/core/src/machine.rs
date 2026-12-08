@@ -3956,6 +3956,15 @@ impl Machine {
     /// Approver ends on the head it read. The head must not have the Approver's last word yet. Its
     /// verdict goes through `settle_approval`. Nothing starts with auto-merge off.
     fn approve_finished_pr(&self, author: &str) {
+        if let Some(live) = self.take_push(author) {
+            self.start_approval(live);
+        }
+    }
+
+    /// The Approver step `approve_finished_pr` goes on with: `author`'s push taken up, and the pull
+    /// request marked as starting. Taken apart from the start for a room's end, which cancels the
+    /// seats, and the end of a session drops what their tabs read of the transcript.
+    fn take_push(&self, author: &str) -> Option<LiveApproval> {
         let settings = self.global_settings();
         let seat = self.tab(author, |t| {
             let finished = t.status == Some(AgentStatus::Done) && !global::is_global(&t.env) && !t.reads_only() && t.origin.is_none();
@@ -3966,34 +3975,42 @@ impl Machine {
             })
             .flatten()
         });
-        let Ok(Some((seat, link, project, model, task))) = seat else { return };
+        let Ok(Some((seat, link, project, model, task))) = seat else { return None };
         if task.is_some_and(|task| self.reviews.lock().unwrap().contains_key(&task) || self.room_keeps_seat(&task)) {
-            return;
+            return None;
         }
         // A read of the transcript writes its tally whole, so the push is taken between reads.
-        let Ok(read) = self.tab(author, |t| t.tally_read.clone()) else { return };
-        let one_read = read.lock().unwrap();
-        {
-            let mut approvals = self.approvals.lock().unwrap();
-            if matches!(approvals.get(&link.url), Some(Judging::Starting | Judging::Running(_))) {
-                return;
-            }
-            if !self.tab(author, |t| t.tally.claim_push()).unwrap_or(false) || !settings.auto_merge {
-                return;
-            }
-            // A wait on a head held for now ends: the push is judged instead.
-            approvals.insert(link.url.clone(), Judging::Starting);
+        let read = self.tab(author, |t| t.tally_read.clone()).ok()?;
+        let _one_read = read.lock().unwrap();
+        let mut approvals = self.approvals.lock().unwrap();
+        if matches!(approvals.get(&link.url), Some(Judging::Starting | Judging::Running(_))) {
+            return None;
         }
-        drop(one_read);
+        if !self.tab(author, |t| t.tally.claim_push()).unwrap_or(false) || !settings.auto_merge {
+            return None;
+        }
+        // A wait on a head held for now ends: the push is judged instead.
+        approvals.insert(link.url.clone(), Judging::Starting);
         let pr = approver::Pr { number: link.number, url: link.url, ..approver::Pr::default() };
-        self.start_approver(LiveApproval { tab: String::new(), author: author.to_owned(), seat, cwd: project, model, pr }, &settings);
+        Some(LiveApproval { tab: String::new(), author: author.to_owned(), seat, cwd: project, model, pr })
     }
 
-    /// `approve_finished_pr` off the caller's thread, for a worker whose task the Reviewer held or
-    /// a room seat whose room ended: its turn ended before.
+    fn start_approval(&self, live: LiveApproval) {
+        let settings = self.global_settings();
+        self.start_approver(live, &settings);
+    }
+
+    /// `approve_finished_pr` off the caller's thread, for a worker whose task the Reviewer held:
+    /// its turn ended before.
     fn approve_in_background(&self, author: &str) {
         let (Some(machine), author) = (self.me.upgrade(), author.to_owned()) else { return };
         std::thread::spawn(move || machine.approve_finished_pr(&author));
+    }
+
+    /// `start_approval` off the caller's thread.
+    fn start_approval_in_background(&self, live: LiveApproval) {
+        let Some(machine) = self.me.upgrade() else { return };
+        std::thread::spawn(move || machine.start_approval(live));
     }
 
     /// Reads the pull request `live.pr` and starts its Approver in a worktree of its head, which the
@@ -26020,7 +26037,7 @@ Review each worker's diff before you accept its work.";
         #[test]
         fn a_hold_for_now_from_before_a_restart_starts_an_approver_on_another_model_than_its_authors() {
             let (m, dir, captain) = captain_before_pr(temp("approver-boot-model"), true, &["src/parser.rs"]);
-            write_turn(&m, &captain, Some("claude-opus-5-5"), false);
+            write_turn(&m, &captain, Some("claude-sonnet-5-5"), false);
             git(&dir.join("app"), &["remote", "add", "origin", "https://github.com/acme/site.git"]);
             let pr = approver::Pr { number: 12, url: URL.into(), head: head(&dir), ..approver::Pr::default() };
             let hold = approver::Hold::ForNow("pinned could not read the diff, so the Approver did not score it: HTTP 502".into());
@@ -26030,7 +26047,7 @@ Review each worker's diff before you accept its work.";
             let after = restarted(&dir);
             let approver = approver_tab(&after);
             let model = after.tab(&approver, |t| t.model.clone()).unwrap();
-            assert_ne!(model.as_deref(), Some("claude-opus-5-5"), "another model than the author's");
+            assert_ne!(model.as_deref(), Some("claude-sonnet-5-5"), "another model than the author's");
             let _ = std::fs::remove_dir_all(dir);
         }
     }
