@@ -1086,13 +1086,26 @@ impl Tab {
     }
 
     /// What this tab may open a session with. Shift+Tab leaves the mode unknown until a hook reports it,
-    /// and an unknown mode is read-only. Full access is a Captain's or the Global Orchestrator's to hand on.
+    /// and an unknown mode is read-only. Full access is a Captain's, the Global Orchestrator's or a
+    /// session the user opened to hand on.
     fn child_access(&self) -> crate::delegate::Access {
         if self.permission_unknown || self.reads_only() {
             crate::delegate::Access::ReadOnly
         } else {
-            crate::delegate::Access::derive(self.has_full_access() && bypass_by_right(&self.env), false)
+            crate::delegate::Access::derive(self.has_full_access() && (bypass_by_right(&self.env) || self.opened_by_user()), false)
         }
+    }
+
+    /// A plain session, as the user opens one: no role, workflow run or taste chat, and no thread of
+    /// a delegated task, here or from another machine.
+    fn opened_by_user(&self) -> bool {
+        role_of(&self.env).is_none()
+            && !global::is_global(&self.env)
+            && !taste::is_chat(&self.env)
+            && !self.env.iter().any(|(k, _)| k == CONNECTOR_ENV)
+            && self.spawned_by.is_none()
+            && self.origin.is_none()
+            && self.task.is_none()
     }
 
     /// The session's mode reads only: plan, or the mode a read-only worker runs in.
@@ -4100,7 +4113,8 @@ impl Machine {
     }
 
     /// Hands `text` from the global orchestrator `sender` to the Capitão of the project at `path`,
-    /// opening the Capitão when the project has none, in Full access when `bypass`. It is typed now when the Capitão is idle,
+    /// opening the Capitão when the project has none, in Full access when `bypass`, as one that runs
+    /// no session starts on it. It is typed now when the Capitão is idle,
     /// becomes its first prompt when it is stopped or has no conversation yet, and otherwise waits
     /// in its queue, or is refused as busy under `BusyPolicy::Refuse`. A repeat of `request_id`
     /// answers the first outcome without typing. The ledger keeps which turn the message started,
@@ -4129,10 +4143,13 @@ impl Machine {
             return Ok(handoff);
         }
         let tab = self.open_orchestrator(path, bypass)?;
-        // A Capitão that is not running starts on this message with the flag it holds, which only a sender in Full access may start.
-        if !bypass && self.tab(&tab, |t| t.bypass && !(t.live() || t.starting))? {
-            return Err(format!("{tab} is a Captain in Full access that is not running, and your session may not start a session in Full access: the user, a Captain or the global orchestrator in Full access starts it"));
-        }
+        // A Capitão that runs no session, stopped or asleep, starts on this message in the sender's
+        // access, never in the one it last ran in.
+        self.tab(&tab, |t| {
+            if t.session.is_none() && !t.starting {
+                t.bypass = bypass;
+            }
+        })?;
         let project = canonical(path);
         let sender = signed_as(sender, settings.name);
         let handoff = self.hand_to(&tab, &format!("[{sender}] {}", pinned_lines::guard(text)), request_id, busy.unwrap_or(settings.busy), &sent)?;
@@ -5206,10 +5223,13 @@ impl Machine {
     /// own role, never the orchestrator's name; the `sender` it sent is ignored. A Captain that is not running starts on it, which is
     /// a session start: it must pass the project's tier and effort limits, and the project must run
     /// fewer than its workers-at-once. A Captain that runs takes the message with no new session.
+    /// A Captain it opens follows the caller's access; one already open that runs no session starts
+    /// asking for permissions, as only the user's global orchestrator starts one in Full access.
     fn enqueue_for(&self, caller: &str, path: &str, text: &str, request_id: &str, busy: Option<BusyPolicy>) -> Result<Handoff, String> {
         let project = canonical(path);
         // A caller on another machine names no tab here, and gets no wider than auto.
         let full = self.tab(caller, |t| t.child_access()).unwrap_or(crate::delegate::Access::Auto) == crate::delegate::Access::Full;
+        let opens = self.find_tab(&role_env(Role::Orchestrator, &project)).is_none();
         let tab = self.open_orchestrator(path, full)?;
         if tab == caller {
             return Err("enqueue hands a message to a Captain; your own session is the one reading this".into());
@@ -5246,7 +5266,7 @@ impl Machine {
                 return Err(short);
             }
         }
-        self.enqueue_to_captain(path, text, request_id, &self.sender_of(caller), busy, full)
+        self.enqueue_to_captain(path, text, request_id, &self.sender_of(caller), busy, full && opens)
     }
 
     /// Who the agent in `caller` is, as the stamp on what it types into another session reads:
@@ -11992,7 +12012,9 @@ pub(crate) mod tests {
         keep_transcript(&dir.join("config/accounts/work"), "s1");
         m.record_event(AgentEvent { permission_mode: Some("plan".into()), ..hook(&captain, AgentStatus::Done) });
         kill_session(&m, &captain);
-        assert_eq!(enqueue(&m, &path, "Where are we?", "r-1"), Ok(json!({ "outcome": "iniciado", "tab": captain })));
+        // From a global orchestrator out of Full access: one in it would start the Captain in Full access instead.
+        let asking = Call::Enqueue { path: path.clone(), text: "Where are we?".into(), request_id: "r-1".into(), sender: String::new(), busy: None, bypass: false };
+        assert_eq!(m.call(asking), Ok(json!({ "outcome": "iniciado", "tab": captain })));
         let (args, resumed) = (started(&claude, &captain), [&as_it_ran[..], &["[Orchestrator] Where are we?"]].concat());
         assert!(args.windows(resumed.len()).any(|flags| flags == resumed), "a message to a Captain: {args:?}");
         let _ = std::fs::remove_dir_all(dir);
@@ -12245,19 +12267,19 @@ pub(crate) mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn an_agent_not_in_a_captains_full_access_does_not_start_a_captain_in_full_access() {
+    fn an_agents_enqueue_starts_a_captain_left_in_full_access_asking_for_permissions() {
         let (m, dir, captain) = limited_captain("enqueue-full-access", TastePatch::default());
-        let (path, work) = (dir.join("app").display().to_string(), m.accounts.get("work").unwrap());
+        let (path, work, claude) = (dir.join("app").display().to_string(), m.accounts.get("work").unwrap(), dir.join("claude"));
         m.tab(&captain, |t| t.account = work).unwrap();
-        let caller = m.open_tab(Some(path.clone()), false).unwrap();
-        let send = |request: &str| m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request }) });
-        let refused: Result<Value, String> = Err(format!("{captain} is a Captain in Full access that is not running, and your session may not start a session in Full access: the user, a Captain or the global orchestrator in Full access starts it"));
-        assert_eq!(send("r-1"), refused, "a session in auto");
-        m.tab(&caller, |t| t.bypass = true).unwrap();
-        assert_eq!(send("r-2"), refused, "a session in bypass that is no Captain");
-        assert!(!m.view(&captain).unwrap().running, "a refused message starts nothing");
-        m.tab(&captain, |t| t.bypass = false).unwrap();
-        assert_eq!(send("r-3"), Ok(json!({ "outcome": "iniciado", "tab": captain })), "a Captain out of Full access starts as before");
+        for (caller_bypass, request) in [(false, "r-1"), (true, "r-2")] {
+            let caller = m.open_tab(Some(path.clone()), caller_bypass).unwrap();
+            m.tab(&captain, |t| t.bypass = true).unwrap();
+            let sent = m.call(Call::ActFor { caller, call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request }) });
+            assert_eq!(sent, Ok(json!({ "outcome": "iniciado", "tab": captain })));
+            assert!(!started(&claude, &captain).iter().any(|arg| arg == "--dangerously-skip-permissions"), "a session with bypass {caller_bypass} started the Captain in Full access");
+            assert!(!m.view(&captain).unwrap().bypass);
+            kill_session(&m, &captain);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -14485,7 +14507,7 @@ echo '{"type":"result","result":"ok"}'
         let bins = BTreeMap::from([(Provider::Codex, stub("codex", "login status", "Logged in using ChatGPT")), (Provider::Cursor, stub("cursor-agent", "status ", "Logged in as ana@acme.dev"))]);
         let m = Machine::new(Launch { bins, ..launch() }, None, Some(root.clone()), |_| {});
         let captain = m.add_tab(root.clone(), Account::builtin(Provider::Claude), vec![], role_env(Role::Orchestrator, &root), true, None);
-        let session = m.add_tab(root.clone(), Account::builtin(Provider::Claude), vec![], vec![], true, None);
+        let session = m.add_tab(root.clone(), Account::builtin(Provider::Claude), vec![], role_env(Role::Worker, &root), true, None);
         let run = |tab: &str, provider: &str, mode: Option<&str>| -> Result<Vec<String>, String> {
             let _ = std::fs::remove_file(&argv);
             let mut call = json!({ "task": "look", "target": { "providerInstanceId": provider }, "mode": "async" });
@@ -14502,7 +14524,7 @@ echo '{"type":"result","result":"ok"}'
         for provider in ["codex", "cursor"] {
             assert_eq!(run(&captain, provider, None).map(skips), Ok(false), "{provider}: a Captain in Full access that names no mode");
             assert_eq!(run(&captain, provider, Some("full-access")).map(skips), Ok(true), "{provider}: a Captain in Full access that names it");
-            assert_eq!(run(&session, provider, None).map(skips), Ok(false), "{provider}: a session in bypass that is no Captain");
+            assert_eq!(run(&session, provider, None).map(skips), Ok(false), "{provider}: a worker in bypass, which is no Captain");
             assert_eq!(
                 run(&session, provider, Some("full-access")).map(skips),
                 Err("runtimeMode \"full-access\" is wider than this session's \"auto\": only a Captain or the Global Orchestrator running in Full access opens a worker in full-access".into()),
@@ -14772,21 +14794,27 @@ echo '{"type":"result","result":"ok"}'
 
     #[test]
     #[cfg(unix)]
-    fn a_claude_worker_skips_its_permissions_only_when_a_captain_in_full_access_names_it() {
+    fn a_claude_worker_skips_its_permissions_only_when_a_captain_or_a_users_session_in_full_access_names_it() {
         let root = temp("full-auto-worker");
         let claude = claude_recording_argv(&root);
         let argv = root.join("argv");
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), ..launch() }, None, Some(root.clone()), |_| {});
         let captain = m.add_tab(root.clone(), Account::builtin(Provider::Claude), vec![], role_env(Role::Orchestrator, &root), true, None);
         let session = m.add_tab(root.clone(), Account::builtin(Provider::Claude), vec![], vec![], true, None);
+        let worker = m.add_tab(root.clone(), Account::builtin(Provider::Claude), vec![], role_env(Role::Worker, &root), true, None);
         let auto = || -> Result<Vec<String>, String> { Ok(vec!["--permission-mode".to_owned(), "auto".to_owned()]) };
+        let skips = || -> Result<Vec<String>, String> { Ok(vec!["--dangerously-skip-permissions".to_owned()]) };
+        let wider = Err("runtimeMode \"full-access\" is wider than this session's \"auto\": only a Captain or the Global Orchestrator running in Full access opens a worker in full-access".to_owned());
         assert_eq!(argv_asking(&m, &captain, &argv, json!({})), auto(), "a Captain in Full access that names no mode");
         assert_eq!(argv_asking(&m, &captain, &argv, json!({ "runtimeMode": "inherit" })), auto());
-        assert_eq!(argv_asking(&m, &captain, &argv, json!({ "runtimeMode": "full-access" })), Ok(vec!["--dangerously-skip-permissions".to_owned()]));
-        assert_eq!(argv_asking(&m, &session, &argv, json!({})), auto(), "a session in bypass that is no Captain");
-        assert_eq!(argv_asking(&m, &session, &argv, json!({ "runtimeMode": "full-access" })), Err("runtimeMode \"full-access\" is wider than this session's \"auto\": only a Captain or the Global Orchestrator running in Full access opens a worker in full-access".into()));
-        m.tab(&captain, |t| t.bypass = false).unwrap();
-        assert_eq!(argv_asking(&m, &captain, &argv, json!({ "runtimeMode": "full-access" })), Err("runtimeMode \"full-access\" is wider than this session's \"auto\": only a Captain or the Global Orchestrator running in Full access opens a worker in full-access".into()), "a Captain out of Full access");
+        assert_eq!(argv_asking(&m, &captain, &argv, json!({ "runtimeMode": "full-access" })), skips());
+        assert_eq!(argv_asking(&m, &session, &argv, json!({})), auto(), "a session the user opened in Full access that names no mode");
+        assert_eq!(argv_asking(&m, &session, &argv, json!({ "runtimeMode": "full-access" })), skips(), "a session the user opened in Full access");
+        assert_eq!(argv_asking(&m, &worker, &argv, json!({ "runtimeMode": "full-access" })), wider, "a worker in Full access hands it on to no one");
+        for tab in [&captain, &session] {
+            m.record_event(AgentEvent { permission_mode: Some("acceptEdits".into()), ..hook(tab, AgentStatus::Working) });
+            assert_eq!(argv_asking(&m, tab, &argv, json!({ "runtimeMode": "full-access" })), wider, "{tab} left Full access with Shift+Tab");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -16768,7 +16796,8 @@ while True:
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(config), None, |_| {});
         let tab = m.restore_tabs().remove(0);
         assert_eq!(enqueue(&m, &path, "Where are we?", "r-1"), Ok(json!({ "outcome": "iniciado", "tab": tab })));
-        assert_eq!(started(&claude, &tab)[7..11], ["--resume", "s1", "[Orchestrator] Where are we?", "--append-system-prompt"]);
+        // The global orchestrator in Full access starts it in Full access, whatever it was saved in.
+        assert_eq!(started(&claude, &tab)[7..11], ["--dangerously-skip-permissions", "--resume", "s1", "[Orchestrator] Where are we?"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -16891,25 +16920,30 @@ while True:
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A Capitão open in Full access and not running starts on a message with the flag it holds,
-    /// so only a global orchestrator in Full access may start it so, here or through the hub.
+    /// A Capitão open and not running starts on a message in the sender's access, whatever it last
+    /// ran in: in Full access only for the user's global orchestrator in it, here or through the hub.
     #[test]
     #[cfg(unix)]
-    fn a_stopped_captain_in_full_access_starts_only_for_an_orchestrator_in_it() {
+    fn a_stopped_captain_starts_in_full_access_only_for_an_orchestrator_in_it() {
         let dir = temp("stopped-captain-full");
         let claude = recording_claude(&dir);
-        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), ..launch() }, Some(dir.join("config")), None, |_| {});
-        std::fs::create_dir_all(dir.join("blog")).unwrap();
-        let path = m.open_project(dir.join("blog")).display().to_string();
-        let captain = m.open_orchestrator(&path, true).unwrap();
-        let send = |request_id: &str, bypass: bool| m.call(Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: request_id.into(), sender: "Almirante".into(), busy: None, bypass });
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let captain = |name: &str, bypass: bool| {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            let path = m.open_project(dir.join(name)).display().to_string();
+            (m.open_orchestrator(&path, bypass).unwrap(), path)
+        };
+        let skips = |sent: Result<Value, String>, tab: &str| {
+            assert_eq!(sent.unwrap()["tab"], json!(tab));
+            started(&claude, tab).iter().any(|arg| arg == "--dangerously-skip-permissions")
+        };
+        let send = |path: &str, bypass: bool| m.call(Call::Enqueue { path: path.into(), text: "Ship it.".into(), request_id: format!("r-{path}"), sender: "Almirante".into(), busy: None, bypass });
 
-        assert_eq!(
-            send("r-1", false),
-            Err(format!("{captain} is a Captain in Full access that is not running, and your session may not start a session in Full access: the user, a Captain or the global orchestrator in Full access starts it"))
-        );
-        assert!(!m.view(&captain).unwrap().running, "an orchestrator out of Full access started it");
-        assert_eq!(send("r-2", true).unwrap()["tab"], json!(captain), "an orchestrator in Full access starts it");
+        let (full, path) = captain("blog", true);
+        assert!(!skips(send(&path, false), &full), "a Captain left in Full access started in it for a sender out of it");
+        assert!(!m.view(&full).unwrap().bypass);
+        let (asks, path) = captain("shop", false);
+        assert!(skips(send(&path, true), &asks), "a Captain left asking started asking for an orchestrator in Full access");
         m.quit();
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -25052,7 +25086,7 @@ Review each worker's diff before you accept its work.";
         let project = dir.join("app");
         std::fs::create_dir_all(&project).unwrap();
         let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
-        let session = m.open_tab(Some(project.display().to_string()), false).unwrap();
+        let session = m.add_tab(project.clone(), Account::builtin(Provider::Claude), vec![], role_env(Role::Worker, &project), false, None);
         let tab = m.add_tab(project.clone(), Account::builtin(Provider::Claude), vec![], role_env(Role::Orchestrator, &project), false, None);
 
         assert_eq!(m.tab(&tab, |t| (t.has_full_access(), t.child_access())).unwrap(), (false, crate::delegate::Access::Auto));
@@ -25061,7 +25095,7 @@ Review each worker's diff before you accept its work.";
             m.record_event(AgentEvent { permission_mode: Some("bypassPermissions".into()), ..hook(tab, AgentStatus::Working) });
         }
         assert_eq!(m.tab(&tab, |t| (t.has_full_access(), t.child_access())).unwrap(), (true, crate::delegate::Access::Full));
-        assert_eq!(m.tab(&session, |t| (t.has_full_access(), t.child_access())).unwrap(), (true, crate::delegate::Access::Auto), "only a Captain or the Global Orchestrator hands on Full access");
+        assert_eq!(m.tab(&session, |t| (t.has_full_access(), t.child_access())).unwrap(), (true, crate::delegate::Access::Auto), "a worker hands on no Full access");
 
         m.tab(&tab, |t| t.permission_mode = Some("plan".into())).unwrap();
         assert_eq!(m.tab(&tab, |t| (t.has_full_access(), t.child_access())).unwrap(), (false, crate::delegate::Access::ReadOnly));

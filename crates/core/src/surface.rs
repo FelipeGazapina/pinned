@@ -167,7 +167,7 @@ pub const ACTIONS: &[Action] = &[
     n("remove_account", Confirm, "Removes an agent account from the machine; its projects fall back to the default account.").wired(),
     n("set_project_account", Write, "Runs the project at path under another agent account, or the default one with null.").wired(),
     n("open_orchestrator", Write, "Opens the Captain tab of the project at path, not started, and answers its id. A new one opens in Full access only for a Captain or the global orchestrator in Full access.").wired(),
-    n("enqueue", Write, "Hands text to the Captain of the project at path: typed when it is idle, its first prompt when stopped, else queued. It is signed with your own role. Starting a stopped Captain is held to the project's tier, effort and workers-at-once limits, and one in Full access starts only for a Captain or the global orchestrator in Full access. A Captain it opens follows your own session's access.").wired().starts_work().checks(enqueue_check),
+    n("enqueue", Write, "Hands text to the Captain of the project at path: typed when it is idle, its first prompt when stopped, else queued. It is signed with your own role. Starting a stopped Captain is held to the project's tier, effort and workers-at-once limits, and starts asking for permissions. A Captain it opens follows your own session's access.").wired().starts_work().checks(enqueue_check),
     n("captain_queue", Excluded, "the global orchestrator's look at a Captain's queue: it calls captain_queue, which the hub relays"),
     n("unqueue", Excluded, "the global orchestrator takes its own queued message back with unqueue, which the hub relays"),
     n("orchestrator_report", Excluded, "a Captain's report to the global orchestrator: a Captain calls tell_orchestrator"),

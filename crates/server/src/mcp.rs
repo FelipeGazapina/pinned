@@ -684,14 +684,17 @@ async fn message_orchestrator(ctx: &Ctx<'_>, args: &Value) -> Result<Value, Stri
         forget(ctx, key).await;
         return Err("the orchestrator's tab closed before the message reached it; try again".into());
     };
-    if !view.running && view.bypass {
-        forget(ctx, key).await;
-        return Err("the project's orchestrator is stopped in Full access, and an outside agent starts no session that skips its permission prompts: the user starts it in pinned, then send this message again with the same request_id".into());
-    }
-    if !view.running {
+    // A Captain that runs no session, stopped or asleep, starts for an outside agent asking for
+    // permissions: only the user's own global orchestrator starts one in Full access.
+    let wakes_full = view.bypass && (!view.running || view.asleep);
+    if !view.running || wakes_full {
         // Nothing is typed into it yet: it may open on a prompt only the user may answer.
         // The key is released, so the same request_id delivers the message once it is ready.
-        let started = ctx.hub.call_machine(&ctx.account, machine, Call::StartClaude { tab: tab.clone(), cols: 120, rows: 32 }, START_WAIT).await;
+        let start = match wakes_full {
+            true => Call::SetBypass { tab: tab.clone(), on: false, cols: 120, rows: 32 },
+            false => Call::StartClaude { tab: tab.clone(), cols: 120, rows: 32 },
+        };
+        let started = ctx.hub.call_machine(&ctx.account, machine, start, START_WAIT).await;
         forget(ctx, key).await;
         return match started {
             Ok(_) => Ok(json!({

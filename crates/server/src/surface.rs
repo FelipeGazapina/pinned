@@ -65,9 +65,15 @@ impl Caller {
 }
 
 /// Whether the session in `tab`, as its machine last reported it, may hand on Full access: a
-/// Captain or the global orchestrator whose session skips its own permission prompts.
+/// Captain, the global orchestrator or a session the user opened (no thread of a delegated task)
+/// whose session skips its own permission prompts.
 pub fn hands_on_full(tab: &TabView) -> bool {
-    matches!(ActorRole::of(tab), ActorRole::Captain | ActorRole::GlobalOrchestrator) && tab.bypass && !tab.read_only
+    let by_right = match ActorRole::of(tab) {
+        ActorRole::Captain | ActorRole::GlobalOrchestrator => true,
+        ActorRole::Session => tab.spawned_by.is_none(),
+        _ => false,
+    };
+    by_right && tab.bypass && !tab.read_only
 }
 
 /// One act's audit rows: who asked what, with the arguments as the trail keeps them.
