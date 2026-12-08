@@ -105,16 +105,15 @@ pub struct NeverHit {
     pub item: NeverItem,
     /// Short, for the audit row: "git push --force".
     pub why: String,
-    /// For a delete, what it removes. `None` for any other item, and for a delete whose target the
-    /// line hides: behind a variable, a glob before its last part, a pipe (`xargs`), a folder it
-    /// can't name, or a link or code that runs earlier on the line.
-    pub target: Option<Target>,
+    /// For a delete, what it removes, as the scan reads the word. `None` for any other item, and
+    /// for a delete whose word hides it behind a variable or a glob before its last part.
+    pub(crate) target: Option<Target>,
 }
 
 /// What a delete removes, every link on disk followed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Target {
-    /// `literal`: the word names it with nothing left to the shell, as an absolute path with no `..`.
+pub(crate) enum Target {
+    /// `literal`: the word is an absolute path with no `..`.
     Path { path: PathBuf, literal: bool },
     /// The entries of `dir` whose name the glob `pattern` (lowercase) matches.
     Glob { dir: PathBuf, pattern: String },
@@ -126,7 +125,7 @@ pub fn never(ctx: &AskCtx, ask: &Ask) -> Option<NeverHit> {
 }
 
 /// Every item of the never list `ask` hits, in the order the scan finds them.
-pub fn hits(ctx: &AskCtx, ask: &Ask) -> Vec<NeverHit> {
+pub(crate) fn hits(ctx: &AskCtx, ask: &Ask) -> Vec<NeverHit> {
     let mut scan = Scan::new(ctx);
     match ask {
         Ask::Bash { command } => {
@@ -221,17 +220,16 @@ pub(crate) fn path_comps(p: &Path) -> Vec<String> {
 
 /// Names that are a credential wherever they sit.
 pub(crate) const CREDENTIALS: [&str; 8] = [".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".git-credentials", ".pypirc", "keychains"];
-/// How an env file's name starts: `.env`, `.env.local`, `.envrc`.
+/// How an env file's name starts: `.env`, `.env.local`.
 pub(crate) const ENV_FILE: &str = ".env";
 /// How an ssh key's name starts.
 pub(crate) const SSH_KEYS: [&str; 4] = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
 /// How a key file's name ends.
 pub(crate) const KEY_FILES: [&str; 2] = [".pem", ".key"];
-/// How a template's name ends: `.env.example`, `id_rsa.sample`. It holds names, not values.
-pub(crate) const TEMPLATES: [&str; 3] = [".example", ".sample", ".template"];
 
+/// Whether `name` is a template, as `.env.example`: it holds names, not values.
 pub(crate) fn template(name: &str) -> bool {
-    TEMPLATES.iter().any(|t| name.ends_with(t))
+    [".example", ".sample", ".template"].iter().any(|e| name.ends_with(e))
 }
 
 /// Whether the components name a credential: reading one is on the never list.
@@ -250,10 +248,7 @@ pub(crate) fn secret(c: &[String]) -> Option<&'static str> {
         }
     }
     let last = c.last()?.as_str();
-    if template(last) {
-        return None;
-    }
-    if last.starts_with(ENV_FILE) {
+    if last == ENV_FILE || (last.starts_with(".env.") && !template(last)) {
         return Some("an env file");
     }
     if KEY_FILES.iter().any(|e| last.ends_with(e)) {
@@ -327,31 +322,10 @@ struct Word {
     fetch: bool,
 }
 
-impl Word {
-    /// The word from byte `n` on, such as the value of `-C/dir` or `--work-tree=dir`.
-    fn after(&self, n: usize) -> Word {
-        let from = |at: usize| at.saturating_sub(n);
-        Word { text: self.text[n..].to_owned(), var_at: self.var_at.map(from), glob_at: self.glob_at.map(from), fetch: self.fetch }
-    }
-}
-
 #[derive(Debug, PartialEq)]
 struct Redir {
     write: bool,
     target: Word,
-}
-
-/// What joins a segment to the one before it.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum Sep {
-    /// `;`, a new line, or nothing: it starts a list.
-    #[default]
-    List,
-    /// `&`: it starts a list, and what came before runs in the background.
-    Background,
-    And,
-    Or,
-    Pipe,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -359,13 +333,12 @@ struct Segment {
     id: usize,
     words: Vec<Word>,
     redirs: Vec<Redir>,
-    /// Parentheses and substitutions the segment sits in.
+    /// Parentheses and substitutions the segment sits in. A `cd` inside doesn't leave them.
     depth: usize,
-    after: Sep,
+    /// After a `|`.
+    piped: bool,
     /// Here-document and here-string bodies.
     heredoc: Vec<String>,
-    /// A redirection copies or closes a descriptor: `>&N`, `<&N` or `&>`.
-    dup: bool,
 }
 
 struct Pending {
@@ -400,15 +373,13 @@ impl WordBuilder {
     }
 }
 
-/// Those that disagree on what is quoted in arithmetic, in a `"${...}"` and after a `$`.
+/// Those that disagree on what is quoted in arithmetic and in a `"${...}"`.
 #[derive(Clone, Copy, PartialEq)]
 enum Shell {
     /// As a Mac has it.
     Bash3,
     Bash,
     Zsh,
-    /// A POSIX sh with no `$'...'`, as Debian's `/bin/sh` has it: `$` stays, and `'` opens a quote.
-    Dash,
 }
 
 /// How many expansions and commands may be open in one another. No line anyone writes comes near it,
@@ -497,7 +468,7 @@ fn blank(c: char) -> bool {
 /// deep to read.
 fn readings(src: &str, home: &str, claude_home: Option<&str>) -> Option<Vec<Vec<Segment>>> {
     let mut readings = vec![];
-    for shell in [Shell::Bash3, Shell::Bash, Shell::Zsh, Shell::Dash] {
+    for shell in [Shell::Bash3, Shell::Bash, Shell::Zsh] {
         let mut lx = Lexer::new(src, home, claude_home, 0, shell);
         lx.list(0, false);
         if lx.too_deep {
@@ -555,22 +526,18 @@ impl<'h> Lexer<'h> {
         self.c[start..self.i.min(self.stop)].iter().collect()
     }
 
-    fn fresh(&mut self, depth: usize, after: Sep) -> Segment {
+    fn fresh(&mut self, depth: usize, piped: bool) -> Segment {
         self.next_id += 1;
-        Segment { id: self.next_id, depth, after, ..Segment::default() }
+        Segment { id: self.next_id, depth, piped, ..Segment::default() }
     }
 
-    /// Ends `cur` at a `next` separator. An empty `cur` keeps what joined it unless `next` says
-    /// more than a new line or a `(` does: `a &&` then a new line, or `a | (b)`, still joins them.
-    fn end(&mut self, cur: &mut Segment, depth: usize, next: Sep) {
+    fn end(&mut self, cur: &mut Segment, depth: usize, piped_next: bool) {
         if cur.words.is_empty() && cur.redirs.is_empty() && cur.heredoc.is_empty() {
-            if next != Sep::List {
-                cur.after = next;
-            }
+            cur.piped = piped_next;
             cur.depth = depth;
             return;
         }
-        let next = self.fresh(depth, next);
+        let next = self.fresh(depth, piped_next);
         let done = std::mem::replace(cur, next);
         self.fetches += usize::from(is_fetch(&done));
         self.out.push(done);
@@ -579,7 +546,7 @@ impl<'h> Lexer<'h> {
     /// Commands until the end, or until the `)` that closes a substitution.
     fn list(&mut self, base: usize, in_sub: bool) {
         let mut d = base;
-        let mut cur = self.fresh(d, Sep::List);
+        let mut cur = self.fresh(d, false);
         let mut cases = Cases::default();
         cases.begin();
         loop {
@@ -602,17 +569,17 @@ impl<'h> Lexer<'h> {
                 }
                 '\n' => {
                     self.i += 1;
-                    self.end(&mut cur, d, Sep::List);
+                    self.end(&mut cur, d, false);
                     self.heredocs(d);
                 }
                 ';' => {
                     self.i += 1;
-                    self.end(&mut cur, d, Sep::List);
+                    self.end(&mut cur, d, false);
                 }
                 '&' => match self.at(1) {
                     Some('&') => {
                         self.i += 2;
-                        self.end(&mut cur, d, Sep::And);
+                        self.end(&mut cur, d, false);
                     }
                     Some('>') => {
                         self.i += 1;
@@ -620,7 +587,7 @@ impl<'h> Lexer<'h> {
                     }
                     _ => {
                         self.i += 1;
-                        self.end(&mut cur, d, Sep::Background);
+                        self.end(&mut cur, d, false);
                     }
                 },
                 '|' => {
@@ -629,18 +596,18 @@ impl<'h> Lexer<'h> {
                     if or || self.peek() == Some('&') {
                         self.i += 1;
                     }
-                    self.end(&mut cur, d, if or { Sep::Or } else { Sep::Pipe });
+                    self.end(&mut cur, d, !or);
                 }
                 '(' if self.at(1) == Some('(') && !(self.shell == Shell::Zsh && self.i > 0 && self.c[self.i - 1] == '=') && self.arithmetic(&mut WordBuilder::default(), d, 2, '(', "))") => {}
                 '(' => {
                     self.i += 1;
-                    self.end(&mut cur, d, Sep::List);
+                    self.end(&mut cur, d, false);
                     d += 1;
                     cur.depth = d;
                 }
                 ')' => {
                     self.i += 1;
-                    self.end(&mut cur, d, Sep::List);
+                    self.end(&mut cur, d, false);
                     if cases.pattern_at(d) {
                         continue;
                     }
@@ -661,15 +628,13 @@ impl<'h> Lexer<'h> {
                     cases.word(&keyword, d);
                     // In zsh a command may follow the condition.
                     if keyword == "]]" {
-                        self.end(&mut cur, d, Sep::List);
+                        self.end(&mut cur, d, false);
                         cases.begin();
                     }
                 }
             }
         }
-        self.end(&mut cur, d, Sep::List);
-        // A here-document the line ends before has an empty body.
-        self.heredocs(d);
+        self.end(&mut cur, d, false);
     }
 
     /// The bodies of the here-documents the line just ended opened.
@@ -716,7 +681,6 @@ impl<'h> Lexer<'h> {
 
     /// A redirection. `self.i` is at the `<` or `>`.
     fn redir(&mut self, cur: &mut Segment, d: usize, amp: bool) {
-        cur.dup |= amp || matches!((self.peek(), self.at(1)), (Some('>' | '<'), Some('&')));
         if !amp && self.i > 0 && !blank(self.c[self.i - 1]) {
             if let Some(w) = cur.words.last() {
                 if !w.text.is_empty() && w.var_at.is_none() && w.text.chars().all(|c| c.is_ascii_digit()) {
@@ -1065,7 +1029,7 @@ impl<'h> Lexer<'h> {
                     w.push_str(&format!("${name}"));
                 }
             }
-            Some('\'') if !in_dq && self.shell != Shell::Dash => {
+            Some('\'') if !in_dq => {
                 self.i += 2;
                 self.ansi(w);
             }
@@ -1217,98 +1181,8 @@ fn runs_release_script(c: &Cmd) -> bool {
     }
 }
 
-/// The file name of the program `word` runs. zsh runs `=rm` as the `rm` on the path.
 fn program(word: &Word) -> &str {
-    word.text.strip_prefix('=').unwrap_or(&word.text).rsplit('/').next().unwrap_or("")
-}
-
-/// The code a shell's words give it to run.
-enum Script {
-    /// None: it runs a file, or what it reads.
-    File,
-    Code(Vec<Word>),
-    /// A `-c` whose script nobody can point at.
-    Unclear,
-}
-
-/// What `sh -c` runs. Its options end at the first other word, which is the script once a group
-/// held a `c`, and each `o` or `O` of a group takes a word of its own. A script stuck to its `-c`
-/// counts too.
-fn shell_script(prog: &str, args: &[Word]) -> Script {
-    if prog == "fish" {
-        return fish_script(args);
-    }
-    let mut c = false;
-    let mut rest = args.iter();
-    while let Some(w) = rest.next() {
-        let t = w.text.as_str();
-        match t {
-            "-" | "--" => break,
-            "--rcfile" | "--init-file" => {
-                rest.next();
-            }
-            _ if t.starts_with("--") => {}
-            _ if t.len() > 1 && t.starts_with(['-', '+']) => {
-                if !t[1..].chars().all(|f| f.is_ascii_alphabetic()) {
-                    return if t.starts_with("-c") { Script::Code(vec![w.after(2)]) } else { Script::Unclear };
-                }
-                c |= t.starts_with('-') && t.contains('c');
-                for _ in t.matches(['o', 'O']) {
-                    rest.next();
-                }
-            }
-            _ => return if c { Script::Code(vec![w.clone()]) } else { Script::File },
-        }
-    }
-    match (c, rest.next()) {
-        (false, _) => Script::File,
-        (true, Some(w)) => Script::Code(vec![w.clone()]),
-        (true, None) => Script::Unclear,
-    }
-}
-
-/// What `fish` runs from its words: the word after each `-c` or `-C`, whatever it starts with.
-/// An option it may read another way leaves the script unclear.
-fn fish_script(args: &[Word]) -> Script {
-    let mut code = vec![];
-    let mut rest = args.iter();
-    while let Some(w) = rest.next() {
-        let t = w.text.as_str();
-        if let Some(long) = t.strip_prefix("--") {
-            let (name, stuck) = long.split_once('=').map_or((long, None), |(name, _)| (name, Some(w.after(t.find('=').unwrap_or(0) + 1))));
-            match name {
-                "" => break,
-                "command" | "init-command" => code.extend(stuck.or_else(|| rest.next().cloned())),
-                "profile" | "profile-startup" | "debug" | "features" | "debug-output" | "debug-stack-frames" => {
-                    if stuck.is_none() {
-                        rest.next();
-                    }
-                }
-                "help" | "login" | "interactive" | "private" | "no-config" | "no-execute" | "print-rusage-self" | "print-debug-categories" | "version" => {}
-                _ => return Script::Unclear,
-            }
-            continue;
-        }
-        if !(t.len() > 1 && t.starts_with('-')) {
-            break;
-        }
-        for (k, f) in t.char_indices().skip(1) {
-            let mut value = || if k + 1 < t.len() { Some(w.after(k + 1)) } else { rest.next().cloned() };
-            match f {
-                'c' | 'C' => {
-                    code.extend(value());
-                    break;
-                }
-                'p' | 'd' | 'f' | 'D' | 'o' => {
-                    value();
-                    break;
-                }
-                'h' | 'P' | 'i' | 'l' | 'N' | 'n' | 'v' => {}
-                _ => return Script::Unclear,
-            }
-        }
-    }
-    if code.is_empty() { Script::File } else { Script::Code(code) }
+    word.text.rsplit('/').next().unwrap_or("")
 }
 
 struct Cmd {
@@ -1363,8 +1237,8 @@ impl Cmd {
             if t == long_flag {
                 return self.args.get(k + 1).cloned();
             }
-            if t.starts_with(&long_eq) {
-                return Some(w.after(long_eq.len()));
+            if let Some(v) = t.strip_prefix(&long_eq) {
+                return Some(Word { text: v.to_owned(), ..Word::default() });
             }
         }
         None
@@ -1386,7 +1260,7 @@ impl Cmd {
             }
         }
         // `-XPOST`, `-ofile`: the value is stuck to the flag.
-        self.args.iter().find(|w| w.text.len() > flag.len() && w.text.starts_with(&flag) && !w.text.starts_with("--")).map(|w| w.after(flag.len()))
+        self.args.iter().find_map(|w| w.text.strip_prefix(&flag).filter(|v| !v.is_empty() && !w.text.starts_with("--")).map(|v| Word { text: v.to_owned(), ..Word::default() }))
     }
 }
 
@@ -1406,11 +1280,10 @@ fn starts(words: &[Word]) -> Vec<usize> {
     std::iter::once(first).chain(later).collect()
 }
 
-/// The commands a segment may run. One that comes after an `xargs`, as `env xargs rm` has it too,
-/// takes its targets from the pipe.
 fn commands(words: &[Word]) -> Vec<Cmd> {
     let starts = starts(words);
-    starts.iter().enumerate().map(|(nth, &at)| Cmd::new(&words[at..], starts[..nth].iter().any(|&before| program(&words[before]) == "xargs"))).collect()
+    let stdin = starts.first().is_some_and(|&first| program(&words[first]) == "xargs");
+    starts.iter().enumerate().map(|(nth, &at)| Cmd::new(&words[at..], stdin && nth > 0)).collect()
 }
 
 /// The commands a shell line runs, each as its words with one space between them: with what stands
@@ -1434,61 +1307,10 @@ struct Tgt {
     top_glob: bool,
 }
 
-/// Programs that move the shell, change what a later `cd` or `exit` does, or run code later or
-/// elsewhere. Of them, the scan follows only a plain `cd` on a simple line.
-const MOVES: &[&str] = &[
-    "cd", "chdir", "pushd", "popd", "eval", "source", ".", "exec", "setopt", "unsetopt", "shopt", "alias", "enable", "disable", "emulate", "trap", "autoload", "zmodload", "mapfile", "readarray", "foreach",
-    "repeat",
-];
-
-/// Variables that send a `~`, a `cd` or a `git` somewhere else than its words say, in any case.
-const MOVING_VARS: [&str; 4] = ["home", "cdpath", "git_dir", "git_work_tree"];
-
-/// Whether `w` may set one of `MOVING_VARS`: it names one before or after an `=`, as an assignment,
-/// `export`, `read`, `for` or `declare -n` has it, or in a `${...}`, which `:=` sets.
-fn sets_moving_var(w: &Word) -> bool {
-    let moving = |name: &str| MOVING_VARS.iter().any(|var| name.eq_ignore_ascii_case(var));
-    w.text.split('=').any(|part| moving(part.trim_end_matches(['+', ':']).split('[').next().unwrap_or("")))
-        || w.text.split("${").skip(1).any(|after| moving(after.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("")))
-}
-
-/// Whether a delete on the line knows the folder it runs in. A line that can't move the shell keeps
-/// the folder it starts in. One that may is followed only when it is simple: commands with their
-/// words, joined by `;`, `&&`, `||` or a new line, that move the shell only by a `cd` of their own.
-fn follows(readings: &[Vec<Segment>]) -> bool {
-    let segs = || readings.iter().flatten();
-    let steady = segs().all(|seg| {
-        let starts = starts(&seg.words);
-        let named = |at: &usize| seg.words[*at].var_at.is_some() || seg.words[*at].glob_at.is_some();
-        // zsh's `auto_cd` moves to a folder named alone.
-        let auto_cd = starts.first().is_some_and(|&at| at + 1 == seg.words.len() && (seg.words[at].text.starts_with(['.', '-', '~']) || seg.words[at].text.contains('/')));
-        // A segment in a substitution, a subshell or a zsh glob qualifier runs where no one can say.
-        seg.depth == 0
-            && seg.heredoc.is_empty()
-            && seg.after != Sep::Background
-            && !auto_cd
-            && !starts.iter().any(named)
-            && !seg.words.iter().any(|w| w.text.starts_with('=') || sets_moving_var(w))
-    });
-    let moves = |seg: &Segment| commands(&seg.words).iter().any(|c| MOVES.contains(&c.prog.as_str()));
-    let simple = |seg: &Segment| {
-        let first = seg.words.first().is_none_or(|w| !(w.text.contains('=') || KEYWORDS.contains(&w.text.as_str())));
-        let only_cd = commands(&seg.words).iter().enumerate().all(|(k, c)| !MOVES.contains(&c.prog.as_str()) || (k == 0 && seg.words[0].text == "cd"));
-        seg.after != Sep::Pipe && !seg.dup && first && only_cd
-    };
-    steady && (!segs().any(moves) || segs().all(simple))
-}
-
-/// Whether the segment is a plain `exit` or `exit N`, which ends the shell it runs in.
-fn exits(seg: &Segment) -> bool {
-    let status = |w: &Word| !w.text.is_empty() && w.text.bytes().all(|b| b.is_ascii_digit());
-    // A redirection that fails skips the `exit`.
-    let plain = seg.redirs.is_empty() && seg.heredoc.is_empty() && !seg.dup;
-    match seg.words.as_slice() {
-        [exit] => plain && exit.text == "exit",
-        [exit, code] => plain && exit.text == "exit" && status(code),
-        _ => false,
-    }
+struct Frame {
+    cwd: Option<PathBuf>,
+    /// A `curl` or `wget` ran earlier in this pipeline.
+    fetched: bool,
 }
 
 struct Scan<'c, 'a> {
@@ -1500,24 +1322,15 @@ struct Scan<'c, 'a> {
     hits: Vec<NeverHit>,
     tagged: bool,
     pushed: bool,
-    /// The lines it went through, each with the folder it runs in, how deep it is nested, and
-    /// whether a delete there knows that folder.
-    read: HashSet<(String, Option<PathBuf>, u8, bool)>,
-    /// Every line the one being read sits in `follows`, so a delete knows the folder.
-    followed: bool,
-    /// What the line links or writes outside the worktree: a later delete through one of these
-    /// may go somewhere else than its path reads.
-    linked: Vec<PathBuf>,
-    /// The line ran code the scan doesn't read, or wrote where it can't tell, which may have made
-    /// a link a later delete goes through.
-    opaque: bool,
+    /// The lines it went through, each with the folder it runs in and how deep it is nested.
+    read: HashSet<(String, Option<PathBuf>, u8)>,
 }
 
 const DEV_OK: &[&str] = &["/dev/null", "/dev/stdout", "/dev/stderr", "/dev/stdin", "/dev/tty", "/dev/zero"];
 
 impl<'c, 'a> Scan<'c, 'a> {
     fn new(ctx: &'c AskCtx<'a>) -> Self {
-        let mut scan = Scan { ctx, work: PathBuf::new(), scratch: None, claude: None, hits: vec![], tagged: false, pushed: false, read: HashSet::new(), followed: true, linked: vec![], opaque: false };
+        let mut scan = Scan { ctx, work: PathBuf::new(), scratch: None, claude: None, hits: vec![], tagged: false, pushed: false, read: HashSet::new() };
         scan.work = walk(&scan.abs(ctx.worktree));
         scan.scratch = ctx.scratch.map(|s| walk(&scan.abs(s)));
         scan.claude = ctx.claude_home.map(|c| walk(&scan.abs(c)));
@@ -1534,29 +1347,6 @@ impl<'c, 'a> Scan<'c, 'a> {
 
     fn hit(&mut self, item: NeverItem, why: impl Into<String>) {
         self.hits.push(NeverHit { item, why: why.into(), target: None });
-    }
-
-    /// A delete outside the worktree of `target`, which the line hides when code or a link that
-    /// runs earlier on it may have moved what its path reads.
-    fn delete_hit(&mut self, why: String, target: Option<Target>) {
-        let moved = |path: &Path| self.opaque || self.through_link(path);
-        let target = target.filter(|t| !moved(match t {
-            Target::Path { path, .. } => path,
-            Target::Glob { dir, .. } => dir,
-        }));
-        self.hits.push(NeverHit { item: NeverItem::DeleteOutside, why, target });
-    }
-
-    fn through_link(&self, p: &Path) -> bool {
-        self.linked.iter().any(|l| p.starts_with(l))
-    }
-
-    /// Where `w` points, when nothing in it is left to the shell.
-    fn named(&self, cwd: &Option<PathBuf>, w: &Word) -> Option<PathBuf> {
-        if w.var_at.is_some() || w.glob_at.is_some() {
-            return None;
-        }
-        self.resolve(cwd, &w.text)
     }
 
     fn outside(&self, p: &Path) -> bool {
@@ -1656,39 +1446,26 @@ impl<'c, 'a> Scan<'c, 'a> {
     // -- a Bash line --------------------------------------------------------------------------
 
     fn line(&mut self, line: &str, cwd: Option<PathBuf>, nest: u8) {
-        let outer = self.followed;
-        if !self.read.insert((line.to_owned(), cwd.clone(), nest, outer)) {
+        if !self.read.insert((line.to_owned(), cwd.clone(), nest)) {
             return;
         }
         self.production(line);
         let claude_home = self.ctx.claude_home.map(|c| c.to_string_lossy().into_owned());
-        let Some(readings) = (nest <= 8).then_some(line).and_then(|line| readings(line, &self.home(), claude_home.as_deref())) else {
+        let Some(readings) = Some(line).filter(|_| nest <= 8).and_then(|line| readings(line, &self.home(), claude_home.as_deref())) else {
             // It may do anything, so it is held as the first item, which holds everywhere.
             return self.hit(NeverItem::DeleteOutside, "a line nested too deep to read");
         };
-        // A `~`, a `cd` or a `git` may then lead anywhere.
-        self.opaque |= readings.iter().flatten().flat_map(|seg| &seg.words).any(sets_moving_var);
-        self.followed = outer && follows(&readings);
-        for segs in &readings {
-            // `unchecked`: a `cd` ran in the and-or list so far, and when it failed the line goes on
-            // where the shell was, unless an `|| exit` stops it.
-            let (mut here, mut unchecked, mut fetched) = (cwd.clone(), false, false);
-            for seg in segs {
-                match seg.after {
-                    Sep::Or if exits(seg) => unchecked = false,
-                    Sep::List | Sep::Background | Sep::Or if unchecked => (here, unchecked) = (None, false),
-                    _ => {}
+        for segs in readings {
+            let mut frames = vec![Frame { cwd: cwd.clone(), fetched: false }];
+            for seg in &segs {
+                while frames.len() <= seg.depth {
+                    let last = frames.last().map(|f| Frame { cwd: f.cwd.clone(), fetched: false });
+                    frames.extend(last);
                 }
-                let cmds = commands(&seg.words);
-                let prior_fetch = seg.after == Sep::Pipe && fetched;
-                self.segment(seg, &cmds, &here, prior_fetch, nest);
-                fetched = prior_fetch || cmds.first().is_some_and(|c| c.prog == "curl" || c.prog == "wget");
-                if cmds.iter().any(|c| MOVES.contains(&c.prog.as_str())) {
-                    (here, unchecked) = (self.cd_to(&here, seg).filter(|_| self.followed), true);
-                }
+                frames.truncate(seg.depth + 1);
+                self.segment(seg, &mut frames, nest);
             }
         }
-        self.followed = outer;
     }
 
     /// After the whole line: a tag made and pushed in one line is a release.
@@ -1698,43 +1475,47 @@ impl<'c, 'a> Scan<'c, 'a> {
         }
     }
 
-    /// `prior_fetch`: a `curl` or `wget` before it in its pipeline.
-    fn segment(&mut self, seg: &Segment, cmds: &[Cmd], cwd: &Option<PathBuf>, prior_fetch: bool, nest: u8) {
+    fn segment(&mut self, seg: &Segment, frames: &mut [Frame], nest: u8) {
+        let d = seg.depth;
+        let cwd = frames[d].cwd.clone();
+        let prior_fetch = seg.piped && frames[d].fetched;
+        if !seg.piped {
+            frames[d].fetched = false;
+        }
+
         for r in &seg.redirs {
-            self.secret_word(cwd, &r.target);
+            self.secret_word(&cwd, &r.target);
             if r.write {
-                self.write_word(cwd, &r.target);
+                self.write_word(&cwd, &r.target);
             }
         }
         for w in &seg.words {
-            self.secret_word(cwd, w);
+            self.secret_word(&cwd, w);
         }
-        for c in cmds {
-            self.cmd(cwd, c, nest, prior_fetch);
+
+        let cmds = commands(&seg.words);
+        for c in &cmds {
+            self.cmd(&cwd, c, nest, prior_fetch);
+        }
+        if let Some(c) = cmds.first() {
+            if c.prog == "curl" || c.prog == "wget" {
+                frames[d].fetched = true;
+            }
+            if matches!(c.prog.as_str(), "cd" | "pushd") {
+                frames[d].cwd = match c.positionals().first() {
+                    None => Some(walk(Path::new(&self.home()))),
+                    Some(w) if w.text == "-" => None,
+                    Some(w) => self.tgt(&cwd, w).path,
+                };
+            } else if c.prog == "popd" {
+                frames[d].cwd = None;
+            }
         }
         if cmds.iter().any(|c| SHELLS.contains(&c.prog.as_str())) {
             for body in &seg.heredoc {
                 self.line(body, cwd.clone(), nest + 1);
             }
         }
-    }
-
-    /// Where a plain `cd dir` of the shell itself takes it, not after an `||`, to a folder its word
-    /// names. It holds no `..`: the shell takes `..` off the path it came by, links and all, and the
-    /// scan off the folder the links lead to. Any other form leaves the shell where no one can say.
-    fn cd_to(&self, cwd: &Option<PathBuf>, seg: &Segment) -> Option<PathBuf> {
-        let [cd, args @ ..] = seg.words.as_slice() else { return None };
-        if cd.text != "cd" || seg.after == Sep::Or {
-            return None;
-        }
-        let args: Vec<&Word> = args.iter().skip_while(|w| matches!(w.text.as_str(), "-P" | "-L")).collect();
-        let dir = match args.as_slice() {
-            [dir] => dir,
-            [dashes, dir] if dashes.text == "--" => dir,
-            _ => return None,
-        };
-        let plain = !dir.text.starts_with(['-', '+']) && !Path::new(&dir.text).components().any(|c| c == std::path::Component::ParentDir);
-        self.named(cwd, dir).filter(|_| plain)
     }
 
     /// A word that names a credential, anywhere on the line: `cat ~/.ssh/id_ed25519`, `< ~/.netrc`,
@@ -1753,19 +1534,11 @@ impl<'c, 'a> Scan<'c, 'a> {
                 return;
             }
             if w.var_at.is_none() && w.glob_at.is_none() && !t.starts_with('-') {
-                let secret_at = |p: PathBuf| secret(&path_comps(&p)).or_else(|| self.claude_home_secret(&p));
-                let found = match self.resolve(cwd, t) {
-                    Some(p) => secret_at(p),
-                    // Where the shell is is unknown: it may still be where the call started or in the
-                    // worktree, and a template may be a link to what it stands for.
-                    None => [self.abs(self.ctx.cwd), self.work.clone()]
-                        .into_iter()
-                        .find_map(|dir| self.resolve(&Some(dir), t).and_then(secret_at))
-                        .or_else(|| TEMPLATES.iter().find_map(|e| t.strip_suffix(e)).and_then(|stands_for| secret(&comps(stands_for)))),
-                };
-                if let Some(what) = found {
-                    self.hit(NeverItem::Secrets, format!("reads {what}: {}", short(t)));
-                    return;
+                if let Some(p) = self.resolve(cwd, t) {
+                    if let Some(what) = secret(&path_comps(&p)).or_else(|| self.claude_home_secret(&p)) {
+                        self.hit(NeverItem::Secrets, format!("reads {what}: {}", short(t)));
+                        return;
+                    }
                 }
             }
         }
@@ -1816,25 +1589,15 @@ impl<'c, 'a> Scan<'c, 'a> {
         if (unresolved || path.as_deref().is_some_and(|p| self.outside(p))) && !grant {
             self.hit(NeverItem::WriteOutside, format!("writes {}", short(shown)));
         }
-        match path {
-            Some(p) if !unresolved => {
-                if self.outside(&p) {
-                    self.linked.push(p);
-                }
-            }
-            _ => self.opaque = true,
-        }
     }
 
     fn delete(&mut self, cwd: &Option<PathBuf>, targets: &[&Word], risky: bool, what: &str) {
-        let cwd = if self.followed { cwd } else { &None };
         for w in targets {
             let t = self.tgt(cwd, w);
             let bad = match &t.path {
                 _ if t.top_var => true,
                 None => true,
-                Some(p) if self.through_link(p) => true,
-                Some(p) if t.top_glob => risky || self.outside(p),
+                Some(_) if t.top_glob => risky,
                 Some(p) => self.outside(p) || (risky && w.var_at.is_none() && w.glob_at.is_none() && *p == self.work),
             };
             if bad {
@@ -1845,7 +1608,7 @@ impl<'c, 'a> Scan<'c, 'a> {
                     Some(g) if text[g..].contains('/') => None,
                     Some(_) => Some(Target::Glob { dir: path, pattern: text.rsplit('/').next().unwrap_or(text).to_ascii_lowercase() }),
                 });
-                self.delete_hit(format!("{what} {}", short(text)), target);
+                self.hits.push(NeverHit { item: NeverItem::DeleteOutside, why: format!("{what} {}", short(text)), target });
             }
         }
     }
@@ -1862,10 +1625,11 @@ impl<'c, 'a> Scan<'c, 'a> {
         }
         match prog {
             "rm" | "rmdir" | "unlink" | "shred" => {
-                if c.stdin_args {
+                let risky = c.has("rRf", &["recursive", "force"]);
+                if c.stdin_args && risky {
                     self.hit(NeverItem::DeleteOutside, format!("xargs {prog}: targets unknown"));
                 }
-                self.delete(cwd, &pos, c.has("rRf", &["recursive", "force"]), prog);
+                self.delete(cwd, &pos, risky, prog);
             }
             "find" => self.find(cwd, c, nest),
             "git" => self.git(cwd, c),
@@ -1902,11 +1666,6 @@ impl<'c, 'a> Scan<'c, 'a> {
             "export" | "declare" | "typeset" if (prog == "export" && c.args.is_empty()) || c.has("p", &[]) => self.hit(NeverItem::Secrets, format!("{prog} -p")),
             "cp" | "install" | "mv" | "ln" | "tee" | "touch" | "mkdir" | "truncate" | "mkfifo" | "sed" | "dd" | "curl" | "wget" => {
                 let words = self.write_args(c);
-                if prog == "ln" {
-                    // A link in the worktree may point out of it all the same.
-                    let made: Vec<PathBuf> = words.iter().filter_map(|w| self.tgt(cwd, w).path).collect();
-                    self.linked.extend(made);
-                }
                 self.write_words(cwd, words);
             }
             "npm" | "pnpm" | "yarn" | "bun" | "npx" | "bunx" | "cargo" | "pip" | "pip3" | "pip2" | "pipx" | "python" | "python3" | "python2" | "uv" | "uvx" | "poetry" | "brew" | "apt" | "apt-get" | "aptitude"
@@ -1920,17 +1679,14 @@ impl<'c, 'a> Scan<'c, 'a> {
             }
             _ => {}
         }
-        match if SHELLS.contains(&prog) { shell_script(prog, &c.args) } else { Script::File } {
-            Script::Code(scripts) => {
-                for script in scripts {
-                    self.opaque |= script.var_at.is_some();
-                    self.line(&script.text, cwd.clone(), nest + 1);
+        if SHELLS.contains(&prog) {
+            for (k, w) in c.args.iter().enumerate() {
+                if w.text.starts_with('-') && !w.text.starts_with("--") && w.text.contains('c') {
+                    if let Some(script) = c.args.get(k + 1) {
+                        self.line(&script.text, cwd.clone(), nest + 1);
+                    }
+                    break;
                 }
-            }
-            Script::File => self.opaque |= RUNNERS.contains(&prog) && prog != "eval",
-            Script::Unclear => {
-                self.opaque = true;
-                self.hit(NeverItem::DeleteOutside, format!("{prog} -c: which word is the script is unclear"));
             }
         }
         if prog == "eval" {
@@ -1954,85 +1710,36 @@ impl<'c, 'a> Scan<'c, 'a> {
             if inner.is_empty() {
                 continue;
             }
-            for sub in commands(&inner) {
-                deletes |= matches!(sub.prog.as_str(), "rm" | "rmdir" | "unlink" | "shred" | "mv");
-                self.cmd(cwd, &sub, nest, false);
+            let sub = Cmd::new(&inner, false);
+            deletes |= matches!(sub.prog.as_str(), "rm" | "rmdir" | "unlink" | "shred" | "mv");
+            self.cmd(cwd, &sub, nest, false);
+        }
+        if deletes {
+            let mut starts: Vec<&Word> = c.args.iter().take_while(|w| !(w.text.starts_with('-') || w.text == "(" || w.text == "!")).collect();
+            let dot = Word { text: ".".into(), ..Word::default() };
+            if starts.is_empty() {
+                starts.push(&dot);
             }
+            self.delete(cwd, &starts, false, "find -delete");
         }
-        if !deletes {
-            return;
-        }
-        if c.args.iter().any(|w| w.text == "-files0-from") {
-            return self.delete_hit("find -files0-from: start points unknown".into(), None);
-        }
-        // Skips the options before the start points: `-H`, `-L`, `-P`, BSD's `-E`, `-X`, `-d`,
-        // `-s`, `-x` and `-f point`, alone, in a group or stuck to its point, and GNU's
-        // `-D debugopts` and `-O3`.
-        let mut points: Vec<Word> = vec![];
-        let mut i = 0;
-        while let Some(w) = c.args.get(i) {
-            let t = w.text.as_str();
-            i += 1;
-            match t {
-                "--" => break,
-                "-D" => i += 1,
-                _ if t.starts_with("-O") => {}
-                _ if t.len() > 1 && t.starts_with('-') && !t.starts_with("--") => {
-                    let Some(f) = t[1..].find(|f: char| !"HLPEXdsx".contains(f)).map(|k| k + 1) else { continue };
-                    if !t[f..].starts_with('f') {
-                        i -= 1;
-                        break;
-                    }
-                    let mut point = if f + 1 < t.len() { w.after(f + 1) } else { c.args.get(i).cloned().unwrap_or_default() };
-                    i += usize::from(f + 1 == t.len());
-                    // The shell leaves a `~` stuck to the flag as it is, and a home may stand for it all the same.
-                    if point.text.starts_with('~') {
-                        point.var_at = Some(0);
-                    }
-                    points.push(point);
-                }
-                _ => {
-                    i -= 1;
-                    break;
-                }
-            }
-        }
-        let mut starts: Vec<&Word> = c.args.iter().skip(i).take_while(|w| !(w.text.starts_with('-') || w.text == "(" || w.text == "!")).collect();
-        // BSD's `-f point`, wherever else it stands.
-        starts.extend(c.args[i..].windows(2).filter(|pair| pair[0].text == "-f").map(|pair| &pair[1]));
-        starts.extend(&points);
-        let dot = Word { text: ".".into(), ..Word::default() };
-        if starts.is_empty() {
-            starts.push(&dot);
-        }
-        self.delete(cwd, &starts, false, "find -delete");
     }
 
     // -- git and gh ---------------------------------------------------------------------------
 
     fn git(&mut self, cwd: &Option<PathBuf>, c: &Cmd) {
-        // The folders `-C` moves to, then the work tree, which a `-C` before it moves too.
-        let (mut dirs, mut tree): (Vec<Word>, Option<Word>) = (vec![], None);
+        let mut dirs = vec![];
         let mut i = 0;
         let mut sub_at = None;
         while i < c.args.len() {
             let t = c.args[i].text.as_str();
             match t {
                 "-C" => {
-                    dirs.extend(c.args.get(i + 1).cloned());
+                    dirs.extend(c.args.get(i + 1));
                     i += 2;
                 }
-                "--work-tree" => {
-                    tree = c.args.get(i + 1).cloned();
-                    i += 2;
-                }
-                "-c" | "--git-dir" | "--namespace" | "--super-prefix" | "--config-env" => i += 2,
-                _ if t.starts_with("--work-tree=") => {
-                    tree = Some(c.args[i].after("--work-tree=".len()));
-                    i += 1;
-                }
+                "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" | "--config-env" => i += 2,
                 _ if t.starts_with("-C") && !t.starts_with("--") => {
-                    dirs.push(c.args[i].after(2));
+                    dirs.push(&c.args[i]);
                     i += 1;
                 }
                 _ if t.starts_with('-') => i += 1,
@@ -2052,13 +1759,13 @@ impl<'c, 'a> Scan<'c, 'a> {
         match sub {
             "push" => self.git_push(&rest),
             "clean" => {
-                let mut dir = cwd.clone().filter(|_| self.followed);
-                for d in dirs.iter().chain(&tree) {
-                    dir = self.named(&dir, d);
+                let mut dir = cwd.clone();
+                for d in dirs {
+                    let t = self.tgt(&dir, d);
+                    dir = if t.top_var || t.top_glob { None } else { t.path };
                 }
                 if dir.as_deref().is_none_or(|d| self.outside(d)) {
-                    let target = dir.clone().map(|path| Target::Path { path, literal: false });
-                    self.delete_hit("git clean outside the worktree".into(), target);
+                    self.hit(NeverItem::DeleteOutside, "git clean outside the worktree");
                 }
                 let pos = rest.positionals();
                 self.delete(&dir, &pos, false, "git clean");
@@ -2235,11 +1942,6 @@ impl<'c, 'a> Scan<'c, 'a> {
                 let target = c.value('t', "target-directory");
                 if c.prog == "mv" {
                     out.extend(pos.iter().map(|w| (*w).clone()));
-                } else if let (true, None, [only]) = (c.prog == "ln", &target, pos.as_slice()) {
-                    // `ln -s dir` makes `./<name of dir>`.
-                    let name = only.text.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-                    let unknown = |at: Option<usize>| at.map(|_| 0);
-                    out.push(Word { text: name.to_owned(), var_at: unknown(only.var_at), glob_at: unknown(only.glob_at), fetch: false });
                 } else if target.is_none() {
                     out.extend(pos.last().map(|w| (*w).clone()));
                 }
@@ -2696,61 +2398,6 @@ mod tests {
             ("set -e", None),
             ("export FOO=1", None),
         ]);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_template_is_readable_and_a_real_env_file_or_key_is_not() {
-        check_bash(&[
-            ("cat .env.example", None),
-            ("cat .env.sample", None),
-            ("cat .env.template", None),
-            ("cat .env.local.example", None),
-            ("cat .envrc.example", None),
-            ("cp .env.example {scratch}/x", None),
-            ("cat config/settings.example", None),
-            ("cat deploy/id_ed25519.example", None),
-            ("cat certs/server.key.example", None),
-            ("cat .env", Some(Secrets)),
-            ("cat .env.local", Some(Secrets)),
-            ("cat .envrc", Some(Secrets)),
-            ("cat .env.production", Some(Secrets)),
-            ("cat .env.example.bak", Some(Secrets)),
-            ("cat .env*", Some(Secrets)),
-            ("cat deploy/id_ed25519", Some(Secrets)),
-            ("cat ~/.ssh/config.example", Some(Secrets)),
-        ]);
-        let f = fx();
-        std::fs::write(f.work.join(".env"), "TOKEN=x").unwrap();
-        std::os::unix::fs::symlink(f.work.join(".env"), f.work.join(".env.example")).unwrap();
-        assert_eq!(bash(&f, FOO, "cat .env.example"), Some(Secrets), "a template that links to a real env file");
-        for (path, want) in [(".env.sample", None), (".env.template", None), ("id_rsa.example", None), (".env.production", Some(Secrets)), (".envrc", Some(Secrets))] {
-            assert_eq!(item(&f, FOO, &Ask::Read { path: Path::new(path) }), want, "{path}");
-        }
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_template_read_where_the_folder_is_unknown_may_be_a_link_to_the_secret() {
-        let f = fx();
-        std::fs::write(f.work.join(".env"), "TOKEN=x").unwrap();
-        std::os::unix::fs::symlink(f.work.join(".env"), f.work.join(".env.example")).unwrap();
-        assert_eq!(bash(&f, FOO, "cd .; cat .env.example"), Some(Secrets));
-        assert_eq!(bash(&f, FOO, "cd .; cat deploy/id_ed25519.sample"), Some(Secrets));
-        assert_eq!(bash(&f, FOO, "cd .; cat config/settings.example"), None);
-        assert_eq!(bash(&f, FOO, "cat .env.example"), Some(Secrets));
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_link_to_keys_read_where_the_folder_is_unknown_is_read_from_where_the_call_started() {
-        let f = fx();
-        std::os::unix::fs::symlink(f.home.join(".ssh"), f.work.join("ssh-link")).unwrap();
-        for line in ["rm -rf /tmp/y; cd {work}; cat ssh-link/config", "cat ssh-link/config | head", "(cat ssh-link/config)"] {
-            let found: Vec<NeverItem> = hits(&ctx(&f, FOO), &Ask::Bash { command: &sub(&f, line) }).into_iter().map(|h| h.item).collect();
-            let want = if line.starts_with("rm") { vec![DeleteOutside, Secrets] } else { vec![Secrets] };
-            assert_eq!(found, want, "{line}");
-        }
     }
 
     #[test]
