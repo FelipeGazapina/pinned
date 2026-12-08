@@ -5397,7 +5397,7 @@ impl Machine {
     /// never comes through here, the user's global orchestrator in Full access, or the session in
     /// Full access here that opened it or started it as its worker.
     fn may_drive(&self, asker: &Asker, tab: &str, cmd: &str, turns_on: bool) -> Result<(), String> {
-        let (full, opener) = self.tab(tab, |t| (t.in_full_access(), t.opened_by.clone().or_else(|| t.spawned_by.clone())))?;
+        let (full, openers) = self.tab(tab, |t| (t.in_full_access(), [t.opened_by.clone(), t.spawned_by.clone()]))?;
         if !(full || turns_on) || asker.global {
             return Ok(());
         }
@@ -5409,7 +5409,7 @@ impl Machine {
                 ))
             }
             Some(_) if !asker.full => "your own session asks for permissions".to_owned(),
-            Some(by) if opener.as_ref() == Some(by) => return Ok(()),
+            Some(by) if openers.iter().flatten().any(|opener| opener == by) => return Ok(()),
             Some(_) => format!("{tab} is no worker your session started"),
         };
         Err(format!(
@@ -17507,6 +17507,25 @@ while True:
         assert_eq!(m.view(&owner).unwrap().cwd, path, "a refused move moved it");
         let moved = act_with(&m, "", true, true, moving).unwrap();
         assert_eq!(m.view(&owner).unwrap().cwd, moved.as_str().unwrap());
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A tab in Full access that one session opened and another started as its worker takes a
+    /// prompt from either of them, in Full access, and from no other.
+    #[test]
+    #[cfg(unix)]
+    fn the_session_that_opened_a_tab_and_the_one_that_started_it_both_drive_it() {
+        let (m, dir, claude, path, _, _) = full_and_auto("drive-opener-and-starter");
+        let (opener, starter, other) = (m.open_tab(Some(path.clone()), true).unwrap(), m.open_tab(Some(path.clone()), true).unwrap(), m.open_tab(Some(path.clone()), true).unwrap());
+        let tab = m.open_tab(Some(path.clone()), true).unwrap();
+        m.tab(&tab, |t| (t.opened_by, t.spawned_by) = (Some(opener.clone()), Some(starter.clone()))).unwrap();
+        m.start_claude(&tab, 80, 24).unwrap();
+        assert!(skips_permissions(&started(&claude, &tab)));
+        let prompt = |caller: &str| act_with(&m, caller, false, false, json!({ "cmd": "prompt", "tab": tab, "text": "Ship it." }));
+        assert!(prompt(&opener).is_ok(), "the session that opened it");
+        assert!(prompt(&starter).is_ok(), "the session that started it as its worker");
+        assert_eq!(prompt(&other), refused_on_full("prompt", &tab, "runs", &format!("{tab} is no worker your session started")));
         m.quit();
         let _ = std::fs::remove_dir_all(dir);
     }
