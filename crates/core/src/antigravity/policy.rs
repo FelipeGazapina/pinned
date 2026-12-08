@@ -464,6 +464,39 @@ mod tests {
         call("Bash", json!({ "command": command }))
     }
 
+    /// The settings pinned writes for the global orchestrator and a Captain keep them, in bypass
+    /// mode too, from writing the files that say which MCP servers and settings a session loads.
+    #[test]
+    fn pinned_s_settings_keep_the_global_orchestrator_and_a_captain_from_writing_what_a_session_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("app");
+        std::fs::create_dir_all(cwd.join("sub/.claude")).unwrap();
+        let exe = Path::new("/Applications/pinned.app/Contents/MacOS/pinned");
+        let (global, captain) = (dir.path().join("global.json"), dir.path().join("captain.json"));
+        crate::hooks::write_global_settings(&global, exe).unwrap();
+        crate::hooks::write_captain_settings(&captain, exe).unwrap();
+        let verdict = |settings: &Path, call: &Call| {
+            let flags = Flags { settings: vec![serde_json::from_slice(&std::fs::read(settings).unwrap()).unwrap()], ..Flags::default() };
+            Settings::read(&dir.path().join("home"), &cwd, true, &flags).verdict(call, &cwd, Mode::Bypass, &[], Said::default())
+        };
+        let denied = |tool: &str| Verdict::Deny(format!("Permission to use {tool} was denied by this session's settings."));
+        let file_call = |tool: &str, file: &str| call(tool, json!({ "file_path": cwd.join(file).display().to_string() }));
+
+        for settings in [&global, &captain] {
+            for file in [".mcp.json", ".claude/settings.json", ".claude/settings.local.json", "sub/.mcp.json", "sub/.claude/settings.local.json"] {
+                assert_eq!([verdict(settings, &file_call("Edit", file)), verdict(settings, &file_call("Write", file))], [denied("Edit"), denied("Write")], "{file}");
+            }
+            assert_eq!(verdict(settings, &file_call("Edit", "src/a.rs")), Verdict::Allow, "every other file stays open in bypass mode");
+        }
+        for command in ["echo {} > .mcp.json", "tee .claude/settings.json", "sed -i s/a/b/ .claude/settings.local.json", "cp /tmp/x .mcp.json", "mv new.json sub/.claude/settings.json"] {
+            assert_eq!(verdict(&captain, &bash(command)), denied("Bash"), "{command}");
+        }
+        for command in ["jq . .mcp.json 2>/dev/null", "cp .mcp.json old.mcp.json", "cat .claude/settings.json"] {
+            assert_eq!(verdict(&captain, &bash(command)), Verdict::Allow, "{command}");
+        }
+        assert_eq!(verdict(&global, &bash("ls")), denied("Bash"), "the global orchestrator runs no Bash at all");
+    }
+
     #[test]
     fn a_rule_covers_the_calls_it_names() {
         let cwd = Path::new("/w");

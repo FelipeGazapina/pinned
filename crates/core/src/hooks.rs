@@ -38,9 +38,19 @@ const GUARDED: &str = "Read|Write|Edit|MultiEdit|Grep|Glob|LS";
 /// Global Orchestrator may not write.
 const PROTECTED: [&str; 3] = [".mcp.json", ".claude/settings.local.json", ".claude/settings.json"];
 
-/// Whether `path` is one of the `PROTECTED` files, in any folder.
+/// Whether `path` is one of the `PROTECTED` files, in any folder. macOS and Windows find a file
+/// under any case of its name, so there `.MCP.json` is `.mcp.json`.
 pub fn protected(path: &Path) -> bool {
-    PROTECTED.iter().any(|file| path.ends_with(file))
+    protected_by_case(path, cfg!(any(target_os = "macos", windows)))
+}
+
+fn protected_by_case(path: &Path, any_case: bool) -> bool {
+    let same = |a: &std::ffi::OsStr, b: &std::ffi::OsStr| if any_case { a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase() } else { a == b };
+    PROTECTED.iter().any(|file| {
+        let file: Vec<_> = Path::new(file).iter().collect();
+        let tail: Vec<_> = path.iter().collect();
+        tail.len() >= file.len() && tail[tail.len() - file.len()..].iter().zip(&file).all(|(a, b)| same(a, b))
+    })
 }
 
 /// An Edit deny rule covers Write and NotebookEdit and holds in bypass mode too. `//**/` reaches
@@ -1033,13 +1043,24 @@ mod tests {
         assert_eq!(compaction_of(None), None);
     }
 
+    #[test]
+    fn a_protected_file_is_protected_under_any_case_where_the_file_system_finds_it_by_any_case() {
+        for path in ["/w/.MCP.JSON", "/w/.Claude/settings.local.json", "/w/sub/.claude/Settings.json"] {
+            assert!(protected_by_case(Path::new(path), true), "{path}");
+            assert!(!protected_by_case(Path::new(path), false), "{path} is another file where case tells names apart");
+        }
+        for path in ["/w/old.mcp.json", "/w/claude/settings.json", "/w/.claude/settings.json.bak"] {
+            assert!(!protected_by_case(Path::new(path), true), "{path}");
+        }
+        assert_eq!(protected(Path::new("/w/.MCP.json")), cfg!(any(target_os = "macos", windows)));
+    }
+
     #[cfg(unix)]
     #[test]
-    fn the_global_orchestrators_settings_take_bash_away_and_guard_its_file_tools() {
+    fn the_global_orchestrators_settings_guard_its_file_tools() {
         let file = std::env::temp_dir().join(format!("pinned-global-settings-{}.json", std::process::id()));
         write_global_settings(&file, Path::new("/Applications/pinned.app/Contents/MacOS/pinned")).unwrap();
         let settings: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        assert_eq!(settings["permissions"]["deny"], serde_json::json!(["Bash", "NotebookEdit", "Edit(//**/.mcp.json)", "Edit(//**/.claude/settings.local.json)", "Edit(//**/.claude/settings.json)"]));
         assert_eq!(
             settings["hooks"]["PreToolUse"],
             serde_json::json!([{ "matcher": "Read|Write|Edit|MultiEdit|Grep|Glob|LS", "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' guard" }] }])

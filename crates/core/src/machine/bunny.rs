@@ -360,7 +360,7 @@ impl Machine {
             }
         }
         // Full access does not reach the files that say which MCP servers and settings a session loads.
-        if write && (crate::hooks::protected(&resolved) || dunce::canonicalize(&resolved).is_ok_and(|real| crate::hooks::protected(&real))) {
+        if write && (crate::hooks::protected(&resolved) || crate::repo_look::resolve(&resolved).is_some_and(|real| crate::hooks::protected(&real))) {
             return Err(format!("`{raw_path}` says which MCP servers or settings a session loads, which Bunny tools never write"));
         }
         Ok(resolved)
@@ -1315,6 +1315,14 @@ mod tests {
         for protected in [".claude/settings.json", ".claude/settings.local.json", ".mcp.json"] {
             assert_eq!(fetch(&tab, protected), Err(format!("`{protected}` says which MCP servers or settings a session loads, which Bunny tools never write")), "full access does not reach it");
             assert!(!workspace.join(protected).exists(), "{protected}");
+        }
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(workspace.join(".claude")).unwrap();
+            std::os::unix::fs::symlink(workspace.join(".claude"), workspace.join("claude_link")).unwrap();
+            let linked = "claude_link/settings.local.json";
+            assert_eq!(fetch(&tab, linked), Err(format!("`{linked}` says which MCP servers or settings a session loads, which Bunny tools never write")), "a folder linked to .claude reaches it");
+            assert!(!workspace.join(".claude/settings.local.json").exists());
         }
         fetch(&tab, &outside_drop).expect("a run in full access reaches any path");
         let full_tab = m.open_tab(Some(workspace.display().to_string()), true).unwrap();
