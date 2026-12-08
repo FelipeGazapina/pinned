@@ -49,7 +49,7 @@ test("each preset profiles as itself, a changed knob makes it custom and context
   assert.equal(tasteProfile(reordered), "aggressive", "a provider left undefined is no provider");
 });
 
-test("a project keeps only what differs from the Captains, merges later sets and drops an empty patch", () => {
+test("a project keeps only what differs from the base rule, merges later sets and drops an empty patch", () => {
   const { tasteSetField } = taste();
   let tastes = tasteSetField(defaults(), site, "parallel", 4);
   tastes = tasteSetField(tastes, site, "autonomy", "decide_and_tell");
@@ -61,7 +61,7 @@ test("a project keeps only what differs from the Captains, merges later sets and
   assert.deepEqual(here(tastes.captains), fixture.presets.balanced, "a project edit leaves the Captains alone");
 });
 
-test("a project resolves as the Captains with its patch on top", () => {
+test("a project resolves as the base rule with its patch on top", () => {
   const { tasteResolve } = taste();
   const tastes = { ...defaults({ [SITE]: { parallel: 5, autonomy: "report_at_end" } }), captains: fixture.presets.economical };
   assert.deepEqual(here(tasteResolve(tastes, site)), {
@@ -75,11 +75,11 @@ test("a project resolves as the Captains with its patch on top", () => {
     skills: [],
     context: [],
   });
-  assert.equal(tasteResolve(tastes, { kind: "project", repo: "github.com/acme/api" }).parallel, 2, "a project with no patch is the Captains'");
-  assert.equal(tasteResolve(tastes, { kind: "orchestrator" }).parallel, 5);
+  assert.equal(tasteResolve(tastes, { kind: "project", repo: "github.com/acme/api" }).parallel, 2, "a project with no patch is the base rule");
+  assert.deepEqual(here(tasteResolve(tastes, { kind: "orchestrator" })), here(tastes.captains), "an older app's orchestrator scope is the base rule");
 });
 
-test("a Captains edit leaves each project's own fields alone, as Rust's set does", () => {
+test("a base rule edit leaves each project's own fields alone, as Rust's set does", () => {
   const { tasteSetField, tasteApplyProfile, tasteResolve } = taste();
   const start = defaults({ [SITE]: { parallel: 4, review_diffs: false, autonomy: "report_at_end" } });
   let tastes = start;
@@ -91,20 +91,20 @@ test("a Captains edit leaves each project's own fields alone, as Rust's set does
   assert.deepEqual(here(tastes.projects), here(start.projects));
 });
 
-test("a reset makes a project inherit the field again, and the orchestrator has nothing to reset", () => {
+test("a reset makes a project inherit the field again, and the base rule has no workers at once to reset", () => {
   const { tasteResetField } = taste();
   const tastes = defaults({ [SITE]: { parallel: 4, review_diffs: false } });
   const once = tasteResetField(tastes, site, "parallel");
   assert.deepEqual(here(once.projects), { [SITE]: { review_diffs: false } });
   assert.deepEqual(here(tasteResetField(once, site, "review_diffs").projects), {});
-  assert.deepEqual(here(tasteResetField(tastes, { kind: "orchestrator" }, "parallel")), here(tastes));
+  assert.deepEqual(here(tasteResetField(tastes, captains, "parallel")), here(tastes));
 });
 
 test("a profile sets every knob and keeps skills and context, pruned on a project", () => {
   const { tasteApplyProfile } = taste();
   const noted = { ...fixture.presets.balanced, context: ["Deploys go through the VPS."] };
-  const orchestrated = tasteApplyProfile({ ...defaults(), orchestrator: noted }, { kind: "orchestrator" }, "economical");
-  assert.deepEqual(here(orchestrated.orchestrator), { ...fixture.presets.economical, context: ["Deploys go through the VPS."] });
+  const based = tasteApplyProfile({ ...defaults(), captains: noted }, captains, "economical");
+  assert.deepEqual(here(based.captains), { ...fixture.presets.economical, context: ["Deploys go through the VPS."] });
 
   const aggressive = tasteApplyProfile(defaults({ [SITE]: { parallel: 4, context: ["Releases go out on Fridays."] } }), site, "aggressive");
   assert.deepEqual(here(aggressive.projects), {
@@ -129,7 +129,7 @@ test("an unchanged draft saves nothing", () => {
   assert.deepEqual(here(tasteSaveCalls(saved, JSON.parse(JSON.stringify(saved)))), []);
 });
 
-test("a Captains change sends only the fields it changed and touches no project", () => {
+test("a base rule change sends only the fields it changed and touches no project", () => {
   const { tasteSaveCalls, tasteSetField } = taste();
   const saved = defaults({ [SITE]: { parallel: 4, review_diffs: false } });
   const draft = tasteSetField(tasteSetField(saved, captains, "parallel", 4), captains, "second_opinion", true);
@@ -142,7 +142,7 @@ test("a Captains change sends only the fields it changed and touches no project"
 const escalation = { escalate_breaking_change: true, escalate_process_failure: true, escalate_over_lines: 500, escalate_areas: ["Release and version bumps", "CI and deploy config", "Sign-in, tokens and secrets"] };
 const escalating = (projects = {}) => ({ ...defaults(projects), orchestrator: { ...fixture.presets.balanced, ...escalation }, captains: { ...fixture.presets.balanced, ...escalation } });
 
-test("a changed escalation setting saves with the Captains, and only what changed", () => {
+test("a changed escalation setting saves with the base rule, and only what changed", () => {
   const { tasteSaveCalls, tasteSetField } = taste();
   const saved = escalating();
   let draft = tasteSetField(saved, captains, "escalate_over_lines", 750);
@@ -176,7 +176,7 @@ test("the escalation settings leave the profile as it was, and a profile leaves 
 /** Manage only off, which the fixture's presets leave out: the tests below turn it on. */
 const managing = (projects = {}) => ({ ...defaults(projects), orchestrator: { ...fixture.presets.balanced, manage_only: false }, captains: { ...fixture.presets.balanced, manage_only: false } });
 
-test("manage_only saves with the Captains or a project, and a project's Reset makes it inherit again", () => {
+test("manage_only saves with the base rule or a project, and a project's Reset makes it inherit again", () => {
   const { tasteSaveCalls, tasteSetField, tasteResetField, tasteResolve } = taste();
   const saved = managing();
   assert.deepEqual(here(tasteSaveCalls(saved, tasteSetField(saved, captains, "manage_only", true))), [{ cmd: "set_taste", scope: { kind: "captains" }, patch: { manage_only: true } }]);
@@ -202,13 +202,12 @@ test("manage_only leaves the profile as it was, and a profile leaves it alone", 
 test("a rebase makes unsaved edits again over the tastes another device saved", () => {
   const { tasteRebase, tasteSetField, tasteResetField } = taste();
   const saved = defaults({ [SITE]: { parallel: 4, review_diffs: false } });
-  let draft = tasteSetField(saved, { kind: "orchestrator" }, "autonomy", "ask_first");
+  let draft = tasteSetField(saved, captains, "autonomy", "ask_first");
   draft = tasteResetField(draft, site, "review_diffs");
   const fresh = { ...defaults({ [SITE]: { parallel: 4, review_diffs: false, context: ["Releases go out on Fridays."] } }), captains: { ...fixture.presets.balanced, parallel: 6 } };
   const rebased = tasteRebase(saved, draft, fresh);
   assert.deepEqual(here(rebased.projects), { [SITE]: { parallel: 4, context: ["Releases go out on Fridays."] } });
-  assert.equal(rebased.captains.parallel, 6);
-  assert.equal(rebased.orchestrator.autonomy, "ask_first");
+  assert.deepEqual([rebased.captains.parallel, rebased.captains.autonomy], [6, "ask_first"]);
 });
 
 test("a project override and a project reset save as a reset, then one set of the changed fields", () => {
@@ -216,9 +215,9 @@ test("a project override and a project reset save as a reset, then one set of th
   const saved = defaults({ [SITE]: { parallel: 4, review_diffs: false } });
   let draft = tasteResetField(saved, site, "review_diffs");
   draft = tasteSetField(draft, site, "autonomy", "ask_first");
-  draft = tasteSetField(draft, { kind: "orchestrator" }, "second_opinion", true);
+  draft = tasteSetField(draft, captains, "second_opinion", true);
   assert.deepEqual(here(tasteSaveCalls(saved, draft)), [
-    { cmd: "set_taste", scope: { kind: "orchestrator" }, patch: { second_opinion: true } },
+    { cmd: "set_taste", scope: captains, patch: { second_opinion: true } },
     { cmd: "reset_taste_field", scope: { kind: "project", repo: SITE }, field: "review_diffs" },
     { cmd: "set_taste", scope: { kind: "project", repo: SITE }, patch: { autonomy: "ask_first" } },
   ]);
@@ -330,7 +329,7 @@ test("a listed machine shows by name, and one the account lost shows struck out 
   assert.deepEqual(rows.map(placementLoad), ["", "", "2 of 5 workers"]);
 });
 
-test("a changed policy saves in the Captains' call, beside their other changes, and an unchanged one saves nothing", () => {
+test("a changed policy saves in the base rule's call, beside their other changes, and an unchanged one saves nothing", () => {
   const { tasteSaveCalls, tasteSetField } = taste();
   const saved = { ...defaults(), placement: policy({ prefer: ["mini"] }) };
   assert.deepEqual(here(tasteSaveCalls(saved, JSON.parse(JSON.stringify(saved)))), []);
@@ -367,30 +366,31 @@ test("the box size is the project's, else the account's, else small; the account
   assert.deepEqual(here(tasteSaveCalls(account, tasteResetField(account, captains, "box_size"))), [{ cmd: "reset_taste_field", scope: captains, field: "box_size" }]);
 });
 
-test("an agent's change of the Captains reads as each field's label, its value now and the proposed one, in the page's words", () => {
+test("an agent's change of the base rule reads as each field's label, its value now and the proposed one, in the page's words", () => {
   const { tasteProposal } = taste();
   const proposal = tasteProposal(defaults(), "set_taste", { scope: captains, patch: { parallel: 3, autonomy: "ask_first" } });
   assert.deepEqual(here(proposal), {
-    scope: "Captains (all)",
+    scope: "the base rule",
     rows: [
       { field: "parallel", label: "Workers at once", now: "5", next: "3" },
       { field: "autonomy", label: "Autonomy", now: "Decide and tell", next: "Ask first" },
     ],
   });
-  assert.equal(tasteProposal(defaults(), "set_taste", { scope: { kind: "orchestrator" }, patch: {} }).scope, "the Orchestrator");
+  const older = { ...defaults(), orchestrator: { ...fixture.presets.balanced, parallel: 1 } };
+  assert.deepEqual(here(tasteProposal(older, "set_taste", { scope: { kind: "orchestrator" }, patch: { parallel: 3 } })), { scope: "the base rule", rows: [{ field: "parallel", label: "Workers at once", now: "5", next: "3" }] }, "an older app's orchestrator scope is the base rule");
 });
 
-test("a project's change shows the value it has now, its own or the Captains' it inherits", () => {
+test("a project's change shows the value it has now, its own or the base rule's it inherits", () => {
   const { tasteProposal } = taste();
   const asked = { scope: site, patch: { parallel: 3 } };
   assert.deepEqual(here(tasteProposal(defaults(), "set_taste", asked)), { scope: "Captain site", rows: [{ field: "parallel", label: "Workers at once", now: "5", next: "3" }] });
   assert.equal(tasteProposal(defaults({ [SITE]: { parallel: 4 } }), "set_taste", asked).rows[0].now, "4");
 });
 
-test("a reset reads as what the project inherits from the Captains, or the built-in default for the Captains", () => {
+test("a reset reads as what the project inherits from the base rule, or the built-in default for the base rule", () => {
   const { tasteProposal } = taste();
   const tastes = defaults({ [SITE]: { parallel: 4 } });
-  assert.deepEqual(here(tasteProposal(tastes, "reset_taste_field", { scope: site, field: "parallel" }).rows), [{ field: "parallel", label: "Workers at once", now: "4", next: "Inherits 5 from Captains (all)" }]);
+  assert.deepEqual(here(tasteProposal(tastes, "reset_taste_field", { scope: site, field: "parallel" }).rows), [{ field: "parallel", label: "Workers at once", now: "4", next: "Inherits 5 from the base rule" }]);
   assert.deepEqual(here(tasteProposal(tastes, "reset_taste_field", { scope: captains, field: "parallel" }).rows), [{ field: "parallel", label: "Workers at once", now: "5", next: "Built-in default" }]);
 });
 
@@ -399,7 +399,7 @@ test("a field the page has no words for shows by its JSON name and value, and wi
   assert.deepEqual(here(tasteProposal(defaults(), "set_taste", { scope: captains, patch: { bogus: { deep: [1] } } }).rows), [{ field: "bogus", label: "bogus", now: "Not set", next: '{"deep":[1]}' }]);
   assert.deepEqual(here(tasteProposal(defaults(), "set_taste", { scope: captains, patch: { toString: 1 } }).rows), [{ field: "toString", label: "toString", now: "Not set", next: "1" }], "a key inherited by every object is still only a name");
   assert.deepEqual(here(tasteProposal(null, "set_taste", { scope: captains, patch: { parallel: 3 } }).rows), [{ field: "parallel", label: "Workers at once", now: "unknown", next: "3" }]);
-  assert.deepEqual(here(tasteProposal(null, "reset_taste_field", { scope: site, field: "parallel" }).rows), [{ field: "parallel", label: "Workers at once", now: "unknown", next: "Inherits from Captains (all)" }]);
+  assert.deepEqual(here(tasteProposal(null, "reset_taste_field", { scope: site, field: "parallel" }).rows), [{ field: "parallel", label: "Workers at once", now: "unknown", next: "Inherits from the base rule" }]);
 });
 
 test("args it can't read give no rows and never throw: no scope, an unknown scope, no patch, a patch that is no object, no field", () => {
@@ -409,10 +409,10 @@ test("args it can't read give no rows and never throw: no scope, an unknown scop
   assert.deepEqual(none("set_taste", { scope: { kind: "team" }, patch: { parallel: 3 } }), { scope: null, rows: [] });
   assert.deepEqual(none("set_taste", { scope: { kind: "project" }, patch: { parallel: 3 } }), { scope: null, rows: [] });
   assert.deepEqual(none("set_taste", null), { scope: null, rows: [] });
-  assert.deepEqual(none("set_taste", { scope: captains }), { scope: "Captains (all)", rows: [] });
-  assert.deepEqual(none("set_taste", { scope: captains, patch: "parallel" }), { scope: "Captains (all)", rows: [] });
-  assert.deepEqual(none("set_taste", { scope: captains, patch: [3] }), { scope: "Captains (all)", rows: [] });
-  assert.deepEqual(none("reset_taste_field", { scope: captains }), { scope: "Captains (all)", rows: [] });
+  assert.deepEqual(none("set_taste", { scope: captains }), { scope: "the base rule", rows: [] });
+  assert.deepEqual(none("set_taste", { scope: captains, patch: "parallel" }), { scope: "the base rule", rows: [] });
+  assert.deepEqual(none("set_taste", { scope: captains, patch: [3] }), { scope: "the base rule", rows: [] });
+  assert.deepEqual(none("reset_taste_field", { scope: captains }), { scope: "the base rule", rows: [] });
 });
 
 test("each value reads as the page words it, and one it doesn't know as its JSON", () => {
@@ -499,7 +499,7 @@ test("a rebase keeps an unsaved profile edit over the profiles another device sa
 /** Tastes from a hub that has the default model, unset everywhere. */
 const modelled = (projects = {}) => ({ ...defaults(projects), orchestrator: { ...fixture.presets.balanced, default_model: null }, captains: { ...fixture.presets.balanced, default_model: null } });
 
-test("a default model saves with the Captains, clears with a reset, and a project inherits it unless it sets its own", () => {
+test("a default model saves with the base rule, clears with a reset, and a project inherits it unless it sets its own", () => {
   const { tasteSaveCalls, tasteSetField, tasteResetField, tasteResolve, tasteProfile } = taste();
   const sonnet = { model: "claude-sonnet-5-5" };
   const haiku = { model: "claude-haiku-5-5" };
