@@ -890,7 +890,7 @@ async fn run(shared: Arc<Shared>, creds: Credentials, machine: Arc<Machine>, ver
             _ = stopped.changed() => break,
         }
     }
-    machine.set_hub_http(None);
+    machine.forget_hub();
     machine.unsubscribe(listener);
 }
 
@@ -1148,8 +1148,27 @@ pub fn is_unknown_command(err: &str) -> bool {
     err.contains("can't answer that")
 }
 
+/// An account removal the hub sent without the workflows on the account. A hub that checks them
+/// always sends them, so this hub is older and forwards the removal as every hub did before the
+/// check: it goes on held to what this machine sees, with no workflows of the hub's. A removal
+/// without them that does not come from the hub is still refused while the machine is linked.
+fn from_an_older_hub(call: Call) -> Call {
+    match call {
+        Call::RemoveAccount { account, workflows: None, token_only: false } => Call::RemoveAccount { account, workflows: Some(Vec::new()), token_only: false },
+        Call::ActFor { caller, mut call } if matches!(serde_json::from_value(call.clone()), Ok(Call::RemoveAccount { workflows: None, token_only: false, .. })) => {
+            call["workflows"] = Value::Array(Vec::new());
+            Call::ActFor { caller, call }
+        }
+        call => call,
+    }
+}
+
 fn answer(shared: &Arc<Shared>, machine: &Arc<Machine>, out: &channel::UnboundedSender<Outgoing>, calls: &mpsc::Sender<(u64, Call)>, frame: &str, version: &str) {
-    match serde_json::from_str::<ToMachine>(frame) {
+    let parsed = serde_json::from_str::<ToMachine>(frame).map(|frame| match frame {
+        ToMachine::Call { id, call } => ToMachine::Call { id, call: from_an_older_hub(call) },
+        frame => frame,
+    });
+    match parsed {
         // The hub alone gets the token, in its reply: no other caller of this machine does.
         Ok(ToMachine::Call { id, call: Call::SetupToken { account } }) => {
             let (shared, machine) = (shared.clone(), machine.clone());
@@ -1321,6 +1340,66 @@ mod tests {
         let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(saved, serde_json::json!({ "hashes": {}, "agreed": {}, "claude_homes": {} }));
         assert_eq!(std::fs::read(dir.join("sync.json.damaged")).unwrap(), b"");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_hub_hears_the_account_ids_while_the_call_queue_waits_on_a_starting_session() {
+        let dir = std::env::temp_dir().join(format!("pinned-link-{}-account-ids", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let machine = Machine::new(crate::machine::tests::launch(), Some(dir.clone()), None, |_| {});
+        let shared = Arc::new(Shared::default());
+        let (out, mut frames) = channel::unbounded_channel();
+        shared.connect_out(out.clone());
+        let (calls, _held_by_a_start) = mpsc::channel();
+        let frame = serde_json::to_string(&ToMachine::Call { id: 2, call: Call::AccountIds }).unwrap();
+        super::answer(&shared, &machine, &out, &calls, &frame, "0.0.0-test");
+        let start = Instant::now();
+        let reply = loop {
+            match frames.try_recv() {
+                Ok(sent) => break Some(serde_json::from_str::<Value>(&sent.text).unwrap()),
+                Err(_) if start.elapsed() > Duration::from_secs(10) => break None,
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        assert_eq!(reply, Some(serde_json::json!({ "type": "reply", "id": 2, "ok": ["claude", "codex", "cursor", "antigravity"] })));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_hub_older_than_the_workflows_check_still_removes_an_account_as_before() {
+        let dir = std::env::temp_dir().join(format!("pinned-link-{}-older-hub-removes", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let machine = Machine::new(crate::machine::tests::launch(), Some(dir.clone()), None, |_| {});
+        machine.set_hub(Arc::new(|_| Err(OFFLINE.into())));
+        let shared = Arc::new(Shared::default());
+        let (out, mut frames) = channel::unbounded_channel();
+        shared.connect_out(out.clone());
+        let (calls, queued) = mpsc::channel();
+        let mut hub_sends = |id: u64, call: Value| {
+            super::answer(&shared, &machine, &out, &calls, &serde_json::json!({ "type": "call", "id": id, "call": call }).to_string(), "0.0.0-test");
+            while let Ok((id, call)) = queued.try_recv() {
+                finish_call(&shared, &machine, id, call);
+            }
+            let start = Instant::now();
+            loop {
+                match frames.try_recv() {
+                    Ok(sent) => break serde_json::from_str::<Value>(&sent.text).unwrap(),
+                    Err(_) if start.elapsed() > Duration::from_secs(10) => panic!("no reply to {id}"),
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        };
+        let ids = |machine: &Machine| machine.call(Call::AccountIds).unwrap();
+
+        assert_eq!(machine.call(Call::RemoveAccount { account: "codex".into(), workflows: None, token_only: false }), Err(crate::machine::REMOVE_THROUGH_THE_HUB.into()), "not from the hub, the machine still waits for it");
+        assert_eq!(hub_sends(1, serde_json::json!({ "cmd": "remove_account", "account": "codex" })), serde_json::json!({ "type": "reply", "id": 1, "ok": null }));
+        assert_eq!(ids(&machine), serde_json::json!(["claude", "cursor", "antigravity"]));
+        let agent_asks = serde_json::json!({ "cmd": "act_for", "caller": "tab-1", "call": { "cmd": "remove_account", "account": "antigravity" } });
+        assert_eq!(hub_sends(2, agent_asks), serde_json::json!({ "type": "reply", "id": 2, "ok": null }), "an agent's removal the older hub forwards after the owner approved it");
+        assert_eq!(ids(&machine), serde_json::json!(["claude", "cursor"]));
         let _ = std::fs::remove_dir_all(dir);
     }
 

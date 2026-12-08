@@ -277,6 +277,11 @@ impl BoxRow {
         named.filter(|name| !name.is_empty()).map_or_else(accounts::default_account, str::to_owned)
     }
 
+    /// The name its machine carries in the app, as its tab does.
+    pub fn name(&self) -> String {
+        machine_name(&self.spec)
+    }
+
     pub fn remains(&self) -> Remains {
         Remains { id: self.id.clone(), account: self.account, machine: self.machine, upstash: self.upstash.clone(), why: format!("{:?}", self.phase) }
     }
