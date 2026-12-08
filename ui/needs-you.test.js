@@ -236,7 +236,7 @@ test("an agent's way of working change reads as its scope, a row per field from 
   const rows = (html) => [...html.matchAll(/<li aria-label="([^"]*)">([\s\S]*?)<\/li>/g)].map(([, aria, row]) => [text(aria), text(row)]);
   const reason = (html) => text(html.match(/<p class="agent-reason">([\s\S]*?)<\/p>/)?.[1] ?? "") || null;
   const card = shown(run, "agent:c7");
-  assert.equal(card.name, "Change the way of working of Captains (all)");
+  assert.equal(card.name, "Change the way of working of the base rule");
   assert.deepEqual(rows(card.html), [
     ["Workers at once: from 5 to 3", "Workers at once: 5 → 3"],
     ["Autonomy: from Decide and tell to Ask first", "Autonomy: Decide and tell → Ask first"],

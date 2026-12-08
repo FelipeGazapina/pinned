@@ -125,7 +125,7 @@ impl TestHub {
         std::fs::create_dir_all(dir.join("downloads")).unwrap();
         std::fs::write(dir.join("downloads/pinned-server-x86_64-unknown-linux-musl"), "ELF").unwrap();
         let boxes = FakeBoxes::new(dir.join("boxes"));
-        let mut hub = TestHub { runtime: tokio::runtime::Runtime::new().unwrap(), running: None, url: String::new(), database, dir, boxes, policy, learning, signup, access, team_policy, reports, telemetry: None, sync_limits };
+        let mut hub = TestHub { runtime: runtime(), running: None, url: String::new(), database, dir, boxes, policy, learning, signup, access, team_policy, reports, telemetry: None, sync_limits };
         hub.serve(listen);
         hub
     }
@@ -147,7 +147,7 @@ impl TestHub {
     /// A second hub on this hub's database, key and boxes, as another replica: its runtime and
     /// what it runs. Dropping the runtime stops it.
     fn twin(&self) -> (tokio::runtime::Runtime, pinned_server::Running) {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let runtime = runtime();
         let running = runtime.block_on(pinned_server::start(self.config("127.0.0.1:0"))).unwrap();
         (runtime, running)
     }
@@ -183,7 +183,7 @@ impl TestHub {
     /// Kills the hub mid-whatever, as a deploy does; answers its address for the next (`serve`).
     fn stop(&mut self) -> String {
         let addr = self.running.take().unwrap().addr;
-        let old = std::mem::replace(&mut self.runtime, tokio::runtime::Runtime::new().unwrap());
+        let old = std::mem::replace(&mut self.runtime, runtime());
         old.shutdown_background();
         addr.to_string()
     }
@@ -204,6 +204,10 @@ impl Drop for TestHub {
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(16 << 20).build().unwrap()
 }
 
 fn admin(sql: &str) {
@@ -1023,7 +1027,7 @@ fn the_accounts_taste_lives_on_the_hub_and_a_machines_old_style_seeds_an_empty_a
 
     let site = json!({ "kind": "project", "repo": "github.com/acme/site" });
     let set = client.hub(json!({ "cmd": "set_taste", "scope": site, "patch": { "parallel": 5, "autonomy": "report_at_end" } })).unwrap();
-    assert_eq!(set["projects"], json!({ "github.com/acme/site": { "parallel": 5 } }), "the Capitães already report at the end");
+    assert_eq!(set["projects"], json!({ "github.com/acme/site": { "parallel": 5 } }), "the base rule already reports at the end");
     let set = client.hub(json!({ "cmd": "set_taste", "scope": site, "patch": { "review_diffs": true } })).unwrap();
     assert_eq!(set["projects"], json!({ "github.com/acme/site": { "parallel": 5, "review_diffs": true } }));
     assert_eq!(client.hub(json!({ "cmd": "set_taste", "scope": { "kind": "captains" }, "patch": { "parallel": 101 } })), Err("parallel workers go from 1 to 100".into()));
@@ -1034,7 +1038,10 @@ fn the_accounts_taste_lives_on_the_hub_and_a_machines_old_style_seeds_an_empty_a
     let mut later = Client::connect(&url, &token);
     later.wait("hello", |f| f["type"] == "hello");
     let stored = later.hub(get()).unwrap();
-    assert_eq!((&stored["orchestrator"]["parallel"], &stored["orchestrator"]["context"], &stored["captains"], &stored["projects"]), (&json!(1), &json!(["Releases go out on Fridays."]), &aggressive, &json!({ "github.com/acme/site": { "review_diffs": true } })));
+    let mut base = aggressive.clone();
+    (base["parallel"], base["context"]) = (json!(1), json!(["Releases go out on Fridays."]));
+    assert_eq!((&stored["captains"], &stored["projects"]), (&base, &json!({ "github.com/acme/site": { "review_diffs": true } })), "an older app's set_taste on the orchestrator changes the base rule");
+    assert_eq!(stored["orchestrator"], base, "and the hub writes the base rule where an older app reads its orchestrator's");
 
     let link = node.link.as_ref().unwrap();
     assert_eq!(link.call_hub(HubCall::GetTastes), Ok(stored.clone()), "a machine reads the account's taste");
@@ -4951,6 +4958,21 @@ fn the_global_orchestrator_reaches_a_capitao_on_another_machine_and_hears_back()
         Err("mac does not host the global orchestrator (mini does), so it can't send to a Capitão".into())
     );
 
+    let queue = || {
+        let queue = session_tool(&mini_dir, &fleet.global, json!({ "name": "captain_queue", "project": project }))?;
+        Ok::<_, String>(queue["queue"].as_array().unwrap().iter().map(|q| json!([q["position"], q["request_id"], q["first_line"]])).collect::<Vec<_>>())
+    };
+    let unqueue = |id: &str| session_tool(&mini_dir, &fleet.global, json!({ "name": "unqueue", "project": project, "request_id": id }));
+    assert_eq!(queue(), Ok(vec![json!([1, "r-2", "[Orchestrator] Also the footer."]), json!([2, "r-phone", "[Orchestrator] From the phone."])]));
+    assert_eq!(unqueue("r-2"), Ok(json!({ "outcome": "cancelado", "tab": capitao })));
+    assert_eq!(unqueue("r-2"), Ok(json!({ "outcome": "cancelado", "tab": capitao })), "a repeat answers the same");
+    assert_eq!(unqueue("r-1"), Err("r-1 was already delivered; send a correction".into()));
+    assert_eq!(queue(), Ok(vec![json!([1, "r-phone", "[Orchestrator] From the phone."])]));
+    let look = HubCall::Relay { request_id: String::new(), to: RelayTo::CaptainQueue { machine: mac.clone(), path: fleet.site.clone() } };
+    assert_eq!(mac_link.call_hub(look), Err("mac does not host the global orchestrator (mini does), so it can't read a Capitão's queue".into()));
+    let take_back = HubCall::Relay { request_id: "r-phone".into(), to: RelayTo::Unqueue { machine: mac.clone(), path: fleet.site.clone(), sender: "Orchestrator".into() } };
+    assert_eq!(mac_link.call_hub(take_back), Err("mac does not host the global orchestrator (mini does), so it can't take a message back from a Capitão's queue".into()));
+
     fleet.client.wait("mac's Capitão on the hub", |f| {
         f["type"] == "event" && f["machine"] == mac && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == capitao && t["role"] == "orchestrator")
     });
@@ -5608,6 +5630,44 @@ fn a_machine_archives_its_own_finished_thread_but_the_hub_keeps_a_pinned_one_and
     assert_eq!(row["archived"]["machine"], machine.id.as_str());
     assert_eq!(raw.calls("close_tab"), 1, "its tab closed, as the app's Archive closes it");
     assert_eq!(ana.hub(json!({ "cmd": "session_marks" })), Ok(json!([row])), "Settings › Archive lists it to bring back");
+}
+
+#[test]
+fn archiving_a_tab_that_never_held_a_conversation_closes_it_and_one_whose_session_ended_is_archived() {
+    let hub = TestHub::start("archive_no_conversation");
+    let url = hub.url.clone();
+    let (token, _, mut ana) = signed_in(&url, "ana@acme.dev");
+    let (machine, machine_token) = account::register_machine(&url, &token, "ana-mini", "linux").unwrap();
+    let tab = |id: &str, status: Value, more: Value| {
+        let mut tab = json!({ "id": id, "cwd": "/w/site", "bypass": false, "running": false, "status": status, "title": "Cursor worker", "message": null, "resume_at": null, "opened": 1, "role": "worker" });
+        tab.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        tab
+    };
+    let tabs = json!({ "kind": "tabs", "tabs": [
+        tab("tab-empty", json!("failed"), json!({ "conversation": null, "headless": true })),
+        tab("tab-starting", Value::Null, json!({ "conversation": null, "starting": true })),
+        tab("tab-old", json!("done"), json!({})),
+        tab("tab-ended", json!("done"), json!({ "conversation": "conv-ended" })),
+    ] });
+    let raw = RawMachine::start_with(&url, &machine_token, vec![tabs], |_| RawReply::Ok(Value::Null));
+    ana.wait_machines(&[("ana-mini", true)]);
+    ana.wait("the tabs", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f.to_string().contains("conv-ended"));
+    let archive = |tab: &str| json!({ "cmd": "archive_session", "machine": machine.id, "tab": tab });
+
+    assert_eq!(ana.hub(archive("tab-empty")), Ok(Value::Null), "nothing to archive");
+    assert_eq!(raw.calls("close_tab"), 1, "its tab closed");
+    assert_eq!(ana.hub(json!({ "cmd": "session_marks" })), Ok(json!([])), "Settings › Archive gained nothing");
+
+    assert_eq!(ana.hub(archive("tab-starting")), Err("the thread is still active; stop its turn first".into()));
+    assert_eq!(ana.hub(archive("tab-old")), Err("tab tab-old has no conversation yet".into()), "an older node's tab may hold one it does not name");
+    assert_eq!(raw.calls("close_tab"), 1, "neither closed");
+
+    let row = ana.hub(archive("tab-ended")).unwrap();
+    assert_eq!(row["session"], "conv-ended");
+    assert_eq!(row["archived"]["name"], "Cursor worker");
+    assert_eq!(row["archived"]["machine"], machine.id.as_str());
+    assert_eq!(raw.calls("close_tab"), 2);
+    assert_eq!(ana.hub(json!({ "cmd": "session_marks" })), Ok(json!([row])), "the ended conversation waits in Settings › Archive");
 }
 
 #[test]
@@ -7581,6 +7641,8 @@ fn a_client_cannot_send_a_call_only_the_hub_sends_and_a_locked_login_still_needs
         json!({ "cmd": "remote_asked", "from": machine.id, "tab": "tab-1", "task": "task-1" }),
         json!({ "cmd": "repo_look", "path": "/w/site", "look": { "look": "overview" } }),
         json!({ "cmd": "enqueue", "path": "/w/site", "text": "Ship it.", "request_id": "r-1", "sender": "Orchestrator" }),
+        json!({ "cmd": "captain_queue", "path": "/w/site" }),
+        json!({ "cmd": "unqueue", "path": "/w/site", "request_id": "r-1", "sender": "Orchestrator" }),
         json!({ "cmd": "cancel_setup_token", "account": "work" }),
     ];
     for call in &hub_only {
@@ -10718,7 +10780,7 @@ struct StallingPostgres {
 
 impl StallingPostgres {
     fn start() -> StallingPostgres {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let runtime = runtime();
         let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
         let port = listener.local_addr().unwrap().port();
         let stalled = Arc::new(std::sync::atomic::AtomicBool::new(false));

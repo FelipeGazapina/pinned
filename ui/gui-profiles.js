@@ -1,5 +1,5 @@
 /** The worker profiles' section of the Way of working page (U7b): the account's profiles on the
- * Orchestrator and Captains (all) tabs, and a project's own on its tab, which only the user keeps,
+ * Base rule tab, and a project's own on its tab, which only the user keeps,
  * with the hub's `set_worker_profiles` through the page's Save. gui-taste.js draws what this
  * returns and runs these acts. Proposed profiles are not shown. */
 
@@ -49,7 +49,7 @@ function tasteProfilesHtml(_t) {
   const catalog = tasteCatalog(claudeModels(), antigravityModels(), goModels());
   const names = new Map(catalog.flatMap((group) => group.models.map((m) => [m.slug, m.name])));
   const open = tasteProfileForm?.repo === repo;
-  const hint = repo == null ? "" : `<p class="taste-quiet">The account's profiles, under Captains (all), apply here too. A profile here wins over the account's profile of the same name.</p>`;
+  const hint = repo == null ? "" : `<p class="taste-quiet">The account's profiles, in the base rule, apply here too. A profile here wins over the account's profile of the same name.</p>`;
   const empty = list.length ? "" : `<p class="taste-quiet">${repo == null ? "No profiles yet." : "This project has no profiles of its own."}</p>`;
   const add = `<span class="taste-heading-actions"><button type="button" class="outline" data-act="wpadd"${open ? " disabled" : ""}>Add profile</button></span>`;
   return section(`${hint}<ul class="taste-skills">${list.map((p, i) => tasteProfileRowHtml(p, i, names, open)).join("")}</ul>${empty}${open ? tasteProfileFormHtml(tasteProfileForm, catalog, names) : ""}`, add);
