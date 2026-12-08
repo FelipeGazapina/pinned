@@ -25553,7 +25553,7 @@ Review each worker's diff before you accept its work.";
             let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
             let (m, _, captain) = limited_captain_on_dir(dir.clone(), Some(path));
             // The built-in account's home is the real ~/.claude: a limit keeps the Approver off it.
-            m.delegates.limits().mark("claude", "You've hit your monthly spend limit", Some(unix_now() + 7 * 86_400));
+            m.delegates.limits().mark("claude", "You've hit your monthly spend limit", Some(unix_now() + 7 * 86_400), None);
             m.set_global_settings(global::Settings { auto_merge: on, ..global::Settings::default() }).unwrap();
             (m, dir, captain)
         }
