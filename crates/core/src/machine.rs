@@ -12945,7 +12945,7 @@ pub(crate) mod tests {
             for _ in 0..8 {
                 scope.spawn(|| {
                     for _ in 0..500 {
-                        m.one_at_a_time("r-2", || std::thread::yield_now());
+                        m.one_at_a_time("r-2", std::thread::yield_now);
                     }
                 });
             }

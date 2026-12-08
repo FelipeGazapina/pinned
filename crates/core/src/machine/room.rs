@@ -814,7 +814,7 @@ mod tests {
         again.tab(&back, |t| (t.claude_session, t.launch, t.asleep) = (Some("s-captain".into()), crate::delegate::resume_args(Provider::Claude, "s-captain"), true)).unwrap();
         assert_eq!(again.restore_tabs(), Vec::<String>::new());
         assert_eq!(again.tab(&back, |t| (t.asleep, t.session.is_some())), Ok((true, false)), "memory keeps the sleeping Captain from waking for the post");
-        assert_eq!(again.delegates.has_news(&back), true);
+        assert!(again.delegates.has_news(&back), "the post waits for the Captain");
         std::thread::sleep(std::time::Duration::from_millis(1_500));
         assert_eq!(again.tab(&back, |t| t.session.is_some()), Ok(false), "it does not wake while memory holds it");
 
@@ -827,7 +827,7 @@ mod tests {
         // The seats did not come back, so the room closed with the restart.
         let read = std::fs::read_to_string(&typed).unwrap_or_default();
         assert_eq!(read, "\u{1b}[200~[room room-1]\nAna: Captain, the split is wrong\n[room room-1]\nroom-1 is closed\u{1b}[201~\r", "the post reaches the Captain once memory lets it wake");
-        assert_eq!(again.delegates.has_news(&back), false);
+        assert!(!again.delegates.has_news(&back), "nothing waits once it is typed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
