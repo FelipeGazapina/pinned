@@ -7639,6 +7639,34 @@ fn a_global_orchestrator_in_plan_mode_opens_its_captain_in_a_box_asking_for_perm
 }
 
 #[test]
+fn a_captain_box_that_memory_pressure_opens_is_not_in_full_access_for_a_global_orchestrator_in_full_access() {
+    let hub = TestHub::start_with_boxes("box_captain_memory_full", Signup::Open, fast());
+    let mut ana = BoxAccount::new(&hub);
+    hub.boxes.state.lock().unwrap().checkout = Some(("site".into(), SITE.into()));
+    let mini_dir = temp("rcap-memory-full-mini");
+    let creds = pair(&hub.url, &mut ana.client, "mini", &mini_dir);
+    let mini_id = creds.machine_id.clone();
+    let critical = Memory { total_mb: Some(16_384), available_mb: Some(512), pressure: Some(Pressure::Critical), os: "Linux" };
+    let machine = launched_reading(&mini_dir, critical, |_| {});
+    let mini = Node { link: Some(link::spawn(creds, machine.clone(), "0.0.0-test")), machine };
+    mini.machine.listen(|_| Err("not in this test".into())).unwrap();
+    ana.client.wait_machines(&[("mini", true)]);
+    ana.client.call(&mini_id, json!({ "cmd": "set_global_orchestrator_settings", "settings": { "host": true } })).unwrap();
+    let global = ana.client.call(&mini_id, json!({ "cmd": "open_global_orchestrator" })).unwrap().as_str().unwrap().to_owned();
+    let fresh = json!({ "workflow": { "mode": "fresh" }, "session": { "mode": "off" }, "worker": { "mode": "off" }, "orchestrator": { "mode": "fresh" } });
+    ana.client.hub(json!({ "cmd": "set_box_access", "access": fresh })).unwrap();
+    ana.client.wait("the global orchestrator in Full access at the hub", |f| orchestrator_mode(f, &mini_id, &global, true, false));
+    origin(&mini_dir.join("site"), SITE);
+    let site = mini.machine.open_project(mini_dir.join("site")).display().to_string();
+
+    let sent = session_tool(&mini_dir, &global, json!({ "name": "send_to_captain", "project": site, "message": "Ship the form.", "request_id": "r-1" })).unwrap();
+    assert_eq!((sent["outcome"].as_str(), sent["machineName"].as_str()), (Some("iniciado"), Some("Box · Captain site")), "{sent}");
+    wait_for("a Captain on the box", || box_tabs(&hub.boxes).iter().any(|t| t.role == Some(Role::Orchestrator) && t.running));
+    let captain = box_tabs(&hub.boxes).into_iter().find(|t| t.role == Some(Role::Orchestrator)).unwrap();
+    assert!(!captain.bypass, "a Capitão that memory pressure moved to a box opened in Full access");
+}
+
+#[test]
 fn a_repeat_of_the_message_that_opened_a_captain_box_answers_what_it_opened_while_the_box_boots() {
     let hub = TestHub::start_with_boxes("box_captain_repeat", Signup::Open, fast());
     let mut ana = BoxAccount::new(&hub);

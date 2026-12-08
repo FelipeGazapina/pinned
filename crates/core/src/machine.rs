@@ -13801,6 +13801,27 @@ pub(crate) mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn a_stopped_captain_starts_on_what_waited_for_memory_in_the_access_of_the_first_message() {
+        let (m, dir, captain) = limited_captain("held-first-access", TastePatch::default());
+        m.tab(&captain, |t| t.bypass = false).unwrap();
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        let send = |request_id: &str, text: &str, full: bool| m.call(Call::Enqueue { path: path.clone(), text: text.into(), request_id: request_id.into(), sender: String::new(), busy: None, bypass: full });
+
+        reads_critical(&m, true);
+        send("r-1", "Ship it.", false).unwrap();
+        send("r-2", "Rebase first.", true).unwrap();
+        assert_eq!(held_queue(&m, &path), [(json!("r-1"), true), (json!("r-2"), true)]);
+
+        reads_critical(&m, false);
+        wait_for("the Captain to start on what waited", || m.view(&captain).unwrap().running);
+        let args = started(&dir.join("claude"), &captain);
+        assert!(args.iter().any(|arg| arg == "[Orchestrator] Ship it.\n[Orchestrator] Rebase first."), "{args:?}");
+        assert!(!skips_permissions(&args), "a message in Full access behind one without it started the Captain in Full access: {args:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn a_message_handed_once_memory_lets_a_stopped_capitao_start_starts_it_behind_what_waited() {
         let (m, dir, captain) = limited_captain("held-first", TastePatch::default());
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
