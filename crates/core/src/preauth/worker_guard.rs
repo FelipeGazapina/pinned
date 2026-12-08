@@ -683,10 +683,22 @@ mod tests {
             ("cd /tmp/x || exit 1; cd /Users/owner/Documents || exit 1; rm -rf old", Route::Owner),
             ("cd {elsewhere} || exit 1; cd {work} || exit 1; rm -rf build", Route::Free),
             ("cd {elsewhere} && cd {work} || exit; rm -rf build", Route::Free),
+            ("cd {work} && rm -rf build", Route::Free),
+            ("cd {work} || exit; rm -rf build", Route::Free),
+            ("cd {work} || return 1\nrm -rf build", Route::Free),
         ] {
             assert_eq!(route(&f, &real_tmp, &sub(&f, command)), want, "{command}");
         }
         for command in [
+            // When the `cd` fails the `rm` runs where the shell was, which the guard can't vouch for.
+            "cd /tmp/x; rm -rf build",
+            "cd /tmp/x\nrm -rf build",
+            "cd {work}; rm -rf build",
+            "cd {work}\nrm -rf build",
+            "pushd {work}; rm -rf build",
+            "cd /tmp/x || exit 1 && cd /tmp/y; rm -rf build",
+            "cd {elsewhere} || exit 1; cd {work}; rm -rf build",
+            "(cd {work}; rm -rf build)",
             "cd /tmp/x || true; rm -rf build",
             "cd /tmp/x || echo no; rm -rf build",
             "cd /tmp/x || exit 1 | cat; rm -rf build",
@@ -698,7 +710,7 @@ mod tests {
             // Bash's `return` outside a function fails and the line goes on.
             "git status && cd /tmp/x || return 1; rm -rf build",
         ] {
-            assert_eq!(route(&f, &real_tmp, command), Route::Owner, "{command}");
+            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), Route::Owner, "{command}");
         }
     }
 

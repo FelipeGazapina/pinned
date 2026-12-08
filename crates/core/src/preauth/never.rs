@@ -1347,9 +1347,11 @@ struct Frame {
     list_cd: bool,
     /// An `||` joined this and-or list.
     list_or: bool,
-    /// A `cd` ran after the first command of this and-or list, so it may not have run once the
-    /// list ends.
+    /// A `cd` ran in this and-or list and the list may end with it failed: `cd x; rm -rf build`
+    /// runs the `rm` where the shell was when `cd x` fails.
     shaky: bool,
+    /// A `cd` ran after the first command of this and-or list.
+    late_cd: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1566,11 +1568,11 @@ impl<'c, 'a> Scan<'c, 'a> {
         let d = seg.depth;
         let frame = &mut frames[d];
         // `cd x || exit`: the line goes on only when the list before the `exit` succeeded, every
-        // `cd` in it included. Bash's `return` outside a function fails and the line goes on, so
-        // after `|| return` a `cd` holds no more than one a `;` ends.
+        // `cd` in it included. `cd x || return` holds only when the `cd` opened the list: after
+        // `git status && cd x || return` a failed `git status` skips both.
         let stop = if seg.after == Sep::Or && !piped_on { stops(&seg.words) } else { None };
-        // A `cd` the list before ran may not hold: that list ran in the background, a later `cd`
-        // in it may have been skipped, or this command runs only when one failed.
+        // A `cd` the list before ran may not hold: that list ran in the background, the `cd` may
+        // have failed or been skipped, or this command runs only when one failed.
         let unsure = match seg.after {
             Sep::List => frame.shaky,
             Sep::Background => frame.list_cd,
@@ -1581,10 +1583,10 @@ impl<'c, 'a> Scan<'c, 'a> {
             frame.cwd = None;
         }
         if matches!(seg.after, Sep::List | Sep::Background) {
-            (frame.list_cd, frame.list_or, frame.shaky) = (false, false, false);
+            (frame.list_cd, frame.list_or, frame.shaky, frame.late_cd) = (false, false, false, false);
         }
         frame.list_or |= seg.after == Sep::Or && stop.is_none();
-        frame.shaky &= stop != Some(Stop::Exit);
+        frame.shaky &= !(stop == Some(Stop::Exit) || (stop == Some(Stop::Return) && !frame.late_cd));
         let cwd = frame.cwd.clone();
         let prior_fetch = seg.after == Sep::Pipe && frame.fetched;
         if seg.after != Sep::Pipe {
@@ -1621,7 +1623,8 @@ impl<'c, 'a> Scan<'c, 'a> {
                 // after an `||` the `cd` may be skipped while later commands run.
                 let sure = !(seg.after == Sep::Pipe || piped_on || frame.list_or);
                 frame.cwd = to.filter(|_| sure);
-                frame.shaky |= !matches!(seg.after, Sep::List | Sep::Background);
+                frame.shaky = true;
+                frame.late_cd |= !matches!(seg.after, Sep::List | Sep::Background);
                 frame.list_cd = true;
             }
         }
