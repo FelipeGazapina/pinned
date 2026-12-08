@@ -445,14 +445,18 @@ fn delete_route(command: &str, named: &[Named], found: &[NeverHit], inside: impl
     let mut paths = vec![];
     for target in targets {
         match target {
-            Target::Path { path, literal } => {
-                if owners_alone(path, env) {
+            Target::Path { path, entry, literal } => {
+                // `rm` removes a link itself, and `rm -r link/` may remove what it points at.
+                let both = [entry, path];
+                if both.iter().any(|at| owners_alone(at, env)) {
                     return None;
                 }
-                let comps = path_comps(path);
-                let scratch = roots.iter().any(|root| comps.len() > root.len() && comps.starts_with(root));
+                let scratch = both.iter().all(|at| {
+                    let comps = path_comps(at);
+                    roots.iter().any(|root| comps.len() > root.len() && comps.starts_with(root))
+                });
                 captain &= *literal && (env.in_box || scratch);
-                paths.push(path.display().to_string());
+                paths.extend(both.map(|at| at.display().to_string()));
             }
             Target::Glob { dir, pattern } => {
                 if owners_alone(dir, env) || may_name_kept(pattern) {
@@ -843,6 +847,31 @@ mod tests {
         ] {
             assert_eq!(route(&f, &env, &sub(&f, command)), want, "{command}");
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_link_is_judged_as_the_entry_rm_removes_and_as_where_it_points() {
+        let f = fx(false);
+        let alvo = f.tmpdir.join("alvo");
+        std::fs::write(&alvo, "x").unwrap();
+        for dir in ["Documents", ".claude/projects"] {
+            std::fs::create_dir_all(f.home.join(dir)).unwrap();
+            std::os::unix::fs::symlink(&alvo, f.home.join(dir).join("link")).unwrap();
+        }
+        std::os::unix::fs::symlink(&alvo, f.elsewhere.join("link")).unwrap();
+        std::os::unix::fs::symlink(&alvo, f.tmpdir.join("link")).unwrap();
+        std::os::unix::fs::symlink(f.home.join(".ssh"), f.tmpdir.join("ssh")).unwrap();
+        for command in ["rm -f {home}/Documents/link", "rm -f ~/.claude/projects/link", "rm -f {tmpdir}/ssh"] {
+            assert_eq!(route(&f, &f.env, &sub(&f, command)), Route::Owner, "{command}");
+        }
+        let allowed = Outcome::Allow { by: Decider::Orchestrator, note: None };
+        let command = sub(&f, "rm -f {elsewhere}/link");
+        let (subject, _) = escalated(&f, &f.env, &command, allowed.clone());
+        assert_eq!(subject, Some(sent(&command, &[&f.elsewhere.join("link"), &alvo], Decider::Orchestrator)));
+        let command = sub(&f, "rm -f {tmpdir}/link");
+        let (subject, _) = escalated(&f, &f.env, &command, allowed);
+        assert_eq!(subject, Some(sent(&command, &[&f.tmpdir.join("link"), &alvo], Decider::Captain)));
     }
 
     #[test]

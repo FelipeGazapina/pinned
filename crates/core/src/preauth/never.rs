@@ -113,8 +113,9 @@ pub struct NeverHit {
 /// What a delete removes, every link on disk followed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Target {
+    /// `entry`: what `rm` removes, its folder's links followed and its last name not.
     /// `literal`: the word is an absolute path with no `..`.
-    Path { path: PathBuf, literal: bool },
+    Path { path: PathBuf, entry: PathBuf, literal: bool },
     /// The entries of `dir` whose name the glob `pattern` (lowercase) matches.
     Glob { dir: PathBuf, pattern: String },
 }
@@ -1603,7 +1604,12 @@ impl<'c, 'a> Scan<'c, 'a> {
             if bad {
                 let text = w.text.as_str();
                 let target = t.path.filter(|_| w.var_at.is_none()).and_then(|path| match w.glob_at {
-                    None => Some(Target::Path { path, literal: text.starts_with('/') && !text.split('/').any(|c| c == "..") }),
+                    None => {
+                        let word = Path::new(text);
+                        let abs = if word.is_absolute() { Some(word.to_owned()) } else { cwd.as_ref().map(|cwd| cwd.join(word)) };
+                        let entry = abs.as_deref().and_then(|abs| Some(walk(abs.parent()?).join(abs.file_name()?))).unwrap_or_else(|| path.clone());
+                        Some(Target::Path { path, entry, literal: text.starts_with('/') && !text.split('/').any(|c| c == "..") })
+                    }
                     // A glob in a folder's name hides which folder.
                     Some(g) if text[g..].contains('/') => None,
                     Some(_) => Some(Target::Glob { dir: path, pattern: text.rsplit('/').next().unwrap_or(text).to_ascii_lowercase() }),
