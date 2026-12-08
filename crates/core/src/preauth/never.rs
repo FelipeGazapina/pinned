@@ -1134,7 +1134,7 @@ impl<'h> Lexer<'h> {
 // ---------------------------------------------------------------------------------------------
 // Commands
 
-const KEYWORDS: &[&str] = &["if", "then", "else", "elif", "fi", "while", "until", "do", "done", "for", "case", "esac", "select", "function", "time", "!", "{", "}", "[[", "coproc"];
+pub(crate) const KEYWORDS: &[&str] = &["if", "then", "else", "elif", "fi", "while", "until", "do", "done", "for", "case", "esac", "select", "function", "time", "!", "{", "}", "[[", "coproc"];
 
 /// Keywords that another keyword may follow.
 const BEFORE_KEYWORDS: &[&str] = &["if", "then", "else", "elif", "fi", "while", "until", "do", "done", "esac", "!", "{", "}", "time", "function", "coproc"];

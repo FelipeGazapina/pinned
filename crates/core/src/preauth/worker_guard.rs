@@ -14,7 +14,8 @@
 //! The rest of the never list (push to main, deploy, release, secrets ...) runs as before.
 //!
 //! Only the owner may approve a held command, unless it is a delete on a clear line: one the guard
-//! reads whole without knowing much shell (see `clear`). Its delete goes up the escalation ladder
+//! reads whole without knowing much shell (see `clear`), and whose deletes the never list reads as
+//! the line names them (see `delete_route`). Its delete goes up the escalation ladder
 //! through the node's socket, as a worker's permission request does, to:
 //! - the owner alone, still, when it reaches keys and tokens, `.env` files, `~/.colima`, a Claude
 //!   home (memories and transcripts), a local database, the home, the root or a personal folder in
@@ -38,7 +39,7 @@
 //! mode is `bypassPermissions`): the prompt showed. Launch 3, `--permission-mode auto`: the prompt
 //! showed. So `bypassPermissions` and `auto` ask too.
 
-use super::never::{hits, path_comps, secret, template, walk, Ask, AskCtx, NeverHit, NeverItem, Target, CREDENTIALS, ENV_FILE, KEY_FILES, SSH_KEYS};
+use super::never::{hits, path_comps, secret, template, walk, Ask, AskCtx, NeverHit, NeverItem, Target, CREDENTIALS, ENV_FILE, KEYWORDS, KEY_FILES, SSH_KEYS};
 use super::team_hook::repo_top;
 use crate::escalation::{render_guarded_command, Decider, Outcome, Subject};
 use serde_json::{json, Value};
@@ -163,8 +164,12 @@ fn hold(payload: &str, env: &GuardEnv) -> Option<Hold> {
     let is = |item: NeverItem| found.iter().any(|hit| hit.item == item);
     let drops = drops_database(command);
     let (label, escalation) = if is(NeverItem::DeleteOutside) {
-        let owners = is(NeverItem::ForcePush) || is(NeverItem::Secrets) || drops || !clear(command);
-        (NeverItem::DeleteOutside.label(), if owners { None } else { delete_route(command, &found, env) })
+        let owners = is(NeverItem::ForcePush) || is(NeverItem::Secrets) || drops;
+        let line = clear(command).filter(|_| !owners);
+        let (work, scratch) = (walk(&worktree), scratch.as_deref().map(walk));
+        let inside = |p: &Path| p.starts_with(&work) || scratch.as_ref().is_some_and(|s| p.starts_with(s));
+        let escalation = line.and_then(|cmds| delete_route(command, &named(&cmds, &cwd, &env.home), &found, inside, env));
+        (NeverItem::DeleteOutside.label(), escalation)
     } else if is(NeverItem::ForcePush) {
         (NeverItem::ForcePush.label(), None)
     } else if drops {
@@ -194,24 +199,89 @@ struct Simple<'a> {
     redirects: bool,
 }
 
-/// Whether `line` is clear: the guard reads it whole, so a delete on it may go up to an agent.
-/// It is a few simple commands joined by ` && `, ` || `, `;`, `|` or a new line, of programs that
-/// make no link before its last delete, whose words hold safe characters alone, plain or in quotes,
-/// with an output redirection to a literal file or a copy of stdout or stderr. Its `cd`, to an
-/// absolute path, either stops the line by `|| exit` when it fails, or is followed by `&&` alone.
-fn clear(line: &str) -> bool {
-    let Some(cmds) = simples(line) else { return false };
+/// The commands of `line` when it is clear: the guard reads it whole, so a delete on it may go up
+/// to an agent. It is a few simple commands joined by ` && `, ` || `, `;`, `|` or a new line, of
+/// programs that make no link before its last delete, whose words hold safe characters alone,
+/// plain or in quotes, and none a keyword, with an output redirection to a literal file or a copy
+/// of stdout or stderr. Its `cd`, to an absolute path, either stops the line by `|| exit` when it
+/// fails, or is followed by `&&` alone.
+fn clear(line: &str) -> Option<Vec<Simple<'_>>> {
+    let cmds = simples(line)?;
     // What runs up to the last delete, its pipeline included, runs before it or beside it.
     let last = cmds.iter().rposition(|c| DELETES.contains(&c.words[0]));
     let inert_to = last.map(|k| k + cmds[k + 1..].iter().take_while(|c| c.join == Join::Pipe).count());
-    cmds.iter().enumerate().all(|(k, c)| match c.words[0] {
+    let clear = cmds.iter().enumerate().all(|(k, c)| match c.words[0] {
         "cd" => cd_stops(&cmds, k),
         "exit" => exits_after_cd(&cmds, k),
         prog if INERT.contains(&prog) => true,
         _ if inert_to.is_some_and(|end| k <= end) => false,
         "git" => c.words.get(1).is_some_and(|sub| GIT.contains(sub)),
         prog => AFTER_DELETES.contains(&prog),
-    })
+    });
+    clear.then_some(cmds)
+}
+
+/// What a delete on a clear line names: a path, or the folder of a glob in its last part and its
+/// pattern, lowercase. Both absolute, with their links not followed yet.
+enum Named {
+    Path(PathBuf),
+    Glob(PathBuf, String),
+}
+
+impl Named {
+    /// Whether the never list read this name as `target`.
+    fn is(&self, target: &Target) -> bool {
+        match (self, target) {
+            (Named::Path(path), Target::Path { path: read, .. }) => walk(path) == *read,
+            (Named::Glob(dir, pattern), Target::Glob { dir: read, pattern: read_pattern }) => walk(dir) == walk(read) && pattern == read_pattern,
+            _ => false,
+        }
+    }
+
+    /// The path, or the glob's folder, every link followed.
+    fn place(&self) -> PathBuf {
+        match self {
+            Named::Path(path) | Named::Glob(path, _) => walk(path),
+        }
+    }
+}
+
+/// What the `rm` and `rmdir` of a clear line name: each word after the flags, unquoted, its `~`
+/// the home, from the folder of the `cd` before it, else from `cwd`.
+fn named(cmds: &[Simple], cwd: &Path, home: &Path) -> Vec<Named> {
+    let mut dir = cwd.to_owned();
+    let mut out = vec![];
+    for c in cmds {
+        if c.words[0] == "cd" {
+            dir = PathBuf::from(c.words[1]);
+        }
+        if !DELETES.contains(&c.words[0]) {
+            continue;
+        }
+        let mut operands = false;
+        for word in &c.words[1..] {
+            let text = word.replace(['\'', '"'], "");
+            if !operands && text == "--" {
+                operands = true;
+                continue;
+            }
+            if !operands && text.starts_with('-') && text.len() > 1 {
+                continue;
+            }
+            let text = match text.strip_prefix('~') {
+                Some(rest) => format!("{}{rest}", home.display()),
+                None => text,
+            };
+            out.push(match text.find(['*', '?', '[']) {
+                None => Named::Path(dir.join(&text)),
+                Some(at) => {
+                    let folder = text[..at].rfind('/').map_or_else(|| dir.clone(), |slash| dir.join(&text[..=slash]));
+                    Named::Glob(folder, text.rsplit('/').next().unwrap_or(&text).to_ascii_lowercase())
+                }
+            });
+        }
+    }
+    out
 }
 
 /// Whether the `cd` at `k` goes where its one word says or stops the line: an absolute path with
@@ -272,12 +342,14 @@ fn simples(line: &str) -> Option<Vec<Simple<'_>>> {
             _ => {
                 let end = word_end(b, i)?;
                 let word = &line[i..end];
-                if b.get(end) == Some(&b'>') && word.bytes().all(|c| c.is_ascii_digit()) {
-                    // Only stdout and stderr may be redirected.
-                    i = redirect(line, end, &mut cur).filter(|_| matches!(word, "1" | "2"))?;
+                if b.get(end) == Some(&b'>') {
+                    // The never list may read a word stuck to `>` as the file it redirects, quoted
+                    // or not, so only stdout and stderr, unquoted, may be one.
+                    matches!(word, "1" | "2").then_some(())?;
+                    i = redirect(line, end, &mut cur)?;
                     continue;
                 }
-                plain_word(word).then_some(())?;
+                (plain_word(word) && !keyword(word)).then_some(())?;
                 cur.words.push(word);
                 i = end;
                 continue;
@@ -332,6 +404,12 @@ fn plain_word(word: &str) -> bool {
     tilde && glob && !word.starts_with('=')
 }
 
+/// Whether the never list may read `word`, quoted or not, as a keyword: `]]` ends a command there.
+fn keyword(word: &str) -> bool {
+    let text = word.replace(['\'', '"'], "");
+    text == "]]" || KEYWORDS.contains(&text.as_str())
+}
+
 /// Where an output redirection at the `>` at `i` ends: `>` or `>>` to a word of safe characters,
 /// or `>&1` and `>&2`.
 fn redirect(line: &str, i: usize, cur: &mut Simple) -> Option<usize> {
@@ -349,18 +427,24 @@ fn redirect(line: &str, i: usize, cur: &mut Simple) -> Option<usize> {
         j += 1;
     }
     let end = word_end(b, j)?;
-    line[j..end].bytes().all(safe).then_some(end)
+    (line[j..end].bytes().all(safe) && b.get(end) != Some(&b'>')).then_some(end)
 }
 
 /// A delete the owner need not see: the escalation that names the lowest tier that may allow it.
-/// `None` when a target is the owner's alone, or the scan can't name it.
-fn delete_route(command: &str, found: &[NeverHit], env: &GuardEnv) -> Option<Subject> {
+/// `None` when a target is the owner's alone, or the scan can't name it, or the scan and the line
+/// read the deletes apart: each target must be one the line names, and each name `inside` does
+/// not hold a target.
+fn delete_route(command: &str, named: &[Named], found: &[NeverHit], inside: impl Fn(&Path) -> bool, env: &GuardEnv) -> Option<Subject> {
     let roots = scratch_roots(env);
-    let deletes: Vec<&NeverHit> = found.iter().filter(|hit| hit.item == NeverItem::DeleteOutside).collect();
-    let mut captain = deletes.len() == found.len();
+    let targets: Vec<&Target> = found.iter().filter(|hit| hit.item == NeverItem::DeleteOutside).map(|hit| hit.target.as_ref()).collect::<Option<_>>()?;
+    let read_alike = targets.iter().all(|target| named.iter().any(|name| name.is(target))) && named.iter().all(|name| inside(&name.place()) || targets.iter().any(|target| name.is(target)));
+    if !read_alike {
+        return None;
+    }
+    let mut captain = targets.len() == found.len();
     let mut paths = vec![];
-    for hit in &deletes {
-        match hit.target.as_ref()? {
+    for target in targets {
+        match target {
             Target::Path { path, literal } => {
                 if owners_alone(path, env) {
                     return None;
@@ -717,6 +801,28 @@ mod tests {
             "rm -rf /tmp/x && git clean -fdx /tmp/y",
         ] {
             assert_eq!(route(&f, &real_tmp, &sub(&f, command)), Route::Owner, "{command}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_word_the_never_list_reads_another_way_keeps_the_line_with_the_owner() {
+        let f = fx(false);
+        let env = GuardEnv { home: PathBuf::from("/home/owner"), ..real_tmp(&f) };
+        for (command, want) in [
+            // The never list ends a command at `]]`, and reads what follows as another.
+            ("rm -rf /tmp/x ]] ~", Route::Owner),
+            ("rm -f /tmp/x && git push origin feat -o ]] --force main", Route::Owner),
+            ("rm -f /tmp/x && echo [[ a", Route::Owner),
+            ("rm -f /tmp/x && echo done", Route::Owner),
+            ("rm -f /tmp/x && echo \"then\"", Route::Owner),
+            // It takes the digits stuck to a `>` for a file descriptor, quoted or not.
+            ("cd /home/owner/Documents || exit 1; rm -rf \"2026\">/dev/null; rm -f /tmp/x", Route::Owner),
+            ("cd /home/owner/Documents || exit 1; rm -rf 2026 >/dev/null>/dev/null; rm -f /tmp/x", Route::Owner),
+            ("rm -rf /tmp/x/old>/dev/null", Route::Owner),
+            ("rm -rf /tmp/x/old 1>/dev/null 2>&1", Route::Up(Decider::Captain)),
+        ] {
+            assert_eq!(route(&f, &env, command), want, "{command}");
         }
     }
 
