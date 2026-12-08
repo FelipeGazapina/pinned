@@ -690,7 +690,6 @@ mod tests {
         assert_eq!(authority(Decider::Captain, false, true, &delete(Decider::Captain)), Authority::MustSkip);
         assert_eq!(authority(Decider::Captain, true, false, &delete(Decider::Orchestrator)), Authority::MayReviewOrEscalate);
         assert_eq!(authority(Decider::Orchestrator, false, false, &delete(Decider::Orchestrator)), Authority::MayGrant);
-        assert_eq!(fast_path(true, true, &delete(Decider::Captain)), None, "a held command is never allowed without a decision");
         let notice = format_notice("esc-1", Decider::Captain, false, "Worker", "/repo", &delete(Decider::Captain), None);
         assert_eq!(
             notice,

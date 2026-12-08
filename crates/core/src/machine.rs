@@ -4893,8 +4893,8 @@ impl Machine {
         }
     }
 
-    /// Resolves a permission, startup screen, or open question through Tier 0 (auto) -> Tier 1
-    /// (Captain) -> Tier 2 (Global Orchestrator) -> Tier 3 (`AskHuman`).
+    /// Resolves a permission, startup screen, or open question through Tier 1 (Captain) -> Tier 2
+    /// (Global Orchestrator) -> Tier 3 (`AskHuman`).
     pub fn escalate(&self, tab: &str, subject: crate::escalation::Subject) -> crate::escalation::Outcome {
         use crate::escalation::{authority, format_notice, users_only, Authority, Decider, Outcome, RelayEscalation, StartupKind, Subject, TierWait};
 
@@ -26421,11 +26421,14 @@ Review each worker's diff before you accept its work.";
             decider: Some(decider),
         };
 
-        // Under /tmp: the Captain, without Full access, allows it itself.
+        // Under /tmp: with the Captain in Full access, nothing allows it until the Captain does.
+        m.tab(&captain, |t| t.bypass = true).unwrap();
         let (m1, w1, tmp) = (m.clone(), worker.clone(), delete("/tmp/pgdata", Decider::Captain));
         let h1 = std::thread::spawn(move || m1.escalate(&w1, tmp));
         let id1 = wait_escalation_id(&cap_inbox, 0);
         assert!(read_pty(&cap_inbox).contains("on \"/tmp/pgdata\""));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!h1.is_finished(), "a held command is never allowed without a decision");
         assert_eq!(m.decide_permission(&captain, &id1, "allow", Some("scratch".into()), None), Ok("Approved by Captain.".into()));
         assert_eq!(h1.join().unwrap(), Outcome::Allow { by: Decider::Captain, note: Some("scratch".into()) });
         m.record_event(hook(&captain, AgentStatus::Done));
