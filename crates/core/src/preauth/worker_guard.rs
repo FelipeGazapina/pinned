@@ -853,15 +853,16 @@ mod tests {
     fn a_dash_word_after_an_operand_that_macos_rm_deletes_keeps_the_line_with_the_owner() {
         let f = fx(false);
         std::fs::create_dir_all(f.home.join("Documents")).unwrap();
+        let owner = GuardEnv { home: PathBuf::from("/home/owner"), ..real_tmp(&f) };
         let up = "../../../../../../../../../../../..";
-        for command in [
-            "mkdir -p -- -d && rm -rf {tmpdir}/x -d/{up}{home}/Documents",
-            "mkdir -p -- -d && rm -rf /tmp/x -d/{up}{home}/Documents",
-            "cd {home}/Documents || exit 1; rm -rf {tmpdir}/x -*",
-            "cd {home}/Documents || exit 1; rm -rf /tmp/x -*",
+        for (env, command) in [
+            (&f.env, "mkdir -p -- -d && rm -rf {tmpdir}/x -d/{up}{home}/Documents"),
+            (&owner, "mkdir -p -- -d && rm -rf /tmp/x -d/{up}/home/owner/Documents"),
+            (&f.env, "cd {home}/Documents || exit 1; rm -rf {tmpdir}/x -*"),
+            (&owner, "cd /home/owner/Documents || exit 1; rm -rf /tmp/x -*"),
         ] {
             let command = sub(&f, &command.replace("{up}", up));
-            assert_eq!(route(&f, &f.env, &command), Route::Owner, "{command}");
+            assert_eq!(route(&f, env, &command), Route::Owner, "{command}");
         }
     }
 
