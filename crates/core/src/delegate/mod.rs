@@ -336,7 +336,8 @@ pub struct RemoteEnd {
 }
 
 /// What a task that runs on another machine waits on the user for: its thread there is blocked on
-/// an approval or a question. The machine that runs it reports it as it starts and again, as `None`,
+/// an approval or a question, or sleeps while memory there keeps it from waking for its news. The
+/// machine that runs it reports it as it starts and again, as `None`,
 /// once it is answered, and the thread that delegated the task keeps it until then.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, schemars::JsonSchema)]
 pub struct RemoteAsk {
@@ -586,9 +587,11 @@ pub struct Run {
     pub open_turns: u32,
     pub last_error: Option<String>,
     pub background: Vec<Background>,
-    /// Time that does not count toward the time limit: the worker waited on the user.
+    /// Time that does not count toward the time limit: the worker waited on the user, or on
+    /// memory to wake it.
     pub paused: Duration,
-    /// Since when the worker waits on the user (an approval or a question), while it does.
+    /// Since when the worker waits on the user (an approval or a question), or on memory to wake
+    /// it for its news, while it does.
     pub user_wait: Option<Instant>,
     /// The thread's turn finished and the task is held only for work it left running: a limit
     /// that passes now ends it with its reply as the result.

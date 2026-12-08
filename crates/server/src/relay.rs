@@ -2,8 +2,9 @@
 //! the account, hands a message to a Capitão on another machine and reads a Capitão or any session
 //! there, and a Capitão reports up to it. A machine holds a lesser credential than a login, so the hub checks where each call comes
 //! from: the overview, a message for a Capitão and a read only from the machine that hosts the
-//! global orchestrator, and a report only from a machine whose tab `report.tab` is the Capitão of
-//! `report.path`.
+//! global orchestrator, a Capitão box from another machine only for one of the account's shared
+//! projects that it has, and a
+//! report only from a machine whose tab `report.tab` is the Capitão of `report.path`.
 
 use crate::hub::{Account, Hub, Unanswered};
 use futures_util::future::join_all;
@@ -48,8 +49,12 @@ pub async fn serve(hub: &Arc<Hub>, account: &Arc<Account>, from: Source<'_>, cal
 
 async fn relay(hub: &Arc<Hub>, account: &Arc<Account>, from: Source<'_>, request_id: String, to: RelayTo) -> Result<Value, String> {
     match to {
-        RelayTo::CaptainBox { repo, size, text, sender, busy } => {
-            only_host(hub, account, &from, "open a Capitão in a box").await?;
+        RelayTo::CaptainBox { repo, size, text, sender, busy, path } => {
+            if let Err(not_host) = only_host(hub, account, &from, "open a Capitão in a box").await {
+                // Another machine opens one only for the Capitão of its own project, which memory holds there.
+                let (Source::Machine(machine), Some(path)) = (&from, path) else { return Err(not_host) };
+                own_project(hub, account, machine, &path, &repo).await?;
+            }
             hub.boxes.open_captain(hub, account, request_id, &repo, size, text, sender, busy).await
         }
         RelayTo::Captain { machine, path, text, sender, busy } => {
@@ -439,6 +444,24 @@ async fn only_host(hub: &Hub, account: &Account, from: &Source<'_>, what: &str) 
     match host == *from {
         true => Ok(()),
         false => Err(not_host(account, from, &host_name, what)),
+    }
+}
+
+/// Refuses unless `repo` is one of the account's shared projects, as the hub already keeps them,
+/// and `machine` lists a project at `path` whose origin is `repo`. A box never gets here:
+/// `box_gate` refuses every relay of a box before it.
+async fn own_project(hub: &Hub, account: &Account, machine: &str, path: &str, repo: &str) -> Result<(), String> {
+    let name = account.name_of(machine).unwrap_or_else(|| machine.to_owned());
+    let key = pinned_core::machine::repo_key(repo);
+    if !hub.db.shared_projects(account.id).await?.iter().any(|shared| key.as_ref() == Some(&shared.key)) {
+        return Err(format!("{repo} is not one of the account's shared projects, so {name} can't open a Capitão in a box for it"));
+    }
+    let listed = hub.call_machine(account, machine, Call::ListProjects, RELAY_WAIT).await.map_err(String::from)?;
+    let projects: Vec<ProjectView> = serde_json::from_value(listed).map_err(|e| e.to_string())?;
+    let origin = projects.into_iter().find(|p| p.path == path).and_then(|p| p.repo);
+    match origin.is_some_and(|origin| key == Some(origin)) {
+        true => Ok(()),
+        false => Err(format!("{name} has no project at {path} cloned from {repo}, so it can't open a Capitão in a box for it")),
     }
 }
 

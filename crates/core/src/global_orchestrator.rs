@@ -9,7 +9,7 @@ use crate::history;
 use crate::stats::PrLink;
 use crate::wire::{MachineId, ProjectView, TabId, TabView};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -238,6 +238,29 @@ pub struct Sent {
     pub progress: Progress,
     /// Unix seconds.
     pub at: u64,
+    /// Why the stopped Capitão has not started on this queued message: memory holds its start
+    /// here. It starts on its queue once memory lets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for_memory: Option<String>,
+    /// What the hub answered when this message opened its Capitão in a box instead, since memory
+    /// held its start here. A repeat answers it again and opens nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boxed: Option<serde_json::Value>,
+}
+
+impl Sent {
+    /// What a hand-off of this message answers: the box it opened, else its `Handoff`, and while
+    /// it still waits for memory, `waiting_for_memory` beside it.
+    pub fn answer(&self) -> serde_json::Value {
+        if let Some(boxed) = &self.boxed {
+            return boxed.clone();
+        }
+        let mut answer = serde_json::to_value(&self.handoff).unwrap_or_default();
+        if let (Handoff::Queued { .. }, Progress::Queued, Some(why)) = (&self.handoff, self.progress, &self.waiting_for_memory) {
+            answer["waiting_for_memory"] = serde_json::Value::String(why.clone());
+        }
+        answer
+    }
 }
 
 /// The projects whose Capitão runs a turn that a message from the orchestrator started.
@@ -290,6 +313,45 @@ impl Ledger {
             self.changed();
         }
         changed
+    }
+
+    /// The projects whose stopped Capitão a queued message waits on for memory.
+    pub fn held_for_memory(&self) -> BTreeSet<PathBuf> {
+        self.sent.iter().filter(|s| s.progress == Progress::Queued && s.waiting_for_memory.is_some()).map(|s| s.project.clone()).collect()
+    }
+
+    /// Each queued message that waits on the stopped Capitão of `project` for memory: its request
+    /// id and the tab whose queue holds it.
+    pub fn held_on(&self, project: &Path) -> Vec<(String, TabId)> {
+        let held = |s: &&Sent| s.progress == Progress::Queued && s.waiting_for_memory.is_some() && s.project == project;
+        self.sent.iter().filter(held).map(|s| (s.request_id.clone(), s.handoff.tab().to_owned())).collect()
+    }
+
+    /// The queued messages with these request ids now wait in the queue of `tab`.
+    pub fn moved_to(&mut self, request_ids: &[String], tab: &str) {
+        let mut changed = false;
+        for sent in self.sent.iter_mut().filter(|s| s.progress == Progress::Queued && request_ids.contains(&s.request_id)) {
+            if let Handoff::Queued { tab: on, .. } = &mut sent.handoff {
+                *on = tab.to_owned();
+                changed = true;
+            }
+        }
+        if changed {
+            self.changed();
+        }
+    }
+
+    /// The queued messages with these request ids started `tab` as its first prompt: the turn
+    /// they start is in flight, and a repeat answers that they started it.
+    pub fn started_on(&mut self, request_ids: &[String], tab: &str) {
+        let mut changed = false;
+        for sent in self.sent.iter_mut().filter(|s| s.progress == Progress::Queued && request_ids.contains(&s.request_id)) {
+            (sent.progress, sent.handoff, sent.waiting_for_memory) = (Progress::InFlight, Handoff::Started { tab: tab.to_owned() }, None);
+            changed = true;
+        }
+        if changed {
+            self.changed();
+        }
     }
 
     /// Saves the queued message `request_id` as taken back to `CANCELLED_FILE`, the first write of
@@ -596,6 +658,9 @@ pub enum AskKind {
     Approval,
     /// The session asked a question (`AskUserQuestion`).
     Question,
+    /// No one: the session sleeps, and memory on its machine keeps it from waking for its news.
+    /// Its task's time limit waits as it does for the user.
+    Memory,
 }
 
 impl AskKind {
@@ -604,6 +669,7 @@ impl AskKind {
         match self {
             AskKind::Approval => "approval",
             AskKind::Question => "question",
+            AskKind::Memory => "memory",
         }
     }
 }
@@ -967,7 +1033,7 @@ fn prompt_field(text: &str) -> Option<String> {
 }
 
 /// Step 4b of the prompt while Boxes at once allows a box.
-const CAPTAIN_BOX: &str = "4b. Quando o usuário pede o Capitão numa Upstash Box, ou nenhuma máquina do usuário deve rodar o trabalho, passe box: true (ou { \"size\": \"large\" }) em send_to_captain em vez de machine. O hub abre a box com a conexão Upstash da conta, clona o repo e inicia o Capitão lá; a resposta é iniciado com a máquina da box, que liga em alguns minutos e aparece em projects(). A box é apagada quando o Capitão fica parado. Uma nova mensagem para o mesmo projeto com box vai para a box que já roda.";
+const CAPTAIN_BOX: &str = "4b. Quando o usuário pede o Capitão numa Upstash Box, ou nenhuma máquina do usuário deve rodar o trabalho, passe box: true (ou { \"size\": \"large\" }) em send_to_captain em vez de machine. O hub abre a box com a conexão Upstash da conta, clona o repo e inicia o Capitão lá; a resposta é iniciado com a máquina da box, que liga em alguns minutos e aparece em projects(). A box é apagada quando o Capitão fica parado. Uma nova mensagem para o mesmo projeto com box vai para a box que já roda. A resposta também pode vir com a máquina da box sem que você passe box: quando o Capitão está parado e a pressão de memória da máquina dele é crítica, a mensagem vai para uma box, e reason diz por quê. É iniciado quando ela abre a box, ou na_fila ou ocupado quando o Capitão da box já roda. A fila que a guarda é a da box: para tirá-la de lá, chame unqueue com machine igual à máquina da box.";
 /// Step 4b of the prompt when Boxes at once is 0.
 const NO_BOX: &str = "4b. Boxes at once é 0 nesta conta: nunca passe box em send_to_captain. Rode o Capitão numa máquina conectada, que projects() lista.";
 
@@ -989,7 +1055,7 @@ Para cada pedido:
 3. Quando o mesmo repo está em várias máquinas, prefira a máquina com um Capitão rodando (livre ou trabalhando), depois a sua própria máquina ({machine}), depois a primeira online, e passe machine em send_to_captain. Se ainda houver dúvida, pergunte ao usuário antes de enviar qualquer coisa.
 4. Use um request_id novo em cada mensagem. Repita um request_id só para reenviar a mesma mensagem depois de um erro.
 {boxes}
-5. send_to_captain responde entregue (digitado agora), na_fila (o Capitão está ocupado e lê quando terminar), iniciado (o Capitão começou com a mensagem) ou ocupado (tente de novo mais tarde). Conte ao usuário em uma frase.
+5. send_to_captain responde entregue (digitado agora), na_fila (espera na fila do Capitão), iniciado (o Capitão começou com a mensagem) ou ocupado (tente de novo mais tarde). Em na_fila sem waiting_for_memory, o Capitão está ocupado e lê quando terminar. Com waiting_for_memory, o Capitão está parado e a memória da máquina segura o início dele, pelo motivo que waiting_for_memory dá: a mensagem espera na fila, inclusive depois de um restart, e o Capitão começa nela sozinho quando a memória deixar. Não reenvie. Conte ao usuário em uma frase.
 5a. captain_queue(project) lista o que espera na fila do Capitão, e unqueue(project, request_id) tira de lá uma mensagem sua que ainda não foi digitada (responde cancelado). Uma mensagem já entregue não sai: mande uma correção.
 
 Capitão reports arrive as messages that start with \"[pinned] Capitão <project> (<machine>)\". Sum each one up for the user in a few lines: what was done, what is left and what needs the user. read_captain(project) reads a Capitão's last replies, and waiting() lists what waits on the user on every machine.
@@ -1067,7 +1133,8 @@ pub enum RelayTo {
     /// hub takes it only from a machine whose Capitão tab `report.tab` works in `report.path`.
     Orchestrator { report: CaptainReport },
     /// `text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own
-    /// connection, or the box that already runs it. Taken only from the global orchestrator's host.
+    /// connection, or the box that already runs it. Taken from the global orchestrator's host, and
+    /// from another machine for the Capitão of its own project at `path`.
     CaptainBox {
         repo: String,
         /// None follows the project's and the account's default box size.
@@ -1078,6 +1145,11 @@ pub enum RelayTo {
         sender: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         busy: Option<BusyPolicy>,
+        /// The project on the sending machine whose Capitão memory holds there, so it opens in a
+        /// box instead. The hub takes it only when that machine lists the project at `path` with
+        /// `repo` as its origin.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
     },
     /// A permission, startup trust, or open question escalation routed between machines.
     Escalation { escalation: crate::escalation::RelayEscalation },
@@ -1694,7 +1766,7 @@ mod tests {
         let mut ledger = Ledger::load(Some(dir.path()));
         let turns = ledger.turns();
         let in_turn = || turns.lock().unwrap().iter().cloned().collect::<Vec<PathBuf>>();
-        let sent = |id: &str, project: &str, handoff, progress| Sent { request_id: id.into(), sender: "Orquestrador".into(), project: project.into(), handoff, progress, at: 1 };
+        let sent = |id: &str, project: &str, handoff, progress| Sent { request_id: id.into(), sender: "Orquestrador".into(), project: project.into(), handoff, progress, at: 1, waiting_for_memory: None, boxed: None };
         ledger.record(sent("r1", "/p", Handoff::Queued { tab: "t".into(), position: 1 }, Progress::Queued));
         ledger.record(sent("r0", "/q", Handoff::Queued { tab: "u".into(), position: 1 }, Progress::Queued));
         assert_eq!(in_turn(), Vec::<PathBuf>::new(), "a queued message starts no turn");
@@ -1777,11 +1849,31 @@ mod tests {
     }
 
     #[test]
+    fn a_message_waiting_for_memory_still_waits_after_a_reload_and_answers_started_once_it_starts_its_captain() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::load(Some(dir.path()));
+        let why = "Linux memory pressure is critical on mac.";
+        ledger.record(Sent { request_id: "r1".into(), sender: "Orquestrador".into(), project: "/p".into(), handoff: Handoff::Queued { tab: "t".into(), position: 1 }, progress: Progress::Queued, at: 7, waiting_for_memory: Some(why.into()), boxed: None });
+        let mut ledger = Ledger::load(Some(dir.path()));
+        assert_eq!(ledger.held_for_memory(), BTreeSet::from([PathBuf::from("/p")]));
+        assert_eq!(ledger.find("r1").map(Sent::answer), Some(serde_json::json!({ "outcome": "na_fila", "tab": "t", "position": 1, "waiting_for_memory": why })));
+        ledger.record(Sent { request_id: "r2".into(), sender: "Orquestrador".into(), project: "/p".into(), handoff: Handoff::Queued { tab: "t".into(), position: 2 }, progress: Progress::Queued, at: 7, waiting_for_memory: Some(why.into()), boxed: None });
+        ledger.cancel("r2");
+        assert_eq!(ledger.find("r2").map(Sent::answer), Some(serde_json::json!({ "outcome": "cancelado", "tab": "t" })), "one taken back waits for nothing");
+        ledger.forget_cancelled("r2");
+        ledger.started_on(&["r1".to_owned()], "t2");
+        let ledger = Ledger::load(Some(dir.path()));
+        assert_eq!(ledger.held_for_memory(), BTreeSet::new());
+        assert_eq!(ledger.find("r1").map(Sent::answer), Some(serde_json::json!({ "outcome": "iniciado", "tab": "t2" })));
+        assert!(ledger.started("t2"), "its turn is in flight, so the Capitão's reply goes back up");
+    }
+
+    #[test]
     fn a_ledger_written_after_a_cancel_reads_in_the_app_from_before_unqueue_and_still_answers_cancelado_after_a_reload() {
         use before_unqueue as old;
         let dir = tempfile::tempdir().unwrap();
         let mut ledger = Ledger::load(Some(dir.path()));
-        let sent = |id: &str, handoff, progress| Sent { request_id: id.into(), sender: "Orquestrador".into(), project: "/p".into(), handoff, progress, at: 7 };
+        let sent = |id: &str, handoff, progress| Sent { request_id: id.into(), sender: "Orquestrador".into(), project: "/p".into(), handoff, progress, at: 7, waiting_for_memory: None, boxed: None };
         ledger.record(sent("r1", Handoff::Delivered { tab: "t".into() }, Progress::InFlight));
         ledger.record(sent("r2", Handoff::Queued { tab: "t".into(), position: 1 }, Progress::Queued));
         ledger.record(sent("r3", Handoff::Queued { tab: "t".into(), position: 2 }, Progress::Queued));
@@ -1812,7 +1904,7 @@ mod tests {
     fn a_cancelled_request_that_an_older_app_then_typed_still_answers_cancelado() {
         let dir = tempfile::tempdir().unwrap();
         let mut ledger = Ledger::load(Some(dir.path()));
-        ledger.record(Sent { request_id: "r2".into(), sender: "Orquestrador".into(), project: "/p".into(), handoff: Handoff::Queued { tab: "t".into(), position: 1 }, progress: Progress::Queued, at: 7 });
+        ledger.record(Sent { request_id: "r2".into(), sender: "Orquestrador".into(), project: "/p".into(), handoff: Handoff::Queued { tab: "t".into(), position: 1 }, progress: Progress::Queued, at: 7, waiting_for_memory: None, boxed: None });
         ledger.cancel("r2");
         ledger.forget_cancelled("r2");
         let older = serde_json::json!([{ "request_id": "r2", "sender": "Orquestrador", "project": "/p", "handoff": { "outcome": "entregue", "tab": "t" }, "progress": "in_flight", "at": 9 }]);
@@ -1829,5 +1921,16 @@ mod tests {
         let none = prompt("Atlas", "mac", 0);
         assert!(!none.contains(offered) && !none.contains("Upstash Box"), "{none}");
         assert!(none.contains("4b. Boxes at once é 0 nesta conta: nunca passe box em send_to_captain. Rode o Capitão numa máquina conectada, que projects() lista."), "{none}");
+    }
+
+    #[test]
+    fn the_prompt_says_what_a_message_waiting_for_memory_and_a_box_memory_opened_answer() {
+        let waits = "Com waiting_for_memory, o Capitão está parado e a memória da máquina segura o início dele, pelo motivo que waiting_for_memory dá: a mensagem espera na fila, inclusive depois de um restart, e o Capitão começa nela sozinho quando a memória deixar. Não reenvie.";
+        let opened = "A resposta também pode vir com a máquina da box sem que você passe box: quando o Capitão está parado e a pressão de memória da máquina dele é crítica, a mensagem vai para uma box, e reason diz por quê. É iniciado quando ela abre a box, ou na_fila ou ocupado quando o Capitão da box já roda. A fila que a guarda é a da box: para tirá-la de lá, chame unqueue com machine igual à máquina da box.";
+        let (with_boxes, without) = (prompt("Atlas", "mac", 8), prompt("Atlas", "mac", 0));
+        assert!(with_boxes.contains(waits) && without.contains(waits), "{without}");
+        assert!(!with_boxes.contains("na_fila (o Capitão está ocupado"), "na_fila is not only a busy Capitão: {with_boxes}");
+        assert!(with_boxes.contains(opened), "{with_boxes}");
+        assert!(!without.contains(opened), "no box opens on an account whose Boxes at once is 0: {without}");
     }
 }

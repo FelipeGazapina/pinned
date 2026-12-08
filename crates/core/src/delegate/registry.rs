@@ -476,8 +476,9 @@ impl Delegates {
         tasks.iter().filter(|child| Some(child.id.as_str()) != task && child_of(child, tab, task) && (!child.state.terminal() || !child.delivered)).map(|child| (child.id.clone(), child.title.clone())).collect()
     }
 
-    /// Pauses the time limit of each working task whose worker waits on the user: the local
-    /// threads `waiting` names, and the tasks whose worker on another machine says it waits.
+    /// Pauses the time limit of each working task whose worker waits on the user, or on memory to
+    /// wake it: the local threads `waiting` names, and the tasks whose worker on another machine
+    /// says it waits.
     /// Resumes it for the rest. Saves the counted time each `COUNTED_SAVE_EVERY`.
     pub fn note_user_waits(&self, waiting: &[String], now: Instant) {
         let working = {
@@ -489,6 +490,8 @@ impl Delegates {
                     (false, Some(since)) => {
                         task.run.paused += now.saturating_duration_since(since);
                         task.run.user_wait = None;
+                        // The quiet after a reply did not run during the wait either.
+                        task.run.last_line += now.saturating_duration_since(since.max(task.run.last_line));
                     }
                     _ => {}
                 }
@@ -1266,6 +1269,19 @@ impl Delegates {
         removed
     }
 
+    /// Moves the requests `requests` that wait to be typed, and that no claim took, into the queue
+    /// of `tab`, wherever they wait now.
+    pub fn move_requests(&self, requests: &[String], tab: &str) {
+        let mut moved = false;
+        for report in self.reports.lock().unwrap().iter_mut().filter(|report| !report.claimed && report.tab != tab && report.request.as_ref().is_some_and(|request| requests.contains(request))) {
+            report.tab = tab.to_owned();
+            moved = true;
+        }
+        if moved {
+            self.persist();
+        }
+    }
+
     /// Whether the notice `key` was already taken, queued or typed.
     pub fn took_notice(&self, key: &str) -> bool {
         self.notices.lock().unwrap().iter().any(|taken| taken == key)
@@ -1752,9 +1768,12 @@ impl Task {
         }
     }
 
+    /// Whether the task replied and has been quiet `QUIET_AFTER_REPLY_MS` since, not counting a
+    /// wait on the user or on memory (`note_user_waits`).
     fn quiet_after_reply(&self, now: Instant) -> bool {
         self.state == WorkState::Working
             && self.summary.is_some()
+            && self.run.user_wait.is_none()
             && self.run.open_turns == 0
             && self.run.background.iter().all(|work| work.kind == SHELL_TASK)
             && millis(now.saturating_duration_since(self.run.last_line)) >= QUIET_AFTER_REPLY_MS
@@ -1843,13 +1862,16 @@ fn status_json(task: &Task) -> Value {
     body["next"] = if task.state.terminal() {
         json!(result_next(task))
     } else if let Some((remote, ask)) = task.remote.as_ref().and_then(|remote| Some((remote, remote.waiting.as_ref()?))) {
-        json!(format!(
-            "its worker waits on the user ({}: {}); the user answers in its thread on {}, so do not cancel it for that; {}",
-            ask.kind.word(),
-            ask.ask,
-            remote.name,
-            working_next(task)
-        ))
+        json!(match ask.kind {
+            crate::global_orchestrator::AskKind::Memory => format!("its worker on {} waits for memory ({}); its time limit waits meanwhile, so do not cancel it for that; {}", remote.name, ask.ask, working_next(task)),
+            _ => format!(
+                "its worker waits on the user ({}: {}); the user answers in its thread on {}, so do not cancel it for that; {}",
+                ask.kind.word(),
+                ask.ask,
+                remote.name,
+                working_next(task)
+            ),
+        })
     } else if task.summary.is_some() && !task.run.background.is_empty() {
         json!(format!(
             "it replied, and summary holds the reply so far; it still runs the work listed in background; pinned ends it when that work finishes and it replies again, or, when only shells are left, after {} with no activity; to stop it now, call task_cancel with taskId \"{}\"; otherwise {}",

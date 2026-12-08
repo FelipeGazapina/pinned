@@ -607,6 +607,7 @@ mod tests {
             first_run_wait: std::time::Duration::from_millis(1),
             starting_limit: std::time::Duration::from_secs(1),
             claude_home: Some(dir.join("claude")),
+            memory: Some(crate::load::Memory::default()),
         };
         crate::machine::Machine::new(launch, Some(dir.join("machine")), None, |_| {})
     }

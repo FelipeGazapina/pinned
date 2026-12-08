@@ -392,6 +392,7 @@ mod tests {
             first_run_wait: Duration::from_millis(1),
             starting_limit: Duration::from_secs(1),
             claude_home: Some(dir.join("claude")),
+            memory: Some(pinned_core::load::Memory::default()),
         };
         Machine::new(launch, Some(dir.join("machine")), None, |_| {})
     }
