@@ -108,6 +108,8 @@ struct SentAsk {
 /// waits on; and how long a remote ask waits for that detail before it is told without.
 const ASK_DETAIL_TRIES: u32 = 8;
 const ASK_DETAIL_WAIT: u64 = 5;
+/// How long a process table `ps` printed stands for the machine's: one pass of the delegate loop.
+const PROCESS_TABLE_FRESH: Duration = Duration::from_secs(1);
 /// What a remote worker that memory keeps from waking for its news tells the machine that delegated it.
 const MEMORY_HOLDS_WAKE: &str = "memory there keeps its sleeping session from waking for its news until enough is free";
 const REMOTE_LOOK: Duration = Duration::from_secs(3);
@@ -1404,6 +1406,8 @@ pub struct Machine {
     list_rates: Mutex<Arc<dyn Fn() -> usage::RateTable + Send + Sync>>,
     /// Reads this machine's memory: the OS's, or the reading `Launch::memory` gives it.
     memory: Mutex<Arc<dyn Fn() -> crate::load::Memory + Send + Sync>>,
+    /// The process table `warming_holds` last read, and when: each pass asks once per tab.
+    process_table: Mutex<Option<(Instant, Option<Arc<crate::load::Processes>>)>>,
     /// Whether `restore_tabs` ran, which restores nothing once a tab is open: until then no
     /// Capitão tab opens for a message that waited for memory.
     tabs_restored: AtomicBool,
@@ -1669,6 +1673,7 @@ impl Machine {
             meter_rates: Mutex::default(),
             list_rates: Mutex::new(team_box_rates(LIST_DOWNLOAD)),
             memory: Mutex::new(memory),
+            process_table: Mutex::default(),
             tabs_restored: AtomicBool::new(false),
             handing: Mutex::default(),
             tastes_shared: Arc::default(),
@@ -4922,8 +4927,20 @@ impl Machine {
     fn warming_holds(&self, held: impl Fn(&[u64], Option<&crate::load::Processes>) -> Option<String>) -> Option<String> {
         let warm = self.warming_sessions();
         held(&warming_of(&warm, None), None)?;
-        let table = crate::load::Processes::read();
-        held(&warming_of(&warm, table.as_ref()), table.as_ref())
+        let table = self.processes();
+        held(&warming_of(&warm, table.as_deref()), table.as_deref())
+    }
+
+    /// The process table, read at most once per `PROCESS_TABLE_FRESH`: a pass of the delegate
+    /// loop asks for it once per sleeping tab and per held Capitão.
+    fn processes(&self) -> Option<Arc<crate::load::Processes>> {
+        let mut last = self.process_table.lock().unwrap();
+        if let Some((_, table)) = last.as_ref().filter(|(at, _)| at.elapsed() < PROCESS_TABLE_FRESH) {
+            return table.clone();
+        }
+        let table = crate::load::Processes::read().map(Arc::new);
+        *last = Some((Instant::now(), table.clone()));
+        table
     }
 
     /// Each session here that started within `load::WARMING`: what it is, how old, and its process.
@@ -13268,6 +13285,39 @@ pub(crate) mod tests {
         assert!(m.captain_memory_short(&warn(100)).is_some());
         assert_eq!(reads(), before + 1, "its whole peak would hold it, so ps runs once to count what the session already holds");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_pass_over_sleeping_tabs_that_memory_holds_reads_the_process_table_at_most_once() {
+        use crate::load::TABLE_READS;
+        let m = machine();
+        let tabs: Vec<TabId> = (0..5)
+            .map(|n| {
+                let tab = running(&m, role_env(Role::Worker, Path::new("/work/app")), "exec cat > /dev/null");
+                let session = m.tab(&tab, |t| {
+                    (t.claude_session, t.asleep) = (Some(format!("s-{n}")), true);
+                    t.screen.lock().unwrap().session += 1;
+                    t.session.take()
+                });
+                drop(session);
+                assert!(m.notice(&tab, None, "[pinned] The build is green.".into(), &format!("n-{n}")));
+                tab
+            })
+            .collect();
+        reads_critical(&m, true);
+        let reads = || TABLE_READS.with(std::cell::Cell::get);
+
+        let before = reads();
+        m.note_user_waits(Instant::now());
+        for tab in &tabs {
+            m.maybe_deliver(tab);
+        }
+        m.start_held_captains();
+        let read = reads() - before;
+        assert!(read <= 1, "one pass over {} sleeping tabs ran ps {read} times", tabs.len());
+        assert_eq!(tabs.iter().filter(|tab| m.memory_holds_wake(tab).is_some()).count(), tabs.len(), "memory holds each");
+        assert!(tabs.iter().all(|tab| m.tab(tab, |t| t.asleep && !t.runs()).unwrap()), "none woke");
     }
 
     #[test]
