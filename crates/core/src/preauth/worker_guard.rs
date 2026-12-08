@@ -244,6 +244,15 @@ impl Named {
             Named::Path(path) | Named::Glob(path, _) => walk(path),
         }
     }
+
+    /// What `rm` removes: the path with its folder's links followed and its last name's not, or
+    /// the glob's folder.
+    fn entry(&self) -> PathBuf {
+        match self {
+            Named::Path(path) => path.parent().zip(path.file_name()).map_or_else(|| walk(path), |(dir, name)| walk(dir).join(name)),
+            Named::Glob(dir, _) => walk(dir),
+        }
+    }
 }
 
 /// What the `rm` and `rmdir` of a clear line name: each word after the flags, unquoted, its `~`
@@ -443,7 +452,7 @@ fn redirect(line: &str, i: usize, cur: &mut Simple) -> Option<usize> {
 fn delete_route(command: &str, named: &[Named], found: &[NeverHit], inside: impl Fn(&Path) -> bool, env: &GuardEnv) -> Option<Subject> {
     let roots = scratch_roots(env);
     let targets: Vec<&Target> = found.iter().filter(|hit| hit.item == NeverItem::DeleteOutside).map(|hit| hit.target.as_ref()).collect::<Option<_>>()?;
-    let read_alike = targets.iter().all(|target| named.iter().any(|name| name.is(target))) && named.iter().all(|name| inside(&name.place()) || targets.iter().any(|target| name.is(target)));
+    let read_alike = targets.iter().all(|target| named.iter().any(|name| name.is(target))) && named.iter().all(|name| (inside(&name.place()) && inside(&name.entry())) || targets.iter().any(|target| name.is(target)));
     if !read_alike {
         return None;
     }
@@ -454,7 +463,8 @@ fn delete_route(command: &str, named: &[Named], found: &[NeverHit], inside: impl
             Target::Path { path, entry, literal } => {
                 // `rm` removes a link itself, and `rm -r link/` may remove what it points at.
                 let both = [entry, path];
-                if both.iter().any(|at| owners_alone(at, env)) {
+                // A link outside that points inside is the owner's to remove.
+                if both.iter().any(|at| owners_alone(at, env)) || (inside(path) && !inside(entry)) {
                     return None;
                 }
                 let scratch = both.iter().all(|at| {
@@ -897,6 +907,36 @@ mod tests {
         let command = sub(&f, "rm -f {tmpdir}/link");
         let (subject, _) = escalated(&f, &f.env, &command, allowed);
         assert_eq!(subject, Some(sent(&command, &[&f.tmpdir.join("link"), &alvo], Decider::Captain)));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_link_outside_that_points_into_the_worktree_or_scratch_stays_with_the_owner() {
+        let f = fx(false);
+        std::fs::create_dir_all(f.home.join("Documents")).unwrap();
+        for (name, alvo) in [("to-scratch", f.scratch.join("alvo")), ("to-work", f.work.join("alvo"))] {
+            std::fs::write(&alvo, "x").unwrap();
+            std::os::unix::fs::symlink(&alvo, f.home.join("Documents").join(name)).unwrap();
+            std::os::unix::fs::symlink(&alvo, f.elsewhere.join(name)).unwrap();
+        }
+        std::os::unix::fs::symlink(f.work.join("alvo"), f.scratch.join("to-work")).unwrap();
+        let in_box = GuardEnv { in_box: true, ..f.env.clone() };
+        let real_tmp = real_tmp(&f);
+        for (env, command, want) in [
+            (&f.env, "rm -f {home}/Documents/to-scratch", Route::Owner),
+            (&f.env, "rm -f {home}/Documents/to-work", Route::Owner),
+            (&f.env, "rm -f {home}/Documents/to-scratch {tmpdir}/x", Route::Owner),
+            (&f.env, "rm -f {home}/Documents/to-work {tmpdir}/x", Route::Owner),
+            (&real_tmp, "rm -f {home}/Documents/to-scratch /tmp/x", Route::Owner),
+            (&real_tmp, "rm -f {home}/Documents/to-work /tmp/x", Route::Owner),
+            (&f.env, "rm -f {elsewhere}/to-scratch", Route::Owner),
+            (&f.env, "rm -f {elsewhere}/to-work {tmpdir}/x", Route::Owner),
+            (&in_box, "rm -f {home}/Documents/to-scratch {tmpdir}/x", Route::Owner),
+            (&f.env, "rm -f {scratch}/to-work", Route::Free),
+        ] {
+            let command = sub(&f, command);
+            assert_eq!(route(&f, env, &command), want, "{command}");
+        }
     }
 
     #[test]

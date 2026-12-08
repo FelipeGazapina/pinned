@@ -1595,21 +1595,23 @@ impl<'c, 'a> Scan<'c, 'a> {
     fn delete(&mut self, cwd: &Option<PathBuf>, targets: &[&Word], risky: bool, what: &str) {
         for w in targets {
             let t = self.tgt(cwd, w);
+            let text = w.text.as_str();
+            let plain = w.var_at.is_none() && w.glob_at.is_none();
+            // What `rm` removes: a link outside is the user's to delete, wherever it points.
+            let entry = t.path.as_ref().filter(|_| plain).map(|path| {
+                let word = Path::new(text);
+                let abs = if word.is_absolute() { Some(word.to_owned()) } else { cwd.as_ref().map(|cwd| cwd.join(word)) };
+                abs.as_deref().and_then(|abs| Some(walk(abs.parent()?).join(abs.file_name()?))).unwrap_or_else(|| path.clone())
+            });
             let bad = match &t.path {
                 _ if t.top_var => true,
                 None => true,
                 Some(_) if t.top_glob => risky,
-                Some(p) => self.outside(p) || (risky && w.var_at.is_none() && w.glob_at.is_none() && *p == self.work),
+                Some(p) => self.outside(p) || entry.as_deref().is_some_and(|e| self.outside(e)) || (risky && plain && *p == self.work),
             };
             if bad {
-                let text = w.text.as_str();
                 let target = t.path.filter(|_| w.var_at.is_none()).and_then(|path| match w.glob_at {
-                    None => {
-                        let word = Path::new(text);
-                        let abs = if word.is_absolute() { Some(word.to_owned()) } else { cwd.as_ref().map(|cwd| cwd.join(word)) };
-                        let entry = abs.as_deref().and_then(|abs| Some(walk(abs.parent()?).join(abs.file_name()?))).unwrap_or_else(|| path.clone());
-                        Some(Target::Path { path, entry, literal: text.starts_with('/') && !text.split('/').any(|c| c == "..") })
-                    }
+                    None => entry.map(|entry| Target::Path { path, entry, literal: text.starts_with('/') && !text.split('/').any(|c| c == "..") }),
                     // A glob in a folder's name hides which folder.
                     Some(g) if text[g..].contains('/') => None,
                     Some(_) => Some(Target::Glob { dir: path, pattern: text.rsplit('/').next().unwrap_or(text).to_ascii_lowercase() }),
