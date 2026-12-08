@@ -1115,6 +1115,12 @@ impl Tab {
         self.session.is_some() || self.asleep
     }
 
+    /// The tab's process runs or is starting. One that sleeps takes no memory until it wakes, and
+    /// waking it starts a process as a stopped one's start does.
+    fn runs(&self) -> bool {
+        self.session.is_some() || self.starting
+    }
+
     /// The tab as clients see it. `turns` are the projects whose Capitão runs a turn that a message
     /// from the global orchestrator started.
     /// `plans` is every Captain session's plans, of which a Captain's tab glances at its own.
@@ -4112,7 +4118,7 @@ impl Machine {
 
     /// Hands `text` from `sender` to the Capitão of the project at `path`. A Capitão that runs
     /// takes it whatever the memory, since text costs none: typed now when it is idle, else queued,
-    /// or refused as busy under `BusyPolicy::Refuse`. A stopped one, or none yet, starts on it as
+    /// or refused as busy under `BusyPolicy::Refuse`. A stopped one, a sleeping one, or none yet, starts on it as
     /// its first prompt when `captain_memory_short` lets it. When memory holds that start, it opens
     /// in a box under critical pressure where the account allows one; otherwise the message waits
     /// in the Capitão's queue, `waiting_for_memory`, and the Capitão starts on it once memory lets
@@ -4148,7 +4154,7 @@ impl Machine {
         }
         let project = canonical(path);
         let running = match self.captain_tab(&project) {
-            Some(tab) => self.tab(&tab, |t| t.live() || t.starting)?,
+            Some(tab) => self.tab(&tab, |t| t.runs())?,
             None => false,
         };
         let memory = self.memory_now();
@@ -4446,7 +4452,7 @@ impl Machine {
             let open = free && self.tabs_restored.load(Ordering::Relaxed);
             let Some(tab) = self.captain_queue_tab(&mut self.sent.lock().unwrap(), &project, open) else { continue };
             // A tab that is gone holds the queue until memory lets a Capitão tab open for it.
-            if !free || self.tab(&tab, |t| t.live() || t.starting).unwrap_or(true) {
+            if !free || self.tab(&tab, |t| t.runs()).unwrap_or(true) {
                 continue;
             }
             let Some((text, ids, claim)) = self.delegates.claim_news(&tab) else { continue };
@@ -5421,7 +5427,7 @@ impl Machine {
             return Err("enqueue hands a message to a Captain; your own session is the one reading this".into());
         }
         let (running, model, account, cwd, resumes, ended, effort) = match &tab {
-            Some(tab) => self.tab(tab, |t| (t.live() || t.starting, t.model.clone(), t.account.clone(), t.cwd.clone(), t.claude_session.is_some(), t.ended_session.clone(), t.effort.clone()))?,
+            Some(tab) => self.tab(tab, |t| (t.runs(), t.model.clone(), t.account.clone(), t.cwd.clone(), t.claude_session.is_some(), t.ended_session.clone(), t.effort.clone()))?,
             // The Captain the message would open: a tab on the project's account with no conversation yet.
             None => (false, None, self.account_for(None, &project)?, project.clone(), false, None, None),
         };
@@ -8174,8 +8180,8 @@ impl Machine {
 
     fn maybe_deliver(&self, tab: &str) {
         if !self.parent_idle(tab) {
-            // A sleeping session starts for its news, and a later pass types it.
-            if self.tab(tab, |t| t.asleep).unwrap_or(false) && self.delegates.has_news(tab) {
+            // A sleeping session starts for its news once memory lets a Capitão start, and a later pass types it.
+            if self.tab(tab, |t| t.asleep).unwrap_or(false) && self.delegates.has_news(tab) && self.captain_memory_short(&self.memory_now()).is_none() {
                 if let Err(error) = self.awake(tab) {
                     eprintln!("pinned: could not wake {tab} for its news: {error}");
                 }
@@ -12838,6 +12844,38 @@ pub(crate) mod tests {
         assert_eq!(held_queue(&m, &path), []);
         std::thread::sleep(Duration::from_millis(1_500));
         assert!(!dir.join(format!("claude.{tab}")).exists(), "the Capitão starts on it once");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_sleeping_capitao_is_held_by_memory_and_its_limits_as_a_stopped_one_is_and_a_running_one_by_neither() {
+        let (m, dir, captain) = limited_captain("sleeping-captain", TastePatch { tier: Some(taste::Tier::Mid), ..TastePatch::default() });
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        let caller = m.open_tab(Some(path.clone()), false).unwrap();
+        let act = |request_id: &str| m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request_id }) });
+        // It kept its conversation and let its process go.
+        m.tab(&captain, |t| (t.claude_session, t.asleep, t.model) = (Some("s-captain".into()), true, Some("claude-opus-5-5".into()))).unwrap();
+        reads_critical(&m, true);
+
+        let refused = act("r-1").unwrap_err();
+        assert!(refused.starts_with("claude-opus-5-5 is a high-tier model"), "waking it is a session start, which its limits admit: {refused}");
+        m.tab(&captain, |t| t.model = Some("claude-sonnet-5-5".into())).unwrap();
+        let waiting = enqueue(&m, &path, "Ship it.", "r-2").unwrap();
+        assert_eq!((&waiting["outcome"], &waiting["tab"]), (&json!("na_fila"), &json!(captain)), "{waiting}");
+        assert!(waiting["waiting_for_memory"].as_str().unwrap().starts_with("Linux memory pressure is critical on "), "{waiting}");
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert!(m.tab(&captain, |t| t.asleep && t.session.is_none()).unwrap(), "its news does not wake it while memory holds it");
+
+        reads_critical(&m, false);
+        wait_for("the Capitão to wake on what waited", || m.view(&captain).unwrap().running);
+        let args = started(&dir.join("claude"), &captain);
+        assert!(args.iter().any(|arg| arg == "s-captain") && args.iter().any(|arg| arg == "[Orchestrator] Ship it."), "it resumes its conversation on the message: {args:?}");
+
+        reads_critical(&m, true);
+        m.tab(&captain, |t| t.model = Some("claude-opus-5-5".into())).unwrap();
+        let taken = act("r-3").unwrap();
+        assert_eq!((&taken["outcome"], &taken["waiting_for_memory"]), (&json!("na_fila"), &Value::Null), "one that runs takes text whatever its limits and the memory: {taken}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
