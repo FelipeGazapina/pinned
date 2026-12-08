@@ -8983,48 +8983,51 @@ fn deleting_a_kept_box_token_again_is_refused_while_a_workflow_runs_on_its_accou
     assert_eq!(tokens(&mut ana), Value::Null);
 }
 
-/// Once the machine removed the account, the hub answers with the account gone whatever happens
-/// to its token: a failed look at the other machines keeps the token, and a token another
-/// removal or Integrations deleted meanwhile is gone, as asked.
-#[test]
-fn after_the_machine_removed_the_account_the_answer_never_fails_over_its_token() {
-    let hub = TestHub::start_with_boxes("remove_account_after", Signup::Open, fast());
+/// A hub that keeps the box Claude token `work`, ana's agent, and her machine `target` with its
+/// id, which runs `meanwhile` with the hub's url, ana's token and the hub's database before it
+/// answers that it removed `work`.
+fn removing_work_while(name: &str, meanwhile: fn(&str, &str, &str)) -> (TestHub, Agent, RawMachine, String) {
+    let hub = TestHub::start_with_boxes(name, Signup::Open, fast());
     let url = hub.url.clone();
     let (token, _) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
     let mut ana = agent_of(&url, &token, "ana@acme.dev", "ana-mac");
     ana.client.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
     ana.client.hub(json!({ "cmd": "connect_upstash", "key": BOX_KEY, "claude_token": CLAUDE_TOKEN })).unwrap();
-    let tokens = |ana: &mut Agent| ana.client.hub(json!({ "cmd": "get_settings" })).unwrap()["box_claude_tokens"].clone();
-    let database = hub.database.clone();
-    let (hub_url, user) = (url.clone(), token.clone());
     let (target, target_token) = account::register_machine(&url, &token, "target", "linux").unwrap();
-    let _raw = RawMachine::start(&url, &target_token, move |call| match (call["cmd"].as_str().unwrap(), call["account"].as_str()) {
-        ("remove_account", Some("work")) => {
-            let database = database.clone();
-            RawReply::Later(Box::new(move || (admin_on(&database, "alter table boxes rename to boxes_away"), Value::Null).1))
-        }
-        ("remove_account", Some("spare")) => {
-            let (hub_url, user) = (hub_url.clone(), user.clone());
-            RawReply::Later(Box::new(move || {
-                let mut integrations = Client::connect(&hub_url, &user);
-                integrations.wait("hello", |f| f["type"] == "hello");
-                integrations.hub(json!({ "cmd": "remove_box_claude_token", "name": "spare" })).unwrap();
-                Value::Null
-            }))
+    let (hub_url, user, database) = (url.clone(), token.clone(), hub.database.clone());
+    let raw = RawMachine::start(&url, &target_token, move |call| match call["cmd"].as_str().unwrap() {
+        "remove_account" => {
+            let (hub_url, user, database) = (hub_url.clone(), user.clone(), database.clone());
+            RawReply::Later(Box::new(move || (meanwhile(&hub_url, &user, &database), Value::Null).1))
         }
         _ => RawReply::Ok(json!(["claude"])),
     });
     ana.client.wait_machines(&[("ana-mac", true), ("target", true)]);
     ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "work", "token": "sk-ant-oat01-worktoken" })).unwrap();
-    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "spare", "token": "sk-ant-oat01-sparetoken" })).unwrap();
+    (hub, ana, raw, target.id)
+}
 
-    let removed = ana.client.call(&target.id, json!({ "cmd": "remove_account", "account": "work" }));
+/// Once the machine removed the account, a failed look at the other machines keeps its token and
+/// answers with the account gone, so the page drops it and offers to delete the token again.
+#[test]
+fn a_failed_look_at_the_other_machines_after_a_removal_keeps_the_token_and_answers_with_the_account_gone() {
+    let (hub, mut ana, _target, target) = removing_work_while("remove_account_unlisted", |_, _, database| admin_on(database, "alter table boxes rename to boxes_away"));
+    let removed = ana.client.call(&target, json!({ "cmd": "remove_account", "account": "work" }));
     admin_on(&hub.database, "alter table boxes_away rename to boxes");
     assert_eq!(removed, Ok(json!({ "box_claude_token_kept": "the hub could not list this account's machines: db error" })));
-    assert_eq!(tokens(&mut ana), json!({ "spare": "…oken", "work": "…oken" }), "kept, for Delete the token again");
+    assert_eq!(ana.client.hub(json!({ "cmd": "get_settings" })).unwrap()["box_claude_tokens"], json!({ "work": "…oken" }), "kept, for Delete the token again");
+}
 
-    assert_eq!(ana.client.call(&target.id, json!({ "cmd": "remove_account", "account": "spare" })), Ok(Value::Null), "the token went meanwhile, as asked");
-    assert_eq!(tokens(&mut ana), json!({ "work": "…oken" }));
+/// Two removals at once, or a delete from Integrations meanwhile: the token is gone, as asked.
+#[test]
+fn a_box_token_deleted_meanwhile_counts_as_deleted() {
+    let (_hub, mut ana, _target, target) = removing_work_while("remove_account_meanwhile", |url, token, _| {
+        let mut integrations = Client::connect(url, token);
+        integrations.wait("hello", |f| f["type"] == "hello");
+        integrations.hub(json!({ "cmd": "remove_box_claude_token", "name": "work" })).unwrap();
+    });
+    assert_eq!(ana.client.call(&target, json!({ "cmd": "remove_account", "account": "work" })), Ok(Value::Null));
+    assert_eq!(ana.client.hub(json!({ "cmd": "get_settings" })).unwrap()["box_claude_tokens"], Value::Null);
 }
 
 /// Another machine of an account, running a node with one tab in its folder `notes`, which holds `todo.md`.
