@@ -810,6 +810,7 @@ mod tests {
             "export CD\\PATH=/Users/owner; cd Documents || exit 1; rm -rf old",
             "export GIT_WORK_\\TREE=/Users/owner/Documents; git clean -fdx",
             "export HOME=~/Documents; rm -rf ~/projetos/repo",
+            "export HOME=~/Documents/x; rm -rf ~/../work",
             "read -r home <<< x; rm -rf ~/old",
             ": ${CDPATH:=/Users/owner}; cd Documents || exit 1; rm -rf old",
         ] {
