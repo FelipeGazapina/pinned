@@ -18064,6 +18064,7 @@ while True:
     /// A machine with the project `app`, `owner` a tab the user opened there in Full access, running
     /// on the account `work` and idle in bypassPermissions, and `auto` a session the user opened there
     /// in auto, not started.
+    #[cfg(unix)]
     fn full_and_auto(name: &str) -> (Arc<Machine>, PathBuf, PathBuf, String, TabId, TabId) {
         let dir = temp(name);
         let (app, config) = (dir.join("app"), dir.join("config"));
