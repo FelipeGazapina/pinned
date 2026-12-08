@@ -980,7 +980,6 @@ impl Hub {
     /// the removal, so an account added back on `machine` stays, and so does its token. A
     /// machine's own link may neither read the workflows nor delete a token, so the hub does both
     /// here.
-    #[allow(clippy::too_many_arguments)]
     pub async fn remove_account(
         self: &Arc<Self>,
         account: &Arc<Account>,
