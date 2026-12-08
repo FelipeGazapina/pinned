@@ -1915,7 +1915,7 @@
                 ]
               },
               {
-                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder.",
+                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder. Every merge holds to\n`head`, the commit the app showed, or with none to the head gh reads just before it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -1930,6 +1930,12 @@
                   },
                   "action": {
                     "$ref": "#/$defs/PrAction"
+                  },
+                  "head": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -4722,14 +4728,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             },
             "required": [
@@ -4740,7 +4754,8 @@
               "group_reports",
               "read_aloud",
               "auto_merge",
-              "approval_profile"
+              "approval_profile",
+              "approval_threshold"
             ]
           },
           "ReportPolicy": {
@@ -18066,7 +18081,7 @@
                 ]
               },
               {
-                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder.",
+                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder. Every merge holds to\n`head`, the commit the app showed, or with none to the head gh reads just before it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -18081,6 +18096,12 @@
                   },
                   "action": {
                     "$ref": "#/$defs/PrAction"
+                  },
+                  "head": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -20832,14 +20853,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             }
           },
@@ -44856,14 +44885,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             },
             "required": [
@@ -44874,7 +44911,8 @@
               "group_reports",
               "read_aloud",
               "auto_merge",
-              "approval_profile"
+              "approval_profile",
+              "approval_threshold"
             ]
           },
           "ReportPolicy": {
@@ -57325,14 +57363,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             }
           },
@@ -64378,14 +64424,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             },
             "required": [
@@ -64396,7 +64450,8 @@
               "group_reports",
               "read_aloud",
               "auto_merge",
-              "approval_profile"
+              "approval_profile",
+              "approval_threshold"
             ]
           },
           "BusyPolicy": {
@@ -64491,14 +64546,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             }
           },
@@ -64571,14 +64634,22 @@
             "default": false
           },
           "auto_merge": {
-            "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+            "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
             "type": "boolean",
             "default": false
           },
           "approval_profile": {
-            "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+            "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
             "type": "string",
             "default": ""
+          },
+          "approval_threshold": {
+            "description": "The Approver's score a merge needs, 0 to 100.",
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0,
+            "maximum": 255,
+            "default": 90
           }
         },
         "required": [
@@ -64589,7 +64660,8 @@
           "group_reports",
           "read_aloud",
           "auto_merge",
-          "approval_profile"
+          "approval_profile",
+          "approval_threshold"
         ],
         "$defs": {
           "BusyPolicy": {
@@ -64659,14 +64731,22 @@
             "default": false
           },
           "auto_merge": {
-            "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+            "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
             "type": "boolean",
             "default": false
           },
           "approval_profile": {
-            "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+            "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
             "type": "string",
             "default": ""
+          },
+          "approval_threshold": {
+            "description": "The Approver's score a merge needs, 0 to 100.",
+            "type": "integer",
+            "format": "uint8",
+            "minimum": 0,
+            "maximum": 255,
+            "default": 90
           }
         },
         "$defs": {
@@ -96016,7 +96096,7 @@
                 ]
               },
               {
-                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder.",
+                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder. Every merge holds to\n`head`, the commit the app showed, or with none to the head gh reads just before it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -96031,6 +96111,12 @@
                   },
                   "action": {
                     "$ref": "#/$defs/PrAction"
+                  },
+                  "head": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -98823,14 +98909,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             },
             "required": [
@@ -98841,7 +98935,8 @@
               "group_reports",
               "read_aloud",
               "auto_merge",
-              "approval_profile"
+              "approval_profile",
+              "approval_threshold"
             ]
           },
           "ReportPolicy": {
@@ -102135,7 +102230,7 @@
                 ]
               },
               {
-                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder.",
+                "description": "`null`. Merges `pr`, or marks it ready, through gh in the tab's folder. Every merge holds to\n`head`, the commit the app showed, or with none to the head gh reads just before it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -102150,6 +102245,12 @@
                   },
                   "action": {
                     "$ref": "#/$defs/PrAction"
+                  },
+                  "head": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -104901,14 +105002,22 @@
                 "default": false
               },
               "auto_merge": {
-                "description": "Captains and the orchestrator decide by the approval profile whether a finished pull\nrequest merges or waits for a human review.",
+                "description": "A pull request a Captain or a worker finished goes through pinned's Approver, and the\nowner's merge rule decides whether it merges or waits for a human review (`approver`).",
                 "type": "boolean",
                 "default": false
               },
               "approval_profile": {
-                "description": "The user's approval profile; empty means `DEFAULT_APPROVAL_PROFILE`.",
+                "description": "The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).\nEarlier versions gave this text to the Captains and the orchestrator instead.",
                 "type": "string",
                 "default": ""
+              },
+              "approval_threshold": {
+                "description": "The Approver's score a merge needs, 0 to 100.",
+                "type": "integer",
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255,
+                "default": 90
               }
             }
           },

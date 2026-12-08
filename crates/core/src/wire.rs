@@ -593,8 +593,15 @@ pub enum Call {
     RegenerateTitle { tab: TabId, previous: String, thread: String },
     /// What `gh pr list` answers in the tab's folder: number, title, state, isDraft, url, headRefName.
     PrList { tab: TabId },
-    /// `null`. Merges `pr`, or marks it ready, through gh in the tab's folder.
-    PrAction { tab: TabId, pr: String, action: PrAction },
+    /// `null`. Merges `pr`, or marks it ready, through gh in the tab's folder. Every merge holds to
+    /// `head`, the commit the app showed, or with none to the head gh reads just before it.
+    PrAction {
+        tab: TabId,
+        pr: String,
+        action: PrAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head: Option<String>,
+    },
     /// `workspace::Diff`: the tab's working tree against HEAD or the default branch.
     Diff {
         tab: TabId,
@@ -2573,11 +2580,11 @@ mod tests {
             json!({ "cmd": "pr_review", "tab": "tab-1", "pr": "https://github.com/o/r/pull/7", "event": "REQUEST_CHANGES", "body": "", "comments": [{ "path": "a.rs", "line": 3, "side": "RIGHT", "body": "why" }] }),
         );
         round_trip(
-            Call::PrAction { tab: "tab-1".into(), pr: "7".into(), action: PrAction::AutoSquash },
-            json!({ "cmd": "pr_action", "tab": "tab-1", "pr": "7", "action": "auto_squash" }),
+            Call::PrAction { tab: "tab-1".into(), pr: "7".into(), action: PrAction::AutoSquash, head: Some("9f2c1ab".into()) },
+            json!({ "cmd": "pr_action", "tab": "tab-1", "pr": "7", "action": "auto_squash", "head": "9f2c1ab" }),
         );
         round_trip(
-            Call::PrAction { tab: "tab-1".into(), pr: "7".into(), action: PrAction::Ready },
+            Call::PrAction { tab: "tab-1".into(), pr: "7".into(), action: PrAction::Ready, head: None },
             json!({ "cmd": "pr_action", "tab": "tab-1", "pr": "7", "action": "ready" }),
         );
         round_trip(Call::OpenIn { tab: "tab-1".into(), editor: "zed".into(), path: None, folder: false, reveal: false }, json!({ "cmd": "open_in", "tab": "tab-1", "editor": "zed" }));

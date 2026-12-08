@@ -320,7 +320,9 @@ body[data-mode="gui"] #settings .switch input:focus-visible + span { outline: no
 #settings-page #global-orchestrator-settings .go-approval summary { cursor: pointer; }
 /* The column is a div inside the details: a details is no flex container in every engine. */
 #settings-page #global-orchestrator-settings .go-approval-body { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; margin-top: 8px; }
-#settings-page #global-orchestrator-settings .go-approval textarea { box-sizing: border-box; width: 100%; min-height: 400px; resize: vertical; }
+#settings-page #global-orchestrator-settings .go-approval textarea { box-sizing: border-box; width: 100%; min-height: 160px; resize: vertical; }
+#settings-page #global-orchestrator-settings .go-threshold { display: flex; align-items: center; gap: 8px; }
+#settings-page #global-orchestrator-settings .go-threshold input { width: 72px; }
 #settings-page #global-orchestrator-settings .go-approval-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; width: 100%; }
 /* A machine whose own settings differ from the host's: a warning above the fields until they match. */
 #settings-page #global-orchestrator-settings .go-drift { max-width: 520px; margin: 0 0 16px; padding: 12px; border-radius: 8px; color: var(--g-warning-fg); background: rgb(var(--g-warning-rgb) / 0.12); }

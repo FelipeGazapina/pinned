@@ -20,7 +20,7 @@ fn search_query(stacks: bool) -> String {
   search(query: $q, type: ISSUE, first: 100, after: $after) {{
     pageInfo {{ hasNextPage endCursor }}
     nodes {{ ... on PullRequest {{
-      number title url isDraft state mergeable reviewDecision additions deletions createdAt updatedAt headRefName baseRefName
+      number title url isDraft state mergeable reviewDecision additions deletions createdAt updatedAt headRefName headRefOid baseRefName
       author {{ login avatarUrl ... on User {{ name }} }}
       repository {{ nameWithOwner mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed }}
       labels(first: 20) {{ nodes {{ name color }} }}
@@ -89,6 +89,9 @@ pub struct Row {
     pub created_at: String,
     pub updated_at: String,
     pub head: String,
+    /// The commit at the head of the pull request.
+    #[serde(default)]
+    pub head_oid: String,
     pub base: String,
     pub labels: Vec<Label>,
     pub group: Group,
@@ -96,6 +99,9 @@ pub struct Row {
     pub merge_methods: Vec<MergeMethod>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stack: Option<StackMembership>,
+    /// pinned's Approver's latest result on it, as this machine kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<crate::approver::Approval>,
 }
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, schemars::JsonSchema)]
@@ -311,6 +317,14 @@ fn search(cwd: &Path, path: Option<&str>, host: &str, q: &str, after: Option<&st
     Ok(doc["data"].clone())
 }
 
+/// Puts on each row pinned's Approver's latest result on the commit at its head now. A result on an
+/// earlier commit, from before a push, shows on no row.
+pub fn with_approvals(rows: &mut [Row], records: &[crate::approver::Approval]) {
+    for row in rows {
+        row.approval = crate::approver::latest(records, &row.url, &row.head_oid).cloned();
+    }
+}
+
 fn row(host: &str, node: &Value, viewer: &str, reviewing: &HashSet<String>) -> Option<Row> {
     let s = |v: &Value| v.as_str().unwrap_or_default().to_owned();
     let url = node["url"].as_str()?.to_owned();
@@ -363,6 +377,7 @@ fn row(host: &str, node: &Value, viewer: &str, reviewing: &HashSet<String>) -> O
         created_at: s(&node["createdAt"]),
         updated_at: s(&node["updatedAt"]),
         head: s(&node["headRefName"]),
+        head_oid: s(&node["headRefOid"]),
         base: s(&node["baseRefName"]),
         labels: node["labels"]["nodes"].as_array().into_iter().flatten().map(|l| Label { name: s(&l["name"]), color: s(&l["color"]) }).collect(),
         merge_methods: [("mergeCommitAllowed", MergeMethod::Merge), ("squashMergeAllowed", MergeMethod::Squash), ("rebaseMergeAllowed", MergeMethod::Rebase)]
@@ -374,6 +389,7 @@ fn row(host: &str, node: &Value, viewer: &str, reviewing: &HashSet<String>) -> O
         url,
         group,
         stack,
+        approval: None,
     })
 }
 
@@ -651,7 +667,7 @@ mod tests {
         let node = json!({
             "number": 7, "title": "Fix it", "url": "https://github.com/o/r/pull/7", "isDraft": false, "state": "OPEN", "mergeable": "CONFLICTING",
             "reviewDecision": "CHANGES_REQUESTED", "additions": 3, "deletions": 1, "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-02T00:00:00Z",
-            "headRefName": "fix", "baseRefName": "main", "author": { "login": "someone", "name": "Some One", "avatarUrl": "https://avatars/x" },
+            "headRefName": "fix", "headRefOid": "9f2c1ab", "baseRefName": "main", "author": { "login": "someone", "name": "Some One", "avatarUrl": "https://avatars/x" },
             "repository": { "nameWithOwner": "o/r", "mergeCommitAllowed": false, "squashMergeAllowed": true, "rebaseMergeAllowed": true },
             "labels": { "nodes": [{ "name": "bug", "color": "d73a4a" }] },
             "reviewRequests": { "nodes": [{ "requestedReviewer": { "login": "me" } }] },
@@ -662,12 +678,25 @@ mod tests {
         assert_eq!(r.labels, vec![Label { name: "bug".into(), color: "d73a4a".into() }]);
         assert_eq!((r.author.as_str(), r.author_name.as_str()), ("someone", "Some One"));
         assert_eq!(r.merge_methods, vec![MergeMethod::Squash, MergeMethod::Rebase]);
+        assert_eq!((r.head.as_str(), r.head_oid.as_str()), ("fix", "9f2c1ab"));
         let mine = row("github.com", &node, "someone", &HashSet::new()).unwrap();
         assert_eq!(mine.group, Group::Authored);
         let team = row("github.com", &json!({ "url": "https://github.com/o/r/pull/8", "number": 8, "state": "MERGED" }), "me", &["https://github.com/o/r/pull/8".to_owned()].into()).unwrap();
         assert_eq!((team.state, team.group, team.stack), (State::Merged, Group::Reviewing, None));
         let stacked = row("github.com", &json!({ "url": "u", "number": 9, "state": "OPEN", "stack": { "number": 3, "size": 2, "baseRefName": "main" }, "stackEntry": { "position": 2 } }), "me", &HashSet::new()).unwrap();
         assert_eq!(stacked.stack, Some(StackMembership { number: 3, position: 2, size: 2, base: "main".into() }));
+    }
+
+    #[test]
+    fn an_approvers_result_shows_only_on_the_head_it_judged() {
+        let node = |head: &str| json!({ "number": 12, "url": "https://github.com/acme/site/pull/12", "state": "OPEN", "headRefOid": head });
+        let judged = crate::approver::Approval { pr: 12, url: "https://github.com/acme/site/pull/12".into(), head: "9f2c".into(), score: Some(91), size: None, severity: None, outcome: crate::approver::Outcome::Merge, reasons: vec![], holds: vec![], retry: false, at: 1 };
+        let other = crate::approver::Approval { url: "https://github.com/acme/site/pull/13".into(), head: "b3c4".into(), ..judged.clone() };
+        let mut rows: Vec<Row> = ["9f2c", "b3c4"].into_iter().map(|head| row("github.com", &node(head), "me", &HashSet::new()).unwrap()).collect();
+        with_approvals(&mut rows, &[judged.clone(), other]);
+        assert_eq!(rows[0].approval, Some(judged), "the head the Approver judged");
+        assert_eq!(rows[1].approval, None, "a push since: the badge would vouch for a commit nobody judged");
+        assert!(!serde_json::to_value(&rows[1]).unwrap().as_object().unwrap().contains_key("approval"));
     }
 
     #[test]
