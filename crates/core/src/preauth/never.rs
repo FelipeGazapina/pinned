@@ -344,9 +344,11 @@ struct Redir {
 /// What joins a segment to the one before it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Sep {
-    /// `;`, `&`, a new line, or nothing: it starts a list.
+    /// `;`, a new line, or nothing: it starts a list.
     #[default]
     List,
+    /// `&`: it starts a list, and what came before runs in the background.
+    Background,
     And,
     Or,
     Pipe,
@@ -362,6 +364,8 @@ struct Segment {
     after: Sep,
     /// Here-document and here-string bodies.
     heredoc: Vec<String>,
+    /// A redirection copies or closes a descriptor: `>&N`, `<&N` or `&>`.
+    dup: bool,
 }
 
 struct Pending {
@@ -614,7 +618,7 @@ impl<'h> Lexer<'h> {
                     }
                     _ => {
                         self.i += 1;
-                        self.end(&mut cur, d, Sep::List);
+                        self.end(&mut cur, d, Sep::Background);
                     }
                 },
                 '|' => {
@@ -662,6 +666,8 @@ impl<'h> Lexer<'h> {
             }
         }
         self.end(&mut cur, d, Sep::List);
+        // A here-document the line ends before has an empty body.
+        self.heredocs(d);
     }
 
     /// The bodies of the here-documents the line just ended opened.
@@ -708,6 +714,7 @@ impl<'h> Lexer<'h> {
 
     /// A redirection. `self.i` is at the `<` or `>`.
     fn redir(&mut self, cur: &mut Segment, d: usize, amp: bool) {
+        cur.dup |= amp || matches!((self.peek(), self.at(1)), (Some('>' | '<'), Some('&')));
         if !amp && self.i > 0 && !blank(self.c[self.i - 1]) {
             if let Some(w) = cur.words.last() {
                 if !w.text.is_empty() && w.var_at.is_none() && w.text.chars().all(|c| c.is_ascii_digit()) {
@@ -1353,76 +1360,55 @@ struct Tgt {
     top_glob: bool,
 }
 
-/// Programs that move the shell, or run code in it that may.
-const MOVES: &[&str] = &["cd", "chdir", "pushd", "popd", "eval", "source", "."];
-
-/// Programs a simple line may not run: they move the shell, change what a later `cd` or `exit`
-/// does, or run code later or elsewhere.
-const UNFOLLOWED: &[&str] = &[
-    "chdir", "pushd", "popd", "eval", "source", ".", "exec", "setopt", "unsetopt", "shopt", "alias", "enable", "disable", "emulate", "trap", "autoload", "zmodload", "mapfile", "readarray", "foreach", "repeat",
+/// Programs that move the shell, change what a later `cd` or `exit` does, or run code later or
+/// elsewhere. Of them, the scan follows only a plain `cd` on a simple line.
+const MOVES: &[&str] = &[
+    "cd", "chdir", "pushd", "popd", "eval", "source", ".", "exec", "setopt", "unsetopt", "shopt", "alias", "enable", "disable", "emulate", "trap", "autoload", "zmodload", "mapfile", "readarray", "foreach",
+    "repeat",
 ];
 
-/// Variables that send a `cd` or `git` somewhere else than its words say.
-const MOVING_VARS: [&str; 3] = ["cdpath", "git_dir", "git_work_tree"];
+/// Variables that send a `~`, a `cd` or a `git` somewhere else than its words say, in any case.
+const MOVING_VARS: [&str; 4] = ["home", "cdpath", "git_dir", "git_work_tree"];
 
-/// Whether `line` is simple: commands with their words, joined by `;`, `&&`, `||` or a new line,
-/// that move the shell only by a `cd` of their own. Only there does a `cd` move the folder the scan
-/// knows; elsewhere a relative delete has no folder from the start of the line.
-fn simple(line: &str, readings: &[Vec<Segment>]) -> bool {
-    let lower = line.to_ascii_lowercase();
-    plain_text(line)
-        && !MOVING_VARS.iter().any(|var| lower.contains(var))
-        && readings.iter().flatten().all(|seg| {
-            let cmds = commands(&seg.words);
-            let unfollowed = |prog: &str| MOVES.contains(&prog) || UNFOLLOWED.contains(&prog);
-            let first = match seg.words.as_slice() {
-                [] => true,
-                [first, ..] if first.var_at.is_some() || first.text.contains('=') || KEYWORDS.contains(&first.text.as_str()) || UNFOLLOWED.contains(&first.text.as_str()) => false,
-                // zsh's `auto_cd` moves to a folder named alone.
-                [only] => !(only.text.starts_with(['.', '-', '~']) || only.text.contains('/')),
-                _ => true,
-            };
-            first && !seg.words.iter().any(|w| w.text.starts_with('=')) && !cmds.iter().skip(1).any(|c| unfollowed(&c.prog))
-        })
+/// Whether `w` may set one of `MOVING_VARS`: it names one before or after an `=`, as an assignment,
+/// `export`, `read`, `for` or `declare -n` has it, or in a `${...}`, which `:=` sets.
+fn sets_moving_var(w: &Word) -> bool {
+    let moving = |name: &str| MOVING_VARS.iter().any(|var| name.eq_ignore_ascii_case(var));
+    w.text.split('=').any(|part| moving(part.trim_end_matches(['+', ':']).split('[').next().unwrap_or("")))
+        || w.text.split("${").skip(1).any(|after| moving(after.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("")))
 }
 
-/// Whether `line` holds none of `&`, `|`, a here-document, a descriptor redirection, a substitution,
-/// a group, a subshell, a brace or a `\` before a new line, outside single quotes.
-fn plain_text(line: &str) -> bool {
-    let c: Vec<char> = line.chars().collect();
-    // `'` a single quote, `$` a `$'...'`, `"` a double quote, `#` a comment, where quotes don't count.
-    let mut within = None;
-    let mut i = 0;
-    while let Some(&ch) = c.get(i) {
-        let next = c.get(i + 1).copied();
-        match (within, ch) {
-            (Some('\''), '\'') | (Some('$'), '\'') | (Some('"'), '"') | (Some('#'), '\n') => within = None,
-            (Some('\''), _) => {}
-            (_, '\\') if next == Some('\n') => return false,
-            (_, '\\') => i += 1,
-            (Some('$'), _) => {}
-            (None, '$') if next == Some('\'') => (within, i) = (Some('$'), i + 1),
-            (None, '\'' | '"') => within = Some(ch),
-            (None, '#') if i == 0 || c[i - 1].is_whitespace() || ";&|".contains(c[i - 1]) => within = Some('#'),
-            (_, '`') => return false,
-            (Some('"'), '$') if matches!(next, Some('(' | '{')) => return false,
-            (Some('"'), _) => {}
-            (_, '(' | ')' | '{' | '}') => return false,
-            (_, '|' | '&') if next == Some(ch) => i += 1,
-            (_, '|' | '&') => return false,
-            (_, '<' | '>') if matches!(next, Some('&' | '<')) => return false,
-            _ => {}
-        }
-        i += 1;
-    }
-    true
+/// Whether a delete on the line knows the folder it runs in. A line that can't move the shell keeps
+/// the folder it starts in. One that may is followed only when it is simple: commands with their
+/// words, joined by `;`, `&&`, `||` or a new line, that move the shell only by a `cd` of their own.
+fn follows(readings: &[Vec<Segment>]) -> bool {
+    let segs = || readings.iter().flatten();
+    let steady = segs().all(|seg| {
+        let starts = starts(&seg.words);
+        let named = |at: &usize| seg.words[*at].var_at.is_some() || seg.words[*at].glob_at.is_some();
+        // zsh's `auto_cd` moves to a folder named alone.
+        let auto_cd = starts.first().is_some_and(|&at| at + 1 == seg.words.len() && (seg.words[at].text.starts_with(['.', '-', '~']) || seg.words[at].text.contains('/')));
+        // A segment in a substitution, a subshell or a zsh glob qualifier runs where no one can say.
+        seg.depth == 0
+            && seg.heredoc.is_empty()
+            && seg.after != Sep::Background
+            && !auto_cd
+            && !starts.iter().any(named)
+            && !seg.words.iter().any(|w| w.text.starts_with('=') || sets_moving_var(w))
+    });
+    let simple = |seg: &Segment| {
+        let first = seg.words.first().is_none_or(|w| !(w.text.contains('=') || KEYWORDS.contains(&w.text.as_str())));
+        let only_cd = commands(&seg.words).iter().enumerate().all(|(k, c)| !MOVES.contains(&c.prog.as_str()) || (k == 0 && seg.words[0].text == "cd"));
+        seg.after != Sep::Pipe && !seg.dup && first && only_cd
+    };
+    steady && segs().all(simple)
 }
 
 /// Whether the segment is a plain `exit` or `exit N`, which ends the shell it runs in.
 fn exits(seg: &Segment) -> bool {
     let status = |w: &Word| !w.text.is_empty() && w.text.bytes().all(|b| b.is_ascii_digit());
     // A redirection that fails skips the `exit`.
-    let plain = seg.redirs.is_empty() && seg.heredoc.is_empty();
+    let plain = seg.redirs.is_empty() && seg.heredoc.is_empty() && !seg.dup;
     match seg.words.as_slice() {
         [exit] => plain && exit.text == "exit",
         [exit, code] => plain && exit.text == "exit" && status(code),
@@ -1442,7 +1428,7 @@ struct Scan<'c, 'a> {
     /// The lines it went through, each with the folder it runs in, how deep it is nested, and
     /// whether a delete there knows that folder.
     read: HashSet<(String, Option<PathBuf>, u8, bool)>,
-    /// Every line the one being read sits in is simple, so a delete knows the folder.
+    /// Every line the one being read sits in `follows`, so a delete knows the folder.
     followed: bool,
     /// What the line links or writes outside the worktree: a later delete through one of these
     /// may go somewhere else than its path reads.
@@ -1605,7 +1591,7 @@ impl<'c, 'a> Scan<'c, 'a> {
             // It may do anything, so it is held as the first item, which holds everywhere.
             return self.hit(NeverItem::DeleteOutside, "a line nested too deep to read");
         };
-        self.followed = outer && simple(line, &readings);
+        self.followed = outer && follows(&readings);
         for segs in &readings {
             // `unchecked`: a `cd` ran in the and-or list so far, and when it failed the line goes on
             // where the shell was, unless an `|| exit` stops it.
@@ -1613,7 +1599,7 @@ impl<'c, 'a> Scan<'c, 'a> {
             for seg in segs {
                 match seg.after {
                     Sep::Or if exits(seg) => unchecked = false,
-                    Sep::List | Sep::Or if unchecked => (here, unchecked) = (None, false),
+                    Sep::List | Sep::Background | Sep::Or if unchecked => (here, unchecked) = (None, false),
                     _ => {}
                 }
                 let cmds = commands(&seg.words);
