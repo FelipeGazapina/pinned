@@ -75,6 +75,40 @@ fn removal_answer(token_deleted: Result<Value, String>) -> Value {
     }
 }
 
+/// How long removing an account waits for each other machine to list its accounts.
+const ACCOUNTS_WAIT: Duration = Duration::from_secs(10);
+
+/// What the account's other machines said of an agent account: those that still have it, and
+/// those that did not answer, which may.
+#[derive(Debug, Default, PartialEq)]
+struct OtherMachines {
+    have: Vec<String>,
+    unanswered: Vec<String>,
+}
+
+impl OtherMachines {
+    /// What removing `id` answers while another machine has or may have it, so the hub keeps its
+    /// box Claude token: why, and which machines. None when no other machine needs it.
+    fn token_kept(&self, id: &str) -> Option<Value> {
+        let names = |machines: &[String]| match machines {
+            [] => String::new(),
+            [one] => one.clone(),
+            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        };
+        let has = |machines: &[String]| if machines.len() == 1 { "has" } else { "have" };
+        let mut why = Vec::new();
+        if !self.have.is_empty() {
+            why.push(format!("{} still {} the account {id}", names(&self.have), has(&self.have)));
+        }
+        if !self.unanswered.is_empty() {
+            let they = if self.unanswered.len() == 1 { "it" } else { "they" };
+            why.push(format!("the hub cannot tell whether {} still {} the account {id}: {they} did not answer", names(&self.unanswered), has(&self.unanswered)));
+        }
+        let machines: Vec<&String> = self.have.iter().chain(&self.unanswered).collect();
+        (!why.is_empty()).then(|| serde_json::json!({ "box_claude_token_kept": why.join("; "), "machines": machines }))
+    }
+}
+
 /// Frames a socket holds for a peer that reads slower than they arrive, such as a phone on a busy tab.
 const OUTBOX_FRAMES: usize = 1024;
 
@@ -929,12 +963,13 @@ impl Hub {
     }
 
     /// Removes the agent account `id` from `machine`, sent as `send` makes it, then deletes the box
-    /// Claude token kept for it. The hub refuses while one of this account's workflows runs on it,
-    /// even to an app too old to send that on, and the machine refuses while something there does.
-    /// A token the hub could not delete leaves the account removed, answers
-    /// `{"box_claude_token_kept": why}`, and goes with the next removal, which finds the account
-    /// already gone. A machine's own link may neither read the workflows nor delete a token, so the
-    /// hub does both here.
+    /// Claude token kept for it once no other machine of this account has `id`. The hub refuses
+    /// while one of this account's workflows runs on it, even to an app too old to send that on,
+    /// and the machine refuses while something there does. A token another machine has or may
+    /// have the account for stays, and the answer says so with `machines`. A token the hub could
+    /// not delete leaves the account removed, answers `{"box_claude_token_kept": why}`, and goes
+    /// with the next removal, which finds the account already gone. A machine's own link may
+    /// neither read the workflows nor delete a token, so the hub does both here.
     pub async fn remove_account(self: &Arc<Self>, account: &Arc<Account>, machine: &str, id: String, wait: Duration, send: impl FnOnce(Call) -> Result<Call, String>) -> Result<Value, String> {
         let connectors = self.connectors(account).await?;
         let workflows = connectors.workflows_on(&id);
@@ -944,15 +979,46 @@ impl Hub {
         }
         let kept = connectors.get_settings().box_claude_tokens.contains_key(&id);
         let call = send(Call::RemoveAccount { workflows: Some(workflows), account: id.clone() })?;
-        match self.call_machine(account, machine, call, wait).await {
-            Ok(_) => {}
-            Err(Unanswered::Refused(gone)) if kept && gone == pinned_core::accounts::no_account(&id) => {}
+        let refused = match self.call_machine(account, machine, call, wait).await {
+            Ok(_) => None,
+            Err(Unanswered::Refused(gone)) if kept && gone == pinned_core::accounts::no_account(&id) => Some(gone),
             Err(e) => return Err(e.into()),
-        }
+        };
         if !kept {
             return Ok(Value::Null);
         }
+        if let Some(answer) = self.other_machines_with(account, machine, &id).await?.token_kept(&id) {
+            return match refused {
+                Some(gone) => Err(gone),
+                None => Ok(answer),
+            };
+        }
         Ok(removal_answer(Box::pin(self.hub_call(account, HubCall::RemoveBoxClaudeToken { name: id })).await))
+    }
+
+    /// Which of the account's machines other than `machine` still have the agent account `id`, as
+    /// each lists its accounts now. A box's own machine signs in with the token rather than needing
+    /// it kept, so it never counts.
+    async fn other_machines_with(&self, account: &Arc<Account>, machine: &str, id: &str) -> Result<OtherMachines, String> {
+        let machines = self.machines(account).await?;
+        let others = machines.iter().filter(|m| m.id != machine && m.upstash_box.is_none());
+        let asked = futures_util::future::join_all(others.map(|m| async move {
+            let listed = match m.online {
+                true => self.call_machine(account, &m.id, Call::ListAccounts, ACCOUNTS_WAIT).await.ok().and_then(|v| serde_json::from_value::<Vec<pinned_core::accounts::View>>(v).ok()),
+                false => None,
+            };
+            (m.name.clone(), listed.map(|accounts| accounts.iter().any(|a| a.account.id == id)))
+        }))
+        .await;
+        let mut others = OtherMachines::default();
+        for (name, has) in asked {
+            match has {
+                Some(true) => others.have.push(name),
+                Some(false) => {}
+                None => others.unanswered.push(name),
+            }
+        }
+        Ok(others)
     }
 
     pub async fn client_call(&self, account: &Account, machine: &str, sent: Option<Sent>) -> Result<Value, String> {
@@ -2785,6 +2851,24 @@ mod tests {
     fn a_removed_account_whose_token_the_hub_could_not_delete_says_so() {
         assert_eq!(removal_answer(Ok(serde_json::json!({ "bloom": "…oken" }))), Value::Null);
         assert_eq!(removal_answer(Err("the store is unreadable".into())), serde_json::json!({ "box_claude_token_kept": "the store is unreadable" }));
+    }
+
+    #[test]
+    fn a_box_claude_token_stays_while_another_machine_has_or_may_have_its_account() {
+        let others = |have: &[&str], unanswered: &[&str]| OtherMachines { have: have.iter().map(|s| s.to_string()).collect(), unanswered: unanswered.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(others(&[], &[]).token_kept("work"), None);
+        assert_eq!(others(&["Mac mini"], &[]).token_kept("work"), Some(serde_json::json!({ "box_claude_token_kept": "Mac mini still has the account work", "machines": ["Mac mini"] })));
+        assert_eq!(
+            others(&["Mac mini", "iMac", "Studio"], &["MacBook"]).token_kept("work"),
+            Some(serde_json::json!({
+                "box_claude_token_kept": "Mac mini, iMac and Studio still have the account work; the hub cannot tell whether MacBook still has the account work: it did not answer",
+                "machines": ["Mac mini", "iMac", "Studio", "MacBook"],
+            }))
+        );
+        assert_eq!(
+            others(&[], &["MacBook", "iMac"]).token_kept("work"),
+            Some(serde_json::json!({ "box_claude_token_kept": "the hub cannot tell whether MacBook and iMac still have the account work: they did not answer", "machines": ["MacBook", "iMac"] }))
+        );
     }
 
     #[test]

@@ -5949,6 +5949,12 @@ impl Machine {
         *self.hub_http.lock().unwrap() = http;
     }
 
+    /// Unlinks the machine from the hub once its link stopped, as on signing out.
+    pub(crate) fn forget_hub(&self) {
+        *self.hub.lock().unwrap() = None;
+        self.set_hub_http(None);
+    }
+
     pub fn set_local_workflows(&self, connectors: Arc<crate::connectors::Connectors>) {
         *self.local_workflows.lock().unwrap() = Some(connectors);
     }
@@ -14433,6 +14439,21 @@ pub(crate) mod tests {
         assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: Some(vec![]) }), Ok(Value::Null));
         assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "antigravity"]);
         assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None }), Ok(Value::Null), "a removed built-in account needs no hub to stay removed");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_machine_signed_out_without_quitting_removes_its_accounts_itself() {
+        let root = temp("remove-signed-out");
+        let m = accounts_machine(&root);
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let creds = crate::account::Credentials { hub: format!("http://{closed}"), email: "ana@acme.dev".into(), user_token: String::new(), machine_id: "m-1".into(), machine_token: "t".into() };
+        let link = crate::link::spawn(creds, m.clone(), "0.0.0-test");
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None }), Err(REMOVE_THROUGH_THE_HUB.into()));
+        link.stop();
+        assert_eq!(m.call(Call::RemoveAccount { account: "cursor".into(), workflows: None }), Ok(Value::Null));
+        assert_eq!(account_ids(&m.call(Call::ListAccounts).unwrap(), "id"), ["claude", "codex", "antigravity"]);
         let _ = std::fs::remove_dir_all(root);
     }
 

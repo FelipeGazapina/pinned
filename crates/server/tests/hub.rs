@@ -7,7 +7,7 @@ use pinned_core::connectors::{BoxSize, BoxStep, Delivery, Run, RunsOn, Work};
 use pinned_core::convex::client::Replay;
 use pinned_core::global_orchestrator::{CaptainReport, RelayTo};
 use pinned_core::link::{self, Link};
-use pinned_core::machine::{Launch, Machine};
+use pinned_core::machine::{Launch, Machine, REMOVE_THROUGH_THE_HUB};
 use pinned_core::surface::{ActorRole, Confirmation};
 use pinned_core::sync;
 use pinned_core::taste::{TastePatch, TasteScope, Tastes};
@@ -8806,9 +8806,53 @@ fn the_app_removes_a_linked_machines_account_through_the_hub_which_checks_its_wo
     assert_eq!(remove(&mut ana, "spare"), Err("no account spare on this machine".into()));
     assert_eq!(
         ana.node.machine.call(Call::RemoveAccount { account: "codex".into(), workflows: None }),
-        Err("Signed in, an account is removed through the hub, which checks the workflows that use it and deletes its box Claude token. The hub can't be reached now: try again once it is.".into()),
+        Err(REMOVE_THROUGH_THE_HUB.into()),
         "the machine itself does not skip the hub"
     );
+}
+
+/// Every machine of an account signs its boxes in with the one box Claude token kept per agent
+/// account, so the hub deletes it only once no machine has that account.
+#[test]
+fn removing_an_account_on_one_machine_keeps_the_box_token_another_machine_still_needs() {
+    let hub = TestHub::start_with_boxes("remove_account_machines", Signup::Open, fast());
+    let url = hub.url.clone();
+    let (token, _) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
+    let mut ana = agent_of(&url, &token, "ana@acme.dev", "ana-mac");
+    ana.client.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    ana.client.hub(json!({ "cmd": "connect_upstash", "key": BOX_KEY, "claude_token": CLAUDE_TOKEN })).unwrap();
+    let (mut mini_node, _mini_dir, mini, _) = notes_machine(&url, &token, "ana@acme.dev", "ana-mini");
+    let add = |ana: &mut Agent, on: &str, name: &str| assert_eq!(ana.client.call(on, json!({ "cmd": "add_account", "provider": "claude", "name": name })).unwrap()["id"], name.to_lowercase());
+    let remove = |ana: &mut Agent, on: &str, id: &str| ana.client.call(on, json!({ "cmd": "remove_account", "account": id }));
+    let has = |ana: &mut Agent, on: &str, id: &str| ana.client.call(on, json!({ "cmd": "list_accounts" })).unwrap().as_array().unwrap().iter().any(|a| a["id"] == id);
+    let tokens = |ana: &mut Agent| ana.client.hub(json!({ "cmd": "get_settings" })).unwrap()["box_claude_tokens"].clone();
+    let mac = ana.machine.clone();
+
+    add(&mut ana, &mini, "Work");
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "work", "token": "sk-ant-oat01-worktoken" })).unwrap();
+    assert_eq!(remove(&mut ana, &mac, "work"), Err("no account work on this machine".into()), "a machine that never had the account is refused as before");
+    assert_eq!((has(&mut ana, &mini, "work"), tokens(&mut ana)), (true, json!({ "work": "…oken" })), "ana-mini keeps the account and the token");
+
+    add(&mut ana, &mac, "Work");
+    assert_eq!(remove(&mut ana, &mac, "work"), Ok(json!({ "box_claude_token_kept": "ana-mini still has the account work", "machines": ["ana-mini"] })));
+    assert_eq!((has(&mut ana, &mac, "work"), has(&mut ana, &mini, "work"), tokens(&mut ana)), (false, true, json!({ "work": "…oken" })));
+    assert_eq!(remove(&mut ana, &mac, "work"), Err("no account work on this machine".into()), "asking again deletes nothing while ana-mini has it");
+    assert_eq!(remove(&mut ana, &mini, "work"), Ok(Value::Null), "the last machine with the account takes the token with it");
+    assert_eq!(tokens(&mut ana), Value::Null, "no token is kept");
+
+    add(&mut ana, &mac, "Spare");
+    add(&mut ana, &mini, "Spare");
+    ana.client.hub(json!({ "cmd": "set_box_claude_token", "name": "spare", "token": "sk-ant-oat01-sparetoken" })).unwrap();
+    mini_node.kill();
+    wait_for("ana-mini offline", || ana.client.machines().contains(&("ana-mini".into(), false)));
+    assert_eq!(
+        remove(&mut ana, &mac, "spare"),
+        Ok(json!({ "box_claude_token_kept": "the hub cannot tell whether ana-mini still has the account spare: it did not answer", "machines": ["ana-mini"] })),
+        "an offline machine may still need the token"
+    );
+    assert_eq!((has(&mut ana, &mac, "spare"), tokens(&mut ana)), (false, json!({ "spare": "…oken" })));
+    assert_eq!(remove(&mut ana, &mac, "spare"), Err("no account spare on this machine".into()));
+    assert_eq!(tokens(&mut ana), json!({ "spare": "…oken" }));
 }
 
 /// Another machine of an account, running a node with one tab in its folder `notes`, which holds `todo.md`.

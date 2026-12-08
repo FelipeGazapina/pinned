@@ -229,7 +229,7 @@ function agentAskingHtml(action) {
 async function openAgentForm(c) {
   agentApproving = c;
   const form = AGENT_FORMS[c.action];
-  if (form.page === "accounts") accountsUi = { machine: localIdOf(c.target ?? c.machine), removing: null, replacing: c.args.account ?? null, error: "" };
+  if (form.page === "accounts") accountsUi = { ...accountsUiOn(localIdOf(c.target ?? c.machine)), replacing: c.args.account ?? null };
   if (form.page === "mcp-servers") openMcpApproval(c);
   await openSettings(form.page);
   if (c.action === "set_box_claude_token" && !settings.upstash) {

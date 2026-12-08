@@ -10591,11 +10591,16 @@ impl Connectors {
         Ok(store.box_claude_tokens.clone())
     }
 
-    /// The Claude token a box signs in with for the pinned account `name`: the one kept for it,
-    /// else for the default account the connection's own. None when neither is kept, since a box
-    /// never signs in as another account.
+    /// The Claude token a box signs in with for the pinned account `name`: the one the store lists
+    /// for it, else for the default account the connection's own. None when neither is kept, since
+    /// a box never signs in as another account. A secret the store no longer lists, left by a stop
+    /// between a removal's save and its key's deletion, is not kept.
     pub fn box_claude_token(&self, name: &str) -> Option<String> {
-        self.key(&named_claude_key(name)).or_else(|| (name == crate::accounts::default_account()).then(|| self.key(CLAUDE_TOKEN)).flatten())
+        let listed = self.store.lock().unwrap().box_claude_tokens.contains_key(name);
+        listed
+            .then(|| self.key(&named_claude_key(name)))
+            .flatten()
+            .or_else(|| (name == crate::accounts::default_account()).then(|| self.key(CLAUDE_TOKEN)).flatten())
     }
 
     /// The workflows whose sessions run under the agent account `account`, by name: the whole
@@ -12888,6 +12893,19 @@ mod tests {
         storage.failing.store(false, Ordering::SeqCst);
         assert_eq!(connectors.remove_box_claude_token("side"), Ok(BTreeMap::new()));
         assert_eq!(connectors.box_claude_token("side"), None);
+    }
+
+    #[test]
+    fn a_box_claude_token_secret_the_store_no_longer_lists_is_not_signed_in_with() {
+        let storage = MemStorage::default();
+        let connectors = Connectors::new(storage.clone(), "/bin/pinned".into());
+        connectors.connect_upstash(&upstash::Keys::parse("box_fake0000", "sk-ant-oat01-conn2222").unwrap()).unwrap();
+        connectors.set_box_claude_token("side", "sk-ant-oat01-side1111").unwrap();
+        connectors.set_box_claude_token("claude", "sk-ant-oat01-team1111").unwrap();
+        connectors.store.lock().unwrap().box_claude_tokens.clear();
+        assert_eq!(storage.key(&named_claude_key("side")).as_deref(), Some("sk-ant-oat01-side1111"), "the stop left the secret behind");
+        assert_eq!(connectors.box_claude_token("side"), None);
+        assert_eq!(connectors.box_claude_token("claude").as_deref(), Some("sk-ant-oat01-conn2222"), "the default account falls back to the connection's own");
     }
 
     #[test]

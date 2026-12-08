@@ -883,7 +883,7 @@ async fn run(shared: Arc<Shared>, creds: Credentials, machine: Arc<Machine>, ver
             _ = stopped.changed() => break,
         }
     }
-    machine.set_hub_http(None);
+    machine.forget_hub();
     machine.unsubscribe(listener);
 }
 

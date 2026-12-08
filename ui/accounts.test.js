@@ -19,11 +19,11 @@ function page(answer = () => null, { signedIn = false, tokens = {} } = {}) {
     DEFAULT_ACCOUNT: "claude",
     settings: { box_claude_tokens: tokens },
     accountName: () => "Claude Code",
-    machineName: () => "MacBook",
+    machineName: (id) => ({ local: "This Mac", mini: "Mac mini" })[id],
     agentAsking: () => null,
     agentAskingHtml: () => "",
     icon: () => "",
-    machines: new Map([["local", local]]),
+    machines: new Map([["local", local], ["mini", { view: { online: true }, accounts: [] }]]),
     callOn: async (machine, call) => (calls.push([machine, call]), answer(call)),
     account: signedIn ? { machine_id: "this-mac" } : null,
     hubUp: () => signedIn,
@@ -33,7 +33,7 @@ function page(answer = () => null, { signedIn = false, tokens = {} } = {}) {
     document: { getElementById: (id) => (id === "account-list" ? list : null) },
   };
   vm.createContext(context);
-  const exposed = "\nthis.accountCardHtml = accountCardHtml; this.removedBuiltinsHtml = removedBuiltinsHtml; this.removing = (id) => (accountsUi.removing = id); this.ui = (change) => (accountsUi = { ...accountsUi, ...change });";
+  const exposed = "\nthis.accountCardHtml = accountCardHtml; this.removedBuiltinsHtml = removedBuiltinsHtml; this.tokenKeptHtml = tokenKeptHtml; this.removing = (id) => (accountsUi.removing = id); this.ui = (change) => (accountsUi = { ...accountsUi, ...change });";
   vm.runInContext(readFileSync(new URL("./accounts.js", import.meta.url), "utf8") + exposed, context);
   return { context, calls, hubCalls, local, list };
 }
@@ -66,7 +66,7 @@ test("the confirmation says a box Claude token is deleted only for an account th
   const side = { id: "side", provider: "claude", auth: "login", name: "Side", provider_name: "Claude Code", builtin: false, signed_in: true };
   const { context } = page(() => null, { tokens: { side: "…oken" } });
   const confirmation = (a) => (context.removing(a.id), plain(context.accountCardHtml(a)));
-  assert.match(confirmation(side), /uses it\. The box Claude token kept for it is deleted\. The Claude Code CLI's own login stays/);
+  assert.match(confirmation(side), /uses it\. The box Claude token kept for it is deleted once no other computer has it\. The Claude Code CLI's own login stays/);
   assert.doesNotMatch(confirmation(cursor), /box Claude token/);
   assert.doesNotMatch(confirmation(codex), /box Claude token/);
 });
@@ -127,7 +127,7 @@ test("a refused removal shows why on the machine it was for, and only there", as
   moved.context.ui({ machine: "mini", removing: null, sending: false, error: "" });
   slow.settle.reject(refused);
   await sent;
-  assert.deepEqual({ ...moved.context.ui({}) }, { machine: "mini", removing: null, sending: false, replacing: null, error: "", tokenKept: null });
+  assert.deepEqual({ ...moved.context.ui({}) }, { machine: "mini", removing: null, sending: false, replacing: null, error: "", tokenKept: null, retryingToken: false });
 });
 
 test("adding an account back writes its error only on the machine it was for", async () => {
@@ -159,8 +159,80 @@ test("an account whose box Claude token the hub kept leaves the list, says so, a
   assert.deepEqual(local.accounts.map((a) => a.id), ["claude"], "the account stays removed");
   assert.match(plain(list.innerHTML), /Cursor is removed from this computer, but the hub could not delete its box Claude token: the store is unreadable Delete the token again/);
   await context.actions["retry-remove-account-token"]();
+  await context.actions["confirm-remove-account-token"]();
   const removals = [["this-mac", { cmd: "remove_account", account: "cursor" }], ["this-mac", { cmd: "remove_account", account: "cursor" }]];
   assert.deepEqual(JSON.parse(JSON.stringify([calls, hubCalls])), [[], removals]);
   assert.doesNotMatch(list.innerHTML, /box Claude token|retry-remove-account-token/, "the token went, and so did the notice");
   assert.equal(context.ui({}).error, "");
+});
+
+/** A page whose first removal of Cursor left its box Claude token kept for `why`, and whose next calls answer `next`. */
+async function tokenKeptPage(kept, next = () => null) {
+  const answers = [kept];
+  const shown = page((call) => (call.cmd === "remove_account" && answers.length ? answers.shift() : next(call)), { signedIn: true });
+  shown.local.accounts = [claude, cursor];
+  shown.context.removing("cursor");
+  await shown.context.actions["confirm-remove-account"]();
+  return shown;
+}
+
+const removals = (hubCalls, calls) => [...hubCalls, ...calls].filter(([, call]) => call.cmd === "remove_account").length;
+
+test("Delete the token again asks first, and only Delete token sends the removal", async () => {
+  const { context, calls, hubCalls, list } = await tokenKeptPage({ box_claude_token_kept: "the store is unreadable" });
+  await context.actions["retry-remove-account-token"]();
+  assert.equal(removals(hubCalls, calls), 1, "asking sends nothing");
+  assert.match(plain(list.innerHTML), /Delete the box Claude token kept for Cursor\? Boxes can no longer sign in as Cursor\. Delete token Cancel/);
+  await context.actions["cancel-remove-account-token"]();
+  assert.equal(removals(hubCalls, calls), 1);
+  assert.match(plain(list.innerHTML), /the store is unreadable Delete the token again Removed/);
+  await context.actions["confirm-remove-account-token"]();
+  assert.equal(removals(hubCalls, calls), 1, "Delete token without the question sends nothing");
+  await context.actions["retry-remove-account-token"]();
+  await context.actions["confirm-remove-account-token"]();
+  assert.equal(removals(hubCalls, calls), 2);
+});
+
+test("an account added back takes its token notice with it, and deleting the token again never removes it", async () => {
+  const { context, calls, hubCalls, local, list } = await tokenKeptPage({ box_claude_token_kept: "the store is unreadable" }, (call) => (call.cmd === "add_account" ? cursor : null));
+  await context.actions["add-back-account"]({ dataset: { provider: "cursor" } });
+  assert.deepEqual([...local.accounts.map((a) => a.id)], ["claude", "cursor"]);
+  assert.doesNotMatch(list.innerHTML, /box Claude token|retry-remove-account-token/, "the notice went with the account's return");
+  await context.actions["retry-remove-account-token"]();
+  await context.actions["confirm-remove-account-token"]();
+  assert.equal(removals(hubCalls, calls), 1, "no removal after the first");
+  assert.deepEqual([...local.accounts.map((a) => a.id)], ["claude", "cursor"]);
+
+  const stale = await tokenKeptPage({ box_claude_token_kept: "the store is unreadable" });
+  stale.local.accounts = [claude, cursor];
+  stale.context.ui({ retryingToken: true });
+  await stale.context.actions["confirm-remove-account-token"]();
+  assert.equal(removals(stale.hubCalls, stale.calls), 1, "an account the machine lists again is never removed by the token's retry");
+  assert.deepEqual([...stale.local.accounts.map((a) => a.id)], ["claude", "cursor"]);
+  assert.equal(stale.context.ui({}).tokenKept, null);
+});
+
+test("a token another machine still needs is kept with no way to delete it from here", async () => {
+  const kept = { box_claude_token_kept: "Mac mini still has the account cursor", machines: ["Mac mini"] };
+  const { context, calls, hubCalls, local, list } = await tokenKeptPage(kept);
+  assert.deepEqual(local.accounts.map((a) => a.id), ["claude"]);
+  assert.match(plain(list.innerHTML), /Sign in again Cursor is removed from this computer\. The hub keeps its box Claude token: Mac mini still has the account cursor\. Removed from this computer\./);
+  assert.doesNotMatch(list.innerHTML, /retry-remove-account-token|could not delete/);
+  context.ui({ retryingToken: true });
+  await context.actions["confirm-remove-account-token"]();
+  assert.equal(removals(hubCalls, calls), 1);
+});
+
+test("on another machine the page names it, not this computer", () => {
+  const { context } = page();
+  context.ui({ machine: "mini", tokenKept: { id: "work", name: "Work", why: "the store is unreadable", machines: null } });
+  context.removing("cursor");
+  const confirmation = plain(context.accountCardHtml(cursor));
+  assert.match(confirmation, /Remove Cursor on Mac mini\? Boxes and your other computers keep their own accounts\./);
+  assert.match(confirmation, /The Cursor CLI's own login stays on Mac mini, so adding it again finds it signed in\./);
+  assert.equal(plain(context.removedBuiltinsHtml([claude, codex, antigravity])), "Removed from Mac mini. Add one back to use it there again. Add back Cursor");
+  assert.match(plain(context.tokenKeptHtml([claude])), /^Work is removed from Mac mini, but the hub could not delete/);
+  const go = { id: "go", provider: "claude", auth: "opencode-go", name: "Go", provider_name: "Claude Code", builtin: false, signed_in: true };
+  context.removing("go");
+  assert.match(plain(context.accountCardHtml(go)), /Its API key is deleted from Mac mini\./);
 });
