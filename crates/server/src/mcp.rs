@@ -34,8 +34,11 @@ const CALL_WAIT: Duration = Duration::from_secs(30);
 const STARTS_PER_HOUR: i64 = 10;
 const MAX_TEXT: usize = 20_000;
 const MAX_ITEMS: usize = 100;
-const OLD_MACHINE_FULL_CAPTAIN: &str =
-    "the orchestrator runs in Full access on a machine with pinned before 0.18.2, which does not say whether it sleeps: update pinned on that machine, then send this message again with the same request_id";
+
+/// Why an outside agent's message to `session`, which runs in Full access, is refused.
+fn in_full_access(session: &str) -> String {
+    format!("{session} runs in Full access, skipping its permission prompts, so an outside agent can't type into it, wake it or start it: ask the user to send this message, or to have their global orchestrator pass it on")
+}
 
 pub async fn not_offered() -> Response {
     (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response()
@@ -584,6 +587,11 @@ async fn send_message(ctx: &Ctx<'_>, args: &Value) -> Result<Value, String> {
         forget(ctx, key).await;
         return Err("the session is not open on its machine; start a new one".into());
     };
+    // The user may have put the session in Full access since the agent started it.
+    if tab.bypass {
+        forget(ctx, key).await;
+        return Err(in_full_access("the session"));
+    }
     let (state, _) = state_of(tab);
     if !may_type(state) {
         forget(ctx, key).await;
@@ -686,23 +694,15 @@ async fn message_orchestrator(ctx: &Ctx<'_>, args: &Value) -> Result<Value, Stri
         forget(ctx, key).await;
         return Err("the orchestrator's tab closed before the message reached it; try again".into());
     };
-    // A machine before 0.18.2 sends no `asleep` and reports a Captain that sleeps as running, so one
-    // there in Full access may be asleep, and typing into it would wake it in Full access.
-    if view.bypass && view.running && !view.asleep && ctx.account.runs_before(machine, &semver::Version::new(0, 18, 2)) {
+    // Only the user and their global orchestrator reach a Captain in Full access, running, asleep or stopped.
+    if view.bypass {
         forget(ctx, key).await;
-        return Err(OLD_MACHINE_FULL_CAPTAIN.into());
+        return Err(in_full_access("the orchestrator"));
     }
-    // A Captain that runs no session, stopped or asleep, starts for an outside agent asking for
-    // permissions: only the user's own global orchestrator starts one in Full access.
-    let wakes_full = view.bypass && (!view.running || view.asleep);
-    if !view.running || wakes_full {
+    if !view.running {
         // Nothing is typed into it yet: it may open on a prompt only the user may answer.
         // The key is released, so the same request_id delivers the message once it is ready.
-        let start = match wakes_full {
-            true => Call::SetBypass { tab: tab.clone(), on: false, cols: 120, rows: 32 },
-            false => Call::StartClaude { tab: tab.clone(), cols: 120, rows: 32 },
-        };
-        let started = ctx.hub.call_machine(&ctx.account, machine, start, START_WAIT).await;
+        let started = ctx.hub.call_machine(&ctx.account, machine, Call::StartClaude { tab: tab.clone(), cols: 120, rows: 32 }, START_WAIT).await;
         forget(ctx, key).await;
         return match started {
             Ok(_) => Ok(json!({

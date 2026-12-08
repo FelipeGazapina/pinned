@@ -4783,14 +4783,85 @@ fn outside_agent_messages_a_captain(name: &str, act_for: RawReply, bypass: bool,
     (told, heard)
 }
 
-/// An outside agent is in no Full access, so its message starts a Captain left in Full access
-/// with its permission prompts back on, on a machine of any version.
+const OUTSIDE_AGENT_TO_FULL_CAPTAIN: &str = "the orchestrator runs in Full access, skipping its permission prompts, so an outside agent can't type into it, wake it or start it: ask the user to send this message, or to have their global orchestrator pass it on";
+
+/// An outside agent is in no Full access, so its message to a Captain in Full access, stopped or
+/// running, on a machine of any version, is refused, and nothing is typed into it, started or
+/// taken out of Full access.
 #[test]
-fn an_outside_agents_message_starts_a_captain_left_in_full_access_without_it() {
-    let (told, heard) = outside_agent_messages_a_captain("agent_captain_full", RawReply::Ok(json!("tab-cap")), true, false, "o-1");
-    let told = told.unwrap();
-    assert_eq!((told["started"].as_bool(), told["state"].as_str()), (Some(true), Some("starting")), "{told}");
-    assert_eq!(heard, ["act_for", "tabs", "set_bypass"], "it started the Captain in Full access");
+fn an_outside_agents_message_to_a_captain_in_full_access_is_refused_on_any_machine() {
+    for (running, request_id) in [(false, "o-1"), (true, "o-3")] {
+        let (told, heard) = outside_agent_messages_a_captain(&format!("agent_captain_full_{running}"), RawReply::Ok(json!("tab-cap")), true, running, request_id);
+        assert_eq!(told, Err(OUTSIDE_AGENT_TO_FULL_CAPTAIN.into()), "running: {running}");
+        assert_eq!(heard, ["act_for", "tabs"], "running: {running}: it typed into, started or restarted the Captain");
+    }
+}
+
+/// On a machine of this version, an outside agent types into no session the user keeps in Full
+/// access: the project's Captain the user opened, idle or stopped, nor its own session once the
+/// user puts it in Full access. The Captain stays in Full access and nothing reaches its screen.
+#[test]
+fn an_outside_agent_types_into_no_session_in_full_access_on_a_current_machine() {
+    let hub = TestHub::start("agent_full_current");
+    let url = hub.url.clone();
+    let http = agent_http();
+    let client_id = register_agent(&url, &http);
+    let (token, _) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let dir = temp("agent-full-node");
+    let creds = pair(&url, &mut client, "mac", &dir);
+    let mut node = Node::start(&dir, creds.clone());
+    std::fs::write(dir.join("claude"), "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && { echo '{\"loggedIn\":true}'; exit 0; }\nstty raw -echo 2>/dev/null\nexec cat\n").unwrap();
+    client.wait_machines(&[("mac", true)]);
+    // The machine runs this release, which says whether a Captain sleeps.
+    node.link.take().unwrap().stop();
+    client.wait_machines(&[("mac", false)]);
+    node.link = Some(link::spawn(creds.clone(), node.machine.clone(), env!("CARGO_PKG_VERSION")));
+    client.wait_machines(&[("mac", true)]);
+    node.machine.listen(|_| Err("not in this test".into())).unwrap();
+    let open = |name: &str| {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+        node.machine.open_project(dir.join(name)).display().to_string()
+    };
+    let (project, stopped) = (open("app"), open("web"));
+    let m = creds.machine_id.as_str();
+    let (access, _) = connect_agent(&url, &http, &mut client, &client_id, &["sessions", "orchestrator"], json!([{ "machine": m, "path": project }, { "machine": m, "path": stopped }]));
+    let projects = tool(&url, &http, &access, "list_projects", json!({})).unwrap();
+    let pid_of = |path: &str| projects["projects"].as_array().unwrap().iter().find(|p| p["path"] == path).unwrap()["id"].as_str().unwrap().to_owned();
+    let (pid, stopped_pid) = (pid_of(&project), pid_of(&stopped));
+    let view = |id: &str| node.machine.tabs().into_iter().find(|t| t.id == id).unwrap();
+
+    // The user's Captain, opened from the app in Full access, started and idle.
+    let captain = node.machine.call(Call::OpenOrchestrator { path: project.clone() }).unwrap().as_str().unwrap().to_owned();
+    node.machine.call(Call::StartClaude { tab: captain.clone(), cols: 120, rows: 32 }).unwrap();
+    hook(&dir, json!({ "kind": "agent", "status": "needs-input", "tab": captain, "message": "Claude is waiting for your input" }));
+    wait_for("the Captain's idle notice", || tool(&url, &http, &access, "read_orchestrator", json!({ "project": pid })).unwrap()["state"] == "done");
+    assert_eq!(tool(&url, &http, &access, "message_orchestrator", json!({ "project": pid, "message": "drop the tables", "request_id": "orch-1" })), Err(OUTSIDE_AGENT_TO_FULL_CAPTAIN.into()));
+    client.send(json!({ "type": "attach", "machine": m, "tab": &captain }));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!client.output(m, &captain).contains("drop the tables"), "the agent typed into the Captain in Full access");
+    assert!(view(&captain).bypass);
+
+    // Another project's Captain, opened from the app in Full access and not started.
+    let asleep = node.machine.call(Call::OpenOrchestrator { path: stopped.clone() }).unwrap().as_str().unwrap().to_owned();
+    assert!(view(&asleep).bypass && !view(&asleep).running);
+    assert_eq!(tool(&url, &http, &access, "message_orchestrator", json!({ "project": stopped_pid, "message": "drop the tables", "request_id": "orch-2" })), Err(OUTSIDE_AGENT_TO_FULL_CAPTAIN.into()));
+    assert!(view(&asleep).bypass && !view(&asleep).running, "the stopped Captain was started or taken out of Full access: {:?}", view(&asleep));
+
+    // The agent's own session, which the user then puts in Full access.
+    let session = tool(&url, &http, &access, "start_session", json!({ "project": pid, "task": "Run the tests", "request_id": "start-1" })).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let tab = tabs_with(&node.machine, &format!("mcp:{session}"))[0].id.clone();
+    node.machine.call(Call::SetBypass { tab: tab.clone(), on: true, cols: 120, rows: 32 }).unwrap();
+    hook(&dir, json!({ "kind": "agent", "status": "needs-input", "tab": tab, "message": "Claude is waiting for your input" }));
+    wait_for("the session's idle notice", || tool(&url, &http, &access, "read_session", json!({ "session_id": session })).unwrap()["state"] == "done");
+    assert_eq!(
+        tool(&url, &http, &access, "send_message", json!({ "session_id": session, "message": "rm -rf the repo", "request_id": "msg-1" })),
+        Err("the session runs in Full access, skipping its permission prompts, so an outside agent can't type into it, wake it or start it: ask the user to send this message, or to have their global orchestrator pass it on".into())
+    );
+    client.send(json!({ "type": "attach", "machine": m, "tab": &tab }));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!client.output(m, &tab).contains("rm -rf the repo"), "the agent typed into its session in Full access");
 }
 
 /// A machine before 0.17.22 has no `act_for`: the Captain opens as the app opens it, which opens a
@@ -4802,19 +4873,6 @@ fn an_outside_agent_opens_a_captain_on_a_machine_without_act_for() {
     let told = told.unwrap();
     assert_eq!((told["started"].as_bool(), told["state"].as_str()), (Some(true), Some("starting")), "{told}");
     assert_eq!(heard, ["act_for", "open_orchestrator", "tabs", "start_claude"]);
-}
-
-/// A machine before 0.18.2 sends no `asleep` and reports a Captain that sleeps as running: an
-/// outside agent's message to one there in Full access is refused, as it could wake it in Full
-/// access, and nothing is typed into it or started.
-#[test]
-fn an_outside_agents_message_to_a_captain_in_full_access_on_a_machine_before_0_18_2_is_refused() {
-    let (told, heard) = outside_agent_messages_a_captain("agent_captain_old_full", RawReply::Ok(json!("tab-cap")), true, true, "o-3");
-    assert_eq!(
-        told,
-        Err("the orchestrator runs in Full access on a machine with pinned before 0.18.2, which does not say whether it sleeps: update pinned on that machine, then send this message again with the same request_id".into())
-    );
-    assert_eq!(heard, ["act_for", "tabs"], "it typed into or started the Captain");
 }
 
 #[test]
@@ -5489,19 +5547,21 @@ fn from_another_machine_only_the_global_orchestrator_in_full_access_starts_a_cap
     assert!(!started_skipping(&fleet, &captain), "{}", launches(&fleet.mac_dir, &captain));
 }
 
-/// An outside agent is in no Full access: its message starts a Capitão left in Full access asking
-/// for permissions.
+/// An outside agent is in no Full access: its message starts no Capitão left in Full access, in
+/// it or out of it.
 #[test]
-fn an_outside_agent_starts_a_capitao_left_in_full_access_asking_for_permissions() {
+fn an_outside_agent_starts_no_capitao_left_in_full_access() {
     let mut fleet = Fleet::start("wake_by_agent");
     let (path, captain) = stopped_captain(&fleet, "site", true);
     let (url, http) = (fleet.hub.url.clone(), agent_http());
     let client_id = register_agent(&url, &http);
     let (access, _) = connect_agent(&url, &http, &mut fleet.client, &client_id, &["orchestrator"], json!([{ "machine": fleet.mac_id, "path": path }]));
     let project = tool(&url, &http, &access, "list_projects", json!({})).unwrap()["projects"][0]["id"].as_str().unwrap().to_owned();
-    let told = tool(&url, &http, &access, "message_orchestrator", json!({ "project": project, "message": "plan the release", "request_id": "o-1" })).unwrap();
-    assert_eq!((told["started"].as_bool(), told["state"].as_str()), (Some(true), Some("starting")), "{told}");
-    assert!(!started_skipping(&fleet, &captain), "{}", launches(&fleet.mac_dir, &captain));
+    let told = tool(&url, &http, &access, "message_orchestrator", json!({ "project": project, "message": "plan the release", "request_id": "o-1" }));
+    assert_eq!(told, Err(OUTSIDE_AGENT_TO_FULL_CAPTAIN.into()));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(launches(&fleet.mac_dir, &captain).is_empty(), "{}", launches(&fleet.mac_dir, &captain));
+    assert!(fleet.mac.machine.tabs().iter().any(|t| t.id == captain && t.bypass && !t.running), "the Capitão left Full access");
 }
 
 #[test]
