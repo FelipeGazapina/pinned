@@ -12,6 +12,7 @@ function card(account) {
     actions: {},
     settingsSection() {},
     DEFAULT_ACCOUNT: "claude",
+    settings: {},
     accountName: () => "Claude Code",
     machineName: () => "MacBook",
     agentAsking: () => null,
