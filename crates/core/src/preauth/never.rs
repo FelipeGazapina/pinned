@@ -2209,6 +2209,11 @@ impl<'c, 'a> Scan<'c, 'a> {
                 let target = c.value('t', "target-directory");
                 if c.prog == "mv" {
                     out.extend(pos.iter().map(|w| (*w).clone()));
+                } else if let (true, None, [only]) = (c.prog == "ln", &target, pos.as_slice()) {
+                    // `ln -s dir` makes `./<name of dir>`.
+                    let name = only.text.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+                    let unknown = |at: Option<usize>| at.map(|_| 0);
+                    out.push(Word { text: name.to_owned(), var_at: unknown(only.var_at), glob_at: unknown(only.glob_at), fetch: false });
                 } else if target.is_none() {
                     out.extend(pos.last().map(|w| (*w).clone()));
                 }

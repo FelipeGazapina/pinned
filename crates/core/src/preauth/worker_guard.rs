@@ -838,6 +838,17 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn a_link_with_one_operand_is_made_in_the_folder_the_shell_is_in() {
+        let f = fx(false);
+        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
+        for command in ["ln -s ~/Documents && rm -rf Documents/old", "cd /tmp/x && ln -s ~/Documents && rm -rf /tmp/x/Documents/old", "ln -s ~/Documents/ && rm -rf Documents/old"] {
+            assert_eq!(route(&f, &real_tmp, command), Route::Owner, "{command}");
+        }
+        assert_eq!(route(&f, &real_tmp, "ln -s ~/Documents && rm -rf build"), Route::Free);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn return_does_not_stop_a_top_level_shell() {
         let f = fx(false);
         let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
