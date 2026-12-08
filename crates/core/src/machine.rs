@@ -16885,18 +16885,31 @@ while True:
         reports("acceptEdits");
         assert!(!m.view(&global).unwrap().bypass, "an orchestrator that left Full access still shows it");
         assert!(!opened("shop"), "an orchestrator that left Full access with Shift+Tab opened a Capitão in Full access");
-
-        // A Capitão that is open in Full access and not running starts only for an orchestrator in it.
-        let blog = project("blog");
-        let stopped = m.open_orchestrator(&blog, true).unwrap();
-        assert_eq!(
-            send(&blog),
-            Err(format!("{stopped} is a Captain in Full access that is not running, and your session may not start a session in Full access: the user, a Captain or the global orchestrator in Full access starts it"))
-        );
-        assert!(!m.view(&stopped).unwrap().running, "the refused message started it");
         reports("bypassPermissions");
-        assert!(m.view(&global).unwrap().bypass);
-        assert_eq!(send(&blog).unwrap()["tab"], json!(stopped), "an orchestrator back in Full access starts it");
+        assert!(opened("blog"), "an orchestrator back in Full access opens its Capitão in Full access");
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A Capitão open in Full access and not running starts on a message with the flag it holds,
+    /// so only a global orchestrator in Full access may start it so, here or through the hub.
+    #[test]
+    #[cfg(unix)]
+    fn a_stopped_captain_in_full_access_starts_only_for_an_orchestrator_in_it() {
+        let dir = temp("stopped-captain-full");
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        std::fs::create_dir_all(dir.join("blog")).unwrap();
+        let path = m.open_project(dir.join("blog")).display().to_string();
+        let captain = m.open_orchestrator(&path, true).unwrap();
+        let send = |request_id: &str, bypass: bool| m.call(Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: request_id.into(), sender: "Almirante".into(), busy: None, bypass });
+
+        assert_eq!(
+            send("r-1", false),
+            Err(format!("{captain} is a Captain in Full access that is not running, and your session may not start a session in Full access: the user, a Captain or the global orchestrator in Full access starts it"))
+        );
+        assert!(!m.view(&captain).unwrap().running, "an orchestrator out of Full access started it");
+        assert_eq!(send("r-2", true).unwrap()["tab"], json!(captain), "an orchestrator in Full access starts it");
         m.quit();
         let _ = std::fs::remove_dir_all(dir);
     }

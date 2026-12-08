@@ -4449,50 +4449,55 @@ fn tabs_with(machine: &Machine, connector: &str) -> Vec<pinned_core::wire::TabVi
 
 use std::collections::HashMap;
 
-/// An outside agent is in no Full access: its message starts no Captain that skips its permission
-/// prompts, and on a machine before 0.17.22, which has no `act_for`, it opens the Captain as the
-/// app does, which opens a new one asking for permissions there.
-#[test]
-fn an_outside_agent_starts_no_captain_in_full_access_and_opens_one_on_a_machine_without_act_for() {
-    let hub = TestHub::start("agent_captain_access");
+/// An outside agent let into the project `/w/app` of a raw machine whose Captain there, `tab-cap`,
+/// is not running and skips its permission prompts when `bypass`, and which answers `act_for` with
+/// `act_for`. Answers its message_orchestrator for `request_id`, and the calls the machine heard
+/// about its Captain.
+fn outside_agent_messages_a_stopped_captain(name: &str, act_for: RawReply, bypass: bool, request_id: &str) -> (Result<Value, String>, Vec<String>) {
+    let hub = TestHub::start(name);
     let url = hub.url.clone();
     let http = agent_http();
     let client_id = register_agent(&url, &http);
     let (token, _) = account::signup(&url, "ana@acme.dev", "correct horse").unwrap();
     let mut client = Client::connect(&url, &token);
     client.wait("hello", |f| f["type"] == "hello");
-    let captain = |bypass: bool| json!([{ "id": "tab-cap", "cwd": "/w/app", "role": "orchestrator", "bypass": bypass, "running": false, "status": null, "title": null, "message": null, "resume_at": null, "opened": 1 }]);
-    let machine = |name: &str, act_for: RawReply, bypass: bool| {
-        let (machine, machine_token) = account::register_machine(&url, &token, name, "linux").unwrap();
-        let act_for = Mutex::new(Some(act_for));
-        let raw = RawMachine::start(&url, &machine_token, move |call| match call["cmd"].as_str() {
-            Some("list_projects") => RawReply::Ok(json!([{ "path": "/w/app", "name": "app", "account": "claude" }])),
-            Some("act_for") => act_for.lock().unwrap().take().unwrap_or(RawReply::Ok(json!("tab-cap"))),
-            Some("open_orchestrator") => RawReply::Ok(json!("tab-cap")),
-            Some("tabs") => RawReply::Ok(captain(bypass)),
-            _ => RawReply::Ok(Value::Null),
-        });
-        (machine.id, raw)
-    };
-    let (full, full_raw) = machine("mac", RawReply::Ok(json!("tab-cap")), true);
-    let old_act_for = RawReply::Err("this machine runs pinned 0.17.21, which can't answer that: unknown variant `act_for`".into());
-    let (old, old_raw) = machine("old-mac", old_act_for, false);
-    client.wait_machines(&[("mac", true), ("old-mac", true)]);
-    let (access, _) = connect_agent(&url, &http, &mut client, &client_id, &["orchestrator"], json!([{ "machine": full, "path": "/w/app" }, { "machine": old, "path": "/w/app" }]));
-    let projects = tool(&url, &http, &access, "list_projects", json!({})).unwrap();
-    let project_on = |name: &str| projects["projects"].as_array().unwrap().iter().find(|p| p["machine"] == name).unwrap()["id"].as_str().unwrap().to_owned();
-    let cmds = |raw: &RawMachine| {
-        let asked = ["act_for", "open_orchestrator", "tabs", "start_claude", "prompt"];
-        raw.calls.lock().unwrap().iter().filter_map(|c| c["cmd"].as_str().filter(|cmd| asked.contains(cmd)).map(str::to_owned)).collect::<Vec<_>>()
-    };
+    let (machine, machine_token) = account::register_machine(&url, &token, "mac", "linux").unwrap();
+    let captain = json!([{ "id": "tab-cap", "cwd": "/w/app", "role": "orchestrator", "bypass": bypass, "running": false, "status": null, "title": null, "message": null, "resume_at": null, "opened": 1 }]);
+    let act_for = Mutex::new(Some(act_for));
+    let raw = RawMachine::start(&url, &machine_token, move |call| match call["cmd"].as_str() {
+        Some("list_projects") => RawReply::Ok(json!([{ "path": "/w/app", "name": "app", "account": "claude" }])),
+        Some("act_for") => act_for.lock().unwrap().take().unwrap_or(RawReply::Ok(json!("tab-cap"))),
+        Some("open_orchestrator") => RawReply::Ok(json!("tab-cap")),
+        Some("tabs") => RawReply::Ok(captain.clone()),
+        _ => RawReply::Ok(Value::Null),
+    });
+    client.wait_machines(&[("mac", true)]);
+    let (access, _) = connect_agent(&url, &http, &mut client, &client_id, &["orchestrator"], json!([{ "machine": machine.id, "path": "/w/app" }]));
+    let project = tool(&url, &http, &access, "list_projects", json!({})).unwrap()["projects"][0]["id"].as_str().unwrap().to_owned();
+    let told = tool(&url, &http, &access, "message_orchestrator", json!({ "project": project, "message": "plan the release", "request_id": request_id }));
+    let asked = ["act_for", "open_orchestrator", "tabs", "start_claude", "prompt"];
+    let heard = raw.calls.lock().unwrap().iter().filter_map(|c| c["cmd"].as_str().filter(|cmd| asked.contains(cmd)).map(str::to_owned)).collect();
+    (told, heard)
+}
 
-    let refused = tool(&url, &http, &access, "message_orchestrator", json!({ "project": project_on("mac"), "message": "plan the release", "request_id": "o-1" }));
-    assert_eq!(refused, Err("the project's orchestrator is stopped in Full access, and an outside agent starts no session that skips its permission prompts: the user starts it in pinned, then send this message again with the same request_id".into()));
-    assert!(!cmds(&full_raw).iter().any(|cmd| cmd == "start_claude"), "it started the Captain in Full access: {:?}", cmds(&full_raw));
+/// An outside agent is in no Full access, so its message starts no Captain that skips its
+/// permission prompts.
+#[test]
+fn an_outside_agents_message_starts_no_captain_in_full_access() {
+    let (told, heard) = outside_agent_messages_a_stopped_captain("agent_captain_full", RawReply::Ok(json!("tab-cap")), true, "o-1");
+    assert_eq!(told, Err("the project's orchestrator is stopped in Full access, and an outside agent starts no session that skips its permission prompts: the user starts it in pinned, then send this message again with the same request_id".into()));
+    assert_eq!(heard, ["act_for", "tabs"], "it started the Captain in Full access");
+}
 
-    let told = tool(&url, &http, &access, "message_orchestrator", json!({ "project": project_on("old-mac"), "message": "plan the release", "request_id": "o-2" })).unwrap();
+/// A machine before 0.17.22 has no `act_for`: the Captain opens as the app opens it, which opens a
+/// new one asking for permissions there.
+#[test]
+fn an_outside_agent_opens_a_captain_on_a_machine_without_act_for() {
+    let older = RawReply::Err("this machine runs pinned 0.17.21, which can't answer that: unknown variant `act_for`".into());
+    let (told, heard) = outside_agent_messages_a_stopped_captain("agent_captain_older", older, false, "o-2");
+    let told = told.unwrap();
     assert_eq!((told["started"].as_bool(), told["state"].as_str()), (Some(true), Some("starting")), "{told}");
-    assert_eq!(cmds(&old_raw), ["act_for", "open_orchestrator", "tabs", "start_claude"]);
+    assert_eq!(heard, ["act_for", "open_orchestrator", "tabs", "start_claude"]);
 }
 
 #[test]
