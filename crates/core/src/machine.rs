@@ -26762,7 +26762,7 @@ Review each worker's diff before you accept its work.";
         // Tier 1 -> Tier 2: GuardedCommand cannot be allowed by Captain, escalates with note to Full access Global Orchestrator.
         m.tab(&captain, |t| t.bypass = true).unwrap();
         m.tab(&global, |t| t.bypass = true).unwrap();
-        let guarded = || Subject::GuardedCommand { command: "git push --force origin feat".into(), label: "force-push".into() };
+        let guarded = || Subject::GuardedCommand { command: "git push --force origin feat".into(), label: "force-push".into(), paths: vec![], decider: None };
         let (m3, w3) = (m.clone(), worker.clone());
         let h3 = std::thread::spawn(move || m3.escalate(&w3, guarded()));
         let id3 = wait_escalation_id(&cap_inbox, 2);
@@ -26798,6 +26798,52 @@ Review each worker's diff before you accept its work.";
         assert_eq!(gid5, id5);
         assert_eq!(m.decide_permission(&global, &id5, "escalate", Some("human check".into()), None), Ok("Escalated to user.".into()));
         assert_eq!(h5.join().unwrap(), Outcome::AskHuman { reason: "human check".into() });
+
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_workers_held_delete_is_decided_by_the_captain_or_the_orchestrator_it_names() {
+        use crate::escalation::{Decider, Outcome, Subject};
+        let dir = temp("escalation-guarded-delete");
+        let project = dir.join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        let (claude, sock) = (recording_claude(&dir), dir.join("pinned.sock"));
+        let m = work_machine(&dir, &claude, &sock);
+        m.set_global_settings(global::Settings { host: true, ..global::Settings::default() }).unwrap();
+        let path = m.open_project(project.clone()).display().to_string();
+        m.set_project_account(&path, Some("work".into())).unwrap();
+        let (cap_inbox, global_inbox) = (dir.join("cap.bin"), dir.join("global.bin"));
+        let captain = idle_captain(&m, &path, &cap_inbox);
+        let global = idle_global(&m, &global_inbox);
+        let worker = add_worker_for(&m, &project, &captain);
+        let delete = |path: &str, decider| Subject::GuardedCommand {
+            command: format!("rm -rf {path}"),
+            label: "delete outside the worktree".into(),
+            paths: vec![path.into()],
+            decider: Some(decider),
+        };
+
+        // Under /tmp: the Captain, without Full access, allows it itself.
+        let (m1, w1, tmp) = (m.clone(), worker.clone(), delete("/tmp/pgdata", Decider::Captain));
+        let h1 = std::thread::spawn(move || m1.escalate(&w1, tmp));
+        let id1 = wait_escalation_id(&cap_inbox, 0);
+        assert!(read_pty(&cap_inbox).contains("on \"/tmp/pgdata\""));
+        assert_eq!(m.decide_permission(&captain, &id1, "allow", Some("scratch".into()), None), Ok("Approved by Captain.".into()));
+        assert_eq!(h1.join().unwrap(), Outcome::Allow { by: Decider::Captain, note: Some("scratch".into()) });
+        m.record_event(hook(&captain, AgentStatus::Done));
+
+        // In the owner's home: the Captain only passes it on, and an Orchestrator without Full access allows it.
+        let (m2, w2, home) = (m.clone(), worker.clone(), delete("/Users/owner/projetos/other/thing", Decider::Orchestrator));
+        let h2 = std::thread::spawn(move || m2.escalate(&w2, home));
+        let id2 = wait_escalation_id(&cap_inbox, 1);
+        assert!(m.decide_permission(&captain, &id2, "allow", None, None).unwrap_err().contains("escalate"));
+        assert_eq!(m.decide_permission(&captain, &id2, "escalate", None, None), Ok("Escalated to Global Orchestrator.".into()));
+        assert_eq!(wait_escalation_id(&global_inbox, 0), id2);
+        assert_eq!(m.decide_permission(&global, &id2, "allow", None, None), Ok("Approved by Global Orchestrator.".into()));
+        assert_eq!(h2.join().unwrap(), Outcome::Allow { by: Decider::Orchestrator, note: None });
 
         m.quit();
         let _ = std::fs::remove_dir_all(dir);

@@ -2431,7 +2431,7 @@ mod tests {
             target_tier: crate::escalation::Decider::Orchestrator,
             target_machine: None,
             target_tab: None,
-            subject: crate::escalation::Subject::GuardedCommand { command: "git push --force".into(), label: "force-push".into() },
+            subject: crate::escalation::Subject::GuardedCommand { command: "git push --force".into(), label: "force-push".into(), paths: vec![], decider: None },
             captain_note: None,
         };
         round_trip(
@@ -2445,6 +2445,38 @@ mod tests {
                 decision: crate::escalation::Decision::Allow { note: None },
             },
             json!({ "cmd": "escalation_decision", "id": "esc-1", "tier": "orchestrator", "decision": { "kind": "allow" } }),
+        );
+    }
+
+    #[test]
+    fn a_held_delete_carries_its_paths_and_its_deciding_tier_on_the_wire() {
+        use crate::escalation::{Decider, RelayEscalation, Subject};
+        let esc = RelayEscalation {
+            id: "esc-2".into(),
+            origin_machine: "m1".into(),
+            origin_machine_name: "MacBook".into(),
+            origin_tab: "tab-1".into(),
+            project: "/w/site".into(),
+            requester_title: "Fix".into(),
+            requester_is_captain: false,
+            target_tier: Decider::Captain,
+            target_machine: None,
+            target_tab: None,
+            subject: Subject::GuardedCommand {
+                command: "rm -rf /tmp/pgdata /tmp/cache".into(),
+                label: "delete outside the worktree".into(),
+                paths: vec!["/tmp/pgdata".into(), "/tmp/cache".into()],
+                decider: Some(Decider::Captain),
+            },
+            captain_note: None,
+        };
+        round_trip(
+            Call::EscalationRequest { escalation: esc },
+            json!({ "cmd": "escalation_request", "escalation": {
+                "id": "esc-2", "origin_machine": "m1", "origin_machine_name": "MacBook", "origin_tab": "tab-1", "project": "/w/site",
+                "requester_title": "Fix", "requester_is_captain": false, "target_tier": "captain",
+                "subject": { "kind": "guarded_command", "command": "rm -rf /tmp/pgdata /tmp/cache", "label": "delete outside the worktree", "paths": ["/tmp/pgdata", "/tmp/cache"], "decider": "captain" }
+            } }),
         );
     }
 

@@ -3952,6 +3952,24 @@
                   },
                   "label": {
                     "type": "string"
+                  },
+                  "paths": {
+                    "description": "What it deletes, as the guard read the line.",
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "decider": {
+                    "description": "The lowest tier that may allow it. `None` from an app before this field: the Captain\npasses it on, and only a Global Orchestrator with Full access may allow it.",
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Decider"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -20102,6 +20120,24 @@
                   },
                   "label": {
                     "type": "string"
+                  },
+                  "paths": {
+                    "description": "What it deletes, as the guard read the line.",
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "decider": {
+                    "description": "The lowest tier that may allow it. `None` from an app before this field: the Captain\npasses it on, and only a Global Orchestrator with Full access may allow it.",
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Decider"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -39671,6 +39707,24 @@
                   },
                   "label": {
                     "type": "string"
+                  },
+                  "paths": {
+                    "description": "What it deletes, as the guard read the line.",
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "decider": {
+                    "description": "The lowest tier that may allow it. `None` from an app before this field: the Captain\npasses it on, and only a Global Orchestrator with Full access may allow it.",
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Decider"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -52374,6 +52428,24 @@
                   },
                   "label": {
                     "type": "string"
+                  },
+                  "paths": {
+                    "description": "What it deletes, as the guard read the line.",
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "decider": {
+                    "description": "The lowest tier that may allow it. `None` from an app before this field: the Captain\npasses it on, and only a Global Orchestrator with Full access may allow it.",
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Decider"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -98191,6 +98263,24 @@
                   },
                   "label": {
                     "type": "string"
+                  },
+                  "paths": {
+                    "description": "What it deletes, as the guard read the line.",
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "decider": {
+                    "description": "The lowest tier that may allow it. `None` from an app before this field: the Captain\npasses it on, and only a Global Orchestrator with Full access may allow it.",
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Decider"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -104302,6 +104392,24 @@
                   },
                   "label": {
                     "type": "string"
+                  },
+                  "paths": {
+                    "description": "What it deletes, as the guard read the line.",
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "decider": {
+                    "description": "The lowest tier that may allow it. `None` from an app before this field: the Captain\npasses it on, and only a Global Orchestrator with Full access may allow it.",
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Decider"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
