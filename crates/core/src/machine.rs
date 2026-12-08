@@ -108,6 +108,8 @@ struct SentAsk {
 /// waits on; and how long a remote ask waits for that detail before it is told without.
 const ASK_DETAIL_TRIES: u32 = 8;
 const ASK_DETAIL_WAIT: u64 = 5;
+/// What a remote worker that memory keeps from waking for its news tells the machine that delegated it.
+const MEMORY_HOLDS_WAKE: &str = "memory there keeps its sleeping session from waking for its news until enough is free";
 const REMOTE_LOOK: Duration = Duration::from_secs(3);
 /// How long a start the hub did not answer waits before it asks again, when the hub was not
 /// there to answer (a timeout already waited).
@@ -7230,6 +7232,8 @@ impl Machine {
     fn apply_remote_ask(&self, tab: &str, id: &str, from: &str, ask: Option<crate::delegate::RemoteAsk>) -> bool {
         let Some((tab, changed)) = self.delegates.set_remote_waiting(id, tab, from, ask.clone()) else { return false };
         match (changed, &ask) {
+            // A wait for memory asks nothing of anyone: its task's status says it.
+            (true, Some(ask)) if ask.kind == global::AskKind::Memory => {}
             (true, Some(ask)) => self.tell_asked(&tab, id, ask),
             (true, None) => self.delegates.withdraw_ask(id),
             _ => {}
@@ -7262,9 +7266,14 @@ impl Machine {
         }
     }
 
-    /// What the thread `tab` waits on the user for right now, or None while it waits on nothing.
+    /// What the thread `tab` waits on the user for right now, or on memory to wake it, or None
+    /// while it waits on nothing.
     fn thread_ask(&self, tab: &str) -> Option<crate::delegate::RemoteAsk> {
         let view = self.shown(self.tab(tab, |t| t.view(tab, &HashSet::new(), &HashMap::new(), &HashMap::new(), &Default::default(), &[])).ok()?);
+        // The reason reads memory afresh each time, so it is not sent, or each pass would send a new ask.
+        if self.memory_holds_wake(tab).is_some() {
+            return Some(crate::delegate::RemoteAsk { kind: global::AskKind::Memory, tool: None, ask: MEMORY_HOLDS_WAKE.into(), since: view.updated.unwrap_or_default() });
+        }
         if global::waiting_kind(&view) != Some(global::WaitingKind::NeedsInput) {
             return None;
         }
@@ -21232,6 +21241,71 @@ Review each worker's diff before you accept its work.";
         m.send_remote_asks(now + Duration::from_secs(30));
         assert!(told.try_recv().is_err());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_remote_worker_memory_keeps_asleep_tells_the_machine_that_delegated_it_whose_time_limit_then_waits() {
+        use crate::delegate::{Access, Mode, NewTask, Origin, Parent, Thread};
+        let runs = machine();
+        let (sent, told) = std::sync::mpsc::channel();
+        runs.set_hub(Arc::new(move |call| {
+            if let HubCall::RemoteAsked { to, tab, task, ask } = call {
+                let _ = sent.send((to, tab, task, ask));
+            }
+            Ok(json!(true))
+        }));
+        let worker = running(&runs, role_env(Role::Worker, Path::new("/work/app")), "exec cat > /dev/null");
+        let key = Origin::key("m-mac", "tab-1");
+        let task = runs.delegates.begin(NewTask {
+            parent: Parent::Tab(key.clone()),
+            tool: None,
+            title: "Push the fix".into(),
+            account: "claude".into(),
+            provider: Provider::Claude,
+            model: None,
+            cwd: std::env::temp_dir(),
+            mode: Mode::Async,
+            access: Access::Auto,
+            isolated: false,
+            caller_key: format!("tab:{key}"),
+            client_request_id: Some("task-mac".into()),
+            role: None,
+        });
+        runs.delegates.link_thread(&task.id, Thread { tab: worker.clone(), runs: true });
+        let session = runs.tab(&worker, |t| {
+            (t.claude_session, t.asleep) = (Some("s-worker".into()), true);
+            t.screen.lock().unwrap().session += 1;
+            t.session.take()
+        });
+        drop(session);
+        reads_critical(&runs, true);
+        assert!(runs.notice(&worker, None, "[pinned] The build is green.".into(), "n-1"));
+
+        let now = Instant::now();
+        runs.send_remote_asks(now);
+        let (to, tab, origin_task, ask) = told.try_recv().expect("the machine that delegated it is told it waits for memory");
+        assert_eq!((to.as_str(), tab.as_str(), origin_task.as_str()), ("m-mac", "tab-1", "task-mac"));
+        let ask = ask.unwrap();
+        assert_eq!((ask.kind.word(), ask.tool.as_deref(), ask.ask.as_str()), ("memory", None, "memory there keeps its sleeping session from waking for its news until enough is free"));
+        runs.send_remote_asks(now + Duration::from_secs(10));
+        assert!(told.try_recv().is_err(), "told once, though the pass runs every second");
+        assert_eq!(runs.remote_task("m-mac", "tab-1", "task-mac", None).unwrap()["waiting"]["kind"], json!("memory"), "a look at the task says it too");
+
+        let origin = machine();
+        let id = delegated_elsewhere(&origin, "tab-1", "m-mini", "mini");
+        assert_eq!(origin.call(Call::RemoteAsked { from: "m-mini".into(), tab: "tab-1".into(), task: id.clone(), ask: Some(ask) }), Ok(json!(true)));
+        assert!(origin.delegates.claim_notice("tab-1").is_none(), "a wait for memory asks nothing of the thread that delegated it");
+        origin.delegates.note_user_waits(&[], now);
+        origin.delegates.enforce_limits(now + Duration::from_secs(2 * 24 * 3600), None);
+        let status: Value = serde_json::from_str(&origin.task_status(Some("tab-1".into()), None, &id).unwrap()).unwrap();
+        assert_eq!(status["workState"], json!("working"), "two days held by memory there do not stop it here: {status}");
+        assert!(status["next"].as_str().unwrap().starts_with("its worker on mini waits for memory (memory there keeps its sleeping session from waking for its news until enough is free); its time limit waits meanwhile, so do not cancel it for that; "), "{status}");
+
+        reads_critical(&runs, false);
+        runs.send_remote_asks(now + Duration::from_secs(20));
+        let (_, _, _, cleared) = told.try_recv().expect("memory frees: the machine that delegated it is told it goes on");
+        assert_eq!(cleared, None);
     }
 
     #[test]

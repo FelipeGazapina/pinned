@@ -336,7 +336,8 @@ pub struct RemoteEnd {
 }
 
 /// What a task that runs on another machine waits on the user for: its thread there is blocked on
-/// an approval or a question. The machine that runs it reports it as it starts and again, as `None`,
+/// an approval or a question, or sleeps while memory there keeps it from waking for its news. The
+/// machine that runs it reports it as it starts and again, as `None`,
 /// once it is answered, and the thread that delegated the task keeps it until then.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, schemars::JsonSchema)]
 pub struct RemoteAsk {

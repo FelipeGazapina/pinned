@@ -653,6 +653,9 @@ pub enum AskKind {
     Approval,
     /// The session asked a question (`AskUserQuestion`).
     Question,
+    /// No one: the session sleeps, and memory on its machine keeps it from waking for its news.
+    /// Its task's time limit waits as it does for the user.
+    Memory,
 }
 
 impl AskKind {
@@ -661,6 +664,7 @@ impl AskKind {
         match self {
             AskKind::Approval => "approval",
             AskKind::Question => "question",
+            AskKind::Memory => "memory",
         }
     }
 }

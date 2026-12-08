@@ -4619,7 +4619,7 @@
             ]
           },
           "RemoteAsk": {
-            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question. The machine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
+            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question, or sleeps while memory there keeps it from waking for its news. The\nmachine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
             "type": "object",
             "properties": {
               "kind": {
@@ -4661,6 +4661,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },
@@ -20711,7 +20716,7 @@
             ]
           },
           "RemoteAsk": {
-            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question. The machine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
+            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question, or sleeps while memory there keeps it from waking for its news. The\nmachine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
             "type": "object",
             "properties": {
               "kind": {
@@ -20753,6 +20758,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },
@@ -41358,7 +41368,7 @@
             ]
           },
           "RemoteAsk": {
-            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question. The machine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
+            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question, or sleeps while memory there keeps it from waking for its news. The\nmachine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
             "type": "object",
             "properties": {
               "kind": {
@@ -41400,6 +41410,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },
@@ -53972,7 +53987,7 @@
             ]
           },
           "RemoteAsk": {
-            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question. The machine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
+            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question, or sleeps while memory there keeps it from waking for its news. The\nmachine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
             "type": "object",
             "properties": {
               "kind": {
@@ -54014,6 +54029,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },
@@ -66820,6 +66840,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },
@@ -67453,6 +67478,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },
@@ -98698,7 +98728,7 @@
             ]
           },
           "RemoteAsk": {
-            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question. The machine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
+            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question, or sleeps while memory there keeps it from waking for its news. The\nmachine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
             "type": "object",
             "properties": {
               "kind": {
@@ -98740,6 +98770,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },
@@ -104751,7 +104786,7 @@
             ]
           },
           "RemoteAsk": {
-            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question. The machine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
+            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question, or sleeps while memory there keeps it from waking for its news. The\nmachine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
             "type": "object",
             "properties": {
               "kind": {
@@ -104793,6 +104828,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },

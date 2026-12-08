@@ -1857,13 +1857,16 @@ fn status_json(task: &Task) -> Value {
     body["next"] = if task.state.terminal() {
         json!(result_next(task))
     } else if let Some((remote, ask)) = task.remote.as_ref().and_then(|remote| Some((remote, remote.waiting.as_ref()?))) {
-        json!(format!(
-            "its worker waits on the user ({}: {}); the user answers in its thread on {}, so do not cancel it for that; {}",
-            ask.kind.word(),
-            ask.ask,
-            remote.name,
-            working_next(task)
-        ))
+        json!(match ask.kind {
+            crate::global_orchestrator::AskKind::Memory => format!("its worker on {} waits for memory ({}); its time limit waits meanwhile, so do not cancel it for that; {}", remote.name, ask.ask, working_next(task)),
+            _ => format!(
+                "its worker waits on the user ({}: {}); the user answers in its thread on {}, so do not cancel it for that; {}",
+                ask.kind.word(),
+                ask.ask,
+                remote.name,
+                working_next(task)
+            ),
+        })
     } else if task.summary.is_some() && !task.run.background.is_empty() {
         json!(format!(
             "it replied, and summary holds the reply so far; it still runs the work listed in background; pinned ends it when that work finishes and it replies again, or, when only shells are left, after {} with no activity; to stop it now, call task_cancel with taskId \"{}\"; otherwise {}",
