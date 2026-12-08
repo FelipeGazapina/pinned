@@ -881,6 +881,7 @@ mod tests {
             first_run_wait: std::time::Duration::from_secs(60),
             starting_limit: std::time::Duration::from_secs(600),
             claude_home: None,
+            memory: Some(pinned_core::load::Memory::default()),
         };
         let (nudge, nudges) = std::sync::mpsc::channel();
         let nudge = Mutex::new(nudge);

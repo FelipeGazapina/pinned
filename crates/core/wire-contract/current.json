@@ -4678,7 +4678,7 @@
             ]
           },
           "RemoteAsk": {
-            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question. The machine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
+            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question, or sleeps while memory there keeps it from waking for its news. The\nmachine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
             "type": "object",
             "properties": {
               "kind": {
@@ -4720,6 +4720,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },
@@ -11632,7 +11637,7 @@
                 ]
               },
               {
-                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken only from the global orchestrator's host.",
+                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken from the global orchestrator's host, and\nfrom another machine for the Capitão of its own project at `path`.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -11668,6 +11673,13 @@
                       {
                         "type": "null"
                       }
+                    ]
+                  },
+                  "path": {
+                    "description": "The project on the sending machine whose Capitão memory holds there, so it opens in a\nbox instead. The hub takes it only when that machine lists the project at `path` with\n`repo` as its origin.",
+                    "type": [
+                      "string",
+                      "null"
                     ]
                   }
                 },
@@ -20831,7 +20843,7 @@
             ]
           },
           "RemoteAsk": {
-            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question. The machine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
+            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question, or sleeps while memory there keeps it from waking for its news. The\nmachine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
             "type": "object",
             "properties": {
               "kind": {
@@ -20873,6 +20885,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },
@@ -27605,7 +27622,7 @@
                 ]
               },
               {
-                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken only from the global orchestrator's host.",
+                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken from the global orchestrator's host, and\nfrom another machine for the Capitão of its own project at `path`.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -27641,6 +27658,13 @@
                       {
                         "type": "null"
                       }
+                    ]
+                  },
+                  "path": {
+                    "description": "The project on the sending machine whose Capitão memory holds there, so it opens in a\nbox instead. The hub takes it only when that machine lists the project at `path` with\n`repo` as its origin.",
+                    "type": [
+                      "string",
+                      "null"
                     ]
                   }
                 },
@@ -33556,7 +33580,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -39389,7 +39413,7 @@
                 ]
               },
               {
-                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken only from the global orchestrator's host.",
+                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken from the global orchestrator's host, and\nfrom another machine for the Capitão of its own project at `path`.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -39425,6 +39449,13 @@
                       {
                         "type": "null"
                       }
+                    ]
+                  },
+                  "path": {
+                    "description": "The project on the sending machine whose Capitão memory holds there, so it opens in a\nbox instead. The hub takes it only when that machine lists the project at `path` with\n`repo` as its origin.",
+                    "type": [
+                      "string",
+                      "null"
                     ]
                   }
                 },
@@ -41497,7 +41528,7 @@
             ]
           },
           "RemoteAsk": {
-            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question. The machine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
+            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question, or sleeps while memory there keeps it from waking for its news. The\nmachine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
             "type": "object",
             "properties": {
               "kind": {
@@ -41539,6 +41570,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },
@@ -46422,7 +46458,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -52113,7 +52149,7 @@
                 ]
               },
               {
-                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken only from the global orchestrator's host.",
+                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken from the global orchestrator's host, and\nfrom another machine for the Capitão of its own project at `path`.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -52149,6 +52185,13 @@
                       {
                         "type": "null"
                       }
+                    ]
+                  },
+                  "path": {
+                    "description": "The project on the sending machine whose Capitão memory holds there, so it opens in a\nbox instead. The hub takes it only when that machine lists the project at `path` with\n`repo` as its origin.",
+                    "type": [
+                      "string",
+                      "null"
                     ]
                   }
                 },
@@ -54138,7 +54181,7 @@
             ]
           },
           "RemoteAsk": {
-            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question. The machine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
+            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question, or sleeps while memory there keeps it from waking for its news. The\nmachine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
             "type": "object",
             "properties": {
               "kind": {
@@ -54180,6 +54223,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },
@@ -65519,7 +65567,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -65818,7 +65866,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -66884,7 +66932,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -67028,6 +67076,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },
@@ -67517,7 +67570,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -67661,6 +67714,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },
@@ -68280,7 +68338,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -68603,7 +68661,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -69345,7 +69403,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -69659,7 +69717,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -83036,7 +83094,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -88828,7 +88886,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -94395,7 +94453,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -98993,7 +99051,7 @@
             ]
           },
           "RemoteAsk": {
-            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question. The machine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
+            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question, or sleeps while memory there keeps it from waking for its news. The\nmachine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
             "type": "object",
             "properties": {
               "kind": {
@@ -99035,6 +99093,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },
@@ -100562,7 +100625,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -105114,7 +105177,7 @@
             ]
           },
           "RemoteAsk": {
-            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question. The machine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
+            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question, or sleeps while memory there keeps it from waking for its news. The\nmachine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
             "type": "object",
             "properties": {
               "kind": {
@@ -105156,6 +105219,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },
