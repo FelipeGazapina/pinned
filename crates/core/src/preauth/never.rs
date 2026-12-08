@@ -227,6 +227,12 @@ pub(crate) const ENV_FILE: &str = ".env";
 pub(crate) const SSH_KEYS: [&str; 4] = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
 /// How a key file's name ends.
 pub(crate) const KEY_FILES: [&str; 2] = [".pem", ".key"];
+/// How a template's name ends: `.env.example`, `id_rsa.sample`. It holds names, not values.
+pub(crate) const TEMPLATES: [&str; 3] = [".example", ".sample", ".template"];
+
+pub(crate) fn template(name: &str) -> bool {
+    TEMPLATES.iter().any(|t| name.ends_with(t))
+}
 
 /// Whether the components name a credential: reading one is on the never list.
 pub(crate) fn secret(c: &[String]) -> Option<&'static str> {
@@ -244,8 +250,10 @@ pub(crate) fn secret(c: &[String]) -> Option<&'static str> {
         }
     }
     let last = c.last()?.as_str();
-    let template = [".example", ".sample", ".template"].iter().any(|e| last.ends_with(e));
-    if last.starts_with(ENV_FILE) && !template {
+    if template(last) {
+        return None;
+    }
+    if last.starts_with(ENV_FILE) {
         return Some("an env file");
     }
     if KEY_FILES.iter().any(|e| last.ends_with(e)) {
@@ -1344,6 +1352,23 @@ struct Frame {
     shaky: bool,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Stop {
+    Exit,
+    Return,
+}
+
+/// Whether the words are `exit` or `return`, with a status or none.
+fn stops(words: &[Word]) -> Option<Stop> {
+    let status = |w: &Word| !w.text.is_empty() && w.text.bytes().all(|b| b.is_ascii_digit());
+    let stop = match words.first()?.text.as_str() {
+        "exit" => Stop::Exit,
+        "return" => Stop::Return,
+        _ => return None,
+    };
+    (words.len() == 1 || (words.len() == 2 && status(&words[1]))).then_some(stop)
+}
+
 struct Scan<'c, 'a> {
     ctx: &'c AskCtx<'a>,
     work: PathBuf,
@@ -1540,12 +1565,16 @@ impl<'c, 'a> Scan<'c, 'a> {
     fn segment(&mut self, seg: &Segment, piped_on: bool, frames: &mut [Frame], nest: u8) {
         let d = seg.depth;
         let frame = &mut frames[d];
+        // `cd x || exit`: the line goes on only when the list before the `exit` succeeded, every
+        // `cd` in it included. Bash's `return` outside a function fails and the line goes on, so
+        // after `|| return` a `cd` holds no more than one a `;` ends.
+        let stop = if seg.after == Sep::Or && !piped_on { stops(&seg.words) } else { None };
         // A `cd` the list before ran may not hold: that list ran in the background, a later `cd`
         // in it may have been skipped, or this command runs only when one failed.
         let unsure = match seg.after {
             Sep::List => frame.shaky,
             Sep::Background => frame.list_cd,
-            Sep::Or => frame.list_cd,
+            Sep::Or => frame.list_cd && stop.is_none(),
             Sep::And | Sep::Pipe => false,
         };
         if unsure {
@@ -1554,7 +1583,8 @@ impl<'c, 'a> Scan<'c, 'a> {
         if matches!(seg.after, Sep::List | Sep::Background) {
             (frame.list_cd, frame.list_or, frame.shaky) = (false, false, false);
         }
-        frame.list_or |= seg.after == Sep::Or;
+        frame.list_or |= seg.after == Sep::Or && stop.is_none();
+        frame.shaky &= stop != Some(Stop::Exit);
         let cwd = frame.cwd.clone();
         let prior_fetch = seg.after == Sep::Pipe && frame.fetched;
         if seg.after != Sep::Pipe {
@@ -2511,6 +2541,37 @@ mod tests {
             ("set -e", None),
             ("export FOO=1", None),
         ]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_template_is_readable_and_a_real_env_file_or_key_is_not() {
+        check_bash(&[
+            ("cat .env.example", None),
+            ("cat .env.sample", None),
+            ("cat .env.template", None),
+            ("cat .env.local.example", None),
+            ("cat .envrc.example", None),
+            ("cp .env.example {scratch}/x", None),
+            ("cat config/settings.example", None),
+            ("cat deploy/id_ed25519.example", None),
+            ("cat certs/server.key.example", None),
+            ("cat .env", Some(Secrets)),
+            ("cat .env.local", Some(Secrets)),
+            ("cat .envrc", Some(Secrets)),
+            ("cat .env.production", Some(Secrets)),
+            ("cat .env.example.bak", Some(Secrets)),
+            ("cat .env*", Some(Secrets)),
+            ("cat deploy/id_ed25519", Some(Secrets)),
+            ("cat ~/.ssh/config.example", Some(Secrets)),
+        ]);
+        let f = fx();
+        std::fs::write(f.work.join(".env"), "TOKEN=x").unwrap();
+        std::os::unix::fs::symlink(f.work.join(".env"), f.work.join(".env.example")).unwrap();
+        assert_eq!(bash(&f, FOO, "cat .env.example"), Some(Secrets), "a template that links to a real env file");
+        for (path, want) in [(".env.sample", None), (".env.template", None), ("id_rsa.example", None), (".env.production", Some(Secrets)), (".envrc", Some(Secrets))] {
+            assert_eq!(item(&f, FOO, &Ask::Read { path: Path::new(path) }), want, "{path}");
+        }
     }
 
     #[test]

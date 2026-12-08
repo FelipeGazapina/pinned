@@ -39,7 +39,7 @@
 //! mode is `bypassPermissions`): the prompt showed. Launch 3, `--permission-mode auto`: the prompt
 //! showed. So `bypassPermissions` and `auto` ask too.
 
-use super::never::{hits, path_comps, secret, walk, Ask, AskCtx, NeverHit, NeverItem, Target, CREDENTIALS, ENV_FILE, KEY_FILES, SSH_KEYS};
+use super::never::{hits, path_comps, secret, template, walk, Ask, AskCtx, NeverHit, NeverItem, Target, CREDENTIALS, ENV_FILE, KEY_FILES, SSH_KEYS};
 use super::team_hook::repo_top;
 use crate::escalation::{render_guarded_command, Decider, Outcome, Subject};
 use serde_json::{json, Value};
@@ -261,19 +261,20 @@ fn owners_alone(path: &Path, env: &GuardEnv) -> Option<&'static str> {
         return Some("colima");
     }
     let scratch = scratch_roots(env).iter().any(|root| comps.starts_with(root));
-    let database = comps.iter().any(|c| DATABASE_DIRS.iter().any(|dir| c.starts_with(dir))) || comps.last().is_some_and(|last| DATABASE_FILES.iter().any(|ext| last.ends_with(ext)));
+    let database = comps.iter().any(|c| !template(c) && DATABASE_DIRS.iter().any(|dir| c.starts_with(dir))) || comps.last().is_some_and(|last| DATABASE_FILES.iter().any(|ext| last.ends_with(ext)));
     (database && !scratch).then_some("a local database")
 }
 
 /// Whether a name the glob `pattern` matches could be one only the owner may delete. What stands
-/// from its first glob to its last may be anything, so a doubt counts as a match.
+/// from its first glob to its last may be anything, so a doubt counts as a match. A pattern whose
+/// tail is a template's ending, as `*.example`, matches only templates, which hold no secret.
 fn may_name_kept(pattern: &str) -> bool {
     let head = &pattern[..pattern.find(['*', '?', '[']).unwrap_or(pattern.len())];
     let tail = &pattern[pattern.rfind(['*', '?', ']']).map_or(pattern.len(), |at| at + 1)..];
     let starts = |name: &str| head.starts_with(name) || name.starts_with(head);
     let ends = |name: &str| tail.ends_with(name) || name.ends_with(tail);
     CREDENTIALS.iter().chain(&KEPT_NAMES).any(|name| starts(name) && ends(name))
-        || SSH_KEYS.iter().chain(&DATABASE_DIRS).chain([&ENV_FILE]).any(|name| starts(name))
+        || (!template(tail) && SSH_KEYS.iter().chain(&DATABASE_DIRS).chain([&ENV_FILE]).any(|name| starts(name)))
         || KEY_FILES.iter().chain(&DATABASE_FILES).any(|name| ends(name))
 }
 
@@ -602,6 +603,31 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn a_template_is_no_secret_to_delete_but_a_real_env_file_or_a_glob_that_may_name_one_is() {
+        let f = fx(false);
+        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
+        for (command, want) in [
+            ("rm -f /tmp/x/.env.example", Route::Up(Decider::Captain)),
+            ("rm -f /tmp/x/.env.sample /tmp/x/.env.template", Route::Up(Decider::Captain)),
+            ("rm -f /tmp/x/id_ed25519.example", Route::Up(Decider::Captain)),
+            ("rm -f /tmp/x/*.example", Route::Up(Decider::Orchestrator)),
+            ("rm -f /tmp/x/.env.*.sample", Route::Up(Decider::Orchestrator)),
+            ("rm -f /tmp/x/.env", Route::Owner),
+            ("rm -f /tmp/x/.env.local", Route::Owner),
+            ("rm -f /tmp/x/.envrc", Route::Owner),
+            ("rm -f /tmp/x/.env.production", Route::Owner),
+            ("rm -f /tmp/x/.env*", Route::Owner),
+            ("rm -f /tmp/x/.env.exampl?", Route::Owner),
+            ("rm -f /tmp/x/*.example*", Route::Owner),
+            ("rm -f /tmp/x/id_*.example", Route::Up(Decider::Orchestrator)),
+            ("rm -rf ~/.ssh/*.example", Route::Owner),
+        ] {
+            assert_eq!(route(&f, &real_tmp, command), want, "{command}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn find_xargs_and_git_clean_outside_the_worktree_never_run_unguarded() {
         let f = fx(false);
         for command in [
@@ -639,6 +665,62 @@ mod tests {
             assert_eq!(route(&f, &real_tmp, command), Route::Owner, "{command}");
         }
         assert_eq!(route(&f, &real_tmp, "cd /tmp && rm -rf old"), Route::Up(Decider::Orchestrator));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_cd_the_line_stops_on_when_it_fails_moves_the_folder() {
+        let f = fx(false);
+        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
+        for (command, want) in [
+            ("cd /tmp/x || exit; rm -rf build", Route::Up(Decider::Orchestrator)),
+            ("cd /tmp/x || exit 1; rm -rf build", Route::Up(Decider::Orchestrator)),
+            ("cd /tmp/x || return; rm -rf build", Route::Up(Decider::Orchestrator)),
+            ("cd /tmp/x || return 2; rm -rf build", Route::Up(Decider::Orchestrator)),
+            ("cd /tmp/x || exit 1 && rm -rf build", Route::Up(Decider::Orchestrator)),
+            ("cd /tmp/x && rm -rf build", Route::Up(Decider::Orchestrator)),
+            ("git status && cd /tmp/x || exit 1\nrm -rf build", Route::Up(Decider::Orchestrator)),
+            ("cd /tmp/x || exit 1; cd /Users/owner/Documents || exit 1; rm -rf old", Route::Owner),
+            ("cd {elsewhere} || exit 1; cd {work} || exit 1; rm -rf build", Route::Free),
+            ("cd {elsewhere} && cd {work} || exit; rm -rf build", Route::Free),
+        ] {
+            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), want, "{command}");
+        }
+        for command in [
+            "cd /tmp/x || true; rm -rf build",
+            "cd /tmp/x || echo no; rm -rf build",
+            "cd /tmp/x || exit 1 | cat; rm -rf build",
+            "cd /tmp/x | cat; rm -rf build",
+            "cd /tmp/x & rm -rf build",
+            "cd /tmp/x || exit 1 & rm -rf build",
+            "cd /tmp/$X || exit 1; rm -rf build",
+            "cd /tmp/x* || exit 1; rm -rf build",
+            // Bash's `return` outside a function fails and the line goes on.
+            "git status && cd /tmp/x || return 1; rm -rf build",
+        ] {
+            assert_eq!(route(&f, &real_tmp, command), Route::Owner, "{command}");
+        }
+    }
+
+    /// macOS links `/tmp` and `/var` into `/private` and folds the case of a path.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn on_macos_scratch_is_read_through_private_in_any_case_and_bsd_find_f_is_read() {
+        let f = fx(false);
+        let mac = GuardEnv { tmp: vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
+        let command = "rm -rf /var/tmp/x /tmp/y";
+        let (subject, _) = escalated(&f, &mac, command, Outcome::Allow { by: Decider::Captain, note: None });
+        assert_eq!(subject, Some(sent(command, &[Path::new("/private/var/tmp/x"), Path::new("/private/tmp/y")], Decider::Captain)));
+        for (command, want) in [
+            ("rm -rf /private/var/tmp/x", Route::Up(Decider::Captain)),
+            ("rm -rf /VAR/TMP/x", Route::Up(Decider::Captain)),
+            ("find -f /var/tmp/x -delete", Route::Up(Decider::Captain)),
+            ("find -f /var/tmp/x -f /Users/owner/Documents -delete", Route::Owner),
+            ("rm -rf /Users/owner/DOCUMENTS/old", Route::Owner),
+            ("cd /var/tmp/x || exit 1; rm -rf build", Route::Up(Decider::Orchestrator)),
+        ] {
+            assert_eq!(route(&f, &mac, command), want, "{command}");
+        }
     }
 
     #[test]
