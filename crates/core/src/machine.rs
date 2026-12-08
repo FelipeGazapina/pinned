@@ -83,6 +83,12 @@ const CONVEX_OFFER_RETRY: Duration = Duration::from_millis(250);
 const TASTE_WAIT: Duration = Duration::from_secs(5);
 #[cfg(test)]
 const TASTE_WAIT: Duration = Duration::from_millis(500);
+/// How often the account's tastes are read again while a Captain or the global orchestrator runs
+/// here, so a change saved on the hub or on another machine reaches it.
+#[cfg(not(test))]
+const TASTE_FOLLOW: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const TASTE_FOLLOW: Duration = Duration::from_millis(200);
 /// How long a session's start waits for the account's MCP servers before it loads the ones the
 /// hub last handed this machine.
 #[cfg(not(test))]
@@ -854,6 +860,12 @@ struct Tab {
     /// The effort the running session was started at, when its start named one. A resume starts
     /// at the default effort whatever the conversation ran at before.
     effort: Option<String>,
+    /// The way of working a running Captain or global orchestrator was last given: its launch
+    /// prompt's, or the latest notice's. None for any other tab.
+    taste_said: Option<String>,
+    /// The Manage only a running Captain was last given: its launch's, which fixed its tools, or
+    /// the latest notice's. None for any other tab.
+    manage_only_said: Option<bool>,
     /// The session's last turn left background shells that run on under its process, such as a
     /// dev server.
     shells_left: bool,
@@ -1314,6 +1326,15 @@ pub struct Machine {
     builtin_claude_config: PathBuf,
     quitting: AtomicBool,
     delegate_pass_armed: AtomicBool,
+    /// When the delegate pass last read the account's tastes for the running Captains and global
+    /// orchestrator.
+    tastes_followed: Mutex<Option<Instant>>,
+    /// That read still waits on the hub, so the pass starts no other.
+    tastes_following: Arc<AtomicBool>,
+    /// How many times this machine changed the account's tastes. Held while a change or a read is
+    /// kept in `taste.json` and told, so a read that began before a change, which the hub may have
+    /// answered with the rule from before it, is neither kept nor told.
+    tastes_changes: Arc<Mutex<u64>>,
     /// A thread is asking after the tasks this machine delegated elsewhere.
     checking_remotes: Arc<AtomicBool>,
     sending_records: AtomicBool,
@@ -1562,6 +1583,9 @@ impl Machine {
             builtin_claude_config,
             quitting: AtomicBool::new(false),
             delegate_pass_armed: AtomicBool::new(false),
+            tastes_followed: Mutex::new(None),
+            tastes_following: Arc::default(),
+            tastes_changes: Arc::default(),
             checking_remotes: Arc::default(),
             sending_records: AtomicBool::new(false),
             team_box: AtomicBool::new(crate::team_call::in_team_box()),
@@ -2972,7 +2996,9 @@ impl Machine {
         // The hub sees the start before claude runs, so it closes no tab on its way.
         self.emit_tabs();
         let mut args = args;
+        let taste_said = tastes.as_ref().and_then(|tastes| seat_taste(tastes, &env, &cwd));
         let mut prompt = vec![];
+        let mut manage_only_said = None;
         if self.device_agents.as_ref().is_some_and(|f| f.exists()) {
             prompt.push(crate::device::AGENT_PROMPT.to_owned());
         }
@@ -2981,13 +3007,11 @@ impl Machine {
         if global::is_global(&env) {
             prompt.push(global::prompt(&settings.name, &crate::account::hostname(), tastes.as_ref().map_or(8, Tastes::boxes_limit)));
             prompt.extend(global::orchestrator_approval_prompt(&settings));
-            prompt.extend(tastes.as_ref().map(|t| t.resolve(&TasteScope::Orchestrator).brief()));
-            prompt.extend(tastes.as_ref().and_then(Tastes::boxes_brief));
+            prompt.extend(taste_said.clone());
         }
         if let Some(role) = role {
-            // A Captain's taste, read once so its refused tools and its prompt agree on Manage only.
-            let scoped = tastes.as_ref().filter(|_| role == Role::Orchestrator).map(|t| t.resolve(&captain_scope(&cwd)));
-            let manage_only = scoped.as_ref().is_some_and(|t| t.manage_only);
+            // A Captain's Manage only, read once so its refused tools and its prompt agree.
+            let manage_only = tastes.as_ref().filter(|_| role == Role::Orchestrator).is_some_and(|t| t.resolve(&captain_scope(&cwd)).manage_only);
             let mut refused = role.disallowed_tools().to_vec();
             if manage_only && account.provider.spec().harness {
                 refused.extend(crate::agent::MANAGE_ONLY_TOOLS);
@@ -2999,15 +3023,19 @@ impl Machine {
             }
             prompt.push(if manage_only { crate::agent::manage_only_prompt() } else { role.prompt().to_owned() });
             if role == Role::Orchestrator {
-                prompt.extend(scoped.as_ref().map(taste::Taste::brief));
-                prompt.extend(scoped.map(|t| t.limits().hint()));
-                prompt.extend(tastes.as_ref().and_then(Tastes::boxes_brief));
+                manage_only_said = Some(manage_only);
+                prompt.extend(taste_said.clone());
                 prompt.push(global::captain_prompt(&settings.name, settings.reports));
                 prompt.extend(global::captain_approval_prompt(&settings));
             }
         }
         if !prompt.is_empty() {
             args.extend(["--append-system-prompt".to_owned(), prompt.join("\n\n")]);
+        }
+        let follows = taste_said.is_some();
+        let _ = self.tab(tab, |t| (t.taste_said, t.manage_only_said) = (taste_said, manage_only_said));
+        if follows {
+            self.arm_delegate_pass();
         }
         self.save_sessions();
         let first_run = program == Program::Agent && account.provider.spec().harness;
@@ -3834,13 +3862,21 @@ impl Machine {
     /// the answer in `taste.json`, or else to `taste.json` itself. An open Way of working page hears of it.
     fn change_tastes(&self, call: HubCall, change: impl FnOnce(&mut Tastes) -> Result<(), String>) -> Result<Tastes, String> {
         let dir = self.orchestration_dir.as_deref();
-        let tastes = match self.hub.lock().unwrap().clone() {
+        let hub = self.hub.lock().unwrap().clone();
+        let answered = match hub {
             Some(hub) => {
                 let answer = hub(call).map_err(|e| match Self::why_no_hub(&e) {
                     Some(why) => format!("{why}, and it keeps the account's way of working, so it can't change until the hub answers"),
                     None => e,
                 })?;
-                let tastes: Tastes = serde_json::from_value(answer).map_err(|e| format!("the hub's answer did not read: {e}"))?;
+                Some(serde_json::from_value::<Tastes>(answer).map_err(|e| format!("the hub's answer did not read: {e}"))?)
+            }
+            None => None,
+        };
+        let mut changes = self.tastes_changes.lock().unwrap();
+        *changes += 1;
+        let tastes = match answered {
+            Some(tastes) => {
                 if let Err(e) = taste::save(&tastes, dir) {
                     eprintln!("pinned: could not keep the account's taste: {e}");
                 }
@@ -3848,6 +3884,8 @@ impl Machine {
             }
             None => taste::change(dir, change)?,
         };
+        self.tell_taste_change(&tastes);
+        drop(changes);
         self.emit(Event::TastesChanged);
         Ok(tastes)
     }
@@ -3892,6 +3930,64 @@ impl Machine {
         for (tab, text) in seats {
             self.notice(&tab, None, text, &id);
         }
+    }
+
+    /// Queues, for each running Captain and global orchestrator, the way of working a session of
+    /// its seat now gets at launch, when it differs from the one it was last given. Typed once it
+    /// is idle, with its other news. A sleeping or stopped one is not woken: it reads the new one
+    /// in its launch prompt. A Captain whose Manage only changed hears that it waits for its next
+    /// start, since its tools were fixed at this one.
+    fn tell_taste_change(&self, tastes: &Tastes) {
+        let seats: Vec<_> =
+            self.tabs.lock().unwrap().iter().filter(|(_, t)| t.session.is_some() && t.taste_said.is_some()).map(|(tab, t)| (tab.clone(), t.env.clone(), t.cwd.clone(), t.manage_only_said.is_some())).collect();
+        let at = unix_millis();
+        let id = format!("taste-{at}");
+        for (tab, env, cwd, captain) in seats {
+            if captain {
+                let manage_only = tastes.resolve(&captain_scope(&cwd)).manage_only;
+                let changed = self.tab(&tab, |t| t.manage_only_said.replace(manage_only).is_some_and(|said| said != manage_only));
+                if changed == Ok(true) {
+                    self.notice(&tab, None, MANAGE_ONLY_CHANGED.to_owned(), &format!("manage-only-{at}"));
+                }
+            }
+            let Some(now) = seat_taste(tastes, &env, &cwd) else { continue };
+            let changed = self.tab(&tab, |t| match t.taste_said.as_mut() {
+                Some(said) if *said != now => {
+                    said.clone_from(&now);
+                    true
+                }
+                _ => false,
+            });
+            if changed == Ok(true) {
+                self.notice(&tab, None, format!("[pinned] The way of working changed. This replaces the one in your system prompt:\n\n{now}"), &id);
+            }
+        }
+    }
+
+    /// Every `TASTE_FOLLOW` while a Captain or the global orchestrator runs here, reads the
+    /// account's tastes on a thread of its own and tells those sessions what changed. A read whose
+    /// hub has not answered yet holds back the next, so a silent hub gets one call at a time.
+    fn follow_tastes(&self, now: Instant) {
+        if !self.tabs.lock().unwrap().values().any(|t| t.session.is_some() && t.taste_said.is_some()) {
+            return;
+        }
+        {
+            let mut followed = self.tastes_followed.lock().unwrap();
+            if followed.is_some_and(|at| now.duration_since(at) < TASTE_FOLLOW) || self.tastes_following.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            *followed = Some(now);
+        }
+        let (me, following) = (self.me.clone(), Following(self.tastes_following.clone()));
+        std::thread::spawn(move || {
+            if let Some(machine) = me.upgrade() {
+                let (tastes, read_at) = machine.tastes_holding(following);
+                let changes = machine.tastes_changes.lock().unwrap();
+                if *changes == read_at {
+                    machine.tell_taste_change(&tastes);
+                }
+            }
+        });
     }
 
     pub fn auto_archive_settings(&self) -> crate::auto_archive::Settings {
@@ -6219,26 +6315,38 @@ impl Machine {
     /// when the hub can't answer, or else this machine's own. Waits at most `TASTE_WAIT` for the
     /// hub; an answer that comes later still lands in `taste.json` for the next start.
     fn tastes(&self) -> Tastes {
+        self.tastes_holding(()).0
+    }
+
+    /// `tastes`, keeping `held` until the hub answers, which may be after the wait gave up on it,
+    /// and the count of `tastes_changes` the read began at. An answer that comes after a change
+    /// of this machine's is not kept: the hub may have read its rule from before the change.
+    fn tastes_holding(&self, held: impl Send + 'static) -> (Tastes, u64) {
         let dir = self.orchestration_dir.clone();
+        let read_at = *self.tastes_changes.lock().unwrap();
         let hub = self.hub.lock().unwrap().clone();
         if let Some(hub) = hub {
-            let (shared, kept) = (self.tastes_shared.clone(), dir.clone());
+            let (shared, kept, changes) = (self.tastes_shared.clone(), dir.clone(), self.tastes_changes.clone());
             let (answer, answered) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
+                let _held = held;
                 share_tastes(&*hub, &shared, kept.as_deref());
                 let read = hub(HubCall::GetTastes).and_then(|value| serde_json::from_value::<Tastes>(value).map_err(|e| e.to_string()));
                 if let Ok(tastes) = &read {
-                    if let Err(e) = taste::save(tastes, kept.as_deref()) {
-                        eprintln!("pinned: could not keep the account's taste: {e}");
+                    let changes = changes.lock().unwrap();
+                    if *changes == read_at {
+                        if let Err(e) = taste::save(tastes, kept.as_deref()) {
+                            eprintln!("pinned: could not keep the account's taste: {e}");
+                        }
                     }
                 }
                 let _ = answer.send(read);
             });
             if let Ok(Ok(tastes)) = answered.recv_timeout(TASTE_WAIT) {
-                return tastes;
+                return (tastes, read_at);
             }
         }
-        taste::load(dir.as_deref()).unwrap_or_default()
+        (taste::load(dir.as_deref()).unwrap_or_default(), read_at)
     }
 
     /// The link to the hub is up, maybe for another account than before: offers this machine's
@@ -7908,6 +8016,7 @@ impl Machine {
                 machine.follow_headless_threads();
                 machine.end_quiet_waits(Instant::now());
                 machine.end_finished_holds(Instant::now());
+                machine.follow_tastes(Instant::now());
                 let tabs: Vec<String> = machine.tabs.lock().unwrap().keys().cloned().collect();
                 for tab in tabs {
                     // The screen is read before the tabs lock is taken, and only when a reload is owed.
@@ -8207,6 +8316,8 @@ impl Machine {
             mode_live: false,
             started_mode: None,
             effort: None,
+            taste_said: None,
+            manage_only_said: None,
             shells_left: false,
             env,
             bypass,
@@ -9342,18 +9453,16 @@ fn names_account(model: &taste::ModelRef, account: &Account) -> bool {
     go || wanted == account.id.to_ascii_lowercase() || wanted == account.name.to_ascii_lowercase() || (wanted == driver && account.auth != Auth::OpenCodeGo)
 }
 
-/// The taste a Capitão in `folder` follows: its project's, or every Capitão's when the folder has
-/// no origin to name the project by.
 /// The variable that turns Claude Code's own auto-memory off: its `MEMORY.md` index and the
 /// section of its system prompt that carries it. pinned never sets it to anything but 1.
 const AUTO_MEMORY_OFF: (&str, &str) = ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
 
 /// Whether a Claude Code session with `env` in `cwd` keeps Claude Code's auto-memory, by the
-/// switch of its role: the global Orchestrator's own scope, a Captain's project, or the project
-/// of a worker or reviewer. A session with no role keeps it.
+/// switch of its role: the base rule for the global Orchestrator, a Captain's project, or the
+/// project of a worker or reviewer. A session with no role keeps it.
 fn claude_memory_on(tastes: &Tastes, env: &[(String, String)], cwd: &Path) -> bool {
     if global::is_global(env) {
-        return tastes.orchestrator.claude_memory;
+        return tastes.resolve(&TasteScope::Orchestrator).claude_memory;
     }
     match role_of(env) {
         Some((Role::Orchestrator, _)) => tastes.resolve(&captain_scope(cwd)).claude_memory,
@@ -9362,6 +9471,35 @@ fn claude_memory_on(tastes: &Tastes, env: &[(String, String)], cwd: &Path) -> bo
     }
 }
 
+/// What a running Captain hears when its Manage only changes: its tools were fixed at its start.
+const MANAGE_ONLY_CHANGED: &str = "[pinned] Manage only changed; it applies the next time this Captain starts.";
+
+/// Ends the delegate pass's read of the tastes when dropped, by its hub's answer or a panic.
+struct Following(Arc<AtomicBool>);
+
+impl Drop for Following {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The way of working a Captain's or the global orchestrator's session gets in its launch prompt,
+/// from `env` and `cwd`. None for any other session.
+fn seat_taste(tastes: &Tastes, env: &[(String, String)], cwd: &Path) -> Option<String> {
+    let mut text = if global::is_global(env) {
+        vec![tastes.resolve(&TasteScope::Orchestrator).brief()]
+    } else if role_of(env).is_some_and(|(role, _)| role == Role::Orchestrator) {
+        let scoped = tastes.resolve(&captain_scope(cwd));
+        vec![scoped.brief(), scoped.limits().hint()]
+    } else {
+        return None;
+    };
+    text.extend(tastes.boxes_brief());
+    Some(text.join("\n\n"))
+}
+
+/// The taste a Capitão in `folder` follows: its project's, or the base rule when the folder has
+/// no origin to name the project by.
 fn captain_scope(folder: &Path) -> TasteScope {
     git_remote(folder).and_then(|remote| repo_key(&remote)).map_or(TasteScope::Captains, |repo| TasteScope::Project { repo })
 }
@@ -17500,17 +17638,19 @@ while True:
 
     #[test]
     #[cfg(unix)]
-    fn a_capitao_starts_with_its_projects_taste_and_the_global_orchestrator_with_its_own() {
+    fn a_capitao_starts_with_its_projects_taste_and_the_global_orchestrator_with_the_base_rule() {
         let dir = temp("taste-brief");
-        let (site, config) = (dir.join("site"), dir.join("config"));
-        std::fs::create_dir_all(&site).unwrap();
-        git(&site, &["init", "-q"]);
-        git(&site, &["remote", "add", "origin", "git@github.com:acme/site.git"]);
+        let (site, api, config) = (dir.join("site"), dir.join("api"), dir.join("config"));
+        for (repo, name) in [(&site, "site"), (&api, "api")] {
+            std::fs::create_dir_all(repo).unwrap();
+            git(repo, &["init", "-q"]);
+            git(repo, &["remote", "add", "origin", &format!("git@github.com:acme/{name}.git")]);
+        }
         let claude = recording_claude(&dir);
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(config.clone()), None, |_| {});
         let account = json!({
-            "orchestrator": { "strategy": "strongest_first", "ladder": [{ "model": "claude-opus-5-5" }], "parallel": 6, "autonomy": "report_at_end", "review_diffs": false, "second_opinion": true },
-            "captains": { "manage_only": false },
+            "orchestrator": { "strategy": "strongest_first", "ladder": [{ "model": "claude-opus-5-5" }], "parallel": 1, "autonomy": "report_at_end", "review_diffs": false, "second_opinion": true },
+            "captains": { "manage_only": false, "parallel": 4 },
             "projects": { "github.com/acme/site": { "parallel": 4, "autonomy": "report_at_end", "context": ["Deploys go through the VPS."], "tier": "mid", "budget_cents": 200 } },
         });
         let asked = Arc::new(AtomicU32::new(0));
@@ -17544,13 +17684,18 @@ Deploys go through the VPS.";
 
         let global_tab = m.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
         m.start_claude(&global_tab, 80, 24).unwrap();
-        let orchestrator_brief = "Run up to 8 workers at once.
-Start each worker on claude-opus-5-5 directly, without trying a cheaper model first.
+        let base_brief = "Run up to 4 workers at once.
+Start each worker on glm-5.3, and when it fails twice move it one rung up the ladder: claude-sonnet-5-5, then claude-opus-5-5.
 Send hard work, such as architecture calls or a bug whose cause is unknown, straight to claude-opus-5-5.
-Tell the user only at the end, with the result.
-Have another model review a risky change before it goes ahead.";
-        let global_prompt = format!("{}\n\n{orchestrator_brief}", global::prompt("Orchestrator", &crate::account::hostname(), 8));
-        assert_eq!(started(&claude, &global_tab).last(), Some(&global_prompt));
+Decide on your own and tell the user what you decided.
+Review each worker's diff before you accept its work.";
+        let global_prompt = format!("{}\n\n{base_brief}", global::prompt("Orchestrator", &crate::account::hostname(), 8));
+        assert_eq!(started(&claude, &global_tab).last(), Some(&global_prompt), "the global orchestrator starts with the base rule, and the old orchestrator entry is discarded");
+
+        let api_tab = m.call(Call::OpenOrchestrator { path: api.display().to_string() }).unwrap().as_str().unwrap().to_owned();
+        m.start_claude(&api_tab, 80, 24).unwrap();
+        let api_prompt = started(&claude, &api_tab).last().unwrap().clone();
+        assert!(api_prompt.starts_with(&format!("{}\n\n{base_brief}\n\n", Role::Orchestrator.prompt())), "a project with no patch starts with the base rule: {api_prompt}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -17592,9 +17737,9 @@ Have another model review a risky change before it goes ahead.";
         assert!(!args.iter().any(|a| a == "--disallowedTools"), "{args:?}");
         assert!(args.last().unwrap().contains(step_in) && !args.last().unwrap().contains(line), "{args:?}");
 
-        // Captains (all) on reaches a project that sets nothing, and never the global orchestrator.
+        // The base rule's Manage only reaches a project that sets nothing, and never the global orchestrator.
         let on = serde_json::to_value(taste::Taste { manage_only: true, ..taste::Taste::default() }).unwrap();
-        *answer.lock().unwrap() = json!({ "orchestrator": on, "captains": on });
+        *answer.lock().unwrap() = json!({ "captains": on });
         m.relaunch(&api_tab, 80, 24).unwrap();
         let args = started(&claude, &api_tab);
         assert!(refuses(&args) && args.last().unwrap().contains(line), "{args:?}");
@@ -17603,6 +17748,336 @@ Have another model review a risky change before it goes ahead.";
         let args = started(&claude, &global_tab);
         assert!(!args.iter().any(|a| a == "--disallowedTools" || a.contains(line)), "{args:?}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    fn follow_tastes_again(m: &Machine, reads: &std::sync::atomic::AtomicUsize, passes: usize) {
+        for _ in 0..passes {
+            wait_for("previous taste read to finish", || !m.tastes_following.load(Ordering::SeqCst));
+            let before = reads.load(Ordering::SeqCst);
+            std::thread::sleep(TASTE_FOLLOW);
+            wait_for("hub taste read", || {
+                m.follow_tastes(Instant::now());
+                reads.load(Ordering::SeqCst) > before && !m.tastes_following.load(Ordering::SeqCst)
+            });
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_base_rule_change_on_the_hub_reaches_the_running_captains_it_applies_to_and_the_global_orchestrator() {
+        let dir = temp("taste-told");
+        let (site, api) = (dir.join("site"), dir.join("api"));
+        for (repo, name) in [(&site, "site"), (&api, "api")] {
+            std::fs::create_dir_all(repo).unwrap();
+            git(repo, &["init", "-q"]);
+            git(repo, &["remote", "add", "origin", &format!("git@github.com:acme/{name}.git")]);
+        }
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let answer = Arc::new(Mutex::new(json!({ "captains": { "parallel": 3 }, "projects": { "github.com/acme/site": { "parallel": 6 } } })));
+        let (counted, current) = (reads.clone(), answer.clone());
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::GetTastes => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(current.lock().unwrap().clone())
+            }
+            _ => Err("not this test's".into()),
+        }));
+        let open = |repo: &Path| m.call(Call::OpenOrchestrator { path: repo.display().to_string() }).unwrap().as_str().unwrap().to_owned();
+        let (site_captain, api_captain) = (open(&site), open(&api));
+        let global_tab = m.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
+        let worker = m.add_tab(api.clone(), Account::builtin(Provider::Claude), vec![], role_env(Role::Worker, &api), false, None);
+        let prompts: Vec<String> = [&site_captain, &api_captain, &global_tab, &worker]
+            .map(|tab| {
+                m.start_claude(tab, 80, 24).unwrap();
+                started(&claude, tab).last().unwrap().clone()
+            })
+            .into();
+        assert_eq!(prompts.iter().map(|prompt| prompt.contains("Run up to 3 workers at once.")).collect::<Vec<_>>(), [false, true, true, false]);
+        let heard = |tab: &str| {
+            m.delegates.claim_news(tab).map(|(text, _, claim)| {
+                m.delegates.confirm_claim(claim);
+                text
+            })
+        };
+
+        *answer.lock().unwrap() = json!({ "captains": { "parallel": 10 }, "projects": { "github.com/acme/site": { "parallel": 6 } } });
+        wait_for("the Captain and the global orchestrator to hear it", || m.delegates.has_news(&api_captain) && m.delegates.has_news(&global_tab));
+        let told = heard(&api_captain).unwrap();
+        assert!(told.starts_with("[pinned] The way of working changed. This replaces the one in your system prompt:\n\nRun up to 10 workers at once.\n"), "{told}");
+        assert!(told.contains("pinned enforces these delegation limits on delegate_task: at most 10 workers at once,"), "{told}");
+        let told = heard(&global_tab).unwrap();
+        assert!(told.starts_with("[pinned] The way of working changed. This replaces the one in your system prompt:\n\nRun up to 10 workers at once.\n"), "{told}");
+        assert!(!told.contains("pinned enforces"), "the global orchestrator starts with no delegation limits: {told}");
+        follow_tastes_again(&m, &reads, 3);
+        assert_eq!([&site_captain, &worker].map(|tab| heard(tab)), [None, None], "a project that sets its own and a worker hear nothing");
+        assert_eq!([&api_captain, &global_tab].map(|tab| heard(tab)), [None, None], "a change is told once");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_running_captain_starts_a_fourth_worker_once_the_base_rule_allows_ten() {
+        // Asking first keeps the base off the Balanced preset, which an older store's 3 reads as.
+        let (m, dir, captain) = limited_captain("limits-raised", TastePatch { parallel: Some(3), autonomy: Some(taste::Autonomy::AskFirst), ..TastePatch::default() });
+        for _ in 0..3 {
+            assert_eq!(delegate_task(&m, &captain, work(Some("claude-sonnet-5-5"), None))["workState"], "working");
+        }
+        assert_eq!(
+            refused(&m, &captain, work(Some("claude-sonnet-5-5"), None)),
+            "3 workers already run in this project, the most it allows at once. Wait for one to finish, or raise Workers at once in Settings › Way of working."
+        );
+        m.set_local_taste(&TasteScope::Captains, TastePatch { parallel: Some(10), ..TastePatch::default() }).unwrap();
+        assert_eq!(delegate_task(&m, &captain, work(Some("claude-sonnet-5-5"), None))["workState"], "working");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_running_captain_hears_that_a_manage_only_change_waits_for_its_next_start() {
+        let dir = temp("manage-only-told");
+        let site = dir.join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        git(&site, &["init", "-q"]);
+        git(&site, &["remote", "add", "origin", "git@github.com:acme/site.git"]);
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let answer = Arc::new(Mutex::new(json!({ "captains": { "manage_only": true } })));
+        let (counted, current) = (reads.clone(), answer.clone());
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::GetTastes => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(current.lock().unwrap().clone())
+            }
+            _ => Err("not this test's".into()),
+        }));
+        let captain = m.call(Call::OpenOrchestrator { path: site.display().to_string() }).unwrap().as_str().unwrap().to_owned();
+        let global_tab = m.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
+        for tab in [&captain, &global_tab] {
+            m.start_claude(tab, 80, 24).unwrap();
+            started(&claude, tab);
+        }
+        let heard = |tab: &str| {
+            m.delegates.claim_news(tab).map(|(text, _, claim)| {
+                m.delegates.confirm_claim(claim);
+                text
+            })
+        };
+
+        *answer.lock().unwrap() = json!({ "captains": { "manage_only": false } });
+        wait_for("the Captain to hear it", || m.delegates.has_news(&captain));
+        assert_eq!(heard(&captain).as_deref(), Some("[pinned] Manage only changed; it applies the next time this Captain starts."));
+        follow_tastes_again(&m, &reads, 3);
+        assert_eq!([&captain, &global_tab].map(|tab| heard(tab)), [None, None], "told once, and the global orchestrator has no Manage only");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_taste_read_the_hub_answers_with_the_rule_from_before_a_change_is_neither_told_nor_kept() {
+        let dir = temp("taste-read-raced");
+        let api = dir.join("api");
+        std::fs::create_dir_all(&api).unwrap();
+        git(&api, &["init", "-q"]);
+        git(&api, &["remote", "add", "origin", "git@github.com:acme/api.git"]);
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let answer = Arc::new(Mutex::new(json!({ "captains": { "parallel": 3 } })));
+        // The next read takes the hub's answer when it is asked, and returns it once the test lets go.
+        let held = Arc::new(Mutex::new(None::<std::sync::mpsc::Receiver<()>>));
+        let (counted, current, holding) = (reads.clone(), answer.clone(), held.clone());
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::GetTastes => {
+                let read = current.lock().unwrap().clone();
+                counted.fetch_add(1, Ordering::SeqCst);
+                let release = holding.lock().unwrap().take();
+                if let Some(release) = release {
+                    let _ = release.recv_timeout(Duration::from_secs(20));
+                }
+                Ok(read)
+            }
+            HubCall::SetTaste { .. } => {
+                *current.lock().unwrap() = json!({ "captains": { "parallel": 10 } });
+                Ok(current.lock().unwrap().clone())
+            }
+            _ => Err("not this test's".into()),
+        }));
+        let captain = m.call(Call::OpenOrchestrator { path: api.display().to_string() }).unwrap().as_str().unwrap().to_owned();
+        m.start_claude(&captain, 80, 24).unwrap();
+        assert!(started(&claude, &captain).last().unwrap().contains("Run up to 3 workers at once."));
+        wait_for("the start read to settle", || !m.tastes_following.load(Ordering::SeqCst));
+
+        let (release, released) = std::sync::mpsc::channel();
+        *held.lock().unwrap() = Some(released);
+        let before = reads.load(Ordering::SeqCst);
+        std::thread::sleep(TASTE_FOLLOW);
+        wait_for("a follow read to wait on the hub", || {
+            m.follow_tastes(Instant::now());
+            reads.load(Ordering::SeqCst) > before
+        });
+        let patch = TastePatch { parallel: Some(10), ..TastePatch::default() };
+        m.change_tastes(HubCall::SetTaste { scope: TasteScope::Captains, patch: patch.clone() }, |tastes| tastes.set(&TasteScope::Captains, patch)).unwrap();
+        release.send(()).unwrap();
+        wait_for("the held read to return", || !m.tastes_following.load(Ordering::SeqCst));
+        assert_eq!(taste::load(Some(&dir.join("config"))).unwrap().resolve(&TasteScope::Captains).parallel, 10, "taste.json keeps the change");
+
+        follow_tastes_again(&m, &reads, 1);
+        let told = m.delegates.claim_news(&captain).map(|(text, _, _)| text).unwrap_or_default();
+        let rules: Vec<&str> = told.split("This replaces the one in your system prompt:\n\n").skip(1).filter_map(|rest| rest.lines().next()).collect();
+        assert_eq!(rules, ["Run up to 10 workers at once."], "{told}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_hub_slower_than_the_taste_wait_gets_no_second_read_until_the_first_returns() {
+        let dir = temp("taste-follow-slow");
+        let site = dir.join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let (reads, slow) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let (counted, slowed) = (reads.clone(), slow.clone());
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::GetTastes => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                if slowed.load(Ordering::SeqCst) {
+                    let _ = released.lock().unwrap().recv_timeout(Duration::from_secs(20));
+                }
+                Ok(json!({}))
+            }
+            _ => Err("not this test's".into()),
+        }));
+        let captain = m.call(Call::OpenOrchestrator { path: site.display().to_string() }).unwrap().as_str().unwrap().to_owned();
+        m.start_claude(&captain, 80, 24).unwrap();
+        started(&claude, &captain);
+
+        slow.store(true, Ordering::SeqCst);
+        let before = reads.load(Ordering::SeqCst);
+        let until = Instant::now() + TASTE_WAIT * 3;
+        while Instant::now() < until {
+            m.follow_tastes(Instant::now());
+            std::thread::sleep(TASTE_FOLLOW / 2);
+        }
+        assert_eq!(reads.load(Ordering::SeqCst) - before, 1, "one read waits on the hub, long past TASTE_WAIT");
+
+        slow.store(false, Ordering::SeqCst);
+        release.send(()).unwrap();
+        wait_for("the next read once the first returned", || {
+            m.follow_tastes(Instant::now());
+            reads.load(Ordering::SeqCst) - before == 2
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn follow_tastes_reads_the_hub_once_within_its_interval_and_again_once_it_passes() {
+        let dir = temp("taste-follow-throttle");
+        let site = dir.join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = reads.clone();
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::GetTastes => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({}))
+            }
+            _ => Err("not this test's".into()),
+        }));
+        let captain = m.call(Call::OpenOrchestrator { path: site.display().to_string() }).unwrap().as_str().unwrap().to_owned();
+        m.start_claude(&captain, 80, 24).unwrap();
+        started(&claude, &captain);
+        wait_for("start read to settle", || !m.tastes_following.load(Ordering::SeqCst));
+
+        let before = reads.load(Ordering::SeqCst);
+        let t0 = Instant::now() + Duration::from_secs(60);
+        m.follow_tastes(t0);
+        wait_for("the first follow read", || reads.load(Ordering::SeqCst) == before + 1 && !m.tastes_following.load(Ordering::SeqCst));
+
+        for step in [Duration::ZERO, TASTE_FOLLOW / 4, TASTE_FOLLOW / 2, TASTE_FOLLOW - Duration::from_millis(1)] {
+            m.follow_tastes(t0 + step);
+            std::thread::sleep(Duration::from_millis(20));
+            wait_for("follow tick to settle", || !m.tastes_following.load(Ordering::SeqCst));
+        }
+        assert_eq!(reads.load(Ordering::SeqCst) - before, 1, "ticks within TASTE_FOLLOW do not read the hub again");
+
+        m.follow_tastes(t0 + TASTE_FOLLOW);
+        wait_for("the read once TASTE_FOLLOW passed", || reads.load(Ordering::SeqCst) - before == 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_stopped_captain_tab_triggers_no_taste_follow_and_gets_no_queued_notice() {
+        let dir = temp("taste-stopped-captain");
+        let site = dir.join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        git(&site, &["init", "-q"]);
+        git(&site, &["remote", "add", "origin", "git@github.com:acme/site.git"]);
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let answer = Arc::new(Mutex::new(json!({ "captains": { "parallel": 3, "manage_only": true } })));
+        let (counted, current) = (reads.clone(), answer.clone());
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::GetTastes => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(current.lock().unwrap().clone())
+            }
+            _ => Err("not this test's".into()),
+        }));
+        let captain = m.call(Call::OpenOrchestrator { path: site.display().to_string() }).unwrap().as_str().unwrap().to_owned();
+        m.start_claude(&captain, 80, 24).unwrap();
+        started(&claude, &captain);
+        kill_session(&m, &captain);
+        assert!(m.tab(&captain, |t| t.session.is_none() && t.taste_said.is_some() && t.manage_only_said.is_some()).unwrap());
+
+        *answer.lock().unwrap() = json!({ "captains": { "parallel": 10, "manage_only": false } });
+        wait_for("in-flight taste read to settle", || !m.tastes_following.load(Ordering::SeqCst));
+        let before = reads.load(Ordering::SeqCst);
+        m.follow_tastes(Instant::now() + Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(50));
+        wait_for("follow tick to settle", || !m.tastes_following.load(Ordering::SeqCst));
+        assert_eq!(reads.load(Ordering::SeqCst), before, "a stopped Captain does not trigger hub taste reads");
+        assert!(!m.delegates.has_news(&captain), "no notice queued from follow_tastes");
+
+        let changed: Tastes = serde_json::from_value(answer.lock().unwrap().clone()).unwrap();
+        m.tell_taste_change(&changed);
+        assert!(!m.delegates.has_news(&captain), "tell_taste_change queues no notice on a stopped Captain");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Takes `key` out of this process's environment, which every session inherits, and puts it
+    /// back when dropped.
+    struct Unset {
+        key: &'static str,
+        was: Option<std::ffi::OsString>,
+    }
+
+    impl Unset {
+        fn new(key: &'static str) -> Unset {
+            let was = std::env::var_os(key);
+            std::env::remove_var(key);
+            Unset { key, was }
+        }
+    }
+
+    impl Drop for Unset {
+        fn drop(&mut self) {
+            if let Some(was) = &self.was {
+                std::env::set_var(self.key, was);
+            }
+        }
     }
 
     /// A `claude` that writes whether `CLAUDE_CODE_DISABLE_AUTO_MEMORY` reached it, to a file named for its tab.
@@ -17628,6 +18103,8 @@ Have another model review a risky change before it goes ahead.";
     #[test]
     #[cfg(unix)]
     fn a_session_starts_without_claude_codes_memory_when_its_roles_switch_is_off() {
+        // A user who turned Claude Code's memory off for themselves would hand it to every session.
+        let _unset = Unset::new("CLAUDE_CODE_DISABLE_AUTO_MEMORY");
         let dir = temp("claude-memory");
         let (site, api) = (dir.join("site"), dir.join("api"));
         for (repo, name) in [(&site, "site"), (&api, "api")] {
@@ -17667,14 +18144,14 @@ Have another model review a risky change before it goes ahead.";
         *answer.lock().unwrap() = json!({ "projects": { "github.com/acme/site": { "worker_claude_memory": false } } });
         assert_eq!([var(&worker(&site)), var(&worker(&api)), var(&site_captain)], ["1", "unset", "unset"]);
 
-        // Captains (all) reaches a project that sets nothing, a project's own value beats it, and
-        // neither is the global Orchestrator's.
+        // The base rule reaches the global Orchestrator and a project that sets nothing, and a
+        // project's own value beats it.
         *answer.lock().unwrap() = json!({ "captains": { "claude_memory": false, "worker_claude_memory": false }, "projects": { "github.com/acme/site": { "claude_memory": true, "worker_claude_memory": true } } });
-        assert_eq!([var(&api_captain), var(&worker(&api)), var(&site_captain), var(&worker(&site)), var(&global)], ["1", "1", "unset", "unset", "unset"]);
+        assert_eq!([var(&api_captain), var(&worker(&api)), var(&site_captain), var(&worker(&site)), var(&global)], ["1", "1", "unset", "unset", "1"]);
 
-        // The orchestrator's scope is the global Orchestrator's own.
+        // An orchestrator entry of its own, from before the one base rule, is discarded.
         *answer.lock().unwrap() = json!({ "orchestrator": { "claude_memory": false } });
-        assert_eq!([var(&global), var(&api_captain), var(&worker(&api))], ["1", "unset", "unset"]);
+        assert_eq!([var(&global), var(&api_captain), var(&worker(&api))], ["unset", "unset", "unset"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -17727,9 +18204,9 @@ Have another model review a risky change before it goes ahead.";
         let config = dir.join("config");
         std::fs::create_dir_all(&config).unwrap();
         let m = Machine::new(launch(), Some(config.clone()), None, |_| {});
-        let kept = Tastes { orchestrator: taste::Profile::Economical.preset().unwrap(), ..Tastes::default() };
+        let kept = Tastes { captains: taste::Profile::Economical.preset().unwrap(), ..Tastes::default() };
         taste::save(&kept, Some(&config)).unwrap();
-        let late = Tastes { orchestrator: taste::Profile::Aggressive.preset().unwrap(), ..Tastes::default() };
+        let late = Tastes { captains: taste::Profile::Aggressive.preset().unwrap(), ..Tastes::default() };
         let answer = serde_json::to_value(&late).unwrap();
         m.set_hub(Arc::new(move |call| match call {
             HubCall::GetTastes => {
@@ -17752,7 +18229,7 @@ Have another model review a risky change before it goes ahead.";
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(config.join("orchestration.json"), r#"{"style":"economical","max_workers":4}"#).unwrap();
         let m = Machine::new(launch(), Some(config.clone()), None, |_| {});
-        assert_eq!(m.local_tastes().captains.profile(), taste::Profile::Economical, "the old cost style seeded the Capitães");
+        assert_eq!(m.local_tastes().captains.profile(), taste::Profile::Economical, "the old cost style seeded the base rule");
         let site = TasteScope::Project { repo: "github.com/acme/site".into() };
         let set = m.set_local_taste(&site, TastePatch { parallel: Some(5), review_diffs: Some(false), ..TastePatch::default() }).unwrap();
         assert_eq!(serde_json::to_value(&set.projects).unwrap(), json!({ "github.com/acme/site": { "parallel": 5, "review_diffs": false } }));
@@ -17801,7 +18278,7 @@ Have another model review a risky change before it goes ahead.";
         let reset: Value = serde_json::from_str(&tool(&chat, r#""name":"taste_reset","scope":"project:github.com/acme/site","field":"parallel""#).unwrap()).unwrap();
         assert_eq!((&reset["own"], &reset["effective"]["parallel"]), (&json!({}), &json!(5)));
         assert_eq!(tool(&chat, r#""name":"taste_set","scope":"captains","patch":{"parallel":101}"#), Err("parallel workers go from 1 to 100".into()));
-        assert_eq!(tool(&chat, r#""name":"taste_get","scope":"site""#), Err("unknown scope \"site\": use orchestrator, captains or project:<repo>, as in project:github.com/acme/site".into()));
+        assert_eq!(tool(&chat, r#""name":"taste_get","scope":"site""#), Err("unknown scope \"site\": use captains, the base rule, or project:<repo>, as in project:github.com/acme/site".into()));
 
         let plain = m.open_tab(Some(path.clone()), false).unwrap();
         assert_eq!(tool(&plain, r#""name":"taste_set","scope":"captains","patch":{"parallel":1}"#), Err("only a thread opened with Chat to adjust on the Way of working page has this tool".into()));
