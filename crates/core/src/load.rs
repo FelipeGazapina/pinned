@@ -173,8 +173,8 @@ pub fn sample(disk: &std::path::Path, memory: Memory) -> Load {
     Load { cpus, cpu_percent: cpus.and_then(|cpus| load_average().map(|load| percent_of(load, cpus))), mem_total_mb, mem_available_mb, disk_total_mb, disk_free_mb }
 }
 
-/// How the OS rates memory pressure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How the OS rates memory pressure, from least to worst.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Pressure {
     Normal,
     Warn,
@@ -423,8 +423,9 @@ pub fn memory() -> Memory {
     memory_under("/".as_ref())
 }
 
-/// The memory of the Linux whose `/proc` and `/sys` are under `root`. Its pressure is the cgroup's
-/// own, as a box's container stalls on its cap, else the whole machine's.
+/// The memory of the Linux whose `/proc` and `/sys` are under `root`. Its pressure is the worse of
+/// the cgroup's own and the whole machine's: a box's container stalls on its cap while the host is
+/// calm, and a cgroup with no cap, as a systemd slice, stalls whenever the host does.
 #[cfg(any(target_os = "linux", test))]
 fn memory_under(root: &std::path::Path) -> Memory {
     let read = |path: &str| std::fs::read_to_string(root.join(path)).ok();
@@ -432,8 +433,8 @@ fn memory_under(root: &std::path::Path) -> Memory {
     let group = read("proc/self/cgroup").and_then(|text| text.lines().find_map(|line| line.strip_prefix("0::").map(|dir| format!("sys/fs/cgroup/{}", dir.trim_start_matches('/')))));
     let in_group = |file: &str| group.as_ref().and_then(|dir| read(&format!("{}/{file}", dir.trim_end_matches('/'))));
     let cgroup = Cgroup { max: in_group("memory.max"), current: in_group("memory.current"), stat: in_group("memory.stat") };
-    let psi = in_group("memory.pressure").or_else(|| read("proc/pressure/memory"));
-    linux_memory(&read("proc/meminfo").unwrap_or_default(), &cgroup, psi.as_deref())
+    let psis: Vec<String> = [in_group("memory.pressure"), read("proc/pressure/memory")].into_iter().flatten().collect();
+    linux_memory(&read("proc/meminfo").unwrap_or_default(), &cgroup, &psis)
 }
 
 /// What a cgroup v2 says of its memory: `memory.max`, `memory.current` and `memory.stat`.
@@ -446,9 +447,9 @@ struct Cgroup {
 }
 
 /// `/proc/meminfo`'s total and MemAvailable, each lowered to what the cgroup leaves, with the
-/// pressure `psi` rates.
+/// worst pressure the PSI files `psis` rate.
 #[cfg(any(target_os = "linux", test))]
-fn linux_memory(meminfo: &str, cgroup: &Cgroup, psi: Option<&str>) -> Memory {
+fn linux_memory(meminfo: &str, cgroup: &Cgroup, psis: &[impl AsRef<str>]) -> Memory {
     const MB: u64 = 1024 * 1024;
     let kb = |key: &str| meminfo.lines().find_map(|line| line.strip_prefix(key)?.trim().trim_end_matches("kB").trim().parse::<u64>().ok());
     let bytes = |text: &Option<String>| text.as_deref()?.trim().parse::<u64>().ok();
@@ -460,7 +461,7 @@ fn linux_memory(meminfo: &str, cgroup: &Cgroup, psi: Option<&str>) -> Memory {
     Memory {
         total_mb: lowest(kb("MemTotal:").map(|kb| kb / 1024), cap.map(|cap| cap / MB)),
         available_mb: lowest(kb("MemAvailable:").map(|kb| kb / 1024), left),
-        pressure: psi.and_then(pressure_of_psi),
+        pressure: psis.iter().filter_map(|psi| pressure_of_psi(psi.as_ref())).max(),
         os: "Linux",
     }
 }
@@ -698,14 +699,33 @@ mod tests {
     fn a_box_cgroup_caps_what_linux_says_is_free() {
         let meminfo = "MemTotal:       259072000 kB\nMemFree:        60000000 kB\nMemAvailable:   183500000 kB\n";
         let boxed = Cgroup { max: Some("8589934592\n".into()), current: Some("2883264512\n".into()), stat: Some("anon 400000000\ninactive_file 2379882496\nactive_file 1000\n".into()) };
-        assert_eq!(linux_memory(meminfo, &boxed, Some("some avg10=0.01 avg60=0.04 avg300=0.01 total=2")), Memory { total_mb: Some(8_192), available_mb: Some(7_711), pressure: Some(Pressure::Normal), os: "Linux" });
+        assert_eq!(linux_memory(meminfo, &boxed, &["some avg10=0.01 avg60=0.04 avg300=0.01 total=2"]), Memory { total_mb: Some(8_192), available_mb: Some(7_711), pressure: Some(Pressure::Normal), os: "Linux" });
         let uncapped = Cgroup { max: Some("max\n".into()), ..boxed };
-        assert_eq!(linux_memory(meminfo, &uncapped, None), Memory { total_mb: Some(253_000), available_mb: Some(179_199), pressure: None, os: "Linux" });
-        assert_eq!(linux_memory(meminfo, &Cgroup::default(), None).available_mb, Some(179_199), "no cgroup files");
+        assert_eq!(linux_memory(meminfo, &uncapped, &[] as &[&str]), Memory { total_mb: Some(253_000), available_mb: Some(179_199), pressure: None, os: "Linux" });
+        assert_eq!(linux_memory(meminfo, &Cgroup::default(), &[] as &[&str]).available_mb, Some(179_199), "no cgroup files");
     }
 
     #[test]
-    fn a_box_reads_its_own_cgroups_memory_pressure_before_the_hosts() {
+    fn a_cgroup_with_no_cap_reads_the_hosts_critical_pressure_over_its_own_calm_one() {
+        let root = std::env::temp_dir().join(format!("pinned-load-uncapped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("proc/meminfo", "MemTotal:       259072000 kB\nMemAvailable:   183500000 kB\n");
+        write("proc/self/cgroup", "0::/system.slice/pinned.service\n");
+        write("proc/pressure/memory", "some avg10=80.00 avg60=40.00 avg300=9.00 total=99\nfull avg10=55.00 avg60=20.00 avg300=4.00 total=77\n");
+        write("sys/fs/cgroup/system.slice/pinned.service/memory.max", "max\n");
+        write("sys/fs/cgroup/system.slice/pinned.service/memory.current", "2883264512\n");
+        write("sys/fs/cgroup/system.slice/pinned.service/memory.pressure", "some avg10=0.01 avg60=0.04 avg300=0.01 total=2\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n");
+        assert_eq!(memory_under(&root).pressure, Some(Pressure::Critical), "the host stalls, so the slice's sessions stall with it");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_box_reads_the_worse_of_its_own_cgroups_memory_pressure_and_the_hosts() {
         let root = std::env::temp_dir().join(format!("pinned-load-psi-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let write = |path: &str, text: &str| {
@@ -721,7 +741,7 @@ mod tests {
         write("sys/fs/cgroup/box/agent/memory.pressure", "some avg10=35.00 avg60=9.00 avg300=2.00 total=9\nfull avg10=4.00 avg60=1.00 avg300=0.10 total=3\n");
         assert_eq!(memory_under(&root), Memory { total_mb: Some(8_192), available_mb: Some(5_442), pressure: Some(Pressure::Warn), os: "Linux" }, "the box stalls on its cap while the host is calm");
         std::fs::remove_file(root.join("sys/fs/cgroup/box/agent/memory.pressure")).unwrap();
-        assert_eq!(memory_under(&root).pressure, Some(Pressure::Normal), "a cgroup with no memory.pressure falls back to the host's");
+        assert_eq!(memory_under(&root).pressure, Some(Pressure::Normal), "a cgroup with no memory.pressure reads the host's");
         let _ = std::fs::remove_dir_all(&root);
     }
 
