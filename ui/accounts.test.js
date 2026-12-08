@@ -28,8 +28,13 @@ function page(answer = () => null, { signedIn = false, tokens = {} } = {}) {
     account: signedIn ? { machine_id: "this-mac" } : null,
     hubUp: () => signedIn,
     hub: { transport: (machine) => ({ call: async (call) => (hubCalls.push([machine, call]), answer(call)) }) },
-    setAccounts: (machine, list) => (local.accounts = list),
-    accountsOf: async (machine) => (local.accounts = await context.callOn(machine, { cmd: "list_accounts" })),
+    setAccounts: (machine, list) => (context.machines.get(machine).accounts = list),
+    accountsOf: async (machine) => (context.machines.get(machine).accounts = await context.callOn(machine, { cmd: "list_accounts" })),
+    onlineMachines: () => [...context.machines].filter(([, m]) => m.view.online).map(([id]) => id),
+    machineChipsHtml: () => "",
+    options: () => "",
+    page: "accounts",
+    settingsPage: { innerHTML: "", querySelector: () => ({ provider: {}, key: {} }) },
     esc: (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;"),
     document: { getElementById: (id) => (id === "account-list" ? list : null) },
   };
@@ -249,6 +254,38 @@ test("a refused token deletion whose account is back drops the token's notice, s
   await offline.context.actions["retry-remove-account-token"]();
   await offline.context.actions["confirm-remove-account-token"]();
   assert.equal(offline.context.ui({}).tokenKept.id, "cursor", "a refusal for another reason keeps the notice to try again");
+});
+
+test("removing an account on another machine takes it off that machine's list only", async () => {
+  const { context, calls, local } = page();
+  local.accounts = [claude, cursor];
+  context.machines.get("mini").accounts = [claude, cursor];
+  context.ui({ machine: "mini" });
+  context.removing("cursor");
+  await context.actions["confirm-remove-account"]();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [["mini", { cmd: "remove_account", account: "cursor" }]]);
+  assert.deepEqual([context.machines.get("mini").accounts.map((a) => a.id), local.accounts.map((a) => a.id)], [["claude"], ["claude", "cursor"]]);
+});
+
+test("a token notice whose account a reload lists again is dropped, so the account removed again by other means brings back no old notice", async () => {
+  const { context, local, list } = await tokenKeptPage({ box_claude_token_kept: "the store is unreadable" }, (call) => (call.cmd === "list_accounts" ? [claude, cursor] : null));
+  await context.loadAccountList();
+  assert.deepEqual(local.accounts.map((a) => a.id), ["claude", "cursor"]);
+  assert.equal(context.ui({}).tokenKept, null);
+  local.accounts = [claude];
+  context.actions["cancel-remove-account"]();
+  assert.doesNotMatch(list.innerHTML, /token-kept|retry-remove-account-token/);
+});
+
+test("the page leaving a machine that went offline starts afresh on the one it shows, so nothing of the other machine's is sent there", async () => {
+  const { context, calls, hubCalls } = page((call) => (call.cmd === "list_accounts" ? [claude] : null), { signedIn: true });
+  const work = { id: "work", name: "Work", why: "the store is unreadable", have: [], unanswered: [] };
+  context.ui({ machine: "mini", removing: "cursor", error: "cursor is used by: project app.", tokenKept: work, retryingToken: true });
+  context.machines.get("mini").view.online = false;
+  context.showAccountsPage();
+  assert.deepEqual({ ...context.ui({}) }, { machine: "local", removing: null, sending: false, replacing: null, error: "", tokenKept: null, retryingToken: false });
+  await context.actions["confirm-remove-account-token"]();
+  assert.equal(removals(hubCalls, calls), 0, "Mac mini's token is never deleted from this computer");
 });
 
 test("a token another machine still needs is kept with no way to delete it from here", async () => {

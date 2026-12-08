@@ -25,7 +25,7 @@ function withAccount(list, added) {
 }
 
 function showAccountsPage() {
-  if (!machines.get(accountsUi.machine)?.view.online) accountsUi.machine = onlineMachines()[0];
+  if (!machines.get(accountsUi.machine)?.view.online) accountsUi = accountsUiOn(onlineMachines()[0]);
   const asked = agentAsking("add_account")?.args;
   const choice = !asked ? "claude" : asked.auth === "opencode-go" ? "opencode-go" : asked.provider;
   settingsPage.innerHTML = `<h2>Accounts</h2>
@@ -67,7 +67,10 @@ async function loadAccountList() {
   } catch (e) {
     accountsUi.error = String(e);
   }
-  if (page === "accounts" && accountsUi.machine === machine) drawAccountList();
+  if (accountsUi.machine !== machine) return;
+  const kept = accountsUi.tokenKept;
+  if (kept && (machines.get(machine).accounts ?? []).some((a) => a.id === kept.id)) accountsUi = { ...accountsUi, tokenKept: null, retryingToken: false };
+  if (page === "accounts") drawAccountList();
 }
 
 function drawAccountList() {
