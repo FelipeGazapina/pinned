@@ -184,14 +184,7 @@ pub enum Handoff {
     /// Waits in the tab's queue and is typed once the session is idle. It survives a restart.
     /// `position` counts this message among those waiting for the tab.
     #[serde(rename = "na_fila")]
-    Queued {
-        tab: TabId,
-        position: usize,
-        /// Why the stopped Capitão has not started on it: memory holds its start on that machine.
-        /// It starts on its queue once memory lets it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        waiting_for_memory: Option<String>,
-    },
+    Queued { tab: TabId, position: usize },
     /// The session was not running, or had no conversation yet: it started with the message as its
     /// first prompt.
     #[serde(rename = "iniciado")]
@@ -240,6 +233,22 @@ pub struct Sent {
     pub progress: Progress,
     /// Unix seconds.
     pub at: u64,
+    /// Why the stopped Capitão has not started on this queued message: memory holds its start
+    /// here. It starts on its queue once memory lets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for_memory: Option<String>,
+}
+
+impl Sent {
+    /// What a hand-off of this message answers: its `Handoff`, and while it still waits for
+    /// memory, `waiting_for_memory` beside it.
+    pub fn answer(&self) -> serde_json::Value {
+        let mut answer = serde_json::to_value(&self.handoff).unwrap_or_default();
+        if let (Progress::Queued, Some(why)) = (self.progress, &self.waiting_for_memory) {
+            answer["waiting_for_memory"] = serde_json::Value::String(why.clone());
+        }
+        answer
+    }
 }
 
 /// The projects whose Capitão runs a turn that a message from the orchestrator started.
@@ -296,7 +305,7 @@ impl Ledger {
 
     /// The projects whose stopped Capitão a queued message waits on for memory.
     pub fn held_for_memory(&self) -> BTreeSet<PathBuf> {
-        self.sent.iter().filter(|s| s.progress == Progress::Queued && matches!(&s.handoff, Handoff::Queued { waiting_for_memory: Some(_), .. })).map(|s| s.project.clone()).collect()
+        self.sent.iter().filter(|s| s.progress == Progress::Queued && s.waiting_for_memory.is_some()).map(|s| s.project.clone()).collect()
     }
 
     /// The queued messages with these request ids started `tab` as its first prompt: the turn
@@ -304,7 +313,7 @@ impl Ledger {
     pub fn started_on(&mut self, request_ids: &[String], tab: &str) {
         let mut changed = false;
         for sent in self.sent.iter_mut().filter(|s| s.progress == Progress::Queued && request_ids.contains(&s.request_id)) {
-            (sent.progress, sent.handoff) = (Progress::InFlight, Handoff::Started { tab: tab.to_owned() });
+            (sent.progress, sent.handoff, sent.waiting_for_memory) = (Progress::InFlight, Handoff::Started { tab: tab.to_owned() }, None);
             changed = true;
         }
         if changed {
@@ -1289,7 +1298,7 @@ mod tests {
 
     #[test]
     fn a_handoff_reads_as_its_portuguese_outcome() {
-        let queued = Handoff::Queued { tab: "tab-1a-3".into(), position: 2, waiting_for_memory: None };
+        let queued = Handoff::Queued { tab: "tab-1a-3".into(), position: 2 };
         assert_eq!(serde_json::to_string(&queued).unwrap(), r#"{"outcome":"na_fila","tab":"tab-1a-3","position":2}"#);
         for (handoff, outcome) in [(Handoff::Delivered { tab: "t".into() }, "entregue"), (Handoff::Started { tab: "t".into() }, "iniciado"), (Handoff::Busy { tab: "t".into() }, "ocupado")] {
             assert_eq!(serde_json::to_value(&handoff).unwrap(), serde_json::json!({ "outcome": outcome, "tab": "t" }));
@@ -1763,9 +1772,9 @@ mod tests {
         let mut ledger = Ledger::load(Some(dir.path()));
         let turns = ledger.turns();
         let in_turn = || turns.lock().unwrap().iter().cloned().collect::<Vec<PathBuf>>();
-        let sent = |id: &str, project: &str, handoff, progress| Sent { request_id: id.into(), sender: "Orquestrador".into(), project: project.into(), handoff, progress, at: 1 };
-        ledger.record(sent("r1", "/p", Handoff::Queued { tab: "t".into(), position: 1, waiting_for_memory: None }, Progress::Queued));
-        ledger.record(sent("r0", "/q", Handoff::Queued { tab: "u".into(), position: 1, waiting_for_memory: None }, Progress::Queued));
+        let sent = |id: &str, project: &str, handoff, progress| Sent { request_id: id.into(), sender: "Orquestrador".into(), project: project.into(), handoff, progress, at: 1, waiting_for_memory: None };
+        ledger.record(sent("r1", "/p", Handoff::Queued { tab: "t".into(), position: 1 }, Progress::Queued));
+        ledger.record(sent("r0", "/q", Handoff::Queued { tab: "u".into(), position: 1 }, Progress::Queued));
         assert_eq!(in_turn(), Vec::<PathBuf>::new(), "a queued message starts no turn");
         ledger.record(sent("r2", "/p", Handoff::Delivered { tab: "t".into() }, Progress::InFlight));
         assert_eq!(in_turn(), [PathBuf::from("/p")]);
@@ -1794,7 +1803,7 @@ mod tests {
 
         let ledger = Ledger::load(Some(dir.path()));
         assert_eq!(ledger.sent.iter().map(|s| s.request_id.as_str()).collect::<Vec<_>>(), ["r1", "r3"]);
-        assert_eq!(ledger.find("r3").map(|s| s.handoff.clone()), Some(Handoff::Queued { tab: "t".into(), position: 1, waiting_for_memory: None }));
+        assert_eq!(ledger.find("r3").map(|s| s.handoff.clone()), Some(Handoff::Queued { tab: "t".into(), position: 1 }));
         assert_eq!(ledger.queued_on("t"), 1);
     }
 
@@ -1846,14 +1855,30 @@ mod tests {
     }
 
     #[test]
+    fn a_message_waiting_for_memory_still_waits_after_a_reload_and_answers_started_once_it_starts_its_captain() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::load(Some(dir.path()));
+        let why = "Linux memory pressure is critical on mac.";
+        ledger.record(Sent { request_id: "r1".into(), sender: "Orquestrador".into(), project: "/p".into(), handoff: Handoff::Queued { tab: "t".into(), position: 1 }, progress: Progress::Queued, at: 7, waiting_for_memory: Some(why.into()) });
+        let mut ledger = Ledger::load(Some(dir.path()));
+        assert_eq!(ledger.held_for_memory(), BTreeSet::from([PathBuf::from("/p")]));
+        assert_eq!(ledger.find("r1").map(Sent::answer), Some(serde_json::json!({ "outcome": "na_fila", "tab": "t", "position": 1, "waiting_for_memory": why })));
+        ledger.started_on(&["r1".to_owned()], "t2");
+        let ledger = Ledger::load(Some(dir.path()));
+        assert_eq!(ledger.held_for_memory(), BTreeSet::new());
+        assert_eq!(ledger.find("r1").map(Sent::answer), Some(serde_json::json!({ "outcome": "iniciado", "tab": "t2" })));
+        assert!(ledger.started("t2"), "its turn is in flight, so the Capitão's reply goes back up");
+    }
+
+    #[test]
     fn a_ledger_written_after_a_cancel_reads_in_the_app_from_before_unqueue_and_still_answers_cancelado_after_a_reload() {
         use before_unqueue as old;
         let dir = tempfile::tempdir().unwrap();
         let mut ledger = Ledger::load(Some(dir.path()));
-        let sent = |id: &str, handoff, progress| Sent { request_id: id.into(), sender: "Orquestrador".into(), project: "/p".into(), handoff, progress, at: 7 };
+        let sent = |id: &str, handoff, progress| Sent { request_id: id.into(), sender: "Orquestrador".into(), project: "/p".into(), handoff, progress, at: 7, waiting_for_memory: None };
         ledger.record(sent("r1", Handoff::Delivered { tab: "t".into() }, Progress::InFlight));
-        ledger.record(sent("r2", Handoff::Queued { tab: "t".into(), position: 1, waiting_for_memory: None }, Progress::Queued));
-        ledger.record(sent("r3", Handoff::Queued { tab: "t".into(), position: 2, waiting_for_memory: None }, Progress::Queued));
+        ledger.record(sent("r2", Handoff::Queued { tab: "t".into(), position: 1 }, Progress::Queued));
+        ledger.record(sent("r3", Handoff::Queued { tab: "t".into(), position: 2 }, Progress::Queued));
         assert_eq!(ledger.cancel("r2"), Some(Handoff::Cancelled { tab: "t".into() }));
         ledger.forget_cancelled("r2");
         assert_eq!(ledger.cancel("r2"), None, "r2 is no longer queued");
@@ -1881,7 +1906,7 @@ mod tests {
     fn a_cancelled_request_that_an_older_app_then_typed_still_answers_cancelado() {
         let dir = tempfile::tempdir().unwrap();
         let mut ledger = Ledger::load(Some(dir.path()));
-        ledger.record(Sent { request_id: "r2".into(), sender: "Orquestrador".into(), project: "/p".into(), handoff: Handoff::Queued { tab: "t".into(), position: 1, waiting_for_memory: None }, progress: Progress::Queued, at: 7 });
+        ledger.record(Sent { request_id: "r2".into(), sender: "Orquestrador".into(), project: "/p".into(), handoff: Handoff::Queued { tab: "t".into(), position: 1 }, progress: Progress::Queued, at: 7, waiting_for_memory: None });
         ledger.cancel("r2");
         ledger.forget_cancelled("r2");
         let older = serde_json::json!([{ "request_id": "r2", "sender": "Orquestrador", "project": "/p", "handoff": { "outcome": "entregue", "tab": "t" }, "progress": "in_flight", "at": 9 }]);

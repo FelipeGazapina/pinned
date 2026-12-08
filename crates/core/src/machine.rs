@@ -4119,8 +4119,8 @@ impl Machine {
     pub fn enqueue_to_captain(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>) -> Result<Value, String> {
         let (request_id, text) = (request_id.trim(), text.trim());
         self.check_captain_message(path, text, request_id)?;
-        if let Some(earlier) = self.earlier_handoff(&mut self.sent.lock().unwrap(), path, request_id)? {
-            return json(earlier);
+        if let Some(earlier) = self.earlier_answer(&mut self.sent.lock().unwrap(), path, request_id)? {
+            return Ok(earlier);
         }
         let project = canonical(path);
         let running = match self.captain_tab(&project) {
@@ -4129,7 +4129,7 @@ impl Machine {
         };
         let memory = self.memory_now();
         let Some(short) = (!running).then(|| self.captain_memory_short(&memory)).flatten() else {
-            return json(self.hand_captain(path, text, request_id, sender, busy, None)?);
+            return self.hand_captain(path, text, request_id, sender, busy, None);
         };
         let reason = match memory.pressure {
             Some(crate::load::Pressure::Critical) => match self.captain_box(&project, text, request_id, sender, busy, &memory) {
@@ -4138,10 +4138,9 @@ impl Machine {
             },
             _ => short,
         };
-        match self.hand_captain(path, text, request_id, sender, busy, Some(&reason)) {
-            Ok(handoff) => json(handoff),
-            Err(why) => Err(format!("{reason} Nor can the message wait here until memory lets the Capitão start: {why}. Free memory on this machine, or open the Capitão in a box, and send it again.")),
-        }
+        self.hand_captain(path, text, request_id, sender, busy, Some(&reason)).map_err(|why| {
+            format!("{reason} Nor can the message wait here until memory lets the Capitão start: {why}. Free memory on this machine, or open the Capitão in a box, and send it again.")
+        })
     }
 
     /// Refuses a message for the Capitão of `path` that no Capitão could take: one with no
@@ -4162,18 +4161,18 @@ impl Machine {
         Ok(())
     }
 
-    /// What became of the message `request_id` that was already handed to the Capitão of `path`,
-    /// or None for a new one. A request id already used for another project is refused.
-    fn earlier_handoff(&self, sent: &mut global::Ledger, path: &str, request_id: &str) -> Result<Option<Handoff>, String> {
+    /// What the message `request_id` that was already handed to the Capitão of `path` answers, or
+    /// None for a new one. A request id already used for another project is refused.
+    fn earlier_answer(&self, sent: &mut global::Ledger, path: &str, request_id: &str) -> Result<Option<Value>, String> {
         let Some(earlier) = sent.find(request_id) else { return Ok(None) };
         if earlier.project != canonical(path) {
             return Err(format!("request_id {request_id} was already used for another message"));
         }
-        let handoff = earlier.handoff.clone();
-        if matches!(handoff, Handoff::Cancelled { .. }) {
+        let (answer, cancelled) = (earlier.answer(), matches!(earlier.handoff, Handoff::Cancelled { .. }));
+        if cancelled {
             self.finish_unqueue(sent, path, request_id);
         }
-        Ok(Some(handoff))
+        Ok(Some(answer))
     }
 
     /// The Capitão tab of `project` that a message goes to, when it has one.
@@ -4185,11 +4184,11 @@ impl Machine {
     /// Hands `text` to the Capitão of `path`, opening its tab when the project has none, as
     /// `enqueue_to_captain` decided: as `hand_to` does, or, with `waiting_for_memory`, into its
     /// queue until memory lets the stopped Capitão start on it.
-    fn hand_captain(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>, waiting_for_memory: Option<&str>) -> Result<Handoff, String> {
+    fn hand_captain(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>, waiting_for_memory: Option<&str>) -> Result<Value, String> {
         let settings = self.global_settings();
         let mut sent = self.sent.lock().unwrap();
         // The same request may have come in again while a box was asked for.
-        if let Some(earlier) = self.earlier_handoff(&mut sent, path, request_id)? {
+        if let Some(earlier) = self.earlier_answer(&mut sent, path, request_id)? {
             return Ok(earlier);
         }
         let tab = self.open_orchestrator(path)?;
@@ -4198,25 +4197,27 @@ impl Machine {
         let line = format!("[{sender}] {}", pinned_lines::guard(text));
         let handoff = match waiting_for_memory {
             None => self.hand_to(&tab, &line, request_id, busy.unwrap_or(settings.busy), &sent)?,
-            Some(why) => {
+            Some(_) => {
                 let session = self.tab(&tab, |t| t.claude_session.clone())?;
                 self.delegates.queue_request(&tab, session, line, request_id.to_owned());
                 self.arm_delegate_pass();
                 self.emit_tabs();
-                Handoff::Queued { position: sent.queued_on(&tab) + 1, tab, waiting_for_memory: Some(why.to_owned()) }
+                Handoff::Queued { position: sent.queued_on(&tab) + 1, tab }
             }
         };
         let progress = match handoff {
-            Handoff::Busy { .. } | Handoff::Cancelled { .. } => return Ok(handoff),
+            Handoff::Busy { .. } | Handoff::Cancelled { .. } => return json(handoff),
             Handoff::Queued { .. } => Progress::Queued,
             Handoff::Delivered { .. } | Handoff::Started { .. } => Progress::InFlight,
         };
-        sent.record(global::Sent { request_id: request_id.to_owned(), sender, project, handoff: handoff.clone(), progress, at: unix_now() });
+        let handed = global::Sent { request_id: request_id.to_owned(), sender, project, handoff, progress, at: unix_now(), waiting_for_memory: waiting_for_memory.map(str::to_owned) };
+        let answer = handed.answer();
+        sent.record(handed);
         drop(sent);
         if progress == Progress::InFlight {
             self.emit_tabs();
         }
-        Ok(handoff)
+        Ok(answer)
     }
 
     /// What waits to be typed into the Capitão of the project at `path`, in the order it will be
@@ -4233,7 +4234,7 @@ impl Machine {
                 match request.as_deref().and_then(|request| sent.find(request)) {
                     Some(s) => {
                         let mut entry = json!({ "position": index + 1, "request_id": s.request_id, "sender": s.sender, "at": s.at, "first_line": first_line });
-                        if let Handoff::Queued { waiting_for_memory: Some(why), .. } = &s.handoff {
+                        if let Some(why) = &s.waiting_for_memory {
                             entry["waiting_for_memory"] = json!(why);
                         }
                         entry
@@ -4307,7 +4308,7 @@ impl Machine {
         let tab = self.open_global_orchestrator()?;
         let handoff = self.hand_to(&tab, &report.line(), request_id, BusyPolicy::Queue, &sent)?;
         let progress = if matches!(handoff, Handoff::Queued { .. }) { Progress::Queued } else { Progress::InFlight };
-        sent.record(global::Sent { request_id: request_id.to_owned(), sender: report.project.clone(), project: self.global_folder(), handoff: handoff.clone(), progress, at: unix_now() });
+        sent.record(global::Sent { request_id: request_id.to_owned(), sender: report.project.clone(), project: self.global_folder(), handoff: handoff.clone(), progress, at: unix_now(), waiting_for_memory: None });
         Ok(handoff)
     }
 
@@ -4356,7 +4357,7 @@ impl Machine {
                 self.delegates.queue_request(tab, session, line.to_owned(), request_id.to_owned());
                 self.arm_delegate_pass();
                 self.emit_tabs();
-                Ok(Handoff::Queued { position: queued_on + 1, tab: id, waiting_for_memory: None })
+                Ok(Handoff::Queued { position: queued_on + 1, tab: id })
             }
         }
     }
@@ -5355,8 +5356,8 @@ impl Machine {
     fn enqueue_for(&self, caller: &str, path: &str, text: &str, request_id: &str, busy: Option<BusyPolicy>) -> Result<Value, String> {
         let (request_id, text) = (request_id.trim(), text.trim());
         self.check_captain_message(path, text, request_id)?;
-        if let Some(earlier) = self.earlier_handoff(&mut self.sent.lock().unwrap(), path, request_id)? {
-            return json(earlier);
+        if let Some(earlier) = self.earlier_answer(&mut self.sent.lock().unwrap(), path, request_id)? {
+            return Ok(earlier);
         }
         let project = canonical(path);
         let tab = self.captain_tab(&project);
@@ -16642,7 +16643,7 @@ while True:
     #[cfg(unix)]
     fn an_escalation_notice_or_another_senders_message_never_leaves_the_queue() {
         let (m, dir, path, tab, _file) = busy_captain_with_two_waiting("unqueue-notice");
-        assert_eq!(m.deliver_escalation_notice(&tab, "[pinned] Escalation esc-1: may the worker run Bash?", "remote-cap:esc-1"), Ok(Handoff::Queued { tab: tab.clone(), position: 3, waiting_for_memory: None }));
+        assert_eq!(m.deliver_escalation_notice(&tab, "[pinned] Escalation esc-1: may the worker run Bash?", "remote-cap:esc-1"), Ok(Handoff::Queued { tab: tab.clone(), position: 3 }));
         let other = Call::Enqueue { path: path.clone(), text: "Rebase first.".into(), request_id: "r-api".into(), sender: "Capitão api".into(), busy: None };
         assert_eq!(m.call(other), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 3 })));
 
