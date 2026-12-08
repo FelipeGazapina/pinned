@@ -1518,6 +1518,25 @@ impl Drop for Busy<'_> {
     }
 }
 
+/// One hand-off's hold on the turn of its `request_id` in `Machine::handing`. Dropped, also in a
+/// panic, it lets the turn go under `handing`'s lock, where no other hand-off can take the turn,
+/// and the last one to let it go takes it out.
+struct HandingTurn<'a> {
+    handing: &'a Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    request_id: &'a str,
+    turn: Option<Arc<Mutex<()>>>,
+}
+
+impl Drop for HandingTurn<'_> {
+    fn drop(&mut self) {
+        let mut handing = self.handing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(self.turn.take());
+        if handing.get(self.request_id).is_some_and(|turn| Arc::strong_count(turn) == 1) {
+            handing.remove(self.request_id);
+        }
+    }
+}
+
 #[derive(Default)]
 struct TranscriptLook {
     nudged: Option<(PathBuf, u64)>,
@@ -4135,16 +4154,9 @@ impl Machine {
     /// Runs `hand` while no other hand-off of `request_id` runs here.
     fn one_at_a_time<T>(&self, request_id: &str, hand: impl FnOnce() -> T) -> T {
         let turn = self.handing.lock().unwrap().entry(request_id.to_owned()).or_default().clone();
-        let answer = {
-            let _held = turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            hand()
-        };
-        let mut handing = self.handing.lock().unwrap();
-        // Only `handing` and this call hold it, so no other hand-off of `request_id` waits on it.
-        if Arc::strong_count(&turn) == 2 {
-            handing.remove(request_id);
-        }
-        answer
+        let turn = HandingTurn { handing: &self.handing, request_id, turn: Some(turn) };
+        let _held = turn.turn.as_ref().map(|turn| turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        hand()
     }
 
     /// `enqueue_to_captain` once no other hand-off of `request_id` runs.
@@ -4242,13 +4254,7 @@ impl Machine {
         };
         let handoff = match waiting_for_memory {
             None => self.hand_to(&tab, &line, request_id, busy.unwrap_or(settings.busy), &sent)?,
-            Some(_) => {
-                let session = self.tab(&tab, |t| t.claude_session.clone())?;
-                self.delegates.queue_request(&tab, session, line, request_id.to_owned());
-                self.arm_delegate_pass();
-                self.emit_tabs();
-                Handoff::Queued { position: sent.queued_on(&tab) + 1, tab }
-            }
+            Some(_) => self.queue_line(&tab, line, request_id, sent.queued_on(&tab) + 1)?,
         };
         let progress = match handoff {
             Handoff::Busy { .. } | Handoff::Cancelled { .. } => return json(handoff),
@@ -4426,14 +4432,18 @@ impl Machine {
             }
             Ready::Idle if self.write_notice(tab, line) == Ok(true) => Ok(Handoff::Delivered { tab: id }),
             Ready::Idle | Ready::Busy if busy == BusyPolicy::Refuse => Ok(Handoff::Busy { tab: id }),
-            Ready::Idle | Ready::Busy => {
-                let session = self.tab(tab, |t| t.claude_session.clone())?;
-                self.delegates.queue_request(tab, session, line.to_owned(), request_id.to_owned());
-                self.arm_delegate_pass();
-                self.emit_tabs();
-                Ok(Handoff::Queued { position: queued_on + 1, tab: id })
-            }
+            Ready::Idle | Ready::Busy => self.queue_line(tab, line.to_owned(), request_id, queued_on + 1),
         }
+    }
+
+    /// Queues `line` for `tab` with its other news, typed once its session is idle, as the
+    /// `position`-th message that waits there.
+    fn queue_line(&self, tab: &str, line: String, request_id: &str, position: usize) -> Result<Handoff, String> {
+        let session = self.tab(tab, |t| t.claude_session.clone())?;
+        self.delegates.queue_request(tab, session, line, request_id.to_owned());
+        self.arm_delegate_pass();
+        self.emit_tabs();
+        Ok(Handoff::Queued { position, tab: tab.to_owned() })
     }
 
     /// Starts the session of `tab` with `line` as its first prompt, resuming its conversation when
@@ -12924,6 +12934,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_hand_off_leaves_no_turn_behind_when_it_panics_or_when_others_of_its_request_id_end_with_it() {
+        let m = Machine::new(launch(), None, None, |_| {});
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.one_at_a_time("r-1", || panic!("the hand-off failed"))));
+        assert!(panicked.is_err());
+        assert_eq!(m.handing.lock().unwrap().keys().cloned().collect::<Vec<_>>(), Vec::<String>::new(), "a panicking hand-off leaves its turn");
+        assert_eq!(m.one_at_a_time("r-1", || "handed"), "handed", "a turn a panic poisoned still hands");
+
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..500 {
+                        m.one_at_a_time("r-2", || std::thread::yield_now());
+                    }
+                });
+            }
+        });
+        assert_eq!(m.handing.lock().unwrap().keys().cloned().collect::<Vec<_>>(), Vec::<String>::new(), "the last of hand-offs that overlap leaves no turn");
+    }
+
+    #[test]
     #[cfg(unix)]
     fn a_message_memory_holds_after_its_capitao_tab_closed_on_another_counts_that_one_ahead_of_it() {
         let (m, dir, captain) = limited_captain("held-position", TastePatch::default());
@@ -19848,15 +19878,15 @@ Review each worker's diff before you accept its work.";
             m.tab(tab, |t| (t.account, t.claude_session, t.launch, t.asleep, t.model) = (work.clone(), Some(session.into()), crate::delegate::resume_args(Provider::Claude, session), true, Some("claude-opus-5-5".into()))).unwrap();
         }
         reads_critical(&m, true);
-        let short = m.memory_short().unwrap();
-        assert!(short.starts_with("Linux memory pressure is critical on "), "{short}");
+        // What pinned's own processes use, which the refusal names, moves while the tests run.
+        let memory_short = |refused: Result<Value, String>| refused.map_err(|why| why.starts_with("Linux memory pressure is critical on ") && why.ends_with(", whatever Keep memory free holds back. Wait for a session to finish and try again."));
 
         assert_eq!(act(json!({ "cmd": "start_claude", "tab": captain, "cols": 80, "rows": 24 })), Err(format!("{captain} is a Captain, the global orchestrator or a taste chat, which start_claude does not start as your worker")));
         assert_eq!(act(json!({ "cmd": "restart_claude", "tab": plain, "cols": 80, "rows": 24 })), Err(format!("restart_claude restarts a running session, and {plain} runs none: start_claude starts it as your worker")));
         assert_eq!(act(json!({ "cmd": "start_claude", "tab": plain, "cols": 80, "rows": 24 })), Err("claude-opus-5-5 is a high-tier model; this project allows up to mid. Pick a mid model or raise Tier in Settings › Way of working".into()));
         m.tab(&plain, |t| t.model = Some("claude-sonnet-5-5".into())).unwrap();
-        assert_eq!(act(json!({ "cmd": "start_claude", "tab": plain, "cols": 80, "rows": 24 })), Err(short.clone()));
-        assert_eq!(act(json!({ "cmd": "prompt", "tab": plain, "text": "Run the tests." })), Err(short));
+        assert_eq!(memory_short(act(json!({ "cmd": "start_claude", "tab": plain, "cols": 80, "rows": 24 }))), Err(true));
+        assert_eq!(memory_short(act(json!({ "cmd": "prompt", "tab": plain, "text": "Run the tests." }))), Err(true));
         assert_eq!([&captain, &plain].map(|tab| m.tab(tab, |t| (t.asleep, t.runs())).unwrap()), [(true, false), (true, false)], "a refused start starts nothing");
         let _ = std::fs::remove_dir_all(dir);
     }
