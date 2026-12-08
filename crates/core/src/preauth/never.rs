@@ -1405,13 +1405,13 @@ const REPLAYS: &[&str] = &["while", "until", "do", "for", "select", "function", 
 /// Whether the segment is a plain `exit` or `exit N`, which ends the shell it runs in.
 fn exits(seg: &Segment) -> bool {
     let status = |w: &Word| !w.text.is_empty() && w.text.bytes().all(|b| b.is_ascii_digit());
+    // A redirection that fails skips the `exit`.
     let plain = seg.redirs.is_empty() && seg.heredoc.is_empty();
-    plain
-        && match seg.words.as_slice() {
-            [exit] => exit.text == "exit",
-            [exit, status_word] => exit.text == "exit" && status(status_word),
-            _ => false,
-        }
+    match seg.words.as_slice() {
+        [exit] => plain && exit.text == "exit",
+        [exit, code] => plain && exit.text == "exit" && status(code),
+        _ => false,
+    }
 }
 
 /// The keywords before a segment's first command.
@@ -1680,9 +1680,9 @@ impl<'c, 'a> Scan<'c, 'a> {
     }
 
     /// Where a `cd` the scan follows takes the shell: a plain `cd dir` or `pushd dir` of the shell
-    /// itself, in no pipeline and not after an `||`, to a folder its word names with no `..`, which
-    /// the shell reads through the links the scan does not. Any other form of a command that moves
-    /// the shell leaves it where no one can say.
+    /// itself, in no pipeline and not after an `||`, to a folder its word names. It holds no `..`:
+    /// the shell takes `..` off the path it came by, links and all, and the scan off the folder the
+    /// links lead to. Any other form of a command that moves the shell leaves it where no one can say.
     fn cd_to(&self, cwd: &Option<PathBuf>, seg: &Segment, piped_on: bool) -> Option<PathBuf> {
         if piped_on || matches!(seg.after, Sep::Or | Sep::Pipe) {
             return None;
