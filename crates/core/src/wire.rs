@@ -126,6 +126,12 @@ pub struct TabView {
     /// Claude Code's id for the conversation, which outlives the tab's id across restarts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// The conversation the tab goes on with: `session`, else the one that ended or that a fresh
+    /// start left here, else the headless child's it resumes once opened. Null when the tab never
+    /// held one. An older node never sends it, which leaves it unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::reviewer::present")]
+    #[schemars(with = "Option<String>")]
+    pub conversation: Option<Option<String>>,
     /// A turn was running when pinned quit, so the tab has work left to continue.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
@@ -200,6 +206,9 @@ pub struct TabView {
     /// A process runs the tab's session now. `running` also holds for a conversation that sleeps.
     #[serde(default)]
     pub alive: bool,
+    /// A start took the tab and no process runs its session yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starting: bool,
     /// The conversation sleeps with no process: a message wakes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asleep: bool,
@@ -397,6 +406,20 @@ pub enum Call {
         sender: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         busy: Option<BusyPolicy>,
+    },
+    /// `{ project, queue }`: what waits to be typed into the Capitão of the project at `path`, in
+    /// the order it will be typed. Each item has its `position`, `request_id`, `sender`, `at` (Unix
+    /// seconds) and `first_line`; a notice pinned queued has no `request_id` or `at`.
+    CaptainQueue { path: String },
+    /// `global_orchestrator::Handoff`, `cancelado`. Takes the message `request_id` that `sender`
+    /// handed to the Capitão of the project at `path` back from its queue before it is typed. A
+    /// message already typed, or one another sender queued, is refused. A repeat answers the same.
+    Unqueue {
+        path: String,
+        request_id: String,
+        /// The orchestrator's name; blank takes this machine's.
+        #[serde(default)]
+        sender: String,
     },
     /// `global_orchestrator::Handoff`. Hands a Capitão's report to this machine's global
     /// orchestrator, opening it when missing, as `CaptainReport::line`. It never refuses as busy. A
@@ -916,6 +939,8 @@ impl Call {
                 | Call::RemoteAsked { .. }
                 | Call::RepoLook { .. }
                 | Call::Enqueue { .. }
+                | Call::CaptainQueue { .. }
+                | Call::Unqueue { .. }
                 | Call::CancelSetupToken { .. }
         )
     }
@@ -1622,12 +1647,14 @@ pub enum HubCall {
     /// as `ToClient::SessionMarks`.
     MarkSessions { changes: Vec<crate::marks::MarkChange> },
     /// `marks::SessionMarks` of the conversation in `tab` on `machine`, once it is archived: its tab
-    /// closed, and Settings › Archive lists it to bring back with its name and pin. Refused while
-    /// its turn runs.
+    /// closed, and Settings › Archive lists it to bring back with its name and pin. `null` once the
+    /// tab closed when it never held a conversation, which leaves nothing to archive. Refused while
+    /// its turn runs or its session starts.
     ArchiveSession { machine: MachineId, tab: TabId },
     /// `marks::SessionMarks` of the conversation in `tab`, once it is archived as `ArchiveSession`
     /// does it. Only the machine that runs the tab sends it, from its auto-archive check, and the
-    /// hub keeps a pinned thread, an orchestrator and a working one open.
+    /// hub keeps a pinned thread, an orchestrator and a working one open. Refused for a tab with no
+    /// session.
     AutoArchive { tab: TabId },
     /// `Target`: the new tab, on the archived conversation's machine, that resumes it with its name
     /// and pin back.
@@ -2197,6 +2224,7 @@ mod tests {
             opened: 3,
             updated: Some(1792400000),
             session: Some("s1".into()),
+            conversation: Some(Some("s1".into())),
             interrupted: false,
             cut_by_sleep: None,
             stats: Some(ThreadStats { active_ms: Some(4_320_000), cost_usd: Some(3.42) }),
@@ -2218,6 +2246,7 @@ mod tests {
             question: None,
             ask_detail: None,
             alive: true,
+            starting: false,
             asleep: false,
             headless: false,
             stopped: None,
@@ -2575,7 +2604,7 @@ mod tests {
             json!({ "kind": "tabs", "tabs": [{
                 "id": "tab-3", "cwd": "/repo", "account": "work", "program": "agent", "bypass": false, "running": true, "alive": true, "status": "needs-input",
                 "title": "Fix the build", "message": "Claude needs your permission to use Bash",
-                "resume_at": null, "connector": "c1", "subject": { "issue": "uuid" }, "opened": 3, "updated": 1792400000, "session": "s1",
+                "resume_at": null, "connector": "c1", "subject": { "issue": "uuid" }, "opened": 3, "updated": 1792400000, "session": "s1", "conversation": "s1",
                 "stats": { "active_ms": 4320000, "cost_usd": 3.42 },
                 "branch": "felipe/forms", "pr": { "number": 92, "url": "https://github.com/o/site/pull/92" }, "last_message_at": 1794226200,
                 "prompt_title": "Fix the build",
@@ -3059,6 +3088,8 @@ mod tests {
             json!({ "cmd": "remote_asked", "from": "m2", "tab": "tab-1", "task": "task-1" }),
             json!({ "cmd": "repo_look", "path": "/w/site", "look": { "look": "overview" } }),
             json!({ "cmd": "enqueue", "path": "/w/site", "text": "Ship it.", "request_id": "r-1", "sender": "Orchestrator" }),
+            json!({ "cmd": "captain_queue", "path": "/w/site" }),
+            json!({ "cmd": "unqueue", "path": "/w/site", "request_id": "r-1", "sender": "Orchestrator" }),
             json!({ "cmd": "cancel_setup_token", "account": "work" }),
             json!({ "cmd": "escalation_request", "escalation": { "id": "esc-1", "origin_tab": "tab-1", "project": "/w/site", "requester_title": "Fix", "requester_is_captain": false, "target_tier": "orchestrator", "subject": { "kind": "guarded_command", "command": "dropdb app", "label": "drop a database" } } }),
             json!({ "cmd": "escalation_decision", "id": "esc-1", "tier": "orchestrator", "decision": { "kind": "allow" } }),
