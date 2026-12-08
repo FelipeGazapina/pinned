@@ -1670,6 +1670,10 @@ impl Machine {
         machine.reconcile_rooms();
         machine.start_auto_archive();
         machine.start_live_counts();
+        // A message that waited for memory before the restart still starts its Capitão once memory lets it.
+        if !machine.sent.lock().unwrap().held_for_memory().is_empty() {
+            machine.arm_delegate_pass();
+        }
         machine
     }
 
@@ -1941,7 +1945,7 @@ impl Machine {
             }
             Call::SetProjectAccount { path, account } => json(self.set_project_account(&path, account)?),
             Call::OpenOrchestrator { path } => json(self.open_orchestrator(&path)?),
-            Call::Enqueue { path, text, request_id, sender, busy } => json(self.enqueue_to_captain(&path, &text, &request_id, &sender, busy)?),
+            Call::Enqueue { path, text, request_id, sender, busy } => self.enqueue_to_captain(&path, &text, &request_id, &sender, busy),
             Call::CaptainQueue { path } => Ok(self.captain_queue(&path)),
             Call::Unqueue { path, request_id, sender } => json(self.unqueue_from_captain(&path, &request_id, &sender)?),
             Call::OrchestratorReport { request_id, report } => json(self.deliver_report(&request_id, &report)?),
@@ -3834,8 +3838,7 @@ impl Machine {
             return Err(format!("{path} is not a folder on this machine"));
         }
         let project = self.open_project(path.into());
-        let open = self.tabs.lock().unwrap().iter().filter(|(_, t)| role_of(&t.env) == Some((Role::Orchestrator, project.clone()))).map(|(id, _)| id.clone()).min_by_key(|id| tab_number(id));
-        if let Some(id) = open {
+        if let Some(id) = self.captain_tab(&project) {
             return Ok(id);
         }
         let account = self.account_for(None, &project)?;
@@ -4104,45 +4107,105 @@ impl Machine {
         self.every(COUNTS_EVERY, Machine::count_working_tabs);
     }
 
-    /// Hands `text` from the global orchestrator `sender` to the Capitão of the project at `path`,
-    /// opening the Capitão when the project has none. It is typed now when the Capitão is idle,
-    /// becomes its first prompt when it is stopped or has no conversation yet, and otherwise waits
-    /// in its queue, or is refused as busy under `BusyPolicy::Refuse`. A repeat of `request_id`
-    /// answers the first outcome without typing. The ledger keeps which turn the message started,
-    /// so the Capitão's reply can go back up when that turn ends. A Capitão that is not running
-    /// starts only when `captain_memory_short` lets it.
-    pub fn enqueue_to_captain(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>) -> Result<Handoff, String> {
+    /// Hands `text` from `sender` to the Capitão of the project at `path`. A Capitão that runs
+    /// takes it whatever the memory, since text costs none: typed now when it is idle, else queued,
+    /// or refused as busy under `BusyPolicy::Refuse`. A stopped one, or none yet, starts on it as
+    /// its first prompt when `captain_memory_short` lets it. When memory holds that start, it opens
+    /// in a box under critical pressure where the account allows one; otherwise the message waits
+    /// in the Capitão's queue, `waiting_for_memory`, and the Capitão starts on it once memory lets
+    /// it (`start_held_captains`). It is refused only when it can do neither. A repeat of
+    /// `request_id` answers the first outcome without typing. The ledger keeps which turn the
+    /// message started, so the Capitão's reply can go back up when that turn ends.
+    pub fn enqueue_to_captain(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>) -> Result<Value, String> {
         let (request_id, text) = (request_id.trim(), text.trim());
+        self.check_captain_message(path, text, request_id)?;
+        if let Some(earlier) = self.earlier_handoff(&mut self.sent.lock().unwrap(), path, request_id)? {
+            return json(earlier);
+        }
+        let project = canonical(path);
+        let running = match self.captain_tab(&project) {
+            Some(tab) => self.tab(&tab, |t| t.live() || t.starting)?,
+            None => false,
+        };
+        let memory = self.memory_now();
+        let Some(short) = (!running).then(|| self.captain_memory_short(&memory)).flatten() else {
+            return json(self.hand_captain(path, text, request_id, sender, busy, None)?);
+        };
+        let reason = match memory.pressure {
+            Some(crate::load::Pressure::Critical) => match self.captain_box(&project, text, request_id, sender, busy, &memory) {
+                Ok(opened) => return Ok(opened),
+                Err(why) => format!("{short} It could not open in a box instead: {why}"),
+            },
+            _ => short,
+        };
+        match self.hand_captain(path, text, request_id, sender, busy, Some(&reason)) {
+            Ok(handoff) => json(handoff),
+            Err(why) => Err(format!("{reason} Nor can the message wait here until memory lets the Capitão start: {why}. Free memory on this machine, or open the Capitão in a box, and send it again.")),
+        }
+    }
+
+    /// Refuses a message for the Capitão of `path` that no Capitão could take: one with no
+    /// `request_id` or no text, or for a folder that is not here or has no Capitão.
+    fn check_captain_message(&self, path: &str, text: &str, request_id: &str) -> Result<(), String> {
         if request_id.is_empty() {
             return Err("request_id is required".into());
         }
         if text.is_empty() {
             return Err("the message is empty".into());
         }
+        if !Path::new(path).is_dir() {
+            return Err(format!("{path} is not a folder on this machine"));
+        }
         if canonical(path) == self.global_folder() {
             return Err(format!("{path} is the global orchestrator's folder, which has no Capitão"));
         }
+        Ok(())
+    }
+
+    /// What became of the message `request_id` that was already handed to the Capitão of `path`,
+    /// or None for a new one. A request id already used for another project is refused.
+    fn earlier_handoff(&self, sent: &mut global::Ledger, path: &str, request_id: &str) -> Result<Option<Handoff>, String> {
+        let Some(earlier) = sent.find(request_id) else { return Ok(None) };
+        if earlier.project != canonical(path) {
+            return Err(format!("request_id {request_id} was already used for another message"));
+        }
+        let handoff = earlier.handoff.clone();
+        if matches!(handoff, Handoff::Cancelled { .. }) {
+            self.finish_unqueue(sent, path, request_id);
+        }
+        Ok(Some(handoff))
+    }
+
+    /// The Capitão tab of `project` that a message goes to, when it has one.
+    fn captain_tab(&self, project: &Path) -> Option<TabId> {
+        let tabs = self.tabs.lock().unwrap();
+        tabs.iter().filter(|(_, t)| role_of(&t.env).is_some_and(|(role, of)| role == Role::Orchestrator && of == project)).map(|(id, _)| id.clone()).min_by_key(|id| tab_number(id))
+    }
+
+    /// Hands `text` to the Capitão of `path`, opening its tab when the project has none, as
+    /// `enqueue_to_captain` decided: as `hand_to` does, or, with `waiting_for_memory`, into its
+    /// queue until memory lets the stopped Capitão start on it.
+    fn hand_captain(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>, waiting_for_memory: Option<&str>) -> Result<Handoff, String> {
         let settings = self.global_settings();
         let mut sent = self.sent.lock().unwrap();
-        if let Some(earlier) = sent.find(request_id) {
-            if earlier.project != canonical(path) {
-                return Err(format!("request_id {request_id} was already used for another message"));
-            }
-            let handoff = earlier.handoff.clone();
-            if matches!(handoff, Handoff::Cancelled { .. }) {
-                self.finish_unqueue(&mut sent, path, request_id);
-            }
-            return Ok(handoff);
+        // The same request may have come in again while a box was asked for.
+        if let Some(earlier) = self.earlier_handoff(&mut sent, path, request_id)? {
+            return Ok(earlier);
         }
         let tab = self.open_orchestrator(path)?;
-        if !self.tab(&tab, |t| t.live() || t.starting)? {
-            if let Some(short) = self.captain_memory_short(&self.memory_now()) {
-                return Err(short);
-            }
-        }
         let project = canonical(path);
         let sender = signed_as(sender, settings.name);
-        let handoff = self.hand_to(&tab, &format!("[{sender}] {}", pinned_lines::guard(text)), request_id, busy.unwrap_or(settings.busy), &sent)?;
+        let line = format!("[{sender}] {}", pinned_lines::guard(text));
+        let handoff = match waiting_for_memory {
+            None => self.hand_to(&tab, &line, request_id, busy.unwrap_or(settings.busy), &sent)?,
+            Some(why) => {
+                let session = self.tab(&tab, |t| t.claude_session.clone())?;
+                self.delegates.queue_request(&tab, session, line, request_id.to_owned());
+                self.arm_delegate_pass();
+                self.emit_tabs();
+                Handoff::Queued { position: sent.queued_on(&tab) + 1, tab, waiting_for_memory: Some(why.to_owned()) }
+            }
+        };
         let progress = match handoff {
             Handoff::Busy { .. } | Handoff::Cancelled { .. } => return Ok(handoff),
             Handoff::Queued { .. } => Progress::Queued,
@@ -4168,7 +4231,13 @@ impl Machine {
             .map(|(index, (request, text))| {
                 let first_line = text.lines().next().unwrap_or_default();
                 match request.as_deref().and_then(|request| sent.find(request)) {
-                    Some(s) => json!({ "position": index + 1, "request_id": s.request_id, "sender": s.sender, "at": s.at, "first_line": first_line }),
+                    Some(s) => {
+                        let mut entry = json!({ "position": index + 1, "request_id": s.request_id, "sender": s.sender, "at": s.at, "first_line": first_line });
+                        if let Handoff::Queued { waiting_for_memory: Some(why), .. } = &s.handoff {
+                            entry["waiting_for_memory"] = json!(why);
+                        }
+                        entry
+                    }
                     None => json!({ "position": index + 1, "sender": "pinned", "first_line": first_line }),
                 }
             })
@@ -4277,19 +4346,7 @@ impl Machine {
         let id = tab.to_owned();
         match ready {
             Ready::Stopped | Ready::Fresh => {
-                self.tab(tab, |t| {
-                    let mut args = match &t.ended_session {
-                        Some(ended) => t.resume_as_it_ran(ended),
-                        None => t.claude_session.as_deref().map(|session| crate::delegate::resume_args(t.account.provider, session)).unwrap_or_default(),
-                    };
-                    args.push(if line.starts_with('-') { format!("\n{line}") } else { line.to_owned() });
-                    t.launch = args;
-                })?;
-                if ready == Ready::Fresh {
-                    self.relaunch(tab, UNWATCHED.0, UNWATCHED.1)?;
-                } else {
-                    self.start_claude(tab, UNWATCHED.0, UNWATCHED.1)?;
-                }
+                self.start_on(tab, line, ready == Ready::Fresh)?;
                 Ok(Handoff::Started { tab: id })
             }
             Ready::Idle if self.write_notice(tab, line) == Ok(true) => Ok(Handoff::Delivered { tab: id }),
@@ -4299,7 +4356,55 @@ impl Machine {
                 self.delegates.queue_request(tab, session, line.to_owned(), request_id.to_owned());
                 self.arm_delegate_pass();
                 self.emit_tabs();
-                Ok(Handoff::Queued { position: queued_on + 1, tab: id })
+                Ok(Handoff::Queued { position: queued_on + 1, tab: id, waiting_for_memory: None })
+            }
+        }
+    }
+
+    /// Starts the session of `tab` with `line` as its first prompt, resuming its conversation when
+    /// it has one; `fresh` restarts one that runs with no conversation yet.
+    fn start_on(&self, tab: &str, line: &str, fresh: bool) -> Result<(), String> {
+        self.tab(tab, |t| {
+            let mut args = match &t.ended_session {
+                Some(ended) => t.resume_as_it_ran(ended),
+                None => t.claude_session.as_deref().map(|session| crate::delegate::resume_args(t.account.provider, session)).unwrap_or_default(),
+            };
+            args.push(if line.starts_with('-') { format!("\n{line}") } else { line.to_owned() });
+            t.launch = args;
+        })?;
+        if fresh {
+            self.relaunch(tab, UNWATCHED.0, UNWATCHED.1)?;
+        } else {
+            self.start_claude(tab, UNWATCHED.0, UNWATCHED.1)?;
+        }
+        Ok(())
+    }
+
+    /// Starts each stopped Capitão that a message waits on for memory, once `captain_memory_short`
+    /// lets a Capitão start here, on everything its queue holds as its first prompt.
+    fn start_held_captains(&self) {
+        let projects = self.sent.lock().unwrap().held_for_memory();
+        for project in projects {
+            let Some(tab) = self.captain_tab(&project) else { continue };
+            if self.tab(&tab, |t| t.live() || t.starting).unwrap_or(true) {
+                continue;
+            }
+            if self.captain_memory_short(&self.memory_now()).is_some() {
+                return;
+            }
+            let Some((text, ids, claim)) = self.delegates.claim_news(&tab) else { continue };
+            match self.start_on(&tab, &text, false) {
+                Ok(()) => {
+                    self.delegates.confirm_notice(&ids);
+                    let typed = self.delegates.confirm_claim(claim);
+                    self.sent.lock().unwrap().started_on(&typed, &tab);
+                    self.emit_tabs();
+                }
+                Err(e) => {
+                    self.delegates.release_notice(&ids);
+                    self.delegates.release_claim(claim);
+                    eprintln!("pinned: could not start the Capitão of {} on the messages that waited for memory: {e}", project.display());
+                }
             }
         }
     }
@@ -4547,8 +4652,9 @@ impl Machine {
     }
 
     /// Hands `message` to `project`'s Capitão: on this machine when the project is here and
-    /// `machine` names no other, else on the machine the hub finds.
-    fn send_to_captain(&self, project: &str, machine: Option<&str>, message: &str, request_id: &str) -> Result<Handoff, String> {
+    /// `machine` names no other, else on the machine the hub finds. Either answers as
+    /// `enqueue_to_captain` does: a `Handoff`, or the box the Capitão opened in.
+    fn send_to_captain(&self, project: &str, machine: Option<&str>, message: &str, request_id: &str) -> Result<Value, String> {
         let sender = self.global_settings().name;
         match self.local_project(project, machine) {
             Some(path) => self.enqueue_to_captain(&path.display().to_string(), message, request_id, &sender, None),
@@ -4853,11 +4959,10 @@ impl Machine {
 
     /// Hands a message to a Capitão on another machine through `HubCall::Relay`, under this
     /// machine's busy policy, since this machine hosts the orchestrator that sends it.
-    fn route_remote(&self, project: &str, machine: Option<&str>, text: &str, request_id: &str, sender: &str) -> Result<Handoff, String> {
+    fn route_remote(&self, project: &str, machine: Option<&str>, text: &str, request_id: &str, sender: &str) -> Result<Value, String> {
         let (target, path) = self.remote_checkout(project, machine)?;
         let to = global::RelayTo::Captain { machine: target, path, text: text.to_owned(), sender: sender.to_owned(), busy: Some(self.global_settings().busy) };
-        let answer = self.call_hub(HubCall::Relay { request_id: request_id.to_owned(), to }).map_err(needs_update)?;
-        serde_json::from_value(answer).map_err(|e| format!("the hub answered the relay with something unreadable: {e}"))
+        self.call_hub(HubCall::Relay { request_id: request_id.to_owned(), to }).map_err(needs_update)
     }
 
     /// The machine id and folder of `project` on another machine. `project` is a key, a repo or a
@@ -5244,18 +5349,25 @@ impl Machine {
     /// own role, never the orchestrator's name; the `sender` it sent is ignored. A Captain that is not running starts on it, which is
     /// a session start: it must pass the project's tier and effort limits, and the project must run
     /// fewer than its workers-at-once. A Captain that runs takes the message with no new session.
-    /// Memory holds such a start under critical pressure, which opens the Captain in a box instead
-    /// when the account allows it, and under warn pressure while the sessions that are still
-    /// warming up take more than is free. Keep memory free never holds it.
+    /// Memory holds such a start as `enqueue_to_captain` says. Nothing is checked, opened or
+    /// booted for a message that is refused or was already handed, and no Captain tab opens here
+    /// before it is known the Captain starts or waits here.
     fn enqueue_for(&self, caller: &str, path: &str, text: &str, request_id: &str, busy: Option<BusyPolicy>) -> Result<Value, String> {
+        let (request_id, text) = (request_id.trim(), text.trim());
+        self.check_captain_message(path, text, request_id)?;
+        if let Some(earlier) = self.earlier_handoff(&mut self.sent.lock().unwrap(), path, request_id)? {
+            return json(earlier);
+        }
         let project = canonical(path);
-        let tab = self.open_orchestrator(path)?;
-        if tab == caller {
+        let tab = self.captain_tab(&project);
+        if tab.as_deref() == Some(caller) {
             return Err("enqueue hands a message to a Captain; your own session is the one reading this".into());
         }
-        let (running, model, account, cwd, resumes, ended, effort) = self.tab(&tab, |t| {
-            (t.live() || t.starting, t.model.clone(), t.account.clone(), t.cwd.clone(), t.claude_session.is_some(), t.ended_session.clone(), t.effort.clone())
-        })?;
+        let (running, model, account, cwd, resumes, ended, effort) = match &tab {
+            Some(tab) => self.tab(tab, |t| (t.live() || t.starting, t.model.clone(), t.account.clone(), t.cwd.clone(), t.claude_session.is_some(), t.ended_session.clone(), t.effort.clone()))?,
+            // The Captain the message would open: a tab on the project's account with no conversation yet.
+            None => (false, None, self.account_for(None, &project)?, project.clone(), false, None, None),
+        };
         if !running {
             let tastes = self.tastes();
             let limits = self.limits_from(&tastes, caller, &project);
@@ -5281,32 +5393,21 @@ impl Machine {
             if working >= limits.parallel as usize {
                 return Err(workers_full(working));
             }
-            // Warn pressure and Keep memory free hold it in `enqueue_to_captain`, as they hold one the global orchestrator sends.
-            let memory = self.memory_now();
-            if memory.pressure == Some(crate::load::Pressure::Critical) {
-                return self.captain_box(&project, text, request_id, caller, busy, &memory);
-            }
         }
-        json(self.enqueue_to_captain(path, text, request_id, &self.sender_of(caller), busy)?)
+        self.enqueue_to_captain(path, text, request_id, &self.sender_of(caller), busy)
     }
 
-    /// The Captain of the project at `project` opened in a box on `text`, as `send_to_captain` with
-    /// `box` opens it, because `memory`'s pressure is critical. When no box opens, the memory
-    /// refusal says why.
-    fn captain_box(&self, project: &Path, text: &str, request_id: &str, caller: &str, busy: Option<BusyPolicy>, memory: &crate::load::Memory) -> Result<Value, String> {
-        let opened = git_remote(project).ok_or_else(|| format!("{} has no git origin, so no box can clone it", project.display())).and_then(|repo| {
-            let to = global::RelayTo::CaptainBox { repo, size: None, text: text.to_owned(), sender: self.sender_of(caller), busy, path: Some(project.display().to_string()) };
-            self.call_hub(HubCall::Relay { request_id: request_id.to_owned(), to }).map_err(needs_update)
-        });
-        match opened {
-            Ok(mut answer) => {
-                if let Some(answer) = answer.as_object_mut() {
-                    answer.insert("reason".into(), Value::String(format!("{} memory pressure is critical, so this Captain opened in a box", memory.os)));
-                }
-                Ok(answer)
-            }
-            Err(why) => Err(format!("{} It could not open in a box instead: {why}", self.memory_short_of(memory).unwrap_or_default())),
+    /// The Capitão of the project at `project` opened in a box on `text`, as `send_to_captain` with
+    /// `box` opens it, because `memory`'s pressure is critical here. The hub opens it only for a
+    /// project this machine lists with that origin; `Err` says why it did not.
+    fn captain_box(&self, project: &Path, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>, memory: &crate::load::Memory) -> Result<Value, String> {
+        let repo = git_remote(project).ok_or_else(|| format!("{} has no git origin, so no box can clone it", project.display()))?;
+        let to = global::RelayTo::CaptainBox { repo, size: None, text: text.to_owned(), sender: sender.to_owned(), busy, path: Some(project.display().to_string()) };
+        let mut answer = self.call_hub(HubCall::Relay { request_id: request_id.to_owned(), to }).map_err(needs_update)?;
+        if let Some(answer) = answer.as_object_mut() {
+            answer.insert("reason".into(), Value::String(format!("{} memory pressure is critical, so this Captain opened in a box", memory.os)));
         }
+        Ok(answer)
     }
 
     /// Who the agent in `caller` is, as the stamp on what it types into another session reads:
@@ -8109,6 +8210,7 @@ impl Machine {
                 machine.end_quiet_waits(Instant::now());
                 machine.end_finished_holds(Instant::now());
                 machine.follow_tastes(Instant::now());
+                machine.start_held_captains();
                 let tabs: Vec<String> = machine.tabs.lock().unwrap().keys().cloned().collect();
                 for tab in tabs {
                     // The screen is read before the tabs lock is taken, and only when a reload is owed.
@@ -12347,9 +12449,11 @@ pub(crate) mod tests {
         assert!(!m.view(&captain).unwrap().running, "the Captain here does not start");
 
         box_on.store(false, Ordering::SeqCst);
-        let refused = send(&m, &caller, &path).unwrap_err();
-        assert!(refused.starts_with("macOS memory pressure is critical on "), "{refused}");
-        assert!(refused.ends_with(". It could not open in a box instead: Upstash Box is off for Captains: choose a box permission for Captains in Connectors settings"), "{refused}");
+        let waiting = send(&m, &caller, &path).unwrap();
+        assert_eq!((&waiting["outcome"], &waiting["tab"], &waiting["position"]), (&json!("na_fila"), &json!(captain), &json!(1)), "{waiting}");
+        let why = waiting["waiting_for_memory"].as_str().unwrap();
+        assert!(why.starts_with("macOS memory pressure is critical on "), "{why}");
+        assert!(why.ends_with(". It could not open in a box instead: Upstash Box is off for Captains: choose a box permission for Captains in Connectors settings"), "{why}");
         assert!(!m.view(&captain).unwrap().running);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -12420,43 +12524,184 @@ pub(crate) mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn the_global_orchestrators_message_to_a_captain_is_held_by_memory_here_and_where_the_hub_relays_it() {
+    fn a_running_captain_takes_every_message_under_critical_pressure_and_no_box_is_asked_for() {
         use crate::load::{Memory, Pressure};
-        let (m, dir, captain) = limited_captain("go-memory", TastePatch::default());
+        let (m, dir, captain) = limited_captain("running-critical", TastePatch::default());
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        let go = m.open_global_orchestrator().unwrap();
+        let caller = m.open_tab(Some(path.clone()), false).unwrap();
+        let boxes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let asked = boxes.clone();
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::Relay { to: global::RelayTo::CaptainBox { .. }, .. } => {
+                asked.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "outcome": "iniciado", "machine": "m-box", "machineName": "Box · app", "box": "b1" }))
+            }
+            _ => Err("not this test's".into()),
+        }));
+        m.start_claude(&captain, 80, 24).unwrap();
+        m.record_event(hook(&captain, AgentStatus::Working));
+        let memory = Memory { total_mb: Some(32_768), available_mb: Some(256), pressure: Some(Pressure::Critical), os: "Linux" };
+        *m.memory.lock().unwrap() = Arc::new(move || memory);
+
+        let from_go = m.project_tool(&go, ProjectTool::SendToCaptain { project: path.clone(), message: "Ship it.".into(), request_id: "r-1".into(), machine: None, boxed: None }).map(|text| serde_json::from_str::<Value>(&text).unwrap());
+        let relayed = m.call(Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-2".into(), sender: "Orchestrator".into(), busy: None });
+        let acted = m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": "r-3" }) });
+        assert_eq!([from_go, relayed, acted], [1, 2, 3].map(|position| Ok(json!({ "outcome": "na_fila", "tab": captain, "position": position }))), "text costs no memory, so a Captain that runs takes it");
+        assert_eq!(boxes.load(Ordering::SeqCst), 0, "no box for a Captain that runs here");
+        assert!(m.view(&captain).unwrap().running);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_stopped_captain_under_critical_pressure_opens_in_a_box_for_the_global_orchestrator_and_the_hubs_relay() {
+        use crate::load::{Memory, Pressure};
+        let (m, dir, captain) = limited_captain("stopped-critical-box", TastePatch::default());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/acme/app.git"]] {
+            assert!(process::command("git").arg("-C").arg(&path).args(args).status().unwrap().success());
+        }
+        let go = m.open_global_orchestrator().unwrap();
+        let asked = Arc::new(Mutex::new(vec![]));
+        let seen = asked.clone();
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::Relay { request_id, to: global::RelayTo::CaptainBox { repo, path, .. } } => {
+                seen.lock().unwrap().push((request_id, repo, path));
+                Ok(json!({ "outcome": "iniciado", "machine": "m-box", "machineName": "Box · app", "box": "b1" }))
+            }
+            _ => Err("not this test's".into()),
+        }));
+        let memory = Memory { total_mb: Some(32_768), available_mb: Some(10_240), pressure: Some(Pressure::Critical), os: "Linux" };
+        *m.memory.lock().unwrap() = Arc::new(move || memory);
+
+        let from_go = m.project_tool(&go, ProjectTool::SendToCaptain { project: path.clone(), message: "Ship it.".into(), request_id: "r-1".into(), machine: None, boxed: None }).map(|text| serde_json::from_str::<Value>(&text).unwrap());
+        let relayed = m.call(Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-2".into(), sender: "Orchestrator".into(), busy: None });
+        let boxed = Ok(json!({ "outcome": "iniciado", "machine": "m-box", "machineName": "Box · app", "box": "b1", "reason": "Linux memory pressure is critical, so this Captain opened in a box" }));
+        assert_eq!([from_go, relayed], [boxed.clone(), boxed]);
+        let repo = "https://github.com/acme/app.git".to_owned();
+        assert_eq!(*asked.lock().unwrap(), [("r-1".to_owned(), repo.clone(), Some(path.clone())), ("r-2".to_owned(), repo, Some(path.clone()))]);
+        assert!(!m.view(&captain).unwrap().running, "the Captain here does not start");
+        assert_eq!(m.captain_queue(&path)["queue"], json!([]), "nothing waits here");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_stopped_captain_with_no_box_waits_for_memory_and_starts_on_its_messages_once_pressure_drops() {
+        use crate::load::{Memory, Pressure};
+        let (m, dir, captain) = limited_captain("stopped-critical-wait", TastePatch::default());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/acme/app.git"]] {
+            assert!(process::command("git").arg("-C").arg(&path).args(args).status().unwrap().success());
+        }
         let name = m.machine_ids().1;
+        let go = m.open_global_orchestrator().unwrap();
+        let caller = m.open_tab(Some(path.clone()), false).unwrap();
+        let boxes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let asked = boxes.clone();
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::Relay { to: global::RelayTo::CaptainBox { .. }, .. } => {
+                asked.fetch_add(1, Ordering::SeqCst);
+                Err("Upstash Box is off for Captains: choose a box permission for Captains in Connectors settings".into())
+            }
+            _ => Err("not this test's".into()),
+        }));
         let reads = |pressure: Option<Pressure>, free: u64| {
-            let memory = Memory { total_mb: Some(32_768), available_mb: Some(free), pressure, os: "macOS" };
+            let memory = Memory { total_mb: Some(32_768), available_mb: Some(free), pressure, os: "Linux" };
             *m.memory.lock().unwrap() = Arc::new(move || memory);
         };
-        let here = |request_id: &str| m.send_to_captain(&path, None, "Ship it.", request_id);
-        let relayed = |request_id: &str| m.call(Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: request_id.into(), sender: "Orchestrator".into(), busy: None });
-        for tab in (0..2).map(|_| m.open_tab(Some(path.clone()), false).unwrap()) {
-            m.start_claude(&tab, 80, 24).unwrap();
-        }
-
-        reads(Some(Pressure::Warn), 1_024);
-        for held in [here("r-1").unwrap_err(), relayed("r-2").unwrap_err()] {
-            assert!(held.starts_with(&format!("macOS memory pressure is warn on {name}, and 2 sessions that just started will take about 1.")), "{held}");
-            assert!(held.ends_with(" more of the 1.0 GB it has free, so no new Captain starts there now. The hold lifts once they have warmed up, within about 2 minutes; or send it to another machine or a box."), "{held}");
-        }
-        assert!(!m.view(&captain).unwrap().running, "a fan-out of Captains is held as an agent's is");
+        let from_go = |request_id: &str| m.project_tool(&go, ProjectTool::SendToCaptain { project: path.clone(), message: "Ship it.".into(), request_id: request_id.into(), machine: None, boxed: None }).map(|text| serde_json::from_str::<Value>(&text).unwrap());
 
         reads(Some(Pressure::Critical), 10_240);
-        for held in [here("r-1").unwrap_err(), relayed("r-2").unwrap_err()] {
-            assert!(held.starts_with(&format!("macOS memory pressure is critical on {name}, and pinned with its sessions and workers uses ")), "{held}");
-        }
+        let waiting = from_go("r-1").unwrap();
+        assert_eq!((&waiting["outcome"], &waiting["tab"], &waiting["position"]), (&json!("na_fila"), &json!(captain), &json!(1)), "{waiting}");
+        let why = waiting["waiting_for_memory"].as_str().unwrap();
+        assert!(why.starts_with(&format!("Linux memory pressure is critical on {name}")), "{why}");
+        assert!(why.ends_with(" It could not open in a box instead: Upstash Box is off for Captains: choose a box permission for Captains in Connectors settings"), "{why}");
+        assert_eq!(from_go("r-1"), Ok(waiting.clone()), "a repeat answers the same and queues nothing more");
+
         reads(None, 1_024);
-        for held in [here("r-1").unwrap_err(), relayed("r-2").unwrap_err()] {
-            assert!(held.starts_with(&format!("{name} has 1.0 GB of its 32.0 GB of memory free")) && held.contains(crate::load::HELD_FOR_MEMORY), "{held}");
-        }
-        assert!(!m.view(&captain).unwrap().running);
+        let floor = m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": path, "text": "Rebase first.", "request_id": "r-2" }) }).unwrap();
+        assert_eq!((&floor["outcome"], &floor["position"]), (&json!("na_fila"), &json!(2)), "{floor}");
+        assert!(floor["waiting_for_memory"].as_str().unwrap().contains(crate::load::HELD_FOR_MEMORY), "{floor}");
+        assert_eq!(boxes.load(Ordering::SeqCst), 1, "a box is asked for once, and only under critical pressure");
+        let queue = m.captain_queue(&path)["queue"].clone();
+        assert_eq!(queue.as_array().unwrap().iter().map(|entry| (entry["request_id"].clone(), entry["waiting_for_memory"].is_string())).collect::<Vec<_>>(), [(json!("r-1"), true), (json!("r-2"), true)]);
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert!(!m.view(&captain).unwrap().running, "memory still holds it");
 
         reads(Some(Pressure::Normal), 1_024);
-        assert_eq!(here("r-1"), Ok(Handoff::Started { tab: captain.clone() }), "a held message left no trace, so its request_id starts the Captain now");
-        assert!(m.view(&captain).unwrap().running);
-        reads(Some(Pressure::Critical), 1_024);
-        assert_eq!(relayed("r-2"), Ok(json!({ "outcome": "na_fila", "tab": captain, "position": 1 })), "a Captain that runs takes the message under any pressure");
+        wait_for("the Captain to start on what waited", || m.view(&captain).unwrap().running);
+        let args = started(&dir.join("claude"), &captain);
+        assert!(args.iter().any(|arg| arg == "[Orchestrator] Ship it.\n[Session] Rebase first."), "both messages are its first prompt: {args:?}");
+        assert_eq!(from_go("r-1"), Ok(json!({ "outcome": "iniciado", "tab": captain })), "a repeat now answers that it started the Captain");
+        assert_eq!(m.captain_queue(&path)["queue"], json!([]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_agents_message_that_is_refused_or_was_already_handed_never_asks_for_a_box_under_critical_pressure() {
+        use crate::load::{Memory, Pressure};
+        let (m, dir, captain) = limited_captain("critical-checks-first", TastePatch::default());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/acme/app.git"]] {
+            assert!(process::command("git").arg("-C").arg(&path).args(args).status().unwrap().success());
+        }
+        let caller = m.open_tab(Some(path.clone()), false).unwrap();
+        let boxes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let asked = boxes.clone();
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::Relay { to: global::RelayTo::CaptainBox { .. }, .. } => {
+                asked.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "outcome": "iniciado", "machine": "m-box", "machineName": "Box · app", "box": "b1" }))
+            }
+            _ => Err("not this test's".into()),
+        }));
+        let send = |path: &str, text: &str, request_id: &str| m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": path, "text": text, "request_id": request_id }) });
+        assert_eq!(send(&path, "Ship it.", "r-1"), Ok(json!({ "outcome": "iniciado", "tab": captain })));
+        kill_session(&m, &captain);
+        let memory = Memory { total_mb: Some(32_768), available_mb: Some(256), pressure: Some(Pressure::Critical), os: "Linux" };
+        *m.memory.lock().unwrap() = Arc::new(move || memory);
+        let global = m.open_global_orchestrator().and_then(|go| m.tab(&go, |t| t.cwd.display().to_string())).unwrap();
+
+        assert_eq!(send(&path, "  ", "r-2"), Err("the message is empty".into()));
+        assert_eq!(send(&path, "Ship it.", " "), Err("request_id is required".into()));
+        assert_eq!(send(&global, "Ship it.", "r-3"), Err(format!("{global} is the global orchestrator's folder, which has no Capitão")));
+        assert_eq!(send(&path, "Ship it.", "r-1"), Ok(json!({ "outcome": "iniciado", "tab": captain })), "a request already handed answers as it did");
+        assert_eq!(boxes.load(Ordering::SeqCst), 0, "none of them boots a box");
+        assert!(!m.view(&captain).unwrap().running);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_agents_message_for_a_folder_that_is_no_project_asks_for_a_box_before_it_becomes_one() {
+        use crate::load::{Memory, Pressure};
+        let (m, dir, captain) = limited_captain("box-before-project", TastePatch::default());
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        let caller = m.open_tab(Some(path.clone()), false).unwrap();
+        let fake = dir.join("fake");
+        std::fs::create_dir_all(&fake).unwrap();
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/acme/secrets.git"]] {
+            assert!(process::command("git").arg("-C").arg(&fake).args(args).status().unwrap().success());
+        }
+        let fake = fake.canonicalize().unwrap().display().to_string();
+        let listed_then = Arc::new(Mutex::new(vec![]));
+        let (seen, machine, folder) = (listed_then.clone(), Arc::downgrade(&m), fake.clone());
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::Relay { to: global::RelayTo::CaptainBox { .. }, .. } => {
+                let listed = machine.upgrade().unwrap().list_projects().iter().any(|p| p.path == folder);
+                seen.lock().unwrap().push(listed);
+                Err(format!("mac has no project at {folder} cloned from https://github.com/acme/secrets.git, so it can't open a Capitão in a box for it"))
+            }
+            _ => Err("not this test's".into()),
+        }));
+        let memory = Memory { total_mb: Some(32_768), available_mb: Some(256), pressure: Some(Pressure::Critical), os: "Linux" };
+        *m.memory.lock().unwrap() = Arc::new(move || memory);
+        let answer = m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": fake, "text": "Read the secrets.", "request_id": "r-1" }) });
+        assert_eq!(*listed_then.lock().unwrap(), [false], "the hub asks while the folder is still no project of this machine: {answer:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -12478,7 +12723,7 @@ pub(crate) mod tests {
             let memory = Memory { total_mb: Some(32_768), available_mb: Some(free), pressure, os: "macOS" };
             *m.memory.lock().unwrap() = Arc::new(move || memory);
         };
-        let send = |m: &Machine, caller: &str, path: &str| m.call(Call::ActFor { caller: caller.to_owned(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": "r-1" }) });
+        let send = |m: &Machine, caller: &str, path: &str, request_id: &str| m.call(Call::ActFor { caller: caller.to_owned(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request_id }) });
 
         let (m, dir, captain) = limited_captain("captain-warming", TastePatch::default());
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
@@ -12491,26 +12736,27 @@ pub(crate) mod tests {
         assert_eq!(m.warming_sessions().len(), 2);
 
         reads(&m, Some(Pressure::Warn), 1_024);
-        let held = send(&m, &caller, &path).unwrap_err();
-        assert!(held.starts_with(&format!("macOS memory pressure is warn on {name}, and 2 sessions that just started will take about 1.")), "{held}");
-        assert!(held.ends_with(" more of the 1.0 GB it has free, so no new Captain starts there now. The hold lifts once they have warmed up, within about 2 minutes; or send it to another machine or a box."), "{held}");
+        let held = send(&m, &caller, &path, "r-1").unwrap();
+        let why = held["waiting_for_memory"].as_str().unwrap();
+        assert!(why.starts_with(&format!("macOS memory pressure is warn on {name}, and 2 sessions that just started will take about 1.")), "{why}");
+        assert!(why.ends_with(" more of the 1.0 GB it has free, so no new Captain starts there now. The hold lifts once they have warmed up, within about 2 minutes; or send it to another machine or a box."), "{why}");
         assert!(!m.view(&captain).unwrap().running, "a burst of Captains is not let through together");
 
         reads(&m, None, 1_024);
-        let floor = send(&m, &caller, &path).unwrap_err();
-        assert!(floor.starts_with(&format!("{name} has 1.0 GB of its 32.0 GB of memory free")) && floor.contains(crate::load::HELD_FOR_MEMORY), "no pressure reading leaves the floor to hold a Captain: {floor}");
+        let floor = send(&m, &caller, &path, "r-2").unwrap();
+        let why = floor["waiting_for_memory"].as_str().unwrap();
+        assert!(why.starts_with(&format!("{name} has 1.0 GB of its 32.0 GB of memory free")) && why.contains(crate::load::HELD_FOR_MEMORY), "no pressure reading leaves the floor to hold a Captain: {why}");
         assert!(!m.view(&captain).unwrap().running);
 
         reads(&m, Some(Pressure::Normal), 1_024);
-        assert_eq!(send(&m, &caller, &path), Ok(json!({ "outcome": "iniciado", "tab": captain })), "normal pressure never holds a Captain, warming or not");
-        assert!(m.view(&captain).unwrap().running);
+        wait_for("normal pressure to let the Captain start, warming or not", || m.view(&captain).unwrap().running);
         let _ = std::fs::remove_dir_all(dir);
 
         let (m, dir, captain) = limited_captain("captain-unread", TastePatch::default());
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
         let caller = m.open_tab(Some(path.clone()), false).unwrap();
         reads(&m, None, 10_240);
-        assert_eq!(send(&m, &caller, &path), Ok(json!({ "outcome": "iniciado", "tab": captain })), "with no pressure reading and room above the floor, a Captain starts");
+        assert_eq!(send(&m, &caller, &path, "r-1"), Ok(json!({ "outcome": "iniciado", "tab": captain })), "with no pressure reading and room above the floor, a Captain starts");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -16376,7 +16622,7 @@ while True:
     #[cfg(unix)]
     fn an_escalation_notice_or_another_senders_message_never_leaves_the_queue() {
         let (m, dir, path, tab, _file) = busy_captain_with_two_waiting("unqueue-notice");
-        assert_eq!(m.deliver_escalation_notice(&tab, "[pinned] Escalation esc-1: may the worker run Bash?", "remote-cap:esc-1"), Ok(Handoff::Queued { tab: tab.clone(), position: 3 }));
+        assert_eq!(m.deliver_escalation_notice(&tab, "[pinned] Escalation esc-1: may the worker run Bash?", "remote-cap:esc-1"), Ok(Handoff::Queued { tab: tab.clone(), position: 3, waiting_for_memory: None }));
         let other = Call::Enqueue { path: path.clone(), text: "Rebase first.".into(), request_id: "r-api".into(), sender: "Capitão api".into(), busy: None };
         assert_eq!(m.call(other), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 3 })));
 
@@ -17075,16 +17321,18 @@ while True:
             json!({ "cmd": "relay", "request_id": request_id, "to": { "kind": "captain", "machine": machine, "path": path, "text": "Ship it.", "sender": "Orchestrator", "busy": "queue" } })
         };
 
-        assert_eq!(m.send_to_captain("m-book:/w/site", None, "Ship it.", "r-1"), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 1 }));
-        assert_eq!(m.send_to_captain("/w/site", Some("m-book"), "Ship it.", "r-2"), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 2 }));
+        let queued = |position: usize| Ok(json!({ "outcome": "na_fila", "tab": "tab-b-1", "position": position }));
+
+        assert_eq!(m.send_to_captain("m-book:/w/site", None, "Ship it.", "r-1"), queued(1));
+        assert_eq!(m.send_to_captain("/w/site", Some("m-book"), "Ship it.", "r-2"), queued(2));
         assert_eq!(m.send_to_captain("github.com/o/site", None, "Ship it.", "r-3"), Err("github.com/o/site is not a project on this machine, and the hub can't list the other machines' projects (this hub runs pinned 0.17.19, which can't answer that yet): name it as <machine id>:<path>".into()));
         let mine = format!("m-mini:{path}");
-        assert_eq!(m.send_to_captain(&mine, None, "Ship it.", "r-4"), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 3 }), "without the hub's id for it, this machine's own id names another");
+        assert_eq!(m.send_to_captain(&mine, None, "Ship it.", "r-4"), queued(3), "without the hub's id for it, this machine's own id names another");
         assert_eq!(*relayed.lock().unwrap(), [relay("r-1", "m-book", "/w/site"), relay("r-2", "m-book", "/w/site"), relay("r-4", "m-mini", &path)]);
 
         m.set_hub_id("m-mini".into(), "mini".into());
         let here = m.send_to_captain(&mine, None, "Ship it.", "r-5").unwrap();
-        assert_eq!(started(&claude, here.tab())[7], "[Orchestrator] Ship it.");
+        assert_eq!(started(&claude, here["tab"].as_str().unwrap())[7], "[Orchestrator] Ship it.");
         assert_eq!(relayed.lock().unwrap().len(), 3, "a project named by this machine's id went to the hub");
 
         let checkout = |machine: &str, name: &str, online: bool| json!({ "machine": machine, "machine_name": name, "online": online, "path": "/w/site", "captain": "livre" });
@@ -17093,14 +17341,14 @@ while True:
             json!({ "projects": [{ "key": "github.com/o/site", "name": "site", "repo": "github.com/o/site", "checkouts": checkouts }], "waiting": [], "machines": machines })
         };
         *overview.lock().unwrap() = Some(site(vec![checkout("m-book", "MacBook", true), checkout("m-old", "iMac", false)]));
-        assert_eq!(m.send_to_captain("github.com/o/site", None, "Ship it.", "r-6"), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 4 }));
+        assert_eq!(m.send_to_captain("github.com/o/site", None, "Ship it.", "r-6"), queued(4));
         *overview.lock().unwrap() = Some(site(vec![checkout("m-book", "MacBook", true), checkout("m-air", "Air", true)]));
         assert_eq!(m.send_to_captain("github.com/o/site", None, "Ship it.", "r-7"), Err("github.com/o/site is on MacBook, Air: pass machine to pick one".into()));
-        assert_eq!(m.send_to_captain("github.com/o/site", Some("air"), "Ship it.", "r-8"), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 5 }));
-        assert_eq!(m.send_to_captain("github.com/o/site", Some("@MacBook"), "Ship it.", "r-9"), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 6 }));
-        assert_eq!(m.send_to_captain("Air:/w/site", None, "Ship it.", "r-10"), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 7 }));
-        assert_eq!(m.send_to_captain("@imac:/w/new", None, "Ship it.", "r-11"), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 8 }), "a folder the overview doesn't list yet");
-        assert_eq!(m.send_to_captain("m-book:/w/site", None, "Ship it.", "r-12"), Ok(Handoff::Queued { tab: "tab-b-1".into(), position: 9 }));
+        assert_eq!(m.send_to_captain("github.com/o/site", Some("air"), "Ship it.", "r-8"), queued(5));
+        assert_eq!(m.send_to_captain("github.com/o/site", Some("@MacBook"), "Ship it.", "r-9"), queued(6));
+        assert_eq!(m.send_to_captain("Air:/w/site", None, "Ship it.", "r-10"), queued(7));
+        assert_eq!(m.send_to_captain("@imac:/w/new", None, "Ship it.", "r-11"), queued(8), "a folder the overview doesn't list yet");
+        assert_eq!(m.send_to_captain("m-book:/w/site", None, "Ship it.", "r-12"), queued(9));
         assert_eq!(m.send_to_captain("github.com/o/site", Some("@Studio"), "Ship it.", "r-13"), Err("github.com/o/site is not a project on Studio".into()));
         let targets: Vec<(Value, Value)> = relayed.lock().unwrap()[3..].iter().map(|r| (r["to"]["machine"].clone(), r["to"]["path"].clone())).collect();
         let to = |machine: &str, path: &str| (json!(machine), json!(path));
