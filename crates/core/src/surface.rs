@@ -252,7 +252,7 @@ pub const ACTIONS: &[Action] = &[
     n("device", Write, "Runs op against the machine's simulators and emulators.").wired().quiet(),
     n("subagent", Read, "The conversation of the subagent a session's Agent tool call tool started.").wired(),
     n("rewind", Write, "Restarts a session on a copy of its conversation that stops before the prompt before, optionally putting its files back as they were.").wired(),
-    n("fork", Write, "Opens a new tab, not started, that resumes a copy of a session's conversation through the message through. The copy keeps Full access only for a Captain, the global orchestrator or a session the user opened, in Full access.").wired(),
+    n("fork", Write, "Opens a new tab, not started, that resumes a copy of a session's conversation through the message through. The copy keeps Full access only for a Captain, the global orchestrator or a session the user opened, in Full access. A Captain, the global orchestrator, a taste chat or a connector's session is never forked this way.").wired(),
     n("save_file", Excluded, FILES),
     n("open_task", Write, "Opens a tab, not started, that resumes a delegated task's conversation."),
     n("cancel_task", Write, "Stops a delegated task that the session in tab owns."),

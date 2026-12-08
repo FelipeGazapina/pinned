@@ -9051,25 +9051,29 @@ fn a_session_in_auto_opens_no_tab_in_full_access_through_act_on_any_machine_of_i
     }
     a.client.wait_machines(&[("act-bypass-a", true), ("act-bypass-b", true)]);
     let folder = |dir: &Path, project: &str| dir.join(project).canonicalize().unwrap().display().to_string();
-    // A Captain the user opened in Full access, whose conversation has a message to fork through.
-    let captain_of = |dir: &Path, machine: &str, client: &mut Client| {
-        let captain = client.call(machine, json!({ "cmd": "open_orchestrator", "path": folder(dir, "docs") })).unwrap().as_str().unwrap().to_owned();
+    // A tab the user opened in Full access, a Captain or not, whose conversation has a message to fork through.
+    let opened_of = |dir: &Path, machine: &str, client: &mut Client, open: Value| {
+        let tab = client.call(machine, open).unwrap().as_str().unwrap().to_owned();
         let transcripts = dir.join(".claude/projects/docs");
         std::fs::create_dir_all(&transcripts).unwrap();
-        std::fs::write(transcripts.join(format!("s-{captain}.jsonl")), assistant_line("a1")).unwrap();
-        hook(dir, json!({ "kind": "agent", "status": "done", "tab": captain, "session": format!("s-{captain}") }));
-        client.wait("the Captain at the hub", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == captain.as_str() && t["bypass"] == true));
-        captain
+        std::fs::write(transcripts.join(format!("s-{tab}.jsonl")), assistant_line("a1")).unwrap();
+        hook(dir, json!({ "kind": "agent", "status": "done", "tab": tab, "session": format!("s-{tab}") }));
+        client.wait("the tab at the hub", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == tab.as_str() && t["bypass"] == true));
+        tab
     };
+    let captain_of = |dir: &Path, machine: &str, client: &mut Client| opened_of(dir, machine, client, json!({ "cmd": "open_orchestrator", "path": folder(dir, "docs") }));
+    let users_of = |dir: &Path, machine: &str, client: &mut Client| opened_of(dir, machine, client, json!({ "cmd": "open_tab", "path": folder(dir, "docs"), "bypass": true }));
     let a_captain = captain_of(&a.dir, &a.machine, &mut a.client);
     let b_captain = captain_of(&b_dir, &b_machine.id, &mut a.client);
+    let (a_users, b_users) = (users_of(&a.dir, &a.machine, &mut a.client), users_of(&b_dir, &b_machine.id, &mut a.client));
+    let no_fork = |captain: &str| Err(format!("fork is refused: {captain} is a Captain, the global orchestrator, a taste chat or a connector's session, and its copy would run as one; only the user forks it, from the app"));
     let bypass_of = |node: &Node, answer: Result<Value, String>| node.machine.view(ran(answer).as_str().unwrap()).unwrap().bypass;
     let on = |machine: Option<&str>, tab: &str, action: &str, args: Value| match machine {
         Some(machine) => act_on(&a.dir, tab, machine, action, args),
         None => act(&a.dir, tab, action, args),
     };
 
-    for (machine, node, dir, captain) in [(None, &a.node, &a.dir, &a_captain), (Some("act-bypass-b"), &b, &b_dir, &b_captain)] {
+    for (machine, node, dir, captain, users) in [(None, &a.node, &a.dir, &a_captain, &a_users), (Some("act-bypass-b"), &b, &b_dir, &b_captain, &b_users)] {
         let tabs = node.machine.tabs().len();
         for (action, args) in [("open_tab", json!({ "path": folder(dir, "site"), "bypass": true })), ("open_scratch", json!({ "bypass": true }))] {
             let refused = format!("{action} with bypass opens a session that skips its permission prompts, and only a Captain, the global orchestrator or a session the user opened, in Full access, may open one");
@@ -9079,10 +9083,12 @@ fn a_session_in_auto_opens_no_tab_in_full_access_through_act_on_any_machine_of_i
         assert!(!bypass_of(node, on(machine, &a.tab, "open_tab", json!({ "path": folder(dir, "site"), "bypass": false }))), "{machine:?}");
         assert!(!bypass_of(node, on(machine, &a.tab, "open_orchestrator", json!({ "path": folder(dir, "site") }))), "a new Captain opens in auto on {machine:?}");
         assert!(bypass_of(node, on(machine, &a.tab, "open_orchestrator", json!({ "path": folder(dir, "docs") }))), "an open Captain keeps its own mode on {machine:?}");
-        assert!(!bypass_of(node, on(machine, &a.tab, "fork", json!({ "tab": captain, "through": "a1" }))), "a Captain's copy opens in auto on {machine:?}");
+        assert_eq!(on(machine, &a.tab, "fork", json!({ "tab": captain, "through": "a1" })), no_fork(captain), "a Captain's copy on {machine:?}");
+        assert!(!bypass_of(node, on(machine, &a.tab, "fork", json!({ "tab": users, "through": "a1" }))), "a copy opens in auto for a session in auto on {machine:?}");
 
         assert!(bypass_of(node, on(machine, &a_captain, "open_tab", json!({ "path": folder(dir, "site"), "bypass": true }))), "a Captain in Full access hands it on, on {machine:?}");
-        assert!(bypass_of(node, on(machine, &a_captain, "fork", json!({ "tab": captain, "through": "a1" }))), "{machine:?}");
+        assert_eq!(on(machine, &a_captain, "fork", json!({ "tab": captain, "through": "a1" })), no_fork(captain), "a Captain's copy on {machine:?}");
+        assert!(bypass_of(node, on(machine, &a_captain, "fork", json!({ "tab": users, "through": "a1" }))), "{machine:?}");
     }
 
     // A worker a Captain started in Full access is no Captain: it hands Full access on to no one.
