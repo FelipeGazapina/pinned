@@ -177,8 +177,8 @@ pub fn authority(actor: Decider, full_access: bool, read_only: bool, subject: &S
             }
         }
         Decider::Orchestrator => match subject {
-            Subject::ToolPermission { .. } | Subject::Question { .. } | Subject::GuardedCommand { decider: Some(_), .. } => Authority::MayGrant,
-            Subject::StartupScreen { .. } | Subject::GuardedCommand { decider: None, .. } => {
+            Subject::ToolPermission { .. } | Subject::Question { .. } | Subject::GuardedCommand { decider: Some(Decider::Captain | Decider::Orchestrator), .. } => Authority::MayGrant,
+            Subject::StartupScreen { .. } | Subject::GuardedCommand { decider: None | Some(Decider::Auto), .. } => {
                 if full_access { Authority::MayGrant } else { Authority::MustSkip }
             }
         },
@@ -697,6 +697,14 @@ mod tests {
             notice,
             "[pinned] Escalation esc-1 from \"Worker\" in \"/repo\".\nGuarded command (\"delete outside the worktree\") on \"/tmp/x\":\nrm -rf /tmp/x\nReply now using mcp__pinned__decide_permission with id=\"esc-1\" and decision=\"allow\", \"deny\" (with reason), or \"escalate\" (with optional reason)."
         );
+    }
+
+    #[test]
+    fn a_guarded_command_that_names_no_ladder_tier_needs_an_orchestrator_with_full_access() {
+        let auto = Subject::GuardedCommand { command: "rm -rf /tmp/x".into(), label: "delete outside the worktree".into(), paths: vec!["/tmp/x".into()], decider: Some(Decider::Auto) };
+        assert_eq!(authority(Decider::Orchestrator, false, false, &auto), Authority::MustSkip);
+        assert_eq!(authority(Decider::Orchestrator, true, false, &auto), Authority::MayGrant);
+        assert_eq!(authority(Decider::Captain, true, false, &auto), Authority::MayReviewOrEscalate);
     }
 
     #[test]

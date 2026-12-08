@@ -17,7 +17,10 @@
 //! permission request does, unless only the owner may approve it. Who decides:
 //! - the owner alone: a force-push, a dropped database, a line that names a credential, and a
 //!   delete that reaches keys and tokens, `.env` files, `~/.colima`, a Claude home (memories and
-//!   transcripts), a local database, the home itself or a personal folder in it;
+//!   transcripts), a local database, the home, the root or a personal folder in the home. So does
+//!   a delete whose target the line hides: behind a variable, a glob before its last part or one
+//!   that could name any of these, a pipe, or a link or code that runs earlier on the line. In a
+//!   box the home, the root and the folders above keys and tokens stay the owner's too;
 //! - the Captain: a delete whose every target is a literal path strictly under `/tmp` or `$TMPDIR`,
 //!   or any literal path in a box (`PINNED_BOX=1`), on a line that hits nothing else on the list;
 //! - the Global Orchestrator: any other delete. The Captain sees it and passes it on or denies it.
@@ -36,7 +39,7 @@
 //! mode is `bypassPermissions`): the prompt showed. Launch 3, `--permission-mode auto`: the prompt
 //! showed. So `bypassPermissions` and `auto` ask too.
 
-use super::never::{hits, path_comps, secret, walk, Ask, AskCtx, NeverHit, NeverItem};
+use super::never::{hits, path_comps, secret, walk, Ask, AskCtx, NeverHit, NeverItem, Target, CREDENTIALS, ENV_FILE, KEY_FILES, SSH_KEYS};
 use super::team_hook::repo_top;
 use crate::escalation::{render_guarded_command, Decider, Outcome, Subject};
 use serde_json::{json, Value};
@@ -75,6 +78,12 @@ const OWNERS_ALONE: [(&str, &str); 19] = [
     ("Library", "personal files"),
     ("Public", "personal files"),
 ];
+/// The classes of `OWNERS_ALONE` that stay the owner's in a box: they hold keys and tokens, a Claude
+/// or Codex home's login among them.
+const IN_A_BOX: [&str; 3] = ["credentials", "memories and transcripts", "pinned's config"];
+/// Besides the credentials themselves, names a glob may not reach: the folders credentials sit
+/// in, a Claude or Codex home, and colima.
+const KEPT_NAMES: [&str; 7] = [".config", "application support", ".claude", ".codex", ".docker", "proc", ".colima"];
 /// The start of a folder name a local database server keeps its data in.
 const DATABASE_DIRS: [&str; 5] = ["postgres", "pgdata", "mysql", "mongodb", "redis"];
 const DATABASE_FILES: [&str; 4] = [".db", ".sqlite", ".sqlite3", ".duckdb"];
@@ -180,21 +189,36 @@ fn hold(payload: &str, env: &GuardEnv) -> Option<Hold> {
 }
 
 /// A delete the owner need not see: the escalation that names the lowest tier that may allow it.
-/// `None` when a target is the owner's alone.
+/// `None` when a target is the owner's alone, or the line hides it.
 fn delete_route(command: &str, found: &[NeverHit], env: &GuardEnv) -> Option<Subject> {
-    let deletes: Vec<&NeverHit> = found.iter().filter(|hit| hit.item == NeverItem::DeleteOutside).collect();
-    if deletes.iter().filter_map(|hit| hit.target.as_deref()).any(|path| owners_alone(path, env).is_some()) {
+    // The scan reads an extended glob as no glob at all.
+    if EXTGLOBS.iter().any(|glob| command.contains(glob)) {
         return None;
     }
-    let tmp: Vec<Vec<String>> = env.tmp.iter().map(|root| path_comps(&walk(root))).filter(|root| !root.is_empty() && !path_comps(&env.home).starts_with(root)).collect();
-    let scratch = |path: &Path| {
-        let path = path_comps(path);
-        tmp.iter().any(|root| path.len() > root.len() && path.starts_with(root))
-    };
-    let captain = deletes.len() == found.len()
-        && !EXTGLOBS.iter().any(|glob| command.contains(glob))
-        && deletes.iter().all(|hit| hit.literal && hit.target.as_deref().is_some_and(|path| env.in_box || scratch(path)));
-    let mut paths: Vec<String> = deletes.iter().map(|hit| hit.target.as_ref().map_or_else(|| hit.why.clone(), |path| path.display().to_string())).collect();
+    let roots = scratch_roots(env);
+    let deletes: Vec<&NeverHit> = found.iter().filter(|hit| hit.item == NeverItem::DeleteOutside).collect();
+    let mut captain = deletes.len() == found.len();
+    let mut paths = vec![];
+    for hit in &deletes {
+        match hit.target.as_ref()? {
+            Target::Path { path, literal } => {
+                if owners_alone(path, env).is_some() {
+                    return None;
+                }
+                let comps = path_comps(path);
+                let scratch = roots.iter().any(|root| comps.len() > root.len() && comps.starts_with(root));
+                captain &= *literal && (env.in_box || scratch);
+                paths.push(path.display().to_string());
+            }
+            Target::Glob { dir, pattern } => {
+                if owners_alone(dir, env).is_some() || may_name_kept(pattern) {
+                    return None;
+                }
+                captain = false;
+                paths.push(dir.join(pattern).display().to_string());
+            }
+        }
+    }
     paths.dedup();
     Some(Subject::GuardedCommand {
         command: command.to_owned(),
@@ -204,19 +228,25 @@ fn delete_route(command: &str, found: &[NeverHit], env: &GuardEnv) -> Option<Sub
     })
 }
 
-/// Why only the owner may delete `path`, if so. In a box only its keys and tokens are.
+/// `/tmp` and `$TMPDIR`, as components, but neither the root nor the home or a folder above it.
+fn scratch_roots(env: &GuardEnv) -> Vec<Vec<String>> {
+    let home = path_comps(&walk(&env.home));
+    env.tmp.iter().map(|root| path_comps(&walk(root))).filter(|root| !root.is_empty() && !home.starts_with(root)).collect()
+}
+
+/// Why only the owner may delete `path`, if so. In a box, where the rest is the box's, the home,
+/// the folders above it, and the folders that hold keys and tokens and the folders above them are
+/// still the owner's.
 fn owners_alone(path: &Path, env: &GuardEnv) -> Option<&'static str> {
     let comps = path_comps(path);
     if let Some(what) = secret(&comps) {
         return Some(what);
     }
-    if env.in_box {
-        return None;
-    }
     if path_comps(&walk(&env.home)).starts_with(&comps) {
-        return Some("personal files");
+        return Some("the home");
     }
-    let kept = OWNERS_ALONE.iter().map(|(rel, what)| (env.home.join(rel), *what)).chain(env.claude_home.clone().map(|home| (home, "memories and transcripts")));
+    let claude = env.claude_home.clone().map(|home| (home, "memories and transcripts"));
+    let kept = OWNERS_ALONE.iter().map(|(rel, what)| (env.home.join(rel), *what)).chain(claude).filter(|(_, what)| !env.in_box || IN_A_BOX.contains(what));
     // Deleting a folder deletes what is in it, so a kept folder's parents are kept too.
     for (root, what) in kept {
         let root = path_comps(&walk(&root));
@@ -224,12 +254,27 @@ fn owners_alone(path: &Path, env: &GuardEnv) -> Option<&'static str> {
             return Some(what);
         }
     }
+    if env.in_box {
+        return None;
+    }
     if comps.iter().any(|c| c == ".colima") {
         return Some("colima");
     }
-    let scratch = env.tmp.iter().any(|root| comps.starts_with(&path_comps(&walk(root))));
+    let scratch = scratch_roots(env).iter().any(|root| comps.starts_with(root));
     let database = comps.iter().any(|c| DATABASE_DIRS.iter().any(|dir| c.starts_with(dir))) || comps.last().is_some_and(|last| DATABASE_FILES.iter().any(|ext| last.ends_with(ext)));
     (database && !scratch).then_some("a local database")
+}
+
+/// Whether a name the glob `pattern` matches could be one only the owner may delete. What stands
+/// from its first glob to its last may be anything, so a doubt counts as a match.
+fn may_name_kept(pattern: &str) -> bool {
+    let head = &pattern[..pattern.find(['*', '?', '[']).unwrap_or(pattern.len())];
+    let tail = &pattern[pattern.rfind(['*', '?', ']']).map_or(pattern.len(), |at| at + 1)..];
+    let starts = |name: &str| head.starts_with(name) || name.starts_with(head);
+    let ends = |name: &str| tail.ends_with(name) || name.ends_with(tail);
+    CREDENTIALS.iter().chain(&KEPT_NAMES).any(|name| starts(name) && ends(name))
+        || SSH_KEYS.iter().chain(&DATABASE_DIRS).chain([&ENV_FILE]).any(|name| starts(name))
+        || KEY_FILES.iter().chain(&DATABASE_FILES).any(|name| ends(name))
 }
 
 fn fallback_output(command: &str, label: &str, prompts: bool) -> String {
@@ -356,6 +401,30 @@ mod tests {
         Subject::GuardedCommand { command: command.into(), label: DELETE.into(), paths: paths.iter().map(|p| p.display().to_string()).collect(), decider: Some(decider) }
     }
 
+    /// Who decides a command.
+    #[derive(Debug, PartialEq)]
+    enum Route {
+        /// The guard lets it run.
+        Free,
+        Owner,
+        Up(Decider),
+    }
+
+    /// Who decides `command` run in the worktree in default mode.
+    fn route(f: &Fx, env: &GuardEnv, command: &str) -> Route {
+        let mut sent = None;
+        let out = respond(&bash(f, command, Some("default")), env, |subject| {
+            sent = Some(subject);
+            None
+        });
+        match (held(out), sent) {
+            (None, _) => Route::Free,
+            (Some(_), None) => Route::Owner,
+            (Some(_), Some(Subject::GuardedCommand { decider: Some(decider), .. })) => Route::Up(decider),
+            (Some(_), Some(subject)) => panic!("{command} went up as {subject:?}"),
+        }
+    }
+
     /// The decision and reason of a hook's output.
     fn held(out: Option<String>) -> Option<(String, String)> {
         let out: Value = serde_json::from_str(&out?).unwrap();
@@ -377,7 +446,7 @@ mod tests {
         assert_eq!(authority(Decider::Captain, false, false, &subject.unwrap()), Authority::MayGrant);
         assert_eq!(out, Some(("allow".into(), "Approved by Captain.".into())));
 
-        let command = sub(&f, "rm -rf {tmpdir}/x/* {tmpdir}/y");
+        let command = sub(&f, "rm -rf {tmpdir}/x {tmpdir}/y");
         let (subject, out) = escalated(&f, &f.env, &command, Outcome::Deny { by: Decider::Captain, reason: "keep y".into() });
         assert_eq!(subject, Some(sent(&command, &[&f.tmpdir.join("x"), &f.tmpdir.join("y")], Decider::Captain)));
         assert_eq!(out, Some(("deny".into(), "Denied by Captain: keep y".into())));
@@ -436,27 +505,164 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn a_line_the_guard_cannot_read_for_sure_goes_to_the_orchestrator() {
+    fn a_delete_the_line_names_but_not_as_a_literal_path_under_scratch_goes_to_the_orchestrator() {
         let f = fx(false);
         std::fs::create_dir_all(f.tmpdir.join("x")).unwrap();
         std::os::unix::fs::symlink(&f.home, f.tmpdir.join("x/home")).unwrap();
         for command in [
-            "cd {tmpdir}/x & rm -rf ../src",
             "rm -rf {tmpdir}/x/../../elsewhere",
-            "rm -rf {tmpdir}/!(pinned)",
-            "rm -rf {tmpdir}/*/y",
-            "X={tmpdir}/y; rm -rf $X",
-            "ln -s ~ {tmpdir}/x/l && rm -rf {tmpdir}/x/l/*",
             "rm -rf {tmpdir}/x/home/projetos",
             "rm -rf {tmpdir}",
-            "find {tmpdir}/x | xargs rm -rf",
             "rm -rf {tmpdir}/x && git push origin main",
+            "git status && cd {tmpdir}/x && rm -rf build",
         ] {
-            let command = sub(&f, command);
-            let (subject, _) = escalated(&f, &f.env, &command, Outcome::AskHuman { reason: String::new() });
-            let Some(Subject::GuardedCommand { decider, .. }) = subject else { panic!("{command} did not go up: {subject:?}") };
-            assert_eq!(decider, Some(Decider::Orchestrator), "{command}");
+            assert_eq!(route(&f, &f.env, &sub(&f, command)), Route::Up(Decider::Orchestrator), "{command}");
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_target_the_line_hides_stays_with_the_owner() {
+        let f = fx(false);
+        std::fs::create_dir_all(f.tmpdir.join("x")).unwrap();
+        for command in [
+            "rm -rf ~owner",
+            "rm -rf \"${HOME%/}\"",
+            "D=~; rm -rf \"$D\"",
+            "X={tmpdir}/y; rm -rf $X",
+            "rm -rf {tmpdir}/x/$NAME",
+            "rm -rf {tmpdir}/*/y",
+            "rm -rf {tmpdir}/!(pinned)",
+            "find ~ | xargs rm -rf",
+            "find {tmpdir}/x | xargs rm -rf",
+            "ln -s ~ {tmpdir}/x/l && rm -rf {tmpdir}/x/l/*",
+            "ln -s ~ {tmpdir}/x/l && rm -rf {tmpdir}/x/l/projetos",
+            "python3 -c 'import os; os.symlink(\"/\", \"/tmp/l\")' && rm -rf /tmp/l/*",
+            "python3 -c 'import os; os.symlink(\"/\", \"{tmpdir}/l\")' && rm -rf {tmpdir}/l/projetos",
+            "cd {tmpdir}/x & rm -rf ../src",
+        ] {
+            assert_eq!(route(&f, &f.env, &sub(&f, command)), Route::Owner, "{command}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_box_keeps_its_home_its_root_and_every_folder_above_its_keys_for_the_owner() {
+        let f = fx(false);
+        let in_box = GuardEnv { in_box: true, claude_home: Some(f.elsewhere.join("claude-work")), ..f.env.clone() };
+        for command in [
+            "rm -rf ~",
+            "rm -rf /",
+            "rm -rf ~/*",
+            "rm -rf ~/.config",
+            "rm -rf $HOME",
+            "rm -rf {home}/..",
+            "rm -rf {elsewhere}/claude-work",
+            "rm -rf {elsewhere}",
+        ] {
+            assert_eq!(route(&f, &in_box, &sub(&f, command)), Route::Owner, "{command}");
+        }
+        assert_eq!(route(&f, &in_box, "rm -rf /tmp/x/build"), Route::Up(Decider::Captain));
+        assert_eq!(route(&f, &in_box, &sub(&f, "rm -rf {tmpdir}/x/../y")), Route::Up(Decider::Orchestrator), "a path with `..` is not literal");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_custom_claude_home_and_a_database_outside_scratch_stay_with_the_owner() {
+        let f = fx(false);
+        let claude = GuardEnv { claude_home: Some(f.elsewhere.join("claude-work")), ..f.env.clone() };
+        for command in ["rm -rf {elsewhere}/claude-work", "rm -rf {elsewhere}/claude-work/projects", "rm -rf {elsewhere}", "rm -rf {elsewhere}/pgdata", "rm -rf {elsewhere}/postgres-16", "rm -rf {elsewhere}/data/mysql", "rm -f {elsewhere}/app.duckdb"] {
+            assert_eq!(route(&f, &claude, &sub(&f, command)), Route::Owner, "{command}");
+        }
+        assert_eq!(route(&f, &claude, &sub(&f, "rm -rf {tmpdir}/pgdata")), Route::Up(Decider::Captain), "a database under scratch is scratch");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_glob_that_could_name_a_secret_or_a_database_stays_with_the_owner() {
+        let f = fx(false);
+        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
+        for command in [
+            "rm -f /tmp/x/.env*",
+            "rm -rf /tmp/x/.[s]sh",
+            "rm -f /tmp/x/*.[p]em",
+            "rm -f {elsewhere}/*.sqlite3",
+            "rm -f {elsewhere}/.env?",
+            "cd {elsewhere} && rm .envrc*",
+            "rm -rf /tmp/x/*",
+            "rm -rf /tmp/x/id_*",
+            "rm -rf /tmp/x/pg*",
+        ] {
+            assert_eq!(route(&f, &real_tmp, &sub(&f, command)), Route::Owner, "{command}");
+        }
+        let in_box = GuardEnv { in_box: true, ..real_tmp.clone() };
+        assert_eq!(route(&f, &in_box, "rm -rf /tmp/x/.[s]sh"), Route::Owner);
+        assert_eq!(route(&f, &real_tmp, "rm -f /tmp/x/build-*.log"), Route::Up(Decider::Orchestrator), "a glob that names no secret is never the Captain's");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn find_xargs_and_git_clean_outside_the_worktree_never_run_unguarded() {
+        let f = fx(false);
+        for command in [
+            "find /tmp/x -f ~/Documents -delete",
+            "find -L ~/Documents -delete",
+            "find -H ~/Documents -delete",
+            "find -P ~/Documents -delete",
+            "find ~/Documents -type f | xargs rm /tmp/x",
+            "find ~/Documents | env xargs rm -rf /tmp/x",
+            "find ~/Documents -type f | xargs rm",
+            "git -C ~/Documents clean -fdx",
+            "git -C{home}/Documents clean -fdx",
+            "git --work-tree={home}/Documents clean -fdx",
+            "git --work-tree {home}/Documents clean -fdx",
+            "cd ~ && git clean -fdx",
+        ] {
+            assert_eq!(route(&f, &f.env, &sub(&f, command)), Route::Owner, "{command}");
+        }
+        assert_eq!(route(&f, &f.env, &sub(&f, "git -C {elsewhere} clean -fdx")), Route::Up(Decider::Orchestrator));
+        assert_eq!(route(&f, &f.env, &sub(&f, "find -L {tmpdir}/x -delete")), Route::Up(Decider::Captain));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_cd_that_may_not_have_run_leaves_the_folder_unknown() {
+        let f = fx(false);
+        let real_tmp = GuardEnv { tmp: vec![PathBuf::from("/tmp")], home: PathBuf::from("/Users/owner"), ..f.env.clone() };
+        for command in [
+            "cd ~/Documents && cd /tmp | rm -rf old",
+            "cd ~/Documents; false && cd /tmp; rm -rf old",
+            "cd ~/Documents; true || cd /tmp && rm -rf old",
+            "cd ~/Documents; cd /tmp & rm -rf old",
+            "cd ~/Documents; cd /tmp/$X && rm -rf old",
+        ] {
+            assert_eq!(route(&f, &real_tmp, command), Route::Owner, "{command}");
+        }
+        assert_eq!(route(&f, &real_tmp, "cd /tmp && rm -rf old"), Route::Up(Decider::Orchestrator));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_scratch_roots_leave_out_the_root_and_every_folder_above_the_home() {
+        let f = fx(false);
+        std::fs::create_dir_all(f.tmpdir.join("h")).unwrap();
+        std::os::unix::fs::symlink(f.tmpdir.join("h"), f.elsewhere.join("home-link")).unwrap();
+        let linked_home = GuardEnv { home: f.elsewhere.join("home-link"), ..f.env.clone() };
+        assert_eq!(route(&f, &linked_home, &sub(&f, "rm -rf {tmpdir}/h/projetos/x")), Route::Up(Decider::Orchestrator), "a home under $TMPDIR through a link");
+        for root in [PathBuf::from("/"), f.home.parent().unwrap().to_owned()] {
+            let env = GuardEnv { tmp: vec![root.clone()], ..f.env.clone() };
+            assert_eq!(route(&f, &env, &sub(&f, "rm -rf {elsewhere}/pgdata")), Route::Owner, "{root:?}");
+            assert_eq!(route(&f, &env, &sub(&f, "rm -rf {elsewhere}/build")), Route::Up(Decider::Orchestrator), "{root:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_headless_worker_is_refused_when_the_ladder_ends_with_the_owner() {
+        let f = fx(true);
+        let command = sub(&f, "rm -rf {tmpdir}/x");
+        let out = respond(&bash(&f, &command, Some("default")), &f.env, |_| Some(Outcome::AskHuman { reason: "escalated by Global Orchestrator".into() }));
+        assert_eq!(held(out), Some(("deny".into(), format!("pinned held this command for the owner (delete outside the worktree): {command}\n{REPORT}"))));
     }
 
     #[test]
