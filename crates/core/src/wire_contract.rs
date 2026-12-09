@@ -779,7 +779,12 @@ fn concrete(schema: &Value, root: &Value, seen: &mut Vec<String>) -> Value {
         seen.push(reference.to_owned());
         let resolved = concrete(def, root, seen);
         seen.pop();
-        resolved
+        // Keywords beside a `$ref` apply too: a `#[serde(tag = "type")]` newtype variant puts its
+        // tag const there, and the branch is named by it.
+        match strip_key(schema, "$ref") {
+            Value::Object(siblings) if siblings.is_empty() => resolved,
+            siblings => merge_objects(&resolved, &siblings),
+        }
     } else {
         schema.clone()
     };
