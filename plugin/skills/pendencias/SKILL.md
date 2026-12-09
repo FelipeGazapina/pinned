@@ -34,12 +34,13 @@ Feche com `ask_user` e `close` os cartões de que você não precisa mais. Passe
 
 ## A página
 
-A página é o caminho de volta, e só em dois casos:
+A página é o caminho de volta, e só em três casos:
 
 - A sessão não tem a ferramenta `ask_user`, porque a máquina roda um pinned mais antigo.
 - `ask_user` responde "the hub is too old for Needs you cards".
+- `ask_user` responde "Needs you cards live on the hub, and this machine is not signed in to a hub".
 
-Nesses dois casos:
+Nesses três casos:
 
 - É sempre a mesma página, no mesmo link. Nunca publique uma página nova para uma rodada nova.
 - Procure o link com `memory_search` ("página de pendências"). Se não houver, procure com `Artifact` (`action: "list"`) uma página chamada "Pendências".
