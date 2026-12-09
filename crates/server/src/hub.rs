@@ -2058,6 +2058,12 @@ impl Account {
         self.live.lock().unwrap().machines.get(machine)?.tabs.clone()
     }
 
+    /// Whether `machine` runs pinned before `version`, or a version the hub cannot read.
+    pub fn runs_before(&self, machine: &str, version: &semver::Version) -> bool {
+        let running = self.live.lock().unwrap().machines.get(machine).map(|online| online.version.clone()).unwrap_or_default();
+        crate::self_update::release_number(&running).map_or(true, |running| running < *version)
+    }
+
     /// The projects `machine` listed, kept for when it can't list them.
     pub fn listed(&self, machine: &str, projects: Vec<ProjectView>) {
         self.projects.lock().unwrap().insert(machine.to_owned(), projects);

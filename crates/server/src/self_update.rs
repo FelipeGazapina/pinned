@@ -908,6 +908,7 @@ mod tests {
                 permission_mode: None,
                 cut_by_sleep: None,
                 spawned_by: None,
+                opened_by: None,
                 read_only: false,
             }
         };

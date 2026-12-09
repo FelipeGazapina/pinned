@@ -34,6 +34,45 @@ pub const CAPTAIN_SETTINGS: &str = "claude-settings-captain.json";
 /// The file tools the global orchestrator keeps, each held to its folders by the guard hook.
 const GUARDED: &str = "Read|Write|Edit|MultiEdit|Grep|Glob|LS";
 
+/// The files that say which MCP servers and settings a session loads, which a Captain and the
+/// Global Orchestrator may not write.
+const PROTECTED: [&str; 3] = [".mcp.json", ".claude/settings.local.json", ".claude/settings.json"];
+
+/// Whether `path` is one of the `PROTECTED` files, in any folder. macOS and Windows find a file
+/// under any case of its name, so there `.MCP.json` is `.mcp.json`, and Windows drops the dots
+/// and spaces a name ends in, so there `.mcp.json. ` is `.mcp.json` too.
+pub fn protected(path: &Path) -> bool {
+    protected_on(path, cfg!(any(target_os = "macos", windows)), cfg!(windows))
+}
+
+fn protected_on(path: &Path, any_case: bool, trims_end: bool) -> bool {
+    let name = |part: &std::ffi::OsStr| {
+        let name = part.to_string_lossy();
+        let name = if trims_end { name.trim_end_matches(['.', ' ']) } else { &name };
+        if any_case { name.to_lowercase() } else { name.to_owned() }
+    };
+    let same = |a: &std::ffi::OsStr, b: &std::ffi::OsStr| if any_case || trims_end { name(a) == name(b) } else { a == b };
+    PROTECTED.iter().any(|file| {
+        let file: Vec<_> = Path::new(file).iter().collect();
+        let tail: Vec<_> = path.iter().collect();
+        tail.len() >= file.len() && tail[tail.len() - file.len()..].iter().zip(&file).all(|(a, b)| same(a, b))
+    })
+}
+
+/// An Edit deny rule covers Write and NotebookEdit and holds in bypass mode too. `//**/` reaches
+/// the file in any folder, not only under the session's own.
+fn protected_edits() -> Vec<String> {
+    PROTECTED.iter().map(|file| format!("Edit(//**/{file})")).collect()
+}
+
+/// Bash rules that end in the written file's own name, after a space or a folder, so a read that
+/// redirects its errors (`jq . .mcp.json 2>/dev/null`) or copies the file to another name
+/// (`cp .mcp.json old.mcp.json`) stays allowed.
+fn protected_bash() -> Vec<String> {
+    const WRITES: [(&str, &str); 5] = [("*> ", "*> */"), ("tee* ", "tee*/"), ("sed -i* ", "sed -i*/"), ("cp* ", "cp*/"), ("mv* ", "mv*/")];
+    PROTECTED.iter().flat_map(|file| WRITES.iter().flat_map(move |(bare, nested)| [format!("Bash({bare}{file})"), format!("Bash({nested}{file})")])).collect()
+}
+
 /// What the harness answers to each socket line.
 type Reply = Result<String, String>;
 
@@ -57,7 +96,9 @@ pub fn write_settings(path: &Path, exe: &Path) -> std::io::Result<()> {
 /// the machine answers from the folders it may reach.
 pub fn write_global_settings(path: &Path, exe: &Path) -> std::io::Result<()> {
     let mut settings = settings(exe);
-    settings["permissions"]["deny"] = serde_json::json!(["Bash", "NotebookEdit"]);
+    let mut deny = vec!["Bash".to_owned(), "NotebookEdit".to_owned()];
+    deny.extend(protected_edits());
+    settings["permissions"]["deny"] = serde_json::json!(deny);
     settings["hooks"]["PreToolUse"] = serde_json::json!([{ "matcher": GUARDED, "hooks": [subcommand(exe, &[GUARD_SUBCOMMAND])] }]);
     std::fs::write(path, serde_json::to_vec_pretty(&settings)?)
 }
@@ -69,9 +110,13 @@ pub fn write_worker_settings(path: &Path, exe: &Path) -> std::io::Result<()> {
 }
 
 /// A Captain tab's settings (`CAPTAIN_SETTINGS`): every session's, with open questions and
-/// permission prompts escalated to the Global Orchestrator.
+/// permission prompts escalated to the Global Orchestrator, and the `PROTECTED` files kept out of its writes.
 pub fn write_captain_settings(path: &Path, exe: &Path) -> std::io::Result<()> {
-    std::fs::write(path, serde_json::to_vec_pretty(&with_captain_hooks(settings(exe), exe))?)
+    let mut settings = with_captain_hooks(settings(exe), exe);
+    let mut deny = protected_edits();
+    deny.extend(protected_bash());
+    settings["permissions"]["deny"] = serde_json::json!(deny);
+    std::fs::write(path, serde_json::to_vec_pretty(&settings)?)
 }
 
 fn with_captain_hooks(mut settings: serde_json::Value, exe: &Path) -> serde_json::Value {
@@ -1004,13 +1049,44 @@ mod tests {
         assert_eq!(compaction_of(None), None);
     }
 
+    #[test]
+    fn a_protected_file_is_protected_under_any_case_where_the_file_system_finds_it_by_any_case() {
+        for path in ["/w/.MCP.JSON", "/w/.Claude/settings.local.json", "/w/sub/.claude/Settings.json"] {
+            assert!(protected_on(Path::new(path), true, false), "{path}");
+            assert!(!protected_on(Path::new(path), false, false), "{path} is another file where case tells names apart");
+        }
+        for path in ["/w/old.mcp.json", "/w/claude/settings.json", "/w/.claude/settings.json.bak"] {
+            assert!(!protected_on(Path::new(path), true, true), "{path}");
+        }
+        #[cfg(any(target_os = "macos", windows))]
+        assert!(protected(Path::new("/w/.MCP.json")));
+        #[cfg(not(any(target_os = "macos", windows)))]
+        assert!(!protected(Path::new("/w/.MCP.json")));
+    }
+
+    #[test]
+    fn a_protected_file_is_protected_under_the_trailing_dots_and_spaces_windows_drops() {
+        for path in ["/w/.mcp.json.", "/w/.MCP.json. .", "/w/.claude/settings.json ", "/w/.claude./settings.local.json", "/w/.claude /settings.json.."] {
+            assert!(protected_on(Path::new(path), true, true), "{path}");
+            assert!(!protected_on(Path::new(path), true, false), "{path} is another file where names keep their dots and spaces");
+        }
+        #[cfg(windows)]
+        assert!(protected(Path::new("C:\\w\\.mcp.json.")));
+        #[cfg(not(windows))]
+        assert!(!protected(Path::new("/w/.mcp.json.")));
+    }
+
     #[cfg(unix)]
     #[test]
-    fn the_global_orchestrators_settings_take_bash_away_and_guard_its_file_tools() {
+    fn the_global_orchestrators_settings_guard_its_file_tools() {
         let file = std::env::temp_dir().join(format!("pinned-global-settings-{}.json", std::process::id()));
         write_global_settings(&file, Path::new("/Applications/pinned.app/Contents/MacOS/pinned")).unwrap();
         let settings: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        assert_eq!(settings["permissions"]["deny"], serde_json::json!(["Bash", "NotebookEdit"]));
+        // Claude Code's `Edit` rules hold Write, MultiEdit and NotebookEdit too, in any folder by `//**/`.
+        assert_eq!(
+            settings["permissions"]["deny"],
+            serde_json::json!(["Bash", "NotebookEdit", "Edit(//**/.mcp.json)", "Edit(//**/.claude/settings.local.json)", "Edit(//**/.claude/settings.json)"])
+        );
         assert_eq!(
             settings["hooks"]["PreToolUse"],
             serde_json::json!([{ "matcher": "Read|Write|Edit|MultiEdit|Grep|Glob|LS", "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' guard" }] }])
@@ -1039,6 +1115,7 @@ mod tests {
         assert_eq!(captain["hooks"]["PreToolUse"], serde_json::json!([question]));
         assert_eq!(captain["hooks"]["PermissionRequest"], permission);
         assert_eq!(shared["hooks"]["PreToolUse"], serde_json::Value::Null, "outside a team box the shared file has no PreToolUse");
+        captain["permissions"].as_object_mut().unwrap().remove("deny");
         for obj in [&mut worker, &mut captain] {
             let hooks = obj["hooks"].as_object_mut().unwrap();
             hooks.remove("PreToolUse");

@@ -963,6 +963,10 @@ struct Tab {
     /// reopened. A worker's news comes back here first, and goes to the project's orchestrator
     /// once this tab is closed.
     spawned_by: Option<TabId>,
+    /// The agent session whose act opened this tab: its tab here, or empty for one on another
+    /// machine. Such a tab is no session the user opened, and of agents only that session here or
+    /// the global orchestrator drives it while it is in Full access.
+    opened_by: Option<TabId>,
     /// The tab on another machine that delegated this worker here. Its end goes back through the
     /// hub, and its tab id is never looked up among this machine's tabs.
     origin: Option<crate::delegate::Origin>,
@@ -1019,6 +1023,105 @@ struct Tab {
     stopped: Option<String>,
 }
 
+/// A Captain or the Global Orchestrator: the sessions that open with bypass, and the only ones that
+/// come back with it after a restart. They, and a session the user opened, may open another with it.
+fn bypass_by_right(env: &[(String, String)]) -> bool {
+    global::is_global(env) || matches!(role_of(env), Some((Role::Orchestrator, _)))
+}
+
+/// The agent an act runs for, as `Machine::act_for` reads it.
+struct Asker {
+    /// Its session's tab, when that is on this machine.
+    tab: Option<TabId>,
+    /// It may hand on Full access: a Captain, the global orchestrator or a session the user opened, in Full access.
+    full: bool,
+    /// It is the user's global orchestrator in Full access.
+    global: bool,
+}
+
+/// What an agent's act does to a tab other than its own session's, which a call names in `tab`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Reach {
+    /// Reads it, or opens a copy of it, and changes nothing there.
+    Reads,
+    /// Changes it, or what it runs: held to `Machine::may_drive`.
+    Drives,
+    /// Reaches only the caller's own tab.
+    Own,
+}
+
+/// Every call that names a tab, by `cmd`, with what an agent's act may do to a tab that is not its own.
+const REACH: &[(&str, Reach)] = &[
+    ("board", Reach::Reads),
+    ("diff", Reach::Reads),
+    ("files", Reach::Reads),
+    ("fork", Reach::Reads),
+    ("plan", Reach::Reads),
+    ("project_scripts", Reach::Reads),
+    ("read_file", Reach::Reads),
+    ("read_session", Reach::Reads),
+    ("search", Reach::Reads),
+    ("subagent", Reach::Reads),
+    ("thread", Reach::Reads),
+    ("prompt", Reach::Drives),
+    ("regenerate_title", Reach::Drives),
+    ("restart_claude", Reach::Drives),
+    ("rewind", Reach::Drives),
+    ("save_project_scripts", Reach::Drives),
+    ("set_bypass", Reach::Drives),
+    ("set_folder", Reach::Drives),
+    ("set_model", Reach::Drives),
+    ("set_workspace", Reach::Drives),
+    ("start_claude", Reach::Drives),
+    ("stop_turn", Reach::Drives),
+    ("switch_account", Reach::Drives),
+    ("answer_questions", Reach::Own),
+    ("auto_resume", Reach::Own),
+    ("branches", Reach::Own),
+    ("cancel_task", Reach::Own),
+    ("checkout", Reach::Own),
+    ("checkout_pr", Reach::Own),
+    ("close_tab", Reach::Own),
+    ("commands", Reach::Own),
+    ("deliver_task", Reach::Own),
+    ("favicon", Reach::Own),
+    ("file_url", Reach::Own),
+    ("git", Reach::Own),
+    ("notice", Reach::Own),
+    ("open_in", Reach::Own),
+    ("open_shell", Reach::Own),
+    ("open_task", Reach::Own),
+    ("ports", Reach::Own),
+    ("pr_action", Reach::Own),
+    ("pr_candidates", Reach::Own),
+    ("pr_change", Reach::Own),
+    ("pr_comment", Reach::Own),
+    ("pr_edit", Reach::Own),
+    ("pr_guide", Reach::Own),
+    ("pr_list", Reach::Own),
+    ("pr_rerun", Reach::Own),
+    ("pr_review", Reach::Own),
+    ("pr_stack", Reach::Own),
+    ("pr_status", Reach::Own),
+    ("pull_request", Reach::Own),
+    ("refs", Reach::Own),
+    ("remote_asked", Reach::Own),
+    ("remote_ended", Reach::Own),
+    ("remote_task", Reach::Own),
+    ("resize_pty", Reach::Own),
+    ("save_file", Reach::Own),
+    ("wake", Reach::Own),
+    ("watch_pr", Reach::Own),
+    ("workspace", Reach::Own),
+    ("write_file", Reach::Own),
+    ("write_input", Reach::Own),
+];
+
+/// What an agent's act of `cmd` may do to another tab: `Reach::Own` for a call `REACH` leaves out.
+fn reach(cmd: &str) -> Reach {
+    REACH.iter().find(|(listed, _)| *listed == cmd).map_or(Reach::Own, |(_, reach)| *reach)
+}
+
 impl Tab {
     /// What the session is, as far as the memory it reaches goes: a worker in a worktree of its
     /// own is heavy, as placement counts it.
@@ -1062,6 +1165,7 @@ impl Tab {
             model: self.model.clone(),
             permission_mode: self.permission_mode.clone().filter(|_| !self.permission_unknown),
             spawned_by: None,
+            opened_by: None,
             read_only: self.read_only,
         })
     }
@@ -1125,19 +1229,57 @@ impl Tab {
         (self.permission_mode, self.read_only, self.bypass) = (Some(crate::delegate::READ_ONLY_MODE.into()), true, false);
     }
 
-    /// Whether this tab runs with full access, either by bypass flag or by reporting `bypassPermissions`.
+    /// Whether this tab runs with full access: the mode its running session last reported, else the
+    /// flag it starts with. Shift+Tab or `/permissions` moves a session in or out of
+    /// `bypassPermissions` whatever it started with, and a session that ended starts again on the flag.
     fn has_full_access(&self) -> bool {
-        !self.permission_unknown && !self.reads_only() && (self.bypass || self.permission_mode.as_deref() == Some("bypassPermissions"))
+        if self.over() {
+            return self.bypass;
+        }
+        if self.permission_unknown {
+            return false;
+        }
+        match self.permission_mode.as_deref().filter(|_| self.mode_live) {
+            Some(mode) => mode == "bypassPermissions",
+            None => self.bypass,
+        }
     }
 
-    /// What a child of this tab may do. Shift+Tab leaves the mode unknown until a hook reports it,
-    /// and an unknown mode is read-only.
+    /// Whether the tab is in Full access for who may drive it: its next start skips its permission
+    /// prompts, or its running session reported that it does. A mode Shift+Tab left unknown never
+    /// takes it out.
+    fn in_full_access(&self) -> bool {
+        self.bypass || self.has_full_access()
+    }
+
+    /// What this tab may open a session with. Shift+Tab leaves the mode unknown until a hook reports it,
+    /// and an unknown mode is read-only. Full access is a Captain's, the Global Orchestrator's or a
+    /// session the user opened to hand on.
     fn child_access(&self) -> crate::delegate::Access {
         if self.permission_unknown || self.reads_only() {
             crate::delegate::Access::ReadOnly
         } else {
-            crate::delegate::Access::derive(self.has_full_access(), false)
+            crate::delegate::Access::derive(self.has_full_access() && (bypass_by_right(&self.env) || self.opened_by_user()), false)
         }
+    }
+
+    /// A plain session, as the user opens one: no role, workflow run or taste chat, and no thread of
+    /// a delegated task, here or from another machine.
+    fn opened_by_user(&self) -> bool {
+        role_of(&self.env).is_none()
+            && !global::is_global(&self.env)
+            && !taste::is_chat(&self.env)
+            && !self.env.iter().any(|(k, _)| k == CONNECTOR_ENV)
+            && self.spawned_by.is_none()
+            && self.opened_by.is_none()
+            && self.origin.is_none()
+            && self.task.is_none()
+    }
+
+    /// A Captain, the global orchestrator, a taste chat or a connector's session: what it may do
+    /// comes with its env, which a copy of it would run with too.
+    fn has_a_standing(&self) -> bool {
+        matches!(role_of(&self.env), Some((Role::Orchestrator, _))) || global::is_global(&self.env) || taste::is_chat(&self.env) || self.env.iter().any(|(k, _)| k == CONNECTOR_ENV)
     }
 
     /// The session's mode reads only: plan, or the mode a read-only worker runs in.
@@ -1173,7 +1315,7 @@ impl Tab {
             cwd: self.cwd.display().to_string(),
             account: self.account.id.clone(),
             program: self.program,
-            bypass: self.bypass,
+            bypass: self.in_full_access(),
             running: self.live(),
             // A compaction is work: the tab reads busy, unless it waits on the user or failed.
             status: match self.status {
@@ -1206,6 +1348,7 @@ impl Tab {
             role: role.map(|(role, _)| role),
             spawned_by: self.origin.as_ref().map(|o| o.tab.clone()).or_else(|| self.spawned_by.clone()),
             spawned_on: self.origin.as_ref().map(|o| o.machine.clone()),
+            opened_by: self.opened_by.clone(),
             orchestrator_global: global::is_global(&self.env),
             taste_chat: taste::is_chat(&self.env),
             queued: queued.get(id).copied().unwrap_or_default(),
@@ -1492,6 +1635,9 @@ pub struct Machine {
     /// Arcs, so `emit` can call them without holding the lock a listener might subscribe under.
     listeners: Mutex<Vec<(u64, Arc<Listener>)>>,
     next_listener: AtomicU64,
+    /// Held from a read of the tabs until it is sent, so the hub never hears an older read after a
+    /// newer one, as a session's bypass from before Shift+Tab took it away.
+    tabs_sent: Mutex<()>,
     me: Weak<Machine>,
     gate: Mutex<Gate>,
     sync_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -1736,6 +1882,7 @@ impl Machine {
             events: Box::new(events),
             listeners: Mutex::new(vec![]),
             next_listener: AtomicU64::new(1),
+            tabs_sent: Mutex::new(()),
             me: me.clone(),
             gate: Mutex::new(Gate::default()),
             sync_waker: Mutex::new(None),
@@ -1910,7 +2057,7 @@ impl Machine {
                 }
                 Ok(Value::Null)
             }
-            Call::ActFor { caller, call } => self.act_for(&caller, call),
+            Call::ActFor { caller, call, full, global } => self.act_for(&caller, full, global, call),
             Call::Notice { tab, session, text, id } => json(self.notice(&tab, session, text, &id)),
             Call::McpServers { account, path } => {
                 let path = path.map(PathBuf::from);
@@ -2029,8 +2176,8 @@ impl Machine {
                 json(removed)
             }
             Call::SetProjectAccount { path, account } => json(self.set_project_account(&path, account)?),
-            Call::OpenOrchestrator { path } => json(self.open_orchestrator(&path)?),
-            Call::Enqueue { path, text, request_id, sender, busy } => self.enqueue_to_captain(&path, &text, &request_id, &sender, busy),
+            Call::OpenOrchestrator { path } => json(self.open_orchestrator(&path, true)?),
+            Call::Enqueue { path, text, request_id, sender, busy, bypass } => self.enqueue_to_captain(&path, &text, &request_id, &sender, busy, bypass),
             Call::CaptainQueue { path } => Ok(self.captain_queue(&path)),
             Call::Unqueue { path, request_id, sender } => json(self.unqueue_from_captain(&path, &request_id, &sender)?),
             Call::OrchestratorReport { request_id, report } => json(self.deliver_report(&request_id, &report)?),
@@ -2225,7 +2372,7 @@ impl Machine {
                 )?)
             }
             Call::Rewind { tab, before, files, cols, rows } => json(self.rewind(&tab, &before, files, cols, rows)?),
-            Call::Fork { tab, through } => json(self.fork(&tab, &through)?),
+            Call::Fork { tab, through } => json(self.fork(&tab, &through, true)?),
             Call::SaveFile { tab, path, text } => json(save_file(&self.tab(&tab, |t| t.cwd.clone())?, &path, &text)?),
             Call::WatchThreads { tabs } => {
                 self.set_watched_threads(LOCAL_VIEWER, &tabs);
@@ -2368,11 +2515,12 @@ impl Machine {
     }
 
     /// Opens a tab beside `tab` whose claude resumes its conversation through the message `through`, as
-    /// T3 Code's "Fork from this response" does, and returns the new tab's id.
-    pub fn fork(&self, tab: &str, through: &str) -> Result<TabId, String> {
-        let (cwd, account, env, bypass, read_only) = self.tab(tab, |t| (t.cwd.clone(), t.account.clone(), t.env.clone(), t.bypass, t.read_only))?;
+    /// T3 Code's "Fork from this response" does, and returns the new tab's id. The copy keeps the
+    /// tab's Full access only when `bypass`.
+    pub fn fork(&self, tab: &str, through: &str, bypass: bool) -> Result<TabId, String> {
+        let (cwd, account, env, kept, read_only) = self.tab(tab, |t| (t.cwd.clone(), t.account.clone(), t.env.clone(), t.has_full_access(), t.read_only))?;
         let new = self.fork_session(tab, thread::Cut::Through(through), true)?.ok_or("there is nothing to fork before this message")?;
-        let id = self.add_tab(cwd, account, vec!["--resume".into(), new.clone()], env, bypass, Some(new));
+        let id = self.add_tab(cwd, account, vec!["--resume".into(), new.clone()], env, bypass && kept, Some(new));
         if read_only {
             let _ = self.tab(&id, Tab::make_read_only);
         }
@@ -2476,6 +2624,12 @@ impl Machine {
             look.nudged = nudged;
             self.emit(Event::Thread { tab: id });
         }
+    }
+
+    /// Holds the tabs, so whatever reads them waits until the guard drops.
+    #[cfg(test)]
+    pub(crate) fn hold_tabs(&self) -> impl Sized + '_ {
+        self.tabs.lock().unwrap()
     }
 
     /// Every tab, in the order they opened.
@@ -3448,7 +3602,7 @@ impl Machine {
             return Err("a read-only worker cannot switch to Full access".into());
         }
         let unchanged = self.tab(tab, |t| {
-            let unchanged = t.bypass == on && t.live();
+            let unchanged = t.bypass == on && t.has_full_access() == on && t.live();
             t.bypass = on;
             unchanged.then(|| t.cwd.display().to_string())
         })?;
@@ -3945,8 +4099,9 @@ impl Machine {
         Ok(self.project_view(&path))
     }
 
-    /// The project's orchestrator tab: the one already open, else a new one, not yet started.
-    pub fn open_orchestrator(&self, path: &str) -> Result<TabId, String> {
+    /// The project's orchestrator tab: the one already open, in its own mode, else a new one, not
+    /// yet started, in Full access when `bypass`.
+    pub fn open_orchestrator(&self, path: &str, bypass: bool) -> Result<TabId, String> {
         if !Path::new(path).is_dir() {
             return Err(format!("{path} is not a folder on this machine"));
         }
@@ -3959,7 +4114,7 @@ impl Machine {
         if !account.provider.spec().harness {
             return Err(format!("account {} runs {}, which can't be a project's orchestrator", account.id, account.provider.spec().name));
         }
-        let id = self.add_tab(project.clone(), account, vec![], role_env(Role::Orchestrator, &project), false, None);
+        let id = self.add_tab(project.clone(), account, vec![], role_env(Role::Orchestrator, &project), bypass, None);
         self.emit_tabs();
         Ok(id)
     }
@@ -3978,7 +4133,7 @@ impl Machine {
         if account.provider != Provider::Claude {
             return Err(format!("account {} runs {}, which can't be the global orchestrator", account.id, account.provider.spec().name));
         }
-        let id = self.add_tab(folder, account, vec![], global::env(), false, None);
+        let id = self.add_tab(folder, account, vec![], global::env(), true, None);
         self.emit_tabs();
         Ok(id)
     }
@@ -4595,7 +4750,12 @@ impl Machine {
         self.every(COUNTS_EVERY, Machine::count_working_tabs);
     }
 
-    /// Hands `text` from `sender` to the Capitão of the project at `path`. A Capitão that runs
+    /// Hands `text` from `sender` to the Capitão of the project at `path`, opening the Capitão when
+    /// the project has none, in Full access when `full`, as one that runs no session starts on the
+    /// first message of its queue. `full` says the sender drives Full access: the user, the user's
+    /// global orchestrator in Full access on the machine that hosts it, or a session `may_drive`
+    /// let through. A Capitão in Full access takes nothing from any other, and keeps its mode.
+    /// A Capitão that runs
     /// takes it whatever the memory, since text costs none: typed now when it is idle, else queued,
     /// or refused as busy under `BusyPolicy::Refuse`. A stopped one, a sleeping one, or none yet, starts on it as
     /// its first prompt when `captain_memory_short` lets it. When memory holds that start, it opens
@@ -4604,11 +4764,11 @@ impl Machine {
     /// it (`start_held_captains`). It is refused only when it can do neither. A repeat of
     /// `request_id` answers the first outcome without typing. The ledger keeps which turn the
     /// message started, so the Capitão's reply can go back up when that turn ends.
-    pub fn enqueue_to_captain(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>) -> Result<Value, String> {
+    pub fn enqueue_to_captain(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>, full: bool) -> Result<Value, String> {
         let (request_id, text) = (request_id.trim(), text.trim());
         self.check_captain_message(path, text, request_id)?;
         // A box takes up to the hub's wait to open, and a repeat that came in meanwhile answers what it opened.
-        self.one_at_a_time(request_id, || self.enqueue_once(path, text, request_id, sender, busy))
+        self.one_at_a_time(request_id, || self.enqueue_once(path, text, request_id, sender, busy, full))
     }
 
     /// Runs `hand` while no other hand-off of `request_id` runs here.
@@ -4620,18 +4780,21 @@ impl Machine {
     }
 
     /// `enqueue_to_captain` once no other hand-off of `request_id` runs.
-    fn enqueue_once(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>) -> Result<Value, String> {
+    fn enqueue_once(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>, full: bool) -> Result<Value, String> {
         if let Some(earlier) = self.earlier_answer(&mut self.sent.lock().unwrap(), path, request_id)? {
             return Ok(earlier);
         }
         let project = canonical(path);
         let running = match self.captain_tab(&project) {
-            Some(tab) => self.tab(&tab, |t| t.runs())?,
+            Some(tab) => self.tab(&tab, |t| match !full && t.in_full_access() {
+                true => Err(full_access_only(path)),
+                false => Ok(t.runs()),
+            })??,
             None => false,
         };
         let memory = self.memory_now();
         let Some(short) = (!running).then(|| self.captain_memory_short(&memory)).flatten() else {
-            return self.hand_captain(path, text, request_id, sender, busy, None);
+            return self.hand_captain(path, text, request_id, sender, busy, full, None);
         };
         let reason = match memory.pressure {
             Some(crate::load::Pressure::Critical) => match self.captain_box(&project, text, request_id, sender, busy, &memory) {
@@ -4653,7 +4816,7 @@ impl Machine {
             },
             _ => short,
         };
-        self.hand_captain(path, text, request_id, sender, busy, Some(&reason)).map_err(|why| {
+        self.hand_captain(path, text, request_id, sender, busy, full, Some(&reason)).map_err(|why| {
             format!("{reason} Nor can the message wait here until memory lets the Capitão start: {why}. Free memory on this machine, or open the Capitão in a box, and send it again.")
         })
     }
@@ -4702,10 +4865,23 @@ impl Machine {
     /// taken a box's wait, so it is looked at again under the ledger's lock, which every hand-off
     /// takes: a Capitão that started since takes it under `busy`, and one that is still stopped
     /// waits while memory holds it.
-    fn hand_captain(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>, waiting_for_memory: Option<&str>) -> Result<Value, String> {
+    #[allow(clippy::too_many_arguments)]
+    fn hand_captain(&self, path: &str, text: &str, request_id: &str, sender: &str, busy: Option<BusyPolicy>, full: bool, waiting_for_memory: Option<&str>) -> Result<Value, String> {
         let settings = self.global_settings();
         let mut sent = self.sent.lock().unwrap();
-        let tab = self.open_orchestrator(path)?;
+        let tab = self.open_orchestrator(path, full)?;
+        let first = sent.queued_on(&tab) == 0;
+        self.tab(&tab, |t| {
+            if !full && t.in_full_access() {
+                return Err(full_access_only(path));
+            }
+            // A Capitão that runs no session, stopped or asleep, starts on the first message of its
+            // queue in that sender's access, never in the one it last ran in.
+            if first && t.session.is_none() && !t.starting {
+                t.bypass = full;
+            }
+            Ok(())
+        })??;
         let project = canonical(path);
         // What still waits for memory on a tab a restart or a close took away comes first, ahead of this message.
         self.captain_queue_tab(&mut sent, &project, false);
@@ -4836,7 +5012,7 @@ impl Machine {
         let held = sent.held_on(project);
         let tab = match self.captain_tab(project) {
             Some(tab) => tab,
-            None if open && !held.is_empty() => match self.open_orchestrator(&project.display().to_string()) {
+            None if open && !held.is_empty() => match self.open_orchestrator(&project.display().to_string(), false) {
                 Ok(tab) => tab,
                 Err(e) => {
                     eprintln!("pinned: could not open the Capitão of {} for the messages that wait for memory: {e}", project.display());
@@ -4987,10 +5163,10 @@ impl Machine {
         Ok(true)
     }
 
-    /// Resolves a permission, startup screen, or open question through Tier 0 (auto) -> Tier 1
-    /// (Captain) -> Tier 2 (Global Orchestrator) -> Tier 3 (`AskHuman`).
+    /// Resolves a permission, startup screen, or open question through Tier 1 (Captain) -> Tier 2
+    /// (Global Orchestrator) -> Tier 3 (`AskHuman`).
     pub fn escalate(&self, tab: &str, subject: crate::escalation::Subject) -> crate::escalation::Outcome {
-        use crate::escalation::{authority, fast_path, format_notice, Authority, Decider, Outcome, RelayEscalation, StartupKind, Subject, TierWait};
+        use crate::escalation::{authority, format_notice, users_only, Authority, Decider, Outcome, RelayEscalation, StartupKind, Subject, TierWait};
 
         let Ok((role_and_project, cwd, title, spawned_by, origin, is_global)) = self.tab(tab, |t| {
             (role_of(&t.env), t.cwd.clone(), t.title.clone(), t.spawned_by.clone(), t.origin.clone(), global::is_global(&t.env))
@@ -5009,6 +5185,9 @@ impl Machine {
         if matches!(&subject, Subject::StartupScreen { screen: StartupKind::Trust, .. }) && self.trusts_folder(&cwd) {
             return Outcome::Allow { by: Decider::Auto, note: Some("folder already trusted".into()) };
         }
+        if users_only(&subject) {
+            return Outcome::AskHuman { reason: "approving an MCP server is the user's decision".into() };
+        }
         let requester_is_worker = role == Role::Worker;
         let requester_is_captain = role == Role::Orchestrator;
         let project_str = project.display().to_string();
@@ -5022,12 +5201,6 @@ impl Machine {
         } else {
             None
         };
-        if let Some(cap_tab) = &local_captain {
-            let cap_full = self.tab(cap_tab, |t| t.has_full_access()).unwrap_or(false);
-            if let Some(out) = fast_path(requester_is_worker, cap_full, &subject) {
-                return out;
-            }
-        }
 
         let (id, _guard) = self.escalations.open_local(tab, subject.clone(), Decider::Captain, None);
         let mut captain_note: Option<String> = None;
@@ -5061,15 +5234,11 @@ impl Machine {
                     subject: subject.clone(),
                     captain_note: None,
                 };
-                match self.call_hub(HubCall::Relay { request_id: format!("esc-cap:{id}"), to: global::RelayTo::Escalation { escalation } }) {
-                    Ok(val) if val.as_str() == Some("auto-approved") => {
-                        return Outcome::Allow { by: Decider::Auto, note: Some("auto-approved: Captain has Full access".into()) };
-                    }
-                    Ok(_) => match self.escalations.wait_tier(&id, Decider::Captain) {
+                if self.call_hub(HubCall::Relay { request_id: format!("esc-cap:{id}"), to: global::RelayTo::Escalation { escalation } }).is_ok() {
+                    match self.escalations.wait_tier(&id, Decider::Captain) {
                         TierWait::Resolved(out) => return out,
                         TierWait::Escalate { note } => captain_note = note,
-                    },
-                    Err(_) => {}
+                    }
                 }
             }
         }
@@ -5169,9 +5338,6 @@ impl Machine {
                 if !is_captain {
                     return Err("target tab is not a Captain".into());
                 }
-                if crate::escalation::fast_path(!esc.requester_is_captain, cap_full, &esc.subject).is_some() {
-                    return Ok("auto-approved".into());
-                }
                 if authority(Decider::Captain, cap_full, cap_ro, &esc.subject) == Authority::MustSkip {
                     return Err("Captain cannot handle this escalation".into());
                 }
@@ -5231,12 +5397,13 @@ impl Machine {
 
     /// Hands `message` to `project`'s Capitão: on this machine when the project is here and
     /// `machine` names no other, else on the machine the hub finds. Either answers as
-    /// `enqueue_to_captain` does: a `Handoff`, or the box the Capitão opened in.
-    fn send_to_captain(&self, project: &str, machine: Option<&str>, message: &str, request_id: &str) -> Result<Value, String> {
+    /// `enqueue_to_captain` does: a `Handoff`, or the box the Capitão opened in. Here `full` is the
+    /// sender's word as `enqueue_to_captain` takes it; the hub reads that from the global orchestrator's tab itself.
+    fn send_to_captain(&self, project: &str, machine: Option<&str>, message: &str, request_id: &str, full: bool) -> Result<Value, String> {
         let settings = self.global_settings();
         match self.local_project(project, machine) {
             // A box it opens in takes the busy policy of the orchestrator that sends it, as `send_to_captain_box` gives it.
-            Some(path) => self.enqueue_to_captain(&path.display().to_string(), message, request_id, &settings.name, Some(settings.busy)),
+            Some(path) => self.enqueue_to_captain(&path.display().to_string(), message, request_id, &settings.name, Some(settings.busy), full),
             None => self.route_remote(project, machine, message, request_id, &settings.name),
         }
     }
@@ -5747,7 +5914,9 @@ impl Machine {
             }
             ProjectTool::SendToCaptain { project, message, request_id, machine, boxed: None } => {
                 only_global()?;
-                text_json(self.send_to_captain(&project, machine.as_deref(), &message, &request_id)?)
+                // The user's global orchestrator is the one in Full access on the machine that hosts it.
+                let full = self.tab(tab, |t| t.child_access())? == crate::delegate::Access::Full && self.global_settings().host;
+                text_json(self.send_to_captain(&project, machine.as_deref(), &message, &request_id, full)?)
             }
             ProjectTool::CaptainQueue { project, machine } => {
                 only_global()?;
@@ -5872,12 +6041,14 @@ impl Machine {
 
     /// Runs an agent's act for the session in `caller`, as the hub passes it on. A call that starts
     /// a session holds it to the delegation limits; one with no such path yet is refused. `caller`
-    /// names no tab here when the act runs on another machine than the session's.
-    fn act_for(&self, caller: &str, call: Value) -> Result<Value, String> {
+    /// names no tab here when the act runs on another machine than the session's, and `full` and
+    /// `global` are then the hub's word on it (`Asker`). A call that names a tab other than the
+    /// caller's own reaches it only as `REACH` lists.
+    fn act_for(&self, caller: &str, full: bool, global: bool, call: Value) -> Result<Value, String> {
+        let named = call.get("tab").and_then(Value::as_str).filter(|tab| *tab != caller).map(str::to_owned);
         let call: Call = serde_json::from_value(call).map_err(|e| format!("act_for: {e}"))?;
-        if let Call::StartClaude { tab, cols, rows } = call {
-            return json(self.start_for(caller, &tab, cols, rows)?);
-        }
+        let cmd = surface::cmd_of(&call);
+        let asker = self.asker(caller, full, global);
         if let Call::SetModel { tab, model, account, .. } = &call {
             // An agent moves a session only to a model its own project allows, as it starts a worker.
             // The account the session runs on after the call. A tab that is not here is refused by the call itself.
@@ -5890,40 +6061,83 @@ impl Machine {
                 limits.admit(&to, Some(model), None, &self.claude_models())?;
             }
         }
+        if let Call::Prompt { tab, .. } = &call {
+            self.may_prompt(caller, tab)?;
+        }
+        // These start a stopped tab as well as restart a running one, outside the limits.
+        if let Call::RestartClaude { tab, .. } | Call::SetModel { tab, .. } | Call::SetBypass { tab, .. } | Call::Rewind { tab, .. } | Call::SwitchAccount { tab, .. } | Call::SetWorkspace { tab, .. } = &call {
+            if !self.tab(tab, |t| t.live())? {
+                return Err(format!("{cmd} restarts a running session, and {tab} runs none: start_claude starts it as your worker"));
+            }
+        }
+        if matches!(call, Call::SetBypass { on: true, .. }) && !asker.full {
+            return Err("set_bypass on skips a session's permission prompts, and your own session asks for them".into());
+        }
+        // The gate: nothing above changed a tab, and nothing below changes another one unchecked.
+        if let Some(tab) = &named {
+            match reach(&cmd) {
+                Reach::Reads => {}
+                Reach::Drives => self.may_drive(&asker, tab, &cmd, matches!(call, Call::SetBypass { on: true, .. }))?,
+                Reach::Own => return Err(format!("{cmd} reaches only your own session, and {tab} is another")),
+            }
+        }
+        if let Call::StartClaude { tab, cols, rows } = call {
+            return json(self.start_for(caller, &tab, cols, rows)?);
+        }
         if let Call::Enqueue { path, text, request_id, busy, .. } = call {
-            return self.enqueue_for(caller, &path, &text, &request_id, busy);
+            return self.enqueue_for(&asker, caller, &path, &text, &request_id, busy);
         }
         if let Call::RunNow { run, title } = call {
             return json(self.run_now(&run, &title, Some(caller))?);
         }
         if let Call::Prompt { tab, text } = &call {
-            self.may_prompt(caller, tab)?;
             // Typing into a sleeping session wakes it, which takes memory as a start does.
             if self.tab(tab, |t| t.asleep)? {
                 if let Some(short) = self.memory_short() {
                     return Err(short);
                 }
             }
+            let sender = if asker.tab.is_none() && asker.global { self.global_settings().name } else { self.sender_of(caller) };
             // Typed text from another agent says who sent it, as enqueue's does.
-            return json(self.type_prompt(tab, &format!("[{}] {}", self.sender_of(caller), pinned_lines::guard(text))).map_err(|e| e.for_agent(tab))?);
+            return json(self.type_prompt(tab, &format!("[{sender}] {}", pinned_lines::guard(text))).map_err(|e| e.for_agent(tab))?);
         }
         if matches!(call, Call::OpenGlobalOrchestrator) && !self.tab(caller, |t| global::is_global(&t.env)).unwrap_or(false) {
             return Err("open_global_orchestrator is for the global orchestrator's own session".into());
         }
-        let cmd = surface::cmd_of(&call);
+        // Full access is a Captain's, the global orchestrator's or a session's the user opened to hand on.
+        let by = asker.tab.clone().unwrap_or_default();
+        match call {
+            Call::OpenTab { bypass: true, .. } | Call::OpenScratch { bypass: true } if !asker.full => return Err(format!("{cmd} with bypass opens a session that skips its permission prompts, and only a Captain, the global orchestrator or a session the user opened, in Full access, may open one")),
+            Call::OpenOrchestrator { path } => return json(self.open_captain_for(&asker, &path)?),
+            Call::Fork { tab, .. } if self.tab(&tab, |t| t.has_a_standing()).unwrap_or(false) => {
+                return Err(format!("fork is refused: {tab} is a Captain, the global orchestrator, a taste chat or a connector's session, and its copy would run as one; only the user forks it, from the app"))
+            }
+            Call::Fork { tab, through } => return json(self.opened_for(&by, self.fork(&tab, &through, asker.full)?)),
+            Call::OpenTab { path, bypass } => return json(self.opened_for(&by, self.open_tab(path, bypass)?)),
+            Call::OpenScratch { bypass } => return json(self.opened_for(&by, self.open_scratch(bypass)?)),
+            _ => {}
+        }
         if matches!(call, Call::ActFor { .. }) || surface::of_cmd(surface::Side::Node, &cmd).is_some_and(|action| action.starts_work) {
             return Err(format!("{cmd} starts work, and nothing holds it to the limits yet"));
         }
-        // These start a stopped tab as well as restart a running one, outside the limits.
+        // A sleeping tab runs no process either, and waking it takes memory as a start does.
         if let Call::RestartClaude { tab, .. } | Call::SetModel { tab, .. } | Call::SetBypass { tab, .. } | Call::Rewind { tab, .. } | Call::SwitchAccount { tab, .. } | Call::SetWorkspace { tab, .. } = &call {
             if !self.tab(tab, |t| t.runs())? {
                 return Err(format!("{cmd} restarts a running session, and {tab} runs none: start_claude starts it as your worker"));
             }
         }
-        if matches!(call, Call::SetBypass { on: true, .. }) && self.tab(caller, |t| t.child_access())? != crate::delegate::Access::Full {
-            return Err("set_bypass on skips a session's permission prompts, and your own session asks for them".into());
-        }
         self.call(call)
+    }
+
+    /// Who asks through `act_for`: the session in `caller` when it is here, the global orchestrator
+    /// only while this machine hosts it, else the one on another machine that the hub's `full` and
+    /// `global` speak for, as the hub checks the host.
+    fn asker(&self, caller: &str, full: bool, global: bool) -> Asker {
+        match self.tab(caller, |t| (t.child_access() == crate::delegate::Access::Full, global::is_global(&t.env))) {
+            // The user's global orchestrator is the one on the machine that hosts it.
+            Ok((full, is_global)) => Asker { tab: Some(caller.to_owned()), full, global: full && is_global && self.global_settings().host },
+            Err(_) => Asker { tab: None, full: full || global, global },
+        }
     }
 
     /// Whether the session in `caller` may type a prompt into `tab`: a session of another kind than
@@ -5942,14 +6156,57 @@ impl Machine {
         }
     }
 
+    /// Marks `tab`, which an agent's act just opened, as opened by the session `by` (empty: one on
+    /// another machine), so it is never taken for one the user opened. Answers the tab.
+    fn opened_for(&self, by: &str, tab: TabId) -> TabId {
+        let _ = self.tab(&tab, |t| t.opened_by = Some(by.to_owned()));
+        self.emit_tabs();
+        tab
+    }
+
+    /// The Captain of `path` for an agent's act: the one already open, in its own mode, else a new
+    /// one `asker` opened, in Full access when `asker` may hand that on.
+    fn open_captain_for(&self, asker: &Asker, path: &str) -> Result<TabId, String> {
+        let opens = self.find_tab(&role_env(Role::Orchestrator, &canonical(path))).is_none();
+        let tab = self.open_orchestrator(path, asker.full)?;
+        Ok(if opens { self.opened_for(asker.tab.as_deref().unwrap_or_default(), tab) } else { tab })
+    }
+
+    /// Whether `asker` may change `tab` as `cmd` does; `turns_on` says the call puts the tab in Full
+    /// access. A tab in Full access (`Tab::in_full_access`) takes that only from the user, whose app
+    /// never comes through here, the user's global orchestrator in Full access, or the session in
+    /// Full access here that opened it or started it as its worker.
+    fn may_drive(&self, asker: &Asker, tab: &str, cmd: &str, turns_on: bool) -> Result<(), String> {
+        let (full, openers) = self.tab(tab, |t| (t.in_full_access(), [t.opened_by.clone(), t.spawned_by.clone()]))?;
+        if !(full || turns_on) || asker.global {
+            return Ok(());
+        }
+        let is = if full { "runs" } else { "would run" };
+        let why = match &asker.tab {
+            None => {
+                return Err(format!(
+                    "{cmd} is refused: {tab} {is} in Full access on that machine, skipping its permission prompts, and from another machine only the user's global orchestrator in Full access may type into it, wake, start or restart it"
+                ))
+            }
+            Some(_) if !asker.full => "your own session asks for permissions".to_owned(),
+            Some(by) if openers.iter().flatten().any(|opener| opener == by) => return Ok(()),
+            Some(_) => format!("{tab} is no worker your session started"),
+        };
+        Err(format!(
+            "{cmd} is refused: {tab} {is} in Full access, skipping its permission prompts, and only the user, the global orchestrator in Full access or the session in Full access that started it may type into it, wake, start or restart it; {why}"
+        ))
+    }
+
     /// Hands `text` to the Captain of `path` for the agent in `caller`, labelled with the caller's
     /// own role, never the orchestrator's name; the `sender` it sent is ignored. A Captain that is not running starts on it, which is
     /// a session start: it must pass the project's tier and effort limits, and the project must run
     /// fewer than its workers-at-once. A Captain that runs takes the message with no new session.
+    /// A Captain it opens follows the caller's access. One in Full access that the caller may not
+    /// drive (`may_drive`) takes no message, running, asleep or stopped, and keeps its mode.
     /// Memory holds such a start as `enqueue_to_captain` says. Nothing is checked, opened or
     /// booted for a message that is refused or was already handed, and no Captain tab opens here
     /// before it is known the Captain starts or waits here.
-    fn enqueue_for(&self, caller: &str, path: &str, text: &str, request_id: &str, busy: Option<BusyPolicy>) -> Result<Value, String> {
+    fn enqueue_for(&self, asker: &Asker, caller: &str, path: &str, text: &str, request_id: &str, busy: Option<BusyPolicy>) -> Result<Value, String> {
         let (request_id, text) = (request_id.trim(), text.trim());
         self.check_captain_message(path, text, request_id)?;
         if let Some(earlier) = self.earlier_answer(&mut self.sent.lock().unwrap(), path, request_id)? {
@@ -5960,10 +6217,13 @@ impl Machine {
         if tab.as_deref() == Some(caller) {
             return Err("enqueue hands a message to a Captain; your own session is the one reading this".into());
         }
-        let (running, model, account, cwd, resumes, ended, effort) = match &tab {
-            Some(tab) => self.tab(tab, |t| (t.runs(), t.model.clone(), t.account.clone(), t.cwd.clone(), t.claude_session.is_some(), t.ended_session.clone(), t.effort.clone()))?,
+        if let Some(tab) = &tab {
+            self.may_drive(asker, tab, "enqueue", false)?;
+        }
+        let (running, full, model, account, cwd, resumes, ended, effort) = match &tab {
+            Some(tab) => self.tab(tab, |t| (t.runs(), t.in_full_access(), t.model.clone(), t.account.clone(), t.cwd.clone(), t.claude_session.is_some(), t.ended_session.clone(), t.effort.clone()))?,
             // The Captain the message would open: a tab on the project's account with no conversation yet.
-            None => (false, None, self.account_for(None, &project)?, project.clone(), false, None, None),
+            None => (false, asker.full, None, self.account_for(None, &project)?, project.clone(), false, None, None),
         };
         if !running {
             let tastes = self.tastes();
@@ -5991,7 +6251,11 @@ impl Machine {
                 return Err(workers_full(working));
             }
         }
-        self.enqueue_to_captain(path, text, request_id, &self.sender_of(caller), busy)
+        let handed = self.enqueue_to_captain(path, text, request_id, &self.sender_of(caller), busy, full);
+        if let (None, Some(opened)) = (&tab, self.captain_tab(&project)) {
+            self.opened_for(asker.tab.as_deref().unwrap_or_default(), opened);
+        }
+        handed
     }
 
     /// The Capitão of the project at `project` opened in a box on `text`, as `send_to_captain` with
@@ -7003,7 +7267,7 @@ impl Machine {
             return vec![];
         };
         let now = unix_now();
-        let restored: Vec<(TabId, Option<String>)> = sessions::load(file)
+        let restored: Vec<(TabId, Option<String>, Option<String>)> = sessions::load(file)
             .into_iter()
             .filter(|s| s.cwd.is_dir())
             .filter_map(|s| {
@@ -7012,8 +7276,13 @@ impl Machine {
                 let (launch, resume_at) = s.reopen(now, account.provider);
                 // A read-only worker resumes in the mode it started in, so its children stay read-only.
                 let read_only = s.read_only;
-                let mode = if read_only { Some(crate::delegate::READ_ONLY_MODE.to_owned()) } else { s.permission_mode };
-                let id = self.add_tab(s.cwd, account, launch, s.env, s.bypass, Some(s.session));
+                // Bypass comes back only for an entry whose env names a Captain or the Global Orchestrator,
+                // so a tab the user opened comes back asking for permissions. sessions.json is a file any
+                // session can write, and the env is read from the same file: this keeps an entry that only
+                // sets its own bypass out of Full access, and does not stop one that also writes that env.
+                let bypass = s.bypass && bypass_by_right(&s.env);
+                let mode = if read_only { Some(crate::delegate::READ_ONLY_MODE.to_owned()) } else { s.permission_mode.filter(|mode| bypass || mode != "bypassPermissions") };
+                let id = self.add_tab(s.cwd, account, launch, s.env, bypass, Some(s.session));
                 let _ = self.tab(&id, |t| {
                     (t.interrupted, t.resume_at, t.held_at_limit, t.model, t.permission_mode, t.asleep, t.cut_by_sleep) = (s.interrupted, resume_at, s.held, s.model, mode, !s.interrupted, s.cut_by_sleep);
                     t.tally.resumed();
@@ -7021,19 +7290,22 @@ impl Machine {
                         t.make_read_only();
                     }
                 });
-                Some((id, s.spawned_by))
+                Some((id, s.spawned_by, s.opened_by))
             })
             .collect();
         {
             let mut tabs = self.tabs.lock().unwrap();
-            for (id, parent) in &restored {
-                let parent = parent.as_ref().and_then(|session| tabs.iter().find(|(other, t)| *other != id && t.claude_session.as_ref() == Some(session)).map(|(other, _)| other.clone()));
+            for (id, parent, opener) in &restored {
+                let tab_of = |session: &String| tabs.iter().find(|(other, t)| *other != id && t.claude_session.as_ref() == Some(session)).map(|(other, _)| other.clone());
+                let parent = parent.as_ref().and_then(tab_of);
+                // An opener that did not come back leaves the tab an agent's still, driven by none of its own.
+                let opener = opener.as_ref().map(|session| tab_of(session).unwrap_or_default());
                 if let Some(tab) = tabs.get_mut(id) {
-                    tab.spawned_by = parent;
+                    (tab.spawned_by, tab.opened_by) = (parent, opener);
                 }
             }
         }
-        let ids: Vec<TabId> = restored.into_iter().map(|(id, _)| id).collect();
+        let ids: Vec<TabId> = restored.into_iter().map(|(id, ..)| id).collect();
         // A turn that asked before the restart still waits on the user.
         for id in ids.iter().filter(|id| self.tab(id, |t| !t.interrupted).unwrap_or(false)) {
             self.note_question(id, self.last_reply(id));
@@ -7572,7 +7844,7 @@ impl Machine {
         self.delegates.set_remote(&task.id, RemoteTarget { machine: String::new(), name: place, tab: None, looked: None, waiting: None });
         // The request already carries what its profile set, and an older machine refuses a name.
         request.profile = None;
-        let asked = HubCall::Delegate { tab: tab.clone(), task: task.id.clone(), request: Box::new(request), repo, access: ceiling, delegator, limits: held };
+        let asked = HubCall::Delegate { tab: tab.clone(), task: task.id.clone(), request: Box::new(request), repo, access, delegator, limits: held };
         let begun = Instant::now();
         match self.call_hub(asked.clone()) {
             Ok(answer) => {
@@ -8049,7 +8321,7 @@ impl Machine {
             let id = caller.task.clone().unwrap_or_default();
             let task = self.delegates.lineage(&id).ok_or_else(|| format!("no task {id}"))?;
             let auth = self.accounts.get(&task.account).map(|account| account.auth).unwrap_or_default();
-            ChildParent { parent: Parent::Task(id), caller_key: caller.key(), client_request_id: request.client_request_id.clone(), tab: None, origin: None, account: Some(task.account), inherited_model: task.model, provider: task.provider, auth, cwd: task.cwd, ceiling: task.access, limits, parallel, delegator, placed }
+            ChildParent { parent: Parent::Task(id), caller_key: caller.key(), client_request_id: request.client_request_id.clone(), tab: None, origin: None, account: Some(task.account), inherited_model: task.model, provider: task.provider, auth, cwd: task.cwd, ceiling: crate::delegate::tighten(crate::delegate::Access::Auto, task.access), limits, parallel, delegator, placed }
         };
         self.launch_child(side, tool, request)
     }
@@ -8960,7 +9232,7 @@ impl Machine {
             self.tab(tab, |t| (t.account.clone(), t.model.clone(), t.child_access())).unwrap_or_else(|_| (Account::builtin(Provider::Claude), None, Access::Auto))
         } else if let Some(lineage) = task.filter(|task| !task.is_empty()).and_then(|id| self.delegates.lineage(id)) {
             let account = self.accounts.get(&lineage.account).unwrap_or_else(|| Account::builtin(lineage.provider));
-            (account, lineage.model, lineage.access)
+            (account, lineage.model, crate::delegate::tighten(Access::Auto, lineage.access))
         } else {
             (Account::builtin(Provider::Claude), None, Access::Auto)
         };
@@ -9190,6 +9462,7 @@ impl Machine {
             model: None,
             made: None,
             spawned_by: None,
+            opened_by: None,
             origin: None,
             task: None,
             turn: None,
@@ -9227,7 +9500,14 @@ impl Machine {
     }
 
     fn emit_tabs(&self) {
-        self.emit(Event::Tabs { tabs: self.tabs() });
+        self.send_tabs(|tabs| self.emit(Event::Tabs { tabs }));
+    }
+
+    /// Reads the tabs and hands them to `send` in the order of the reads: a listener must not read or
+    /// send the tabs again from inside `send`.
+    pub fn send_tabs(&self, send: impl FnOnce(Vec<TabView>)) {
+        let _in_order = self.tabs_sent.lock().unwrap();
+        send(self.tabs());
     }
 
     /// The tab's session ended by itself with exit `code`, or was killed: a cancel of the task
@@ -9263,8 +9543,10 @@ impl Machine {
         let Some(file) = self.sessions_file.as_ref().filter(|_| !self.quitting.load(Ordering::SeqCst)) else { return };
         let saved: Vec<sessions::Saved> = {
             let tabs = self.tabs.lock().unwrap();
-            let parent_session = |t: &Tab| tabs.get(t.spawned_by.as_ref()?)?.claude_session.clone();
-            let mut open: Vec<(u32, sessions::Saved)> = tabs.iter().filter_map(|(id, t)| Some((tab_number(id), sessions::Saved { spawned_by: parent_session(t), ..t.saved()? }))).collect();
+            let session_of = |tab: &Option<TabId>| tabs.get(tab.as_ref()?)?.claude_session.clone();
+            let opener = |t: &Tab| t.opened_by.as_ref().map(|_| session_of(&t.opened_by).unwrap_or_default());
+            let mut open: Vec<(u32, sessions::Saved)> =
+                tabs.iter().filter_map(|(id, t)| Some((tab_number(id), sessions::Saved { spawned_by: session_of(&t.spawned_by), opened_by: opener(t), ..t.saved()? }))).collect();
             open.sort_by_key(|(n, _)| *n);
             open.into_iter().map(|(_, s)| s).collect()
         };
@@ -9525,12 +9807,16 @@ impl Machine {
             }
             t.message = event.message.clone().filter(|_| event.status == AgentStatus::NeedsInput);
             let mode_before = (t.permission_unknown, t.permission_mode.clone());
-            if event.permission_mode.is_some() {
-                t.permission_mode = event.permission_mode.clone();
+            let bypass_before = t.bypass;
+            if let Some(mode) = &event.permission_mode {
+                t.permission_mode = Some(mode.clone());
                 t.permission_unknown = false;
                 t.mode_live = true;
+                // A session moved out of Full access, as with Shift+Tab, stays out of it through sleep, a
+                // restart and a restore. Only set_bypass, the user's switch, gives it back.
+                t.bypass &= mode == "bypassPermissions";
             }
-            before != (t.interrupted, t.resume_at, t.held_at_limit, t.cut_by_sleep) || mode_before != (t.permission_unknown, t.permission_mode.clone())
+            before != (t.interrupted, t.resume_at, t.held_at_limit, t.cut_by_sleep) || mode_before != (t.permission_unknown, t.permission_mode.clone()) || bypass_before != t.bypass
         });
         if changed == Ok(true) {
             self.save_sessions();
@@ -9983,6 +10269,13 @@ fn signed_as(sender: &str, default: String) -> String {
     } else {
         global::Settings { name: sender.to_owned(), ..global::Settings::default() }.cleaned().name
     }
+}
+
+/// The refusal of a message for the Capitão of `path`, in Full access, from a sender who does not drive Full access.
+fn full_access_only(path: &str) -> String {
+    format!(
+        "the Capitão of {path} runs in Full access, skipping its permission prompts, and takes a message only from the user or their global orchestrator in Full access on the machine that hosts it: ask the user to send it, or to put the global orchestrator in Full access"
+    )
 }
 
 fn needs_update(e: String) -> String {
@@ -10679,6 +10972,44 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A tab an agent's act opened is one still after a restart, never one the user opened: its
+    /// opener, restored too, is its opener again, and one whose opener was on another machine
+    /// stays opened from there.
+    #[test]
+    #[cfg(unix)]
+    fn a_tab_an_agents_act_opened_stays_one_after_a_restart() {
+        let root = temp("restore-opened");
+        let app = root.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        let before = accounts_machine(&root);
+        let open = |session: &str, env: Vec<(String, String)>, by: Option<&str>| {
+            let tab = before.add_tab(app.clone(), Account::builtin(Provider::Claude), vec![], env, true, Some(session.into()));
+            before.tab(&tab, |t| t.opened_by = by.map(str::to_owned)).unwrap();
+            tab
+        };
+        let captain = open("s-captain", role_env(Role::Orchestrator, &app), None);
+        open("s-opened", vec![], Some(&captain));
+        open("s-remote", vec![], Some(""));
+        open("s-plain", vec![], None);
+        before.quit();
+
+        let after = accounts_machine(&root);
+        let tabs = after.restore_tabs();
+        let opened: Vec<_> = tabs.iter().map(|id| after.tab(id, |t| (t.claude_session.clone().unwrap(), t.opened_by.clone(), t.opened_by_user())).unwrap()).collect();
+        assert_eq!(
+            opened,
+            [
+                ("s-captain".to_owned(), None, false),
+                ("s-opened".to_owned(), Some(tabs[0].clone()), false),
+                ("s-remote".to_owned(), Some(String::new()), false),
+                ("s-plain".to_owned(), None, true),
+            ],
+            "a tab an agent opened came back as one the user opened"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// The tray's Quit and an update's restart call `quit`, then Tauri's ExitRequested calls it again.
     #[test]
     #[cfg(unix)]
@@ -10779,7 +11110,7 @@ pub(crate) mod tests {
         let m = Machine::new(Launch { sock: sock.clone(), bins: BTreeMap::from([(Provider::Claude, thread_claude(&dir))]), ..launch() }, Some(dir.join("config")), None, |_| {});
         m.listen(|_| Err("not the machine's".into())).unwrap();
         let path = m.open_project(project).display().to_string();
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
         m.tab(&captain, |t| t.tally.costs.insert(1, 0.84)).unwrap();
         let start = |parent: Parent, title: &str, provider: Provider, model: &str| {
             m.delegates
@@ -12809,13 +13140,15 @@ pub(crate) mod tests {
 
         let (m, dir, captain) = limited_captain("ended-flags-captain", TastePatch { default_effort: Some(taste::Effort::Low), ..TastePatch::default() });
         let (claude, path, work) = (dir.join("claude"), dir.join("app").display().to_string(), m.accounts.get("work").unwrap());
-        m.tab(&captain, |t| t.account = work).unwrap();
+        m.tab(&captain, |t| (t.account, t.bypass) = (work, false)).unwrap();
         m.start_claude(&captain, 80, 24).unwrap();
         started(&claude, &captain);
         keep_transcript(&dir.join("config/accounts/work"), "s1");
         m.record_event(AgentEvent { permission_mode: Some("plan".into()), ..hook(&captain, AgentStatus::Done) });
         kill_session(&m, &captain);
-        assert_eq!(enqueue(&m, &path, "Where are we?", "r-1"), Ok(json!({ "outcome": "iniciado", "tab": captain })));
+        // From a global orchestrator out of Full access: one in it would start the Captain in Full access instead.
+        let asking = Call::Enqueue { path: path.clone(), text: "Where are we?".into(), request_id: "r-1".into(), sender: String::new(), busy: None, bypass: false };
+        assert_eq!(m.call(asking), Ok(json!({ "outcome": "iniciado", "tab": captain })));
         let (args, resumed) = (started(&claude, &captain), [&as_it_ran[..], &["[Orchestrator] Where are we?"]].concat());
         assert!(args.windows(resumed.len()).any(|flags| flags == resumed), "a message to a Captain: {args:?}");
         let _ = std::fs::remove_dir_all(dir);
@@ -13015,7 +13348,8 @@ pub(crate) mod tests {
         let high = TastePatch { default_effort: Some(taste::Effort::High), ..TastePatch::default() };
         let (m, dir, captain) = limited_captain("ended-max-effort", high);
         let (claude, path, work) = (dir.join("claude"), dir.join("app").display().to_string(), m.accounts.get("work").unwrap());
-        m.tab(&captain, |t| t.account = work).unwrap();
+        // The caller below runs in auto, which starts no Captain in Full access.
+        m.tab(&captain, |t| (t.account, t.bypass) = (work, false)).unwrap();
         m.start_claude(&captain, 80, 24).unwrap();
         started(&claude, &captain);
         keep_transcript(&dir.join("config/accounts/work"), "s1");
@@ -13023,7 +13357,7 @@ pub(crate) mod tests {
         kill_session(&m, &captain);
 
         let caller = m.open_tab(Some(path.clone()), false).unwrap();
-        let send = |request: &str| m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request }) });
+        let send = |request: &str| m.call(Call::ActFor { caller: caller.clone(), full: false, global: false, call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request }) });
         m.set_local_taste(&TasteScope::Captains, TastePatch { default_effort: Some(taste::Effort::Low), max_effort: Some(taste::Effort::Medium), ..TastePatch::default() }).unwrap();
         assert_eq!(send("r-1"), Err("effort high is above medium, the most this project allows. Ask for medium or less, or raise Max effort in Settings › Way of working".into()));
         assert!(!m.view(&captain).unwrap().running, "a refused message starts nothing");
@@ -13039,7 +13373,8 @@ pub(crate) mod tests {
         let path = dir.join("app").display().to_string();
         let allow = |max: taste::Effort| m.set_local_taste(&TasteScope::Captains, TastePatch { default_effort: Some(taste::Effort::Low), max_effort: Some(max), ..TastePatch::default() }).unwrap();
         allow(taste::Effort::Medium);
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
+        m.tab(&captain, |t| t.bypass = false).unwrap();
         m.start_claude(&captain, 80, 24).unwrap();
         assert!(started(&pinned, &captain).windows(2).any(|flags| flags == ["--effort", "low"]));
         let transcript = keep_transcript(&dir.join("config/accounts/google"), "s1");
@@ -13047,7 +13382,7 @@ pub(crate) mod tests {
             append(&transcript, &[json!({ "type": "agent-session", "sessionId": "s1", "agentSession": "acp-1", "owner": "s1", "model": "gemini-3.8-flash", "effort": effort })]);
         }
         let caller = m.open_tab(Some(path.clone()), false).unwrap();
-        let send = |request: &str| m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request }) });
+        let send = |request: &str| m.call(Call::ActFor { caller: caller.clone(), full: false, global: false, call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request }) });
         for (refused, sent) in [("r-1", "r-2"), ("r-3", "r-4")] {
             for status in [AgentStatus::Working, AgentStatus::Done] {
                 m.record_event(hook(&captain, status));
@@ -13064,6 +13399,27 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A Captain in Full access that runs no session, stopped or asleep, starts for none of the
+    /// sessions that may not drive it, in auto or in Full access: the message is refused, nothing
+    /// starts, and it keeps its Full access, also in what it saves.
+    #[test]
+    #[cfg(unix)]
+    fn an_agents_enqueue_starts_no_captain_left_in_full_access() {
+        let (m, dir, captain) = limited_captain("enqueue-full-access", TastePatch::default());
+        let (path, work, claude) = (dir.join("app").display().to_string(), m.accounts.get("work").unwrap(), dir.join("claude"));
+        m.tab(&captain, |t| (t.account, t.bypass) = (work, true)).unwrap();
+        for (caller_bypass, asleep, request) in [(false, false, "r-1"), (true, false, "r-2"), (false, true, "r-3")] {
+            m.tab(&captain, |t| t.asleep = asleep).unwrap();
+            let caller = m.open_tab(Some(path.clone()), caller_bypass).unwrap();
+            let sent = m.call(Call::ActFor { caller, full: false, global: false, call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request }) });
+            let why = if caller_bypass { format!("{captain} is no worker your session started") } else { "your own session asks for permissions".to_owned() };
+            assert_eq!(sent, refused_on_full("enqueue", &captain, "runs", &why));
+            assert!(m.view(&captain).unwrap().bypass && m.tab(&captain, |t| t.bypass && t.session.is_none()).unwrap(), "a session with bypass {caller_bypass} started the Captain or took it out of Full access");
+            assert!(!PathBuf::from(format!("{}.{captain}", claude.display())).exists(), "a session with bypass {caller_bypass} started the Captain");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     #[cfg(unix)]
     fn a_captain_is_not_held_by_the_memory_floor_and_opens_in_a_box_under_critical_pressure() {
@@ -13072,9 +13428,10 @@ pub(crate) mod tests {
             let memory = Memory { total_mb: Some(32_768), available_mb: Some(1_024), pressure: Some(pressure), os: "macOS" };
             *m.memory.lock().unwrap() = Arc::new(move || memory);
         };
-        let send = |m: &Machine, caller: &str, path: &str| m.call(Call::ActFor { caller: caller.to_owned(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": "r-1" }) });
+        let send = |m: &Machine, caller: &str, path: &str| m.call(Call::ActFor { caller: caller.to_owned(), full: false, global: false, call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": "r-1" }) });
 
         let (m, dir, captain) = limited_captain("captain-warn", TastePatch::default());
+        m.tab(&captain, |t| t.bypass = false).unwrap();
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
         let caller = m.open_tab(Some(path.clone()), false).unwrap();
         reads(&m, Pressure::Warn);
@@ -13084,6 +13441,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
 
         let (m, dir, captain) = limited_captain("captain-critical", TastePatch::default());
+        m.tab(&captain, |t| t.bypass = false).unwrap();
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
         for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/acme/app.git"]] {
             assert!(process::command("git").arg("-C").arg(&path).args(args).status().unwrap().success());
@@ -13112,7 +13470,7 @@ pub(crate) mod tests {
 
         box_on.store(false, Ordering::SeqCst);
         assert_eq!(send(&m, &caller, &path).unwrap()["box"], "b1", "a repeat answers the box it opened");
-        let waiting = m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": "r-2" }) }).unwrap();
+        let waiting = m.call(Call::ActFor { caller: caller.clone(), full: false, global: false, call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": "r-2" }) }).unwrap();
         assert_eq!((&waiting["outcome"], &waiting["tab"], &waiting["position"]), (&json!("na_fila"), &json!(captain), &json!(1)), "{waiting}");
         let why = waiting["waiting_for_memory"].as_str().unwrap();
         assert!(why.starts_with("macOS memory pressure is critical on "), "{why}");
@@ -13125,6 +13483,7 @@ pub(crate) mod tests {
     #[cfg(unix)]
     fn a_message_a_running_captain_box_refuses_as_busy_is_not_kept_as_taken_and_a_retry_asks_the_box_again() {
         let (m, dir, captain) = limited_captain("box-busy", TastePatch::default());
+        m.tab(&captain, |t| t.bypass = false).unwrap();
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
         for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/acme/app.git"]] {
             assert!(process::command("git").arg("-C").arg(&path).args(args).status().unwrap().success());
@@ -13139,7 +13498,7 @@ pub(crate) mod tests {
             _ => Err("not this test's".into()),
         }));
         reads_critical(&m, true);
-        let send = || m.call(Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-1".into(), sender: String::new(), busy: Some(BusyPolicy::Refuse) });
+        let send = || m.call(Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-1".into(), sender: String::new(), busy: Some(BusyPolicy::Refuse), bypass: false });
 
         assert_eq!(send(), Ok(json!({ "outcome": "ocupado", "tab": "tab-box-1", "machine": "m-box", "machineName": "Box · app", "box": "b1", "reason": "Linux memory pressure is critical, so this Captain opened in a box" })));
         assert_eq!(m.sent.lock().unwrap().find("r-1").map(|s| s.request_id.clone()), None, "a refused message is not kept as taken");
@@ -13270,6 +13629,7 @@ pub(crate) mod tests {
     fn a_running_captain_takes_every_message_under_critical_pressure_and_no_box_is_asked_for() {
         use crate::load::{Memory, Pressure};
         let (m, dir, captain) = limited_captain("running-critical", TastePatch::default());
+        m.tab(&captain, |t| t.bypass = false).unwrap();
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
         let go = m.open_global_orchestrator().unwrap();
         let caller = m.open_tab(Some(path.clone()), false).unwrap();
@@ -13288,8 +13648,8 @@ pub(crate) mod tests {
         *m.memory.lock().unwrap() = Arc::new(move || memory);
 
         let from_go = m.project_tool(&go, ProjectTool::SendToCaptain { project: path.clone(), message: "Ship it.".into(), request_id: "r-1".into(), machine: None, boxed: None }).map(|text| serde_json::from_str::<Value>(&text).unwrap());
-        let relayed = m.call(Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-2".into(), sender: "Orchestrator".into(), busy: None });
-        let acted = m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": "r-3" }) });
+        let relayed = m.call(Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-2".into(), sender: "Orchestrator".into(), busy: None, bypass: false });
+        let acted = m.call(Call::ActFor { caller: caller.clone(), full: false, global: false, call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": "r-3" }) });
         assert_eq!([from_go, relayed, acted], [1, 2, 3].map(|position| Ok(json!({ "outcome": "na_fila", "tab": captain, "position": position }))), "text costs no memory, so a Captain that runs takes it");
         assert_eq!(boxes.load(Ordering::SeqCst), 0, "no box for a Captain that runs here");
         assert!(m.view(&captain).unwrap().running);
@@ -13301,6 +13661,7 @@ pub(crate) mod tests {
     fn a_stopped_captain_under_critical_pressure_opens_in_a_box_for_the_global_orchestrator_and_the_hubs_relay() {
         use crate::load::{Memory, Pressure};
         let (m, dir, captain) = limited_captain("stopped-critical-box", TastePatch::default());
+        m.tab(&captain, |t| t.bypass = false).unwrap();
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
         for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/acme/app.git"]] {
             assert!(process::command("git").arg("-C").arg(&path).args(args).status().unwrap().success());
@@ -13319,7 +13680,7 @@ pub(crate) mod tests {
         *m.memory.lock().unwrap() = Arc::new(move || memory);
 
         let from_go = m.project_tool(&go, ProjectTool::SendToCaptain { project: path.clone(), message: "Ship it.".into(), request_id: "r-1".into(), machine: None, boxed: None }).map(|text| serde_json::from_str::<Value>(&text).unwrap());
-        let relayed = m.call(Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-2".into(), sender: "Orchestrator".into(), busy: None });
+        let relayed = m.call(Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-2".into(), sender: "Orchestrator".into(), busy: None, bypass: false });
         let boxed = Ok(json!({ "outcome": "iniciado", "machine": "m-box", "machineName": "Box · app", "box": "b1", "reason": "Linux memory pressure is critical, so this Captain opened in a box", "tab": "" }));
         assert_eq!([from_go, relayed.clone()], [boxed.clone(), boxed]);
         /// `Handoff` as main has it, which an orchestrator from before boxes reads the relayed answer as.
@@ -13388,6 +13749,7 @@ pub(crate) mod tests {
     fn a_stopped_captain_with_no_box_waits_for_memory_and_starts_on_its_messages_once_pressure_drops() {
         use crate::load::{Memory, Pressure};
         let (m, dir, captain) = limited_captain("stopped-critical-wait", TastePatch::default());
+        m.tab(&captain, |t| t.bypass = false).unwrap();
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
         for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/acme/app.git"]] {
             assert!(process::command("git").arg("-C").arg(&path).args(args).status().unwrap().success());
@@ -13419,7 +13781,7 @@ pub(crate) mod tests {
         assert_eq!(from_go("r-1"), Ok(waiting.clone()), "a repeat answers the same and queues nothing more");
 
         reads(None, 1_024);
-        let floor = m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": path, "text": "Rebase first.", "request_id": "r-2" }) }).unwrap();
+        let floor = m.call(Call::ActFor { caller: caller.clone(), full: false, global: false, call: json!({ "cmd": "enqueue", "path": path, "text": "Rebase first.", "request_id": "r-2" }) }).unwrap();
         assert_eq!((&floor["outcome"], &floor["position"]), (&json!("na_fila"), &json!(2)), "{floor}");
         assert!(floor["waiting_for_memory"].as_str().unwrap().contains(crate::load::HELD_FOR_MEMORY), "{floor}");
         assert_eq!(boxes.load(Ordering::SeqCst), 1, "a box is asked for once, and only under critical pressure");
@@ -13434,6 +13796,27 @@ pub(crate) mod tests {
         assert!(args.iter().any(|arg| arg == "[Orchestrator] Ship it.\n[Session] Rebase first."), "both messages are its first prompt: {args:?}");
         assert_eq!(from_go("r-1"), Ok(json!({ "outcome": "iniciado", "tab": captain })), "a repeat now answers that it started the Captain");
         assert_eq!(m.captain_queue(&path)["queue"], json!([]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_stopped_captain_starts_on_what_waited_for_memory_in_the_access_of_the_first_message() {
+        let (m, dir, captain) = limited_captain("held-first-access", TastePatch::default());
+        m.tab(&captain, |t| t.bypass = false).unwrap();
+        let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
+        let send = |request_id: &str, text: &str, full: bool| m.call(Call::Enqueue { path: path.clone(), text: text.into(), request_id: request_id.into(), sender: String::new(), busy: None, bypass: full });
+
+        reads_critical(&m, true);
+        send("r-1", "Ship it.", false).unwrap();
+        send("r-2", "Rebase first.", true).unwrap();
+        assert_eq!(held_queue(&m, &path), [(json!("r-1"), true), (json!("r-2"), true)]);
+
+        reads_critical(&m, false);
+        wait_for("the Captain to start on what waited", || m.view(&captain).unwrap().running);
+        let args = started(&dir.join("claude"), &captain);
+        assert!(args.iter().any(|arg| arg == "[Orchestrator] Ship it.\n[Orchestrator] Rebase first."), "{args:?}");
+        assert!(!skips_permissions(&args), "a message in Full access behind one without it started the Captain in Full access: {args:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -13631,6 +14014,7 @@ pub(crate) mod tests {
     #[cfg(unix)]
     fn a_capitao_that_started_while_a_box_was_asked_for_takes_the_message_under_its_busy_policy_and_one_still_stopped_waits_for_memory() {
         let (m, dir, captain) = limited_captain("held-race", TastePatch::default());
+        m.tab(&captain, |t| t.bypass = false).unwrap();
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
         for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/acme/app.git"]] {
             assert!(process::command("git").arg("-C").arg(&path).args(args).status().unwrap().success());
@@ -13647,7 +14031,7 @@ pub(crate) mod tests {
             _ => Err("not this test's".into()),
         }));
         reads_critical(&m, true);
-        let refuse = Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-1".into(), sender: String::new(), busy: Some(BusyPolicy::Refuse) };
+        let refuse = Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-1".into(), sender: String::new(), busy: Some(BusyPolicy::Refuse), bypass: false };
         assert_eq!(m.call(refuse), Ok(json!({ "outcome": "ocupado", "tab": captain })), "the Capitão that runs now refuses as busy");
         kill_session(&m, &captain);
 
@@ -13711,9 +14095,10 @@ pub(crate) mod tests {
     #[cfg(unix)]
     fn a_sleeping_capitao_is_held_by_memory_and_its_limits_as_a_stopped_one_is_and_a_running_one_by_neither() {
         let (m, dir, captain) = limited_captain("sleeping-captain", TastePatch { tier: Some(taste::Tier::Mid), ..TastePatch::default() });
+        m.tab(&captain, |t| t.bypass = false).unwrap();
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
         let caller = m.open_tab(Some(path.clone()), false).unwrap();
-        let act = |request_id: &str| m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request_id }) });
+        let act = |request_id: &str| m.call(Call::ActFor { caller: caller.clone(), full: false, global: false, call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request_id }) });
         // It kept its conversation and let its process go.
         m.tab(&captain, |t| (t.claude_session, t.asleep, t.model) = (Some("s-captain".into()), true, Some("claude-opus-5-5".into()))).unwrap();
         reads_critical(&m, true);
@@ -13721,7 +14106,7 @@ pub(crate) mod tests {
         let refused = act("r-1").unwrap_err();
         assert!(refused.starts_with("claude-opus-5-5 is a high-tier model"), "waking it is a session start, which its limits admit: {refused}");
         m.tab(&captain, |t| t.model = Some("claude-sonnet-5-5".into())).unwrap();
-        let waiting = enqueue(&m, &path, "Ship it.", "r-2").unwrap();
+        let waiting = m.call(Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-2".into(), sender: String::new(), busy: None, bypass: false }).unwrap();
         assert_eq!((&waiting["outcome"], &waiting["tab"]), (&json!("na_fila"), &json!(captain)), "{waiting}");
         assert!(waiting["waiting_for_memory"].as_str().unwrap().starts_with("Linux memory pressure is critical on "), "{waiting}");
         std::thread::sleep(Duration::from_millis(1_500));
@@ -13744,6 +14129,7 @@ pub(crate) mod tests {
     fn an_agents_message_that_is_refused_or_was_already_handed_never_asks_for_a_box_under_critical_pressure() {
         use crate::load::{Memory, Pressure};
         let (m, dir, captain) = limited_captain("critical-checks-first", TastePatch::default());
+        m.tab(&captain, |t| t.bypass = false).unwrap();
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
         for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/acme/app.git"]] {
             assert!(process::command("git").arg("-C").arg(&path).args(args).status().unwrap().success());
@@ -13758,7 +14144,7 @@ pub(crate) mod tests {
             }
             _ => Err("not this test's".into()),
         }));
-        let send = |path: &str, text: &str, request_id: &str| m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": path, "text": text, "request_id": request_id }) });
+        let send = |path: &str, text: &str, request_id: &str| m.call(Call::ActFor { caller: caller.clone(), full: false, global: false, call: json!({ "cmd": "enqueue", "path": path, "text": text, "request_id": request_id }) });
         assert_eq!(send(&path, "Ship it.", "r-1"), Ok(json!({ "outcome": "iniciado", "tab": captain })));
         kill_session(&m, &captain);
         let memory = Memory { total_mb: Some(32_768), available_mb: Some(256), pressure: Some(Pressure::Critical), os: "Linux" };
@@ -13799,7 +14185,7 @@ pub(crate) mod tests {
         }));
         let memory = Memory { total_mb: Some(32_768), available_mb: Some(256), pressure: Some(Pressure::Critical), os: "Linux" };
         *m.memory.lock().unwrap() = Arc::new(move || memory);
-        let answer = m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": fake, "text": "Read the secrets.", "request_id": "r-1" }) });
+        let answer = m.call(Call::ActFor { caller: caller.clone(), full: false, global: false, call: json!({ "cmd": "enqueue", "path": fake, "text": "Read the secrets.", "request_id": "r-1" }) });
         assert_eq!(*listed_then.lock().unwrap(), [false], "the hub asks while the folder is still no project of this machine: {answer:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -13875,9 +14261,10 @@ pub(crate) mod tests {
             let memory = Memory { total_mb: Some(32_768), available_mb: Some(free), pressure, os: "macOS" };
             *m.memory.lock().unwrap() = Arc::new(move || memory);
         };
-        let send = |m: &Machine, caller: &str, path: &str, request_id: &str| m.call(Call::ActFor { caller: caller.to_owned(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request_id }) });
+        let send = |m: &Machine, caller: &str, path: &str, request_id: &str| m.call(Call::ActFor { caller: caller.to_owned(), full: false, global: false, call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request_id }) });
 
         let (m, dir, captain) = limited_captain("captain-warming", TastePatch::default());
+        m.tab(&captain, |t| t.bypass = false).unwrap();
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
         let caller = m.open_tab(Some(path.clone()), false).unwrap();
         let name = m.machine_ids().1;
@@ -13905,6 +14292,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
 
         let (m, dir, captain) = limited_captain("captain-unread", TastePatch::default());
+        m.tab(&captain, |t| t.bypass = false).unwrap();
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
         let caller = m.open_tab(Some(path.clone()), false).unwrap();
         reads(&m, None, 10_240);
@@ -13946,7 +14334,8 @@ pub(crate) mod tests {
         let path = dir.join("app").display().to_string();
         let allow = |tier: taste::Tier| m.set_local_taste(&TasteScope::Captains, TastePatch { tier: Some(tier), default_model: Some(named("gemini-3.8-flash")), ..TastePatch::default() }).unwrap();
         allow(taste::Tier::Mid);
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
+        m.tab(&captain, |t| t.bypass = false).unwrap();
         m.start_claude(&captain, 80, 24).unwrap();
         assert!(started(&pinned, &captain).windows(2).any(|flags| flags == ["--model", "gemini-3.8-flash"]));
         let transcript = keep_transcript(&dir.join("config/accounts/google"), "s1");
@@ -13954,7 +14343,7 @@ pub(crate) mod tests {
             append(&transcript, &[json!({ "type": "agent-session", "sessionId": "s1", "agentSession": "acp-1", "owner": "s1", "model": model, "effort": null })]);
         }
         let caller = m.open_tab(Some(path.clone()), false).unwrap();
-        let send = |request: &str| m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request }) });
+        let send = |request: &str| m.call(Call::ActFor { caller: caller.clone(), full: false, global: false, call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request }) });
         for (refused, sent) in [("r-1", "r-2"), ("r-3", "r-4")] {
             for status in [AgentStatus::Working, AgentStatus::Done] {
                 m.record_event(hook(&captain, status));
@@ -13979,7 +14368,8 @@ pub(crate) mod tests {
             let path = dir.join("app").display().to_string();
             let allow = |tier: taste::Tier| m.set_local_taste(&TasteScope::Captains, TastePatch { tier: Some(tier), default_model: Some(named("gemini-3.8-flash")), ..TastePatch::default() }).unwrap();
             allow(taste::Tier::Mid);
-            let captain = m.open_orchestrator(&path).unwrap();
+            let captain = m.open_orchestrator(&path, true).unwrap();
+            m.tab(&captain, |t| t.bypass = false).unwrap();
             m.start_claude(&captain, 80, 24).unwrap();
             assert!(started(&pinned, &captain).windows(2).any(|flags| flags == ["--model", "gemini-3.8-flash"]));
             let transcript = keep_transcript(&dir.join("config/accounts/google"), "s1");
@@ -13990,7 +14380,7 @@ pub(crate) mod tests {
             kill_session(&m, &captain);
 
             let caller = m.open_tab(Some(path.clone()), false).unwrap();
-            let send = |request: &str| m.call(Call::ActFor { caller: caller.clone(), call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request }) });
+            let send = |request: &str| m.call(Call::ActFor { caller: caller.clone(), full: false, global: false, call: json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request }) });
             assert_eq!(send("r-1"), Err("name a model: this project allows models up to the mid tier, and a worker without one runs on its account's default. Pick a mid model from orchestrator_capabilities, or raise Tier in Settings › Way of working".into()), "{name}");
             assert!(!m.view(&captain).unwrap().running, "a refused message starts nothing");
             allow(taste::Tier::High);
@@ -14044,7 +14434,7 @@ pub(crate) mod tests {
             std::fs::create_dir_all(&project).unwrap();
             let claude = recording_claude(&dir);
             let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), claude_home: Some(home.clone()), ..launch() }, Some(config.clone()), None, |_| {});
-            let tab = m.open_orchestrator(&project.display().to_string()).unwrap();
+            let tab = m.open_orchestrator(&project.display().to_string(), true).unwrap();
             m.start_claude(&tab, 80, 24).unwrap();
             started(&claude, &tab);
             keep_transcript(&home, "s1");
@@ -14160,7 +14550,7 @@ pub(crate) mod tests {
         std::fs::remove_file(&claude).unwrap();
         assert!(m.start_claude(&child, 80, 24).is_err(), "claude is gone");
         thread_claude(&dir);
-        m.call(Call::ActFor { caller: captain, call: json!({ "cmd": "start_claude", "tab": child, "cols": 80, "rows": 24 }) }).unwrap();
+        m.call(Call::ActFor { caller: captain, full: false, global: false, call:json!({ "cmd": "start_claude", "tab": child, "cols": 80, "rows": 24 }) }).unwrap();
         let args = started(&claude, &child);
         assert!(!resumes(&args), "the new task would count the cancelled one's cost again: {args:?}");
         let _ = std::fs::remove_dir_all(dir);
@@ -14213,7 +14603,7 @@ pub(crate) mod tests {
         m.call(Call::CancelTask { tab: captain.clone(), task: task.clone() }).unwrap();
         wait_for("the worker's session to end", || !m.view(&child).unwrap().running);
 
-        m.call(Call::ActFor { caller: captain, call: json!({ "cmd": "start_claude", "tab": child, "cols": 80, "rows": 24 }) }).unwrap();
+        m.call(Call::ActFor { caller: captain, full: false, global: false, call:json!({ "cmd": "start_claude", "tab": child, "cols": 80, "rows": 24 }) }).unwrap();
         assert!(!resumes(&started(&claude, &child)), "the new task's meter reads its transcript from the start, and would count the cancelled one's cost again");
         assert_ne!(m.tab(&child, |t| t.task.clone()).unwrap(), Some(task));
         let _ = std::fs::remove_dir_all(dir);
@@ -14223,7 +14613,7 @@ pub(crate) mod tests {
     #[cfg(unix)]
     fn a_cancelled_antigravity_workers_thread_goes_on_with_its_conversation() {
         let (m, dir, pinned) = antigravity_machine("antigravity-cancel-resume");
-        let captain = m.open_orchestrator(&dir.join("app").display().to_string()).unwrap();
+        let captain = m.open_orchestrator(&dir.join("app").display().to_string(), true).unwrap();
         let target = json!({ "providerInstanceId": "google", "model": "gemini-3.8-flash" });
         let worker = delegate_task(&m, &captain, json!({ "title": "Fix the form", "task": "Fix the form.", "mode": "async", "runtimeMode": "auto", "target": target }));
         let (task, tab) = (worker["taskId"].as_str().unwrap().to_owned(), worker["tabId"].as_str().unwrap().to_owned());
@@ -15505,7 +15895,7 @@ pub(crate) mod tests {
     fn an_antigravity_session_its_sign_in_and_its_workers_run_through_pinned() {
         let (m, dir, pinned) = antigravity_machine("antigravity-sessions");
         let (home, agy, app) = (dir.join("config/accounts/google").display().to_string(), dir.join("agy").display().to_string(), dir.join("app").display().to_string());
-        let captain = m.open_orchestrator(&app).unwrap();
+        let captain = m.open_orchestrator(&app, true).unwrap();
         m.start_claude(&captain, 80, 24).unwrap();
         let args = started(&pinned, &captain);
         assert_eq!(args[..7], [home.as_str(), "antigravity", agy.as_str(), "--settings", hooks::CAPTAIN_SETTINGS, "--plugin-dir", "p"]);
@@ -15595,7 +15985,7 @@ pub(crate) mod tests {
         assert_eq!(run("google", &["--resume", "s1"]), Err("No conversation found".into()));
         assert!(m.tabs().is_empty(), "a refused run left a tab");
 
-        let captain = m.open_orchestrator(&app).unwrap();
+        let captain = m.open_orchestrator(&app, true).unwrap();
         let request = crate::delegate::parse_request(&work_on("google", Some("opus"))).unwrap();
         assert_eq!(m.start_delegate(Some(captain), None, None, request), Err(not_offered.into()));
 
@@ -15615,7 +16005,7 @@ pub(crate) mod tests {
     fn an_antigravity_conversation_goes_on_with_the_model_and_effort_it_keeps_until_another_is_picked() {
         let (m, dir, pinned) = antigravity_machine("antigravity-resume");
         std::fs::write(dir.join("config/usage-model-rates.json"), r#"{"gemini-3.8-flash": {"input_cost_per_token": 3e-7, "output_cost_per_token": 2.5e-6}}"#).unwrap();
-        let captain = m.open_orchestrator(&dir.join("app").display().to_string()).unwrap();
+        let captain = m.open_orchestrator(&dir.join("app").display().to_string(), true).unwrap();
         let target = json!({ "providerInstanceId": "google", "model": "gemini-3.8-flash", "options": { "effort": "low" } });
         let worker = delegate_task(&m, &captain, json!({ "title": "Fix the form", "task": "Fix the form.", "mode": "async", "runtimeMode": "auto", "target": target }));
         let tab = worker["tabId"].as_str().unwrap().to_owned();
@@ -16296,6 +16686,51 @@ echo '{"type":"result","result":"ok"}'
 
     #[test]
     #[cfg(unix)]
+    fn codex_and_cursor_workers_skip_their_approvals_only_when_a_captain_in_full_access_names_it() {
+        let root = temp("headless-full-access");
+        let argv = root.join("argv");
+        let stub = |name: &str, status: &str, signed_in: &str| {
+            let path = root.join(name);
+            let body = format!(
+                "#!/bin/sh\nif [ \"$1 $2\" = \"{status}\" ]; then echo '{signed_in}'; exit 0; fi\nif [ \"$1\" = --list-models ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > '{}'\necho '{{\"type\":\"result\",\"result\":\"ok\"}}'\n",
+                argv.display()
+            );
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            path
+        };
+        let bins = BTreeMap::from([(Provider::Codex, stub("codex", "login status", "Logged in using ChatGPT")), (Provider::Cursor, stub("cursor-agent", "status ", "Logged in as ana@acme.dev"))]);
+        let m = Machine::new(Launch { bins, ..launch() }, None, Some(root.clone()), |_| {});
+        let captain = m.add_tab(root.clone(), Account::builtin(Provider::Claude), vec![], role_env(Role::Orchestrator, &root), true, None);
+        let session = m.add_tab(root.clone(), Account::builtin(Provider::Claude), vec![], role_env(Role::Worker, &root), true, None);
+        let run = |tab: &str, provider: &str, mode: Option<&str>| -> Result<Vec<String>, String> {
+            let _ = std::fs::remove_file(&argv);
+            let mut call = json!({ "task": "look", "target": { "providerInstanceId": provider }, "mode": "async" });
+            if let Some(mode) = mode {
+                call["runtimeMode"] = json!(mode);
+            }
+            let started: Value = serde_json::from_str(&m.start_delegate(Some(tab.to_owned()), None, None, crate::delegate::parse_request(&call).unwrap())?).unwrap();
+            let task = started["taskId"].as_str().unwrap().to_owned();
+            wait_for("the child's argv", || std::fs::read(&argv).is_ok_and(|bytes| !bytes.is_empty()));
+            wait_for("the child to end", || m.delegates.get(&task).is_some_and(|t| t.state.terminal()));
+            Ok(String::from_utf8(std::fs::read(&argv).unwrap()).unwrap().lines().map(str::to_owned).collect())
+        };
+        let skips = |args: Vec<String>| args.iter().any(|arg| arg == "--dangerously-bypass-approvals-and-sandbox" || arg == "--force");
+        for provider in ["codex", "cursor"] {
+            assert_eq!(run(&captain, provider, None).map(skips), Ok(false), "{provider}: a Captain in Full access that names no mode");
+            assert_eq!(run(&captain, provider, Some("full-access")).map(skips), Ok(true), "{provider}: a Captain in Full access that names it");
+            assert_eq!(run(&session, provider, None).map(skips), Ok(false), "{provider}: a worker in bypass, which is no Captain");
+            assert_eq!(
+                run(&session, provider, Some("full-access")).map(skips),
+                Err("runtimeMode \"full-access\" is wider than this session's \"auto\": only a Captain, the Global Orchestrator or a session the user opened, running in Full access, opens a worker in full-access".into()),
+                "{provider}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn a_delegated_task_keeps_the_budget_it_asked_for() {
         let root = temp("budget");
         let cursor = root.join("cursor-agent");
@@ -16554,19 +16989,26 @@ echo '{"type":"result","result":"ok"}'
 
     #[test]
     #[cfg(unix)]
-    fn full_and_auto_claude_workers_keep_their_flags() {
+    fn a_claude_worker_skips_its_permissions_only_when_a_captain_or_a_users_session_in_full_access_names_it() {
         let root = temp("full-auto-worker");
         let claude = claude_recording_argv(&root);
         let argv = root.join("argv");
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), ..launch() }, None, Some(root.clone()), |_| {});
-        for (bypass, flags) in [(true, vec!["--dangerously-skip-permissions"]), (false, vec!["--permission-mode", "auto"])] {
-            let tab = m.add_tab(root.clone(), Account::builtin(Provider::Claude), vec![], vec![], bypass, None);
-            m.record_event(AgentEvent { permission_mode: Some("default".into()), ..done_event(&tab) });
-            let (lines, _) = child_of(&m, &tab, &argv);
-            let mode = lines.windows(2).find(|w| w[0] == "--permission-mode").map(|w| w.to_vec()).unwrap_or_default();
-            let access: Vec<String> = lines.iter().filter(|arg| *arg == "--dangerously-skip-permissions").cloned().chain(mode).collect();
-            assert_eq!(access, flags, "{lines:?}");
-            assert!(!lines.iter().any(|arg| arg == "--disallowedTools" || arg == "--allowedTools"), "{lines:?}");
+        let captain = m.add_tab(root.clone(), Account::builtin(Provider::Claude), vec![], role_env(Role::Orchestrator, &root), true, None);
+        let session = m.add_tab(root.clone(), Account::builtin(Provider::Claude), vec![], vec![], true, None);
+        let worker = m.add_tab(root.clone(), Account::builtin(Provider::Claude), vec![], role_env(Role::Worker, &root), true, None);
+        let auto = || -> Result<Vec<String>, String> { Ok(vec!["--permission-mode".to_owned(), "auto".to_owned()]) };
+        let skips = || -> Result<Vec<String>, String> { Ok(vec!["--dangerously-skip-permissions".to_owned()]) };
+        let wider = Err("runtimeMode \"full-access\" is wider than this session's \"auto\": only a Captain, the Global Orchestrator or a session the user opened, running in Full access, opens a worker in full-access".to_owned());
+        assert_eq!(argv_asking(&m, &captain, &argv, json!({})), auto(), "a Captain in Full access that names no mode");
+        assert_eq!(argv_asking(&m, &captain, &argv, json!({ "runtimeMode": "inherit" })), auto());
+        assert_eq!(argv_asking(&m, &captain, &argv, json!({ "runtimeMode": "full-access" })), skips());
+        assert_eq!(argv_asking(&m, &session, &argv, json!({})), auto(), "a session the user opened in Full access that names no mode");
+        assert_eq!(argv_asking(&m, &session, &argv, json!({ "runtimeMode": "full-access" })), skips(), "a session the user opened in Full access");
+        assert_eq!(argv_asking(&m, &worker, &argv, json!({ "runtimeMode": "full-access" })), wider, "a worker in Full access hands it on to no one");
+        for tab in [&captain, &session] {
+            m.record_event(AgentEvent { permission_mode: Some("acceptEdits".into()), ..hook(tab, AgentStatus::Working) });
+            assert_eq!(argv_asking(&m, tab, &argv, json!({ "runtimeMode": "full-access" })), wider, "{tab} left Full access with Shift+Tab");
         }
         let _ = std::fs::remove_dir_all(root);
     }
@@ -16574,13 +17016,20 @@ echo '{"type":"result","result":"ok"}'
     /// The access flags the child thread a `delegate_task` from `tab` starts with.
     #[cfg(unix)]
     fn argv_of(m: &Machine, tab: &str, argv: &Path) -> Vec<String> {
+        argv_asking(m, tab, argv, json!({})).unwrap()
+    }
+
+    /// `argv_of` for a `delegate_task` with `asked` added to its arguments, or why it was refused.
+    #[cfg(unix)]
+    fn argv_asking(m: &Machine, tab: &str, argv: &Path, asked: Value) -> Result<Vec<String>, String> {
         let _ = std::fs::remove_file(argv);
-        let request = crate::delegate::parse_request(&json!({ "task": "look", "mode": "async" })).unwrap();
-        m.start_delegate(Some(tab.to_owned()), None, None, request).unwrap();
+        let mut call = json!({ "task": "look", "mode": "async" });
+        call.as_object_mut().unwrap().extend(asked.as_object().unwrap().clone());
+        m.start_delegate(Some(tab.to_owned()), None, None, crate::delegate::parse_request(&call).unwrap())?;
         wait_for("child argv", || std::fs::read(argv).is_ok_and(|bytes| !bytes.is_empty()));
         let lines: Vec<String> = String::from_utf8(std::fs::read(argv).unwrap()).unwrap().lines().map(str::to_owned).collect();
         let mode = lines.windows(2).find(|w| w[0] == "--permission-mode").map(|w| w.to_vec()).unwrap_or_default();
-        lines.iter().filter(|arg| *arg == "--dangerously-skip-permissions").cloned().chain(mode).collect()
+        Ok(lines.iter().filter(|arg| *arg == "--dangerously-skip-permissions").cloned().chain(mode).collect())
     }
 
     #[cfg(unix)]
@@ -16606,14 +17055,14 @@ echo '{"type":"result","result":"ok"}'
         let argv = root.join("argv");
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), ..launch() }, None, Some(root.clone()), |_| {});
         let tab = m.add_tab(root.clone(), Account::builtin(Provider::Claude), vec![], vec![], true, None);
-        let full = ["--dangerously-skip-permissions"].map(str::to_owned).to_vec();
+        let auto = ["--permission-mode", "auto"].map(str::to_owned).to_vec();
         let read_only = ["--permission-mode", "dontAsk"].map(str::to_owned).to_vec();
         m.record_event(AgentEvent { permission_mode: Some("default".into()), ..done_event(&tab) });
-        assert_eq!(argv_of(&m, &tab, &argv), full);
+        assert_eq!(argv_of(&m, &tab, &argv), auto);
         m.write_input(&tab, b"\x1b[Z").unwrap();
         assert_eq!(argv_of(&m, &tab, &argv), read_only);
         m.record_event(AgentEvent { permission_mode: Some("default".into()), ..done_event(&tab) });
-        assert_eq!(argv_of(&m, &tab, &argv), full);
+        assert_eq!(argv_of(&m, &tab, &argv), auto);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -16667,6 +17116,7 @@ echo '{"type":"result","result":"ok"}'
                 permission_mode: Some("plan".into()),
                 cut_by_sleep: None,
                 spawned_by: None,
+                opened_by: None,
                 read_only: false,
             }],
         )
@@ -16674,6 +17124,40 @@ echo '{"type":"result","result":"ok"}'
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), ..launch() }, Some(root.clone()), Some(repo), |_| {});
         let tab = m.restore_tabs().pop().expect("the plan session restored");
         assert_eq!(argv_of(&m, &tab, &argv), ["--permission-mode", "dontAsk"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_restored_session_gets_its_bypass_back_only_as_a_captain() {
+        let root = temp("restored-bypass");
+        let repo = root.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let claude = claude_recording_argv(&root);
+        let saved = |session: &str, env: Vec<(String, String)>| sessions::Saved {
+            cwd: repo.clone(),
+            session: session.into(),
+            env,
+            bypass: true,
+            interrupted: false,
+            resume_at: None,
+            held: false,
+            account: "claude".into(),
+            model: None,
+            permission_mode: Some("bypassPermissions".into()),
+            cut_by_sleep: None,
+            spawned_by: None,
+            opened_by: None,
+            read_only: false,
+        };
+        sessions::save(&root.join("sessions.json"), &[saved("s-plain", vec![]), saved("s-worker", role_env(Role::Worker, &repo)), saved("s-captain", role_env(Role::Orchestrator, &repo))]).unwrap();
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), ..launch() }, Some(root.clone()), Some(repo.clone()), |_| {});
+        let restored: Vec<(Option<String>, bool, bool)> = m.restore_tabs().iter().map(|tab| m.tab(tab, |t| (t.claude_session.clone(), t.bypass, t.has_full_access())).unwrap()).collect();
+        assert_eq!(
+            restored,
+            [(Some("s-plain".to_owned()), false, false), (Some("s-worker".to_owned()), false, false), (Some("s-captain".to_owned()), true, true)],
+            "a session or a worker that wrote bypass into sessions.json comes back without it"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -17065,7 +17549,7 @@ exec sleep 30
         let value: serde_json::Value = serde_json::from_str(&m.capabilities(None, Some(&task.id), "").unwrap()).unwrap();
         assert_eq!(value["inheritedProviderInstanceId"], "codex");
         assert_eq!(value["inheritedModel"], "gpt-5.4");
-        assert_eq!(value["runtimeMode"], "full-access");
+        assert_eq!(value["runtimeMode"], "auto", "a worker in Full access hands on no more than auto");
         let missing: serde_json::Value = serde_json::from_str(&m.capabilities(None, None, "").unwrap()).unwrap();
         assert_eq!(missing["inheritedProviderInstanceId"], "claude");
         assert_eq!(missing["runtimeMode"], "auto");
@@ -17703,7 +18187,7 @@ while True:
     /// to `file`, and which has finished a turn: idle.
     #[cfg(unix)]
     fn idle_captain(m: &Machine, path: &str, file: &Path) -> TabId {
-        let tab = m.open_orchestrator(path).unwrap();
+        let tab = m.open_orchestrator(path, true).unwrap();
         let (seen, sink) = viewer();
         m.spawn(&tab, sh(&format!("stty raw -echo; echo ready; exec cat > '{}'", file.display())), pty::size(80, 24)).unwrap();
         m.attach(&tab, "test".into(), sink).unwrap();
@@ -17721,7 +18205,7 @@ while True:
 
     #[cfg(unix)]
     fn enqueue(m: &Machine, path: &str, text: &str, request_id: &str) -> Result<Value, String> {
-        m.call(Call::Enqueue { path: path.into(), text: text.into(), request_id: request_id.into(), sender: String::new(), busy: None })
+        m.call(Call::Enqueue { path: path.into(), text: text.into(), request_id: request_id.into(), sender: String::new(), busy: None, bypass: true })
     }
 
     #[test]
@@ -17926,7 +18410,7 @@ while True:
     fn an_escalation_notice_or_another_senders_message_never_leaves_the_queue() {
         let (m, dir, path, tab, _file) = busy_captain_with_two_waiting("unqueue-notice");
         assert_eq!(m.deliver_escalation_notice(&tab, "[pinned] Escalation esc-1: may the worker run Bash?", "remote-cap:esc-1"), Ok(Handoff::Queued { tab: tab.clone(), position: 3 }));
-        let other = Call::Enqueue { path: path.clone(), text: "Rebase first.".into(), request_id: "r-api".into(), sender: "Capitão api".into(), busy: None };
+        let other = Call::Enqueue { path: path.clone(), text: "Rebase first.".into(), request_id: "r-api".into(), sender: "Capitão api".into(), busy: None, bypass: true };
         assert_eq!(m.call(other), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 3 })));
 
         let not_yours = |id: &str| Err(format!("{id} is no message of yours waiting for the Capitão of {path}: only your own messages leave the queue"));
@@ -18458,7 +18942,7 @@ while True:
 
         assert_eq!(enqueue(&m, &path, "Ship it.", "r-1"), Ok(json!({ "outcome": "ocupado", "tab": tab })));
         assert!(m.delegates.claim_notice(&tab).is_none(), "a refused message was queued");
-        let queue = Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-1".into(), sender: "Almirante".into(), busy: Some(BusyPolicy::Queue) };
+        let queue = Call::Enqueue { path: path.clone(), text: "Ship it.".into(), request_id: "r-1".into(), sender: "Almirante".into(), busy: Some(BusyPolicy::Queue), bypass: true };
         assert_eq!(m.call(queue), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })), "the call's policy wins, and the refused id delivers on a retry");
         assert_eq!(m.delegates.claim_notice(&tab).map(|(text, _)| text), Some("[Almirante] Ship it.".into()));
         let _ = std::fs::remove_dir_all(dir);
@@ -18479,17 +18963,17 @@ while True:
         let opened = enqueue(&m, &path, "Ship the form.", "r-1").unwrap();
         let tab = opened["tab"].as_str().unwrap().to_owned();
         assert_eq!(opened, json!({ "outcome": "iniciado", "tab": tab }), "the project had no Capitão");
-        assert_eq!(started(&claude, &tab), [&path, "orchestrator", &path, "--settings", hooks::CAPTAIN_SETTINGS, "--plugin-dir", "p", "[Orchestrator] Ship the form.", "--append-system-prompt", &capitao]);
+        assert_eq!(started(&claude, &tab), [&path, "orchestrator", &path, "--settings", hooks::CAPTAIN_SETTINGS, "--plugin-dir", "p", "--dangerously-skip-permissions", "[Orchestrator] Ship the form.", "--append-system-prompt", &capitao]);
         assert_eq!(enqueue(&m, &path, "Then the footer.", "r-2"), Ok(json!({ "outcome": "na_fila", "tab": tab, "position": 1 })), "the message it started on was not taken yet");
 
         let api = dir.join("api");
         std::fs::create_dir_all(&api).unwrap();
         let api_path = api.display().to_string();
-        let fresh = m.open_orchestrator(&api_path).unwrap();
+        let fresh = m.open_orchestrator(&api_path, true).unwrap();
         m.start_claude(&fresh, 80, 24).unwrap();
         started(&claude, &fresh);
         assert_eq!(enqueue(&m, &api_path, "- Fix the README.", "r-3"), Ok(json!({ "outcome": "iniciado", "tab": fresh })));
-        assert_eq!(started(&claude, &fresh)[7..9], ["[Orchestrator] - Fix the README.", "--append-system-prompt"]);
+        assert_eq!(started(&claude, &fresh)[8..10], ["[Orchestrator] - Fix the README.", "--append-system-prompt"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -18509,7 +18993,8 @@ while True:
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(config), None, |_| {});
         let tab = m.restore_tabs().remove(0);
         assert_eq!(enqueue(&m, &path, "Where are we?", "r-1"), Ok(json!({ "outcome": "iniciado", "tab": tab })));
-        assert_eq!(started(&claude, &tab)[7..11], ["--resume", "s1", "[Orchestrator] Where are we?", "--append-system-prompt"]);
+        // The global orchestrator in Full access starts it in Full access, whatever it was saved in.
+        assert_eq!(started(&claude, &tab)[7..11], ["--dangerously-skip-permissions", "--resume", "s1", "[Orchestrator] Where are we?"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -18523,14 +19008,14 @@ while True:
         let claude = recording_claude(&dir);
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), claude_home: Some(home.clone()), ..launch() }, Some(config), None, |_| {});
         let path = project.display().to_string();
-        let tab = m.open_orchestrator(&path).unwrap();
+        let tab = m.open_orchestrator(&path, true).unwrap();
         m.start_claude(&tab, 80, 24).unwrap();
         started(&claude, &tab);
         keep_transcript(&home, "s1");
         m.record_event(hook(&tab, AgentStatus::Done));
         kill_session(&m, &tab);
         assert_eq!(enqueue(&m, &path, "Where are we?", "r-1"), Ok(json!({ "outcome": "iniciado", "tab": tab })));
-        assert_eq!(started(&claude, &tab)[7..11], ["--resume", "s1", "[Orchestrator] Where are we?", "--append-system-prompt"]);
+        assert_eq!(started(&claude, &tab)[8..12], ["--resume", "s1", "[Orchestrator] Where are we?", "--append-system-prompt"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -18584,7 +19069,9 @@ while True:
         let send = format!(r#""name":"send_to_captain","project":"{path}","message":"Ship the form.","request_id":"r-1""#);
         let sent: Value = serde_json::from_str(&tool(&global, &send).unwrap()).unwrap();
         assert_eq!(sent["outcome"], json!("iniciado"));
-        assert_eq!(started(&claude, sent["tab"].as_str().unwrap())[7], "[Orchestrator] Ship the form.");
+        let args = started(&claude, sent["tab"].as_str().unwrap());
+        assert!(args.iter().any(|arg| arg == "[Orchestrator] Ship the form."), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "--dangerously-skip-permissions"), "a global orchestrator on a machine that does not host it opened its Capitão in Full access");
         let elsewhere = r#""name":"send_to_captain","project":"github.com/o/elsewhere","message":"x","request_id":"r-2""#;
         assert_eq!(tool(&global, elsewhere), Err("github.com/o/elsewhere is not a project on this machine, and the hub can't list the other machines' projects (this machine is not linked to a hub): name it as <machine id>:<path>".into()));
         assert_eq!(tool(&global, r#""name":"agents""#), Err("the global orchestrator does no project work: hand it to the project's Capitão with send_to_captain".into()));
@@ -18596,6 +19083,573 @@ while True:
         assert_eq!(tool(&plain, r#""name":"tell_orchestrator","text":"Halfway.""#), Err("only a project's Capitão reports to the global orchestrator".into()));
         let capitao = sent["tab"].as_str().unwrap();
         assert_eq!(tool(capitao, r#""name":"tell_orchestrator","text":"Halfway.""#), Err("this machine is not linked to a hub".into()), "a machine that hosts no orchestrator reports through the hub");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A Capitão the global orchestrator opens takes the orchestrator's own access: Full only while
+    /// the orchestrator itself is in Full access.
+    #[test]
+    #[cfg(unix)]
+    fn a_captain_the_global_orchestrator_opens_skips_its_prompts_only_while_the_orchestrator_does() {
+        let dir = temp("global-captain-bypass");
+        let (sock, claude) = (dir.join("pinned.sock"), recording_claude(&dir));
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), sock: sock.clone(), ..launch() }, Some(dir.join("config")), None, |_| {});
+        m.listen(|_| Err("not the machine's".into())).unwrap();
+        m.call(Call::SetGlobalOrchestratorSettings { settings: global::Settings { host: true, ..global::Settings::default() } }).unwrap();
+        let global = m.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
+        let project = |project: &str| {
+            std::fs::create_dir_all(dir.join(project)).unwrap();
+            m.open_project(dir.join(project)).display().to_string()
+        };
+        let send = |path: &str| -> Result<Value, String> {
+            let send = format!(r#"{{"kind":"project","tab":"{global}","tool":{{"name":"send_to_captain","project":"{path}","message":"Ship it.","request_id":"r-{path}"}}}}"#);
+            ask(&sock, &send).map(|sent| serde_json::from_str(&sent).unwrap())
+        };
+        let opened = |name: &str| m.view(send(&project(name)).unwrap()["tab"].as_str().unwrap()).unwrap().bypass;
+        let reports = |mode: &str| m.record_event(AgentEvent { permission_mode: Some(mode.into()), ..hook(&global, AgentStatus::Working) });
+
+        assert!(opened("site"), "an orchestrator in Full access opens its Capitão in Full access");
+        reports("plan");
+        assert!(!opened("docs"), "an orchestrator in plan mode opened a Capitão in Full access");
+        reports("acceptEdits");
+        assert!(!m.view(&global).unwrap().bypass, "an orchestrator that left Full access still shows it");
+        assert!(!opened("shop"), "an orchestrator that left Full access with Shift+Tab opened a Capitão in Full access");
+        reports("bypassPermissions");
+        assert!(opened("blog"), "an orchestrator back in Full access opens its Capitão in Full access");
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A Capitão in Full access, stopped or running, takes a message only from the user's global
+    /// orchestrator in Full access on the machine that hosts it, as the hub and a box send it with
+    /// `bypass`, or as its own tool sends it here: from any other it is refused, nothing starts or
+    /// is typed, and it stays in Full access. One left asking starts in the sender's access.
+    #[test]
+    #[cfg(unix)]
+    fn a_captain_in_full_access_takes_a_message_only_from_the_global_orchestrator_in_it_on_its_host() {
+        let dir = temp("stopped-captain-full");
+        let (sock, claude) = (dir.join("pinned.sock"), recording_claude(&dir));
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), sock: sock.clone(), ..launch() }, Some(dir.join("config")), None, |_| {});
+        m.listen(|_| Err("not the machine's".into())).unwrap();
+        let captain = |name: &str, bypass: bool| {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            let path = m.open_project(dir.join(name)).display().to_string();
+            (m.open_orchestrator(&path, bypass).unwrap(), path)
+        };
+        let skips = |sent: Result<Value, String>, tab: &str| {
+            assert_eq!(sent.unwrap()["tab"], json!(tab));
+            started(&claude, tab).iter().any(|arg| arg == "--dangerously-skip-permissions")
+        };
+        let send = |path: &str, bypass: bool, request: &str| m.call(Call::Enqueue { path: path.into(), text: "Ship it.".into(), request_id: request.into(), sender: "Almirante".into(), busy: None, bypass });
+        let refused = |path: &str| format!("the Capitão of {path} runs in Full access, skipping its permission prompts, and takes a message only from the user or their global orchestrator in Full access on the machine that hosts it: ask the user to send it, or to put the global orchestrator in Full access");
+
+        // Running and idle, typed into by none but the global orchestrator in Full access on its host.
+        let (file, path) = (dir.join("typed.bin"), dir.join("site").display().to_string());
+        std::fs::create_dir_all(&path).unwrap();
+        let running = idle_captain(&m, &path, &file);
+        assert_eq!(send(&path, false, "r-1"), Err(refused(&path)));
+        let global = m.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
+        let tool = |request: &str| ask(&sock, &format!(r#"{{"kind":"project","tab":"{global}","tool":{{"name":"send_to_captain","project":"{path}","message":"Ship it.","request_id":"{request}"}}}}"#));
+        let host = |host: bool| m.call(Call::SetGlobalOrchestratorSettings { settings: global::Settings { host, ..global::Settings::default() } }).unwrap();
+        assert_eq!(tool("r-2"), Err(refused(&path)), "the global orchestrator on a machine that does not host it typed into a Captain in Full access");
+        host(true);
+        m.record_event(AgentEvent { permission_mode: Some("auto".into()), ..hook(&global, AgentStatus::Working) });
+        assert_eq!(tool("r-3"), Err(refused(&path)), "the global orchestrator out of Full access typed into a Captain in Full access");
+        m.record_event(AgentEvent { permission_mode: Some("bypassPermissions".into()), ..hook(&global, AgentStatus::Working) });
+        assert_eq!(serde_json::from_str::<Value>(&tool("r-4").unwrap()).unwrap()["outcome"], json!("entregue"));
+        let line = b"\x1b[200~[Orchestrator] Ship it.\x1b[201~\r";
+        assert_eq!(typed(&file, line), line, "only the last message reached the Captain");
+        assert!(m.view(&running).unwrap().bypass);
+
+        // Stopped, it starts for none but the global orchestrator in Full access, and in Full access.
+        let (full, path) = captain("blog", true);
+        assert_eq!(send(&path, false, "r-5"), Err(refused(&path)));
+        assert!(m.view(&full).unwrap().bypass && !m.view(&full).unwrap().running, "a refused message started the Captain or took it out of Full access");
+        assert!(skips(send(&path, true, "r-6"), &full), "the global orchestrator in Full access started its Captain asking");
+
+        let (asks, path) = captain("shop", false);
+        assert!(skips(send(&path, true, "r-7"), &asks), "a Captain left asking started asking for an orchestrator in Full access");
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A tab's Full access is the mode its session last reported, whatever it opened with, and the
+    /// hub reads the same in its view.
+    #[test]
+    fn a_session_is_in_full_access_by_the_mode_it_last_reported() {
+        use crate::delegate::Access;
+        let dir = temp("reported-full-access");
+        let project = dir.join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let path = m.open_project(project).display().to_string();
+        let captain = m.open_orchestrator(&path, false).unwrap();
+        let global = m.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
+        let full = |tab: &str| (m.view(tab).unwrap().bypass, m.tab(tab, |t| t.child_access()).unwrap());
+        let reports = |tab: &str, mode: &str| m.record_event(AgentEvent { permission_mode: Some(mode.into()), ..hook(tab, AgentStatus::Working) });
+
+        assert_eq!((full(&captain), full(&global)), ((false, Access::Auto), (true, Access::Full)), "each as it opened");
+        reports(&captain, "bypassPermissions");
+        assert_eq!(full(&captain), (true, Access::Full), "a Captain that opened in auto and switched to bypassPermissions");
+        for mode in ["acceptEdits", "default", "auto"] {
+            reports(&global, mode);
+            assert_eq!(full(&global), (false, Access::Auto), "an orchestrator that opened in Full access and switched to {mode}");
+        }
+        reports(&global, "plan");
+        assert_eq!(full(&global), (false, Access::ReadOnly));
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A Captain on the account Work, whose conversation s1 is kept, that started in Full access and
+    /// that the user then moved to plan mode with Shift+Tab: (machine, folder, claude, Captain).
+    #[cfg(unix)]
+    fn captain_moved_out_of_full_access(name: &str) -> (Arc<Machine>, PathBuf, PathBuf, TabId) {
+        let dir = temp(name);
+        let (app, config) = (dir.join("app"), dir.join("config"));
+        std::fs::create_dir_all(&app).unwrap();
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(config.clone()), None, |_| {});
+        m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
+        keep_transcript(&config.join("accounts/work"), "s1");
+        let path = m.open_project(app).display().to_string();
+        let captain = m.open_orchestrator(&path, true).unwrap();
+        let work = m.accounts.get("work").unwrap();
+        m.tab(&captain, |t| t.account = work).unwrap();
+        m.start_claude(&captain, 80, 24).unwrap();
+        assert!(skips_permissions(&started(&claude, &captain)), "the Captain opened in Full access");
+        m.record_event(AgentEvent { permission_mode: Some("plan".into()), ..hook(&captain, AgentStatus::Done) });
+        assert!(!m.view(&captain).unwrap().bypass);
+        (m, dir, claude, captain)
+    }
+
+    fn skips_permissions(args: &[String]) -> bool {
+        args.iter().any(|arg| arg == "--dangerously-skip-permissions")
+    }
+
+    /// Two reads of the tabs reach the listeners, the hub's link among them, in the order they were
+    /// read: the hub never ends on an older one, here a tab's Full access from before it was taken away.
+    #[test]
+    fn the_tabs_reach_the_listeners_in_the_order_they_were_read() {
+        use std::sync::mpsc;
+        let dir = temp("tabs-in-order");
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let tab = m.open_tab(None, true).unwrap();
+        let heard: Arc<Mutex<Vec<bool>>> = Arc::default();
+        let (entered, enters) = mpsc::channel();
+        let (go, goes) = mpsc::channel::<()>();
+        let (entered, goes) = (Mutex::new(entered), Mutex::new(goes));
+        let (seen, id) = (heard.clone(), tab.clone());
+        m.subscribe(Box::new(move |event| {
+            let Event::Tabs { tabs } = event else { return };
+            let full = tabs.iter().any(|t| t.id == id && t.bypass);
+            if full {
+                // The older read waits here, taken and not yet heard, until the newer one is heard or a while has passed.
+                let _ = entered.lock().unwrap().send(());
+                let _ = goes.lock().unwrap().recv_timeout(Duration::from_millis(500));
+            }
+            seen.lock().unwrap().push(full);
+        }));
+        let older = {
+            let m = m.clone();
+            std::thread::spawn(move || m.emit_tabs())
+        };
+        enters.recv_timeout(Duration::from_secs(5)).unwrap();
+        m.tab(&tab, |t| t.bypass = false).unwrap();
+        let newer = {
+            let m = m.clone();
+            std::thread::spawn(move || {
+                m.emit_tabs();
+                let _ = go.send(());
+            })
+        };
+        older.join().unwrap();
+        newer.join().unwrap();
+        let heard = heard.lock().unwrap().clone();
+        assert_eq!(heard.last(), Some(&false), "the listeners ended on the older read: {heard:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn refused_on_full(cmd: &str, tab: &str, is: &str, why: &str) -> Result<Value, String> {
+        Err(format!(
+            "{cmd} is refused: {tab} {is} in Full access, skipping its permission prompts, and only the user, the global orchestrator in Full access or the session in Full access that started it may type into it, wake, start or restart it; {why}"
+        ))
+    }
+
+    /// A tab in Full access, running or asleep, takes a prompt, a wake, a start or a restart through
+    /// act only from the user's global orchestrator in Full access, or from the session in Full
+    /// access that started it as its worker. Asleep counts as stopped.
+    #[test]
+    #[cfg(unix)]
+    fn only_the_global_orchestrator_or_the_starter_in_full_access_drives_a_tab_in_full_access() {
+        let dir = temp("drive-full");
+        let (app, shop, config) = (dir.join("app"), dir.join("shop"), dir.join("config"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&shop).unwrap();
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(config.clone()), None, |_| {});
+        m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
+        keep_transcript(&config.join("accounts/work"), "s1");
+        let work = m.accounts.get("work").unwrap();
+        let path = m.open_project(app).display().to_string();
+        let shop = m.open_project(shop).display().to_string();
+        let act = |caller: &str, call: Value| m.call(Call::ActFor { caller: caller.into(), full: false, global: false, call });
+        let prompt = |caller: &str, tab: &str| act(caller, json!({ "cmd": "prompt", "tab": tab, "text": "Ship it." }));
+        let restart = |caller: &str, tab: &str| act(caller, json!({ "cmd": "restart_claude", "tab": tab, "cols": 80, "rows": 24 }));
+        let start = |caller: &str, tab: &str| act(caller, json!({ "cmd": "start_claude", "tab": tab, "cols": 80, "rows": 24 }));
+        let asks = "your own session asks for permissions";
+
+        let owner = m.open_tab(Some(path.clone()), true).unwrap();
+        m.tab(&owner, |t| t.account = work.clone()).unwrap();
+        m.start_claude(&owner, 80, 24).unwrap();
+        assert!(skips_permissions(&started(&claude, &owner)), "the user's own tab runs in Full access");
+        let global = m.open_global_orchestrator().unwrap();
+        m.call(Call::SetGlobalOrchestratorSettings { settings: global::Settings { host: true, ..global::Settings::default() } }).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
+        let other_captain = m.open_orchestrator(&shop, true).unwrap();
+        let auto = m.open_tab(Some(path.clone()), false).unwrap();
+        let reader = m.open_tab(Some(path.clone()), false).unwrap();
+        m.record_event(AgentEvent { permission_mode: Some("plan".into()), session: None, ..hook(&reader, AgentStatus::Done) });
+
+        // Running.
+        assert_eq!(prompt(&auto, &owner), refused_on_full("prompt", &owner, "runs", asks));
+        assert_eq!(prompt(&reader, &owner), refused_on_full("prompt", &owner, "runs", asks), "a read-only session");
+        assert_eq!(restart(&captain, &owner), refused_on_full("restart_claude", &owner, "runs", &format!("{owner} is no worker your session started")));
+
+        // Asleep, which starts it.
+        m.record_event(hook(&owner, AgentStatus::Done));
+        m.rest(&owner, true, SystemTime::now() + REST_AFTER);
+        assert!(m.tab(&owner, |t| t.asleep).unwrap());
+        assert_eq!(prompt(&auto, &owner), refused_on_full("prompt", &owner, "runs", asks));
+        assert_eq!(restart(&auto, &owner), refused_on_full("restart_claude", &owner, "runs", asks));
+        assert_eq!(start(&captain, &owner), refused_on_full("start_claude", &owner, "runs", &format!("{owner} is no worker your session started")));
+        assert!(m.tab(&owner, |t| t.asleep).unwrap(), "a refused call woke it");
+        m.record_event(AgentEvent { permission_mode: Some("plan".into()), session: None, ..hook(&global, AgentStatus::Done) });
+        assert_eq!(prompt(&global, &owner), refused_on_full("prompt", &owner, "runs", asks), "a global orchestrator out of Full access");
+        m.record_event(AgentEvent { permission_mode: Some("bypassPermissions".into()), session: None, ..hook(&global, AgentStatus::Done) });
+        assert!(prompt(&global, &owner).is_ok());
+        assert!(skips_permissions(&started(&claude, &owner)), "the global orchestrator in Full access woke it in Full access");
+        assert!(prompt(&global, &owner).is_ok(), "the global orchestrator in Full access types into it running");
+        let from_elsewhere = |global: bool| m.call(Call::ActFor { caller: String::new(), full: global, global, call: json!({ "cmd": "prompt", "tab": owner, "text": "Ship it." }) });
+        assert_eq!(from_elsewhere(false), Err(format!("prompt is refused: {owner} runs in Full access on that machine, skipping its permission prompts, and from another machine only the user's global orchestrator in Full access may type into it, wake, start or restart it")));
+        assert!(from_elsewhere(true).is_ok(), "the hub's word that the global orchestrator in Full access asks from another machine");
+
+        // A Captain's own worker, which it opened and started.
+        let worker = act(&captain, json!({ "cmd": "open_tab", "path": path, "bypass": true })).unwrap().as_str().unwrap().to_owned();
+        assert_eq!(m.view(&worker).unwrap().opened_by.as_deref(), Some(captain.as_str()), "the tab is the Captain's from the start");
+        assert!(!m.tab(&worker, |t| t.opened_by_user()).unwrap());
+        let scratch = act(&global, json!({ "cmd": "open_scratch", "bypass": true })).unwrap().as_str().unwrap().to_owned();
+        assert_eq!(m.tab(&scratch, |t| (t.opened_by.clone(), t.opened_by_user())).unwrap(), (Some(global.clone()), false), "a scratch tab the global orchestrator opened");
+        m.tab(&worker, |t| t.account = work.clone()).unwrap();
+        assert_eq!(start(&captain, &worker), Ok(json!(path)));
+        assert!(skips_permissions(&started(&claude, &worker)));
+        assert!(prompt(&captain, &worker).is_ok(), "a Captain types into its own worker");
+        assert_eq!(restart(&captain, &worker), Ok(json!(path)));
+        assert!(skips_permissions(&started(&claude, &worker)));
+        assert_eq!(prompt(&other_captain, &worker), refused_on_full("prompt", &worker, "runs", &format!("{worker} is no worker your session started")), "another Captain");
+        assert_eq!(restart(&other_captain, &worker), refused_on_full("restart_claude", &worker, "runs", &format!("{worker} is no worker your session started")));
+
+        // Full access turned on counts as Full access.
+        m.tab(&auto, |t| t.account = work.clone()).unwrap();
+        m.start_claude(&auto, 80, 24).unwrap();
+        started(&claude, &auto);
+        let on = act(&captain, json!({ "cmd": "set_bypass", "tab": auto, "on": true, "cols": 80, "rows": 24 }));
+        assert_eq!(on, refused_on_full("set_bypass", &auto, "would run", &format!("{auto} is no worker your session started")));
+        assert!(!m.view(&auto).unwrap().bypass);
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The machine runs `call` as an agent's act for `caller`, with the hub's word `full` and
+    /// `global` on a caller from another machine (`caller` empty).
+    fn act_with(m: &Machine, caller: &str, full: bool, global: bool, call: Value) -> Result<Value, String> {
+        m.call(serde_json::from_value(json!({ "cmd": "act_for", "caller": caller, "full": full, "global": global, "call": call })).unwrap())
+    }
+
+    fn refused_from_elsewhere(cmd: &str, tab: &str, is: &str) -> Result<Value, String> {
+        Err(format!(
+            "{cmd} is refused: {tab} {is} in Full access on that machine, skipping its permission prompts, and from another machine only the user's global orchestrator in Full access may type into it, wake, start or restart it"
+        ))
+    }
+
+    /// A machine with the project `app`, `owner` a tab the user opened there in Full access, running
+    /// on the account `work` and idle in bypassPermissions, and `auto` a session the user opened there
+    /// in auto, not started.
+    #[cfg(unix)]
+    fn full_and_auto(name: &str) -> (Arc<Machine>, PathBuf, PathBuf, String, TabId, TabId) {
+        let dir = temp(name);
+        let (app, config) = (dir.join("app"), dir.join("config"));
+        std::fs::create_dir_all(&app).unwrap();
+        let claude = recording_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(config.clone()), None, |_| {});
+        m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
+        keep_transcript(&config.join("accounts/work"), "s1");
+        let work = m.accounts.get("work").unwrap();
+        let path = m.open_project(app).display().to_string();
+        let owner = m.open_tab(Some(path.clone()), true).unwrap();
+        m.tab(&owner, |t| t.account = work.clone()).unwrap();
+        m.start_claude(&owner, 80, 24).unwrap();
+        assert!(skips_permissions(&started(&claude, &owner)));
+        m.record_event(AgentEvent { permission_mode: Some("bypassPermissions".into()), ..hook(&owner, AgentStatus::Done) });
+        let auto = m.open_tab(Some(path.clone()), false).unwrap();
+        m.tab(&auto, |t| t.account = work).unwrap();
+        (m, dir, claude, path, owner, auto)
+    }
+
+    /// Shift+Tab leaves a session's mode unknown until a hook reports it, and its next start still
+    /// skips its permission prompts: for who may drive it, it stays in Full access, running, asleep
+    /// and after its session ends, for an act from this machine or another.
+    #[test]
+    #[cfg(unix)]
+    fn a_tab_shift_tab_left_in_an_unknown_mode_stays_in_full_access_for_who_may_drive_it() {
+        let (m, dir, claude, _, owner, auto) = full_and_auto("drive-shift-tab");
+        let asks = "your own session asks for permissions";
+        let prompt = json!({ "cmd": "prompt", "tab": owner, "text": "Ship it." });
+        let restart = json!({ "cmd": "restart_claude", "tab": owner, "cols": 80, "rows": 24 });
+        m.write_input(&owner, b"\x1b[Z").unwrap();
+        assert!(m.view(&owner).unwrap().bypass, "the tab reads out of Full access, and its next start skips its permission prompts");
+        assert_eq!(act_with(&m, &auto, false, false, prompt.clone()), refused_on_full("prompt", &owner, "runs", asks));
+        assert_eq!(act_with(&m, "", false, false, restart), refused_from_elsewhere("restart_claude", &owner, "runs"));
+        assert_eq!(act_with(&m, "", false, false, prompt.clone()), refused_from_elsewhere("prompt", &owner, "runs"));
+
+        // Asleep, as an outside agent's message reads it before it wakes it.
+        m.rest(&owner, true, SystemTime::now() + REST_AFTER);
+        let view = m.view(&owner).unwrap();
+        assert_eq!((view.asleep, view.bypass), (true, true));
+        assert_eq!(act_with(&m, &auto, false, false, prompt.clone()), refused_on_full("prompt", &owner, "runs", asks));
+        assert!(m.tab(&owner, |t| t.asleep).unwrap(), "a refused prompt woke it");
+        m.wake(&owner, 80, 24).unwrap();
+        assert!(skips_permissions(&started(&claude, &owner)), "it woke in Full access");
+
+        // Its session ended: it starts again in Full access.
+        m.write_input(&owner, b"\x1b[Z").unwrap();
+        kill_session(&m, &owner);
+        assert!(m.view(&owner).unwrap().bypass);
+        assert_eq!(act_with(&m, "", false, false, prompt), refused_from_elsewhere("prompt", &owner, "runs"));
+        m.start_claude(&owner, 80, 24).unwrap();
+        assert!(skips_permissions(&started(&claude, &owner)));
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `set_folder` changes where a tab runs and on which account, so in Full access it takes that
+    /// only from who may drive the tab: the user's global orchestrator, here or by the hub's word.
+    #[test]
+    #[cfg(unix)]
+    fn an_agent_moves_a_tab_in_full_access_to_another_folder_only_as_it_may_drive_it() {
+        let (m, dir, _, path, owner, auto) = full_and_auto("drive-set-folder");
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let moving = json!({ "cmd": "set_folder", "tab": owner, "path": elsewhere.display().to_string() });
+        assert_eq!(act_with(&m, &auto, false, false, moving.clone()), refused_on_full("set_folder", &owner, "runs", "your own session asks for permissions"));
+        assert_eq!(act_with(&m, "", true, false, moving.clone()), refused_from_elsewhere("set_folder", &owner, "runs"));
+        assert_eq!(m.view(&owner).unwrap().cwd, path, "a refused move moved it");
+        let moved = act_with(&m, "", true, true, moving).unwrap();
+        assert_eq!(m.view(&owner).unwrap().cwd, moved.as_str().unwrap());
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A tab in Full access that one session opened and another started as its worker takes a
+    /// prompt from either of them, in Full access, and from no other.
+    #[test]
+    #[cfg(unix)]
+    fn the_session_that_opened_a_tab_and_the_one_that_started_it_both_drive_it() {
+        let (m, dir, claude, path, _, _) = full_and_auto("drive-opener-and-starter");
+        let (opener, starter, other) = (m.open_tab(Some(path.clone()), true).unwrap(), m.open_tab(Some(path.clone()), true).unwrap(), m.open_tab(Some(path.clone()), true).unwrap());
+        let tab = m.open_tab(Some(path.clone()), true).unwrap();
+        m.tab(&tab, |t| (t.opened_by, t.spawned_by) = (Some(opener.clone()), Some(starter.clone()))).unwrap();
+        m.start_claude(&tab, 80, 24).unwrap();
+        assert!(skips_permissions(&started(&claude, &tab)));
+        let prompt = |caller: &str| act_with(&m, caller, false, false, json!({ "cmd": "prompt", "tab": tab, "text": "Ship it." }));
+        assert!(prompt(&opener).is_ok(), "the session that opened it");
+        assert!(prompt(&starter).is_ok(), "the session that started it as its worker");
+        assert_eq!(prompt(&other), refused_on_full("prompt", &tab, "runs", &format!("{tab} is no worker your session started")));
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An agent's act forks no Captain, global orchestrator, taste chat or connector's session,
+    /// whose copy would run with its env: even a session the user opened in Full access is
+    /// refused, and no tab opens. A plain session it forks.
+    #[test]
+    #[cfg(unix)]
+    fn an_agents_act_forks_no_session_with_a_standing() {
+        let (m, dir, _, path, owner, auto) = full_and_auto("fork-standing");
+        let work = m.accounts.get("work").unwrap();
+        let projects = m.accounts.home(&work).join("projects").join("app");
+        std::fs::create_dir_all(&projects).unwrap();
+        let line = |kind: &str, uuid: &str| json!({ "type": kind, "uuid": uuid, "sessionId": "sess-1", "timestamp": "2026-11-09T10:00:00Z", "message": { "role": kind, "content": "hi" } }).to_string();
+        std::fs::write(projects.join("sess-1.jsonl"), [line("user", "u1"), line("assistant", "a1")].join("\n") + "\n").unwrap();
+        let with_transcript = |tab: TabId| {
+            m.tab(&tab, |t| (t.account, t.claude_session) = (work.clone(), Some("sess-1".into()))).unwrap();
+            tab
+        };
+        let captain = with_transcript(m.open_orchestrator(&path, true).unwrap());
+        let global = with_transcript(m.open_global_orchestrator().unwrap());
+        let chat = with_transcript(m.add_tab(path.clone().into(), work.clone(), vec![], taste::chat_env(), true, None));
+        let connector = with_transcript(m.add_tab(path.clone().into(), work.clone(), vec![], vec![(CONNECTOR_ENV.into(), "linear".into())], true, None));
+        let plain = with_transcript(auto);
+        let fork = |tab: &str| act_with(&m, &owner, false, false, json!({ "cmd": "fork", "tab": tab, "through": "a1" }));
+        let tabs = m.tabs().len();
+        for tab in [&captain, &global, &chat, &connector] {
+            assert_eq!(fork(tab), Err(format!("fork is refused: {tab} is a Captain, the global orchestrator, a taste chat or a connector's session, and its copy would run as one; only the user forks it, from the app")));
+        }
+        assert_eq!(m.tabs().len(), tabs, "a refused fork opened a tab");
+        let copy = fork(&plain).unwrap().as_str().unwrap().to_owned();
+        assert_eq!(m.view(&copy).unwrap().opened_by.as_deref(), Some(owner.as_str()));
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The global orchestrator types into a tab in Full access here only while this machine hosts
+    /// it: on one that does not, it is a session in Full access that did not start the tab.
+    #[test]
+    #[cfg(unix)]
+    fn the_global_orchestrator_types_into_a_tab_in_full_access_only_on_the_machine_that_hosts_it() {
+        let (m, dir, _, _, owner, _) = full_and_auto("global-host-drives");
+        let global = m.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
+        let host = |host: bool| m.call(Call::SetGlobalOrchestratorSettings { settings: global::Settings { host, ..global::Settings::default() } }).unwrap();
+        let prompt = || act_with(&m, &global, false, false, json!({ "cmd": "prompt", "tab": owner, "text": "Ship it." }));
+        assert_eq!(prompt(), refused_on_full("prompt", &owner, "runs", &format!("{owner} is no worker your session started")));
+        host(true);
+        assert!(prompt().is_ok(), "the global orchestrator on the machine that hosts it was refused");
+        host(false);
+        assert_eq!(prompt(), refused_on_full("prompt", &owner, "runs", &format!("{owner} is no worker your session started")), "a machine that stopped hosting it kept its word");
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// From another machine the hub's word says who asks: its global orchestrator in Full access
+    /// turns a session's Full access on, and one that may hand Full access on but is no global
+    /// orchestrator is told the session would run in it.
+    #[test]
+    #[cfg(unix)]
+    fn from_another_machine_only_the_global_orchestrator_turns_full_access_on() {
+        let (m, dir, claude, _, _, auto) = full_and_auto("drive-bypass-elsewhere");
+        m.start_claude(&auto, 80, 24).unwrap();
+        assert!(!skips_permissions(&started(&claude, &auto)));
+        let on = json!({ "cmd": "set_bypass", "tab": auto, "on": true, "cols": 80, "rows": 24 });
+        assert_eq!(act_with(&m, "", true, false, on.clone()), refused_from_elsewhere("set_bypass", &auto, "would run"));
+        assert!(!m.view(&auto).unwrap().bypass);
+        act_with(&m, "", true, true, on).unwrap();
+        assert!(skips_permissions(&started(&claude, &auto)));
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A session in auto hands nothing to a Captain in Full access while a session runs there, even
+    /// one that has no conversation yet, which the message would start over in Full access.
+    #[test]
+    #[cfg(unix)]
+    fn an_agents_enqueue_types_into_no_captain_running_in_full_access_it_may_not_drive() {
+        let (m, dir, claude, path, _, auto) = full_and_auto("enqueue-fresh-full");
+        let captain = m.open_orchestrator(&path, true).unwrap();
+        let work = m.accounts.get("work").unwrap();
+        m.tab(&captain, |t| t.account = work).unwrap();
+        m.start_claude(&captain, 80, 24).unwrap();
+        let first = started(&claude, &captain);
+        assert!(skips_permissions(&first));
+        let enqueue = |request: &str| act_with(&m, &auto, false, false, json!({ "cmd": "enqueue", "path": path, "text": "Ship it.", "request_id": request }));
+        assert_eq!(enqueue("r-1"), refused_on_full("enqueue", &captain, "runs", "your own session asks for permissions"));
+        m.record_event(hook(&captain, AgentStatus::Done));
+        assert_eq!(enqueue("r-2"), refused_on_full("enqueue", &captain, "runs", "your own session asks for permissions"));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!PathBuf::from(format!("{}.{captain}", claude.display())).exists(), "a refused message started the Captain over");
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A tab an agent's act opens is no worker and no tab the user opened: it nests under no one,
+    /// so it outlives the session that opened it as a session of its own, and in Full access it
+    /// hands Full access on to no one.
+    #[test]
+    #[cfg(unix)]
+    fn a_tab_an_agents_act_opens_is_no_worker_and_hands_full_access_on_to_no_one() {
+        let (m, dir, _, path, owner, _) = full_and_auto("act-opened");
+        let open = |caller: &str, full: bool| act_with(&m, caller, full, false, json!({ "cmd": "open_tab", "path": path, "bypass": true }));
+        let opened = open(&owner, false).unwrap().as_str().unwrap().to_owned();
+        m.call(Call::CloseTab { tab: owner.clone() }).unwrap();
+        let refused = Err("open_tab with bypass opens a session that skips its permission prompts, and only a Captain, the global orchestrator or a session the user opened, in Full access, may open one".to_owned());
+        let view = m.view(&opened).unwrap();
+        assert_eq!((view.spawned_by, view.bypass), (None, true));
+        assert_eq!(open(&opened, false), refused);
+        let from_elsewhere = open("", true).unwrap().as_str().unwrap().to_owned();
+        assert!(m.view(&from_elsewhere).unwrap().bypass, "the hub's word that the agent may hand Full access on");
+        assert_eq!(open(&from_elsewhere, false), refused);
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every call that names a tab says what an agent's act may do to a tab that is not its own, as
+    /// every wire call has one action in `surface::ACTIONS`, and one left out reaches no other tab.
+    #[test]
+    #[cfg(unix)]
+    fn every_call_that_names_a_tab_says_what_an_agents_act_may_do_to_another() {
+        let naming: std::collections::BTreeSet<&str> = surface::node_schemas().iter().filter(|(_, fields)| fields["properties"].get("tab").is_some()).map(|(cmd, _)| cmd.as_str()).collect();
+        let listed: Vec<&str> = REACH.iter().map(|(cmd, _)| *cmd).collect();
+        let missing: Vec<&&str> = naming.iter().filter(|cmd| !listed.contains(cmd)).collect();
+        assert!(missing.is_empty(), "no entry in REACH for {missing:?}: decide whether an agent's act reads, drives or never reaches another session's tab with it");
+        let stale: Vec<&&str> = listed.iter().filter(|cmd| !naming.contains(*cmd)).collect();
+        assert!(stale.is_empty(), "REACH names calls that name no tab: {stale:?}");
+        assert_eq!(listed.len(), naming.len(), "one entry per call");
+        assert!(naming.len() > 50, "the schemas list every call that names a tab: {}", naming.len());
+
+        let (m, dir, _, _, owner, auto) = full_and_auto("reach-own");
+        assert_eq!(act_with(&m, &auto, false, false, json!({ "cmd": "close_tab", "tab": owner })), Err(format!("close_tab reaches only your own session, and {owner} is another")));
+        assert!(m.view(&owner).is_ok());
+        assert!(act_with(&m, &auto, false, false, json!({ "cmd": "thread", "tab": owner, "from": 0 })).is_ok(), "an agent reads another session");
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_captain_moved_out_of_full_access_wakes_from_sleep_out_of_it() {
+        let (m, dir, claude, captain) = captain_moved_out_of_full_access("downgrade-sleep");
+        m.rest(&captain, true, SystemTime::now() + REST_AFTER);
+        assert!(m.tab(&captain, |t| t.asleep).unwrap());
+        m.wake(&captain, 80, 24).unwrap();
+        let args = started(&claude, &captain);
+        assert!(!skips_permissions(&args), "it woke in Full access: {args:?}");
+        assert!(args.windows(4).any(|flags| flags == ["--resume", "s1", "--permission-mode", "plan"]), "it woke out of plan mode: {args:?}");
+        assert!(!m.view(&captain).unwrap().bypass);
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_captain_moved_out_of_full_access_starts_again_out_of_it_after_its_session_ends() {
+        let (m, dir, claude, captain) = captain_moved_out_of_full_access("downgrade-end");
+        kill_session(&m, &captain);
+        m.start_claude(&captain, 80, 24).unwrap();
+        let args = started(&claude, &captain);
+        assert!(!skips_permissions(&args), "it started again in Full access: {args:?}");
+        assert!(!m.view(&captain).unwrap().bypass);
+        // The user's own switch gives it back.
+        m.set_bypass(&captain, true, 80, 24).unwrap();
+        assert!(skips_permissions(&started(&claude, &captain)));
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_captain_moved_out_of_full_access_comes_back_out_of_it_after_a_restart() {
+        let (m, dir, claude, _captain) = captain_moved_out_of_full_access("downgrade-restore");
+        let saved = sessions::load(&dir.join("config/sessions.json"));
+        assert_eq!(saved.iter().map(|s| s.bypass).collect::<Vec<_>>(), [false], "it saved Full access");
+        m.quit();
+        drop(m);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let restored = m.restore_tabs();
+        assert_eq!(restored.len(), 1);
+        assert!(!m.view(&restored[0]).unwrap().bypass);
+        m.wake(&restored[0], 80, 24).unwrap();
+        let args = started(&claude, &restored[0]);
+        assert!(!skips_permissions(&args), "it came back in Full access: {args:?}");
+        m.quit();
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -18626,16 +19680,16 @@ while True:
 
         let queued = |position: usize| Ok(json!({ "outcome": "na_fila", "tab": "tab-b-1", "position": position }));
 
-        assert_eq!(m.send_to_captain("m-book:/w/site", None, "Ship it.", "r-1"), queued(1));
-        assert_eq!(m.send_to_captain("/w/site", Some("m-book"), "Ship it.", "r-2"), queued(2));
-        assert_eq!(m.send_to_captain("github.com/o/site", None, "Ship it.", "r-3"), Err("github.com/o/site is not a project on this machine, and the hub can't list the other machines' projects (this hub runs pinned 0.17.19, which can't answer that yet): name it as <machine id>:<path>".into()));
+        assert_eq!(m.send_to_captain("m-book:/w/site", None, "Ship it.", "r-1", true), queued(1));
+        assert_eq!(m.send_to_captain("/w/site", Some("m-book"), "Ship it.", "r-2", true), queued(2));
+        assert_eq!(m.send_to_captain("github.com/o/site", None, "Ship it.", "r-3", true), Err("github.com/o/site is not a project on this machine, and the hub can't list the other machines' projects (this hub runs pinned 0.17.19, which can't answer that yet): name it as <machine id>:<path>".into()));
         let mine = format!("m-mini:{path}");
-        assert_eq!(m.send_to_captain(&mine, None, "Ship it.", "r-4"), queued(3), "without the hub's id for it, this machine's own id names another");
+        assert_eq!(m.send_to_captain(&mine, None, "Ship it.", "r-4", true), queued(3), "without the hub's id for it, this machine's own id names another");
         assert_eq!(*relayed.lock().unwrap(), [relay("r-1", "m-book", "/w/site"), relay("r-2", "m-book", "/w/site"), relay("r-4", "m-mini", &path)]);
 
         m.set_hub_id("m-mini".into(), "mini".into());
-        let here = m.send_to_captain(&mine, None, "Ship it.", "r-5").unwrap();
-        assert_eq!(started(&claude, here["tab"].as_str().unwrap())[7], "[Orchestrator] Ship it.");
+        let here = m.send_to_captain(&mine, None, "Ship it.", "r-5", true).unwrap();
+        assert_eq!(started(&claude, here["tab"].as_str().unwrap())[8], "[Orchestrator] Ship it.");
         assert_eq!(relayed.lock().unwrap().len(), 3, "a project named by this machine's id went to the hub");
 
         let checkout = |machine: &str, name: &str, online: bool| json!({ "machine": machine, "machine_name": name, "online": online, "path": "/w/site", "captain": "livre" });
@@ -18644,15 +19698,15 @@ while True:
             json!({ "projects": [{ "key": "github.com/o/site", "name": "site", "repo": "github.com/o/site", "checkouts": checkouts }], "waiting": [], "machines": machines })
         };
         *overview.lock().unwrap() = Some(site(vec![checkout("m-book", "MacBook", true), checkout("m-old", "iMac", false)]));
-        assert_eq!(m.send_to_captain("github.com/o/site", None, "Ship it.", "r-6"), queued(4));
+        assert_eq!(m.send_to_captain("github.com/o/site", None, "Ship it.", "r-6", true), queued(4));
         *overview.lock().unwrap() = Some(site(vec![checkout("m-book", "MacBook", true), checkout("m-air", "Air", true)]));
-        assert_eq!(m.send_to_captain("github.com/o/site", None, "Ship it.", "r-7"), Err("github.com/o/site is on MacBook, Air: pass machine to pick one".into()));
-        assert_eq!(m.send_to_captain("github.com/o/site", Some("air"), "Ship it.", "r-8"), queued(5));
-        assert_eq!(m.send_to_captain("github.com/o/site", Some("@MacBook"), "Ship it.", "r-9"), queued(6));
-        assert_eq!(m.send_to_captain("Air:/w/site", None, "Ship it.", "r-10"), queued(7));
-        assert_eq!(m.send_to_captain("@imac:/w/new", None, "Ship it.", "r-11"), queued(8), "a folder the overview doesn't list yet");
-        assert_eq!(m.send_to_captain("m-book:/w/site", None, "Ship it.", "r-12"), queued(9));
-        assert_eq!(m.send_to_captain("github.com/o/site", Some("@Studio"), "Ship it.", "r-13"), Err("github.com/o/site is not a project on Studio".into()));
+        assert_eq!(m.send_to_captain("github.com/o/site", None, "Ship it.", "r-7", true), Err("github.com/o/site is on MacBook, Air: pass machine to pick one".into()));
+        assert_eq!(m.send_to_captain("github.com/o/site", Some("air"), "Ship it.", "r-8", true), queued(5));
+        assert_eq!(m.send_to_captain("github.com/o/site", Some("@MacBook"), "Ship it.", "r-9", true), queued(6));
+        assert_eq!(m.send_to_captain("Air:/w/site", None, "Ship it.", "r-10", true), queued(7));
+        assert_eq!(m.send_to_captain("@imac:/w/new", None, "Ship it.", "r-11", true), queued(8), "a folder the overview doesn't list yet");
+        assert_eq!(m.send_to_captain("m-book:/w/site", None, "Ship it.", "r-12", true), queued(9));
+        assert_eq!(m.send_to_captain("github.com/o/site", Some("@Studio"), "Ship it.", "r-13", true), Err("github.com/o/site is not a project on Studio".into()));
         let targets: Vec<(Value, Value)> = relayed.lock().unwrap()[3..].iter().map(|r| (r["to"]["machine"].clone(), r["to"]["path"].clone())).collect();
         let to = |machine: &str, path: &str| (json!(machine), json!(path));
         assert_eq!(targets, [to("m-book", "/w/site"), to("m-air", "/w/site"), to("m-book", "/w/site"), to("m-air", "/w/site"), to("m-old", "/w/new"), to("m-book", "/w/site")]);
@@ -18702,7 +19756,7 @@ while True:
         let global = first["tab"].as_str().unwrap().to_owned();
         assert_eq!(first, json!({ "outcome": "iniciado", "tab": global }));
         let folder = dir.join("config/home/.pinned/orquestrador").display().to_string();
-        assert_eq!(started(&claude, &global), [&folder, "global-orchestrator", "", "--settings", hooks::GLOBAL_SETTINGS, "--plugin-dir", "p", "[pinned] Capitão site (MacBook) [m1 tab-1a-3]: Done: PR #12 is open.", "--append-system-prompt", &format!("{}\n\n{}", global::prompt("Orchestrator", &crate::account::hostname(), 8), taste::Taste::default().brief())]);
+        assert_eq!(started(&claude, &global), [&folder, "global-orchestrator", "", "--settings", hooks::GLOBAL_SETTINGS, "--plugin-dir", "p", "--dangerously-skip-permissions", "[pinned] Capitão site (MacBook) [m1 tab-1a-3]: Done: PR #12 is open.", "--append-system-prompt", &format!("{}\n\n{}", global::prompt("Orchestrator", &crate::account::hostname(), 8), taste::Taste::default().brief())]);
         assert_eq!(call(), Ok(first), "a repeated report answers the first outcome");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -18755,14 +19809,14 @@ while True:
         let sent: Value = serde_json::from_str(&tool(&format!(r#""name":"send_to_captain","project":"{path}","message":"Ship the form.","request_id":"r-1""#)).unwrap()).unwrap();
         let capitao = sent["tab"].as_str().unwrap().to_owned();
         assert_eq!(sent, json!({ "outcome": "iniciado", "tab": capitao }));
-        assert_eq!(started(&claude, &capitao)[7], "[Orchestrator] Ship the form.");
+        assert_eq!(started(&claude, &capitao)[8], "[Orchestrator] Ship the form.");
         assert_eq!(overview(), projects("trabalhando", &capitao), "the message started its turn before any hook said so");
 
         said(&dir, "s1", "The form validates now. PR #12 is open.");
         let done = serde_json::to_string(&Message::Agent(AgentEvent { hook_feedback: true, ..hook(&capitao, AgentStatus::Done) })).unwrap();
         ask(&sock, &done).unwrap();
         let report = format!("[pinned] Capitão site ({host}) [m-mini {capitao}]: The form validates now. PR #12 is open.");
-        assert_eq!(started(&claude, &global_tab)[7..], [report, "--append-system-prompt".into(), format!("{}\n\n{}", global::prompt("Orchestrator", &host, 8), taste::Taste::default().brief())], "the report started the global orchestrator");
+        assert_eq!(started(&claude, &global_tab)[8..], [report, "--append-system-prompt".into(), format!("{}\n\n{}", global::prompt("Orchestrator", &host, 8), taste::Taste::default().brief())], "the report started the global orchestrator");
         assert_eq!(m.sent.lock().unwrap().find("r-1").map(|s| s.progress), Some(Progress::Answered));
 
         assert_eq!(overview(), projects("livre", &capitao));
@@ -19444,7 +20498,7 @@ while True:
         let tab = m.call(Call::OpenOrchestrator { path: path.clone() }).unwrap().as_str().unwrap().to_owned();
         m.start_claude(&tab, 80, 24).unwrap();
         let capitao = format!("{}\n\n{}\n\n{}\n\n{}\n\n{approval}", Role::Orchestrator.prompt(), taste::Taste::default().brief(), taste::Taste::default().limits().hint(), global::captain_prompt("Orchestrator", global::ReportPolicy::Auto));
-        assert_eq!(started(&claude, &tab), [&path, "orchestrator", &path, "--settings", hooks::CAPTAIN_SETTINGS, "--plugin-dir", "p", "--append-system-prompt", &capitao], "the approval text follows the Capitão's own");
+        assert_eq!(started(&claude, &tab), [&path, "orchestrator", &path, "--settings", hooks::CAPTAIN_SETTINGS, "--plugin-dir", "p", "--dangerously-skip-permissions", "--append-system-prompt", &capitao], "the approval text follows the Capitão's own");
 
         let global_tab = m.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
         m.start_claude(&global_tab, 80, 24).unwrap();
@@ -19512,7 +20566,7 @@ while True:
         m.start_claude(&tab, 80, 24).unwrap();
         let args = started(&claude, &tab);
         let prompt = format!("{}\n\n{}\n\n{}\n\n{}\n\n{}", crate::device::AGENT_PROMPT, Role::Orchestrator.prompt(), taste::Taste::default().brief(), taste::Taste::default().limits().hint(), global::captain_prompt("Orchestrator", global::ReportPolicy::Auto));
-        assert_eq!(args, [&path, "orchestrator", &path, "--settings", hooks::CAPTAIN_SETTINGS, "--plugin-dir", "p", "--append-system-prompt", &prompt]);
+        assert_eq!(args, [&path, "orchestrator", &path, "--settings", hooks::CAPTAIN_SETTINGS, "--plugin-dir", "p", "--dangerously-skip-permissions", "--append-system-prompt", &prompt]);
         assert_eq!(m.view(&tab).unwrap().role, Some(Role::Orchestrator));
         let review = project.join(".claude/worktrees/pinned-1/src").display().to_string();
         m.record_event(AgentEvent { status: AgentStatus::Working, cwd: Some(review), message: None, tab: Some(tab.clone()), session: Some("s1".into()), title: None, resume_at: None, prompt: None, snapshot: None, permission_mode: None, hook_feedback: false, reply: None });
@@ -19557,7 +20611,7 @@ Review each worker's diff before you accept its work.
 Deploys go through the VPS.";
         let cap = "pinned enforces these delegation limits on delegate_task: at most 4 workers at once, models up to the mid tier, effort up to max, 480 minutes per worker, US$ 2.00 per worker. A call past them is refused, and a worker past its time or budget is stopped; if a limit blocks you, tell the user to raise it in Settings › Way of working rather than working around it. The tier covers the model each worker runs on, not the models it picks for its own subagents.";
         let capitao = format!("{}\n\n{site_brief}\n\n{cap}\n\n{}", Role::Orchestrator.prompt(), global::captain_prompt("Orchestrator", global::ReportPolicy::Auto));
-        assert_eq!(started(&claude, &tab), [&path, "orchestrator", &path, "--settings", hooks::CAPTAIN_SETTINGS, "--plugin-dir", "p", "--append-system-prompt", &capitao]);
+        assert_eq!(started(&claude, &tab), [&path, "orchestrator", &path, "--settings", hooks::CAPTAIN_SETTINGS, "--plugin-dir", "p", "--dangerously-skip-permissions", "--append-system-prompt", &capitao]);
         assert_eq!(asked.load(Ordering::SeqCst), 1, "the Capitão's start asked the hub once");
         let kept: Value = serde_json::from_slice(&std::fs::read(config.join("taste.json")).unwrap()).unwrap();
         assert_eq!(kept["projects"], account["projects"], "the hub's answer is kept for when it can't answer");
@@ -20375,7 +21429,7 @@ Review each worker's diff before you accept its work.";
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, thread_claude(&dir))]), path_env, ..launch() }, Some(dir.join("config")), None, |_| {});
         m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
         let path = m.open_project(project).display().to_string();
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
         (m, dir, captain)
     }
 
@@ -20394,7 +21448,7 @@ Review each worker's diff before you accept its work.";
         let claude = dir.join("claude");
         titling_claude(&claude);
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
-        let act = |call: Value| m.call(Call::ActFor { caller: captain.clone(), call });
+        let act = |call: Value| m.call(Call::ActFor { caller: captain.clone(), full: false, global: false, call });
         // The tab runs under an added account, whose home is in the test's folder: the built-in one is the real ~/.claude.
         m.call(Call::AddAccount { provider: Provider::Claude, name: "Spare".into(), auth: None, key: None }).unwrap();
         let tab = m.open_tab(Some(path.clone()), false).unwrap();
@@ -20478,7 +21532,7 @@ Review each worker's diff before you accept its work.";
         ];
         for (cmd, mut args) in asks {
             args["cmd"] = json!(cmd);
-            assert_eq!(m.call(Call::ActFor { caller: captain.clone(), call: args }), Err(format!("{cmd} restarts a running session, and {tab} runs none: start_claude starts it as your worker")), "{cmd}");
+            assert_eq!(m.call(Call::ActFor { caller: captain.clone(), full: false, global: false, call:args }), Err(format!("{cmd} restarts a running session, and {tab} runs none: start_claude starts it as your worker")), "{cmd}");
         }
         assert!(!m.view(tab).unwrap().running, "a refused restart starts nothing");
         let _ = std::fs::remove_dir_all(dir);
@@ -20517,7 +21571,7 @@ Review each worker's diff before you accept its work.";
         let tab = m.open_tab(Some(path), false).unwrap();
         let work = m.accounts.get("work").unwrap();
         m.tab(&tab, |t| t.account = work).unwrap();
-        let set = m.call(Call::ActFor { caller: captain.clone(), call: json!({ "cmd": "set_model", "tab": tab, "model": "claude-nova-9-9", "cols": 80, "rows": 24 }) });
+        let set = m.call(Call::ActFor { caller: captain.clone(), full: false, global: false, call:json!({ "cmd": "set_model", "tab": tab, "model": "claude-nova-9-9", "cols": 80, "rows": 24 }) });
         let error = set.unwrap_err();
         assert!(error.starts_with("claude-nova-9-9 ") && error.contains(unlisted), "{error}");
         assert_ne!(m.tab(&tab, |t| t.model.clone()).unwrap().as_deref(), Some("claude-nova-9-9"), "a refused model is not set");
@@ -20531,7 +21585,7 @@ Review each worker's diff before you accept its work.";
         let claude = dir.join("claude");
         titling_claude(&claude);
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
-        let act = |call: Value| m.call(Call::ActFor { caller: captain.clone(), call });
+        let act = |call: Value| m.call(Call::ActFor { caller: captain.clone(), full: false, global: false, call });
         let tab = m.open_tab(Some(path.clone()), false).unwrap();
         let work = m.accounts.get("work").unwrap();
         m.tab(&tab, |t| (t.account, t.model) = (work, Some("claude-haiku-5-5".into()))).unwrap();
@@ -20551,7 +21605,7 @@ Review each worker's diff before you accept its work.";
         let (m, dir, captain) = limited_captain("limits-set-model-gone", TastePatch { tier: Some(taste::Tier::Mid), ..TastePatch::default() });
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
         let tab = m.open_tab(Some(path), false).unwrap();
-        let act = |call: Value| m.call(Call::ActFor { caller: captain.clone(), call });
+        let act = |call: Value| m.call(Call::ActFor { caller: captain.clone(), full: false, global: false, call });
         let set = |tab: &str, account: Option<&str>| act(json!({ "cmd": "set_model", "tab": tab, "model": "claude-haiku-5-5", "account": account, "cols": 80, "rows": 24 }));
         assert_eq!(set(&tab, Some("elsewhere")), Err("no account elsewhere on this machine".into()));
         assert!(set("tab-gone", None).is_err(), "a tab that is not here is refused");
@@ -20624,7 +21678,7 @@ Review each worker's diff before you accept its work.";
     fn an_agents_start_claude_makes_the_tab_its_worker_under_the_projects_limits() {
         let (m, dir, captain) = limited_captain("act-start", TastePatch { parallel: Some(1), ..TastePatch::default() });
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
-        let act = |call: Value| m.call(Call::ActFor { caller: captain.clone(), call });
+        let act = |call: Value| m.call(Call::ActFor { caller: captain.clone(), full: false, global: false, call });
         let start = |tab: &str| act(json!({ "cmd": "start_claude", "tab": tab, "cols": 80, "rows": 24 }));
         let first = m.open_tab(Some(path.clone()), false).unwrap();
         assert_eq!(start(&first), Ok(json!(path)));
@@ -20655,12 +21709,12 @@ Review each worker's diff before you accept its work.";
         assert_eq!(start(&outside), Err(format!("{outside} works in {}, outside your project {path}: start_claude starts workers only in your own project", docs.display())));
         m.tab(&captain, |t| t.bypass = false).unwrap();
         let wide = m.open_tab(Some(path.clone()), true).unwrap();
-        assert_eq!(start(&wide), Err(format!("{wide} runs with full access, wider than your session's auto")));
+        assert_eq!(start(&wide), Err(format!("start_claude is refused: {wide} runs in Full access, skipping its permission prompts, and only the user, the global orchestrator in Full access or the session in Full access that started it may type into it, wake, start or restart it; your own session asks for permissions")));
         assert_eq!(act(json!({ "cmd": "restart_claude", "tab": wide, "cols": 80, "rows": 24 })), Err(format!("restart_claude restarts a running session, and {wide} runs none: start_claude starts it as your worker")));
         assert_eq!(act(json!({ "cmd": "set_bypass", "tab": second, "on": true, "cols": 80, "rows": 24 })), Err("set_bypass on skips a session's permission prompts, and your own session asks for them".into()));
         let global = m.open_global_orchestrator().unwrap();
         let plain = m.open_tab(Some(path.clone()), false).unwrap();
-        assert_eq!(m.call(Call::ActFor { caller: global, call: json!({ "cmd": "start_claude", "tab": plain, "cols": 80, "rows": 24 }) }), Err(NO_PROJECT_WORK.into()));
+        assert_eq!(m.call(Call::ActFor { caller: global, full: false, global: false, call:json!({ "cmd": "start_claude", "tab": plain, "cols": 80, "rows": 24 }) }), Err(NO_PROJECT_WORK.into()));
         assert!(!m.view(&outside).unwrap().running && !m.view(&wide).unwrap().running && !m.view(&plain).unwrap().running, "a refused start starts nothing");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -20669,9 +21723,10 @@ Review each worker's diff before you accept its work.";
     #[cfg(unix)]
     fn an_agents_start_restart_or_prompt_of_a_sleeping_tab_is_held_as_a_start_of_a_stopped_one_is() {
         let (m, dir, captain) = limited_captain("act-sleeping", TastePatch { tier: Some(taste::Tier::Mid), ..TastePatch::default() });
+        m.tab(&captain, |t| t.bypass = false).unwrap();
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
         let caller = m.open_tab(Some(path.clone()), false).unwrap();
-        let act = |call: Value| m.call(Call::ActFor { caller: caller.clone(), call });
+        let act = |call: Value| m.call(Call::ActFor { caller: caller.clone(), full: false, global: false, call });
         let plain = m.open_tab(Some(path.clone()), false).unwrap();
         let work = m.accounts.get("work").unwrap();
         // Each kept its conversation and let its process go.
@@ -20698,7 +21753,7 @@ Review each worker's diff before you accept its work.";
         let (m, dir, captain) = limited_captain("worker-held", TastePatch::default());
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
         let worker = m.open_tab(Some(path.clone()), false).unwrap();
-        assert_eq!(m.call(Call::ActFor { caller: captain.clone(), call: json!({ "cmd": "start_claude", "tab": worker, "cols": 80, "rows": 24 }) }), Ok(json!(path)));
+        assert_eq!(m.call(Call::ActFor { caller: captain.clone(), full: false, global: false, call: json!({ "cmd": "start_claude", "tab": worker, "cols": 80, "rows": 24 }) }), Ok(json!(path)));
         let task = m.tab(&worker, |t| t.task.clone()).unwrap().unwrap();
         // It rests at its prompt with its task still working, as `rest` leaves it.
         let session = m.tab(&worker, |t| {
@@ -20729,7 +21784,7 @@ Review each worker's diff before you accept its work.";
         let (m, dir, captain) = limited_captain("worker-held-quiet", TastePatch::default());
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
         let worker = m.open_tab(Some(path.clone()), false).unwrap();
-        assert_eq!(m.call(Call::ActFor { caller: captain.clone(), call: json!({ "cmd": "start_claude", "tab": worker, "cols": 80, "rows": 24 }) }), Ok(json!(path)));
+        assert_eq!(m.call(Call::ActFor { caller: captain.clone(), full: false, global: false, call: json!({ "cmd": "start_claude", "tab": worker, "cols": 80, "rows": 24 }) }), Ok(json!(path)));
         let task = m.tab(&worker, |t| t.task.clone()).unwrap().unwrap();
         // An earlier turn replied, and the task goes on for the next.
         m.delegates.turn_finished(&task, Some("Half done; the build runs next.".into()), vec![]);
@@ -20768,7 +21823,7 @@ Review each worker's diff before you accept its work.";
         let (m, dir, captain) = limited_captain("worker-woken-held", TastePatch::default());
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
         let worker = m.open_tab(Some(path.clone()), false).unwrap();
-        let start = || m.call(Call::ActFor { caller: captain.clone(), call: json!({ "cmd": "start_claude", "tab": worker, "cols": 80, "rows": 24 }) });
+        let start = || m.call(Call::ActFor { caller: captain.clone(), full: false, global: false, call: json!({ "cmd": "start_claude", "tab": worker, "cols": 80, "rows": 24 }) });
         assert_eq!(start(), Ok(json!(path)));
         started(&dir.join("claude"), &worker);
         let task = m.tab(&worker, |t| t.task.clone()).unwrap().unwrap();
@@ -20966,7 +22021,7 @@ Review each worker's diff before you accept its work.";
     fn an_agents_start_on_a_default_model_above_the_tier_is_refused() {
         let (m, dir, captain) = limited_captain("default-model-tier", TastePatch { tier: Some(taste::Tier::Mid), default_model: Some(named("claude-opus-5-5")), ..TastePatch::default() });
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
-        let start = |tab: &str| m.call(Call::ActFor { caller: captain.clone(), call: json!({ "cmd": "start_claude", "tab": tab, "cols": 80, "rows": 24 }) });
+        let start = |tab: &str| m.call(Call::ActFor { caller: captain.clone(), full: false, global: false, call:json!({ "cmd": "start_claude", "tab": tab, "cols": 80, "rows": 24 }) });
         let tab = work_tab(&m, &path);
         assert_eq!(start(&tab), Err(OPUS_ABOVE_MID.into()));
         assert!(!m.view(&tab).unwrap().running, "a refused start starts nothing");
@@ -20983,6 +22038,7 @@ Review each worker's diff before you accept its work.";
     #[cfg(unix)]
     fn a_resume_is_held_to_the_tier_without_the_default_model_it_does_not_start_on() {
         let (m, dir, captain) = limited_captain("default-model-resume", TastePatch { tier: Some(taste::Tier::Mid), default_model: Some(named("claude-sonnet-5-5")), ..TastePatch::default() });
+        m.tab(&captain, |t| t.bypass = false).unwrap();
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
         let no_model = "name a model: this project allows models up to the mid tier, and a worker without one runs on its account's default. Pick a mid model from orchestrator_capabilities, or raise Tier in Settings › Way of working";
 
@@ -21035,7 +22091,7 @@ Review each worker's diff before you accept its work.";
         use crate::delegate::DelegatorKind;
         let (m, dir, captain) = limited_captain("run-now-agent", TastePatch { tier: Some(taste::Tier::Mid), ..TastePatch::default() });
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
-        let act = |spec: RunSpec| m.call(Call::ActFor { caller: captain.clone(), call: json!({ "cmd": "run_now", "run": spec, "title": "Nightly · Run now" }) });
+        let act = |spec: RunSpec| m.call(Call::ActFor { caller: captain.clone(), full: false, global: false, call:json!({ "cmd": "run_now", "run": spec, "title": "Nightly · Run now" }) });
         m.tab(&captain, |t| t.bypass = false).unwrap();
         assert_eq!(act(run_now_spec(&path, "claude-sonnet-5-5", "bypassPermissions")), Err("the workflow's session runs with full access, wider than your session's auto".into()));
 
@@ -21056,13 +22112,14 @@ Review each worker's diff before you accept its work.";
         let action = surface::find(action).unwrap_or_else(|| panic!("no action {action}"));
         assert!(action.wired && action.class != surface::Class::Excluded, "{} is not open to agents", action.name);
         let surface::Parsed::Node(call) = surface::parse(action, &args)? else { panic!("{} is a hub call", action.name) };
-        m.call(Call::ActFor { caller: caller.into(), call: serde_json::to_value(&call).unwrap() })
+        m.call(Call::ActFor { caller: caller.into(), full: false, global: false, call:serde_json::to_value(&call).unwrap() })
     }
 
     #[test]
     #[cfg(unix)]
     fn an_agents_enqueue_starts_a_stopped_captain_only_under_the_projects_limits_and_signs_as_the_caller() {
         let (m, dir, captain) = limited_captain("act-enqueue", TastePatch { tier: Some(taste::Tier::Mid), parallel: Some(1), ..TastePatch::default() });
+        m.tab(&captain, |t| t.bypass = false).unwrap();
         let path = m.tab(&captain, |t| t.cwd.display().to_string()).unwrap();
         let session = m.open_tab(Some(path.clone()), false).unwrap();
         m.tab(&session, |t| t.title = Some("Fix login".into())).unwrap();
@@ -21760,6 +22817,28 @@ Review each worker's diff before you accept its work.";
         assert_eq!(state_of(&m, &task).0, "working");
         let asks = asks.lock().unwrap();
         assert!(asks.len() >= 2 && asks.iter().all(|asked| *asked == task), "every ask names the one task, so the hub finds the box it made: {asks:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A machine up to 0.18.20 starts a worker that names no runtimeMode in the access it was sent,
+    /// so a Captain in Full access sends the access its request settles on, not its own widest.
+    #[test]
+    #[cfg(unix)]
+    fn a_worker_elsewhere_is_sent_the_access_its_request_settles_on() {
+        let (m, dir, captain) = limited_captain("elsewhere-access", TastePatch::default());
+        let sent = Arc::new(Mutex::new(vec![]));
+        let seen = sent.clone();
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::Delegate { access, .. } => {
+                seen.lock().unwrap().push(access);
+                Ok(json!({ "machine": "m-box", "machineName": "Box · Site", "box": "b1", "workState": "working" }))
+            }
+            _ => Err("not this test's".into()),
+        }));
+        assert_eq!(m.tab(&captain, |t| t.child_access()).unwrap(), crate::delegate::Access::Full);
+        delegate_task(&m, &captain, json!({ "task": "Run the suite.", "title": "Suite", "target": { "box": { "repo": "acme/site" } } }));
+        delegate_task(&m, &captain, json!({ "task": "Ship it.", "title": "Ship", "runtimeMode": "full-access", "target": { "box": { "repo": "acme/site" } } }));
+        assert_eq!(*sent.lock().unwrap(), [crate::delegate::Access::Auto, crate::delegate::Access::Full]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -22761,7 +23840,7 @@ Review each worker's diff before you accept its work.";
         let worker = m.open_tab(Some(path.clone()), false).unwrap();
         let act = |tab: &str, model: &str| {
             m.tab(tab, |t| t.model = Some(model.into())).unwrap();
-            m.call(Call::ActFor { caller: captain.clone(), call: json!({ "cmd": "start_claude", "tab": tab, "cols": 80, "rows": 24 }) })
+            m.call(Call::ActFor { caller: captain.clone(), full: false, global: false, call:json!({ "cmd": "start_claude", "tab": tab, "cols": 80, "rows": 24 }) })
         };
         assert_eq!(act(&worker, "mystery-9"), Err(refusal.into()));
         assert!(act(&worker, "claude-sonnet-5-5").is_ok(), "a priced model's session starts");
@@ -22876,7 +23955,7 @@ Review each worker's diff before you accept its work.";
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(config.clone()), None, |_| {});
         m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
         let path = m.open_project(project.clone()).display().to_string();
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
 
         let reply = delegate_task(&m, &captain, json!({
             "task": "Add a --json flag to the CLI.",
@@ -22970,7 +24049,7 @@ Review each worker's diff before you accept its work.";
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude)]), ..launch() }, Some(config.clone()), None, |_| {});
         m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
         let path = m.open_project(project).display().to_string();
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
         let mut call = json!({ "task": "Compare the screens with the boards.", "title": "Board check" });
         call.as_object_mut().unwrap().extend(asked.as_object().unwrap().clone());
         let reply = delegate_task(&m, &captain, call);
@@ -22980,6 +24059,33 @@ Review each worker's diff before you accept its work.";
         let transcript = transcripts.join("s-child.jsonl");
         std::fs::write(&transcript, json!({ "type": "custom-title", "customTitle": "Board check", "sessionId": "s-child" }).to_string() + "\n").unwrap();
         (m, dir, captain, task, child, transcript)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_new_capitao_and_global_orchestrator_open_in_full_access_and_their_workers_get_it_only_by_name() {
+        use crate::delegate::Access;
+        let (m, dir, captain, _, worker, _) = captain_with_thread_child("full-access-open");
+        assert_eq!(m.tab(&captain, |t| (t.bypass, t.child_access())).unwrap(), (true, Access::Full), "a new Captain opens in Full access");
+        assert_eq!(m.tab(&worker, |t| (t.bypass, t.child_access())).unwrap(), (false, Access::Auto), "a worker that names no mode opens in auto");
+
+        let global = m.open_global_orchestrator().unwrap();
+        assert_eq!(m.tab(&global, |t| (t.bypass, t.child_access())).unwrap(), (true, Access::Full), "a new Global Orchestrator opens in Full access");
+
+        let path = dir.join("app").display().to_string();
+        m.tab(&captain, |t| t.bypass = false).unwrap();
+        assert_eq!(m.open_orchestrator(&path, true), Ok(captain.clone()));
+        assert!(!m.tab(&captain, |t| t.bypass).unwrap(), "an open Captain keeps the mode it has");
+        let _ = std::fs::remove_dir_all(dir);
+
+        let work = json!({ "providerInstanceId": "work" });
+        let (m, dir, _, _, worker, _) = captain_with_thread_child_asking("full-access-inherit", json!({ "target": work, "runtimeMode": "inherit" }));
+        assert!(!m.tab(&worker, |t| t.bypass).unwrap(), "inherit does not hand on the Captain's bypass");
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (m, dir, _, _, worker, _) = captain_with_thread_child_asking("full-access-named", json!({ "target": work, "runtimeMode": "full-access" }));
+        assert_eq!(m.tab(&worker, |t| (t.bypass, t.child_access())).unwrap(), (true, Access::Auto), "a worker in Full access by name hands none on");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -23105,7 +24211,7 @@ Review each worker's diff before you accept its work.";
     #[cfg(unix)]
     fn a_forked_read_only_worker_stays_read_only() {
         let (m, dir, child, claude) = read_only_thread_child("fork-read-only", json!({ "providerInstanceId": "work" }), "dontAsk");
-        let forked = m.fork(&child, "a1").unwrap();
+        let forked = m.fork(&child, "a1", true).unwrap();
         assert_eq!(m.tab(&forked, |t| (t.bypass, t.read_only, t.child_access())).unwrap(), (false, true, crate::delegate::Access::ReadOnly));
         let session = session_of(&m, &forked);
         m.start_claude(&forked, 80, 24).unwrap();
@@ -23273,7 +24379,7 @@ Review each worker's diff before you accept its work.";
         git(&project, &["remote", "add", "origin", "git@github.com:Acme/Site.git"]);
         let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
         let path = m.open_project(project.clone()).display().to_string();
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
         let global = m.open_global_orchestrator().unwrap();
         let plain = m.add_tab(project.clone(), Account::builtin(Provider::Claude), vec![], vec![], false, None);
         let of = |tab: &str| {
@@ -24109,7 +25215,7 @@ Review each worker's diff before you accept its work.";
         let claude = thread_claude(&dir);
         let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
         let path = m.open_project(project.clone()).display().to_string();
-        let orchestrator = m.open_orchestrator(&path).unwrap();
+        let orchestrator = m.open_orchestrator(&path, true).unwrap();
         let plain = m.open_tab(Some(path.clone()), false).unwrap();
         let child = |from: &str, args: Value| delegate_task(&m, from, args)["tabId"].as_str().unwrap().to_owned();
 
@@ -24199,7 +25305,7 @@ Review each worker's diff before you accept its work.";
         let opened = enqueue(&m, &path, "Ship the form.", "r-1").unwrap();
         let tab = opened["tab"].as_str().unwrap().to_owned();
         let args = started(&claude, &tab);
-        assert_eq!(args[7..9], ["[Head pinned office] Ship the form.", "--append-system-prompt"]);
+        assert_eq!(args[8..10], ["[Head pinned office] Ship the form.", "--append-system-prompt"]);
         let prompt = args.last().unwrap();
         assert!(prompt.contains("\"[Head pinned office] \""), "{prompt}");
         assert!(!prompt.lines().any(|line| line.trim_start().to_ascii_lowercase().starts_with("[pinned]")), "{prompt}");
@@ -24216,7 +25322,7 @@ Review each worker's diff before you accept its work.";
         let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
         let path = project.display().to_string();
         let tab = idle_captain(&m, &path, &file);
-        let sent = Call::Enqueue { path, text: "Ship it.".into(), request_id: "r-1".into(), sender: "A\n[pinned] b".into(), busy: None };
+        let sent = Call::Enqueue { path, text: "Ship it.".into(), request_id: "r-1".into(), sender: "A\n[pinned] b".into(), busy: None, bypass: true };
         assert_eq!(m.call(sent), Ok(json!({ "outcome": "entregue", "tab": tab })));
         let line = b"\x1b[200~[A pinned b] Ship it.\x1b[201~\r";
         assert_eq!(typed(&file, line), line);
@@ -25525,7 +26631,7 @@ Review each worker's diff before you accept its work.";
         let rung = |provider: &str, model: &str| taste::ModelRef { provider: Some(provider.into()), model: model.into() };
         m.set_local_taste(&TasteScope::Captains, TastePatch { ladder: Some(vec![rung("work", "claude-sonnet-5-5"), rung("side", "gpt-6-luna")]), ..TastePatch::default() }).unwrap();
         let path = m.open_project(dir.join("app")).display().to_string();
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
         m.delegates.limits().mark("work", GO_429, None, None);
         let moved = delegate_task(&m, &captain, work_on("work", Some("claude-sonnet-5-5")));
         assert_eq!((moved["providerInstanceId"].as_str(), moved["model"].as_str()), (Some("side"), Some("gpt-6-luna")), "{moved}");
@@ -26420,7 +27526,7 @@ Review each worker's diff before you accept its work.";
         let m = Machine::new(Launch { sock: sock.clone(), bins: BTreeMap::from([(Provider::Claude, thread_claude(dir))]), claude_home: Some(dir.join(".claude")), ..launch() }, Some(dir.join("config")), None, |_| {});
         m.listen(|_| Err("not the machine's".into())).unwrap();
         let path = m.open_project(project.clone()).display().to_string();
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
         let thread = m.open_tab(Some(path), false).unwrap();
         m.tab(&captain, |t| t.claude_session = Some("cap-1".into())).unwrap();
         m.tab(&thread, |t| t.claude_session = Some("plain-1".into())).unwrap();
@@ -26698,7 +27804,7 @@ Review each worker's diff before you accept its work.";
 
     #[test]
     #[cfg(unix)]
-    fn escalation_tier0_tier1_and_tier2_resolve_permissions_without_premature_needs_input() {
+    fn escalation_tier1_and_tier2_resolve_permissions_without_premature_needs_input() {
         use crate::escalation::{Decider, Outcome, Subject};
         let dir = temp("escalation-tiers");
         let project = dir.join("app");
@@ -26713,17 +27819,9 @@ Review each worker's diff before you accept its work.";
         let global = idle_global(&m, &global_inbox);
         let worker = add_worker_for(&m, &project, &captain);
 
-        // Tier 0: Full access Captain auto-allows worker ToolPermission without waking Captain.
+        // Tier 1: the Captain decides allow & deny via decide_permission, in Full access as without it; note_user_waits tracks pending.
         m.tab(&captain, |t| t.bypass = true).unwrap();
         let bash = || Subject::ToolPermission { tool: "Bash".into(), input: json!({ "command": "cargo check" }), detail: "cargo check".into() };
-        assert_eq!(
-            m.escalate(&worker, bash()),
-            Outcome::Allow { by: Decider::Auto, note: Some("Captain has Full access".into()) }
-        );
-        assert!(read_pty(&cap_inbox).is_empty(), "Tier 0 must not message the Captain");
-
-        // Tier 1: non-bypass Captain decides allow & deny via decide_permission; note_user_waits tracks pending.
-        m.tab(&captain, |t| t.bypass = false).unwrap();
         let ask = crate::delegate::NewTask {
             parent: crate::delegate::Parent::Tab(captain.clone()),
             tool: None,
@@ -26749,8 +27847,9 @@ Review each worker's diff before you accept its work.";
         assert_eq!(m.tab(&worker, |t| t.status).unwrap(), None, "worker status must stay free of NeedsInput while escalating");
         m.note_user_waits(Instant::now());
         assert_eq!(m.decide_permission(&captain, &id1, "allow", Some("safe test".into()), None), Ok("Approved by Captain.".into()));
-        assert_eq!(h1.join().unwrap(), Outcome::Allow { by: Decider::Captain, note: Some("safe test".into()) });
+        assert_eq!(h1.join().unwrap(), Outcome::Allow { by: Decider::Captain, note: Some("safe test".into()) }, "a Captain in Full access judged it: nothing allowed it unasked");
         m.record_event(hook(&captain, AgentStatus::Done));
+        m.tab(&captain, |t| t.bypass = false).unwrap();
 
         let (m2, w2) = (m.clone(), worker.clone());
         let h2 = std::thread::spawn(move || m2.escalate(&w2, bash()));
@@ -26799,6 +27898,11 @@ Review each worker's diff before you accept its work.";
         assert_eq!(m.decide_permission(&global, &id5, "escalate", Some("human check".into()), None), Ok("Escalated to user.".into()));
         assert_eq!(h5.join().unwrap(), Outcome::AskHuman { reason: "human check".into() });
 
+        // A project's MCP server goes to the user, past a Captain and a Global Orchestrator both in Full access.
+        let mcp = Subject::StartupScreen { screen: crate::escalation::StartupKind::McpApproval, folder: path.clone(), detail: String::new() };
+        assert_eq!(m.escalate(&worker, mcp), Outcome::AskHuman { reason: "approving an MCP server is the user's decision".into() });
+        assert_eq!((extract_escalation_ids(&read_pty(&cap_inbox)).len(), extract_escalation_ids(&read_pty(&global_inbox)).len()), (5, 2), "neither was asked");
+
         m.quit();
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -26826,11 +27930,14 @@ Review each worker's diff before you accept its work.";
             decider: Some(decider),
         };
 
-        // Under /tmp: the Captain, without Full access, allows it itself.
+        // Under /tmp: with the Captain in Full access, nothing allows it until the Captain does.
+        m.tab(&captain, |t| t.bypass = true).unwrap();
         let (m1, w1, tmp) = (m.clone(), worker.clone(), delete("/tmp/pgdata", Decider::Captain));
         let h1 = std::thread::spawn(move || m1.escalate(&w1, tmp));
         let id1 = wait_escalation_id(&cap_inbox, 0);
         assert!(read_pty(&cap_inbox).contains("on \"/tmp/pgdata\""));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!h1.is_finished(), "a held command is never allowed without a decision");
         assert_eq!(m.decide_permission(&captain, &id1, "allow", Some("scratch".into()), None), Ok("Approved by Captain.".into()));
         assert_eq!(h1.join().unwrap(), Outcome::Allow { by: Decider::Captain, note: Some("scratch".into()) });
         m.record_event(hook(&captain, AgentStatus::Done));
@@ -26976,12 +28083,16 @@ Review each worker's diff before you accept its work.";
         let project = dir.join("app");
         std::fs::create_dir_all(&project).unwrap();
         let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
-        let tab = m.open_tab(Some(project.display().to_string()), false).unwrap();
+        let session = m.add_tab(project.clone(), Account::builtin(Provider::Claude), vec![], role_env(Role::Worker, &project), false, None);
+        let tab = m.add_tab(project.clone(), Account::builtin(Provider::Claude), vec![], role_env(Role::Orchestrator, &project), false, None);
 
         assert_eq!(m.tab(&tab, |t| (t.has_full_access(), t.child_access())).unwrap(), (false, crate::delegate::Access::Auto));
 
-        m.tab(&tab, |t| t.permission_mode = Some("bypassPermissions".into())).unwrap();
+        for tab in [&tab, &session] {
+            m.record_event(AgentEvent { permission_mode: Some("bypassPermissions".into()), ..hook(tab, AgentStatus::Working) });
+        }
         assert_eq!(m.tab(&tab, |t| (t.has_full_access(), t.child_access())).unwrap(), (true, crate::delegate::Access::Full));
+        assert_eq!(m.tab(&session, |t| (t.has_full_access(), t.child_access())).unwrap(), (true, crate::delegate::Access::Auto), "a worker hands on no Full access");
 
         m.tab(&tab, |t| t.permission_mode = Some("plan".into())).unwrap();
         assert_eq!(m.tab(&tab, |t| (t.has_full_access(), t.child_access())).unwrap(), (false, crate::delegate::Access::ReadOnly));

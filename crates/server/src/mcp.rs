@@ -2,11 +2,11 @@
 //! answered with one JSON body. It holds no session state, so any hub instance answers.
 //!
 //! Every call carries an access token from `oauth`, which names the account, the scopes and the
-//! projects the user picked. The tools only reuse what the app's own clients already ask machines
-//! for: a session starts as a connector's run does (`Call::Run`), the orchestrator opens as the
-//! app opens it (`Call::OpenOrchestrator`), text goes in as a typed prompt (`Call::Prompt`), and
-//! replies come out of the transcript (`Call::Thread`). Nothing here answers a permission prompt
-//! or starts a session that skips them.
+//! projects the user picked. The tools only reuse what machines already answer: a session starts
+//! as a connector's run does (`Call::Run`), the orchestrator opens as an agent with no session
+//! opens it (`Call::ActFor` of `open_orchestrator`), text goes in as a typed prompt
+//! (`Call::Prompt`), and replies come out of the transcript (`Call::Thread`). Nothing here answers
+//! a permission prompt or starts a session that skips them.
 
 use crate::db::{AgentGrant, AgentSession, Reserved};
 use crate::http::Server;
@@ -17,6 +17,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use pinned_core::agent::{CONNECTOR_ENV, EXTERNAL_CONNECTOR_PREFIX};
 use pinned_core::global_orchestrator::captain_tab;
+use pinned_core::link::is_unknown_command;
 use pinned_core::reading::{self, next_for, state_of, DEFAULT_ITEMS};
 use pinned_core::wire::{AgentProject, Call, RunSpec, TabView};
 use serde_json::{json, Value};
@@ -33,6 +34,11 @@ const CALL_WAIT: Duration = Duration::from_secs(30);
 const STARTS_PER_HOUR: i64 = 10;
 const MAX_TEXT: usize = 20_000;
 const MAX_ITEMS: usize = 100;
+
+/// Why an outside agent's message to `session`, which runs in Full access, is refused.
+fn in_full_access(session: &str) -> String {
+    format!("{session} runs in Full access, skipping its permission prompts, so an outside agent can't type into it, wake it or start it: ask the user to send this message, or to have their global orchestrator pass it on")
+}
 
 pub async fn not_offered() -> Response {
     (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response()
@@ -581,6 +587,11 @@ async fn send_message(ctx: &Ctx<'_>, args: &Value) -> Result<Value, String> {
         forget(ctx, key).await;
         return Err("the session is not open on its machine; start a new one".into());
     };
+    // The user may have put the session in Full access since the agent started it.
+    if tab.bypass {
+        forget(ctx, key).await;
+        return Err(in_full_access("the session"));
+    }
     let (state, _) = state_of(tab);
     if !may_type(state) {
         forget(ctx, key).await;
@@ -653,7 +664,13 @@ async fn message_orchestrator(ctx: &Ctx<'_>, args: &Value) -> Result<Value, Stri
     }
     let machine = project.machine.as_str();
     let _held = ctx.hub.hold_captain(&ctx.account, machine, &project.path).await;
-    let opened = ctx.hub.call_machine(&ctx.account, machine, Call::OpenOrchestrator { path: project.path.clone() }, CALL_WAIT).await;
+    // An outside agent is in no Full access: as `act_for` with no session, a Captain it opens asks for permissions.
+    // A machine before 0.17.22 has no `act_for`, and opens a new Captain that asks for permissions anyway.
+    let open = json!({ "cmd": "open_orchestrator", "path": project.path });
+    let opened = match ctx.hub.call_machine(&ctx.account, machine, Call::ActFor { caller: String::new(), call: open, full: false, global: false }, CALL_WAIT).await {
+        Err(Unanswered::Refused(e)) if is_unknown_command(&e) => ctx.hub.call_machine(&ctx.account, machine, Call::OpenOrchestrator { path: project.path.clone() }, CALL_WAIT).await,
+        opened => opened,
+    };
     // Opening is idempotent on the machine, so a lost answer did nothing a retry would repeat.
     let tab = match opened.map(|v| v.as_str().map(str::to_owned)) {
         Ok(Some(tab)) => tab,
@@ -677,6 +694,11 @@ async fn message_orchestrator(ctx: &Ctx<'_>, args: &Value) -> Result<Value, Stri
         forget(ctx, key).await;
         return Err("the orchestrator's tab closed before the message reached it; try again".into());
     };
+    // Only the user and their global orchestrator reach a Captain in Full access, running, asleep or stopped.
+    if view.bypass {
+        forget(ctx, key).await;
+        return Err(in_full_access("the orchestrator"));
+    }
     if !view.running {
         // Nothing is typed into it yet: it may open on a prompt only the user may answer.
         // The key is released, so the same request_id delivers the message once it is ready.
@@ -756,6 +778,7 @@ mod tests {
             role: None,
             spawned_by: None,
             spawned_on: None,
+            opened_by: None,
             orchestrator_global: false,
             taste_chat: false,
             orchestrator_turn: false,

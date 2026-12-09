@@ -560,7 +560,7 @@ mod tests {
         m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
         m.set_local_taste(&TasteScope::Captains, TastePatch { tier: Some(Tier::High), parallel: Some(2), ..TastePatch::default() }).unwrap();
         let path = m.open_project(project).display().to_string();
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
         let open = |brief: &str| {
             let tool = crate::team_tools::request("room_open", &json!({ "brief": brief, "seats": [{ "name": "Ana" }, { "name": "Beto" }] })).unwrap();
             m.team_tool(Some(&captain), None, tool)
@@ -574,6 +574,8 @@ mod tests {
         };
         let (ana_task, ana_tab) = seat("Ana");
         let (beto_task, beto_tab) = seat("Beto");
+        assert!(m.tab(&captain, |t| t.bypass).unwrap(), "a new Captain opens in Full access");
+        assert_eq!((m.tab(&ana_tab, |t| t.bypass).unwrap(), m.delegates.get(&ana_task).unwrap().access), (false, crate::delegate::Access::Auto), "its seat opens in auto");
         assert!(!m.delegates.get(&ana_task).unwrap().state.terminal());
         assert!(!m.delegates.get(&beto_task).unwrap().state.terminal());
         assert_eq!(m.delegates.working_in(Path::new(&path)), 2);
@@ -651,7 +653,7 @@ mod tests {
     #[cfg(unix)]
     fn captain_on(m: &Machine, dir: &Path, app: &str) -> (String, String) {
         let path = m.open_project(dir.join(app)).display().to_string();
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
         (captain, path)
     }
 
@@ -780,7 +782,7 @@ mod tests {
         assert!(m.rooms.lock().unwrap().unacked_keys().contains(&key), "the wake stays owed");
 
         // the Captain returns on a new tab and the rooms reopen onto it
-        let back = m.open_orchestrator(&path).unwrap();
+        let back = m.open_orchestrator(&path, true).unwrap();
         m.reopen_rooms();
         assert_eq!(m.rooms.lock().unwrap().get(&id).unwrap().owner_tab, back);
         assert!(m.delegates.queued().get(&back).copied().unwrap_or(0) > 0, "the waiting post reaches the Captain's new tab");
@@ -816,7 +818,7 @@ mod tests {
         };
         reads(Pressure::Critical);
         // The Captain's tab opens before the page asks to restore the tabs, and it kept its conversation and let its process go.
-        let back = again.open_orchestrator(&path).unwrap();
+        let back = again.open_orchestrator(&path, false).unwrap();
         again.tab(&back, |t| (t.claude_session, t.launch, t.asleep) = (Some("s-captain".into()), crate::delegate::resume_args(Provider::Claude, "s-captain"), true)).unwrap();
         assert_eq!(again.restore_tabs(), Vec::<String>::new());
         assert_eq!(again.tab(&back, |t| (t.asleep, t.session.is_some())), Ok((true, false)), "memory keeps the sleeping Captain from waking for the post");

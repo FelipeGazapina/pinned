@@ -50,17 +50,19 @@ pub async fn serve(hub: &Arc<Hub>, account: &Arc<Account>, from: Source<'_>, cal
 async fn relay(hub: &Arc<Hub>, account: &Arc<Account>, from: Source<'_>, request_id: String, to: RelayTo) -> Result<Value, String> {
     match to {
         RelayTo::CaptainBox { repo, size, text, sender, busy, path } => {
+            let bypass = path.is_none() && orchestrator_hands_on_full(account, &from);
             if let Err(not_host) = only_host(hub, account, &from, "open a Capitão in a box").await {
                 // Another machine opens one only for the Capitão of its own project, which memory holds there.
                 let (Source::Machine(machine), Some(path)) = (&from, path) else { return Err(not_host) };
                 own_project(hub, account, machine, &path, &repo).await?;
             }
-            hub.boxes.open_captain(hub, account, request_id, &repo, size, text, sender, busy).await
+            hub.boxes.open_captain(hub, account, request_id, &repo, size, text, sender, busy, bypass).await
         }
         RelayTo::Captain { machine, path, text, sender, busy } => {
             only_host(hub, account, &from, "send to a Capitão").await?;
+            let bypass = orchestrator_hands_on_full(account, &from);
             let _held = hub.hold_captain(account, &machine, &path).await;
-            call(hub, account, &machine, Call::Enqueue { path, text, request_id, sender, busy }).await
+            call(hub, account, &machine, Call::Enqueue { path, text, request_id, sender, busy, bypass }).await
         }
         RelayTo::CaptainQueue { machine, path } => {
             only_host(hub, account, &from, "read a Capitão's queue").await?;
@@ -438,12 +440,22 @@ async fn tabs(hub: &Hub, account: &Account, machine: &str, wait: Duration) -> Re
 }
 
 /// Refuses a machine that does not host the global orchestrator. A signed-in client may anyway.
-async fn only_host(hub: &Hub, account: &Account, from: &Source<'_>, what: &str) -> Result<(), String> {
+pub(crate) async fn only_host(hub: &Hub, account: &Account, from: &Source<'_>, what: &str) -> Result<(), String> {
     let Source::Machine(from) = from else { return Ok(()) };
     let (host, host_name) = host(hub, account).await?;
     match host == *from {
         true => Ok(()),
         false => Err(not_host(account, from, &host_name, what)),
+    }
+}
+
+/// Whether a Capitão the global orchestrator opens through `from` is in Full access: for the
+/// person's own client, and for the host only while its global orchestrator's tab, as the host last
+/// reported it, may hand Full access on.
+fn orchestrator_hands_on_full(account: &Account, from: &Source<'_>) -> bool {
+    match from {
+        Source::Client => true,
+        Source::Machine(host) => account.tabs_of(host).is_some_and(|tabs| tabs.iter().any(|t| t.orchestrator_global && crate::surface::hands_on_full(t))),
     }
 }
 

@@ -19430,6 +19430,7 @@ mod tests {
             role: None,
             spawned_by: None,
             spawned_on: None,
+            opened_by: None,
             orchestrator_global: false,
             taste_chat: false,
             orchestrator_turn: false,

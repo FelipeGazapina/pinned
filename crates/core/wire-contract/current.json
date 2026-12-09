@@ -1037,6 +1037,10 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "bypass": {
+                    "description": "The sender is the user, or their global orchestrator in Full access on the machine that\nhosts it: a Capitão it opens, or one open that runs no session and starts on it, skips\nits permission prompts. Without it, a Capitão in Full access refuses the message and\nkeeps its mode. Through `act` one it opens follows the caller's own session. A running\nCapitão keeps its mode.",
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -3531,7 +3535,7 @@
                 ]
               },
               {
-                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).",
+                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).\nA session asking from another machine is no tab here, so `caller` is empty and the hub says\nwho it is: `full`, it may hand on Full access; `global`, it is the user's global orchestrator\nin Full access, on the machine that hosts it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -3541,7 +3545,13 @@
                   "caller": {
                     "type": "string"
                   },
-                  "call": true
+                  "call": true,
+                  "full": {
+                    "type": "boolean"
+                  },
+                  "global": {
+                    "type": "boolean"
+                  }
                 },
                 "required": [
                   "cmd",
@@ -4572,7 +4582,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted means the parent's own mode.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain, the Global Orchestrator or a session the user\nopened asks, in Full access.",
             "type": "string",
             "enum": [
               "full-access",
@@ -7521,7 +7531,7 @@
                 ]
               },
               {
-                "description": "From a machine: the started task's JSON. Runs `request` on the machine or in the Upstash Box\nits target names, for the asking machine's tab `tab`, whose own id for the task is `task`.\n`repo` is the caller's git origin, which the worker's checkout is found or cloned by;\n`access` is the widest the caller may hand a child; `delegator` and `limits` are who asked\nand the limits it runs under, which the worker is held to and recorded with.",
+                "description": "From a machine: the started task's JSON. Runs `request` on the machine or in the Upstash Box\nits target names, for the asking machine's tab `tab`, whose own id for the task is `task`.\n`repo` is the caller's git origin, which the worker's checkout is found or cloned by;\n`access` is the one the caller settled for this worker from its request; `delegator` and `limits` are who asked\nand the limits it runs under, which the worker is held to and recorded with.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -17235,6 +17245,10 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "bypass": {
+                    "description": "The sender is the user, or their global orchestrator in Full access on the machine that\nhosts it: a Capitão it opens, or one open that runs no session and starts on it, skips\nits permission prompts. Without it, a Capitão in Full access refuses the message and\nkeeps its mode. Through `act` one it opens follows the caller's own session. A running\nCapitão keeps its mode.",
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -19707,7 +19721,7 @@
                 ]
               },
               {
-                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).",
+                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).\nA session asking from another machine is no tab here, so `caller` is empty and the hub says\nwho it is: `full`, it may hand on Full access; `global`, it is the user's global orchestrator\nin Full access, on the machine that hosts it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -19717,7 +19731,13 @@
                   "caller": {
                     "type": "string"
                   },
-                  "call": true
+                  "call": true,
+                  "full": {
+                    "type": "boolean"
+                  },
+                  "global": {
+                    "type": "boolean"
+                  }
                 },
                 "required": [
                   "cmd",
@@ -20727,7 +20747,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted means the parent's own mode.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain, the Global Orchestrator or a session the user\nopened asks, in Full access.",
             "type": "string",
             "enum": [
               "full-access",
@@ -23623,7 +23643,7 @@
                 ]
               },
               {
-                "description": "From a machine: the started task's JSON. Runs `request` on the machine or in the Upstash Box\nits target names, for the asking machine's tab `tab`, whose own id for the task is `task`.\n`repo` is the caller's git origin, which the worker's checkout is found or cloned by;\n`access` is the widest the caller may hand a child; `delegator` and `limits` are who asked\nand the limits it runs under, which the worker is held to and recorded with.",
+                "description": "From a machine: the started task's JSON. Runs `request` on the machine or in the Upstash Box\nits target names, for the asking machine's tab `tab`, whose own id for the task is `task`.\n`repo` is the caller's git origin, which the worker's checkout is found or cloned by;\n`access` is the one the caller settled for this worker from its request; `delegator` and `limits` are who asked\nand the limits it runs under, which the worker is held to and recorded with.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -32720,6 +32740,13 @@
                   "null"
                 ]
               },
+              "opened_by": {
+                "description": "The agent session whose act opened this tab: its tab on this machine, or empty for one on\nanother machine. Such a tab is no session the user opened.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "orchestrator_global": {
                 "description": "The tab is the account's global orchestrator, the chat above every project's Capitão. Its\n`role` is empty, so an older app shows it as a plain thread.",
                 "type": "boolean"
@@ -35306,7 +35333,7 @@
                 ]
               },
               {
-                "description": "From a machine: the started task's JSON. Runs `request` on the machine or in the Upstash Box\nits target names, for the asking machine's tab `tab`, whose own id for the task is `task`.\n`repo` is the caller's git origin, which the worker's checkout is found or cloned by;\n`access` is the widest the caller may hand a child; `delegator` and `limits` are who asked\nand the limits it runs under, which the worker is held to and recorded with.",
+                "description": "From a machine: the started task's JSON. Runs `request` on the machine or in the Upstash Box\nits target names, for the asking machine's tab `tab`, whose own id for the task is `task`.\n`repo` is the caller's git origin, which the worker's checkout is found or cloned by;\n`access` is the one the caller settled for this worker from its request; `delegator` and `limits` are who asked\nand the limits it runs under, which the worker is held to and recorded with.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -41298,7 +41325,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted means the parent's own mode.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain, the Global Orchestrator or a session the user\nopened asks, in Full access.",
             "type": "string",
             "enum": [
               "full-access",
@@ -45619,6 +45646,13 @@
                   "null"
                 ]
               },
+              "opened_by": {
+                "description": "The agent session whose act opened this tab: its tab on this machine, or empty for one on\nanother machine. Such a tab is no session the user opened.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "orchestrator_global": {
                 "description": "The tab is the account's global orchestrator, the chat above every project's Capitão. Its\n`role` is empty, so an older app shows it as a plain thread.",
                 "type": "boolean"
@@ -48162,7 +48196,7 @@
                 ]
               },
               {
-                "description": "From a machine: the started task's JSON. Runs `request` on the machine or in the Upstash Box\nits target names, for the asking machine's tab `tab`, whose own id for the task is `task`.\n`repo` is the caller's git origin, which the worker's checkout is found or cloned by;\n`access` is the widest the caller may hand a child; `delegator` and `limits` are who asked\nand the limits it runs under, which the worker is held to and recorded with.",
+                "description": "From a machine: the started task's JSON. Runs `request` on the machine or in the Upstash Box\nits target names, for the asking machine's tab `tab`, whose own id for the task is `task`.\n`repo` is the caller's git origin, which the worker's checkout is found or cloned by;\n`access` is the one the caller settled for this worker from its request; `delegator` and `limits` are who asked\nand the limits it runs under, which the worker is held to and recorded with.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -53944,7 +53978,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted means the parent's own mode.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain, the Global Orchestrator or a session the user\nopened asks, in Full access.",
             "type": "string",
             "enum": [
               "full-access",
@@ -77634,6 +77668,13 @@
               "null"
             ]
           },
+          "opened_by": {
+            "description": "The agent session whose act opened this tab: its tab on this machine, or empty for one on\nanother machine. Such a tab is no session the user opened.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "orchestrator_global": {
             "description": "The tab is the account's global orchestrator, the chat above every project's Capitão. Its\n`role` is empty, so an older app shows it as a plain thread.",
             "type": "boolean"
@@ -78306,6 +78347,13 @@
           },
           "spawned_on": {
             "description": "The machine whose tab `spawned_by` names, when that tab is on another machine: a worker a\nthread there delegated here.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "opened_by": {
+            "description": "The agent session whose act opened this tab: its tab on this machine, or empty for one on\nanother machine. Such a tab is no session the user opened.",
             "type": [
               "string",
               "null"
@@ -83325,6 +83373,13 @@
               },
               "spawned_on": {
                 "description": "The machine whose tab `spawned_by` names, when that tab is on another machine: a worker a\nthread there delegated here.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "opened_by": {
+                "description": "The agent session whose act opened this tab: its tab on this machine, or empty for one on\nanother machine. Such a tab is no session the user opened.",
                 "type": [
                   "string",
                   "null"
@@ -89109,6 +89164,13 @@
               },
               "spawned_on": {
                 "description": "The machine whose tab `spawned_by` names, when that tab is on another machine: a worker a\nthread there delegated here.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "opened_by": {
+                "description": "The agent session whose act opened this tab: its tab on this machine, or empty for one on\nanother machine. Such a tab is no session the user opened.",
                 "type": [
                   "string",
                   "null"
@@ -95348,6 +95410,10 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "bypass": {
+                    "description": "The sender is the user, or their global orchestrator in Full access on the machine that\nhosts it: a Capitão it opens, or one open that runs no session and starts on it, skips\nits permission prompts. Without it, a Capitão in Full access refuses the message and\nkeeps its mode. Through `act` one it opens follows the caller's own session. A running\nCapitão keeps its mode.",
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -97842,7 +97908,7 @@
                 ]
               },
               {
-                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).",
+                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).\nA session asking from another machine is no tab here, so `caller` is empty and the hub says\nwho it is: `full`, it may hand on Full access; `global`, it is the user's global orchestrator\nin Full access, on the machine that hosts it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -97852,7 +97918,13 @@
                   "caller": {
                     "type": "string"
                   },
-                  "call": true
+                  "call": true,
+                  "full": {
+                    "type": "boolean"
+                  },
+                  "global": {
+                    "type": "boolean"
+                  }
                 },
                 "required": [
                   "cmd",
@@ -98883,7 +98955,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted means the parent's own mode.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain, the Global Orchestrator or a session the user\nopened asks, in Full access.",
             "type": "string",
             "enum": [
               "full-access",
@@ -101507,6 +101579,10 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "bypass": {
+                    "description": "The sender is the user, or their global orchestrator in Full access on the machine that\nhosts it: a Capitão it opens, or one open that runs no session and starts on it, skips\nits permission prompts. Without it, a Capitão in Full access refuses the message and\nkeeps its mode. Through `act` one it opens follows the caller's own session. A running\nCapitão keeps its mode.",
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -103979,7 +104055,7 @@
                 ]
               },
               {
-                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).",
+                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).\nA session asking from another machine is no tab here, so `caller` is empty and the hub says\nwho it is: `full`, it may hand on Full access; `global`, it is the user's global orchestrator\nin Full access, on the machine that hosts it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -103989,7 +104065,13 @@
                   "caller": {
                     "type": "string"
                   },
-                  "call": true
+                  "call": true,
+                  "full": {
+                    "type": "boolean"
+                  },
+                  "global": {
+                    "type": "boolean"
+                  }
                 },
                 "required": [
                   "cmd",
@@ -104999,7 +105081,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted means the parent's own mode.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain, the Global Orchestrator or a session the user\nopened asks, in Full access.",
             "type": "string",
             "enum": [
               "full-access",

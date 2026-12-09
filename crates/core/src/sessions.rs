@@ -37,6 +37,11 @@ pub struct Saved {
     /// The session of the tab that started this one, which nests it there again on restore.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawned_by: Option<String>,
+    /// An agent's act opened the tab: the session of the tab that did, which it is the tab of
+    /// again on restore, or empty for one on another machine or gone. Such a tab is never one
+    /// the user opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_by: Option<String>,
     /// The tab is a read-only worker, which resumes with the same tools refused.
     #[serde(default)]
     pub read_only: bool,
@@ -105,7 +110,7 @@ mod tests {
 
     #[test]
     fn interrupted_sessions_continue_once_no_limit_blocks_them() {
-        let saved = |interrupted, resume_at| Saved { cwd: "/repo".into(), session: "s1".into(), env: vec![], bypass: false, interrupted, resume_at, held: false, account: "claude".into(), model: None, permission_mode: None, cut_by_sleep: None, spawned_by: None, read_only: false };
+        let saved = |interrupted, resume_at| Saved { cwd: "/repo".into(), session: "s1".into(), env: vec![], bypass: false, interrupted, resume_at, held: false, account: "claude".into(), model: None, permission_mode: None, cut_by_sleep: None, spawned_by: None, opened_by: None, read_only: false };
         let resumed = vec!["--resume".to_owned(), "s1".to_owned()];
         let continued = [resumed.clone(), vec![CONTINUE_PROMPT.to_owned()]].concat();
         let claude = crate::accounts::Provider::Claude;
@@ -122,7 +127,7 @@ mod tests {
 
     #[test]
     fn a_read_only_session_reopens_with_its_tools_still_refused() {
-        let saved = Saved { cwd: "/repo".into(), session: "s1".into(), env: vec![], bypass: false, interrupted: true, resume_at: None, held: false, account: "claude".into(), model: None, permission_mode: Some("dontAsk".into()), cut_by_sleep: None, spawned_by: None, read_only: true };
+        let saved = Saved { cwd: "/repo".into(), session: "s1".into(), env: vec![], bypass: false, interrupted: true, resume_at: None, held: false, account: "claude".into(), model: None, permission_mode: Some("dontAsk".into()), cut_by_sleep: None, spawned_by: None, opened_by: None, read_only: true };
         let expect = [vec!["--resume".to_owned(), "s1".to_owned()], crate::delegate::claude_read_only_args(), vec![CONTINUE_PROMPT.to_owned()]].concat();
         assert_eq!(saved.reopen(100, crate::accounts::Provider::Claude), (expect, None), "the prompt follows the mode, so no tool list takes it in");
         let codex = saved.reopen(100, crate::accounts::Provider::Codex).0;
@@ -144,7 +149,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pinned-sessions-atomic-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("sessions.json");
-        let kept = |session: &str| Saved { cwd: "/repo".into(), session: session.into(), env: vec![], bypass: false, interrupted: true, resume_at: None, held: false, account: "claude".into(), model: None, permission_mode: None, cut_by_sleep: None, spawned_by: None, read_only: false };
+        let kept = |session: &str| Saved { cwd: "/repo".into(), session: session.into(), env: vec![], bypass: false, interrupted: true, resume_at: None, held: false, account: "claude".into(), model: None, permission_mode: None, cut_by_sleep: None, spawned_by: None, opened_by: None, read_only: false };
         save(&file, &[kept("s1")]).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
         assert!(save(&file, &[kept("s2")]).is_err(), "a read-only drive fails the write");
@@ -169,6 +174,7 @@ mod tests {
             model: Some("claude-opus-4-8".into()),
             permission_mode: Some("plan".into()),
             spawned_by: Some("4f0e2b8a-parent".into()),
+            opened_by: Some("9a1c3d5e-opener".into()),
             read_only: true,
         }];
         save(&file, &saved).unwrap();
