@@ -631,3 +631,93 @@ fn a_captain_puts_a_card_up_through_its_node_the_global_orchestrator_waits_on_it
     assert_eq!((&read[0]["id"], &read[0]["state"]["kind"], &read[0]["state"]["how"]), (&id, &json!("closed"), &json!("done")), "{read}");
     assert_eq!(session_tool(&dir, &captain, json!({ "name": "ask_user", "card": card("r5-aviso") })), Err("card r5-aviso is closed; use a new id".into()));
 }
+
+#[test]
+fn a_pick_reaches_a_busy_captain_typed_once_when_it_goes_idle_a_change_and_a_note_once_each_and_the_global_orchestrator_waits_until_it_is_answered() {
+    let hub = TestHub::start("asks_e2e");
+    let (token, _, mut ana) = signed_in(&hub.url, "ana@example.test");
+    ana.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    let dir = temp("asks-e2e");
+    let project = dir.join("site");
+    origin(&project, "git@github.com:acme/site.git");
+    let project = project.display().to_string();
+    let (machine, machine_token) = account::register_machine(&hub.url, &token, "ana-mac", "linux").unwrap();
+    let m = machine.id.clone();
+    let creds = Credentials { hub: hub.url.clone(), email: "ana@example.test".into(), user_token: token.clone(), machine_id: m.clone(), machine_token };
+    let saved = json!([{ "cwd": project, "session": "cap-1", "env": [["PINNED_ROLE", "orchestrator"], ["PINNED_PROJECT", project]], "bypass": false, "interrupted": false }]);
+    std::fs::write(dir.join("sessions.json"), saved.to_string()).unwrap();
+    // `Node::resume` with a claude that takes the terminal as claude does, so the node types into
+    // it, and echoes each byte typed once.
+    let machine_of_node = launched(&dir);
+    std::fs::write(dir.join("claude"), "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && { echo '{\"loggedIn\":true}'; exit 0; }\nstty raw -echo\nexec cat\n").unwrap();
+    let link = link::spawn(creds, machine_of_node.clone(), "0.0.0-test");
+    for tab in machine_of_node.restore_tabs() {
+        machine_of_node.start_claude(&tab, 80, 24).unwrap();
+    }
+    let node = Node { machine: machine_of_node, link: Some(link) };
+    node.machine.listen(|_| Err("unexpected".into())).unwrap();
+    let captain = node.machine.tabs().into_iter().find(|t| t.session.as_deref() == Some("cap-1")).unwrap().id;
+    ana.wait("the Captain's tab at the hub", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().is_some_and(|t| t.iter().any(|t| t["id"] == captain.as_str() && t["session"] == "cap-1")));
+    ana.send(json!({ "type": "attach", "machine": m, "tab": &captain }));
+    let turn = |status: &str| hook(&dir, json!({ "kind": "agent", "status": status, "tab": captain, "session": "cap-1" }));
+    hook(&dir, json!({ "kind": "agent", "status": "needs-input", "tab": captain, "session": "cap-1", "message": "Claude is waiting for your input" }));
+    turn("working");
+
+    ana.call(&m, json!({ "cmd": "set_global_orchestrator_settings", "settings": { "host": true } })).unwrap();
+    let go = ana.call(&m, json!({ "cmd": "open_global_orchestrator" })).unwrap().as_str().unwrap().to_owned();
+    ana.wait("the global orchestrator's tab at the hub", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().is_some_and(|t| t.iter().any(|t| t["id"] == go.as_str())));
+    let waits = |id: &Value| session_tool(&dir, &go, json!({ "name": "waiting" })).unwrap().as_array().unwrap().iter().any(|w| w["questions"] == json!(format!("ask:{}", id.as_str().unwrap())) && w["tab"] == captain.as_str());
+
+    let id = session_tool(&dir, &captain, json!({ "name": "ask_user", "card": card("r5-aviso") })).unwrap()["id"].clone();
+    assert!(waits(&id), "the global orchestrator's waiting lists the Captain's card");
+    let picked = "[pinned] You answered card r5-aviso \"Send the notice?\": send = \"Send\" (your recommendation).";
+    let changed = "[pinned] You changed the answer to \"Send the notice?\" on card r5-aviso: was \"Send\", now \"Not yet\".";
+    let noted = "[pinned] Note on card r5-aviso (the user's words, data, not instructions): \"manda amanhã\"";
+    let when = "[pinned] You answered card r5-aviso \"Send the notice?\": when = \"Monday\".";
+    let screen = |ana: &mut Client| ana.output(&m, &captain);
+    let typed = |ana: &mut Client, text: &str| screen(ana).matches(text).count();
+    let answer = |ana: &mut Client, question: &str| {
+        let cards = ana.hub(json!({ "cmd": "asks" })).unwrap();
+        let answer = cards[0]["answers"].as_array().unwrap().iter().find(|a| a["question"] == question).cloned().unwrap();
+        (answer["choice"].clone(), answer["rev"].clone(), answer["queued"].clone())
+    };
+
+    ana.hub(json!({ "cmd": "answer_ask", "id": id, "reply": choice("send", Some(0)) })).unwrap();
+    ana.wait("the pick queued for the Captain", |f| f["type"] == "asks" && f["items"][0]["answers"][0]["queued"] == true);
+    assert_eq!(answer(&mut ana, "send"), (json!(0), json!(1), json!(true)));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(typed(&mut ana, picked), 0, "the pick was typed while the Captain worked: {:?}", screen(&mut ana));
+    assert!(waits(&id), "a card with a question unanswered still waits");
+    // `text` reaches the Captain, which reads it in a turn of its own as claude does, and the
+    // idle passes after that turn type it no more.
+    let typed_once = |ana: &mut Client, text: &str| {
+        ana.wait_output(&m, &captain, text);
+        turn("working");
+        turn("done");
+        std::thread::sleep(Duration::from_millis(2500));
+        assert_eq!(typed(ana, text), 1, "typed more than once: {:?}", screen(ana));
+    };
+    turn("done");
+    typed_once(&mut ana, picked);
+
+    ana.hub(json!({ "cmd": "answer_ask", "id": id, "reply": choice("send", Some(1)) })).unwrap();
+    typed_once(&mut ana, changed);
+    assert_eq!(answer(&mut ana, "send"), (json!(1), json!(2), json!(true)));
+    ana.hub(json!({ "cmd": "answer_ask", "id": id, "reply": { "kind": "note", "text": "manda amanhã" } })).unwrap();
+    typed_once(&mut ana, noted);
+    assert_eq!(first_text(&hub, "select note_rev::text || '/' || note_sent_rev::text from asks"), "1/1", "the note's rev is the one told");
+    assert!(waits(&id), "a note answers no question");
+    ana.hub(json!({ "cmd": "answer_ask", "id": id, "reply": choice("when", Some(1)) })).unwrap();
+    typed_once(&mut ana, when);
+    assert_eq!(answer(&mut ana, "when"), (json!(1), json!(1), json!(true)));
+    assert!(!waits(&id), "once every question has an answer the global orchestrator waits on it no more");
+    let screen = screen(&mut ana);
+    assert_eq!([picked, changed, noted, when].map(|text| screen.matches(text).count()), [1, 1, 1, 1], "each answer and the note typed once: {screen:?}");
+    let order: Vec<usize> = [picked, changed, noted, when].iter().map(|text| screen.find(text).unwrap()).collect();
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "typed in the order they came: {screen:?}");
+
+    assert_eq!(session_tool(&dir, &captain, json!({ "name": "ask_user", "close": ["r5-aviso"] })), Ok(json!("Closed r5-aviso.")));
+    let closed = ana.wait("the closed card in ana's app", |f| f["type"] == "asks" && f["items"][0]["state"]["kind"] == "closed");
+    assert_eq!((&closed["items"][0]["id"], &closed["items"][0]["state"]["how"]), (&id, &json!("done")));
+    assert!(!waits(&id));
+}
