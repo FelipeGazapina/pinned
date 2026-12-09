@@ -1,0 +1,13 @@
+/* gui-request-state.js's styles: the pill's count per state and each card's colour for its state. */
+#pill-counts { flex: none; display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+#pill-counts:empty { display: none; }
+#pill-counts .count { display: flex; align-items: center; gap: 4px; }
+#pill-counts .dot { width: 7px; height: 7px; }
+#pill :is(.count, .item)[data-request="working"] { --status-color: var(--working); }
+#pill :is(.count, .item)[data-request="needs"] { --status-color: var(--needs-input); }
+#pill :is(.count, .item)[data-request="stuck"] { --status-color: #fb414a; }
+#pill :is(.count, .item)[data-request="waiting"] { --status-color: rgb(94 234 212 / 0.9); }
+#pill :is(.count, .item)[data-request="review"] { --status-color: #346bf1; }
+#pill :is(.count, .item)[data-request="done"] { --status-color: var(--done); }
+#thread-list .thread-row .stamp.status.stuck { color: var(--g-error); }
+#thread-list .thread-row .stamp.status.review { color: var(--g-primary); }

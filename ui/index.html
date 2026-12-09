@@ -60,6 +60,9 @@
 <!-- workflow-transfer: start -->
 <link rel="stylesheet" href="gui-workflow-transfer.css">
 <!-- workflow-transfer: end -->
+<!-- request-state: start -->
+<link rel="stylesheet" href="gui-request-state.css">
+<!-- request-state: end -->
 </head>
 <body data-view="expanded" data-tabs="top">
   <main id="expanded">
@@ -202,6 +205,7 @@
   </main>
   <div id="pill" data-status="idle" data-mode="compact">
     <span class="handle" data-tauri-drag-region title="Drag">⠿</span>
+    <span id="pill-counts"></span>
     <div id="carousel"><div id="track"></div></div>
     <button class="update" title="Install the new version and restart"></button>
     <span id="pill-edge" title="Resize"></span>
@@ -327,5 +331,8 @@
 <!-- workflow-transfer: start -->
 <script src="gui-workflow-transfer.js"></script>
 <!-- workflow-transfer: end -->
+<!-- request-state: start -->
+<script src="gui-request-state.js"></script>
+<!-- request-state: end -->
 </body>
 </html>

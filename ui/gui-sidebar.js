@@ -391,6 +391,9 @@ const menuIsQuestion = (tab) => tab.view.status === "needs-input" && askOf(tab.v
 function statusSlot(tab) {
   const phase = phaseOf(tab);
   if (phase === "asking") return menuIsQuestion(tab) ? { icon: "message-circle-question", text: "Question", tone: "input" } : { icon: "shield-question", text: "Approval", tone: "warning" };
+  const request = requestState(tab);
+  if (request === "stuck" && phase === "working") return { icon: "circle-alert", text: requestLineOf(tab), title: "No activity while its turn runs", tone: "stuck" };
+  if (request === "review") return { icon: "git-pull-request", text: "Review", title: requestLineOf(tab), tone: "review" };
   if (phase === "working") return { icon: "circle-dashed", text: "Working", tone: "info", since: unixOf(lastPrompt(tab)?.at) };
   if (phase === "delegating") {
     // The card's slot is narrow, so it says "2 working" beside the bot icon and keeps the full count in the title.
@@ -984,7 +987,7 @@ function stampHtml(tab, child = false) {
 }
 /** The hover actions every row carries: discard a draft, snooze, settle. */
 const rowActs = (tab, draft) =>
-  `<span class="acts">${draft ? `<span role="button" data-act="discard" title="Discard draft" aria-label="Discard draft">${icon("x")}</span>` : ""}${canSnooze(tab) ? `<span role="button" data-act="snooze" title="Snooze thread">${icon("clock")}</span>` : ""}<span role="button" data-act="settle" title="Settle thread (${bindingLabel("thread.settle") ?? ""})">${icon("check")}Settle</span></span>`;
+  `<span class="acts">${draft ? `<span role="button" data-act="discard" title="Discard draft" aria-label="Discard draft">${icon("x")}</span>` : ""}${canMarkDone(tab) && requestState(tab) === "review" ? `<span role="button" data-act="done" title="Mark as done">${icon("circle-check")}Done</span>` : ""}${canSnooze(tab) ? `<span role="button" data-act="snooze" title="Snooze thread">${icon("clock")}</span>` : ""}<span role="button" data-act="settle" title="Settle thread (${bindingLabel("thread.settle") ?? ""})">${icon("check")}Settle</span></span>`;
 /** Marks a row by its state: the open, waiting or unread rows stand out, the rest recede. */
 function toneRow(row, tab, state) {
   const phase = phaseOf(tab);
@@ -1011,9 +1014,10 @@ function cardRow(tab) {
     isPinned(tab) && !ui.project ? `<span class="project">${esc(projectName(tab))}</span>` : "",
     ws?.branch ? `<span class="branch">${ws.worktree ? icon("folder-git", "dim") : ""}${middle(ws.branch)}</span>` : "",
     pr,
+    ["working", "stuck"].includes(requestState(tab)) && stepsLabel(requestSteps(tab)) ? `<span class="steps">${stepsLabel(requestSteps(tab))}</span>` : "",
     worked ? `<span class="time">${esc(worked)}</span>` : "",
   ].filter(Boolean).join(`<span class="sep" aria-hidden="true">·</span>`);
-  row.innerHTML = `${glyphHtml(state)}<span class="lines"><span class="l1"><span class="l2">${titleHtml(tab)}</span>${boxMarkHtml(tab)}<span class="slot">${stampHtml(tab)}${rowActs(tab, draft)}</span></span>
+  row.innerHTML = `${glyphHtml(REQUEST_GLYPH[requestState(tab)] ?? state)}<span class="lines"><span class="l1"><span class="l2">${titleHtml(tab)}</span>${boxMarkHtml(tab)}<span class="slot">${stampHtml(tab)}${rowActs(tab, draft)}</span></span>
     <span class="l3">${roleMark(tab)}${pinMark(tab)}${tab.view.bypass ? `<span class="warn" title="Permissions skipped">⚠</span>` : ""}${terminalPulse(tab)}${sub}${phoneSubHtml(tab, state, draft, pr)}</span></span>`;
   return row;
 }
@@ -1675,7 +1679,7 @@ threadList.addEventListener("click", (e) => {
   if (row.classList.contains("result")) return openResult(tab);
   const act = e.target.closest("[data-act]")?.dataset.act;
   if (act === "snooze") return openSideMenu(snoozeItems([tab]), e.target.closest("[data-act]"));
-  if (act) return { settle, unsettle, wake, unpin: pin, dismiss: wake, discard: discardDraft, terminal: revealTerminal, prs: openLinkedPrs, fold: toggleFold }[act](tab);
+  if (act) return { settle, unsettle, done: markDone, wake, unpin: pin, dismiss: wake, discard: discardDraft, terminal: revealTerminal, prs: openLinkedPrs, fold: toggleFold }[act](tab);
   const pr = e.target.closest("[data-pr]");
   if (pr && isModClick(e)) return openOutside(pr.dataset.pr);
   if (!pr && isModClick(e)) return toggleSelected(tab);

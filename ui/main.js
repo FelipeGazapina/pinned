@@ -261,12 +261,22 @@ function updateView(tab, view) {
   const after = statusOf(tab);
   if (after === before) return;
   if (!TAURI) return attend(tab, ALERTS.includes(after));
-  if (ALERTS.includes(after) && document.body.dataset.view === "pill") {
-    pill.dataset.status = after;
-    document.body.classList.remove("alert");
-    void document.body.offsetWidth;
-    document.body.classList.add("alert");
-  }
+  if (ALERTS.includes(after)) flashPill(after);
+}
+
+/** Flashes the pill in a status's colour while it is the view. */
+function flashPill(status) {
+  if (document.body.dataset.view !== "pill") return;
+  pill.dataset.status = status;
+  document.body.classList.remove("alert");
+  void document.body.offsetWidth;
+  document.body.classList.add("alert");
+}
+
+/** A thread went quiet while its turn runs: the one alert that no status change brings. */
+function alertStuck(tab) {
+  if (!TAURI) return attend(tab, true, `stuck: no activity for ${Math.floor(STUCK_AFTER_SECONDS / 60)} minutes`);
+  flashPill("failed");
 }
 
 /** In the browser, which has no pill to flash: the tabs that finished or need input since they were last in view. */
@@ -274,10 +284,10 @@ const unseen = new Set();
 const PAGE_TITLE = document.title;
 const inView = (tab) => !document.hidden && tab === active && !settingsOpen() && !pickerOpen();
 
-function attend(tab, alert) {
+function attend(tab, alert, text) {
   if (alert && !inView(tab)) {
     unseen.add(tab.key);
-    notify(tab);
+    notify(tab, text);
   } else unseen.delete(tab.key);
   renderUnseen();
 }
@@ -293,10 +303,10 @@ function renderUnseen() {
 }
 
 // Android Chrome only shows a notification through the service worker, which also takes the click.
-async function notify(tab) {
+async function notify(tab, text = STATUS_TEXT[statusOf(tab)]) {
   if (window.Notification?.permission !== "granted") return;
   const registration = await navigator.serviceWorker?.getRegistration();
-  registration?.showNotification(`${tabName(tab)} on ${machineName(tab.machine)}: ${STATUS_TEXT[statusOf(tab)]}`, {
+  registration?.showNotification(`${tabName(tab)} on ${machineName(tab.machine)}: ${text}`, {
     body: tab.view.message || tab.view.title || tilde(tab.view.cwd),
     tag: tab.key,
     renotify: true,
@@ -983,6 +993,7 @@ function render() {
 }
 
 const pill = document.getElementById("pill");
+const pillCounts = document.getElementById("pill-counts");
 const carousel = document.getElementById("carousel");
 const track = document.getElementById("track");
 // A card's three lines need this much height; below it the pill shows one compact row.
@@ -999,6 +1010,9 @@ function renderCarousel() {
   if (!width) return;
   const mode = pill.getBoundingClientRect().height >= CARDS_FROM_HEIGHT ? "cards" : "compact";
   const shown = pillTabs();
+  const counts = requestCounts(shown);
+  const countsHtml = REQUEST_STATES.filter((s) => counts[s]).map((s) => `<span class="count" data-request="${s}" title="${REQUEST_WORD[s]}"><i class="dot"></i>${counts[s]}</span>`).join("");
+  if (pillCounts.innerHTML !== countsHtml) pillCounts.innerHTML = countsHtml;
   const key = JSON.stringify([mode, shown.map((t) => [t.key, tabName(t)])]);
   if (key !== builtFor) {
     builtFor = key;
@@ -1008,7 +1022,9 @@ function renderCarousel() {
   for (const item of track.querySelectorAll(".item")) {
     const tab = tabByKey(item.dataset.tab);
     item.dataset.status = statusOf(tab);
-    item.querySelector(".status").textContent = tab.view.message || STATUS_TEXT[statusOf(tab)] || "idle";
+    const request = requestState(tab);
+    item.dataset.request = request ?? "";
+    item.querySelector(".status").textContent = [requestLineOf(tab), tab.view.message || STATUS_TEXT[statusOf(tab)] || "idle"].filter(Boolean).slice(0, ["stuck", "review", "done"].includes(request) ? 1 : 2).join(" · ");
     item.querySelector(".title").textContent = tab.view.title || tilde(tab.view.cwd);
     item.title = tab.view.title ? `${tab.view.cwd}\n${tab.view.title}` : tab.view.cwd;
   }
