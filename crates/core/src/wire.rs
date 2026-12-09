@@ -2244,6 +2244,14 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_names_the_version_of_the_card_it_answers_and_an_older_apps_names_none() {
+        let reply = json!({ "kind": "choice", "question": "send", "option": 1 });
+        for call in [json!({ "cmd": "answer_ask", "id": "6f1c", "reply": reply, "version": 3 }), json!({ "cmd": "answer_ask", "id": "6f1c", "reply": reply })] {
+            assert_eq!(serde_json::to_value(serde_json::from_value::<HubCall>(call.clone()).unwrap()).unwrap(), call);
+        }
+    }
+
+    #[test]
     fn the_agent_team_calls_and_worker_profiles_round_trip_and_an_older_decision_reads_without_a_reason() {
         let old: HubCall = serde_json::from_value(json!({ "cmd": "decide_confirmation", "id": "c1", "approve": false })).unwrap();
         assert!(matches!(old, HubCall::DecideConfirmation { reason: None, .. }));

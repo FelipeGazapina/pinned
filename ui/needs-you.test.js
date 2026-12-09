@@ -575,10 +575,11 @@ const askCard = (over = {}) => ({
   qs: [{ id: "send", q: "Send the notice?", opts: [{ label: "Send" }, { label: "Not yet", description: "Wait for the client's reply" }], rec: 0 }],
   ...over,
 });
-const askView = (id, { card = askCard(), answers = [], note = "", state = { kind: "open" }, created_at = S - 300, asker = {} } = {}) => ({
+const askView = (id, { card = askCard(), version = 1, answers = [], note = "", state = { kind: "open" }, created_at = S - 300, asker = {} } = {}) => ({
   id,
   scope: "captain:github.com/acme/site",
   card,
+  version,
   answers,
   note,
   asker: { kind: "session", machine: "mini", machine_name: "mac-mini", tab: "tab-9", role: "captain", project: "github.com/acme/site", ...asker },
@@ -682,7 +683,7 @@ test("a pick answers the card at once with answer_ask, and the card folds to one
   const run = asksPage({ asks: [askView("a1")] });
   run("needsYouLayout(needsYouCards())");
   await act(run, "ask-pick", "ask:a1", { dataset: { question: "send", option: "1" } });
-  assert.deepEqual(run.calls(), [{ cmd: "answer_ask", id: "a1", reply: { kind: "choice", question: "send", option: 1 } }]);
+  assert.deepEqual(run.calls(), [{ cmd: "answer_ask", id: "a1", version: 1, reply: { kind: "choice", question: "send", option: 1 } }]);
   assert.deepEqual(JSON.parse(JSON.stringify(run("needsYouAsks[0].answers"))), [answered("send", 1, { rev: 1, at: S - 60 })], "the card reads as the hub answered it");
   const folded = shown(run, "ask:a1");
   assert.match(folded.html, /^<article class="ny-card" data-key="ask:a1" data-kind="answered" data-folded/);
@@ -702,12 +703,12 @@ test("a change sends the new option one rev up, a tap on the picked option sends
   await act(run, "ask-pick", "ask:a1", { dataset: { question: "deploy", option: "1" } });
   assert.deepEqual(run.calls(), [], "the option already picked sends nothing");
   await act(run, "ask-pick", "ask:a1", { dataset: { question: "deploy", option: "0" } });
-  assert.deepEqual(run.calls(), [{ cmd: "answer_ask", id: "a1", reply: { kind: "choice", question: "deploy", option: 0 } }]);
+  assert.deepEqual(run.calls(), [{ cmd: "answer_ask", id: "a1", version: 1, reply: { kind: "choice", question: "deploy", option: 0 } }]);
   assert.equal(run("needsYouAsks[0].answers.find((a) => a.question === 'deploy').rev"), 2);
   assert.equal(shown(run, "ask:a1").sub, "Answered · queued for Captain site · 1 min ago", "the change folds the card again");
   act(run, "ask-unfold", "ask:a1");
   await act(run, "ask-clear", "ask:a1", { dataset: { question: "tell" } });
-  assert.deepEqual(run.calls().at(-1), { cmd: "answer_ask", id: "a1", reply: { kind: "choice", question: "tell", option: null } });
+  assert.deepEqual(run.calls().at(-1), { cmd: "answer_ask", id: "a1", version: 1, reply: { kind: "choice", question: "tell", option: null } });
   card = shown(run, "ask:a1");
   assert.match(card.html, /data-kind="ask"/, "a withdrawn answer leaves a question waiting");
   assert.deepEqual(pressed(card.html), ["ask-pick true", "ask-pick false", "ask-pick false", "ask-pick false"]);
@@ -728,6 +729,17 @@ test("a card the agent changed after it was drawn sends nothing, and a refused a
   assert.equal(statusOf(askHtml(run, "ask:a1")), "Not sent: this needs your password");
 });
 
+test("an answer names the version of the card as it was drawn, and the hub's refusal of a card replaced since says to read it again", async () => {
+  const run = asksPage({ asks: [askView("a1", { card: twoQuestions, version: 3 })] });
+  run("needsYouLayout(needsYouCards())");
+  await act(run, "ask-pick", "ask:a1", { dataset: { question: "deploy", option: "1" } });
+  assert.deepEqual(run.calls(), [{ cmd: "answer_ask", id: "a1", version: 3, reply: { kind: "choice", question: "deploy", option: 1 } }]);
+  run("globalThis.hub = { hub: async () => { throw 'the card changed; read it again before you answer'; } }");
+  run("needsYouLayout(needsYouCards())");
+  await act(run, "ask-pick", "ask:a1", { dataset: { question: "tell", option: "0" } });
+  assert.equal(statusOf(askHtml(run, "ask:a1")), "The card changed. Read it again before you answer.");
+});
+
 test("a note is sent after 2 s of quiet, once, and a key, a password or a note over 2000 characters is never sent and stays in the field", async () => {
   const run = asksPage({ asks: [askView("a1")] });
   run("needsYouLayout(needsYouCards())");
@@ -738,7 +750,7 @@ test("a note is sent after 2 s of quiet, once, and a key, a password or a note o
   assert.deepEqual(JSON.parse(JSON.stringify(run("timers.map(([fn, ms]) => [!!fn, ms])"))), [[false, 2000], [true, 2000]], "each key press restarts the 2 s");
   assert.deepEqual(run.calls(), []);
   await fire();
-  assert.deepEqual(run.calls(), [{ cmd: "answer_ask", id: "a1", reply: { kind: "note", text: "manda amanhã" } }]);
+  assert.deepEqual(run.calls(), [{ cmd: "answer_ask", id: "a1", version: 1, reply: { kind: "note", text: "manda amanhã" } }]);
   assert.equal(run("needsYouAsks[0].note"), "manda amanhã");
   assert.equal(statusOf(askHtml(run, "ask:a1")), "Note saved.");
 
@@ -757,7 +769,7 @@ test("a note is sent after 2 s of quiet, once, and a key, a password or a note o
   assert.equal(run.calls().length, 1, "no refused note reached the hub");
   run("needsYouNoteTyped('ask:a1', args.typed)", { typed: "é".repeat(2000) });
   await fire();
-  assert.deepEqual(run.calls().at(-1), { cmd: "answer_ask", id: "a1", reply: { kind: "note", text: "é".repeat(2000) } }, "2000 characters is the limit, counted as characters");
+  assert.deepEqual(run.calls().at(-1), { cmd: "answer_ask", id: "a1", version: 1, reply: { kind: "note", text: "é".repeat(2000) } }, "2000 characters is the limit, counted as characters");
 });
 
 test("cards with an unanswered question come first, answered ones fold after the decisions, and closed ones go to one collapsed Earlier at the end", () => {

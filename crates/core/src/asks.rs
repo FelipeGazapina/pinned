@@ -367,6 +367,19 @@ mod tests {
     }
 
     #[test]
+    fn a_view_carries_its_cards_version_and_one_from_an_older_hub_reads_as_version_0() {
+        let view = json!({
+            "id": "6f1c", "scope": "orchestrator", "card": { "id": "a", "group": "g", "title": "t", "ctx": ["c"], "qs": [] }, "version": 4,
+            "answers": [], "note": "", "asker": { "kind": "session", "machine": "m1", "machine_name": "mini", "tab": "tab-1", "role": "global_orchestrator" },
+            "created_at": 1, "state": { "kind": "open" },
+        });
+        assert_eq!(serde_json::to_value(serde_json::from_value::<AskView>(view.clone()).unwrap()).unwrap(), view);
+        let mut older = view.clone();
+        older.as_object_mut().unwrap().remove("version");
+        assert_eq!(serde_json::to_value(serde_json::from_value::<AskView>(older).unwrap()).unwrap()["version"], json!(0));
+    }
+
+    #[test]
     fn an_answer_notice_names_the_card_and_the_choice_and_a_change_says_what_it_was_and_is_now() {
         let card = card();
         let q = &card.qs[0];
