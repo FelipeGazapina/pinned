@@ -93,6 +93,9 @@ enum Phase {
     Follow(PortId),
     /// The frame above is the called graph. When it pops, follow this node's `out`.
     InCall,
+    /// The front node is an approve step, asked at `since` (RFC 3339). `status` is `Waiting` until
+    /// a person decides, or `until` (unix seconds) passes.
+    WaitApproval { since: String, until: i64 },
 }
 
 /// Captured when a classify effect is issued. Port choice reads it on `supply`.
@@ -222,6 +225,13 @@ pub enum Effect {
     Type {
         text: String,
     },
+    /// Ask a person to approve the run going on, with `text` filled from the run. Supplied once
+    /// the ask is out; the run then waits for `Wake::Decided`, at most `timeout_minutes`.
+    Ask {
+        connector: String,
+        text: String,
+        timeout_minutes: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -254,6 +264,47 @@ pub enum Wake {
     /// The box the run's session ran in ended before the run did. The run fails with `why`, and
     /// nothing reopens its session.
     BoxEnded { why: String },
+    /// A person decided the approve step `node` the run waits on, or its time ran out.
+    Decided { node: NodeId, decision: Decision },
+}
+
+/// How an approve step ended, and so which of its ports the walk takes.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Decision {
+    Approved,
+    Rejected,
+    Expired,
+}
+
+impl Decision {
+    fn port(self) -> PortId {
+        PortId(match self {
+            Decision::Approved => PortId::OUT,
+            Decision::Rejected => PortId::REJECTED,
+            Decision::Expired => PortId::EXPIRED,
+        }
+        .into())
+    }
+}
+
+/// The approve step a run waits on: where, since when, and until when (unix seconds).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Awaiting {
+    pub connector: String,
+    pub node: NodeId,
+    pub since: String,
+    pub until: i64,
+}
+
+/// The approve step `run` waits on, if it waits on one.
+pub fn awaiting_approval(run: &Run) -> Option<Awaiting> {
+    if run.status != Status::Waiting {
+        return None;
+    }
+    let frame = run.stack.last()?;
+    let Phase::WaitApproval { since, until } = &frame.phase else { return None };
+    Some(Awaiting { connector: frame.connector.clone(), node: frame.queue.first()?.clone(), since: since.clone(), until: *until })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -364,7 +415,7 @@ pub fn drive(run: &mut Run, library: &Library) -> Drive {
         }
         let phase = run.stack.last().expect("frame").phase.clone();
         match phase {
-            Phase::WaitTurn => {
+            Phase::WaitTurn | Phase::WaitApproval { .. } => {
                 run.status = Status::Waiting;
                 return Drive::Park;
             }
@@ -410,6 +461,7 @@ pub fn push(run: &mut Run, wake: Wake, at: &str) {
         Wake::TabGone => detach(run, at),
         Wake::TurnEnded { claude, failed, error_to } => turn_ended(run, claude, failed, error_to),
         Wake::BoxEnded { why } => box_ended(run, why, at),
+        Wake::Decided { node, decision } => decided(run, &node, decision, at),
     }
 }
 
@@ -541,7 +593,7 @@ pub fn branch_without_session(library: &Library, connector: &str, from: &NodeId,
         }
         let Some(node) = graph.node(&id) else { return false };
         match &node.kind {
-            NodeKind::Talk { .. } | NodeKind::Session(_) | NodeKind::Call { .. } | NodeKind::Trigger { .. } => return false,
+            NodeKind::Talk { .. } | NodeKind::Session(_) | NodeKind::Call { .. } | NodeKind::Trigger { .. } | NodeKind::Approve { .. } => return false,
             NodeKind::Reply { .. } | NodeKind::PostInChannel { .. } | NodeKind::FileIssue { .. } | NodeKind::Page { .. } => acts = true,
             NodeKind::Stop
             | NodeKind::Join(_)
@@ -697,6 +749,7 @@ fn step(run: &mut Run, library: &Library) -> Next {
             Err(why) => Next::Fail(why),
         },
         NodeKind::Call { workflow } => enter_call(run, library, &connector, &node_id, &workflow),
+        NodeKind::Approve { text, timeout_minutes } => Next::Act(Effect::Ask { connector, text, timeout_minutes }),
         NodeKind::Switch(switch) => {
             let (port, why) = switch_port(run, &switch);
             let at = stamped(run);
@@ -873,6 +926,16 @@ fn apply(
             let node = front_node(run)?;
             record(run, &connector, &node, json!({ "take-issue": issue }), at);
             follow_out(run);
+            Ok(())
+        }
+        (Effect::Ask { connector, text, timeout_minutes }, Supplied::Done) => {
+            let node = front_node(run)?;
+            record(run, &connector, &node, json!({ "approval": "asked", "text": text }), at);
+            let until = chrono::DateTime::parse_from_rfc3339(at).map_err(|e| format!("the ask came back at {at:?}: {e}"))?.timestamp() + i64::from(timeout_minutes) * 60;
+            run.status = Status::Waiting;
+            if let Some(frame) = run.stack.last_mut() {
+                frame.phase = Phase::WaitApproval { since: at.to_owned(), until };
+            }
             Ok(())
         }
         (Effect::MoveColumn { connector, column }, Supplied::Done) => {
@@ -1230,7 +1293,7 @@ fn path_pages(
         };
         match &node.kind {
             NodeKind::Page { .. } => return true,
-            NodeKind::Talk { .. } | NodeKind::Session { .. } | NodeKind::Call { .. } | NodeKind::Stop => return false,
+            NodeKind::Talk { .. } | NodeKind::Session { .. } | NodeKind::Call { .. } | NodeKind::Stop | NodeKind::Approve { .. } => return false,
             NodeKind::Trigger { .. }
             | NodeKind::Join(_)
             | NodeKind::StagePicked
@@ -1328,7 +1391,7 @@ fn detach(run: &mut Run, at: &str) {
         );
     }
     run.session = Session::Detached { claude };
-    if run.status == Status::Waiting {
+    if run.status == Status::Waiting && awaiting_approval(run).is_none() {
         run.status = Status::Running;
         if let Some(frame) = run.stack.last_mut() {
             if frame.phase == Phase::WaitTurn {
@@ -1352,7 +1415,7 @@ fn turn_ended(run: &mut Run, claude: Option<String>, failed: bool, error_to: Vec
             *slot = claude;
         }
     }
-    if run.status != Status::Waiting {
+    if run.status != Status::Waiting || awaiting_approval(run).is_some() {
         return;
     }
     run.status = Status::Running;
@@ -1381,6 +1444,19 @@ fn turn_ended(run: &mut Run, claude: Option<String>, failed: bool, error_to: Vec
         if frame.phase == Phase::WaitTurn {
             frame.phase = Phase::Follow(out_port());
         }
+    }
+}
+
+/// Takes the approve step's port for `decision`, when the run still waits on `node`.
+fn decided(run: &mut Run, node: &NodeId, decision: Decision, at: &str) {
+    let Some(awaiting) = awaiting_approval(run) else { return };
+    if &awaiting.node != node {
+        return;
+    }
+    record(run, &awaiting.connector, node, json!({ "approval": decision }), at);
+    run.status = Status::Running;
+    if let Some(frame) = run.stack.last_mut() {
+        frame.phase = Phase::Follow(decision.port());
     }
 }
 
@@ -1492,7 +1568,8 @@ fn own_prompt(run: &Run, effect: &Effect) -> String {
         | Effect::PostInChannel { .. }
         | Effect::FileIssue { .. }
         | Effect::TakeIssue { .. }
-        | Effect::MoveColumn { .. } => String::new(),
+        | Effect::MoveColumn { .. }
+        | Effect::Ask { .. } => String::new(),
     }
 }
 
@@ -1510,6 +1587,7 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::Open { .. } => "open",
         Effect::Resume { .. } => "resume",
         Effect::Type { .. } => "type",
+        Effect::Ask { .. } => "approve",
     }
 }
 
@@ -1686,6 +1764,7 @@ mod tests {
                         | Effect::FileIssue { .. }
                         | Effect::TakeIssue { .. }
                         | Effect::MoveColumn { .. }
+                        | Effect::Ask { .. }
                         | Effect::Type { .. } => Supplied::Done,
                     };
                     seen.push(effect);
@@ -3540,5 +3619,63 @@ mod tests {
         assert_eq!(drive(&mut from_join, &lib), Drive::Park);
         push(&mut from_join, Wake::TurnEnded { claude: None, failed: false, error_to: vec![] }, AT);
         assert_eq!(drive(&mut from_join, &lib), Drive::Done);
+    }
+
+    /// A workflow that asks for approval, then replies on each of the approve step's ports.
+    fn approving() -> Library {
+        let approve = NodeKind::Approve { text: "Merge {{trigger.title}}?".into(), timeout_minutes: 30 };
+        let reply = |text: &str| NodeKind::Reply { text: text.into() };
+        library(vec![(
+            "c1",
+            graph(
+                vec![node("t", "Trigger", trigger()), node("ok", "Ask", approve), node("yes", "Yes", reply("merged")), node("no", "No", reply("left alone")), node("late", "Late", reply("nobody answered"))],
+                vec![edge("t", "out", "ok"), edge("ok", "out", "yes"), edge("ok", "rejected", "no"), edge("ok", "expired", "late")],
+            ),
+        )])
+    }
+
+    /// Walks `approving` to its ask, supplies it at `at`, and checks the run waits on the step until `at` plus 30 minutes.
+    fn asked(lib: &Library, at: &str) -> super::Run {
+        let mut run = start(lib, "c1", slack(), json!("ship it"), AT);
+        assert_eq!(drive(&mut run, lib), Drive::Act(Effect::Ask { connector: "c1".into(), text: "Merge {{trigger.title}}?".into(), timeout_minutes: 30 }));
+        supply(&mut run, Supplied::Done, at);
+        assert_eq!(run.status, Status::Waiting);
+        assert_eq!(drive(&mut run, lib), Drive::Park);
+        let until = chrono::DateTime::parse_from_rfc3339(at).unwrap().timestamp() + 30 * 60;
+        assert_eq!(super::awaiting_approval(&run), Some(super::Awaiting { connector: "c1".into(), node: nid("ok"), since: at.into(), until }));
+        run
+    }
+
+    fn reply_after(lib: &Library, run: &mut super::Run) -> Effect {
+        match drive(run, lib) {
+            Drive::Act(effect) => effect,
+            other => panic!("expected the next step's effect, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_approve_step_waits_for_a_person_and_each_decision_takes_its_own_port() {
+        let lib = approving();
+        for (decision, text) in [(super::Decision::Approved, "merged"), (super::Decision::Rejected, "left alone"), (super::Decision::Expired, "nobody answered")] {
+            let mut run = asked(&lib, "2026-10-29T13:00:00Z");
+            push(&mut run, Wake::Decided { node: nid("ok"), decision }, "2026-10-29T13:05:00Z");
+            assert_eq!(super::awaiting_approval(&run), None);
+            assert_eq!(reply_after(&lib, &mut run), Effect::Reply { connector: "c1".into(), text: text.into() });
+            assert_eq!(run.log.iter().filter(|e| e.node == nid("ok")).map(|e| e.what.clone()).collect::<Vec<_>>(), [json!({ "approval": "asked", "text": "Merge {{trigger.title}}?" }), json!({ "approval": decision })]);
+        }
+    }
+
+    #[test]
+    fn a_turn_ending_a_tab_going_or_a_decision_for_another_step_does_not_end_the_wait() {
+        let lib = approving();
+        let mut run = asked(&lib, "2026-10-29T13:00:00Z");
+        push(&mut run, Wake::TurnEnded { claude: None, failed: false, error_to: vec![] }, AT);
+        push(&mut run, Wake::TabGone, AT);
+        push(&mut run, Wake::Decided { node: nid("yes"), decision: super::Decision::Approved }, AT);
+        assert_eq!((run.status.clone(), drive(&mut run, &lib)), (Status::Waiting, Drive::Park));
+        assert!(super::awaiting_approval(&run).is_some(), "the run still waits on its approve step");
+        push(&mut run, Wake::Decided { node: nid("ok"), decision: super::Decision::Rejected }, AT);
+        push(&mut run, Wake::Decided { node: nid("ok"), decision: super::Decision::Approved }, AT);
+        assert_eq!(reply_after(&lib, &mut run), Effect::Reply { connector: "c1".into(), text: "left alone".into() }, "the first decision stands");
     }
 }

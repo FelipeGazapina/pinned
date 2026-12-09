@@ -1,7 +1,7 @@
-/** Tells the user that a workflow run failed when it fails, not when someone next opens the
- * workflow: one system notification per run, and a card on Needs you until it is dismissed. The
- * runs come with every check the hub or this Mac pushes (`checked.failed_runs`,
- * crates/core/src/connectors.rs `Connectors::failed_runs`): the last day's, newest first. */
+/** Tells the user what a workflow needs from them when it happens, not when someone next opens the
+ * workflow: a run that failed, and an approve step waiting on a person. Each gets one system
+ * notification and a card on Needs you. Both come with every check the hub or this Mac pushes
+ * (crates/core/src/connectors.rs `Check::failed_runs`, the last day's, and `Check::approvals`). */
 
 /** The runs already notified and the cards dismissed, by run id, kept on this device. */
 const WORKFLOW_ALERTS_SEEN = "pinned.workflow-alerts.seen";
@@ -10,8 +10,12 @@ const WORKFLOW_ALERTS_DISMISSED = "pinned.workflow-alerts.dismissed";
  * card and no notification. */
 const WORKFLOW_ALERT_FRESH_MS = 15 * 60 * 1000;
 
-/** The last check's failed runs, newest first. */
+/** The last check's failed runs, newest first, and its approve steps waiting on a person, oldest first. */
 let workflowFailedRuns = [];
+let workflowApprovals = [];
+/** The approvals answered here whose run the next check has not moved on yet, by key. */
+const workflowAnswered = new Set();
+const workflowApprovalKey = (a) => `${a.run}\0${a.node}\0${a.asked_at}`;
 
 function workflowAlertIds(key) {
   try {
@@ -36,11 +40,14 @@ function workflowAlertText(failed) {
 }
 
 async function notifyWorkflowFailed(failed) {
-  const { title, body } = workflowAlertText(failed);
+  return notifyWorkflow(workflowAlertText(failed), `workflow:${failed.run}`);
+}
+
+async function notifyWorkflow({ title, body }, tag) {
   if (typeof TAURI !== "undefined" && TAURI && typeof invoke === "function") return invoke("notify_os", { title, body }).catch(() => {});
   if (globalThis.Notification?.permission !== "granted") return;
   const registration = await globalThis.navigator?.serviceWorker?.getRegistration();
-  registration?.showNotification(title, { body, tag: `workflow:${failed.run}` });
+  registration?.showNotification(title, { body, tag });
 }
 
 /** Reads a check: notifies each run that failed in the last minutes and was not notified here yet,
@@ -54,19 +61,35 @@ function onWorkflowAlerts(checked, now = Date.now()) {
     seen.add(f.run);
     if (now - Date.parse(f.at) <= WORKFLOW_ALERT_FRESH_MS) notifyWorkflowFailed(f);
   }
+  const approvals = Array.isArray(checked?.approvals) ? checked.approvals : [];
+  for (const a of approvals) {
+    const key = workflowApprovalKey(a);
+    listed.add(key);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (now - Date.parse(a.asked_at) <= WORKFLOW_ALERT_FRESH_MS) notifyWorkflow({ title: `Approve? ${a.workflow_name || a.workflow}`, body: workflowApprovalText(a) }, `approval:${key}`);
+  }
+  for (const key of workflowAnswered) if (!listed.has(key)) workflowAnswered.delete(key);
   keepWorkflowAlertIds(WORKFLOW_ALERTS_SEEN, seen, listed);
   keepWorkflowAlertIds(WORKFLOW_ALERTS_DISMISSED, workflowAlertIds(WORKFLOW_ALERTS_DISMISSED), listed);
-  const changed = JSON.stringify(failed) !== JSON.stringify(workflowFailedRuns);
+  const changed = JSON.stringify([failed, approvals]) !== JSON.stringify([workflowFailedRuns, workflowApprovals]);
   workflowFailedRuns = failed;
+  workflowApprovals = approvals;
   if (changed && typeof modelChanged === "function") modelChanged({ repaintThread: false });
 }
 
-/** The Needs you cards: each failed run not dismissed here. */
+/** What an approval card and its notification say: the step's text, or its name when it has none. */
+const workflowApprovalText = (a) => String(a.text ?? "").trim() || a.name || "A workflow asks you to approve its next step.";
+
+/** The Needs you cards: each approval not answered here, then each failed run not dismissed here. */
 function workflowAlertCards() {
   const dismissed = workflowAlertIds(WORKFLOW_ALERTS_DISMISSED);
-  return workflowFailedRuns
+  const approvals = workflowApprovals
+    .filter((a) => !workflowAnswered.has(workflowApprovalKey(a)))
+    .map((a) => ({ key: `approval:${workflowApprovalKey(a)}`, kind: "workflow-approval", title: workflowApprovalText(a), where: a.workflow_name || a.workflow, machine: null, since: Date.parse(a.asked_at) || null, tab: null, ask: null, limit: null, line: `Waits until ${new Date(a.expires_at * 1000).toLocaleString()}`, confirmation: null, approval: a }));
+  return approvals.concat(workflowFailedRuns
     .filter((f) => !dismissed.has(f.run))
-    .map((f) => ({ key: `workflow:${f.run}`, kind: "workflow", title: f.workflow_name || f.workflow, where: "Workflow", machine: null, since: Date.parse(f.at) || null, tab: null, ask: null, limit: null, line: workflowAlertText(f).body, confirmation: null, run: f.run }));
+    .map((f) => ({ key: `workflow:${f.run}`, kind: "workflow", title: f.workflow_name || f.workflow, where: "Workflow", machine: null, since: Date.parse(f.at) || null, tab: null, ask: null, limit: null, line: workflowAlertText(f).body, confirmation: null, run: f.run })));
 }
 
 function dismissWorkflowAlert(run) {
@@ -74,4 +97,21 @@ function dismissWorkflowAlert(run) {
   dismissed.add(run);
   keepWorkflowAlertIds(WORKFLOW_ALERTS_DISMISSED, dismissed, new Set(workflowFailedRuns.map((f) => f.run)));
   if (typeof modelChanged === "function") modelChanged({ repaintThread: false });
+}
+
+/** Sends the person's answer to the approve step on `card`, and drops the card until the next check
+ * shows the run moved on. A refused answer (the time ran out, or another device answered first)
+ * brings the card back with the next check. */
+async function decideWorkflowApproval(card, approve) {
+  const a = card.approval;
+  const key = workflowApprovalKey(a);
+  workflowAnswered.add(key);
+  if (typeof modelChanged === "function") modelChanged({ repaintThread: false });
+  try {
+    await connectorCall("decide_workflow_approval", { run: a.run, node: a.node, approve });
+  } catch (error) {
+    workflowAnswered.delete(key);
+    console.warn("pinned: the approval did not go through:", error);
+    if (typeof modelChanged === "function") modelChanged({ repaintThread: false });
+  }
 }

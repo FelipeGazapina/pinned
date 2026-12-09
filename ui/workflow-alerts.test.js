@@ -13,8 +13,9 @@ const NOW = Date.parse("2026-12-09T13:00:00Z");
 const failed = (run, minutesAgo, why = "opus is a high-tier model") => ({ run, workflow: "c1", workflow_name: "Resolve labeled GitHub issues", why, at: new Date(NOW - minutesAgo * 60000).toISOString() });
 
 /** The script in the app, with a store kept across loads, and every notification it asks for. */
-function app(store = new Map()) {
+function app(store = new Map(), refuse = false) {
   const notified = [];
+  const calls = [];
   let redraws = 0;
   const context = {
     console,
@@ -22,6 +23,10 @@ function app(store = new Map()) {
     Date,
     TAURI: {},
     invoke: async (cmd, args) => notified.push([cmd, args.title, args.body]),
+    connectorCall: async (cmd, args) => {
+      calls.push([cmd, args]);
+      if (refuse) throw new Error("this run no longer waits for that approval");
+    },
     modelChanged: () => redraws++,
     localStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) },
   };
@@ -31,9 +36,10 @@ function app(store = new Map()) {
     context.args = args;
     const value = vm.runInContext(code, context);
     // Out of the script's realm, so deepEqual compares values.
+    if (typeof value?.then === "function") return value;
     return value && typeof value === "object" ? JSON.parse(JSON.stringify(value)) : value;
   };
-  return { run, notified, store, redraws: () => redraws };
+  return { run, notified, store, calls, redraws: () => redraws };
 }
 
 test("a run that just failed notifies once, with the workflow and why, and stays on Needs you until dismissed", () => {
@@ -66,4 +72,29 @@ test("a long reason is cut, and an empty one still says the run stopped", () => 
   const long = run("workflowAlertText(args.f)", { f: failed("r", 0, "x".repeat(400)) });
   assert.equal(long.body.length, 240);
   assert.equal(run("workflowAlertText(args.f).body", { f: failed("r", 0, " ") }), "it stopped without saying why");
+});
+
+const approval = (run, minutesAgo) => ({ run, workflow: "c1", workflow_name: "Fix issues", node: "ok", name: "Merge?", text: "Merge acme/app#7?", asked_at: new Date(NOW - minutesAgo * 60000).toISOString(), expires_at: NOW / 1000 + 3600 });
+
+test("an approval asks once with a notification, shows Approve on Needs you, and answering sends the run's step", async () => {
+  const { run, notified, calls } = app();
+  const check = { failed_runs: [failed("r0", 1)], approvals: [approval("r1", 1)] };
+  run("onWorkflowAlerts(args.check, args.now)", { check, now: NOW });
+  run("onWorkflowAlerts(args.check, args.now)", { check, now: NOW });
+  assert.deepEqual(notified.map(([, title, body]) => [title, body]), [["Workflow failed: Resolve labeled GitHub issues", "opus is a high-tier model"], ["Approve? Fix issues", "Merge acme/app#7?"]]);
+  const cards = run("workflowAlertCards().map((c) => [c.kind, c.title, c.where])");
+  assert.deepEqual(cards, [["workflow-approval", "Merge acme/app#7?", "Fix issues"], ["workflow", "Resolve labeled GitHub issues", "Workflow"]], "the ask before the failure");
+
+  await run("decideWorkflowApproval(workflowAlertCards()[0], true)");
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [["decide_workflow_approval", { run: "r1", node: "ok", approve: true }]]);
+  assert.deepEqual(run("workflowAlertCards().map((c) => c.kind)"), ["workflow"], "the answered card goes at once");
+  run("onWorkflowAlerts(args.check, args.now)", { check: { failed_runs: check.failed_runs, approvals: [] }, now: NOW });
+  assert.equal(run("workflowAnswered.size"), 0, "the next check that no longer lists it forgets the answer");
+});
+
+test("an answer the hub refuses brings the card back", async () => {
+  const { run } = app(new Map(), true);
+  run("onWorkflowAlerts(args.check, args.now)", { check: { approvals: [approval("r1", 1)] }, now: NOW });
+  await run("decideWorkflowApproval(workflowAlertCards()[0], false)");
+  assert.deepEqual(run("workflowAlertCards().map((c) => c.kind)"), ["workflow-approval"]);
 });

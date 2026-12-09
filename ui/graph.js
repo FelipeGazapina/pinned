@@ -11,6 +11,11 @@ export const OUT = "out";
 export const ERROR = "error";
 export const FALLBACK = "fallback";
 export const NOWHERE = "nowhere";
+export const REJECTED = "rejected";
+export const EXPIRED = "expired";
+/** How long an approve step waits when it names no time, and the most it may: a day, a week. */
+export const APPROVE_TIMEOUT = 24 * 60;
+export const APPROVE_TIMEOUT_MAX = 7 * 24 * 60;
 
 const DEFAULT_ASK = {
   model: "typesafe-ai/jev",
@@ -74,6 +79,7 @@ function findEdgeIndex(graph, edge) {
 export function ports(node) {
   const type = nodeKind(node);
   if (type === "stop") return [];
+  if (type === "approve") return [{ id: OUT, label: "approved" }, { id: REJECTED, label: "rejected" }, { id: EXPIRED, label: "expired" }];
   if (type === "talk" || type === "session") return [{ id: OUT, label: "" }, { id: ERROR, label: "error" }];
   if (type === "switch") {
     const list = (node.cases ?? []).map((item) => ({ id: String(item.id), label: item.equals ?? "" }));
@@ -223,6 +229,8 @@ export function newNode(type, graph, upstreamId, watch) {
       return { ...base, type: "stage-picked" };
     case "call":
       return { ...base, type: "call", workflow: "" };
+    case "approve":
+      return { ...base, name: uniqueName(used, "Approve"), type: "approve", text: "", timeoutMinutes: APPROVE_TIMEOUT };
     case "stop":
       return { ...base, type: "stop" };
     default:
@@ -735,7 +743,7 @@ export function validate(graph, called, allowLegacyThreadSteps = null) {
     if (nodeKind(n) === "call" && n.workflow) {
       if (!called(n.workflow)) return `“${n.name}” calls a missing workflow.`;
     }
-    const problem = switchProblem(graph, n);
+    const problem = switchProblem(graph, n) ?? approveProblem(n);
     if (problem) return problem;
   }
 
@@ -745,6 +753,13 @@ export function validate(graph, called, allowLegacyThreadSteps = null) {
   }
 
   return checkCapabilities(graph, allowLegacyThreadSteps);
+}
+
+export function approveProblem(node) {
+  if (nodeKind(node) !== "approve") return null;
+  const minutes = node.timeoutMinutes ?? APPROVE_TIMEOUT;
+  if (!Number.isInteger(minutes) || minutes < 1 || minutes > APPROVE_TIMEOUT_MAX) return `“${node.name}” must wait between 1 minute and a week (${APPROVE_TIMEOUT_MAX} minutes).`;
+  return null;
 }
 
 export function switchProblem(graph, node) {
@@ -948,4 +963,4 @@ export function missingSubjectSource(graph, nodeId) {
   return "a GitHub or observability trigger";
 }
 
-export const PICKER_TYPES = ["join", "classify", "switch", "session", "reply", "post-in-channel", "file-issue", "take-issue", "move-column", "proof", "convex-data", "bunny-storage", "page", "call", "stop"];
+export const PICKER_TYPES = ["join", "classify", "switch", "session", "approve", "reply", "post-in-channel", "file-issue", "take-issue", "move-column", "proof", "convex-data", "bunny-storage", "page", "call", "stop"];

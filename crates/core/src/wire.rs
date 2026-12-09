@@ -1435,6 +1435,9 @@ pub enum HubCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },
+    /// `null`: a person's answer to the approve step `node` that workflow run `run` waits on
+    /// (`Check::approvals`). Only the user's app sends it: a machine's session never decides.
+    DecideWorkflowApproval { run: String, node: String, approve: bool },
     /// Kept for older apps, whose Generate with AI button still sends it. The hub answers an error: an agent creates a workflow with `save_connector`.
     GenerateWorkflow { model: String, description: String },
     /// Starts an interactive session on a new Upstash Box cloning `repo`. Returns `BoxStatus`.
@@ -2916,6 +2919,7 @@ mod tests {
         round_trip(HubCall::DelegationStats { days: 7 }, json!({ "cmd": "delegation_stats", "days": 7 }));
         round_trip(HubCall::WorkflowRuns { workflow: None, limit: None }, json!({ "cmd": "workflow_runs" }));
         round_trip(HubCall::WorkflowRuns { workflow: Some("c1".into()), limit: Some(5) }, json!({ "cmd": "workflow_runs", "workflow": "c1", "limit": 5 }));
+        round_trip(HubCall::DecideWorkflowApproval { run: "r1".into(), node: "ok".into(), approve: true }, json!({ "cmd": "decide_workflow_approval", "run": "r1", "node": "ok", "approve": true }));
         round_trip(
             HubCall::SetTaste { scope: TasteScope::Project { repo: "github.com/acme/site".into() }, patch: TastePatch { parallel: Some(5), ..TastePatch::default() } },
             json!({ "cmd": "set_taste", "scope": { "kind": "project", "repo": "github.com/acme/site" }, "patch": { "parallel": 5 } }),

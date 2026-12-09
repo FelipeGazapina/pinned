@@ -28,6 +28,7 @@ import {
   watchOf,
   triggerFromWatch,
   validate,
+  approveProblem,
   COL,
   OUT,
   ROW,
@@ -129,6 +130,21 @@ test("move and validate", () => {
   assert.deepEqual(moved.nodes[1].position, [400, 50]);
   assert.equal(validate(moved, () => true), null);
   assert.match(validate({ nodes: [], edges: [] }, () => true), /trigger/);
+});
+
+test("an approve step has approved, rejected and expired ports, waits a day by default, and at most a week", () => {
+  resetIds();
+  const approve = newNode("approve", { nodes: [], edges: [] });
+  assert.deepEqual([approve.type, approve.name, approve.text, approve.timeoutMinutes], ["approve", "Approve", "", 1440]);
+  assert.deepEqual(ports(approve).map((p) => [p.id, p.label]), [["out", "approved"], ["rejected", "rejected"], ["expired", "expired"]]);
+  assert.ok(PICKER_TYPES.includes("approve"));
+  const graph = (minutes) => ({
+    nodes: [{ id: "t", name: "T", position: [0, 0], type: "trigger", watch: { kind: "called" } }, { ...approve, timeoutMinutes: minutes }],
+    edges: [{ from: "t", port: OUT, to: approve.id }],
+  });
+  assert.equal(validate(graph(60), () => true), null);
+  for (const bad of [0, 10081, 1.5, Number.NaN]) assert.match(validate(graph(bad), () => true), /between 1 minute and a week/, String(bad));
+  assert.equal(approveProblem({ type: "stop" }), null);
 });
 
 function branchFixture() {

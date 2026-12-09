@@ -119,6 +119,13 @@ test("a failed workflow run shows why, with See runs and Dismiss, and the summar
   assert.equal(run("needsYouSummary(needsYouCards())"), "1 failed workflow run");
 });
 
+test("a workflow approval reads its text and workflow, with Reject and Approve", () => {
+  const run = page({ workflows: [{ key: "approval:r1", kind: "workflow-approval", title: "Merge acme/app#7?", where: "Fix issues", machine: null, since: NOW - 60000, tab: null, ask: null, limit: null, line: "Waits until tomorrow", confirmation: null }] });
+  const card = shown(run, "approval:r1");
+  assert.deepEqual([card.head, card.name, card.line, card.buttons], ["Workflow approval Fix issues", "Merge acme/app#7?", "Waits until tomorrow", ["reject-run Reject", "approve-run Approve"]]);
+  assert.equal(run("needsYouSummary(needsYouCards())"), "1 workflow approval");
+});
+
 test("a turn that stopped on an API error shows its error with Try again and Dismiss, and no answer box", () => {
   const error = "API Error: Connection lost mid-response. The response above may be incomplete.";
   const broke = tab("Port the grid", { status: "needs-input", interrupted: true, message: "Claude is waiting for your input", stopped_on_error: error, updated: S - 200 }, { machine: "book", project: "site" });

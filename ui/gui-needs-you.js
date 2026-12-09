@@ -17,6 +17,7 @@ const NEEDS_YOU_KINDS = {
   limit: { label: "Usage limit", glyph: "failed", rank: 1 },
   failed: { label: "Failed", glyph: "failed", rank: 2 },
   workflow: { label: "Workflow failed", glyph: "failed", rank: 2 },
+  "workflow-approval": { label: "Workflow approval", glyph: "needs", rank: 0 },
   stopped: { label: "Stopped on error", glyph: "failed", rank: 2 },
   sleep: { label: "Stopped", glyph: "failed", rank: 2 },
   review: { label: "Finished", glyph: "unread", rank: 3 },
@@ -80,7 +81,8 @@ function needsYouSummary(cards) {
   const machinesOf = new Set(threads.map((c) => c.machine));
   const agents = cards.filter((c) => c.kind === "agent").length;
   const workflows = cards.filter((c) => c.kind === "workflow").length;
-  return [threads.length && `${nyPlural(threads.length, "thread")} on ${nyPlural(machinesOf.size, "machine")}`, agents && nyPlural(agents, "agent request"), workflows && nyPlural(workflows, "failed workflow run")].filter(Boolean).join(" · ");
+  const approvals = cards.filter((c) => c.kind === "workflow-approval").length;
+  return [threads.length && `${nyPlural(threads.length, "thread")} on ${nyPlural(machinesOf.size, "machine")}`, agents && nyPlural(agents, "agent request"), approvals && nyPlural(approvals, "workflow approval"), workflows && nyPlural(workflows, "failed workflow run")].filter(Boolean).join(" · ");
 }
 
 /** What an answer from a card came to, by card key: `sig` is the ask it answered, `state` is
@@ -171,6 +173,8 @@ function needsYouActionsHtml(card, grouped = null) {
       return row(nyOpen());
     case "workflow":
       return row(`${nyButton("runs", "See runs", "ny-primary")}${nyButton("dismiss", "Dismiss", "ny-secondary")}`);
+    case "workflow-approval":
+      return row(`${nyButton("reject-run", "Reject", "ny-secondary")}${nyButton("approve-run", "Approve", "ny-primary")}`);
     case "stopped":
       return row(`${nyButton("continue", "Try again", "ny-primary")}${nyButton("dismiss", "Dismiss", "ny-secondary")}`);
     case "sleep":
@@ -353,6 +357,8 @@ const NEEDS_YOU_ACTS = {
   },
   open: (card) => activate(card.tab),
   runs: () => openSettings("workflow-runs"),
+  "approve-run": (card) => decideWorkflowApproval(card, true),
+  "reject-run": (card) => decideWorkflowApproval(card, false),
   approve: (card) => needsYouChoose(card, "approve", "Approve"),
   decline: (card) => needsYouChoose(card, "decline", "Decline"),
   option: (card, b) => {

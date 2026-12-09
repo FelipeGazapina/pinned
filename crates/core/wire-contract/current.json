@@ -6610,6 +6610,31 @@
                 ]
               },
               {
+                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "decide_workflow_approval"
+                  },
+                  "run": {
+                    "type": "string"
+                  },
+                  "node": {
+                    "type": "string"
+                  },
+                  "approve": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "run",
+                  "node",
+                  "approve"
+                ]
+              },
+              {
                 "description": "Kept for older apps, whose Generate with AI button still sends it. The hub answers an error: an agent creates a workflow with `save_connector`.",
                 "type": "object",
                 "properties": {
@@ -10405,6 +10430,31 @@
                   "zone",
                   "prefix",
                   "mode"
+                ]
+              },
+              {
+                "description": "Stops the run until a person approves or rejects it: `text` is what they read, filled from\nthe run like a reply. `out` runs on approval, `rejected` on a rejection, and `expired` when\nnobody answers within `timeout_minutes`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "approve"
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "timeoutMinutes": {
+                    "type": "integer",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "default": 1440
+                  }
+                },
+                "required": [
+                  "type",
+                  "text",
+                  "timeoutMinutes"
                 ]
               },
               {
@@ -22730,6 +22780,31 @@
                 ]
               },
               {
+                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "decide_workflow_approval"
+                  },
+                  "run": {
+                    "type": "string"
+                  },
+                  "node": {
+                    "type": "string"
+                  },
+                  "approve": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "run",
+                  "node",
+                  "approve"
+                ]
+              },
+              {
                 "description": "Kept for older apps, whose Generate with AI button still sends it. The hub answers an error: an agent creates a workflow with `save_connector`.",
                 "type": "object",
                 "properties": {
@@ -26435,6 +26510,29 @@
                   "mode": {
                     "$ref": "#/$defs/BunnyAccessMode",
                     "default": "read_write"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
+                "description": "Stops the run until a person approves or rejects it: `text` is what they read, filled from\nthe run like a reply. `out` runs on approval, `rejected` on a rejection, and `expired` when\nnobody answers within `timeout_minutes`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "approve"
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "timeoutMinutes": {
+                    "type": "integer",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "default": 1440
                   }
                 },
                 "required": [
@@ -34412,6 +34510,31 @@
                 ]
               },
               {
+                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "decide_workflow_approval"
+                  },
+                  "run": {
+                    "type": "string"
+                  },
+                  "node": {
+                    "type": "string"
+                  },
+                  "approve": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "run",
+                  "node",
+                  "approve"
+                ]
+              },
+              {
                 "description": "Kept for older apps, whose Generate with AI button still sends it. The hub answers an error: an agent creates a workflow with `save_connector`.",
                 "type": "object",
                 "properties": {
@@ -38181,6 +38304,31 @@
                   "zone",
                   "prefix",
                   "mode"
+                ]
+              },
+              {
+                "description": "Stops the run until a person approves or rejects it: `text` is what they read, filled from\nthe run like a reply. `out` runs on approval, `rejected` on a rejection, and `expired` when\nnobody answers within `timeout_minutes`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "approve"
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "timeoutMinutes": {
+                    "type": "integer",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "default": 1440
+                  }
+                },
+                "required": [
+                  "type",
+                  "text",
+                  "timeoutMinutes"
                 ]
               },
               {
@@ -47283,6 +47431,31 @@
                 ]
               },
               {
+                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "decide_workflow_approval"
+                  },
+                  "run": {
+                    "type": "string"
+                  },
+                  "node": {
+                    "type": "string"
+                  },
+                  "approve": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "run",
+                  "node",
+                  "approve"
+                ]
+              },
+              {
                 "description": "Kept for older apps, whose Generate with AI button still sends it. The hub answers an error: an agent creates a workflow with `save_connector`.",
                 "type": "object",
                 "properties": {
@@ -50962,6 +51135,29 @@
                   "mode": {
                     "$ref": "#/$defs/BunnyAccessMode",
                     "default": "read_write"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
+                "description": "Stops the run until a person approves or rejects it: `text` is what they read, filled from\nthe run like a reply. `out` runs on approval, `rejected` on a rejection, and `expired` when\nnobody answers within `timeout_minutes`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "approve"
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "timeoutMinutes": {
+                    "type": "integer",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "default": 1440
                   }
                 },
                 "required": [
@@ -60783,6 +60979,31 @@
                 ]
               },
               {
+                "description": "Stops the run until a person approves or rejects it: `text` is what they read, filled from\nthe run like a reply. `out` runs on approval, `rejected` on a rejection, and `expired` when\nnobody answers within `timeout_minutes`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "approve"
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "timeoutMinutes": {
+                    "type": "integer",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "default": 1440
+                  }
+                },
+                "required": [
+                  "type",
+                  "text",
+                  "timeoutMinutes"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -62787,6 +63008,29 @@
                   "mode": {
                     "$ref": "#/$defs/BunnyAccessMode",
                     "default": "read_write"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
+                "description": "Stops the run until a person approves or rejects it: `text` is what they read, filled from\nthe run like a reply. `out` runs on approval, `rejected` on a rejection, and `expired` when\nnobody answers within `timeout_minutes`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "approve"
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "timeoutMinutes": {
+                    "type": "integer",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "default": 1440
                   }
                 },
                 "required": [
@@ -72019,6 +72263,31 @@
                 ]
               },
               {
+                "description": "Stops the run until a person approves or rejects it: `text` is what they read, filled from\nthe run like a reply. `out` runs on approval, `rejected` on a rejection, and `expired` when\nnobody answers within `timeout_minutes`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "approve"
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "timeoutMinutes": {
+                    "type": "integer",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "default": 1440
+                  }
+                },
+                "required": [
+                  "type",
+                  "text",
+                  "timeoutMinutes"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -72684,6 +72953,13 @@
                 "items": {
                   "$ref": "#/$defs/FailedRun"
                 }
+              },
+              "approvals": {
+                "description": "The approve steps waiting on a person, oldest first: an app asks its user and sends the\nanswer with `decide_workflow_approval`. An older hub leaves it out.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/WorkflowApproval"
+                }
               }
             },
             "required": [
@@ -72718,6 +72994,51 @@
               "workflow_name",
               "why",
               "at"
+            ]
+          },
+          "WorkflowApproval": {
+            "description": "An approve step a run waits on: what the person reads, and until when it waits.\n\n`{\"run\":\"c1:gh-7:…\",\"workflow\":\"c1\",\"workflow_name\":\"Fix issues\",\"node\":\"ok\",\"name\":\"Merge?\",\"text\":\"Merge acme/app#7?\",\"asked_at\":\"2026-12-09T13:00:00Z\",\"expires_at\":1796821200}`",
+            "type": "object",
+            "properties": {
+              "run": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              },
+              "workflow_name": {
+                "type": "string"
+              },
+              "node": {
+                "type": "string"
+              },
+              "name": {
+                "description": "The step's name in the workflow.",
+                "type": "string"
+              },
+              "text": {
+                "description": "The step's text, filled from the run.",
+                "type": "string"
+              },
+              "asked_at": {
+                "description": "RFC 3339.",
+                "type": "string"
+              },
+              "expires_at": {
+                "description": "Unix seconds. Past it the run takes the step's `expired` port.",
+                "type": "integer",
+                "format": "int64"
+              }
+            },
+            "required": [
+              "run",
+              "workflow",
+              "workflow_name",
+              "node",
+              "name",
+              "text",
+              "asked_at",
+              "expires_at"
             ]
           },
           "BoxAccess": {
@@ -75180,6 +75501,29 @@
                 ]
               },
               {
+                "description": "Stops the run until a person approves or rejects it: `text` is what they read, filled from\nthe run like a reply. `out` runs on approval, `rejected` on a rejection, and `expired` when\nnobody answers within `timeout_minutes`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "approve"
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "timeoutMinutes": {
+                    "type": "integer",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "default": 1440
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -75813,6 +76157,13 @@
                 "items": {
                   "$ref": "#/$defs/FailedRun"
                 }
+              },
+              "approvals": {
+                "description": "The approve steps waiting on a person, oldest first: an app asks its user and sends the\nanswer with `decide_workflow_approval`. An older hub leaves it out.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/WorkflowApproval"
+                }
               }
             },
             "required": [
@@ -75846,6 +76197,51 @@
               "workflow_name",
               "why",
               "at"
+            ]
+          },
+          "WorkflowApproval": {
+            "description": "An approve step a run waits on: what the person reads, and until when it waits.\n\n`{\"run\":\"c1:gh-7:…\",\"workflow\":\"c1\",\"workflow_name\":\"Fix issues\",\"node\":\"ok\",\"name\":\"Merge?\",\"text\":\"Merge acme/app#7?\",\"asked_at\":\"2026-12-09T13:00:00Z\",\"expires_at\":1796821200}`",
+            "type": "object",
+            "properties": {
+              "run": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              },
+              "workflow_name": {
+                "type": "string"
+              },
+              "node": {
+                "type": "string"
+              },
+              "name": {
+                "description": "The step's name in the workflow.",
+                "type": "string"
+              },
+              "text": {
+                "description": "The step's text, filled from the run.",
+                "type": "string"
+              },
+              "asked_at": {
+                "description": "RFC 3339.",
+                "type": "string"
+              },
+              "expires_at": {
+                "description": "Unix seconds. Past it the run takes the step's `expired` port.",
+                "type": "integer",
+                "format": "int64"
+              }
+            },
+            "required": [
+              "run",
+              "workflow",
+              "workflow_name",
+              "node",
+              "name",
+              "text",
+              "asked_at",
+              "expires_at"
             ]
           },
           "BoxAccess": {
@@ -86095,6 +86491,31 @@
                 ]
               },
               {
+                "description": "Stops the run until a person approves or rejects it: `text` is what they read, filled from\nthe run like a reply. `out` runs on approval, `rejected` on a rejection, and `expired` when\nnobody answers within `timeout_minutes`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "approve"
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "timeoutMinutes": {
+                    "type": "integer",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "default": 1440
+                  }
+                },
+                "required": [
+                  "type",
+                  "text",
+                  "timeoutMinutes"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -86760,6 +87181,13 @@
                 "items": {
                   "$ref": "#/$defs/FailedRun"
                 }
+              },
+              "approvals": {
+                "description": "The approve steps waiting on a person, oldest first: an app asks its user and sends the\nanswer with `decide_workflow_approval`. An older hub leaves it out.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/WorkflowApproval"
+                }
               }
             },
             "required": [
@@ -86794,6 +87222,51 @@
               "workflow_name",
               "why",
               "at"
+            ]
+          },
+          "WorkflowApproval": {
+            "description": "An approve step a run waits on: what the person reads, and until when it waits.\n\n`{\"run\":\"c1:gh-7:…\",\"workflow\":\"c1\",\"workflow_name\":\"Fix issues\",\"node\":\"ok\",\"name\":\"Merge?\",\"text\":\"Merge acme/app#7?\",\"asked_at\":\"2026-12-09T13:00:00Z\",\"expires_at\":1796821200}`",
+            "type": "object",
+            "properties": {
+              "run": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              },
+              "workflow_name": {
+                "type": "string"
+              },
+              "node": {
+                "type": "string"
+              },
+              "name": {
+                "description": "The step's name in the workflow.",
+                "type": "string"
+              },
+              "text": {
+                "description": "The step's text, filled from the run.",
+                "type": "string"
+              },
+              "asked_at": {
+                "description": "RFC 3339.",
+                "type": "string"
+              },
+              "expires_at": {
+                "description": "Unix seconds. Past it the run takes the step's `expired` port.",
+                "type": "integer",
+                "format": "int64"
+              }
+            },
+            "required": [
+              "run",
+              "workflow",
+              "workflow_name",
+              "node",
+              "name",
+              "text",
+              "asked_at",
+              "expires_at"
             ]
           },
           "BoxAccess": {
@@ -91841,6 +92314,29 @@
                 ]
               },
               {
+                "description": "Stops the run until a person approves or rejects it: `text` is what they read, filled from\nthe run like a reply. `out` runs on approval, `rejected` on a rejection, and `expired` when\nnobody answers within `timeout_minutes`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "approve"
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "timeoutMinutes": {
+                    "type": "integer",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "default": 1440
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -92474,6 +92970,13 @@
                 "items": {
                   "$ref": "#/$defs/FailedRun"
                 }
+              },
+              "approvals": {
+                "description": "The approve steps waiting on a person, oldest first: an app asks its user and sends the\nanswer with `decide_workflow_approval`. An older hub leaves it out.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/WorkflowApproval"
+                }
               }
             },
             "required": [
@@ -92507,6 +93010,51 @@
               "workflow_name",
               "why",
               "at"
+            ]
+          },
+          "WorkflowApproval": {
+            "description": "An approve step a run waits on: what the person reads, and until when it waits.\n\n`{\"run\":\"c1:gh-7:…\",\"workflow\":\"c1\",\"workflow_name\":\"Fix issues\",\"node\":\"ok\",\"name\":\"Merge?\",\"text\":\"Merge acme/app#7?\",\"asked_at\":\"2026-12-09T13:00:00Z\",\"expires_at\":1796821200}`",
+            "type": "object",
+            "properties": {
+              "run": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              },
+              "workflow_name": {
+                "type": "string"
+              },
+              "node": {
+                "type": "string"
+              },
+              "name": {
+                "description": "The step's name in the workflow.",
+                "type": "string"
+              },
+              "text": {
+                "description": "The step's text, filled from the run.",
+                "type": "string"
+              },
+              "asked_at": {
+                "description": "RFC 3339.",
+                "type": "string"
+              },
+              "expires_at": {
+                "description": "Unix seconds. Past it the run takes the step's `expired` port.",
+                "type": "integer",
+                "format": "int64"
+              }
+            },
+            "required": [
+              "run",
+              "workflow",
+              "workflow_name",
+              "node",
+              "name",
+              "text",
+              "asked_at",
+              "expires_at"
             ]
           },
           "BoxAccess": {

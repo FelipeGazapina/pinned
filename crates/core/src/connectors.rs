@@ -2163,6 +2163,29 @@ pub struct Check {
     /// one fails instead of waiting for someone to open the workflow. An older hub leaves it out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_runs: Vec<FailedRun>,
+    /// The approve steps waiting on a person, oldest first: an app asks its user and sends the
+    /// answer with `decide_workflow_approval`. An older hub leaves it out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvals: Vec<WorkflowApproval>,
+}
+
+/// An approve step a run waits on: what the person reads, and until when it waits.
+///
+/// `{"run":"c1:gh-7:…","workflow":"c1","workflow_name":"Fix issues","node":"ok","name":"Merge?","text":"Merge acme/app#7?","asked_at":"2026-12-09T13:00:00Z","expires_at":1796821200}`
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, schemars::JsonSchema)]
+pub struct WorkflowApproval {
+    pub run: String,
+    pub workflow: String,
+    pub workflow_name: String,
+    pub node: String,
+    /// The step's name in the workflow.
+    pub name: String,
+    /// The step's text, filled from the run.
+    pub text: String,
+    /// RFC 3339.
+    pub asked_at: String,
+    /// Unix seconds. Past it the run takes the step's `expired` port.
+    pub expires_at: i64,
 }
 
 /// A workflow run that failed: which run, which workflow, why, and when.
@@ -3934,7 +3957,7 @@ impl Connectors {
         let mut guards = Guards::default();
         guards.rebuild_pr_guards(&runs, now);
         let init_error = merge_error(store_broken.clone(), runs_broken.clone());
-        let checked = init_error.map(|why| Check { at: now.to_rfc3339(), error: Some(why), failed_runs: vec![] });
+        let checked = init_error.map(|why| Check { at: now.to_rfc3339(), error: Some(why), failed_runs: vec![], approvals: vec![] });
         Self {
             storage: Box::new(storage),
             exe,
@@ -8549,16 +8572,19 @@ impl Connectors {
         self.in_check.fetch_add(1, Ordering::AcqRel);
         if !self.finding.load(Ordering::Acquire) {
             self.in_check.fetch_sub(1, Ordering::AcqRel);
-            return self.checked.lock().unwrap().clone().unwrap_or_else(|| Check { at: now.to_rfc3339(), error: None, failed_runs: vec![] });
+            return self.checked.lock().unwrap().clone().unwrap_or_else(|| Check { at: now.to_rfc3339(), error: None, failed_runs: vec![], approvals: vec![] });
         }
         let _checking = CountedWait(&self.in_check);
         if let Some(machine) = self.held_for() {
-            let check = Check { at: now.to_rfc3339(), error: Some(copy::held_error(&machine)), failed_runs: vec![] };
+            let check = Check { at: now.to_rfc3339(), error: Some(copy::held_error(&machine)), failed_runs: vec![], approvals: vec![] };
             *self.checked.lock().unwrap() = Some(check.clone());
             return check;
         }
         let _guard = self.lock_driving().await;
         let (work, mut error) = self.poll_at(now).await;
+        if let Err(e) = self.expire_approvals(now) {
+            error.get_or_insert(e);
+        }
         if let Err(e) = self.run_granted(now, open).await {
             error.get_or_insert(e);
         }
@@ -8578,9 +8604,70 @@ impl Connectors {
         let error = merge_error(error, self.store_broken.lock().unwrap().clone());
         let error = merge_error(error, self.runs_broken.lock().unwrap().clone());
         let at = chrono::Utc::now();
-        let check = Check { at: at.to_rfc3339(), error, failed_runs: self.failed_runs(at) };
+        let check = Check { at: at.to_rfc3339(), error, failed_runs: self.failed_runs(at), approvals: self.approvals() };
         *self.checked.lock().unwrap() = Some(check.clone());
         check
+    }
+
+    /// The approve steps runs wait on, oldest first, with their text filled from each run.
+    pub fn approvals(&self) -> Vec<WorkflowApproval> {
+        let (library, names) = (self.library(), self.names());
+        let runs = self.runs.lock().unwrap();
+        let mut asked: Vec<WorkflowApproval> = runs
+            .iter()
+            .filter_map(|run| {
+                let waits = runner::awaiting_approval(run)?;
+                let node = library.get(&waits.connector).and_then(|graph| graph.node(&waits.node));
+                let (name, text) = match node.map(|node| (&node.name, &node.kind)) {
+                    Some((name, NodeKind::Approve { text, .. })) => (name.clone(), render_template(text, run)),
+                    _ => (String::new(), String::new()),
+                };
+                Some(WorkflowApproval {
+                    run: run.id.0.clone(),
+                    workflow: run.connector.clone(),
+                    workflow_name: names.get(&run.connector).cloned().unwrap_or_else(|| run.connector.clone()),
+                    node: waits.node.0,
+                    name,
+                    text,
+                    asked_at: waits.since,
+                    expires_at: waits.until,
+                })
+            })
+            .collect();
+        asked.sort_by(|a, b| a.asked_at.cmp(&b.asked_at));
+        asked
+    }
+
+    /// Ends every approval past its time: its run takes the step's `expired` port on the next drive.
+    fn expire_approvals(&self, now: DateTime<Utc>) -> Result<(), String> {
+        let mut expired = false;
+        for run in self.runs.lock().unwrap().iter_mut() {
+            let Some(waits) = runner::awaiting_approval(run).filter(|waits| waits.until <= now.timestamp()) else { continue };
+            runner::push(run, Wake::Decided { node: waits.node, decision: runner::Decision::Expired }, &now.to_rfc3339());
+            expired = true;
+        }
+        if expired {
+            self.save_runs()?;
+        }
+        Ok(())
+    }
+
+    /// A person's answer to the approve step `node` that run `run` waits on: the run goes on down
+    /// the step's `out` port when `approve`, its `rejected` port otherwise, at the check this wakes.
+    /// Refused when the run no longer waits there, so a second answer, or one after the time ran
+    /// out, changes nothing.
+    pub fn decide_approval(&self, run: &str, node: &str, approve: bool) -> Result<(), String> {
+        {
+            let mut runs = self.runs.lock().unwrap();
+            let found = runs.iter_mut().find(|found| found.id.0 == run).ok_or_else(|| format!("there is no workflow run {run}"))?;
+            let waits = runner::awaiting_approval(found).filter(|waits| waits.node.0 == node);
+            let Some(waits) = waits else { return Err("this run no longer waits for that approval".into()) };
+            let decision = if approve { runner::Decision::Approved } else { runner::Decision::Rejected };
+            runner::push(found, Wake::Decided { node: waits.node, decision }, &Utc::now().to_rfc3339());
+        }
+        self.save_runs()?;
+        self.wake();
+        Ok(())
     }
 
     /// The runs that failed since a day before `now`, newest first, at most ten.
@@ -9417,6 +9504,8 @@ impl Connectors {
             Effect::MoveColumn { connector, column } => self.perform_move_column(run, &connector, &column).await,
             Effect::Resume { owner, claude, text } => self.perform_resume(run, &owner, &claude, &text, open).await,
             Effect::Type { text } => self.perform_type(run, &text, open).await,
+            // The ask is the run waiting: every check lists it (`Check::approvals`) until it is decided.
+            Effect::Ask { .. } => Ok(Supplied::Done),
         }
     }
 
@@ -12675,6 +12764,68 @@ mod tests {
         let seen: Vec<(&str, &str, &str)> = listed.iter().map(|f| (f.run.as_str(), f.workflow_name.as_str(), f.why.as_str())).collect();
         assert_eq!(seen, [("second", "Resolve", "no memory free"), ("first", "Resolve", "opus is a high-tier model")], "newest first, a done run and one older than a day left out");
         assert_eq!(listed[0].at, "2026-12-09T12:59:00Z");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A workflow whose trigger asks for approval, then stops on each port: approved, rejected, expired.
+    fn approving_connector() -> Connector {
+        let node = |id: &str, name: &str, kind: NodeKind| Node { id: NodeId(id.into()), name: name.into(), position: [0, 0], group_name: None, kind };
+        let edge = |from: &str, port: &str, to: &str| Edge { from: NodeId(from.into()), port: PortId(port.into()), to: NodeId(to.into()) };
+        let graph = crate::graph::Graph {
+            nodes: vec![
+                node("t", "Trigger", NodeKind::Trigger { watch: Watch::LinearLabel { label: "claude".into() } }),
+                node("ok", "Ship it?", NodeKind::Approve { text: "Ship {{trigger.title}}?".into(), timeout_minutes: 60 }),
+                node("yes", "Yes", NodeKind::Stop),
+                node("no", "No", NodeKind::Stop),
+                node("late", "Late", NodeKind::Stop),
+            ],
+            edges: vec![edge("t", "out", "ok"), edge("ok", "out", "yes"), edge("ok", "rejected", "no"), edge("ok", "expired", "late")],
+        };
+        Connector { handled: vec!["uuid".into()], graph: Some(graph), ..linear_connector() }
+    }
+
+    fn stopped_at(connectors: &Connectors) -> Vec<String> {
+        let runs = connectors.runs.lock().unwrap();
+        runs[0].log.iter().filter(|e| e.what.get("stop").is_some()).map(|e| e.node.0.clone()).collect()
+    }
+
+    #[test]
+    fn an_approve_step_is_listed_with_its_text_until_a_person_decides_and_a_second_answer_is_refused() {
+        let (connectors, dir) = stored("approval-decided", vec![approving_connector()]);
+        connectors.begin("c1".into(), Subject::LinearIssue { issue: "uuid".into() }, issue_trigger(), "2026-10-29T12:00:00Z").unwrap();
+        let open = |_: Work| async { Err::<Option<Placement>, String>("no session in this workflow".into()) };
+        block_on(connectors.drive(&open)).unwrap();
+        let asked = connectors.approvals();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        let title = match issue_trigger() { TriggerInput::Issue { title, .. } => title, _ => unreachable!() };
+        assert_eq!((asked[0].workflow.as_str(), asked[0].node.as_str(), asked[0].name.as_str(), asked[0].text.clone()), ("c1", "ok", "Ship it?", format!("Ship {title}?")));
+        let asked_at = DateTime::parse_from_rfc3339(&asked[0].asked_at).unwrap().timestamp();
+        assert_eq!(asked[0].expires_at - asked_at, 3600, "it waits the step's hour");
+
+        let run = asked[0].run.clone();
+        assert_eq!(connectors.decide_approval(&run, "yes", true), Err("this run no longer waits for that approval".into()), "an answer names the step it answers");
+        connectors.decide_approval(&run, "ok", false).unwrap();
+        block_on(connectors.drive(&open)).unwrap();
+        let status = connectors.runs.lock().unwrap()[0].status.clone();
+        assert_eq!((status, stopped_at(&connectors)), (Status::Done, vec!["no".to_owned()]));
+        assert!(connectors.approvals().is_empty());
+        assert!(connectors.decide_approval(&run, "ok", true).is_err(), "the first answer stands");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_approval_nobody_answers_in_time_takes_the_expired_port() {
+        let (connectors, dir) = stored("approval-expired", vec![approving_connector()]);
+        connectors.begin("c1".into(), Subject::LinearIssue { issue: "uuid".into() }, issue_trigger(), "2026-10-29T12:00:00Z").unwrap();
+        let open = |_: Work| async { Err::<Option<Placement>, String>("no session in this workflow".into()) };
+        block_on(connectors.drive(&open)).unwrap();
+        let expires = connectors.approvals()[0].expires_at;
+        connectors.expire_approvals(DateTime::from_timestamp(expires - 1, 0).unwrap()).unwrap();
+        assert_eq!(connectors.approvals().len(), 1, "a second early, it still waits");
+        connectors.expire_approvals(DateTime::from_timestamp(expires, 0).unwrap()).unwrap();
+        block_on(connectors.drive(&open)).unwrap();
+        let status = connectors.runs.lock().unwrap()[0].status.clone();
+        assert_eq!((status, stopped_at(&connectors)), (Status::Done, vec!["late".to_owned()]));
         let _ = std::fs::remove_dir_all(dir);
     }
 

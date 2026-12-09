@@ -1904,6 +1904,7 @@ function graphNodeUi(node, c) {
   if (type === "stage-picked") return { ...STEPS.picked, title: "Stage picked", about: "Moves the issue to the picked column when the session opens." };
   if (type === "call") return { tone: "called", icon: "↳", app: "Workflow", title: "Call workflow", about: "Runs another workflow's map with this run's session." };
   if (type === "stop") return { tone: "", icon: "■", app: "", title: "Stop", about: "Ends this branch on purpose." };
+  if (type === "approve") return { tone: "join", icon: "✋", app: "You", title: "Ask for approval", about: "Stops the run until a person approves or rejects it, or the time runs out." };
   return { tone: "", icon: "?", app: "", title: node.name ?? "Node" };
 }
 
@@ -1967,7 +1968,15 @@ function graphNodeSummary(node, c) {
     return target?.name ?? (node.workflow ? "Missing workflow" : "Pick a workflow");
   }
   if (type === "stop") return "Ends this branch";
+  if (type === "approve") return approveSummary(node);
   return node.name ?? "";
+}
+
+/** "Waits 1 day for a yes", "Waits 90 min for a yes". */
+function approveSummary(node) {
+  const minutes = node.timeoutMinutes ?? 24 * 60;
+  const span = minutes % (24 * 60) === 0 ? `${minutes / (24 * 60)} day${minutes === 24 * 60 ? "" : "s"}` : minutes % 60 === 0 ? `${minutes / 60} h` : `${minutes} min`;
+  return `Waits ${span} for a yes`;
 }
 
 function legacyThreadStepsFor(c) {
@@ -2044,6 +2053,7 @@ function graphNodeIssues(node, c) {
     return problem ? [problem] : [];
   }
   if (type === "talk") return [];
+  if (type === "approve") return [graphApi()?.approveProblem?.(node), !(node.text ?? "").trim() && "Write what the person approves."].filter(Boolean);
   if (type === "session") return sessionNodeIssues(node, c);
   if (type === "page") return [noSubject(c, node) || (!slackRun(c, node) && "A page step needs a Slack thread on every path into it."), !node.group?.trim() && "Name the Slack user group to page."].filter(Boolean);
   if (type === "reply") return [noSubject(c, node) || (!slackRun(c, node) && "A reply step needs a Slack thread on every path into it."), !(node.text ?? "").trim() && "Write the reply text."].filter(Boolean);
@@ -2464,6 +2474,12 @@ function graphNodePanel(c) {
       <label>Instructions sent before the ${subject(c)}
         <textarea data-bind="${b("instructions")}" rows="4" placeholder="${esc(c.instructions)}">${esc(node.instructions ?? "")}</textarea></label>
       <div class="actions start"><button class="secondary" data-action="graph-open-session">Session defaults (box, run on…)</button></div>`;
+  } else if (type === "approve") {
+    const i = graphNodeIndex(node.id);
+    body = `<label>What the person approves<textarea data-bind="graph.nodes.${i}.text" rows="4" placeholder="Merge the fix for {{trigger.title}}?">${esc(node.text ?? "")}</textarea></label>
+      <label>Wait at most (minutes) ${input(`graph.nodes.${i}.timeoutMinutes`, node.timeoutMinutes ?? 24 * 60, 'type="number" min="1" max="10080" step="1"')}</label>
+      ${hint}
+      <p class="hint">The run stops here and asks you on Needs you, with a notification. Approve takes the approved port, Reject the rejected port, and no answer in time the expired port. A port with nothing wired ends the run there.</p>`;
   } else if (type === "page") {
     const i = graphNodeIndex(node.id);
     body = `<label>Group ${input(`graph.nodes.${i}.group`, node.group ?? "", 'placeholder="@oncall" spellcheck="false"')}</label>`;
@@ -2819,6 +2835,9 @@ function tidy(c) {
         if (typeof node.windowMinutes === "string") {
           node.windowMinutes = node.windowMinutes.trim() === "" ? Number.NaN : Number(node.windowMinutes);
         }
+      }
+      if (type === "approve" && typeof node.timeoutMinutes === "string") {
+        node.timeoutMinutes = node.timeoutMinutes.trim() === "" ? Number.NaN : Number(node.timeoutMinutes);
       }
       if (type === "bunny-storage" && node.mode === "off") {
         node.zone = node.zone ?? "";
@@ -3664,7 +3683,7 @@ settingsPage.addEventListener("input", (e) => {
   if (path.includes(".choices") && path.startsWith("graph.nodes")) {
     value = value.map((label) => ({ id: label, label, description: "" }));
   }
-  if (path.endsWith(".windowMinutes")) {
+  if (path.endsWith(".windowMinutes") || path.endsWith(".timeoutMinutes")) {
     value = String(value).trim() === "" ? Number.NaN : Number(value);
   }
   bind(path, value);

@@ -1264,6 +1264,10 @@ impl Hub {
             }
             HubCall::RunWorkflow { id } => return json(self.run_workflow(account, &id, "the account's owner, from Settings › Workflows").await?),
             HubCall::WorkflowRuns { workflow, limit } => (json(c().await?.workflow_runs(workflow.as_deref(), limit)), false),
+            HubCall::DecideWorkflowApproval { run, node, approve } => {
+                c().await?.decide_approval(&run, &node, approve)?;
+                (json(()), true)
+            }
             HubCall::GenerateWorkflow { .. } => return Err("Generate with AI was removed: ask an agent to create the workflow".into()),
             HubCall::OpenBox { repo, size, budget_usd } => (json(self.boxes.open_session(self, account, repo, size, budget_usd, None).await?), false),
             HubCall::BoxStatus { machine } => {
@@ -3040,7 +3044,7 @@ mod tests {
 
     /// A check that ran at `at`, which the log does not read, with `error`.
     fn check_at(at: &str, error: Option<&str>) -> pinned_core::connectors::Check {
-        pinned_core::connectors::Check { at: at.into(), error: error.map(Into::into), failed_runs: vec![] }
+        pinned_core::connectors::Check { at: at.into(), error: error.map(Into::into), failed_runs: vec![], approvals: vec![] }
     }
 
     #[test]

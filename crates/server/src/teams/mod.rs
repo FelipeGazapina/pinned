@@ -303,6 +303,7 @@ pub fn hub_rule(call: &HubCall) -> Rule {
         | HubCall::ScheduleRuns { .. }
         | HubCall::WorkflowRuns { .. }
         | HubCall::RunWorkflow { .. }
+        | HubCall::DecideWorkflowApproval { .. }
         | HubCall::SaveConnector { .. }
         | HubCall::DeleteConnector { .. }
         | HubCall::SaveSchedule { .. }

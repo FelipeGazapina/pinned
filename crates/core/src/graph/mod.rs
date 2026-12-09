@@ -33,6 +33,10 @@ impl PortId {
     pub const FALLBACK: &'static str = "fallback";
     /// A `Gate::Decide` node's port when no choice may take the message.
     pub const NOWHERE: &'static str = "nowhere";
+    /// An approve node's port when the person rejects. Approval takes `out`.
+    pub const REJECTED: &'static str = "rejected";
+    /// An approve node's port when nobody answers in time.
+    pub const EXPIRED: &'static str = "expired";
 }
 
 /// Invariants, checked by `Graph::validate` at save:
@@ -157,6 +161,16 @@ pub enum NodeKind {
         prefix: String,
         #[serde(default)]
         mode: crate::bunny::AccessMode,
+    },
+    /// Stops the run until a person approves or rejects it: `text` is what they read, filled from
+    /// the run like a reply. `out` runs on approval, `rejected` on a rejection, and `expired` when
+    /// nobody answers within `timeout_minutes`.
+    #[serde(rename_all = "camelCase")]
+    Approve {
+        #[serde(default)]
+        text: String,
+        #[serde(default = "default_approve_timeout")]
+        timeout_minutes: u32,
     },
     /// Walks another connector's graph inside this run, with this run's session.
     Call { workflow: String },
@@ -285,6 +299,14 @@ pub struct Join {
     #[serde(default = "default_join_window")]
     pub window_minutes: u32,
 }
+
+/// A day: how long an approve step waits when it names no time.
+pub fn default_approve_timeout() -> u32 {
+    24 * 60
+}
+
+/// The most an approve step may wait: a week.
+pub const APPROVE_TIMEOUT_MAX: u32 = 7 * 24 * 60;
 
 impl Default for Join {
     fn default() -> Self {
@@ -440,6 +462,11 @@ impl NodeKind {
             NodeKind::Talk { .. } | NodeKind::Session { .. } => {
                 vec![out_port(), Port { id: PortId(PortId::ERROR.into()), label: "error".into() }]
             }
+            NodeKind::Approve { .. } => vec![
+                Port { id: PortId(PortId::OUT.into()), label: "approved".into() },
+                Port { id: PortId(PortId::REJECTED.into()), label: "rejected".into() },
+                Port { id: PortId(PortId::EXPIRED.into()), label: "expired".into() },
+            ],
             NodeKind::Stop => Vec::new(),
             NodeKind::Classify(classify) => classify_ports(classify),
             NodeKind::Switch(switch) => switch_ports(switch),
@@ -495,6 +522,11 @@ impl Graph {
                 }
                 if tables.as_ref().is_some_and(Vec::is_empty) {
                     return Err(format!("\"{}\" limits Convex to no tables: pick some, or all tables", node.name));
+                }
+            }
+            if let NodeKind::Approve { timeout_minutes, .. } = &node.kind {
+                if !(1..=APPROVE_TIMEOUT_MAX).contains(timeout_minutes) {
+                    return Err(format!("\"{}\" must wait between 1 minute and a week ({APPROVE_TIMEOUT_MAX} minutes)", node.name));
                 }
             }
             if let NodeKind::BunnyStorage { prefix, .. } = &node.kind {
@@ -815,6 +847,10 @@ mod tests {
         assert_eq!(NodeKind::StagePicked.ports(), vec![out()]);
         assert_eq!(NodeKind::Join(Join::default()).ports(), vec![out()]);
         assert_eq!(NodeKind::Stop.ports(), vec![]);
+        let approve = NodeKind::Approve { text: String::new(), timeout_minutes: 60 };
+        assert_eq!(approve.ports().into_iter().map(|p| (p.id.0, p.label)).collect::<Vec<_>>(), [("out".into(), "approved".into()), ("rejected".into(), "rejected".into()), ("expired".into(), "expired".into())]);
+        let stored: NodeKind = serde_json::from_value(serde_json::json!({ "type": "approve" })).unwrap();
+        assert_eq!(stored, NodeKind::Approve { text: String::new(), timeout_minutes: 24 * 60 }, "an approve step with no time waits a day");
         assert_eq!(NodeKind::ConvexData { connection: String::new(), tables: None }.ports(), vec![out()], "reading Convex has one way on");
         assert_eq!(NodeKind::BunnyStorage { zone: String::new(), prefix: String::new(), mode: crate::bunny::AccessMode::ReadWrite }.ports(), vec![out()]);
         assert_eq!(
