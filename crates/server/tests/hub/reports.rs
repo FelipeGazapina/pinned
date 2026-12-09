@@ -1538,3 +1538,18 @@ fn a_dev_hub_with_the_token_variable_and_no_local_fake_has_reporting_off_and_cal
     let said = hub.said();
     assert!(!said.contains("ghp_invented") && !said.contains("invented-for-this-test"), "{said}");
 }
+
+#[test]
+fn a_report_github_would_not_label_is_filed_and_the_answer_says_so() {
+    let fake = Fake::start();
+    fake.github.refuse_labels(403);
+    let hub = reporting("reports_unlabeled", Some(&fake));
+    let token = signed_up(&hub, "ana@example.test");
+    let mut app = Client::app(&hub.url, &token);
+    app.hub(json!({ "cmd": "unlock", "password": PASSWORD })).unwrap();
+    let sent = reviewed_send(&mut app, problem("Upload stops at 90%", "It stops at 90%."), json!({})).unwrap();
+    assert_eq!((sent["issue"].clone(), fake.posts()), (json!(1), (1, 0)), "{sent}");
+    assert!(fake.github.labels(1).is_empty());
+    let warning = sent["warning"].as_str().unwrap_or_default();
+    assert!(warning.starts_with("Issue #1 was filed without its labels bug, from-app, needs-triage: "), "{sent}");
+}

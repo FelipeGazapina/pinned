@@ -913,13 +913,17 @@ impl Hub {
             },
             None => None,
         };
+        let mut labels_failed = None;
         let posted: Result<(u64, String, Option<u64>), GithubError> = match (found, &target) {
             (Some(found), _) => Ok(found),
             (None, Some(info)) => {
                 let text = format!("### Another case from the pinned app\n\n**{title}**\n\n{body}");
                 github.add_comment(info.number, &text).await.map(|comment| (info.number, info.html_url.clone(), Some(comment)))
             }
-            (None, None) => github.create_issue(&title, &body, &labels).await.map(|issue| (issue.number, issue.html_url, None)),
+            (None, None) => github.create_issue(&title, &body, &labels).await.map(|issue| {
+                labels_failed = issue.labels_failed;
+                (issue.number, issue.html_url, None)
+            }),
         };
         let (number, url, comment) = match posted {
             Ok(posted) => posted,
@@ -938,6 +942,14 @@ impl Hub {
                 &[&id, &account.id, &open, &stored_number, &url, &followed, &own, &now],
             )
             .await;
+        // Filed without its labels: the answer says so, for whoever sent it to tell the user.
+        let answer = |report: &Report| {
+            let mut value = answer(report)?;
+            if let (Some(why), Some(fields)) = (&labels_failed, value.as_object_mut()) {
+                fields.insert("warning".into(), json!(format!("Issue #{number} was filed without its labels {}: {why}", labels.join(", "))));
+            }
+            Ok(value)
+        };
         match recorded {
             Ok(Some(row)) => answer(&stored(&row)?),
             outcome => {
