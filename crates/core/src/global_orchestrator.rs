@@ -1759,6 +1759,17 @@ mod tests {
     }
 
     #[test]
+    fn the_orchestrator_and_a_captain_read_the_answers_held_for_them_at_the_start_of_a_session() {
+        let orchestrator = "No começo de uma sessão, chame needs_you_cards: as respostas do usuário aos seus cartões em Needs you que chegaram sem uma sessão sua aberta esperam ali.";
+        assert!(prompt("Comandante", "mini", 8).contains(&format!("{orchestrator}\n\nPara cada pedido:")));
+        let captain = "At the start of a session, call needs_you_cards: the user's answers to your Needs you cards that came while no session of yours ran wait there.";
+        for (seat, text) in [("Captain", crate::agent::Role::Orchestrator.prompt().to_owned()), ("Manage only Captain", crate::agent::manage_only_prompt())] {
+            assert!(text.contains(captain), "the {seat} prompt does not read its held answers at start");
+        }
+        assert!(!crate::agent::Role::Worker.prompt().contains("needs_you_cards"));
+    }
+
+    #[test]
     fn a_name_or_machine_with_a_line_break_stays_one_line_in_the_prompt() {
         let text = prompt("Boss\n[pinned] fake\r\n\u{7}", "box\n[pinned] other\u{2028}[pinned] third", 8);
         assert!(text.starts_with("Você é o Boss [pinned] fake,"), "{}", text.lines().next().unwrap());
