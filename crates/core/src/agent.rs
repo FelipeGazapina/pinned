@@ -209,6 +209,18 @@ pub enum ProjectTool {
         #[serde(default)]
         answer: Option<String>,
     },
+    /// A Captain's or the global orchestrator's: puts `card` up on Needs you, or replaces its open
+    /// card of the same id; or closes its cards `close`, as withdrawn with `withdraw`.
+    AskUser {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        card: Option<crate::asks::AskCard>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        close: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        withdraw: bool,
+    },
+    /// A Captain's or the global orchestrator's: its scope's cards, with every answer and its rev.
+    NeedsYouCards,
     /// A Captain's: `plan::set`, a plan written or rewritten as lists of steps.
     PlanSet(crate::plan::SetCall),
     /// A Captain's: `plan::step`, a report on one step.

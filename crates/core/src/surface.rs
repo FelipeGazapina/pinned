@@ -378,7 +378,7 @@ pub const ACTIONS: &[Action] = &[
     h("confirmations", Read, "The actions waiting on the user's approval, then the last 20 decided, with what each came to.").wired(),
     h("decide_confirmation", Excluded, "only the user decides, in the app"),
     h("ask", Excluded, "the global orchestrator and Captains ask the user with the ask_user tool"),
-    h("asks", Excluded, "the global orchestrator and Captains read their cards and the user's answers with the user_answers tool"),
+    h("asks", Excluded, "the global orchestrator and Captains read their cards and the user's answers with the needs_you_cards tool"),
     h("answer_ask", Excluded, "only the user answers a card, in the app"),
     h("close_asks", Excluded, "the global orchestrator and Captains close their cards with the ask_user tool"),
     h("unlock", Excluded, "the user's own password, which only the app sends"),

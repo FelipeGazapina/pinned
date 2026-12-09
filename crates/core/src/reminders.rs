@@ -162,7 +162,7 @@ pub fn permissions() -> Vec<String> {
 
 /// pinned's own tools that only read. A read-only session calls these without asking and is
 /// refused every other tool of `permissions`, which act.
-const READ_TOOLS: [&str; 25] = [
+const READ_TOOLS: [&str; 26] = [
     LIST_TOOL,
     CAPABILITIES_TOOL,
     STATUS_TOOL,
@@ -175,6 +175,7 @@ const READ_TOOLS: [&str; 25] = [
     "captain_queue",
     "read_captain",
     "waiting",
+    "needs_you_cards",
     "sessions",
     "read_session",
     "repo_overview",
@@ -293,6 +294,8 @@ enum Audience {
     GlobalOrchestrator,
     Captains,
     Approvers,
+    /// The sessions that ask the user with Needs you cards: the global orchestrator and Captains.
+    Askers,
     /// A thread the Way of working page opened to adjust the account's tastes.
     TasteChat,
 }
@@ -309,6 +312,7 @@ fn tool_definitions(reminders: bool, child: bool, seat: Seat) -> Value {
         Audience::GlobalOrchestrator => global,
         Audience::Captains => seat == Seat::Captain,
         Audience::Approvers => seat == Seat::Captain || global,
+        Audience::Askers => global || seat == Seat::Captain,
         Audience::TasteChat => seat == Seat::TasteChat,
     };
     let mut tools = if reminders { reminder_tools() } else { vec![] };
@@ -500,7 +504,7 @@ fn reminder_tools() -> Vec<Value> {
 
 /// Each project tool, named as `ProjectTool` tags it, and who is offered it. Every session gets the
 /// memory tools; one outside a project is told it has no memory.
-fn project_tools() -> [(Audience, serde_json::Value); 28] {
+fn project_tools() -> [(Audience, serde_json::Value); 30] {
     let no_args = serde_json::json!({ "type": "object", "properties": {} });
     let project = serde_json::json!({ "type": "string", "description": "The project's key from projects, its folder on this machine, or <machine>:<folder> for a folder on another machine." });
     let machine = serde_json::json!({ "type": "string", "description": "The machine's id or name from projects, with or without @. Pass it whenever projects lists the project on more than one machine." });
@@ -881,6 +885,60 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
                 "required": ["id", "decision"],
             },
         })),
+        (Audience::Askers, serde_json::json!({
+            "name": "ask_user",
+            "description": "Ask the user on Needs you, which every machine of the account and their phone show: one card per subject, with 1 to 4 closed questions of 2 to 4 options each. The same id replaces your open card, and an answer stays only while its question and its options in order read the same; a closed id is refused, so each round takes a new id. Answers the card's hub id and the questions whose answers were kept and dropped. Each answer and the user's note reach you as a [pinned] notice, typed once you are idle. An action that needs the user's yes runs only after a [pinned] notice names that option: no default ever applies, a recommendation is never an answer, and an unanswered card waits with no timer. Never put a password, key or token in a card; one that looks like a key is refused. Pass close instead of card to close your cards once you have what you needed, with withdraw when the question went stale. At most 10 open cards per project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "card": {
+                        "type": "object",
+                        "description": "The card. Plain text throughout: each line one sentence, no HTML.",
+                        "properties": {
+                            "id": { "type": "string", "description": "Your name for the card, new each round: 1 to 40 characters from a-z, 0-9 and -, as in r5-notice." },
+                            "group": { "type": "string", "description": "The project or subject, up to 60 characters." },
+                            "tag": { "type": "string", "description": "An issue or pull request, such as #123, up to 40 characters." },
+                            "title": { "type": "string", "description": "Up to 120 characters." },
+                            "ctx": { "type": "array", "items": { "type": "string" }, "description": "What the user reads first: 1 to 6 lines of up to 300 characters." },
+                            "more": { "type": "array", "items": { "type": "string" }, "description": "What the user reads when they open the card: up to 8 lines of up to 300 characters." },
+                            "qs": {
+                                "type": "array",
+                                "description": "1 to 4 closed questions.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": { "type": "string", "description": "Unique in the card: 1 to 40 characters from a-z, 0-9 and -." },
+                                        "q": { "type": "string", "description": "The question, up to 300 characters." },
+                                        "opts": {
+                                            "type": "array",
+                                            "description": "2 to 4 options with different labels.",
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "label": { "type": "string", "description": "Up to 60 characters." },
+                                                    "description": { "type": "string", "description": "What choosing it leads to, up to 300 characters." },
+                                                },
+                                                "required": ["label"],
+                                            },
+                                        },
+                                        "rec": { "type": "integer", "description": "The index of the option you recommend. Leave it out to recommend none." },
+                                    },
+                                    "required": ["id", "q", "opts"],
+                                },
+                            },
+                        },
+                        "required": ["id", "group", "title", "ctx", "qs"],
+                    },
+                    "close": { "type": "array", "items": { "type": "string" }, "description": "The ids of your cards to close." },
+                    "withdraw": { "type": "boolean", "description": "With close: the questions went stale, rather than answered." },
+                },
+            },
+        })),
+        (Audience::Askers, serde_json::json!({
+            "name": "needs_you_cards",
+            "description": "Read your cards on Needs you as JSON: each with its hub id, scope, card, state (open, or closed done or withdrawn), the user's note, and every answer with its question, choice (the option's index, null once the user cleared it), rev (one more per change; act on the latest) and queued (it waits in your queue; nothing proves it was typed). Call it at the start of a session and when the user says they answered: an answer to a session that ended waits here for the next one of its project.",
+            "inputSchema": no_args,
+        })),
     ]
 }
 
@@ -1099,6 +1157,8 @@ fn send(message: &Message) -> Result<String, String> {
                 | ProjectTool::RepoSearch { .. }
                 | ProjectTool::TellOrchestrator { .. }
                 | ProjectTool::DecidePermission { .. }
+                | ProjectTool::AskUser { .. }
+                | ProjectTool::NeedsYouCards
                 | ProjectTool::TasteGet { .. }
                 | ProjectTool::TasteSet { .. }
                 | ProjectTool::TasteReset { .. }

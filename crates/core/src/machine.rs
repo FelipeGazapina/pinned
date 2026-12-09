@@ -5671,11 +5671,58 @@ impl Machine {
         }
     }
 
-    /// What waits on the user across the account's machines, for the `waiting` tool.
-    fn waiting(&self) -> Result<Vec<global::Waiting>, String> {
+    /// What waits on the user across the account's machines, for the `waiting` tool of the global
+    /// orchestrator in `tab`.
+    fn waiting(&self, tab: &str) -> Result<Vec<global::Waiting>, String> {
         let mut waiting = self.projects_overview()?.waiting;
         waiting.extend(self.confirmations_waiting());
+        waiting.extend(self.cards_waiting(tab));
         Ok(waiting)
+    }
+
+    /// The open Needs you cards of the scope of the session in `tab` that still have a question
+    /// without an answer, each as the session that asked waiting on the user. A card that no session
+    /// asked, such as a workflow run's, names no tab to wait in and is left out. None without a hub,
+    /// or with one too old to keep them.
+    fn cards_waiting(&self, tab: &str) -> Vec<global::Waiting> {
+        use crate::asks::{AskState, AskView, Asker};
+        let Ok(Value::Array(items)) = self.needs_you(tab, |tab, repo| HubCall::Asks { tab: Some(tab), repo }) else { return vec![] };
+        let unanswered = |view: &AskView| view.card.qs.iter().any(|q| !view.answers.iter().any(|a| a.question == q.id && a.choice.is_some()));
+        items
+            .into_iter()
+            .filter_map(|item| serde_json::from_value::<AskView>(item).ok())
+            .filter(|view| view.state == AskState::Open && unanswered(view))
+            .map(|view| {
+                let Asker::Session { machine, machine_name, tab, project, .. } = view.asker;
+                global::Waiting {
+                    message: Some(view.card.qs.iter().map(|q| q.q.as_str()).collect::<Vec<_>>().join(" ")),
+                    title: Some(view.card.title),
+                    since: u64::try_from(view.created_at).ok(),
+                    project,
+                    kind: global::WaitingKind::NeedsInput,
+                    ask: Some(global::AskKind::Question),
+                    tool: None,
+                    detail: None,
+                    machine,
+                    machine_name,
+                    tab,
+                    questions: Some(format!("ask:{}", view.id)),
+                }
+            })
+            .collect()
+    }
+
+    /// The hub's answer to a Needs you card call of the session in `tab`, made from its tab and
+    /// the repo key of its folder's remote, which names a Captain's project on every machine: with
+    /// none, the hub holds the cards to this machine and folder.
+    fn needs_you(&self, tab: &str, call: impl FnOnce(TabId, Option<String>) -> HubCall) -> Result<Value, String> {
+        let cwd = self.tab(tab, |t| t.cwd.clone())?;
+        let repo = git_remote(&history::project_of(&cwd)).and_then(|remote| repo_key(&remote));
+        match self.call_hub(call(tab.to_owned(), repo)) {
+            Err(e) if crate::link::is_unknown_command(&e) => Err(HUB_TOO_OLD_FOR_CARDS.into()),
+            Err(e) => Err(Self::why_no_hub(&e).map_or(e, |why| format!("Needs you cards live on the hub, and {why}"))),
+            answer => answer,
+        }
     }
 
     /// The agents' actions that wait on the user's approval, as the `waiting` tool lists them. None
@@ -5939,7 +5986,7 @@ impl Machine {
             }
             ProjectTool::Waiting => {
                 only_global()?;
-                text_json(self.waiting()?)
+                text_json(self.waiting(tab)?)
             }
             ProjectTool::TasteGet { .. } | ProjectTool::TasteSet { .. } | ProjectTool::TasteReset { .. } if !self.tab(tab, |t| taste::is_chat(&t.env))? => {
                 Err("only a thread opened with Chat to adjust on the Way of working page has this tool".into())
@@ -5990,6 +6037,16 @@ impl Machine {
             ProjectTool::DecidePermission { id, decision, reason, answer } => {
                 self.decide_permission(tab, &id, &decision, reason, answer)
             }
+            ProjectTool::AskUser { card: Some(card), close, withdraw: false } if close.is_empty() => {
+                let card = crate::asks::checked(card)?;
+                text_json(self.needs_you(tab, |tab, repo| HubCall::Ask { tab, card, repo })?)
+            }
+            ProjectTool::AskUser { card: None, close, withdraw } if !close.is_empty() => {
+                let closed = format!("Closed {}.", close.join(", "));
+                self.needs_you(tab, |tab, repo| HubCall::CloseAsks { tab, repo, ids: close, withdraw }).map(|_| closed)
+            }
+            ProjectTool::AskUser { .. } => Err("ask_user takes either card, or close with withdraw when the questions went stale".into()),
+            ProjectTool::NeedsYouCards => text_json(self.needs_you(tab, |tab, repo| HubCall::Asks { tab: Some(tab), repo })?),
             ProjectTool::MemorySearch { query, limit } => {
                 let found = self.memories.search(&self.project_of_tab(tab)?, &query, limit.unwrap_or(SEARCH_LIMIT))?;
                 if found.is_empty() {
@@ -10291,6 +10348,9 @@ fn full_access_only(path: &str) -> String {
         "the Capitão of {path} runs in Full access, skipping its permission prompts, and takes a message only from the user or their global orchestrator in Full access on the machine that hosts it: ask the user to send it, or to put the global orchestrator in Full access"
     )
 }
+
+/// What `ask_user` and `needs_you_cards` answer when the hub predates the cards.
+const HUB_TOO_OLD_FOR_CARDS: &str = "the hub is too old for Needs you cards";
 
 fn needs_update(e: String) -> String {
     if crate::link::is_unknown_command(&e) {
@@ -20648,7 +20708,7 @@ while True:
         m.set_project_account(&path, Some("work".into())).unwrap();
         let tab = m.open_tab(Some(path.clone()), false).unwrap();
         m.start_claude(&tab, 80, 24).unwrap();
-        let waiting = |m: &Machine| m.waiting().unwrap().into_iter().map(|w| (w.kind, w.message)).collect::<Vec<_>>();
+        let waiting = |m: &Machine| m.waiting(&tab).unwrap().into_iter().map(|w| (w.kind, w.message)).collect::<Vec<_>>();
         let offers = |m: &Machine| m.local_overview().sessions.unwrap().into_iter().filter_map(|s| s.message).collect::<Vec<_>>();
         let asks = |question: &str| vec![question.to_owned()];
 
