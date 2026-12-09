@@ -1533,6 +1533,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_upload_keeps_its_receipt_when_the_local_file_cannot_be_deleted_and_refuses_a_named_pipe() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let m = Machine::new(launch(), None, None, |_| {});

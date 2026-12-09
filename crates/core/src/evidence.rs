@@ -285,6 +285,12 @@ esac
                 std::fs::write(dir.join(tool), script).unwrap();
                 std::fs::set_permissions(dir.join(tool), std::fs::Permissions::from_mode(0o755)).unwrap();
             }
+            // The fakes' only other programs, linked in so PATH is the fake dir alone: a machine that has a real
+            // ffmpeg must not find it.
+            for tool in ["dirname", "cat", "touch", "basename"] {
+                let real = ["/usr/bin", "/bin"].iter().map(|d| Path::new(d).join(tool)).find(|p| p.is_file()).unwrap();
+                std::os::unix::fs::symlink(real, dir.join(tool)).unwrap();
+            }
             std::fs::write(dir.join("page@ab.webm"), b"webm").unwrap();
             Fake { dir }
         }
@@ -293,7 +299,7 @@ esac
             let video = self.dir.join("page@ab.webm").display().to_string();
             let mut args = strings(&[&video, "--caption", "The export downloads."]);
             args.extend(strings(extra));
-            let tools = Tools { path: std::env::join_paths([self.dir.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap() };
+            let tools = Tools { path: std::env::join_paths([self.dir.as_path()]).unwrap() };
             post(parse_args(&args)?, &tools, 1792400050)
         }
 
