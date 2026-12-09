@@ -6610,7 +6610,7 @@
                 ]
               },
               {
-                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.",
+                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.\n`asked_at` names the request (`WorkflowApproval::asked_at`) when the run asked that step\nmore than once; older apps leave it out and answer the current one.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -6621,6 +6621,9 @@
                     "type": "string"
                   },
                   "node": {
+                    "type": "string"
+                  },
+                  "asked_at": {
                     "type": "string"
                   },
                   "approve": {
@@ -22792,7 +22795,7 @@
                 ]
               },
               {
-                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.",
+                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.\n`asked_at` names the request (`WorkflowApproval::asked_at`) when the run asked that step\nmore than once; older apps leave it out and answer the current one.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -22803,6 +22806,9 @@
                     "type": "string"
                   },
                   "node": {
+                    "type": "string"
+                  },
+                  "asked_at": {
                     "type": "string"
                   },
                   "approve": {
@@ -34534,7 +34540,7 @@
                 ]
               },
               {
-                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.",
+                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.\n`asked_at` names the request (`WorkflowApproval::asked_at`) when the run asked that step\nmore than once; older apps leave it out and answer the current one.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -34545,6 +34551,9 @@
                     "type": "string"
                   },
                   "node": {
+                    "type": "string"
+                  },
+                  "asked_at": {
                     "type": "string"
                   },
                   "approve": {
@@ -47467,7 +47476,7 @@
                 ]
               },
               {
-                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.",
+                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.\n`asked_at` names the request (`WorkflowApproval::asked_at`) when the run asked that step\nmore than once; older apps leave it out and answer the current one.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -47478,6 +47487,9 @@
                     "type": "string"
                   },
                   "node": {
+                    "type": "string"
+                  },
+                  "asked_at": {
                     "type": "string"
                   },
                   "approve": {

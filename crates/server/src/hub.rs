@@ -1264,8 +1264,8 @@ impl Hub {
             }
             HubCall::RunWorkflow { id } => return json(self.run_workflow(account, &id, "the account's owner, from Settings › Workflows").await?),
             HubCall::WorkflowRuns { workflow, limit } => (json(c().await?.workflow_runs(workflow.as_deref(), limit)), false),
-            HubCall::DecideWorkflowApproval { run, node, approve } => {
-                c().await?.decide_approval(&run, &node, approve)?;
+            HubCall::DecideWorkflowApproval { run, node, asked_at, approve } => {
+                c().await?.decide_approval(&run, &node, &asked_at, approve)?;
                 (json(()), true)
             }
             HubCall::GenerateWorkflow { .. } => return Err("Generate with AI was removed: ask an agent to create the workflow".into()),

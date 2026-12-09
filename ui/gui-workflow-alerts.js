@@ -15,7 +15,8 @@ let workflowFailedRuns = [];
 let workflowApprovals = [];
 /** The approvals answered here whose run the next check has not moved on yet, by key. */
 const workflowAnswered = new Set();
-const workflowApprovalKey = (a) => `${a.run}\0${a.node}\0${a.asked_at}`;
+/** HTML-safe: the key travels through a card's data-key attribute. */
+const workflowApprovalKey = (a) => JSON.stringify([a.run, a.node, a.asked_at]);
 
 function workflowAlertIds(key) {
   try {
@@ -99,6 +100,13 @@ function dismissWorkflowAlert(run) {
   if (typeof modelChanged === "function") modelChanged({ repaintThread: false });
 }
 
+/** Forgets the last account's cards when it signs out; the next check fills them again. */
+function resetWorkflowAlerts() {
+  workflowFailedRuns = [];
+  workflowApprovals = [];
+  workflowAnswered.clear();
+}
+
 /** Sends the person's answer to the approve step on `card`, and drops the card until the next check
  * shows the run moved on. A refused answer (the time ran out, or another device answered first)
  * brings the card back with the next check. */
@@ -108,7 +116,7 @@ async function decideWorkflowApproval(card, approve) {
   workflowAnswered.add(key);
   if (typeof modelChanged === "function") modelChanged({ repaintThread: false });
   try {
-    await connectorCall("decide_workflow_approval", { run: a.run, node: a.node, approve });
+    await connectorCall("decide_workflow_approval", { run: a.run, node: a.node, asked_at: a.asked_at, approve });
   } catch (error) {
     workflowAnswered.delete(key);
     console.warn("pinned: the approval did not go through:", error);

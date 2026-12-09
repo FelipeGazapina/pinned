@@ -3690,6 +3690,15 @@ settingsPage.addEventListener("change", (e) => {
   });
 });
 
+/** A switch's `value` or a session's `outcomes` field. */
+function isOutcomeField(path) {
+  return !!path?.startsWith("graph.nodes.") && /\.(value|outcomes)$/.test(path) && ["switch", "session"].includes(graphNodeKind(boundGraphNode(path) ?? {}));
+}
+
+settingsPage.addEventListener("change", (e) => {
+  if (isOutcomeField(e.target.dataset.bind)) redraw();
+});
+
 settingsPage.addEventListener("input", (e) => {
   const path = e.target.dataset.bind;
   if (!path || reshapeFor(path)) return;
@@ -3710,13 +3719,9 @@ settingsPage.addEventListener("input", (e) => {
     const node = boundGraphNode(path);
     if (node?.watch) delete node.watch[path.endsWith(".forks") ? "forks" : "drafts"];
   }
-  if (path.startsWith("graph.nodes.") && /\.(value|outcomes)$/.test(path) && ["switch", "session"].includes(graphNodeKind(boundGraphNode(path) ?? {}))) {
-    if (String(value ?? "").trim() === "" || Array.isArray(value) || /\.value$/.test(path)) {
-      bind(path, value);
-      redraw();
-      return;
-    }
-  }
+  // A switch's value and a session's outcomes change the panel around them; it redraws when the
+  // field is left (the change listener below), so typing keeps focus and an unfinished list.
+  if (isOutcomeField(path)) return;
   if (path.startsWith("graph.nodes.") && (path.endsWith(".classify") || path.endsWith(".question") || /\.cases\.\d+\.equals$/.test(path))) {
     const node = boundGraphNode(path);
     if (node && graphNodeKind(node) === "switch") {

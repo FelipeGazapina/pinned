@@ -68,6 +68,9 @@ pub struct Run {
     /// no session. It never opens one, and replies keep going to the thread's own run.
     #[serde(default, skip_serializing_if = "is_false")]
     pub follow_up: bool,
+    /// When the store first saw the run failed. The runner has no clock, so the store stamps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_at: Option<String>,
 }
 
 fn is_false(flag: &bool) -> bool {
@@ -347,6 +350,7 @@ fn blank_run(connector: &str, subject: Subject, input: Value, at: &str) -> Run {
         claimed: false,
         sent: Vec::new(),
         follow_up: false,
+        failed_at: None,
     }
 }
 
@@ -747,7 +751,8 @@ fn step(run: &mut Run, library: &Library) -> Next {
         NodeKind::Session(setup) => match talk_effect(run, &connector, &setup.prompt_with_outcomes(), &setup) {
             Ok(effect) => {
                 if setup.outcomes.iter().any(|o| !o.trim().is_empty()) {
-                    forget_outcome(run);
+                    let at = format!("{}@{}", node_id.0, run.log.len());
+                    forget_outcome(run, at);
                 }
                 Next::Act(effect)
             }
@@ -1105,18 +1110,21 @@ fn follow_out(run: &mut Run) {
 }
 
 /// A session step that asks for an outcome drops the one an earlier step reported, so a switch
-/// reads only this step's. `CLEAR_VARS` tells the store, which keeps `vars` over a run's copy.
-fn forget_outcome(run: &mut Run) {
+/// reads only this step's. `CLEAR_VARS` tells the store, which keeps `vars` over a run's copy:
+/// it clears them once per `at`, so a value the session sets after that stays.
+fn forget_outcome(run: &mut Run, at: String) {
     if let Some(vars) = run.context.get_mut("vars").and_then(Value::as_object_mut) {
         vars.remove(OUTCOME);
     }
-    run.context[CLEAR_VARS] = json!([OUTCOME]);
+    run.context[CLEAR_VARS] = json!({ "names": [OUTCOME], "at": at });
 }
 
 /// The variable a session step with outcomes reports.
 pub const OUTCOME: &str = "outcome";
-/// The run variables the runner dropped since the store last saved the run.
+/// The run variables the runner dropped, and the step entry that dropped them.
 pub const CLEAR_VARS: &str = "clearVars";
+/// The last `CLEAR_VARS` entry the store applied.
+pub const CLEARED_VARS: &str = "clearedVars";
 
 fn switch_port(run: &Run, switch: &Switch) -> (PortId, Option<String>) {
     let path = switch.value.trim();

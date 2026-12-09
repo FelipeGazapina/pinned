@@ -6998,19 +6998,51 @@ impl Connectors {
     }
 }
 
-/// Puts back the variables a stored run had: only `run_set` writes them, so a drive that cloned
-/// the run before the session set one does not drop it. Those the runner cleared stay cleared.
-fn keep_vars(run: &mut runner::Run, vars: Option<Value>) {
-    if let Some(vars) = vars {
+/// Stamps `at` on each failed run the store has not stamped yet.
+fn stamp_failed(runs: &mut [runner::Run], at: &str) {
+    for run in runs.iter_mut().filter(|run| matches!(run.status, Status::Failed { .. }) && run.failed_at.is_none()) {
+        run.failed_at = Some(at.to_owned());
+    }
+}
+
+/// What the store keeps over a run's copy: only `run_set` writes `vars`, only the store stamps
+/// `failed_at` and records which clear it applied.
+struct Kept {
+    vars: Option<Value>,
+    cleared: Option<Value>,
+    failed_at: Option<String>,
+}
+
+fn kept(stored: &runner::Run) -> Kept {
+    Kept { vars: stored.context.get("vars").cloned(), cleared: stored.context.get(runner::CLEARED_VARS).cloned(), failed_at: stored.failed_at.clone() }
+}
+
+/// Puts back what the stored run had, so a drive that cloned the run before the session set a
+/// variable does not drop it. A clear the runner asked for is applied once: a copy that still
+/// carries it after the session set the value again leaves that value alone.
+fn keep_stored(run: &mut runner::Run, kept: Kept) {
+    if let Some(vars) = kept.vars {
         run.context["vars"] = vars;
     }
-    let Some(cleared) = run.context.as_object_mut().and_then(|context| context.remove(runner::CLEAR_VARS)) else {
-        return;
-    };
-    if let Some(vars) = run.context.get_mut("vars").and_then(Value::as_object_mut) {
-        for name in cleared.as_array().into_iter().flatten().filter_map(Value::as_str) {
-            vars.remove(name);
+    if run.failed_at.is_none() {
+        run.failed_at = kept.failed_at;
+    }
+    let clear = run.context.as_object_mut().and_then(|context| context.remove(runner::CLEAR_VARS));
+    match clear {
+        Some(clear) if kept.cleared.as_ref() != Some(&clear["at"]) => {
+            if let Some(vars) = run.context.get_mut("vars").and_then(Value::as_object_mut) {
+                for name in clear["names"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    vars.remove(name);
+                }
+            }
+            run.context[runner::CLEARED_VARS] = clear["at"].clone();
         }
+        _ => match kept.cleared {
+            Some(cleared) => run.context[runner::CLEARED_VARS] = cleared,
+            None => {
+                run.context.as_object_mut().map(|context| context.remove(runner::CLEARED_VARS));
+            }
+        },
     }
 }
 
@@ -7019,16 +7051,30 @@ mod keep_vars_tests {
     use super::*;
 
     #[test]
-    fn stored_variables_win_over_a_copy_except_those_the_runner_cleared() {
+    fn stored_variables_win_over_a_copy_and_a_clear_applies_once() {
         let lib = runner::Library::default();
-        let mut run = runner::start(&lib, "c1", crate::agent::Subject::SlackThread { channel: "C1".into(), thread: "1.2".into() }, json!(null), "2026-12-09T00:00:00Z");
-        run.context["vars"] = json!({});
-        keep_vars(&mut run, Some(json!({ "outcome": "done", "title": "kept" })));
-        assert_eq!(run.context["vars"], json!({ "outcome": "done", "title": "kept" }));
-        run.context[runner::CLEAR_VARS] = json!([runner::OUTCOME]);
-        keep_vars(&mut run, Some(json!({ "outcome": "done", "title": "kept" })));
-        assert_eq!(run.context["vars"], json!({ "title": "kept" }));
-        assert!(run.context.get(runner::CLEAR_VARS).is_none());
+        let fresh = || {
+            let mut run = runner::start(&lib, "c1", crate::agent::Subject::SlackThread { channel: "C1".into(), thread: "1.2".into() }, json!(null), "2026-12-09T00:00:00Z");
+            run.context["vars"] = json!({});
+            run
+        };
+        let mut copy = fresh();
+        keep_stored(&mut copy, Kept { vars: Some(json!({ "outcome": "done", "title": "kept" })), cleared: None, failed_at: None });
+        assert_eq!(copy.context["vars"], json!({ "outcome": "done", "title": "kept" }), "a copy keeps what run_set stored");
+
+        let clear = json!({ "names": [runner::OUTCOME], "at": "s@3" });
+        let mut copy = fresh();
+        copy.context[runner::CLEAR_VARS] = clear.clone();
+        keep_stored(&mut copy, Kept { vars: Some(json!({ "outcome": "done", "title": "kept" })), cleared: None, failed_at: None });
+        assert_eq!(copy.context["vars"], json!({ "title": "kept" }), "the earlier step's outcome is cleared");
+        assert_eq!(copy.context[runner::CLEARED_VARS], json!("s@3"));
+        assert!(copy.context.get(runner::CLEAR_VARS).is_none());
+
+        let mut late = fresh();
+        late.context[runner::CLEAR_VARS] = clear;
+        keep_stored(&mut late, Kept { vars: Some(json!({ "outcome": "blocked", "title": "kept" })), cleared: Some(json!("s@3")), failed_at: Some("2026-12-09T01:00:00Z".into()) });
+        assert_eq!(late.context["vars"], json!({ "outcome": "blocked", "title": "kept" }), "an outcome set after the clear stays");
+        assert_eq!(late.failed_at.as_deref(), Some("2026-12-09T01:00:00Z"));
     }
 }
 
@@ -8685,34 +8731,60 @@ impl Connectors {
 
     /// A person's answer to the approve step `node` that run `run` waits on: the run goes on down
     /// the step's `out` port when `approve`, its `rejected` port otherwise, at the check this wakes.
-    /// Refused when the run no longer waits there, so a second answer, or one after the time ran
-    /// out, changes nothing.
-    pub fn decide_approval(&self, run: &str, node: &str, approve: bool) -> Result<(), String> {
-        {
+    /// Refused when the run no longer waits there, so a second answer changes nothing. `asked_at`
+    /// names the request answered, when a run asks the same step twice; empty takes the current one.
+    /// An answer that comes after the time ran out is refused, and the run takes `expired` then.
+    pub fn decide_approval(&self, run: &str, node: &str, asked_at: &str, approve: bool) -> Result<(), String> {
+        self.decide_approval_at(run, node, asked_at, approve, Utc::now())
+    }
+
+    fn decide_approval_at(&self, run: &str, node: &str, asked_at: &str, approve: bool, now: DateTime<Utc>) -> Result<(), String> {
+        let late = {
             let mut runs = self.runs.lock().unwrap();
             let found = runs.iter_mut().find(|found| found.id.0 == run).ok_or_else(|| format!("there is no workflow run {run}"))?;
             let waits = runner::awaiting_approval(found).filter(|waits| waits.node.0 == node);
             let Some(waits) = waits else { return Err("this run no longer waits for that approval".into()) };
-            let decision = if approve { runner::Decision::Approved } else { runner::Decision::Rejected };
-            runner::push(found, Wake::Decided { node: waits.node, decision }, &Utc::now().to_rfc3339());
-        }
+            if !asked_at.is_empty() && waits.since != asked_at {
+                return Err("this run already had that approval answered and asks again: answer the new one".into());
+            }
+            let late = now.timestamp() >= waits.until;
+            let decision = match (late, approve) {
+                (true, _) => runner::Decision::Expired,
+                (false, true) => runner::Decision::Approved,
+                (false, false) => runner::Decision::Rejected,
+            };
+            runner::push(found, Wake::Decided { node: waits.node, decision }, &now.to_rfc3339());
+            late
+        };
         self.save_runs()?;
         self.wake();
+        if late {
+            return Err("this approval's time ran out before the answer, so the run takes its expired path".into());
+        }
         Ok(())
     }
 
-    /// The runs that failed since a day before `now`, newest first, at most ten.
+    /// The runs that failed since a day before `now`, by when they failed, newest first, at most
+    /// ten. A run stored before `failed_at` existed counts from its last step.
     pub fn failed_runs(&self, now: DateTime<Utc>) -> Vec<FailedRun> {
         let since = now - FAILED_RUNS_SINCE;
-        self.workflow_runs(None, Some(200))
-            .into_iter()
-            .filter(|run| run.status == crate::wire::WorkflowRunStatus::Failed)
+        let (library, names) = (self.library(), self.names());
+        let runs = self.runs.lock().unwrap();
+        let mut failed: Vec<(DateTime<Utc>, String, crate::wire::WorkflowRun)> = runs
+            .iter()
+            .filter(|run| matches!(run.status, Status::Failed { .. }))
             .filter_map(|run| {
-                let at = run.last_step_at.clone().or_else(|| run.started_at.clone())?;
+                let view = runner::view(run, &library, &names);
+                let at = run.failed_at.clone().or_else(|| view.last_step_at.clone()).or_else(|| view.started_at.clone())?;
                 let when = DateTime::parse_from_rfc3339(&at).ok()?.with_timezone(&Utc);
-                (when >= since).then(|| FailedRun { run: run.id, workflow: run.workflow, workflow_name: run.workflow_name, why: run.why.unwrap_or_default(), at })
+                (when >= since).then_some((when, at, view))
             })
+            .collect();
+        failed.sort_by(|a, b| b.0.cmp(&a.0));
+        failed
+            .into_iter()
             .take(FAILED_RUNS_LISTED)
+            .map(|(_, at, run)| FailedRun { run: run.id, workflow: run.workflow, workflow_name: run.workflow_name, why: run.why.unwrap_or_default(), at })
             .collect()
     }
 
@@ -9104,6 +9176,7 @@ impl Connectors {
         let bytes = {
             let mut runs = self.runs.lock().unwrap();
             prune_finished_runs(&mut runs);
+            stamp_failed(&mut runs, &Utc::now().to_rfc3339());
             serde_json::to_vec(&*runs).map_err(|e| e.to_string())?
         };
         self.storage.save_runs(&bytes)
@@ -9113,9 +9186,9 @@ impl Connectors {
         {
             let mut runs = self.runs.lock().unwrap();
             if let Some(slot) = runs.iter_mut().find(|have| have.id == run.id) {
-                let vars = slot.context.get("vars").cloned();
+                let kept = kept(slot);
                 *slot = run.clone();
-                keep_vars(slot, vars);
+                keep_stored(slot, kept);
             }
         }
         self.save_runs()
@@ -9137,10 +9210,12 @@ impl Connectors {
         {
             let mut runs = self.runs.lock().unwrap();
             if let Some(slot) = runs.iter_mut().find(|have| have.id == run.id) {
-                let vars = slot.context.get("vars").cloned();
+                let kept = kept(slot);
                 *slot = run;
-                keep_vars(slot, vars);
+                keep_stored(slot, kept);
             } else {
+                let mut run = run;
+                keep_stored(&mut run, Kept { vars: None, cleared: None, failed_at: None });
                 runs.push(run);
             }
         }
@@ -12798,6 +12873,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn failed_runs_go_by_when_they_failed_not_by_when_they_started() {
+        let (connectors, dir) = stored("failed-at", vec![linear_connector()]);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-09T13:00:00Z").unwrap().with_timezone(&Utc);
+        let failed = |id: &str, started: &str, failed_at: Option<&str>| -> runner::Run {
+            let mut run = finished_run(id);
+            run.status = serde_json::from_value(serde_json::json!({ "failed": { "why": id } })).unwrap();
+            run.log = vec![runner::Entry { at: started.into(), connector: "c1".into(), node: crate::graph::NodeId("t".into()), what: serde_json::json!({}) }];
+            run.failed_at = failed_at.map(str::to_owned);
+            run
+        };
+        let mut runs = vec![failed("long", "2026-12-08T11:00:00Z", Some("2026-12-09T12:58:00Z"))];
+        runs.extend((0..FAILED_RUNS_LISTED).map(|n| failed(&format!("quick-{n}"), "2026-12-09T10:00:00Z", Some("2026-12-09T10:01:00Z"))));
+        connectors.runs.lock().unwrap().extend(runs);
+        let listed = connectors.failed_runs(now);
+        assert_eq!(listed.len(), FAILED_RUNS_LISTED);
+        assert_eq!((listed[0].run.as_str(), listed[0].at.as_str()), ("long", "2026-12-09T12:58:00Z"), "a run started yesterday that failed just now is listed first");
+
+        let mut fresh = failed("unstamped", "2026-12-09T09:00:00Z", None);
+        stamp_failed(std::slice::from_mut(&mut fresh), "2026-12-09T12:59:30Z");
+        assert_eq!(fresh.failed_at.as_deref(), Some("2026-12-09T12:59:30Z"));
+        stamp_failed(std::slice::from_mut(&mut fresh), "2026-12-09T13:30:00Z");
+        assert_eq!(fresh.failed_at.as_deref(), Some("2026-12-09T12:59:30Z"), "stamped once");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A workflow whose trigger asks for approval, then stops on each port: approved, rejected, expired.
     fn approving_connector() -> Connector {
         let node = |id: &str, name: &str, kind: NodeKind| Node { id: NodeId(id.into()), name: name.into(), position: [0, 0], group_name: None, kind };
@@ -12834,13 +12935,31 @@ mod tests {
         assert_eq!(asked[0].expires_at - asked_at, 3600, "it waits the step's hour");
 
         let run = asked[0].run.clone();
-        assert_eq!(connectors.decide_approval(&run, "yes", true), Err("this run no longer waits for that approval".into()), "an answer names the step it answers");
-        connectors.decide_approval(&run, "ok", false).unwrap();
+        assert_eq!(connectors.decide_approval(&run, "yes", "", true), Err("this run no longer waits for that approval".into()), "an answer names the step it answers");
+        assert!(connectors.decide_approval(&run, "ok", "2026-10-29T11:00:00Z", true).is_err(), "an answer to an earlier request of the step is refused");
+        connectors.decide_approval(&run, "ok", &asked[0].asked_at, false).unwrap();
         block_on(connectors.drive(&open)).unwrap();
         let status = connectors.runs.lock().unwrap()[0].status.clone();
         assert_eq!((status, stopped_at(&connectors)), (Status::Done, vec!["no".to_owned()]));
         assert!(connectors.approvals().is_empty());
-        assert!(connectors.decide_approval(&run, "ok", true).is_err(), "the first answer stands");
+        assert!(connectors.decide_approval(&run, "ok", "", true).is_err(), "the first answer stands");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_answer_after_the_approval_ran_out_takes_the_expired_port() {
+        let (connectors, dir) = stored("approval-late", vec![approving_connector()]);
+        connectors.begin("c1".into(), Subject::LinearIssue { issue: "uuid".into() }, issue_trigger(), "2026-10-29T12:00:00Z").unwrap();
+        let open = |_: Work| async { Err::<Option<Placement>, String>("no session in this workflow".into()) };
+        block_on(connectors.drive(&open)).unwrap();
+        let asked = connectors.approvals().remove(0);
+        let after = DateTime::from_timestamp(asked.expires_at + 1, 0).unwrap();
+        assert_eq!(
+            connectors.decide_approval_at(&asked.run, "ok", &asked.asked_at, true, after),
+            Err("this approval's time ran out before the answer, so the run takes its expired path".into())
+        );
+        block_on(connectors.drive(&open)).unwrap();
+        assert_eq!(stopped_at(&connectors), vec!["late".to_owned()], "a late yes is not an approval");
         let _ = std::fs::remove_dir_all(dir);
     }
 

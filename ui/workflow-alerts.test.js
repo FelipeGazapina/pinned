@@ -86,7 +86,7 @@ test("an approval asks once with a notification, shows Approve on Needs you, and
   assert.deepEqual(cards, [["workflow-approval", "Merge acme/app#7?", "Fix issues"], ["workflow", "Resolve labeled GitHub issues", "Workflow"]], "the ask before the failure");
 
   await run("decideWorkflowApproval(workflowAlertCards()[0], true)");
-  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [["decide_workflow_approval", { run: "r1", node: "ok", approve: true }]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [["decide_workflow_approval", { run: "r1", node: "ok", asked_at: check.approvals[0].asked_at, approve: true }]], "the answer names the request it answers");
   assert.deepEqual(run("workflowAlertCards().map((c) => c.kind)"), ["workflow"], "the answered card goes at once");
   run("onWorkflowAlerts(args.check, args.now)", { check: { failed_runs: check.failed_runs, approvals: [] }, now: NOW });
   assert.equal(run("workflowAnswered.size"), 0, "the next check that no longer lists it forgets the answer");
@@ -97,4 +97,13 @@ test("an answer the hub refuses brings the card back", async () => {
   run("onWorkflowAlerts(args.check, args.now)", { check: { approvals: [approval("r1", 1)] }, now: NOW });
   await run("decideWorkflowApproval(workflowAlertCards()[0], false)");
   assert.deepEqual(run("workflowAlertCards().map((c) => c.kind)"), ["workflow-approval"]);
+});
+
+test("an approval card's key survives an HTML attribute, and signing out forgets the last account's cards", () => {
+  const { run } = app();
+  run("onWorkflowAlerts(args.check, args.now)", { check: { failed_runs: [failed("r0", 1)], approvals: [approval("r1", 1)] }, now: NOW });
+  const key = run("workflowAlertCards()[0].key");
+  assert.doesNotMatch(key, /[\u0000-\u001f]/, "no control character, which an HTML parser would replace");
+  run("resetWorkflowAlerts()");
+  assert.equal(run("workflowAlertCards().length"), 0);
 });
