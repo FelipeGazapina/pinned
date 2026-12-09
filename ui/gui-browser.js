@@ -401,6 +401,16 @@ function addressOf(raw) {
 
 /** "Open links in": where a plain click on a web link in the chat or a terminal goes. */
 const linksOpenInApp = () => load("gui-browser-links") === "app";
+
+/** Opens a page a session asked for (`open-url`), as a click on its link would. A browser blocks a page
+ * no tap opened, so there a notice offers the link instead. */
+function openSessionPage(url) {
+  if (!WEB_URL.test(url)) return;
+  if (TAURI || (guiOn() && linksOpenInApp())) return guiOn() ? openLink(url) : openOutside(url);
+  const page = window.open(url, "_blank");
+  if (page) page.opener = null;
+  else tell(`A session opened <a href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a>`, 15000);
+}
 const recordsKeys = () => load("gui-browser-rec-keys") === "true";
 const recordsMouse = () => load("gui-browser-rec-mouse") === "true";
 

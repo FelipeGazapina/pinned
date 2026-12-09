@@ -1177,6 +1177,7 @@ fn client_frame(server: &Arc<Server>, account: &Arc<Account>, client: u64, text:
         }
         Ok(ClientFrame::Attach(target)) => account.attach(client, target),
         Ok(ClientFrame::Detach(target)) => account.detach(client, target),
+        Ok(ClientFrame::InUse) => account.in_use(client),
         Ok(ClientFrame::Auth { .. }) => {}
         Err(e) => {
             if let Some(id) = unreadable_call(text, &["call", "hub"]) {

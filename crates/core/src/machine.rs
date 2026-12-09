@@ -1636,6 +1636,8 @@ pub struct Machine {
     events: Box<dyn Fn(Event) + Send + Sync>,
     /// Arcs, so `emit` can call them without holding the lock a listener might subscribe under.
     listeners: Mutex<Vec<(u64, Arc<Listener>)>>,
+    /// The pages sessions asked to open once (`Message::OpenUrl`), so a republished artifact opens no second time.
+    opened: Mutex<HashSet<String>>,
     next_listener: AtomicU64,
     /// Held from a read of the tabs until it is sent, so the hub never hears an older read after a
     /// newer one, as a session's bypass from before Shift+Tab took it away.
@@ -1883,6 +1885,7 @@ impl Machine {
             approvals: Mutex::default(),
             events: Box::new(events),
             listeners: Mutex::new(vec![]),
+            opened: Mutex::default(),
             next_listener: AtomicU64::new(1),
             tabs_sent: Mutex::new(()),
             me: me.clone(),
@@ -7537,6 +7540,7 @@ impl Machine {
                     let _ = machine.tab(&tab, |t| t.cleared = true);
                     Ok(String::new())
                 }
+                Message::OpenUrl { tab, url, once } => machine.open_url(tab, url, once),
                 Message::Usage { usage, account } => {
                     machine.record_usage(account.unwrap_or_else(accounts::default_account), usage);
                     Ok(String::new())
@@ -9503,6 +9507,19 @@ impl Machine {
         };
         self.tabs.lock().unwrap().insert(id.clone(), tab);
         id
+    }
+
+    /// Has the device the user is on open `url`: the app here when no hub links it, else the hub's
+    /// client the user used last. A page sent `once` opens the first time only.
+    fn open_url(&self, tab: Option<TabId>, url: String, once: bool) -> Result<String, String> {
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return Err(format!("not a web address: {url}"));
+        }
+        if once && !self.opened.lock().unwrap().insert(url.clone()) {
+            return Ok(String::new());
+        }
+        self.emit(Event::OpenUrl { tab, url });
+        Ok(String::new())
     }
 
     fn emit(&self, event: Event) {
@@ -14746,6 +14763,27 @@ pub(crate) mod tests {
         assert!(err.contains("No conversation found"), "{err}");
         assert!(refused.tabs().is_empty(), "the refused resume left a tab");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_page_a_session_opens_goes_to_the_user_once_when_asked_once() {
+        let opened = Arc::new(Mutex::new(vec![]));
+        let seen = opened.clone();
+        let m = Machine::new(launch(), None, Some("/repo".into()), move |event| {
+            if let MachineEvent::OpenUrl { tab, url } = event {
+                seen.lock().unwrap().push((tab, url));
+            }
+        });
+        let artifact = "https://claude.ai/code/artifact/a1".to_owned();
+        assert!(m.open_url(Some("tab-1".into()), artifact.clone(), true).is_ok());
+        assert!(m.open_url(Some("tab-1".into()), artifact.clone(), true).is_ok(), "a republish of the page");
+        assert!(m.open_url(None, "https://example.com/login".into(), false).is_ok());
+        assert!(m.open_url(None, "https://example.com/login".into(), false).is_ok(), "a tool that opens a page again");
+        assert!(m.open_url(None, "file:///etc/passwd".into(), false).is_err());
+        assert_eq!(
+            *opened.lock().unwrap(),
+            vec![(Some("tab-1".into()), artifact), (None, "https://example.com/login".into()), (None, "https://example.com/login".into())]
+        );
     }
 
     #[test]

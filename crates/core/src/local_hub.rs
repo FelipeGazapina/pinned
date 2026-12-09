@@ -155,6 +155,7 @@ pub fn signed_out(connectors: &Connectors, message: Message) -> SignedOut {
         Message::Agent(_)
         | Message::Compacting { .. }
         | Message::Cleared { .. }
+        | Message::OpenUrl { .. }
         | Message::Team { .. }
         | Message::Bunny { .. }
         | Message::Remind { .. }

@@ -82,3 +82,25 @@ test("Browser in the Add menu opens a new tab each time, each with its own page"
   assert.equal(second.url, "", "the new tab starts on its own empty page");
   assert.equal(panel.active, second.id, "the new tab is the one shown");
 });
+
+const sessionPage = (globals) => {
+  const context = vm.createContext({ WEB_URL: /^https?:\/\//i, esc: (s) => String(s).replace(/</g, "&#60;"), linksOpenInApp: () => false, guiOn: () => true, ...globals });
+  vm.runInContext(sourceBetween(uiSource("./gui-browser.js"), "function openSessionPage(", "\n}\n") + "\n}\n", context);
+  return vm.runInContext("openSessionPage", context);
+};
+
+test("a page a session opens opens here, or a notice offers it when the browser blocks it", () => {
+  const opened = [];
+  const told = [];
+  const page = {};
+  sessionPage({ TAURI: null, window: { open: (url) => (opened.push(url), page) }, tell: (html) => told.push(html) })("https://claude.ai/code/artifact/a1");
+  assert.deepEqual(opened, ["https://claude.ai/code/artifact/a1"]);
+  assert.equal(page.opener, null, "the page gets no hold on this one");
+  assert.deepEqual(told, []);
+  sessionPage({ TAURI: null, window: { open: () => null }, tell: (html) => told.push(html) })("https://claude.ai/code/artifact/a1");
+  assert.match(told[0], /<a href="https:\/\/claude\.ai\/code\/artifact\/a1"/);
+  const app = [];
+  sessionPage({ TAURI: {}, openLink: (url) => app.push(url), window: { open: () => assert.fail("the app opens it, not a window") } })("https://example.com");
+  assert.deepEqual(app, ["https://example.com"]);
+  sessionPage({ TAURI: null, window: { open: () => assert.fail("no web address") } })("javascript:alert(1)");
+});

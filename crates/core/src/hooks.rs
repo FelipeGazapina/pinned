@@ -19,12 +19,19 @@ pub const RUN_SUBCOMMAND: &str = "run";
 pub const STATUSLINE_SUBCOMMAND: &str = "statusline";
 pub const GUARD_SUBCOMMAND: &str = "guard";
 pub const ESCALATE_SUBCOMMAND: &str = "escalate";
+/// What sessions run as `BROWSER`: `pinned open-url <url>` opens the page on the device the user is on.
+pub const OPEN_URL_SUBCOMMAND: &str = "open-url";
 pub const ESCALATION_HOOK_TIMEOUT_SECS: u64 = 240;
 const ESCALATION_SOCK_WAIT: Duration = Duration::from_secs(235);
 /// Claude Code's compaction hooks, each with the `hook` arg it runs and whether it marks the session compacting.
 const COMPACTION: [(&str, &str, bool); 2] = [("PreCompact", "compacting", true), ("PostCompact", "compacted", false)];
 /// The `hook` arg of the SessionStart hook Claude Code runs once `/clear` left the conversation.
 const CLEARED: &str = "cleared";
+/// The `hook` arg of the PostToolUse hook on Claude Code's Artifact tool.
+const ARTIFACT: &str = "artifact";
+/// What Claude Code's Artifact tool answers after a publish, before the page's file and address.
+const PUBLISHED: &str = "Published ";
+const ARTIFACT_PAGES: [&str; 2] = ["https://claude.ai/code/artifact/", "https://claude.ai/artifact/"];
 /// The global orchestrator's own settings file, beside the one every other session loads.
 pub const GLOBAL_SETTINGS: &str = "claude-settings-global.json";
 /// A worker tab's own settings file, beside the shared one: its Bash calls go to the worker guard first.
@@ -179,11 +186,20 @@ pub(crate) fn settings_for(exe: &Path, team_box: bool) -> serde_json::Value {
         hooks.insert(hook_event.into(), serde_json::json!([{ "hooks": [hook_command(exe, arg)] }]));
     }
     hooks.insert("SessionStart".into(), serde_json::json!([{ "matcher": "clear", "hooks": [hook_command(exe, CLEARED)] }]));
+    hooks.insert("PostToolUse".into(), serde_json::json!([{ "matcher": "Artifact", "hooks": [hook_command(exe, ARTIFACT)] }]));
     if team_box {
         hooks.insert("PreToolUse".into(), serde_json::json!([{ "hooks": [subcommand(exe, &[crate::preauth::team_hook::SUBCOMMAND])] }]));
     }
+    // The machine that runs a session is often not the device the user is on, so a page the
+    // session opens goes to pinned, which opens it there: Claude Code opens no artifact itself,
+    // and other tools open pages through `BROWSER`.
+    let mut env = serde_json::json!({ "CLAUDE_CODE_ARTIFACT_AUTO_OPEN": "0" });
+    if let Some(browser) = browser_command(exe) {
+        env["BROWSER"] = browser.into();
+    }
     serde_json::json!({
         "hooks": hooks,
+        "env": env,
         "statusLine": { "type": "command", "command": statusline_command(exe) },
         "permissions": { "allow": reminders::permissions() },
         // A session pinned starts with bypass would otherwise wait on Claude Code's warning, in a
@@ -305,6 +321,58 @@ fn hook_command(exe: &Path, arg: &str) -> serde_json::Value {
     serde_json::json!({ "type": "command", "command": exe, "args": [SUBCOMMAND, arg] })
 }
 
+/// `BROWSER`, which xdg-open splits on spaces without reading quotes, while Python's webbrowser
+/// and gh read them: the path is quoted only when it has a space. None on Windows, whose tools
+/// open pages without it.
+#[cfg(unix)]
+fn browser_command(exe: &Path) -> Option<String> {
+    let exe = exe.display().to_string();
+    Some(if exe.contains(char::is_whitespace) { format!("'{exe}' {OPEN_URL_SUBCOMMAND}") } else { format!("{exe} {OPEN_URL_SUBCOMMAND}") })
+}
+
+#[cfg(windows)]
+fn browser_command(_exe: &Path) -> Option<String> {
+    None
+}
+
+/// The address of the page Claude Code's Artifact tool says it published, from its PostToolUse
+/// payload. None for any other answer of the tool, such as a read of its comments.
+fn published_artifact(payload: &str) -> Option<String> {
+    let payload: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let response = &payload["tool_response"];
+    let text = response.as_str().map_or_else(|| response.to_string(), str::to_owned);
+    let after = &text[text.find(PUBLISHED)? + PUBLISHED.len()..];
+    let (start, page) = ARTIFACT_PAGES.iter().filter_map(|page| Some((after.find(page)?, page))).min()?;
+    let id: String = after[start + page.len()..].chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
+    (!id.is_empty()).then(|| format!("{page}{id}"))
+}
+
+/// `pinned open-url <url>`, what a session's tools run as `BROWSER`: asks pinned to open the page
+/// on the device the user is on. Outside pinned, or when pinned does not answer, it opens here.
+pub fn open_url(args: &[String]) -> Result<String, String> {
+    let url = args.first().filter(|url| url.starts_with("https://") || url.starts_with("http://")).ok_or_else(|| format!("usage: pinned {OPEN_URL_SUBCOMMAND} <http(s) address>"))?;
+    let tab = std::env::var(TAB_ENV).ok().filter(|tab| !tab.is_empty());
+    if let Ok(sock) = std::env::var(SOCK_ENV) {
+        let message = Message::OpenUrl { tab, url: url.clone(), once: false };
+        if ask_guard(&sock, &message).is_ok() {
+            return Ok(String::new());
+        }
+    }
+    open_here(url)
+}
+
+fn open_here(url: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    let opener = "explorer.exe";
+    #[cfg(target_os = "linux")]
+    let opener = "xdg-open";
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let opener = "open";
+    // xdg-open reads `BROWSER`, which names this command: without it, it opens a browser here.
+    process::command(opener).arg(url).env_remove("BROWSER").status().map_err(|e| e.to_string())?;
+    Ok(String::new())
+}
+
 /// A statusline has only shell form. Git Bash, which runs it on Windows, reads a backslash as an escape.
 fn statusline_command(exe: &Path) -> String {
     let exe = exe.display().to_string();
@@ -323,6 +391,14 @@ pub fn compaction_of(arg: Option<&str>) -> Option<bool> {
 /// forward it to the tab that owns this session, and print what Claude Code should add to a
 /// prompt. Never fails loudly, so it can't disturb the agent.
 pub fn forward(arg: Option<&str>) {
+    if arg == Some(ARTIFACT) {
+        let payload = hook_payload();
+        if let (Ok(sock), Some(url)) = (std::env::var(SOCK_ENV), published_artifact(&payload)) {
+            let tab = std::env::var(TAB_ENV).ok().filter(|tab| !tab.is_empty());
+            tell(&sock, &Message::OpenUrl { tab, url, once: true });
+        }
+        return;
+    }
     let compaction = compaction_of(arg);
     if compaction.is_some() || arg == Some(CLEARED) {
         // The mark needs nothing from the payload, but Claude Code writes it to stdin, so it is read.
@@ -1038,7 +1114,47 @@ mod tests {
             serde_json::json!({ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' statusline" })
         );
         assert_eq!(settings["skipDangerousModePermissionPrompt"], true, "a bypass session must not wait on Claude Code's warning");
+        assert_eq!(
+            settings["hooks"]["PostToolUse"],
+            serde_json::json!([{ "matcher": "Artifact", "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' hook artifact" }] }]),
+            "pinned opens a published artifact where the user is"
+        );
+        assert_eq!(
+            settings["env"],
+            serde_json::json!({ "CLAUDE_CODE_ARTIFACT_AUTO_OPEN": "0", "BROWSER": "/Applications/pinned.app/Contents/MacOS/pinned open-url" }),
+            "no page opens on the machine that runs the session"
+        );
         let _ = std::fs::remove_file(file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browser_quotes_the_path_only_when_it_has_a_space() {
+        assert_eq!(browser_command(Path::new("/opt/pinned/pinned")).unwrap(), "/opt/pinned/pinned open-url", "xdg-open splits BROWSER without reading quotes");
+        assert_eq!(browser_command(Path::new("/Users/a b/pinned")).unwrap(), "'/Users/a b/pinned' open-url");
+    }
+
+    #[test]
+    fn a_published_artifact_is_read_from_the_artifact_tools_answer() {
+        let payload = |response: serde_json::Value| serde_json::json!({ "hook_event_name": "PostToolUse", "tool_name": "Artifact", "tool_response": response }).to_string();
+        assert_eq!(
+            published_artifact(&payload(serde_json::json!("Published payouts.html at https://claude.ai/code/artifact/GyYur-jNDb_1 (private to you)."))),
+            Some("https://claude.ai/code/artifact/GyYur-jNDb_1".into())
+        );
+        assert_eq!(
+            published_artifact(&payload(serde_json::json!([{ "type": "text", "text": "Published notes.html at https://claude.ai/artifact/a1b2." }]))),
+            Some("https://claude.ai/artifact/a1b2".into()),
+            "an answer in content blocks"
+        );
+        assert_eq!(published_artifact(&payload(serde_json::json!("2 comments on https://claude.ai/code/artifact/a1b2"))), None, "a read of its comments opens nothing");
+        assert_eq!(published_artifact(&payload(serde_json::json!("Published nothing at https://claude.ai/code/artifact/"))), None);
+        assert_eq!(published_artifact("{broken"), None);
+    }
+
+    #[test]
+    fn open_url_takes_only_a_web_address() {
+        assert!(open_url(&["file:///etc/passwd".into()]).unwrap_err().contains("usage"));
+        assert!(open_url(&[]).unwrap_err().contains("usage"));
     }
 
     #[test]
