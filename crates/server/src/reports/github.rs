@@ -87,6 +87,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Issue {
     pub number: u64,
     pub html_url: String,
+    /// Why GitHub did not put the labels on the issue `create_issue` filed, when it did not.
+    #[serde(skip)]
+    pub labels_failed: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -277,8 +280,23 @@ impl Github {
         Ok(self.client().post_as(AGENT, path, body).await?)
     }
 
+    /// GitHub drops the labels of a new issue, without an error, when the token has no push access to the
+    /// repository, so they go on in a second call, which needs Issues: write alone. The issue stands when that
+    /// call fails, and `labels_failed` says why, for the caller to tell.
     pub async fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<Issue> {
-        decode(self.post(&format!("/repos/{}/issues", self.repo), &json!({ "title": title, "body": body, "labels": labels })).await?)
+        let mut issue: Issue = decode(self.post(&format!("/repos/{}/issues", self.repo), &json!({ "title": title, "body": body })).await?)?;
+        issue.labels_failed = self.add_labels(issue.number, labels).await;
+        Ok(issue)
+    }
+
+    /// Puts `labels` on issue `number`. None when they are on, else why not in public words; GitHub's own stay in the log.
+    pub async fn add_labels(&self, number: u64, labels: &[String]) -> Option<String> {
+        if labels.is_empty() {
+            return None;
+        }
+        let e = self.post(&format!("/repos/{}/issues/{number}/labels", self.repo), &json!({ "labels": labels })).await.err()?;
+        eprintln!("pinned-server: labels on GitHub issue #{number} failed: {e}");
+        Some(e.public().to_owned())
     }
 
     /// The id of the comment it adds.
@@ -435,7 +453,7 @@ mod tests {
     async fn an_issue_is_created_with_its_labels_and_read_back() {
         let (fake, github) = setup().await;
         let issue = github.create_issue("Crash on launch", "It dies at startup.", &labels(&["bug", "from-app"])).await.unwrap();
-        assert_eq!(issue, Issue { number: 1, html_url: "https://github.com/acme/app/issues/1".into() });
+        assert_eq!(issue, Issue { number: 1, html_url: "https://github.com/acme/app/issues/1".into(), labels_failed: None });
         let info = github.issue(1).await.unwrap();
         assert_eq!(
             info,
@@ -585,6 +603,7 @@ mod tests {
             logged.iter().map(|r| (r.method.as_str(), r.path.as_str())).collect::<Vec<_>>(),
             [
                 ("POST", "/repos/acme/app/issues"),
+                ("POST", "/repos/acme/app/issues/1/labels"),
                 ("POST", "/repos/acme/app/issues/1/comments"),
                 ("GET", "/repos/acme/app/issues/1"),
                 ("GET", "/repos/acme/app/issues/1"),

@@ -92,6 +92,8 @@ struct Repo {
     garble: bool,
     /// Serves the next POST, then answers it with this status, as a GitHub that did the work and then failed.
     fail_after_post: Option<u16>,
+    /// Answers every request that adds labels with this status, as GitHub does for a token that may not label.
+    refuse_labels: Option<u16>,
 }
 
 impl Repo {
@@ -349,6 +351,11 @@ impl FakeGithub {
         self.repo().fail_after_post = Some(status);
     }
 
+    /// Every request that adds labels to an issue is answered `status`, and adds none.
+    pub fn refuse_labels(&self, status: u16) {
+        self.repo().refuse_labels = Some(status);
+    }
+
     /// A comment by `login` that says it was written at `created_at`.
     pub fn add_comment_at(&self, number: u64, login: &str, body: &str, created_at: &str) -> u64 {
         self.repo().comment(number, login, "NONE", body, Some(created_at)).expect("no such issue in the fake")
@@ -442,9 +449,9 @@ fn serve_now(shared: &Shared, method: Method, uri: Uri, headers: HeaderMap, body
             let Some(title) = sent["title"].as_str().filter(|t| !t.is_empty()) else {
                 return reply(StatusCode::UNPROCESSABLE_ENTITY, json!({ "message": "Validation Failed" }));
             };
-            let labels = sent["labels"].as_array().map(|l| l.iter().filter_map(|l| l.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+            // The hub's token has no push access, so GitHub drops any labels sent here without an error.
             let at = repo.clock();
-            let issue = StoredIssue { title: title.into(), body: sent["body"].as_str().unwrap_or_default().into(), labels, open: true, state_reason: None, closed_at: None, comments: vec![], timeline: vec![], locked: false, pull: false, login: HUB_LOGIN.into(), created_at: at.clone(), updated_at: at };
+            let issue = StoredIssue { title: title.into(), body: sent["body"].as_str().unwrap_or_default().into(), labels: vec![], open: true, state_reason: None, closed_at: None, comments: vec![], timeline: vec![], locked: false, pull: false, login: HUB_LOGIN.into(), created_at: at.clone(), updated_at: at };
             repo.issues.push(issue.clone());
             reply(StatusCode::CREATED, issue_json(repo.issues.len(), &issue))
         }
@@ -481,6 +488,21 @@ fn serve_now(shared: &Shared, method: Method, uri: Uri, headers: HeaderMap, body
             let id = repo.comment(n as u64, HUB_LOGIN, &association, text, None).expect("the issue exists");
             let made = repo.issues[n - 1].comments.last().cloned().expect("just added");
             reply(StatusCode::CREATED, json!({ "id": id, "body": made.body, "created_at": made.created_at, "author_association": made.association, "user": { "login": made.login } }))
+        }
+        ("POST", ["repos", _, _, "issues", _, "labels"]) => {
+            let Some(n) = number_at(4, &repo) else { return not_found() };
+            if let Some(status) = repo.refuse_labels {
+                return reply(StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN), json!({ "message": "Resource not accessible by integration" }));
+            }
+            let at = repo.clock();
+            let issue = &mut repo.issues[n - 1];
+            for label in sent["labels"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                if !issue.labels.iter().any(|l| l == label) {
+                    issue.labels.push(label.into());
+                }
+            }
+            issue.updated_at = at;
+            reply(StatusCode::OK, Value::Array(issue.labels.iter().map(|name| json!({ "name": name })).collect()))
         }
         ("GET", ["repos", _, _, "issues", _, "comments"]) => {
             let Some(n) = number_at(4, &repo) else { return not_found() };

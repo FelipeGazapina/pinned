@@ -284,6 +284,7 @@ impl Observability {
             })?;
             self.record_issue_filed(account_id, now);
             eprintln!("pinned-server: observability filed GitHub issue #{} ({sig}, JEV {:.0}%)", issue.number, decision.probability * 100.0);
+            let reason = issue.labels_failed.as_ref().map(|why| format!("Filed without its labels {}: {why}", labels.join(", ")));
             TriageResult {
                 status: "filed".into(),
                 signature: Some(sig.clone()),
@@ -292,7 +293,7 @@ impl Observability {
                 confidence: Some(decision.confidence),
                 issue_number: Some(issue.number),
                 issue_url: Some(issue.html_url),
-                reason: None,
+                reason,
             }
         };
 
@@ -452,6 +453,21 @@ mod tests {
         assert_eq!(second.issue_number, Some(1));
         assert_eq!(fake.issue_count(), 1, "no duplicate issue opened");
         assert_eq!(fake.comment_bodies(1).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_issue_github_would_not_label_is_filed_and_says_so() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let fake = fake_github::serve("127.0.0.1:0").await.unwrap();
+        fake.refuse_labels(403);
+        let github = Github::with_api(&fake.url, "FelipeGazapina/pinned", "fake-token");
+        let jev = JevConfig { api_key: "fake-jev".into(), model: "typesafe-ai/jev".into(), source_env: "JEV" };
+        let obs = Observability::with_classifier(Some(jev), StubClassifier::new(0, vec![0.92, 0.05, 0.03]));
+        let filed = obs.triage_with_context(Uuid::new_v4(), &Context::default(), sample_incident(), Some(&github), "0.18.11").await.unwrap();
+        assert_eq!((filed.status.as_str(), filed.issue_number), ("filed", Some(1)));
+        assert!(fake.labels(1).is_empty());
+        let reason = filed.reason.unwrap_or_default();
+        assert!(reason.starts_with("Filed without its labels ") && reason.contains("observability") && reason.contains("refused"), "{reason}");
     }
 
     #[tokio::test]
