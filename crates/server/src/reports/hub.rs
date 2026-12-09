@@ -915,7 +915,12 @@ impl Hub {
         };
         let mut labels_failed = None;
         let posted: Result<(u64, String, Option<u64>), GithubError> = match (found, &target) {
-            (Some(found), _) => Ok(found),
+            // An issue a timed-out try filed may have missed its labels, which go on after it is made.
+            (Some(found), None) => {
+                labels_failed = github.add_labels(found.0, &labels).await;
+                Ok(found)
+            }
+            (Some(found), Some(_)) => Ok(found),
             (None, Some(info)) => {
                 let text = format!("### Another case from the pinned app\n\n**{title}**\n\n{body}");
                 github.add_comment(info.number, &text).await.map(|comment| (info.number, info.html_url.clone(), Some(comment)))

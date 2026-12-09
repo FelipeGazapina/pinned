@@ -711,6 +711,7 @@ fn try_again_reuses_the_failed_row_finds_what_a_timed_out_send_filed_and_counts_
     assert_eq!((again["id"].clone(), again["state"].clone(), again["issue"].clone()), (json!(id), json!({ "state": "open" }), json!(8)), "{again}");
     assert_eq!(issues(), 1, "the issue the timed-out try filed is the report, and nothing is posted again");
     assert!(fake.github.body(8).ends_with(&format!("report {}", reports::ref_of(&id))));
+    assert_eq!(fake.github.labels(8), ["bug", "from-app", "needs-triage"], "the labels a timed-out try missed go on");
     assert_eq!(left_today(&mut ana), 4, "the row counts once");
     // The same request once more is the same report.
     assert_eq!(reviewed_send(&mut ana, draft, json!({ "request_id": "try-1" })).unwrap()["id"], json!(id));

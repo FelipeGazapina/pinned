@@ -285,13 +285,18 @@ impl Github {
     /// call fails, and `labels_failed` says why, for the caller to tell.
     pub async fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<Issue> {
         let mut issue: Issue = decode(self.post(&format!("/repos/{}/issues", self.repo), &json!({ "title": title, "body": body })).await?)?;
-        if !labels.is_empty() {
-            if let Err(e) = self.post(&format!("/repos/{}/issues/{}/labels", self.repo, issue.number), &json!({ "labels": labels })).await {
-                eprintln!("pinned-server: labels on GitHub issue #{} failed: {e}", issue.number);
-                issue.labels_failed = Some(e.to_string());
-            }
-        }
+        issue.labels_failed = self.add_labels(issue.number, labels).await;
         Ok(issue)
+    }
+
+    /// Puts `labels` on issue `number`. None when they are on, else why not in public words; GitHub's own stay in the log.
+    pub async fn add_labels(&self, number: u64, labels: &[String]) -> Option<String> {
+        if labels.is_empty() {
+            return None;
+        }
+        let e = self.post(&format!("/repos/{}/issues/{number}/labels", self.repo), &json!({ "labels": labels })).await.err()?;
+        eprintln!("pinned-server: labels on GitHub issue #{number} failed: {e}");
+        Some(e.public().to_owned())
     }
 
     /// The id of the comment it adds.
