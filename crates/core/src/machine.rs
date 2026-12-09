@@ -18496,7 +18496,7 @@ while True:
 
     #[test]
     #[cfg(unix)]
-    fn waiting_lists_an_open_card_with_a_question_unanswered_as_its_session_waiting_and_skips_a_run_card() {
+    fn waiting_lists_an_open_card_with_a_question_unanswered_as_its_session_waiting_and_leaves_out_a_card_whose_asker_it_cannot_read() {
         let dir = temp("cards-waiting");
         let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
         let go = m.open_global_orchestrator().unwrap();
@@ -18521,7 +18521,7 @@ while True:
 
         let waiting: Value = serde_json::from_str(&tool_call(&m, &go, json!({ "name": "waiting" })).unwrap()).unwrap();
         let waits = |id: &str| json!({ "machine": "m-1", "machine_name": "mini", "tab": "tab-go", "kind": "needs_input", "ask": "question", "title": "Send the notice?", "message": "Send it?", "since": 1_700_000_000, "questions": format!("ask:{id}") });
-        assert_eq!(waiting, json!([waits("a1"), waits("a4")]), "an open card with a question unanswered waits on the user; a run's card, an answered one and a closed one do not");
+        assert_eq!(waiting, json!([waits("a1"), waits("a4")]), "an open card with a question unanswered waits on the user; an answered one and a closed one do not, and a2, whose asker kind this node does not know, is left out while the rest still lists");
         assert!(calls.lock().unwrap().contains(&json!({ "cmd": "asks", "tab": go })), "{:?}", calls.lock().unwrap());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -22596,6 +22596,22 @@ Review each worker's diff before you accept its work.";
         let done = AgentEvent { status: AgentStatus::Done, cwd: None, message: None, tab: Some(tab.clone()), session: Some("s-1".into()), title: None, resume_at: None, prompt: None, snapshot: None, permission_mode: None, hook_feedback: true, reply: None };
         let (context, _) = m.take_notices(&done);
         assert_eq!(context, "[pinned] The user approved your remove_machine request (c-1): done.\n[pinned] The user approved your remove_machine request (c-2): done.");
+    }
+
+    #[test]
+    fn a_notice_that_names_a_session_is_queued_only_in_a_tab_that_runs_that_session() {
+        let m = machine();
+        let (tab, other) = (m.open_tab(None, false).unwrap(), m.open_tab(None, false).unwrap());
+        m.tab(&tab, |t| t.claude_session = Some("cap-2".into())).unwrap();
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(false)), "the named tab runs another session now");
+        assert_eq!(m.view(&tab).unwrap().queued, 0, "nothing waits to be typed into cap-2");
+        m.tab(&other, |t| t.claude_session = Some("cap-1".into())).unwrap();
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(true)), "the tab that runs cap-1 takes it, and the refusal kept nothing");
+        assert_eq!((m.view(&tab).unwrap().queued, m.view(&other).unwrap().queued), (0, 1));
+        assert_eq!(notice_call(&m, &tab, None, "c-2"), Ok(json!(true)), "a notice that names no session goes to the named tab");
+        assert_eq!((m.view(&tab).unwrap().queued, m.view(&other).unwrap().queued), (1, 1));
+        let (context, _) = m.take_notices(&turn_done(&other, "cap-1"));
+        assert_eq!(context, "[pinned] The user approved your remove_machine request (c-1): done.");
     }
 
     fn notice_call(m: &Machine, tab: &str, session: Option<&str>, id: &str) -> Result<Value, String> {

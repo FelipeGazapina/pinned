@@ -721,3 +721,58 @@ fn a_pick_reaches_a_busy_captain_typed_once_when_it_goes_idle_a_change_and_a_not
     assert_eq!((&closed["items"][0]["id"], &closed["items"][0]["state"]["how"]), (&id, &json!("done")));
     assert!(!waits(&id));
 }
+
+#[test]
+fn an_answer_to_a_captain_whose_tab_runs_another_session_now_is_typed_into_none_and_the_next_captain_reads_it_held() {
+    let hub = TestHub::start("asks_cleared");
+    let (token, _, mut ana) = signed_in(&hub.url, "ana@example.test");
+    ana.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    let dir = temp("asks-cleared");
+    let project = dir.join("site");
+    origin(&project, "git@github.com:acme/site.git");
+    let project = project.display().to_string();
+    let (machine, machine_token) = account::register_machine(&hub.url, &token, "ana-mac", "linux").unwrap();
+    let m = machine.id.clone();
+    let creds = Credentials { hub: hub.url.clone(), email: "ana@example.test".into(), user_token: token.clone(), machine_id: m.clone(), machine_token };
+    let saved = json!([{ "cwd": project, "session": "cap-1", "env": [["PINNED_ROLE", "orchestrator"], ["PINNED_PROJECT", project]], "bypass": false, "interrupted": false }]);
+    std::fs::write(dir.join("sessions.json"), saved.to_string()).unwrap();
+    // A claude that takes the terminal as claude does, so whatever the node types shows on screen.
+    let machine_of_node = launched(&dir);
+    std::fs::write(dir.join("claude"), "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && { echo '{\"loggedIn\":true}'; exit 0; }\nstty raw -echo\nexec cat\n").unwrap();
+    let link = link::spawn(creds, machine_of_node.clone(), "0.0.0-test");
+    for tab in machine_of_node.restore_tabs() {
+        machine_of_node.start_claude(&tab, 80, 24).unwrap();
+    }
+    let node = Node { machine: machine_of_node, link: Some(link) };
+    node.machine.listen(|_| Err("unexpected".into())).unwrap();
+    let captain = node.machine.tabs().into_iter().find(|t| t.session.as_deref() == Some("cap-1")).unwrap().id;
+    let runs = |ana: &mut Client, session: &str| {
+        let what = format!("the Captain's tab running {session} at the hub");
+        ana.wait(&what, |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().is_some_and(|t| t.iter().any(|t| t["id"] == captain.as_str() && t["session"] == session)));
+    };
+    runs(&mut ana, "cap-1");
+    ana.send(json!({ "type": "attach", "machine": m, "tab": &captain }));
+    let turn = |session: &str, status: &str| hook(&dir, json!({ "kind": "agent", "status": status, "tab": captain, "session": session }));
+    turn("cap-1", "working");
+    let id = session_tool(&dir, &captain, json!({ "name": "ask_user", "card": card("r5-aviso") })).unwrap()["id"].clone();
+    turn("cap-1", "done");
+
+    // The user runs /clear in the Captain's tab: cap-2 runs there now, and it is idle.
+    turn("cap-2", "working");
+    runs(&mut ana, "cap-2");
+    turn("cap-2", "done");
+    ana.hub(json!({ "cmd": "answer_ask", "id": id, "reply": choice("send", Some(0)) })).unwrap();
+    std::thread::sleep(Duration::from_millis(3000));
+
+    let picked = "[pinned] You answered card r5-aviso \"Send the notice?\": send = \"Send\" (your recommendation).";
+    let screen = ana.output(&m, &captain);
+    assert_eq!(screen.matches(picked).count(), 0, "cap-1's answer was typed into cap-2: {screen:?}");
+    let listed = ana.hub(json!({ "cmd": "asks" })).unwrap();
+    let answer = &listed[0]["answers"][0];
+    assert_eq!((&answer["question"], &answer["choice"], &answer["rev"], &answer["queued"]), (&json!("send"), &json!(0), &json!(1), &json!(false)), "the hub holds the answer: {listed}");
+    assert_eq!(first_text(&hub, "select count(*)::text from ask_answers where queued_at is not null"), "0");
+
+    let read = session_tool(&dir, &captain, json!({ "name": "needs_you_cards" })).unwrap();
+    let answer = &read[0]["answers"][0];
+    assert_eq!((&read[0]["id"], &read[0]["card"]["id"], &answer["question"], &answer["choice"], &answer["rev"], &answer["queued"]), (&id, &json!("r5-aviso"), &json!("send"), &json!(0), &json!(1), &json!(false)), "cap-2, the next Captain of the project, reads the held answer: {read}");
+}
