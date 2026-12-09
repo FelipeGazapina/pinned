@@ -57,6 +57,9 @@ function page(world) {
     threadTitle: (tab) => tab.title,
     projectName: (tab) => tab.project ?? "pinned",
     machineName: (id) => ({ mini: "mac-mini", book: "macbook", vps: "vps" })[id] ?? id,
+    guiOn: () => false,
+    renderSidebar: () => {},
+    shellPage: () => null,
   };
   vm.createContext(context);
   vm.runInContext([line(chat, "const OFFER_SECS"), decl(chat, "function offerOf"), line(model, "const askSig"), line(model, "const GLYPH_LOOKS"), line(model, "const glyphHtml"), line(model, "const runsInBox"), line(model, "const boxMarkHtml"), decl(agentSurface, "const AGENT_BOX_COPY"), line(agentSurface, "const AGENT_TITLE_ONLY"), read("taste.js"), decl(agentSurface, "const agentTasteTitle"), line(agentSurface, "const AGENT_TASTE_COPY"), decl(agentSurface, "function agentTasteHtml"), line(agentSurface, "const agentReasonHtml"), `agentActionTitle = (action, args) => AGENT_BOX_COPY[action]?.(args) ?? AGENT_TASTE_COPY[action]?.(args) ?? ({ pair_code: "Pair a new machine" })[action] ?? action;`, read("gui-needs-you.js")].join("\n"), context);
@@ -560,4 +563,287 @@ test("teams:changed repaints the open Needs you headings, and to no team they re
   context.teamsNow = null;
   context.onTeams();
   assert.deepEqual(heads.map((h) => h.textContent), ["Needs you", "Needs you"]);
+});
+
+/** A card the global orchestrator or a Captain put up, as the hub's `asks` list holds it (asks.rs's AskView). */
+const askCard = (over = {}) => ({
+  id: "r5-aviso",
+  group: "site",
+  tag: "#123",
+  title: "Send the fix notice to the client?",
+  ctx: ["The fix shipped in `v0.18.8`.", "Diff: https://github.com/acme/site/pull/123"],
+  qs: [{ id: "send", q: "Send the notice?", opts: [{ label: "Send" }, { label: "Not yet", description: "Wait for the client's reply" }], rec: 0 }],
+  ...over,
+});
+const askView = (id, { card = askCard(), answers = [], note = "", state = { kind: "open" }, created_at = S - 300, asker = {} } = {}) => ({
+  id,
+  scope: "captain:github.com/acme/site",
+  card,
+  answers,
+  note,
+  asker: { kind: "session", machine: "mini", machine_name: "mac-mini", tab: "tab-9", role: "captain", project: "github.com/acme/site", ...asker },
+  created_at,
+  state,
+});
+const answered = (question, choice, { rev = 1, at = S - 120, queued = true } = {}) => ({ question, choice, rev, by: "you", at, queued });
+const twoQuestions = askCard({
+  id: "r5-deploy",
+  title: "Deploy the release?",
+  qs: [
+    { id: "deploy", q: "Deploy today?", opts: [{ label: "Today" }, { label: "Tomorrow" }], rec: 0 },
+    { id: "tell", q: "Tell the client?", opts: [{ label: "Yes" }, { label: "No" }] },
+  ],
+});
+
+/** The page with the hub's cards `world.asks`, and `hub.hub` answering `answer_ask` as the hub does: a
+ * choice becomes the question's latest answer one rev up, queued; a note replaces the note. Answers
+ * the calls sent so far. */
+function asksPage(world) {
+  const run = page(world);
+  run("needsYouAsks = args.asks", { asks: JSON.parse(JSON.stringify(world.asks ?? [])) });
+  const hub = new Map((world.asks ?? []).map((v) => [v.id, JSON.parse(JSON.stringify(v))]));
+  const answer = (call) => {
+    const view = hub.get(call.id);
+    if (!view) throw "this account has no such card";
+    if (call.reply.kind === "note") view.note = call.reply.text;
+    else {
+      const before = view.answers.find((a) => a.question === call.reply.question);
+      view.answers = [...view.answers.filter((a) => a !== before), answered(call.reply.question, call.reply.option, { rev: (before?.rev ?? 0) + 1, at: S - 60 })];
+    }
+    return JSON.parse(JSON.stringify(view));
+  };
+  run("(() => { const answer = args.answer; globalThis.hubCalls = []; globalThis.hub = { hub: async (call) => (hubCalls.push(JSON.parse(JSON.stringify(call))), answer(call)) }; })()", { answer });
+  run.calls = () => JSON.parse(JSON.stringify(run("hubCalls")));
+  return run;
+}
+const statusOf = (html) => text(html.match(/<p class="ny-note" role="status">([\s\S]*?)<\/p>/)?.[1] ?? "") || null;
+const askHtml = (run, key) => run("needsYouCardHtml(needsYouCards().find((c) => c.key === args.key))", { key });
+
+test("a card's agent text is plain text: HTML and a javascript: URL read as written, and only http(s) links and backtick code are drawn", () => {
+  const evil = "<img src=x onerror=alert(1)>";
+  const run = asksPage({
+    asks: [
+      askView("a1", {
+        card: askCard({
+          title: `Title ${evil}`,
+          ctx: [evil, "javascript:alert(document.cookie)", "Open https://github.com/acme/site/pull/123 and run `cargo test <x>`"],
+          more: ["[click](javascript:alert(1))"],
+          qs: [{ id: "send", q: `Send ${evil}?`, opts: [{ label: evil }, { label: "javascript:alert(1)" }] }],
+        }),
+      }),
+    ],
+  });
+  const html = askHtml(run, "ask:a1");
+  assert.ok(!/<img/i.test(html), `no agent HTML becomes markup: ${html}`);
+  assert.ok(!/<a[^>]*javascript:/i.test(html), `a javascript: URL is never a link: ${html}`);
+  assert.deepEqual(
+    [...html.matchAll(/<li>([\s\S]*?)<\/li>/g)].map((m) => m[1]),
+    [
+      "&#60;img src=x onerror=alert(1)&#62;",
+      "javascript:alert(document.cookie)",
+      'Open <a href="https://github.com/acme/site/pull/123" target="_blank" rel="noopener noreferrer">https://github.com/acme/site/pull/123</a> and run <code>cargo test &#60;x&#62;</code>',
+      "[click](javascript:alert(1))",
+    ],
+  );
+  assert.equal(shown(run, "ask:a1").name, `Title ${evil}`);
+  assert.deepEqual(shown(run, "ask:a1").buttons, [`ask-pick ${evil}`, "ask-pick javascript:alert(1)"]);
+});
+
+test("the note's key check refuses and passes the same shared cases as the hub's secrets::secret_line", () => {
+  const cases = JSON.parse(readFileSync(new URL("../crates/core/src/secrets_cases.json", import.meta.url), "utf8"));
+  const run = page({});
+  const check = (lines) => lines.map((l) => [l, run("secretLine(args.l)", { l })]);
+  assert.deepEqual(check(cases.refuse), cases.refuse.map((l) => [l, true]), "every must-refuse line is refused");
+  assert.deepEqual(check(cases.pass), cases.pass.map((l) => [l, false]), "every must-pass line passes");
+});
+
+test("an open card draws its tag, context, more, one button per option with the recommendation marked, a note field and how far it is answered", () => {
+  const run = asksPage({ asks: [askView("a1", { card: askCard({ more: ["Closed detail."] }) })] });
+  const card = shown(run, "ask:a1");
+  assert.deepEqual([card.head, card.name, card.buttons], [
+    "Asks you site · Captain site on mac-mini #123",
+    "Send the fix notice to the client?",
+    ["ask-pick Send Recommended", "ask-pick Not yet Wait for the client's reply"],
+  ]);
+  assert.match(card.html, /data-key="ask:a1" data-kind="ask"/);
+  assert.match(card.html, /<span class="ny-tag">#123<\/span>/);
+  assert.match(card.html, /<li>The fix shipped in <code>v0\.18\.8<\/code>\.<\/li>/);
+  assert.match(card.html, /<details class="ny-more"><summary>More<\/summary><ul><li>Closed detail\.<\/li><\/ul><\/details>/);
+  assert.match(card.html, /<p class="ny-q-text">Send the notice\?<\/p>/);
+  assert.deepEqual(pressed(card.html), ["ask-pick false", "ask-pick false"], "nothing is picked for the user, the recommendation included");
+  assert.match(card.html, /<textarea class="ny-note-field" data-ny-note maxlength="2000" rows="2" placeholder="Note for Captain site \(optional\)" aria-label="Note for Captain site"><\/textarea>/);
+  assert.equal(statusOf(card.html), "0 of 1 answered");
+  assert.doesNotMatch(card.html, /data-ny="ask-clear"/, "nothing to clear yet");
+  const orchestrator = asksPage({ asks: [askView("o1", { card: askCard({ tag: undefined }), asker: { role: "global_orchestrator", project: undefined } })] });
+  assert.equal(shown(orchestrator, "ask:o1").head, "Asks you site · the Orchestrator on mac-mini");
+});
+
+test("a pick answers the card at once with answer_ask, and the card folds to one line once every question is answered", async () => {
+  const run = asksPage({ asks: [askView("a1")] });
+  run("needsYouLayout(needsYouCards())");
+  await act(run, "ask-pick", "ask:a1", { dataset: { question: "send", option: "1" } });
+  assert.deepEqual(run.calls(), [{ cmd: "answer_ask", id: "a1", reply: { kind: "choice", question: "send", option: 1 } }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(run("needsYouAsks[0].answers"))), [answered("send", 1, { rev: 1, at: S - 60 })], "the card reads as the hub answered it");
+  const folded = shown(run, "ask:a1");
+  assert.match(folded.html, /^<article class="ny-card" data-key="ask:a1" data-kind="answered" data-folded/);
+  assert.deepEqual([folded.name, folded.sub, folded.buttons], ["Send the fix notice to the client?", "Answered · queued for Captain site · 1 min ago", ["ask-unfold Change"]]);
+  const waiting = asksPage({ asks: [askView("a2", { answers: [answered("send", 0, { at: S - 120, queued: false })] })] });
+  assert.equal(shown(waiting, "ask:a2").sub, "Answered · waits for Captain site · 2 min ago", "an answer the hub holds says it waits, never that it was sent");
+});
+
+test("a change sends the new option one rev up, a tap on the picked option sends nothing, and Clear withdraws the answer", async () => {
+  const run = asksPage({ asks: [askView("a1", { card: twoQuestions, answers: [answered("deploy", 1), answered("tell", 0)] })] });
+  run("needsYouLayout(needsYouCards())");
+  act(run, "ask-unfold", "ask:a1");
+  let card = shown(run, "ask:a1");
+  assert.deepEqual(pressed(card.html), ["ask-pick false", "ask-pick true", "ask-pick true", "ask-pick false"]);
+  assert.deepEqual(card.buttons, ["ask-pick Today Recommended", "ask-pick Tomorrow", "ask-clear Clear", "ask-pick Yes", "ask-pick No", "ask-clear Clear"]);
+  assert.equal(statusOf(card.html), "2 of 2 answered · queued for Captain site");
+  await act(run, "ask-pick", "ask:a1", { dataset: { question: "deploy", option: "1" } });
+  assert.deepEqual(run.calls(), [], "the option already picked sends nothing");
+  await act(run, "ask-pick", "ask:a1", { dataset: { question: "deploy", option: "0" } });
+  assert.deepEqual(run.calls(), [{ cmd: "answer_ask", id: "a1", reply: { kind: "choice", question: "deploy", option: 0 } }]);
+  assert.equal(run("needsYouAsks[0].answers.find((a) => a.question === 'deploy').rev"), 2);
+  assert.equal(shown(run, "ask:a1").sub, "Answered · queued for Captain site · 1 min ago", "the change folds the card again");
+  act(run, "ask-unfold", "ask:a1");
+  await act(run, "ask-clear", "ask:a1", { dataset: { question: "tell" } });
+  assert.deepEqual(run.calls().at(-1), { cmd: "answer_ask", id: "a1", reply: { kind: "choice", question: "tell", option: null } });
+  card = shown(run, "ask:a1");
+  assert.match(card.html, /data-kind="ask"/, "a withdrawn answer leaves a question waiting");
+  assert.deepEqual(pressed(card.html), ["ask-pick true", "ask-pick false", "ask-pick false", "ask-pick false"]);
+  assert.equal(statusOf(card.html), "1 of 2 answered · queued for Captain site");
+});
+
+test("a card the agent changed after it was drawn sends nothing, and a refused answer says why on the card", async () => {
+  const run = asksPage({ asks: [askView("a1")] });
+  run("needsYouLayout(needsYouCards())");
+  const reordered = askCard({ qs: [{ id: "send", q: "Send the notice?", opts: [{ label: "Not yet" }, { label: "Send" }], rec: 1 }] });
+  run("needsYouAsks = args.asks", { asks: [askView("a1", { card: reordered })] });
+  await act(run, "ask-pick", "ask:a1", { dataset: { question: "send", option: "0" } });
+  assert.deepEqual(run.calls(), [], "index 0 now means another option");
+  assert.equal(statusOf(askHtml(run, "ask:a1")), "The card changed. Read it again before you answer.");
+  run("needsYouLayout(needsYouCards())");
+  run("globalThis.hub = { hub: async () => { throw 'this needs your password'; } }");
+  await act(run, "ask-pick", "ask:a1", { dataset: { question: "send", option: "0" } });
+  assert.equal(statusOf(askHtml(run, "ask:a1")), "Not sent: this needs your password");
+});
+
+test("a note is sent after 2 s of quiet, once, and a key, a password or a note over 2000 characters is never sent and stays in the field", async () => {
+  const run = asksPage({ asks: [askView("a1")] });
+  run("needsYouLayout(needsYouCards())");
+  run("globalThis.timers = []; globalThis.setTimeout = (fn, ms) => timers.push([fn, ms]); globalThis.clearTimeout = (id) => id && (timers[id - 1][0] = null);");
+  const fire = () => run("Promise.all(timers.splice(0).map(([fn]) => fn && fn()))");
+  run("needsYouNoteTyped('ask:a1', 'manda')");
+  run("needsYouNoteTyped('ask:a1', 'manda amanhã')");
+  assert.deepEqual(JSON.parse(JSON.stringify(run("timers.map(([fn, ms]) => [!!fn, ms])"))), [[false, 2000], [true, 2000]], "each key press restarts the 2 s");
+  assert.deepEqual(run.calls(), []);
+  await fire();
+  assert.deepEqual(run.calls(), [{ cmd: "answer_ask", id: "a1", reply: { kind: "note", text: "manda amanhã" } }]);
+  assert.equal(run("needsYouAsks[0].note"), "manda amanhã");
+  assert.equal(statusOf(askHtml(run, "ask:a1")), "Note saved.");
+
+  const refusal = "This looks like a password or key. It was not saved or sent. Put keys in Settings → Keys.";
+  for (const typed of ["ok\nsenha: hunter2", "token ghp_EXAMPLEexampleEXAMPLEexample0123456789"]) {
+    run("needsYouNoteTyped('ask:a1', args.typed)", { typed });
+    await fire();
+    const html = askHtml(run, "ask:a1");
+    assert.equal(statusOf(html), refusal);
+    assert.match(html, /data-ny-note maxlength="2000"[^>]* aria-invalid="true"/, "the field is marked");
+    assert.equal(run("needsYouNotes.get('ask:a1')"), typed, "the note stays in the field");
+  }
+  run("needsYouNoteTyped('ask:a1', args.typed)", { typed: "a".repeat(2001) });
+  await fire();
+  assert.equal(statusOf(askHtml(run, "ask:a1")), "The note is longer than 2000 characters. It was not saved or sent.");
+  assert.equal(run.calls().length, 1, "no refused note reached the hub");
+  run("needsYouNoteTyped('ask:a1', args.typed)", { typed: "é".repeat(2000) });
+  await fire();
+  assert.deepEqual(run.calls().at(-1), { cmd: "answer_ask", id: "a1", reply: { kind: "note", text: "é".repeat(2000) } }, "2000 characters is the limit, counted as characters");
+});
+
+test("cards with an unanswered question come first, answered ones fold after the decisions, and closed ones go to one collapsed Earlier at the end", () => {
+  const push = tab("Tidy the README", { updated: S - 30 });
+  const run = asksPage({
+    items: [item(push, "approval", { ask: asking("git push") })],
+    asks: [
+      askView("done", { card: askCard({ title: "Answered one" }), answers: [answered("send", 0)], created_at: S - 50 }),
+      askView("waits", { card: askCard({ title: "Waiting one" }), created_at: S - 900 }),
+      askView("old", { card: askCard({ title: "Closed one" }), answers: [answered("send", 1)], note: "manda amanhã", state: { kind: "closed", at: S - 3 * 3600, how: "done" } }),
+      askView("gone", { card: askCard({ title: "Withdrawn one" }), state: { kind: "closed", at: S - 2 * 86400, how: "withdrawn" } }),
+    ],
+  });
+  assert.deepEqual([...run("needsYouCards().map((c) => c.key)")], ["ask:waits", `thread:${push.key}`, "ask:done"]);
+  assert.equal(run("needsYouSummary(needsYouCards())"), "1 thread on 1 machine · 1 card to answer");
+  assert.deepEqual([...run("needsYouLayout(needsYouCards()).map((e) => e.key)")], ["ask:waits", `thread:${push.key}`, "ask:done", "earlier"]);
+  const earlier = run("needsYouEarlierHtml(needsYouEarlier())");
+  assert.match(earlier, /^<details class="ny-earlier" data-key="earlier"><summary>Earlier · 2 cards<\/summary>/, "collapsed: no open attribute");
+  assert.deepEqual(
+    [...earlier.matchAll(/<li class="ny-earlier-row">([\s\S]*?)<\/li>/g)].map((m) => [...m[1].matchAll(/<span class="[^"]+">([\s\S]*?)<\/span>/g)].map((s) => text(s[1]))),
+    [
+      ["Closed one", "Send the notice? → Not yet", "Note: “manda amanhã”", "Done · 3 h ago"],
+      ["Withdrawn one", "Send the notice? → no answer", "Withdrawn · 2 d ago"],
+    ],
+  );
+  assert.equal(page({})("needsYouEarlier().length"), 0, "no closed card, no Earlier");
+});
+
+test("only a card with an unanswered question counts on the badges and the page's count line", () => {
+  const run = asksPage({
+    asks: [
+      askView("a", {}),
+      askView("b", { card: twoQuestions, answers: [answered("deploy", 0)] }),
+      askView("c", { answers: [answered("send", 0)] }),
+      askView("d", { answers: [answered("send", null, { rev: 2 })] }),
+      askView("e", { state: { kind: "closed", at: S - 60, how: "done" } }),
+    ],
+  });
+  assert.equal(run("asksWaiting()"), 3, "a, b with one question left, and d whose answer was withdrawn");
+  run(`globalThis.unseenReports = () => 0; globalThis.usageNow = () => null; globalThis.machineCounts = () => ({}); var reviewCount = null; ${decl(model, "function navCounts")}`);
+  assert.equal(run("navCounts().needsYou"), 3);
+  const sidebar = read("gui-sidebar.js");
+  run(`globalThis.LOCAL = "local"; globalThis.waitingKindOf = () => null; globalThis.phaseOf = () => "idle"; ${decl(sidebar, "function sidebarSummary")}`);
+  assert.equal(run("sidebarSummary().waiting"), 3);
+  assert.equal(run("needsYouSummary(needsYouCards())"), "3 cards to answer");
+});
+
+test("the hub's push of the cards notifies a new card with a question waiting, never the cards of the first push or an answered one", () => {
+  const run = page({});
+  run("globalThis.notified = []; globalThis.notifyAsk = (view) => notified.push(view.id);");
+  run("onNeedsYouAsks(args.items)", { items: [askView("a1"), askView("a2")] });
+  assert.deepEqual([...run("notified")], [], "what waited before the app connected is on the page, not a notification each");
+  run("onNeedsYouAsks(args.items)", { items: [askView("a1"), askView("a3"), askView("a4", { answers: [answered("send", 0)] })] });
+  assert.deepEqual([...run("notified")], ["a3"]);
+  assert.deepEqual([...run("needsYouAsks.map((v) => v.id)")], ["a1", "a3", "a4"]);
+  run("onNeedsYouAsks(args.items)", { items: [askView("a1"), askView("a3")] });
+  assert.deepEqual([...run("notified")], ["a3"], "a card seen before never notifies again");
+});
+
+test("a leftover TabView.questions draws as a card with .ny-option buttons and answers every question through AnswerQuestions as one reply", async () => {
+  const waitingCases = JSON.parse(readFileSync(new URL("../crates/core/src/waiting_cases.json", import.meta.url), "utf8"));
+  const leftover = waitingCases.cases.find((c) => c.case.startsWith("open questions mid-turn")).view.questions;
+  const questions = { ...leftover, questions: [...leftover.questions, { question: "Which screens?", options: [{ label: "Phone" }, { label: "Desktop" }, { label: "Tablet" }], multi_select: true }] };
+  const asked = tab("Fix the checkout", { status: "needs-input", message: "Claude has questions", questions, updated: S - 90 }, { project: "site" });
+  const run = page({ items: [item(asked, "question", { ask: { kind: "question", text: "Base the fix on main or on release/0.18?", command: null, choices: null, typed: false } })] });
+  run("globalThis.sentCalls = []; globalThis.callOn = async (machine, call) => (sentCalls.push([machine, JSON.parse(JSON.stringify(call))]), null);");
+  const key = `thread:${asked.key}`;
+  run("needsYouLayout(needsYouCards())");
+  let card = shown(run, key);
+  assert.match(card.html, /data-kind="questions"/);
+  assert.deepEqual([card.head, card.name, card.line], ["Questions site · mac-mini", "Fix the checkout", "Checkout redesign"]);
+  assert.deepEqual(card.buttons, ["q-pick main Recommended", "q-pick release/0.18", "q-pick Phone", "q-pick Desktop", "q-pick Tablet", "q-send Send answers", "open Open"]);
+  assert.equal(card.html.match(/class="ny-option"/g).length, 5);
+  assert.match(card.html, /<span class="ny-q-head">Branch<\/span><p class="ny-q-text">Base the fix on main or on release\/0\.18\?<\/p><p class="ny-about">which branch the PR targets<\/p>/);
+  assert.match(card.html, /data-ny="q-send" disabled>/, "nothing to send until every question has an answer");
+  act(run, "q-pick", key, { dataset: { question: "0", option: "1" } });
+  act(run, "q-pick", key, { dataset: { question: "1", option: "2" } });
+  act(run, "q-pick", key, { dataset: { question: "1", option: "0" } });
+  act(run, "q-pick", key, { dataset: { question: "0", option: "0" } });
+  card = shown(run, key);
+  assert.deepEqual(pressed(card.html), ["q-pick true", "q-pick false", "q-pick true", "q-pick false", "q-pick true"], "one pick on a question, several on a multi-select one");
+  assert.deepEqual(run("sentCalls").length, 0, "a pick sends nothing");
+  await act(run, "q-send", key);
+  assert.deepEqual(JSON.parse(JSON.stringify(run("sentCalls"))), [
+    ["mini", { cmd: "answer_questions", tab: asked.view.id, id: "q-7", reply: { kind: "answered", answers: [{ chosen: ["main"] }, { chosen: ["Phone", "Tablet"] }] } }],
+  ]);
+  assert.equal(run("needsYouAnswers.get(args.key).state", { key }), "sent");
+  assert.doesNotMatch(shown(run, key).html, /data-ny="q-pick"/, "once answered, the card says so in place of its buttons");
 });

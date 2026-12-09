@@ -97,6 +97,7 @@ function page(world) {
     sideMarks: { snoozed: world.snoozed ?? {} },
     machines: world.machines ?? new Map(),
     agentConfirmations: world.agents ?? [],
+    asksWaiting: () => 0,
     DEFAULT_ACCOUNT: "claude",
     statusOf: (tab) => tab.view.status ?? "idle",
     threadOf: (tab) => tab.thread,

@@ -20,6 +20,7 @@ function sidebar(extra = {}) {
     LOCAL: "local",
     tabs: [],
     agentConfirmations: [],
+    asksWaiting: () => 0,
     waitingKindOf: (view) => view.waits ?? null,
     phaseOf: (tab) => tab.phase,
     icon: (name) => `<i ${name}>`,

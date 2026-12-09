@@ -89,6 +89,7 @@ function app() {
   // The Needs you page reads the waiting confirmations, with nothing else waiting.
   Object.assign(context, {
     needsYouItems: () => [],
+    needsYouAskCards: () => [],
     tabs: [],
     nowS: () => PENDING.at + 60,
     agentActionTitle: (action) => ({ set_taste: "Save a taste" })[action] ?? action,
