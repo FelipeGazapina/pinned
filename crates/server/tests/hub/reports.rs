@@ -784,6 +784,28 @@ fn try_again_as_a_case_after_a_new_issue_timed_out_links_the_filed_issue_and_add
     let again = reviewed_send(&mut ana, case, json!({ "request_id": "try-1" })).unwrap();
     assert_eq!((again["issue"].clone(), again["url"].clone(), again["state"].clone()), (json!(8), json!("https://github.com/acme/app/issues/8"), json!({ "state": "open" })), "{again}");
     assert_eq!((fake.github.issue_count(), fake.posts(), fake.github.comment_bodies(7).len()), (8, (1, 0), 0), "no second issue and no comment on #7");
+    assert_eq!(fake.github.labels(8), ["bug", "from-app", "needs-triage"], "the issue the first try filed gets its labels");
+}
+
+#[test]
+fn try_again_as_a_new_issue_after_a_case_timed_out_links_the_comment_and_labels_nothing() {
+    let fake = Fake::start();
+    fake.github.add_issue_numbered(7, "Diff slow", "The diff takes a minute.");
+    let hub = TestHub::start_reports("reports_again_case", Signup::Open, Policy::default(), false, Default::default(), "127.0.0.1:0", Some(fake.impatient()));
+    let mut ana = Client::connect(&hub.url, &signed_up(&hub, "ana@example.test"));
+
+    // The first try is a case for #7: GitHub adds the comment but answers too late.
+    let draft = problem("Crash on launch", "It closes.");
+    let mut case = draft.clone();
+    case["to_issue"] = json!(7);
+    fake.github.hang_next_post(Duration::from_secs(3));
+    assert_eq!(reviewed_send(&mut ana, case, json!({ "request_id": "try-1" })), could_not_send("GitHub may have filed this report. Check My reports before trying again."));
+    assert_eq!(fake.github.comment_bodies(7).len(), 1, "GitHub added it");
+
+    // Try again as a new issue: the comment the first try added is the report, and #7 gets no labels.
+    let again = reviewed_send(&mut ana, draft, json!({ "request_id": "try-1" })).unwrap();
+    assert_eq!(again["issue"], json!(7), "{again}");
+    assert_eq!((fake.github.issue_count(), fake.github.labels(7).len()), (7, 0), "no new issue, and the issue the comment went on keeps its labels");
 }
 
 #[test]
