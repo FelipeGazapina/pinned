@@ -442,9 +442,9 @@ fn serve_now(shared: &Shared, method: Method, uri: Uri, headers: HeaderMap, body
             let Some(title) = sent["title"].as_str().filter(|t| !t.is_empty()) else {
                 return reply(StatusCode::UNPROCESSABLE_ENTITY, json!({ "message": "Validation Failed" }));
             };
-            let labels = sent["labels"].as_array().map(|l| l.iter().filter_map(|l| l.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+            // The hub's token has no push access, so GitHub drops any labels sent here without an error.
             let at = repo.clock();
-            let issue = StoredIssue { title: title.into(), body: sent["body"].as_str().unwrap_or_default().into(), labels, open: true, state_reason: None, closed_at: None, comments: vec![], timeline: vec![], locked: false, pull: false, login: HUB_LOGIN.into(), created_at: at.clone(), updated_at: at };
+            let issue = StoredIssue { title: title.into(), body: sent["body"].as_str().unwrap_or_default().into(), labels: vec![], open: true, state_reason: None, closed_at: None, comments: vec![], timeline: vec![], locked: false, pull: false, login: HUB_LOGIN.into(), created_at: at.clone(), updated_at: at };
             repo.issues.push(issue.clone());
             reply(StatusCode::CREATED, issue_json(repo.issues.len(), &issue))
         }
@@ -481,6 +481,18 @@ fn serve_now(shared: &Shared, method: Method, uri: Uri, headers: HeaderMap, body
             let id = repo.comment(n as u64, HUB_LOGIN, &association, text, None).expect("the issue exists");
             let made = repo.issues[n - 1].comments.last().cloned().expect("just added");
             reply(StatusCode::CREATED, json!({ "id": id, "body": made.body, "created_at": made.created_at, "author_association": made.association, "user": { "login": made.login } }))
+        }
+        ("POST", ["repos", _, _, "issues", _, "labels"]) => {
+            let Some(n) = number_at(4, &repo) else { return not_found() };
+            let at = repo.clock();
+            let issue = &mut repo.issues[n - 1];
+            for label in sent["labels"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                if !issue.labels.iter().any(|l| l == label) {
+                    issue.labels.push(label.into());
+                }
+            }
+            issue.updated_at = at;
+            reply(StatusCode::OK, Value::Array(issue.labels.iter().map(|name| json!({ "name": name })).collect()))
         }
         ("GET", ["repos", _, _, "issues", _, "comments"]) => {
             let Some(n) = number_at(4, &repo) else { return not_found() };

@@ -277,8 +277,17 @@ impl Github {
         Ok(self.client().post_as(AGENT, path, body).await?)
     }
 
+    /// GitHub drops the labels of a new issue, without an error, when the token has no push access to the
+    /// repository, so they go on in a second call, which needs Issues: write alone. The issue stands when that
+    /// call fails.
     pub async fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<Issue> {
-        decode(self.post(&format!("/repos/{}/issues", self.repo), &json!({ "title": title, "body": body, "labels": labels })).await?)
+        let issue: Issue = decode(self.post(&format!("/repos/{}/issues", self.repo), &json!({ "title": title, "body": body })).await?)?;
+        if !labels.is_empty() {
+            if let Err(e) = self.post(&format!("/repos/{}/issues/{}/labels", self.repo, issue.number), &json!({ "labels": labels })).await {
+                eprintln!("pinned-server: labels on GitHub issue #{} failed: {e}", issue.number);
+            }
+        }
+        Ok(issue)
     }
 
     /// The id of the comment it adds.
@@ -585,6 +594,7 @@ mod tests {
             logged.iter().map(|r| (r.method.as_str(), r.path.as_str())).collect::<Vec<_>>(),
             [
                 ("POST", "/repos/acme/app/issues"),
+                ("POST", "/repos/acme/app/issues/1/labels"),
                 ("POST", "/repos/acme/app/issues/1/comments"),
                 ("GET", "/repos/acme/app/issues/1"),
                 ("GET", "/repos/acme/app/issues/1"),
