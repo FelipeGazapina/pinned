@@ -1,0 +1,353 @@
+//! Needs you cards on the hub: a Captain or the global orchestrator puts a card up from its
+//! machine, the account's owner answers it in the app, and nothing of it reaches another account,
+//! a session of another scope, or a machine's answer.
+use super::*;
+
+const SITE: &str = "github.com/acme/site";
+const API: &str = "github.com/acme/api";
+const WEB: &str = "github.com/acme/web";
+const KEY: &str = "ghp_EXAMPLEexample0123456789EXAMPLEexample";
+const SCOPE_FULL: &str = "10 cards from this project wait on the user; close some first";
+const ACCOUNT_FULL: &str = "40 cards wait on the user; close some first";
+const NOT_AN_ASKER: &str = "only the global orchestrator or a Captain asks the user with a card";
+const NO_SESSION: &str = "this machine runs no session in that tab";
+
+/// A tab as a node reports it, with `extra`'s fields on top.
+fn tab(id: &str, cwd: &str, session: &str, extra: Value) -> Value {
+    let mut tab = json!({ "id": id, "cwd": cwd, "bypass": false, "running": true, "status": "working", "title": null, "message": null, "resume_at": null, "opened": 1, "session": session });
+    tab.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    tab
+}
+
+fn captain(id: &str, cwd: &str, session: &str) -> Value {
+    tab(id, cwd, session, json!({ "role": "orchestrator" }))
+}
+
+/// A card `id` of two questions.
+fn card(id: &str) -> Value {
+    json!({
+        "id": id, "group": "acme", "tag": "#723", "title": "Send the notice?", "ctx": ["The fix shipped."],
+        "qs": [
+            { "id": "send", "q": "Send the notice?", "opts": [{ "label": "Send" }, { "label": "Not yet" }], "rec": 0 },
+            { "id": "when", "q": "When?", "opts": [{ "label": "Today" }, { "label": "Monday" }] },
+        ],
+    })
+}
+
+fn choice(question: &str, option: Option<u8>) -> Value {
+    json!({ "kind": "choice", "question": question, "option": option })
+}
+
+fn close(tab: &str, repo: Option<&str>, ids: &[&str]) -> Value {
+    let mut call = json!({ "cmd": "close_asks", "tab": tab, "ids": ids });
+    if let Some(repo) = repo {
+        call["repo"] = json!(repo);
+    }
+    call
+}
+
+/// Ana's app and her machine `ana-mac`, which runs Captains of SITE in `tab-cap` (session `cap-1`)
+/// and `tab-cap2` (`cap-2`), of API in `tab-api` and of WEB in `tab-web`, a Captain of a folder
+/// with no remote in `tab-docs`, the global orchestrator in `tab-go` and a worker in `tab-w`.
+struct Cards {
+    hub: TestHub,
+    ana: Client,
+    ana_token: String,
+    ana_id: String,
+    mac: RawMachine,
+    mac_id: String,
+}
+
+impl Cards {
+    fn start(name: &str) -> Cards {
+        let hub = TestHub::start(name);
+        let (ana_token, ana_id, mut ana) = signed_in(&hub.url, "ana@example.test");
+        let (machine, token) = account::register_machine(&hub.url, &ana_token, "ana-mac", "linux").unwrap();
+        let mac = RawMachine::start_with(&hub.url, &token, vec![json!({ "kind": "tabs", "tabs": Cards::tabs(true) })], |_| RawReply::Ok(Value::Null));
+        ana.wait("ana-mac's tabs", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().is_some_and(|t| t.len() == 7));
+        ana.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+        Cards { hub, ana, ana_token, ana_id, mac, mac_id: machine.id }
+    }
+
+    /// The machine's tabs, with or without the first Captain of SITE.
+    fn tabs(with_cap: bool) -> Vec<Value> {
+        let mut tabs = vec![
+            captain("tab-cap2", "/a/site", "cap-2"),
+            captain("tab-api", "/a/api", "api-1"),
+            captain("tab-web", "/a/web", "web-1"),
+            captain("tab-docs", "/a/docs", "docs-1"),
+            tab("tab-go", "/a", "go-1", json!({ "orchestrator_global": true })),
+            tab("tab-w", "/a/site", "w-1", json!({ "role": "worker" })),
+        ];
+        if with_cap {
+            tabs.insert(0, captain("tab-cap", "/a/site", "cap-1"));
+        }
+        tabs
+    }
+
+    /// The machine reports its tabs again without `tab-cap`, as when that Captain's session ended.
+    fn end_first_captain(&mut self) {
+        self.mac.outbox.lock().unwrap().push(json!({ "type": "event", "event": { "kind": "tabs", "tabs": Cards::tabs(false) } }));
+        self.ana.wait("ana-mac's tabs without tab-cap", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().is_some_and(|t| t.len() == 6));
+    }
+
+    fn ask(&self, tab: &str, repo: Option<&str>, card: Value) -> Result<Value, String> {
+        let mut call = json!({ "cmd": "ask", "tab": tab, "card": card });
+        if let Some(repo) = repo {
+            call["repo"] = json!(repo);
+        }
+        self.mac.ask(call)
+    }
+
+    /// The first Captain of SITE asks.
+    fn captain_asks(&self, card: Value) -> Result<Value, String> {
+        self.ask("tab-cap", Some(SITE), card)
+    }
+
+    fn answer(&mut self, id: &Value, reply: Value) -> Result<Value, String> {
+        self.ana.hub(json!({ "cmd": "answer_ask", "id": id, "reply": reply }))
+    }
+
+    /// The card of hub id `id` as ana's app lists it.
+    fn listed(&mut self, id: &Value) -> Value {
+        let all = self.ana.hub(json!({ "cmd": "asks" })).unwrap();
+        all.as_array().unwrap().iter().find(|c| &c["id"] == id).cloned().unwrap_or(Value::Null)
+    }
+
+    /// Each answer of card `id`: its question, its choice and its rev.
+    fn answers(&mut self, id: &Value) -> Vec<(String, Value, u64)> {
+        let card = self.listed(id);
+        card["answers"].as_array().unwrap().iter().map(|a| (a["question"].as_str().unwrap().to_owned(), a["choice"].clone(), a["rev"].as_u64().unwrap())).collect()
+    }
+
+    fn count(&self, sql: &str) -> String {
+        first_text(&self.hub, sql)
+    }
+}
+
+#[test]
+fn another_account_cannot_list_answer_or_close_a_card_and_only_the_owner_answers_it_in_the_app() {
+    let mut c = Cards::start("asks_accounts");
+    let asked = c.captain_asks(card("r5-aviso")).unwrap();
+    assert_eq!((&asked["kept"], &asked["dropped"]), (&json!([]), &json!([])), "{asked}");
+    let id = asked["id"].clone();
+    let pushed = c.ana.wait("the card in ana's app", |f| f["type"] == "asks" && f["items"][0]["id"] == id);
+    let item = &pushed["items"][0];
+    assert_eq!((&item["scope"], &item["card"], &item["state"], &item["answers"], &item["note"]), (&json!("captain:github.com/acme/site"), &card("r5-aviso"), &json!({ "kind": "open" }), &json!([]), &json!("")));
+    assert_eq!(item["asker"], json!({ "kind": "session", "machine": c.mac_id, "machine_name": "ana-mac", "tab": "tab-cap", "role": "captain", "project": SITE }));
+
+    let (bob_token, _, mut bob) = signed_in(&c.hub.url, "bob@example.test");
+    let (_, bob_mac_token) = account::register_machine(&c.hub.url, &bob_token, "bob-mac", "linux").unwrap();
+    let bob_mac = RawMachine::start_with(&c.hub.url, &bob_mac_token, vec![json!({ "kind": "tabs", "tabs": [captain("tab-cap", "/b/site", "bob-1")] })], |_| RawReply::Ok(Value::Null));
+    bob.wait("bob-mac's tabs", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().is_some_and(|t| t.len() == 1));
+    bob.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    assert_eq!(bob.hub(json!({ "cmd": "asks" })), Ok(json!([])), "bob's app lists none of ana's cards");
+    assert_eq!(bob.hub(json!({ "cmd": "answer_ask", "id": id, "reply": choice("send", Some(0)) })), Err("this account has no such card".into()));
+    assert_eq!(bob.hub(json!({ "cmd": "answer_ask", "id": id, "reply": { "kind": "note", "text": "hi" } })), Err("this account has no such card".into()));
+    assert_eq!(bob.hub(close("tab-cap", Some(SITE), &["r5-aviso"])), Err("only the session that asked closes its cards".into()));
+    assert_eq!(bob_mac.ask(json!({ "cmd": "asks", "tab": "tab-cap", "repo": SITE })), Ok(json!([])), "the same repo on bob's machine is bob's own scope");
+    assert_eq!(bob_mac.ask(close("tab-cap", Some(SITE), &["r5-aviso"])), Err("id 1 names no card of this session's scope".into()));
+    assert!(mentioning(&mut bob, "r5-aviso").is_empty(), "bob's app never heard of ana's card");
+
+    assert_eq!(c.mac.ask(json!({ "cmd": "answer_ask", "id": id, "reply": choice("send", Some(0)) })), Err("only the account's owner answers a card, in the app".into()));
+    assert_eq!(bob_mac.ask(json!({ "cmd": "answer_ask", "id": id, "reply": choice("send", Some(0)) })), Err("only the account's owner answers a card, in the app".into()));
+    assert_eq!(c.answers(&id), vec![], "no machine answered");
+
+    let (other_login, _) = account::login(&c.hub.url, "ana@example.test", "correct horse").unwrap();
+    let mut other_app = Client::connect(&c.hub.url, &other_login);
+    other_app.wait("hello", |f| f["type"] == "hello");
+    assert_eq!(other_app.hub(json!({ "cmd": "answer_ask", "id": id, "reply": choice("send", Some(0)) })), Err(LOCKED.into()), "a login of the account answers only once unlocked");
+
+    let answered = c.answer(&id, choice("send", Some(0))).unwrap();
+    assert_eq!((&answered["id"], &answered["answers"][0]["question"], &answered["answers"][0]["choice"], &answered["answers"][0]["rev"], &answered["answers"][0]["by"]), (&id, &json!("send"), &json!(0), &json!(1), &json!("you")));
+    c.ana.wait("the answer in ana's app", |f| f["type"] == "asks" && f["items"][0]["answers"][0]["choice"] == 0);
+    assert_eq!(c.listed(&id)["state"], json!({ "kind": "open" }));
+}
+
+#[test]
+fn a_replaced_card_keeps_an_answer_only_while_its_question_and_its_options_in_order_read_the_same() {
+    let mut c = Cards::start("asks_replace");
+    let id = c.captain_asks(card("r5")).unwrap()["id"].clone();
+    c.answer(&id, choice("send", Some(1))).unwrap();
+    c.answer(&id, choice("when", Some(0))).unwrap();
+    let kept_both = json!({ "id": id, "kept": ["send", "when"], "dropped": [] });
+    assert_eq!(c.captain_asks(card("r5")), Ok(kept_both.clone()), "the same card again changes nothing");
+    let mut more = card("r5");
+    more["ctx"] = json!(["The fix shipped.", "It is on main."]);
+    more["title"] = json!("Send the notice today?");
+    assert_eq!(c.captain_asks(more.clone()), Ok(kept_both), "new context keeps the answers");
+    assert_eq!(c.listed(&id)["card"]["ctx"], json!(["The fix shipped.", "It is on main."]));
+    assert_eq!(c.answers(&id), vec![("send".into(), json!(1), 1), ("when".into(), json!(0), 1)]);
+
+    let mut reworded = more.clone();
+    reworded["qs"][0]["q"] = json!("Send the notice now?");
+    assert_eq!(c.captain_asks(reworded.clone()), Ok(json!({ "id": id, "kept": ["when"], "dropped": ["send"] })), "a changed question drops its answer");
+    assert_eq!(c.answers(&id), vec![("when".into(), json!(0), 1)]);
+
+    c.answer(&id, choice("send", Some(1))).unwrap();
+    let mut relabeled = reworded.clone();
+    relabeled["qs"][0]["opts"][1]["label"] = json!("Later");
+    assert_eq!(c.captain_asks(relabeled.clone()), Ok(json!({ "id": id, "kept": ["when"], "dropped": ["send"] })), "a changed label drops its question's answer");
+    assert_eq!(c.answers(&id), vec![("when".into(), json!(0), 1)]);
+
+    c.answer(&id, choice("send", Some(1))).unwrap();
+    assert_eq!(c.answers(&id), vec![("send".into(), json!(1), 3), ("when".into(), json!(0), 1)], "a new answer after a drop takes the next rev");
+    let mut reordered = relabeled.clone();
+    reordered["qs"][0]["opts"] = json!([{ "label": "Later" }, { "label": "Send" }]);
+    assert_eq!(c.captain_asks(reordered), Ok(json!({ "id": id, "kept": ["when"], "dropped": ["send"] })), "a reorder drops the answer: index 1 now means another action");
+    assert_eq!(c.answers(&id), vec![("when".into(), json!(0), 1)]);
+
+    let mut fewer = card("r5");
+    fewer["qs"] = json!([fewer["qs"][0].clone()]);
+    assert_eq!(c.captain_asks(fewer), Ok(json!({ "id": id, "kept": [], "dropped": ["when"] })), "a question left out drops its answer");
+    assert_eq!(c.answers(&id), vec![]);
+}
+
+#[test]
+fn a_card_belongs_to_its_live_session_and_a_closed_id_is_refused() {
+    let mut c = Cards::start("asks_owner");
+    c.captain_asks(card("r5")).unwrap();
+    let taken = "card r5 belongs to another live session; use a new id";
+    assert_eq!(c.ask("tab-cap2", Some(SITE), card("r5")), Err(taken.into()), "another Captain of the project may not replace it");
+    assert_eq!(c.mac.ask(close("tab-cap2", Some(SITE), &["r5"])), Err(taken.into()), "nor close it");
+    let id = c.captain_asks(card("r5")).unwrap()["id"].clone();
+    assert_eq!(c.listed(&id)["state"], json!({ "kind": "open" }));
+
+    assert_eq!(c.mac.ask(close("tab-cap", Some(SITE), &["r5"])), Ok(Value::Null), "the session that asked closes it");
+    assert_eq!(c.listed(&id)["state"]["how"], "done");
+    let closed = "card r5 is closed; use a new id";
+    assert_eq!(c.captain_asks(card("r5")), Err(closed.into()), "a closed id is never used again");
+    assert_eq!(c.ask("tab-cap2", Some(SITE), card("r5")), Err(closed.into()));
+    assert_eq!(c.mac.ask(close("tab-cap", Some(SITE), &["r5"])), Ok(Value::Null), "closing it again changes nothing");
+
+    let six = c.captain_asks(card("r6")).unwrap()["id"].clone();
+    assert_eq!(c.mac.ask(json!({ "cmd": "close_asks", "tab": "tab-cap", "repo": SITE, "ids": ["r6"], "withdraw": true })), Ok(Value::Null));
+    assert_eq!(c.listed(&six)["state"]["how"], "withdrawn");
+
+    let seven = c.captain_asks(card("r7")).unwrap()["id"].clone();
+    c.end_first_captain();
+    assert_eq!(c.ask("tab-cap2", Some(SITE), card("r7")).unwrap()["id"], seven, "once the session that asked is gone, another Captain of the project takes its card");
+    assert_eq!(c.listed(&seven)["asker"]["tab"], "tab-cap2");
+    assert_eq!(c.mac.ask(close("tab-cap2", Some(SITE), &["r7"])), Ok(Value::Null));
+}
+
+#[test]
+fn an_eleventh_open_card_in_one_scope_and_a_forty_first_in_the_account_are_refused() {
+    let mut c = Cards::start("asks_caps");
+    for n in 0..10 {
+        c.captain_asks(card(&format!("c{n}"))).unwrap();
+    }
+    assert_eq!(c.captain_asks(card("c10")), Err(SCOPE_FULL.into()));
+    assert!(c.captain_asks(card("c3")).is_ok(), "a replace adds no card");
+    c.mac.ask(close("tab-cap", Some(SITE), &["c0"])).unwrap();
+    assert!(c.captain_asks(card("c10")).is_ok(), "a closed card leaves room");
+    assert_eq!(c.captain_asks(card("c11")), Err(SCOPE_FULL.into()));
+
+    for (tab, repo) in [("tab-go", None), ("tab-docs", None), ("tab-api", Some(API))] {
+        for n in 0..10 {
+            c.ask(tab, repo, card(&format!("c{n}"))).unwrap_or_else(|e| panic!("{tab} c{n}: {e}"));
+        }
+    }
+    assert_eq!(c.ask("tab-web", Some(WEB), card("c0")), Err(ACCOUNT_FULL.into()), "the 41st open card of the account");
+    let all = c.ana.hub(json!({ "cmd": "asks" })).unwrap();
+    let open = all.as_array().unwrap().iter().filter(|a| a["state"]["kind"] == "open").count();
+    assert_eq!(open, 40);
+    c.ask("tab-go", None, card("c0")).unwrap();
+    c.mac.ask(close("tab-go", None, &["c0"])).unwrap();
+    assert!(c.ask("tab-web", Some(WEB), card("c0")).is_ok(), "a closed card leaves room in the account");
+}
+
+#[test]
+fn a_machine_asks_lists_and_closes_only_for_a_session_it_runs_and_no_refusal_quotes_what_was_sent() {
+    let mut c = Cards::start("asks_machines");
+    let docs = c.ask("tab-docs", None, card("d1")).unwrap()["id"].clone();
+    assert_eq!(c.listed(&docs)["scope"], json!(format!("captain:{}:/a/docs", c.mac_id)), "a folder with no remote is its machine's");
+    assert_eq!(c.listed(&docs)["asker"]["project"], Value::Null);
+    let go = c.ask("tab-go", None, card("g1")).unwrap()["id"].clone();
+    assert_eq!((&c.listed(&go)["scope"], &c.listed(&go)["asker"]["role"]), (&json!("orchestrator"), &json!("global_orchestrator")));
+
+    let (_, spare_token) = account::register_machine(&c.hub.url, &c.ana_token, "ana-spare", "linux").unwrap();
+    let spare = RawMachine::start_with(&c.hub.url, &spare_token, vec![json!({ "kind": "tabs", "tabs": [captain("tab-spare", "/a/docs", "spare-1"), tab("tab-plain", "/a/docs", "plain-1", json!({}))] })], |_| RawReply::Ok(Value::Null));
+    c.ana.wait("ana-spare's tabs", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().is_some_and(|t| t.len() == 2));
+    assert_eq!(spare.ask(json!({ "cmd": "ask", "tab": "tab-docs", "card": card("d2") })), Err(NO_SESSION.into()), "a machine asks only for a session it runs");
+    assert_eq!(spare.ask(json!({ "cmd": "asks", "tab": "tab-docs" })), Err(NO_SESSION.into()));
+    assert_eq!(spare.ask(close("tab-docs", None, &["d1"])), Err(NO_SESSION.into()));
+    assert_eq!(spare.ask(json!({ "cmd": "asks", "tab": "tab-spare" })), Ok(json!([])), "the same folder on another machine is another scope");
+    assert_eq!(spare.ask(close("tab-spare", None, &["d1"])), Err("id 1 names no card of this session's scope".into()));
+    assert_eq!(c.mac.ask(json!({ "cmd": "asks", "tab": "tab-docs" })).unwrap().as_array().unwrap().iter().map(|a| a["card"]["id"].clone()).collect::<Vec<_>>(), [json!("d1")], "a session lists its scope's cards only");
+    assert_eq!(c.mac.ask(json!({ "cmd": "asks" })), Err("a machine lists the cards of one of its sessions: name its tab".into()));
+
+    assert_eq!(spare.ask(json!({ "cmd": "ask", "tab": "tab-plain", "card": card("p1") })), Err(NOT_AN_ASKER.into()));
+    assert_eq!(c.ask("tab-w", Some(SITE), card("w1")), Err(NOT_AN_ASKER.into()), "a worker asks its Captain, not the user");
+    assert_eq!(c.mac.ask(json!({ "cmd": "asks", "tab": "tab-w", "repo": SITE })), Err(NOT_AN_ASKER.into()));
+    assert_eq!(c.mac.ask(close("tab-w", Some(SITE), &["d1"])), Err(NOT_AN_ASKER.into()));
+    assert_eq!(c.ana.hub(json!({ "cmd": "ask", "tab": "tab-cap", "card": card("u1") })), Err("only a Captain or the global orchestrator asks, from its machine".into()));
+    assert_eq!(c.ana.hub(close("tab-docs", None, &["d1"])), Err("only the session that asked closes its cards".into()));
+
+    let mut keyed = card("k1");
+    keyed["ctx"] = json!(["The fix shipped.", format!("export GITHUB_TOKEN={KEY}")]);
+    let mut upper = card("k1");
+    upper["id"] = json!(KEY);
+    let refusals = [
+        (spare.ask(json!({ "cmd": "ask", "tab": KEY, "card": card("k1") })), NO_SESSION),
+        (c.ask("tab-cap", Some(KEY), card("k1")), "the repo names no repository"),
+        (c.ask("tab-cap", Some(SITE), keyed), "ctx line 2 looks like a key"),
+        (c.ask("tab-cap", Some(SITE), upper), "id: 1 to 40 characters from a-z, 0-9 and -"),
+        (c.mac.ask(close("tab-docs", None, &["d1", KEY])), "id 2 names no card of this session's scope"),
+        (c.mac.ask(json!({ "cmd": "asks", "tab": KEY })), NO_SESSION),
+        (c.answer(&json!(KEY), choice("send", Some(0))), "this account has no such card"),
+        (c.answer(&docs, choice(KEY, Some(0))), "this card has no such question"),
+        (c.answer(&docs, choice("send", Some(7))), "this question has no such option"),
+    ];
+    for (refusal, expected) in refusals {
+        assert_eq!(refusal, Err(expected.to_owned()));
+    }
+    assert_eq!(c.listed(&docs)["state"], json!({ "kind": "open" }), "the refused close of d1 and a key closed nothing");
+    assert!(mentioning(&mut c.ana, "EXAMPLEexample").is_empty(), "no key reached the app");
+}
+
+#[test]
+fn a_note_that_looks_like_a_key_is_refused_stored_nowhere_and_never_delivered() {
+    let mut c = Cards::start("asks_note");
+    let id = c.captain_asks(card("r5")).unwrap()["id"].clone();
+    let refused = "the note looks like a password or key; it was not saved or sent";
+    for note in [format!("use {KEY} for it"), format!("manda amanhã\n{KEY}"), "senha: hunter2".into(), format!("Bearer {KEY}")] {
+        assert_eq!(c.answer(&id, json!({ "kind": "note", "text": note })), Err(refused.into()), "{note}");
+    }
+    assert_eq!(c.listed(&id)["note"], "");
+    assert_eq!(c.count("select count(*)::text from asks where note <> '' or note_rev <> 0"), "0", "nothing of the note was stored");
+    assert_eq!(c.count("select count(*)::text from asks where card::text like '%EXAMPLE%' or note like '%EXAMPLE%' or note like '%hunter2%'"), "0");
+    assert_eq!(c.mac.calls("notice"), 0, "nothing was delivered to the session");
+    assert!(mentioning(&mut c.ana, "EXAMPLEexample").is_empty() && mentioning(&mut c.ana, "hunter2").is_empty(), "no key went back to the app");
+
+    let kept = c.answer(&id, json!({ "kind": "note", "text": "manda amanhã, task-5052 is done" })).unwrap();
+    assert_eq!(kept["note"], "manda amanhã, task-5052 is done");
+    assert_eq!(c.listed(&id)["note"], "manda amanhã, task-5052 is done");
+    assert_eq!(c.count("select note_rev::text from asks"), "1");
+}
+
+#[test]
+fn deleting_an_account_or_a_team_drops_its_cards_and_their_answers() {
+    let mut c = Cards::start("asks_delete");
+    let id = c.captain_asks(card("r5")).unwrap()["id"].clone();
+    c.answer(&id, choice("send", Some(0))).unwrap();
+    let ana = uuid::Uuid::parse_str(&c.ana_id).unwrap();
+    let team = c.hub.runtime.block_on(pinned_server::teams::db::create_team(&c.hub.hub().db, ana, "acme")).unwrap();
+    let team_card = uuid::Uuid::new_v4();
+    admin_on(
+        &c.hub.database,
+        &format!(
+            "insert into asks (id, account, scope, key, machine, tab, role, card) values ('{team_card}', '{team}', 'orchestrator', 't1', '{}', 'tab-go', 'global_orchestrator', '{}');
+             insert into ask_answers (ask, question, q, opts, choice, rev) values ('{team_card}', 'send', 'Send the notice?', '[\"Send\", \"Not yet\"]', 0, 1)",
+            c.mac_id,
+            card("t1")
+        ),
+    );
+    let rows = |c: &Cards| (c.count("select count(*)::text from asks"), c.count("select count(*)::text from ask_answers"));
+    assert_eq!(rows(&c), ("2".into(), "2".into()));
+    admin_on(&c.hub.database, &format!("delete from accounts where id = '{team}'"));
+    assert_eq!(rows(&c), ("1".into(), "1".into()), "the team's card and answer went with it");
+    assert_eq!(c.count(&format!("select key from asks where account = '{ana}'")), "r5", "ana's stayed");
+    admin_on(&c.hub.database, &format!("delete from accounts where id = '{ana}'"));
+    assert_eq!(rows(&c), ("0".into(), "0".into()), "ana's card and answer went with her account");
+}

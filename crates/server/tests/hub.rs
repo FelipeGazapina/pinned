@@ -15401,6 +15401,8 @@ mod reports;
 mod reports_poller;
 #[path = "hub/plans.rs"]
 mod plans;
+#[path = "hub/needs_you.rs"]
+mod needs_you;
 #[path = "hub/telemetry.rs"]
 mod telemetry;
 
