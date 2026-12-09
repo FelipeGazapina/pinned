@@ -2262,6 +2262,14 @@ mod tests {
     }
 
     #[test]
+    fn the_hub_names_the_card_and_questions_whose_untyped_answers_a_tab_takes_back() {
+        let sent = json!({ "cmd": "recall_notices", "tab": "tab-2", "card": "6f1c", "questions": ["send", "when"] });
+        let call: Call = serde_json::from_value(sent.clone()).expect("a machine reads recall_notices");
+        assert!(call.only_the_hub_sends(), "a client never sends it");
+        assert_eq!(serde_json::to_value(call).unwrap(), sent);
+    }
+
+    #[test]
     fn an_answer_names_the_version_of_the_card_it_answers_and_an_older_apps_names_none() {
         let reply = json!({ "kind": "choice", "question": "send", "option": 1 });
         for call in [json!({ "cmd": "answer_ask", "id": "6f1c", "reply": reply, "version": 3 }), json!({ "cmd": "answer_ask", "id": "6f1c", "reply": reply })] {

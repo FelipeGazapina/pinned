@@ -22712,6 +22712,60 @@ Review each worker's diff before you accept its work.";
         assert_eq!(*calls.lock().unwrap(), [dropped], "a confirmation's notice and one for no session are not the hub's to hold again");
     }
 
+    #[test]
+    fn a_replaced_cards_untyped_answers_to_a_changed_question_leave_the_queue_free_to_come_again_and_a_kept_questions_answer_stays() {
+        let m = machine();
+        let tab = m.open_tab(None, false).unwrap();
+        m.record_session(&tab, "cap-1".into(), None);
+        for id in ["ask:6f1c:send:1", "ask:6f1c:send:2", "ask:6f1c:when:1"] {
+            assert_eq!(notice_call(&m, &tab, Some("cap-1"), id), Ok(json!(true)));
+        }
+        assert_eq!(recall_call(&m, &tab, "6f1c", &["send"]), Ok(json!({ "send": "removed" })));
+        assert_eq!(m.view(&tab).unwrap().queued, 1, "only the kept question's answer waits");
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "ask:6f1c:send:2"), Ok(json!(true)));
+        assert_eq!(m.view(&tab).unwrap().queued, 2, "its key is free, so the same notice is queued again");
+        assert_eq!(
+            m.take_notices(&turn_done(&tab, "cap-1")).0,
+            "[pinned] The user approved your remove_machine request (ask:6f1c:when:1): done.\n[pinned] The user approved your remove_machine request (ask:6f1c:send:2): done."
+        );
+    }
+
+    #[test]
+    fn a_replaced_cards_answer_already_typed_or_read_by_a_hook_now_counts_as_typed_and_its_untyped_rev_still_leaves() {
+        let m = machine();
+        let tab = m.open_tab(None, false).unwrap();
+        m.record_session(&tab, "cap-1".into(), None);
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "ask:6f1c:send:1"), Ok(json!(true)));
+        let (_, taken) = m.take_notices(&turn_done(&tab, "cap-1"));
+        m.handed(taken.unwrap(), true);
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "ask:6f1c:when:1"), Ok(json!(true)));
+        let (reading, _) = m.take_notices(&turn_done(&tab, "cap-1"));
+        assert_eq!(reading, "[pinned] The user approved your remove_machine request (ask:6f1c:when:1): done.", "a hook reads it now");
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "ask:6f1c:send:2"), Ok(json!(true)));
+        assert_eq!(recall_call(&m, &tab, "6f1c", &["send", "when"]), Ok(json!({ "send": "typed", "when": "typed" })));
+        assert_eq!(m.view(&tab).unwrap().queued, 1, "the rev of send that waited left; the one a hook reads stays");
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "ask:6f1c:send:1"), Ok(json!(true)));
+        assert_eq!(m.view(&tab).unwrap().queued, 1, "a typed notice's key stays taken");
+    }
+
+    #[test]
+    fn a_question_whose_answer_this_tab_never_queued_is_unknown_and_another_cards_or_tabs_notice_stays() {
+        let m = machine();
+        let (tab, other) = (m.open_tab(None, false).unwrap(), m.open_tab(None, false).unwrap());
+        m.record_session(&tab, "cap-1".into(), None);
+        m.record_session(&other, "cap-2".into(), None);
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "ask:9a9a:send:1"), Ok(json!(true)));
+        assert_eq!(notice_call(&m, &other, Some("cap-2"), "ask:6f1c:send:1"), Ok(json!(true)));
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "ask:6f1c:sender:1"), Ok(json!(true)));
+        assert_eq!(recall_call(&m, &tab, "6f1c", &["send"]), Ok(json!({ "send": "unknown" })));
+        assert_eq!((m.view(&tab).unwrap().queued, m.view(&other).unwrap().queued), (2, 1), "nothing else left a queue");
+    }
+
+    fn recall_call(m: &Machine, tab: &str, card: &str, questions: &[&str]) -> Result<Value, String> {
+        let call = json!({ "cmd": "recall_notices", "tab": tab, "card": card, "questions": questions });
+        m.call(serde_json::from_value(call).map_err(|e| e.to_string())?)
+    }
+
     fn notice_call(m: &Machine, tab: &str, session: Option<&str>, id: &str) -> Result<Value, String> {
         m.call(Call::Notice { tab: tab.into(), session: session.map(Into::into), text: format!("[pinned] The user approved your remove_machine request ({id}): done."), id: id.into() })
     }

@@ -1102,3 +1102,146 @@ fn an_answer_a_clear_dropped_shows_held_is_typed_into_no_other_session_and_once_
     let screen = ana.output(&m, &captain);
     assert_eq!(screen.matches(picked).count(), 1, "typed once into cap-1: {screen:?}");
 }
+
+/// A node of ana's, run as `Node::resume` runs it, whose Captain of SITE runs `cap-1` in `captain`
+/// with ana's app attached to its tab. Dropped node first, hub last.
+struct LiveCaptain {
+    _node: Node,
+    dir: PathBuf,
+    m: String,
+    captain: String,
+    ana: Client,
+    _hub: TestHub,
+}
+
+impl LiveCaptain {
+    fn start(name: &str) -> LiveCaptain {
+        let hub = TestHub::start(name);
+        let (token, _, mut ana) = signed_in(&hub.url, "ana@example.test");
+        ana.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+        let dir = temp(&name.replace('_', "-"));
+        let project = dir.join("site");
+        origin(&project, "git@github.com:acme/site.git");
+        let project = project.display().to_string();
+        let (machine, machine_token) = account::register_machine(&hub.url, &token, "ana-mac", "linux").unwrap();
+        let m = machine.id.clone();
+        let creds = Credentials { hub: hub.url.clone(), email: "ana@example.test".into(), user_token: token.clone(), machine_id: m.clone(), machine_token };
+        let saved = json!([{ "cwd": project, "session": "cap-1", "env": [["PINNED_ROLE", "orchestrator"], ["PINNED_PROJECT", project]], "bypass": false, "interrupted": false }]);
+        std::fs::write(dir.join("sessions.json"), saved.to_string()).unwrap();
+        // A claude that takes the terminal as claude does, so whatever the node types shows on screen.
+        let machine_of_node = launched(&dir);
+        std::fs::write(dir.join("claude"), "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && { echo '{\"loggedIn\":true}'; exit 0; }\nstty raw -echo\nexec cat\n").unwrap();
+        let link = link::spawn(creds, machine_of_node.clone(), "0.0.0-test");
+        for tab in machine_of_node.restore_tabs() {
+            machine_of_node.start_claude(&tab, 80, 24).unwrap();
+        }
+        let node = Node { machine: machine_of_node, link: Some(link) };
+        node.machine.open_project(project.clone().into());
+        node.machine.listen(|_| Err("unexpected".into())).unwrap();
+        let captain = node.machine.tabs().into_iter().find(|t| t.session.as_deref() == Some("cap-1")).unwrap().id;
+        ana.wait("the Captain's tab at the hub", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().is_some_and(|t| t.iter().any(|t| t["id"] == captain.as_str() && t["session"] == "cap-1")));
+        ana.send(json!({ "type": "attach", "machine": m, "tab": &captain }));
+        LiveCaptain { _node: node, dir, m, captain, ana, _hub: hub }
+    }
+
+    fn turn(&self, status: &str) {
+        hook(&self.dir, json!({ "kind": "agent", "status": status, "tab": self.captain, "session": "cap-1" }));
+    }
+
+    /// The Captain puts `card` up, or replaces it, with its ask_user tool.
+    fn asks(&self, card: Value) -> Value {
+        session_tool(&self.dir, &self.captain, json!({ "name": "ask_user", "card": card })).unwrap()
+    }
+
+    /// The user picks Send for `send` and Monday for `when`, and both wait queued on the node.
+    fn picks_both(&mut self, id: &Value) {
+        self.ana.hub(json!({ "cmd": "answer_ask", "id": id, "reply": choice("send", Some(0)) })).unwrap();
+        self.ana.hub(json!({ "cmd": "answer_ask", "id": id, "reply": choice("when", Some(1)) })).unwrap();
+        self.ana.wait("both picks queued for the Captain", |f| f["type"] == "asks" && f["items"][0]["answers"].as_array().is_some_and(|a| a.len() == 2 && a.iter().all(|a| a["queued"] == true)));
+    }
+
+    fn screen(&mut self) -> String {
+        self.ana.output(&self.m, &self.captain)
+    }
+
+    /// `text` reaches the Captain, which reads it in a turn of its own as claude does, and the idle
+    /// passes after that turn type nothing more.
+    fn reads(&mut self, text: &str) {
+        self.ana.wait_output(&self.m, &self.captain, text);
+        self.turn("working");
+        self.turn("done");
+        std::thread::sleep(Duration::from_millis(2500));
+    }
+}
+
+/// `card` as its Captain replaces it with its question `send` asked otherwise.
+fn send_asked_otherwise(id: &str) -> Value {
+    let mut card = card(id);
+    card["qs"][0]["q"] = json!("Send the notice today?");
+    card
+}
+
+const R8_SEND: &str = "[pinned] You answered card r8-aviso \"Send the notice?\": send = \"Send\" (your recommendation).";
+const R8_WHEN: &str = "[pinned] You answered card r8-aviso \"Send the notice?\": when = \"Monday\".";
+const R8_DISREGARD: &str = "[pinned] Card r8-aviso was replaced: disregard the earlier answer to send.";
+
+#[test]
+fn an_answer_queued_for_a_busy_captain_that_then_changes_its_question_is_never_typed_and_the_kept_questions_answer_is_typed_once() {
+    let mut cap = LiveCaptain::start("asks_recall_queued");
+    cap.turn("working");
+    let id = cap.asks(card("r8-aviso"))["id"].clone();
+    cap.picks_both(&id);
+
+    let replaced = cap.asks(send_asked_otherwise("r8-aviso"));
+    assert_eq!((&replaced["id"], &replaced["kept"], &replaced["dropped"]), (&id, &json!(["when"]), &json!(["send"])));
+    cap.turn("done");
+    cap.reads(R8_WHEN);
+
+    let screen = cap.screen();
+    assert_eq!([R8_SEND, R8_WHEN, R8_DISREGARD].map(|text| screen.matches(text).count()), [0, 1, 0], "only the kept question's answer is typed, once: {screen:?}");
+}
+
+#[test]
+fn a_captain_that_read_an_answer_and_then_changes_its_question_is_told_once_to_disregard_it_and_the_kept_questions_answer_is_not_told_again() {
+    let mut cap = LiveCaptain::start("asks_recall_typed");
+    cap.turn("working");
+    let id = cap.asks(card("r8-aviso"))["id"].clone();
+    cap.picks_both(&id);
+    cap.turn("done");
+    cap.reads(R8_WHEN);
+    assert_eq!(cap.screen().matches(R8_SEND).count(), 1);
+
+    cap.turn("working");
+    let replaced = cap.asks(send_asked_otherwise("r8-aviso"));
+    assert_eq!((&replaced["id"], &replaced["kept"], &replaced["dropped"]), (&id, &json!(["when"]), &json!(["send"])));
+    cap.turn("done");
+    cap.reads(R8_DISREGARD);
+
+    let screen = cap.screen();
+    assert_eq!([R8_SEND, R8_WHEN, R8_DISREGARD].map(|text| screen.matches(text).count()), [1, 1, 1], "each typed once: {screen:?}");
+    assert!(screen.find(R8_SEND) < screen.find(R8_DISREGARD), "the answer comes before the line that takes it back: {screen:?}");
+}
+
+#[test]
+fn a_captain_that_takes_over_a_card_and_changes_a_question_an_older_node_cannot_take_back_is_told_to_disregard_its_answer() {
+    let older = |call: &Value| match call["cmd"].as_str() {
+        Some("notice") => RawReply::Ok(json!(true)),
+        Some("recall_notices") => RawReply::Err("unknown variant `recall_notices`".into()),
+        _ => RawReply::Ok(Value::Null),
+    };
+    let mut c = Cards::start_answering("asks_recall_older_node", older);
+    let id = c.captain_asks(card("r8")).unwrap()["id"].clone();
+    let card_id = id.as_str().unwrap().to_owned();
+    c.answer(&id, choice("send", Some(0))).unwrap();
+    c.answer(&id, choice("when", Some(1))).unwrap();
+    wait_for("both answers queued", || c.count("select count(*)::text from ask_answers where queued_at is not null") == "2");
+    c.stop_first_captain();
+
+    let replaced = c.ask("tab-cap2", Some(SITE), send_asked_otherwise("r8")).unwrap();
+    assert_eq!((&replaced["kept"], &replaced["dropped"]), (&json!(["when"]), &json!(["send"])));
+    let calls = c.mac.calls.lock().unwrap().clone();
+    let recalls: Vec<&Value> = calls.iter().filter(|call| call["cmd"] == "recall_notices").collect();
+    assert_eq!(recalls, [&json!({ "cmd": "recall_notices", "tab": "tab-cap", "card": card_id, "questions": ["send"] })], "the tab that was told takes it back");
+    let disregard = json!({ "cmd": "notice", "tab": "tab-cap2", "session": "cap-2", "id": format!("replaced:{card_id}:send:1"), "text": "[pinned] Card r8 was replaced: disregard the earlier answer to send." });
+    assert_eq!(calls.iter().filter(|call| call["id"].as_str().is_some_and(|id| id.starts_with("replaced:"))).collect::<Vec<_>>(), [&disregard], "the Captain that took the card over is told once");
+}
