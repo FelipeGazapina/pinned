@@ -294,46 +294,96 @@ fn room_close_offered(seat: &TeamSeat) -> bool {
     room_open_offered(seat)
 }
 
-/// A team tool's MCP definition. Each unit writes its own tool's descriptions when it turns it on.
+/// A team tool's MCP definition. Each description says what the tool does, when to call it, when
+/// not to, and what to call instead, so the model picks the right one.
 pub fn definition(name: &str) -> Option<Value> {
     let task_id = json!({ "type": "string", "description": "The task's id, as delegate_task answered it." });
+    let room = json!({ "type": "string", "description": "The room's id. Leave it out when you are in one room. A Captain with more than one room open must name it." });
     let (description, properties, required): (&str, Value, &[&str]) = match name {
-        "task_fix" => ("Send a finished task's review findings back to its worker for one more round.", json!({ "taskId": task_id, "note": { "type": "string" } }), &["taskId"]),
-        "feature_map_read" => ("Read the project's feature map, or one feature.", json!({ "feature": { "type": "string" } }), &[]),
+        "task_fix" => (
+            "Send a finished task's review findings back to the worker that did it, for one more round in the same thread. Use it when a worker's result is close but a review found problems it should fix itself. Not for a result that is wrong at the root: start a new delegate_task with a narrower brief instead.",
+            json!({ "taskId": task_id, "note": { "type": "string", "description": "What you add to the findings, such as which one matters most." } }),
+            &["taskId"],
+        ),
+        "feature_map_read" => (
+            "Read the project's feature map: each feature with the files that make it and what it does. Use it before you brief a worker, to name the files a feature lives in. Not for searching code: use your own search tools for that.",
+            json!({ "feature": { "type": "string", "description": "One feature's name. Leave it out to read them all." } }),
+            &[],
+        ),
         "feature_map_set" => (
-            "Set the files of one feature of the project's feature map.",
-            json!({ "feature": { "type": "string" }, "files": { "type": "array", "items": { "type": "string" } }, "about": { "type": "string" } }),
+            "Set the files of one feature in the project's feature map, and what it does, replacing what the map held for it. Use it after you learn where a feature lives, so later sessions find it without searching. Not for notes about one task: use board_note for those.",
+            json!({
+                "feature": { "type": "string", "description": "The feature's name." },
+                "files": { "type": "array", "items": { "type": "string" }, "description": "Every file of the feature, as paths in the repository." },
+                "about": { "type": "string", "description": "What the feature does, in a sentence." }
+            }),
             &["feature", "files"],
         ),
-        "profile_propose" => ("Propose a worker profile for the user to take or drop.", json!({ "profile": { "type": "object" }, "why": { "type": "string" } }), &["profile"]),
-        "board_note" => ("Leave a note about one file on your Captain's board.", json!({ "file": { "type": "string" }, "text": { "type": "string", "maxLength": crate::board::NOTE_CHARS } }), &["file", "text"]),
-        "board_read" => ("Read your Captain's board, or one task's part of it.", json!({ "taskId": task_id }), &[]),
-        "ask_worker" => ("Ask another worker of your chain a question.", json!({ "taskId": task_id, "question": { "type": "string" } }), &["taskId", "question"]),
-        "room_open" => (
-            "Open one room and seat workers who must read each other while they work. Each seat counts as a worker. If the last seat does not fit, nothing opens. With rounds, each seat posts once per round, and after the last round the synthesis seat posts once more to close the room.",
+        "profile_propose" => (
+            "Propose a worker profile (a named mix of model, effort, tools and prompt) for the user to take or drop in Settings › Way of working. Use it when you keep briefing workers the same way and a profile would save that. It changes nothing until the user takes it. Not for one worker: pass model, options and tools to delegate_task instead.",
+            json!({ "profile": { "type": "object", "description": "The profile, as taste_get lists worker profiles." }, "why": { "type": "string", "description": "Why, in a line the user reads." } }),
+            &["profile"],
+        ),
+        "board_note" => (
+            "Leave a short note about one file on your Captain's board, which the Captain and every other worker of the team read. Use it for what another worker must know about a file: you changed its API, it is half done, or it breaks when touched. Not for talking to someone or asking a question: use room_post in a room, or say it in your reply. Not for durable project facts: use memory_save.",
             json!({
-                "brief": { "type": "string" },
-                "seats": { "type": "array", "items": { "type": "object", "properties": {
-                    "name": { "type": "string" },
-                    "model": { "type": "string" },
-                    "effort": { "type": "string" },
-                    "tools": { "type": "array", "items": { "type": "string" } },
-                    "isolation": { "type": "string", "enum": ["shared", "worktree"] }
+                "file": { "type": "string", "description": "The file's path in the repository." },
+                "text": { "type": "string", "maxLength": crate::board::NOTE_CHARS, "description": "The note." }
+            }),
+            &["file", "text"],
+        ),
+        "board_read" => (
+            "Read your Captain's board: where each worker's task stands, the notes left on files, hand-offs, blocks and spend. Use it before you touch a file another worker may have changed, or to see what the team did so far. Not for one task's own result: use task_status.",
+            json!({ "taskId": { "type": "string", "description": "One task's id, to read only its part. Leave it out for the whole board." } }),
+            &[],
+        ),
+        "ask_worker" => (
+            "Ask another worker of your handoff chain a question, which it answers in its own thread. Use it when you need what that worker knows about its own part. Not for a worker outside your chain: use board_note, or a room when workers must talk as they go.",
+            json!({ "taskId": task_id, "question": { "type": "string", "description": "The question, written so it stands alone." } }),
+            &["taskId", "question"],
+        ),
+        "room_open" => (
+            "Open one room: a shared thread where 2 to 12 workers, called seats, work on one brief and read each other's posts while they work. Use it when the work needs more than one mind talking: a decision with several options to weigh (one seat per option, with rounds and a synthesis seat to compare them); a cross-review (one seat builds, another reviews, and they go back and forth); or a task whose parts depend on each other, such as an API and its client or a schema and its migration, so the workers must agree as they go. Not for work one worker can finish alone, or for parts that never need to talk: call delegate_task once per part instead. Each seat counts as a worker. If the last seat does not fit, nothing opens. With rounds, each seat posts once per round, and after the last round the synthesis seat posts once more to close the room. You are not woken on every post: you hear when a seat finishes, when someone addresses captain, when the user writes in the room, and when the room closes.",
+            json!({
+                "brief": { "type": "string", "description": "What the room must deliver, written so it stands alone: the goal, the options or parts, the files, and how to tell it is done. Every seat reads it." },
+                "seats": { "type": "array", "description": "The workers to seat, 2 to 12. Give each a role in its name or in the brief, such as one option each, or builder and reviewer.", "items": { "type": "object", "properties": {
+                    "name": { "type": "string", "description": "How the others address this seat, up to 40 characters. captain and you are reserved." },
+                    "model": { "type": "string", "description": "A model id, as orchestrator_capabilities lists it. Leave it out for the default." },
+                    "effort": { "type": "string", "description": "Reasoning effort. Leave it out for the project's default." },
+                    "tools": { "type": "array", "items": { "type": "string" }, "description": "The tools this seat may use, as delegate_task's tools." },
+                    "isolation": { "type": "string", "enum": ["shared", "worktree"], "description": "shared, the default, runs in this checkout. worktree gives the seat its own checkout: pass it when seats change files." }
                 }, "required": ["name"] } },
-                "postCap": { "type": "integer", "minimum": 1, "maximum": 200 },
-                "rounds": { "type": "integer", "minimum": 1, "maximum": crate::room::MAX_ROUNDS },
+                "postCap": { "type": "integer", "minimum": 1, "maximum": 200, "description": "The room closes after this many posts. 40 when left out." },
+                "rounds": { "type": "integer", "minimum": 1, "maximum": crate::room::MAX_ROUNDS, "description": "Run the room as a debate of this many rounds, each seat posting once a round. Leave it out for free talk." },
                 "synthesis": { "type": "string", "description": "The name of the seat that writes the synthesis after the last round. Needs rounds." }
             }),
             &["brief", "seats"],
         ),
         "room_post" => (
-            "Say something in the room. A reply that stays only in this session is invisible. End your turn after posting. to names seats, or captain. A retry with the same id posts nothing new.",
-            json!({ "text": { "type": "string" }, "to": { "type": "array", "items": { "type": "string" } }, "room": { "type": "string" }, "id": { "type": "string" } }),
+            "Say something in your room, where the seats and the Captain read it. A reply that stays only in this session is invisible to the room, so everything the room must hear goes through this tool. End your turn after posting: the next posts arrive on their own. to names seats, or captain; left out, it wakes every other seat. A retry with the same id posts nothing new. Not for a lasting note about a file: use board_note. Not to finish your part: use room_done.",
+            json!({
+                "text": { "type": "string", "description": "What you say, up to 8000 characters." },
+                "to": { "type": "array", "items": { "type": "string" }, "description": "The seats to wake, by name, or captain. Leave it out to wake every other seat." },
+                "room": room,
+                "id": { "type": "string", "description": "Your own id for this post, so a retry posts nothing new." }
+            }),
             &["text"],
         ),
-        "room_read" => ("Read the room since a seq, or the whole thread.", json!({ "since": { "type": "integer" }, "room": { "type": "string" } }), &[]),
-        "room_done" => ("Finish your seat with a short summary.", json!({ "summary": { "type": "string" }, "room": { "type": "string" } }), &["summary"]),
-        "room_close" => ("Close the room. Seats still running are stopped.", json!({ "reason": { "type": "string" }, "room": { "type": "string" } }), &[]),
+        "room_read" => (
+            "Read your room's posts since a seq, or the whole thread. Use it to catch up on what was said before you answer, or when a notice says the room moved. New posts addressed to you arrive on their own, so do not call it in a loop to wait.",
+            json!({ "since": { "type": "integer", "description": "Read the posts after this seq. Leave it out for the whole thread." }, "room": room }),
+            &[],
+        ),
+        "room_done" => (
+            "Finish your seat in the room with a short summary of what you did or concluded. Call it once, when your part is done. The Captain hears it. Not to say something mid-work: use room_post.",
+            json!({ "summary": { "type": "string", "description": "What you did or concluded, written so it stands alone." }, "room": room }),
+            &["summary"],
+        ),
+        "room_close" => (
+            "Close the room. Seats still running are stopped. Use it when the room delivered what its brief asked, or when it is stuck and you take the work back. A room with rounds and a synthesis seat closes by itself after the synthesis, so it needs no call. Not to end one seat: that seat calls room_done.",
+            json!({ "reason": { "type": "string", "description": "Why, in a sentence the user reads." }, "room": room }),
+            &[],
+        ),
         _ => return None,
     };
     Some(json!({ "name": name, "description": description, "inputSchema": { "type": "object", "properties": properties, "required": required } }))

@@ -348,7 +348,7 @@ fn delegation_tools() -> Vec<Value> {
     let mut tools = vec![
         json!({
             "name": CAPABILITIES_TOOL,
-            "description": "Call this before the first delegate_task and pick providerInstanceId, model, and options from it. It lists the accounts this machine can run a child agent on, and the access this session inherits.",
+            "description": "Call this before the first delegate_task and pick providerInstanceId, model, and options from it. It lists the accounts this machine can run a child agent on, and the access this session inherits. Use it whenever a worker should run on another account, provider (such as Cursor, Codex or Antigravity), model or effort than this session's. Not to see how earlier workers did: use delegation_stats.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "search": { "type": "string", "description": "Filters accounts and models." } },
@@ -356,7 +356,7 @@ fn delegation_tools() -> Vec<Value> {
         }),
         json!({
             "name": DELEGATE_TOOL,
-            "description": "Start a worker: a child agent on a signed-in account, with the model and effort target names. Called from a pinned thread, the worker is a thread nested under this one, in its own worktree with isolation \"worktree\", that the user can open and steer; the answer names its tabId, and agents lists it. The task ends with the worker's first finished turn, and its summary is that turn's last reply. Claude Code runs in the thread itself; Cursor and Codex run headless and the thread shows their steps. The child receives only task, with no parent history. mode \"async\" (the default) returns at once. The notice is typed automatically only when this session is idle; otherwise the user sends it from the task's card. End your turn and do not poll. mode \"wait\" blocks until the child finishes and returns the task_status body, including summary and error. A wait that times out does not cancel the child. A reply while the child still runs background work is not its answer: the task keeps working, this session gets one notice, and task_status holds the reply so far. When a headless task ends, pinned stops the child, the processes under it and every background shell it started, including a server the task asked it to leave running, so start a long-lived server yourself. A process that a foreground command leaves behind with & can outlive the task.",
+            "description": "Start a worker: a child agent on a signed-in account, with the model and effort target names. Use it to hand off a piece of work one worker can finish alone; for several independent parts, call it once per part. Not for workers that must read each other while they work, such as several options to weigh, a cross-review or parts that depend on each other: a Captain opens a room with room_open instead. Not for a question you can answer with a few reads of your own. Called from a pinned thread, the worker is a thread nested under this one, in its own worktree with isolation \"worktree\", that the user can open and steer; the answer names its tabId, and agents lists it. The task ends with the worker's first finished turn, and its summary is that turn's last reply. Claude Code runs in the thread itself; Cursor and Codex run headless and the thread shows their steps. The child receives only task, with no parent history. mode \"async\" (the default) returns at once. The notice is typed automatically only when this session is idle; otherwise the user sends it from the task's card. End your turn and do not poll. mode \"wait\" blocks until the child finishes and returns the task_status body, including summary and error. A wait that times out does not cancel the child. A reply while the child still runs background work is not its answer: the task keeps working, this session gets one notice, and task_status holds the reply so far. When a headless task ends, pinned stops the child, the processes under it and every background shell it started, including a server the task asked it to leave running, so start a long-lived server yourself. A process that a foreground command leaves behind with & can outlive the task.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -426,7 +426,7 @@ fn delegation_tools() -> Vec<Value> {
         }),
         json!({
             "name": STATUS_TOOL,
-            "description": "The child task's state. Every body has next, which says what to do now. A session does not poll a running task: it ends its turn, and pinned types a notice when the task finishes. A headless task gets no notice, so it calls this again when next says to. Reading a finished task marks its result delivered.",
+            "description": "The child task's state, with its summary and error once it ends. Use it when a notice says a task finished, or when next says to call again. To list every worker at once, use agents. Every body has next, which says what to do now. A session does not poll a running task: it ends its turn, and pinned types a notice when the task finishes. A headless task gets no notice, so it calls this again when next says to. Reading a finished task marks its result delivered.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "taskId": { "type": "string" } },
@@ -435,7 +435,7 @@ fn delegation_tools() -> Vec<Value> {
         }),
         json!({
             "name": CANCEL_TASK_TOOL,
-            "description": "Stop a child task. A finished task keeps its result.",
+            "description": "Stop a child task. Use it when a worker went the wrong way, its work is no longer needed, or the user asks. To retry with a better brief, stop it and start a new delegate_task. A finished task keeps its result.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -447,7 +447,7 @@ fn delegation_tools() -> Vec<Value> {
         }),
         json!({
             "name": REVIEW_TOOL,
-            "description": "Say whether you used a finished task's result: accepted when you kept it, redone when you threw it away or had it done again. delegation_stats counts these per model. pinned marks a task accepted by itself when the pull request its thread watched merges, and redone when you start a task with the same title again; your verdict overrides both.",
+            "description": "Say whether you used a finished task's result, once you decided: accepted when you kept it, redone when you threw it away or had it done again. delegation_stats counts these per model. pinned marks a task accepted by itself when the pull request its thread watched merges, and redone when you start a task with the same title again; your verdict overrides both.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -470,7 +470,7 @@ fn delegation_tools() -> Vec<Value> {
 fn stats_tool() -> Value {
     json!({
         "name": STATS_TOOL,
-        "description": "How delegated tasks went, per model, across every machine of the account (this machine's alone when it has no hub): runs, the share that finished done, median minutes and median cost, the limits that stopped them, and how many results were accepted or redone. Read it before picking a model for a worker.",
+        "description": "How delegated tasks went, per model, across every machine of the account (this machine's alone when it has no hub): runs, the share that finished done, median minutes and median cost, the limits that stopped them, and how many results were accepted or redone. Read it before picking a model for a worker. Not for what this piece of work cost: use work_cost.",
         "inputSchema": {
             "type": "object",
             "properties": { "days": { "type": "number", "enum": [1, 7, 30], "description": "The period, in days. 7 when omitted." } },
@@ -483,7 +483,7 @@ fn reminder_tools() -> Vec<Value> {
         remind_definition(),
         json!({
             "name": LIST_TOOL,
-            "description": "List the reminders still pending, each with its id, time and message.",
+            "description": "List the reminders still pending, each with its id, time and message. Use it before cancel_reminder, or when the user asks what is set.",
             "inputSchema": { "type": "object", "properties": {} },
         }),
         json!({
@@ -513,12 +513,12 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
     [
         (Audience::Spawners, serde_json::json!({
             "name": "agents",
-            "description": "List your workers, each with its tab id, title, status and folder.",
+            "description": "List your workers, each with its tab id, title, status and folder, including the workers they started. Use it to see what still runs before you start more. For one task's result, use task_status. For what they cost, use work_cost.",
             "inputSchema": no_args,
         })),
         (Audience::Spawners, serde_json::json!({
             "name": "work_cost",
-            "description": "What this piece of work cost so far: this session's own cost plus every worker it delegated, theirs in turn, and their Upstash Boxes, whether they ran here, on another machine or in a box. Answers total_usd (own_usd + agents_usd + box_usd), unknown (how many parts have no known cost, such as a Cursor worker: they add nothing to the total, so total_usd is then a floor, never a guess), workers, wall_ms, tokens, and tasks: each worker's id, title, model, machine, state, cost_usd (absent when unknown), box_usd, wall_ms and tokens. With taskId, that task and the workers under it instead.",
+            "description": "What this piece of work cost so far: this session's own cost plus every worker it delegated, theirs in turn, and their Upstash Boxes, whether they ran here, on another machine or in a box. Answers total_usd (own_usd + agents_usd + box_usd), unknown (how many parts have no known cost, such as a Cursor worker: they add nothing to the total, so total_usd is then a floor, never a guess), workers, wall_ms, tokens, and tasks: each worker's id, title, model, machine, state, cost_usd (absent when unknown), box_usd, wall_ms and tokens. With taskId, that task and the workers under it instead. Use it when the user asks what the work cost, or before starting more workers on a tight budget. For how models did across past tasks, use delegation_stats.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "taskId": { "type": "string", "description": "A worker you started, to read its own subtree. Omit for this session's whole tree." } },
@@ -526,7 +526,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::Everyone, serde_json::json!({
             "name": "memory_search",
-            "description": "Search this project's memory: facts saved by earlier sessions, such as the user's preferences, decisions, conventions and how the code works. Matches by words and by meaning, in any language. Returns one memory per line as [id] title: text.",
+            "description": "Search this project's memory: facts saved by earlier sessions, such as the user's preferences, decisions, conventions and how the code works. Matches by words and by meaning, in any language. Returns one memory per line as [id] title: text. Use it before you start a piece of work or brief a worker, and before you ask the user something they may have settled already. Not for code: search the repository.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -538,7 +538,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::Everyone, serde_json::json!({
             "name": "memory_save",
-            "description": "Save a durable fact about this project for later sessions: a user preference, a decision, a convention or an architecture fact. One fact per memory. With id, replaces that memory instead. A memory that repeats an existing one is not saved; you get the existing one's id to update.",
+            "description": "Save a durable fact about this project for later sessions: a user preference, a decision, a convention or an architecture fact. One fact per memory. With id, replaces that memory instead. A memory that repeats an existing one is not saved; you get the existing one's id to update. Use it when the user states a preference, makes a decision or corrects you, or when you learn how the project works in a way the code does not show. Not for progress on the task at hand: use the plan or the board. Never save a secret, token or password.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -552,7 +552,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::Everyone, serde_json::json!({
             "name": "memory_forget",
-            "description": "Remove a memory that is wrong or no longer holds, by its id.",
+            "description": "Remove a memory that is wrong or no longer holds, by its id. To correct a memory rather than drop it, call memory_save with its id.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "id": { "type": "integer", "description": "The memory's id." } },
@@ -561,7 +561,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::Everyone, serde_json::json!({
             "name": "memory_set_weight",
-            "description": "Set how much a memory counts, by its id: a weight from 0.1 to 10, 1 by default. A heavier memory moves up to 3 places in search results, and a lighter one down up to 3; a memory recall used in the last 30 days moves up 1 place. How well it matches the words still decides the rest.",
+            "description": "Set how much a memory counts, by its id: a weight from 0.1 to 10, 1 by default. A heavier memory moves up to 3 places in search results, and a lighter one down up to 3; a memory recall used in the last 30 days moves up 1 place. How well it matches the words still decides the rest. Use it when the user says a memory matters more, or less, than others. To change what a memory says, call memory_save with its id.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -573,7 +573,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::Everyone, serde_json::json!({
             "name": "actions",
-            "description": "List what you can do as the user through act: each action this session may run, with its class (read and write run at once; confirm waits for the user's approval in the app), on (machine: it runs on this session's machine or the one act names; hub: it runs on the account), what it does, and the JSON Schema of its args. search keeps those whose name or description holds each word.",
+            "description": "List what you can do as the user through act: each action this session may run, with its class (read and write run at once; confirm waits for the user's approval in the app), on (machine: it runs on this session's machine or the one act names; hub: it runs on the account), what it does, and the JSON Schema of its args. search keeps those whose name or description holds each word. Call it before act, to find the action's name and the args it takes.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "search": { "type": "string", "description": "Words to match, such as machine or memory. Empty lists every action." } },
@@ -581,7 +581,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::Everyone, serde_json::json!({
             "name": "act",
-            "description": "Do one thing the user can do in pinned, as the user's account: an action from actions, with its args. Every act goes in the account's audit trail. A read or write runs at once and answers JSON whose outcome is done, with result. A confirm action does not run: it answers outcome pending with an id, the user approves or denies it in the app, and a notice in this session says what happened. Never put a password, key or token in args; the user enters those in the app.",
+            "description": "Do one thing the user can do in pinned, as the user's account: an action from actions, with its args. Every act goes in the account's audit trail. A read or write runs at once and answers JSON whose outcome is done, with result. A confirm action does not run: it answers outcome pending with an id, the user approves or denies it in the app, and a notice in this session says what happened. Never put a password, key or token in args; the user enters those in the app. Use it for something the user could do in the pinned app that no other tool here covers; call actions first. Not for work in a repository: hand that to a worker or a Capitão.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -596,12 +596,12 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::GlobalOrchestrator, serde_json::json!({
             "name": "projects",
-            "description": "List every project of the account as JSON: its key, name and repo, each machine that has it (online or not, with its pinned version), its Capitão's state there (livre, trabalhando or nenhum) and how many workers run, then every machine of the account with any problem, such as one that needs to update pinned. Call it to pick the project and machine before send_to_captain.",
+            "description": "List every project of the account as JSON: its key, name and repo, each machine that has it (online or not, with its pinned version), its Capitão's state there (livre, trabalhando or nenhum) and how many workers run, then every machine of the account with any problem, such as one that needs to update pinned. Call it to pick the project and machine before send_to_captain. For what runs right now, use sessions.",
             "inputSchema": no_args,
         })),
         (Audience::GlobalOrchestrator, serde_json::json!({
             "name": "send_to_captain",
-            "description": "Hand a message to a project's Capitão. It opens the Capitão when the project has none and starts it when it is stopped, and while it works the message waits in its queue, so it is never typed over its work. Returns JSON whose outcome is entregue (typed now), na_fila (queued, with its position), iniciado (started with the message) or ocupado (busy, and the settings refuse: try again later with the same request_id). The same request_id never delivers twice, and a repeat of a request you took back with unqueue answers cancelado.",
+            "description": "Hand a message to a project's Capitão. It opens the Capitão when the project has none and starts it when it is stopped, and while it works the message waits in its queue, so it is never typed over its work. Returns JSON whose outcome is entregue (typed now), na_fila (queued, with its position), iniciado (started with the message) or ocupado (busy, and the settings refuse: try again later with the same request_id). The same request_id never delivers twice, and a repeat of a request you took back with unqueue answers cancelado. Use it for every piece of project work: you do none yourself. Write message so it stands alone. To see the Capitão's answer, use read_captain. To take a queued message back, use unqueue.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -622,7 +622,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::GlobalOrchestrator, serde_json::json!({
             "name": "captain_queue",
-            "description": "List as JSON what waits in a project's Capitão's queue, in the order it will be typed: each message's position, request_id, sender, at (Unix seconds, when it was queued) and first_line. A notice pinned queued shows sender pinned.",
+            "description": "List as JSON what waits in a project's Capitão's queue, in the order it will be typed: each message's position, request_id, sender, at (Unix seconds, when it was queued) and first_line. A notice pinned queued shows sender pinned. Use it to see whether a message was typed yet, or to find the request_id for unqueue.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "project": project, "machine": machine },
@@ -631,7 +631,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::GlobalOrchestrator, serde_json::json!({
             "name": "unqueue",
-            "description": "Take back one message you sent with send_to_captain that still waits in the Capitão's queue, so it is never typed; the messages behind it move up. Answers the outcome cancelado. A message already typed or started is refused: send a correction instead. Only your own messages leave the queue, and the same request_id answers cancelado again.",
+            "description": "Take back one message you sent with send_to_captain that still waits in the Capitão's queue, so it is never typed; the messages behind it move up. Answers the outcome cancelado. A message already typed or started is refused: send a correction instead. Only your own messages leave the queue, and the same request_id answers cancelado again. Use it when the user changed their mind before the Capitão got to the message.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -644,7 +644,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::GlobalOrchestrator, serde_json::json!({
             "name": "read_captain",
-            "description": "Read the latest replies of a project's Capitão.",
+            "description": "Read the latest replies of a project's Capitão. Use it to see what it answered after send_to_captain, or to report its progress to the user. For a worker or a loose thread, use read_session.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "project": project, "machine": machine },
@@ -653,7 +653,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::GlobalOrchestrator, serde_json::json!({
             "name": "waiting",
-            "description": "List as JSON what waits on the user across every machine: threads that ask for input and threads that stopped on an error.",
+            "description": "List as JSON what waits on the user across every machine: threads that ask for input and threads that stopped on an error. Use it when the user asks what needs them. For everything that runs, use sessions.",
             "inputSchema": no_args,
         })),
         (Audience::GlobalOrchestrator, serde_json::json!({
@@ -669,7 +669,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::GlobalOrchestrator, serde_json::json!({
             "name": "read_session",
-            "description": "Read any session's state and its last messages, as read_captain reads a Capitão: a loose thread, a worker or a Capitão.",
+            "description": "Read any session's state and its last messages, as read_captain reads a Capitão: a loose thread, a worker or a Capitão. Use it after sessions, with the id it lists, to say what one session is doing or why it stopped.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -682,7 +682,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::GlobalOrchestrator, serde_json::json!({
             "name": "repo_overview",
-            "description": "Read-only look at a project's repository: the machine, branch and HEAD it read, size, languages, top folders, packages, CLAUDE.md, AGENTS.md and the start of the README, the latest commits and the project's memories. Use it before you hand a Capitão more than a one-liner. Off until the user turns it on in Settings > Account > Orchestrator repo access; every call is in Agent activity.",
+            "description": "Read-only look at a project's repository: the machine, branch and HEAD it read, size, languages, top folders, packages, CLAUDE.md, AGENTS.md and the start of the README, the latest commits and the project's memories. Use it before you hand a Capitão more than a one-liner. Off until the user turns it on in Settings > Account > Orchestrator repo access; every call is in Agent activity. Then use repo_search and repo_read for details. Not for changes: hand those to a Capitão with send_to_captain.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -694,7 +694,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::GlobalOrchestrator, serde_json::json!({
             "name": "repo_read",
-            "description": "Read lines of one file in a project's repository, read-only: at most 400 lines or 24 KB a call, with next_line to read on. Files that may hold secrets, and anything git ignores, can't be read; lines that hold a token come back as [redacted].",
+            "description": "Read lines of one file in a project's repository, read-only: at most 400 lines or 24 KB a call, with next_line to read on. Files that may hold secrets, and anything git ignores, can't be read; lines that hold a token come back as [redacted]. Use it after repo_overview or repo_search, when you know the file. Not for changes: hand those to a Capitão.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -710,7 +710,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::GlobalOrchestrator, serde_json::json!({
             "name": "repo_search",
-            "description": "Search a project's repository, read-only. With query: the lines that hold it (40 by default, at most 100, with the total), in the files glob matches when given. With glob alone: the paths that match it, at most 200. Secrets and ignored files are never searched.",
+            "description": "Search a project's repository, read-only. With query: the lines that hold it (40 by default, at most 100, with the total), in the files glob matches when given. With glob alone: the paths that match it, at most 200. Secrets and ignored files are never searched. Use it to find where something lives before repo_read.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -727,12 +727,12 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::TasteChat, serde_json::json!({
             "name": "taste_get",
-            "description": "Read one scope of the account's way of working as JSON: effective (every field as its sessions get it), own (what the scope sets itself; a project's fields left out inherit from captains), profile, and brief (the text its sessions start with).",
+            "description": "Read one scope of the account's way of working as JSON: effective (every field as its sessions get it), own (what the scope sets itself; a project's fields left out inherit from captains), profile, and brief (the text its sessions start with). Call it before taste_set, to see what the scope holds now.",
             "inputSchema": { "type": "object", "properties": { "scope": scope }, "required": ["scope"] },
         })),
         (Audience::TasteChat, serde_json::json!({
             "name": "taste_set",
-            "description": "Change the fields patch names in one scope of the account's way of working, keeping the rest, and answer taste_get of the scope. A project's field set to the Captains' value inherits again. A change that leaves no model on the ladder, parallel outside 1 to 100, a time limit outside 1 to 10080 minutes, or a default effort above the most effort changes nothing and fails. The Way of working page shows the change at once, and sessions started afterwards get it.",
+            "description": "Change the fields patch names in one scope of the account's way of working, keeping the rest, and answer taste_get of the scope. A project's field set to the Captains' value inherits again. A change that leaves no model on the ladder, parallel outside 1 to 100, a time limit outside 1 to 10080 minutes, or a default effort above the most effort changes nothing and fails. The Way of working page shows the change at once, and sessions started afterwards get it. Use it when the user asks to change how agents work: models, effort, limits, autonomy, skills or notes. To undo one field, use taste_reset.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -763,7 +763,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::TasteChat, serde_json::json!({
             "name": "taste_reset",
-            "description": "Make a project's field inherit from captains again, or give the orchestrator's or the Captains' field its default back, and answer taste_get of the scope.",
+            "description": "Make a project's field inherit from captains again, or give the orchestrator's or the Captains' field its default back, and answer taste_get of the scope. Use it when the user wants a field back to how it was, rather than a new value.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -775,7 +775,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::Captains, serde_json::json!({
             "name": "tell_orchestrator",
-            "description": "Tell the global orchestrator something now, mid-work: progress, a result, or a question for the user. When the user's settings send reports by themselves, your last reply of a turn that a message from the orchestrator started reaches it without this tool.",
+            "description": "Tell the global orchestrator something now, mid-work: progress, a result, or a question for the user. When the user's settings send reports by themselves, your last reply of a turn that a message from the orchestrator started reaches it without this tool. Use it when the global orchestrator sent you the work and something cannot wait for your last reply, such as a question that blocks you. Not for the user in this thread: just reply.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "text": { "type": "string", "description": "The report, written so it stands alone." } },
@@ -784,7 +784,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::Captains, serde_json::json!({
             "name": "plan_set",
-            "description": "Write or rewrite your plan for the user's ask as lists of steps the user follows in the Orchestrator panel. Without plan, rewrites your one unfinished plan, or starts one when you have none; pass new: true to start another beside it. Pass the ids of lists and steps you keep, so their states stay. Limits: 8 lists, 20 steps per list, 120 steps in all; a name is up to 60 characters, a step's what up to 300, the title up to 80. You keep at most 6 unfinished plans. Answers the plan as one line per list.",
+            "description": "Write or rewrite your plan for the user's ask as lists of steps the user follows in the Orchestrator panel. Without plan, rewrites your one unfinished plan, or starts one when you have none; pass new: true to start another beside it. Pass the ids of lists and steps you keep, so their states stay. Limits: 8 lists, 20 steps per list, 120 steps in all; a name is up to 60 characters, a step's what up to 300, the title up to 80. You keep at most 6 unfinished plans. Answers the plan as one line per list. Use it before you start a request that takes more than one step. A question or a one-step request needs no plan.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -821,7 +821,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::Captains, serde_json::json!({
             "name": "plan_step",
-            "description": "Report on one step of your plan: pending, running, waiting, done or failed, with a note of up to 200 characters the user reads beside it. Answers the plan as one line per list.",
+            "description": "Report on one step of your plan: pending, running, waiting, done or failed, with a note of up to 200 characters the user reads beside it. Answers the plan as one line per list. Use it for steps you do yourself. A step you passed as planStep to delegate_task takes its state from that worker: do not report it while the worker runs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -834,7 +834,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::Captains, serde_json::json!({
             "name": "plan_fix",
-            "description": "Open a fix under a failed step: up to 6 steps that repair it, and at most 3 fixes per step. A name is up to 60 characters, a what up to 300. Answers the plan as one line per list.",
+            "description": "Open a fix under a failed step: up to 6 steps that repair it, and at most 3 fixes per step. A name is up to 60 characters, a what up to 300. Answers the plan as one line per list. Use it when the repair takes steps of its own. To have a worker try the same step again, call delegate_task with the same planStep instead, which opens a fix by itself.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -857,7 +857,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::Captains, serde_json::json!({
             "name": "plan_close",
-            "description": "Give up a plan the user no longer wants, with a reason of up to 200 characters. Answers the closed plan.",
+            "description": "Close a plan, with a reason of up to 200 characters. Answers the closed plan. Use it when the plan's work is done, with the proof in reason (a merged pull request or a passing test), or when the user no longer wants it. Never leave a plan open behind you.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -869,7 +869,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
         })),
         (Audience::Approvers, serde_json::json!({
             "name": "decide_permission",
-            "description": "Decides a pending permission, startup trust, or question escalation from a worker or Captain. Pass id from the escalation notice, decision (allow, deny, answer, or escalate), reason (required for deny, optional note for escalate/allow), and answer (required when decision is answer for a worker question).",
+            "description": "Decides a pending permission, startup trust, or question escalation from a worker or Captain. Pass id from the escalation notice, decision (allow, deny, answer, or escalate), reason (required for deny, optional note for escalate/allow), and answer (required when decision is answer for a worker question). Use it on every escalation notice: allow what the worker's task plainly needs, deny what it does not, answer a question you can answer, and escalate what is not yours to decide, so it moves up a tier.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1888,5 +1888,60 @@ fn restore_var(name: &str, value: Option<String>) {
         let config: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(config["mcpServers"]["pinned"]["args"], serde_json::json!(["mcp", "--no-reminders"]));
         let _ = std::fs::remove_file(file);
+    }
+
+    /// Every tool any session is offered, and every team tool, turned on or not.
+    fn every_tool() -> Vec<Value> {
+        let seats = [Seat::GlobalOrchestrator, Seat::Captain, Seat::TasteChat, Seat::Worker, Seat::Other];
+        let mut tools: Vec<Value> = seats.into_iter().flat_map(|seat| [false, true].map(|child| tool_definitions(true, child, seat))).flat_map(|listed| listed.as_array().unwrap().clone()).collect();
+        tools.extend(crate::team_tools::NAMES.iter().filter_map(|name| crate::team_tools::definition(name)));
+        tools
+    }
+
+    /// Each description in `value`, and each word it calls a property, an enum value or a default.
+    fn walk(value: &Value, texts: &mut Vec<String>, words: &mut std::collections::HashSet<String>) {
+        match value {
+            Value::Object(map) => {
+                for (key, inner) in map {
+                    match key.as_str() {
+                        "description" => texts.extend(inner.as_str().map(str::to_owned)),
+                        "properties" => words.extend(inner.as_object().into_iter().flat_map(|props| props.keys().cloned())),
+                        "enum" | "default" => words.extend(inner.as_array().into_iter().flatten().chain(std::iter::once(inner)).filter_map(|v| v.as_str().map(str::to_owned))),
+                        _ => {}
+                    }
+                    walk(inner, texts, words);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| walk(item, texts, words)),
+            _ => {}
+        }
+    }
+
+    /// The snake_case words of `text`, such as `room_open`.
+    fn snake_words(text: &str) -> Vec<String> {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map(|word| word.trim_matches('_'))
+            .filter(|word| word.contains('_') && word.starts_with(|c: char| c.is_ascii_lowercase()) && word.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Fields of a tool's answer that a description names, which no schema lists.
+    const ANSWER_FIELDS: [&str; 13] = ["agents_usd", "box_usd", "cost_usd", "first_line", "last_activity", "na_fila", "next_line", "own_usd", "stopped_on_error", "total_usd", "waiting_on_input", "wall_ms", "worker_profiles"];
+
+    #[test]
+    fn every_tool_a_description_names_exists() {
+        let tools = every_tool();
+        let names: std::collections::HashSet<String> = tools.iter().filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect();
+        let (mut texts, mut words) = (Vec::new(), std::collections::HashSet::new());
+        for tool in &tools {
+            walk(tool, &mut texts, &mut words);
+        }
+        let mut missing: Vec<String> = texts.iter().flat_map(|text| snake_words(text)).filter(|word| !names.contains(word) && !words.contains(word) && !ANSWER_FIELDS.contains(&word.as_str())).collect();
+        missing.sort();
+        missing.dedup();
+        assert_eq!(missing, Vec::<String>::new(), "a description names a tool that is not there");
+        let delegate = &tools.iter().find(|tool| tool["name"] == DELEGATE_TOOL).unwrap()["description"];
+        assert!(snake_words(delegate.as_str().unwrap()).contains(&"room_open".to_owned()), "delegate_task points to room_open: {delegate}");
     }
 }
