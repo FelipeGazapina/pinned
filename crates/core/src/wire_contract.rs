@@ -1625,4 +1625,85 @@ A\tcrates/core/wire-contract/0.14.0.json
         assert_eq!(breaks[0].kind, "required_field");
         assert_eq!(breaks[0].path, "Outer.inner.some.extra");
     }
+
+    #[test]
+    fn a_tagged_ref_branch_is_named_by_its_tag_not_by_its_fields() {
+        // Shaped like a workflow node: a flattened `#[serde(tag = "type")]` enum whose newtype
+        // variant is a `$ref`, with the tag const next to that `$ref`.
+        #[allow(dead_code)]
+        mod old {
+            #[derive(serde::Deserialize, schemars::JsonSchema)]
+            pub struct Inner {
+                pub kept: String,
+            }
+            #[derive(serde::Deserialize, schemars::JsonSchema)]
+            #[serde(tag = "type", rename_all = "kebab-case")]
+            pub enum Kind {
+                Classify(Inner),
+                Talk { prompt: String },
+            }
+            #[derive(serde::Deserialize, schemars::JsonSchema)]
+            pub struct Outer {
+                pub id: String,
+                #[serde(flatten)]
+                pub kind: Kind,
+            }
+        }
+        #[allow(dead_code)]
+        mod grown {
+            #[derive(serde::Deserialize, schemars::JsonSchema)]
+            pub struct Inner {
+                pub kept: String,
+                #[serde(default)]
+                pub extra: bool,
+            }
+            #[derive(serde::Deserialize, schemars::JsonSchema)]
+            #[serde(tag = "type", rename_all = "kebab-case")]
+            pub enum Kind {
+                Classify(Inner),
+                Talk { prompt: String },
+            }
+            #[derive(serde::Deserialize, schemars::JsonSchema)]
+            pub struct Outer {
+                pub id: String,
+                #[serde(flatten)]
+                pub kind: Kind,
+            }
+        }
+        #[allow(dead_code)]
+        mod dropped {
+            #[derive(serde::Deserialize, schemars::JsonSchema)]
+            #[serde(tag = "type", rename_all = "kebab-case")]
+            pub enum Kind {
+                Talk { prompt: String },
+            }
+            #[derive(serde::Deserialize, schemars::JsonSchema)]
+            pub struct Outer {
+                pub id: String,
+                #[serde(flatten)]
+                pub kind: Kind,
+            }
+        }
+        let old = schema_de::<old::Outer>();
+        assert_eq!(
+            diff(
+                &contract("0.18.15", vec![("Outer", old.clone())], vec![]),
+                &contract("0.18.16", vec![("Outer", schema_de::<grown::Outer>())], vec![]),
+            ),
+            vec![]
+        );
+        assert_eq!(
+            diff(
+                &contract("0.18.15", vec![("Outer", old)], vec![]),
+                &contract("0.18.16", vec![("Outer", schema_de::<dropped::Outer>())], vec![]),
+            ),
+            vec![Break {
+                version: "0.18.15".into(),
+                direction: "inbound".into(),
+                path: "Outer.classify".into(),
+                kind: "removed_variant".into(),
+                impact: "apps 0.18.15 send `classify`; this hub rejects it".into(),
+            }]
+        );
+    }
 }
