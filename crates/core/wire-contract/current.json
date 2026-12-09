@@ -6610,7 +6610,7 @@
                 ]
               },
               {
-                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.\n`asked_at` names the request (`WorkflowApproval::asked_at`) when the run asked that step\nmore than once; older apps leave it out and answer the current one.",
+                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.\n`ask` names the request answered (`WorkflowApproval::ask`).",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -6623,8 +6623,10 @@
                   "node": {
                     "type": "string"
                   },
-                  "asked_at": {
-                    "type": "string"
+                  "ask": {
+                    "type": "integer",
+                    "format": "uint",
+                    "minimum": 0
                   },
                   "approve": {
                     "type": "boolean"
@@ -6634,6 +6636,7 @@
                   "cmd",
                   "run",
                   "node",
+                  "ask",
                   "approve"
                 ]
               },
@@ -22795,7 +22798,7 @@
                 ]
               },
               {
-                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.\n`asked_at` names the request (`WorkflowApproval::asked_at`) when the run asked that step\nmore than once; older apps leave it out and answer the current one.",
+                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.\n`ask` names the request answered (`WorkflowApproval::ask`).",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -22808,8 +22811,10 @@
                   "node": {
                     "type": "string"
                   },
-                  "asked_at": {
-                    "type": "string"
+                  "ask": {
+                    "type": "integer",
+                    "format": "uint",
+                    "minimum": 0
                   },
                   "approve": {
                     "type": "boolean"
@@ -22819,6 +22824,7 @@
                   "cmd",
                   "run",
                   "node",
+                  "ask",
                   "approve"
                 ]
               },
@@ -34540,7 +34546,7 @@
                 ]
               },
               {
-                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.\n`asked_at` names the request (`WorkflowApproval::asked_at`) when the run asked that step\nmore than once; older apps leave it out and answer the current one.",
+                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.\n`ask` names the request answered (`WorkflowApproval::ask`).",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -34553,8 +34559,10 @@
                   "node": {
                     "type": "string"
                   },
-                  "asked_at": {
-                    "type": "string"
+                  "ask": {
+                    "type": "integer",
+                    "format": "uint",
+                    "minimum": 0
                   },
                   "approve": {
                     "type": "boolean"
@@ -34564,6 +34572,7 @@
                   "cmd",
                   "run",
                   "node",
+                  "ask",
                   "approve"
                 ]
               },
@@ -47476,7 +47485,7 @@
                 ]
               },
               {
-                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.\n`asked_at` names the request (`WorkflowApproval::asked_at`) when the run asked that step\nmore than once; older apps leave it out and answer the current one.",
+                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.\n`ask` names the request answered (`WorkflowApproval::ask`).",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -47489,8 +47498,10 @@
                   "node": {
                     "type": "string"
                   },
-                  "asked_at": {
-                    "type": "string"
+                  "ask": {
+                    "type": "integer",
+                    "format": "uint",
+                    "minimum": 0
                   },
                   "approve": {
                     "type": "boolean"
@@ -47500,6 +47511,7 @@
                   "cmd",
                   "run",
                   "node",
+                  "ask",
                   "approve"
                 ]
               },
@@ -73093,7 +73105,7 @@
             ]
           },
           "WorkflowApproval": {
-            "description": "An approve step a run waits on: what the person reads, and until when it waits.\n\n`{\"run\":\"c1:gh-7:…\",\"workflow\":\"c1\",\"workflow_name\":\"Fix issues\",\"node\":\"ok\",\"name\":\"Merge?\",\"text\":\"Merge acme/app#7?\",\"asked_at\":\"2026-12-09T13:00:00Z\",\"expires_at\":1796821200}`",
+            "description": "An approve step a run waits on: what the person reads, and until when it waits.\n\n`{\"run\":\"c1:gh-7:…\",\"workflow\":\"c1\",\"workflow_name\":\"Fix issues\",\"node\":\"ok\",\"name\":\"Merge?\",\"text\":\"Merge acme/app#7?\",\"asked_at\":\"2026-12-09T13:00:00Z\",\"ask\":4,\"expires_at\":1796821200}`",
             "type": "object",
             "properties": {
               "run": {
@@ -73120,6 +73132,12 @@
                 "description": "RFC 3339.",
                 "type": "string"
               },
+              "ask": {
+                "description": "Names this ask among the run's asks; an answer carries it back.",
+                "type": "integer",
+                "format": "uint",
+                "minimum": 0
+              },
               "expires_at": {
                 "description": "Unix seconds. Past it the run takes the step's `expired` port.",
                 "type": "integer",
@@ -73134,6 +73152,7 @@
               "name",
               "text",
               "asked_at",
+              "ask",
               "expires_at"
             ]
           },
@@ -76308,7 +76327,7 @@
             ]
           },
           "WorkflowApproval": {
-            "description": "An approve step a run waits on: what the person reads, and until when it waits.\n\n`{\"run\":\"c1:gh-7:…\",\"workflow\":\"c1\",\"workflow_name\":\"Fix issues\",\"node\":\"ok\",\"name\":\"Merge?\",\"text\":\"Merge acme/app#7?\",\"asked_at\":\"2026-12-09T13:00:00Z\",\"expires_at\":1796821200}`",
+            "description": "An approve step a run waits on: what the person reads, and until when it waits.\n\n`{\"run\":\"c1:gh-7:…\",\"workflow\":\"c1\",\"workflow_name\":\"Fix issues\",\"node\":\"ok\",\"name\":\"Merge?\",\"text\":\"Merge acme/app#7?\",\"asked_at\":\"2026-12-09T13:00:00Z\",\"ask\":4,\"expires_at\":1796821200}`",
             "type": "object",
             "properties": {
               "run": {
@@ -76335,6 +76354,12 @@
                 "description": "RFC 3339.",
                 "type": "string"
               },
+              "ask": {
+                "description": "Names this ask among the run's asks; an answer carries it back.",
+                "type": "integer",
+                "format": "uint",
+                "minimum": 0
+              },
               "expires_at": {
                 "description": "Unix seconds. Past it the run takes the step's `expired` port.",
                 "type": "integer",
@@ -76349,6 +76374,7 @@
               "name",
               "text",
               "asked_at",
+              "ask",
               "expires_at"
             ]
           },
@@ -87345,7 +87371,7 @@
             ]
           },
           "WorkflowApproval": {
-            "description": "An approve step a run waits on: what the person reads, and until when it waits.\n\n`{\"run\":\"c1:gh-7:…\",\"workflow\":\"c1\",\"workflow_name\":\"Fix issues\",\"node\":\"ok\",\"name\":\"Merge?\",\"text\":\"Merge acme/app#7?\",\"asked_at\":\"2026-12-09T13:00:00Z\",\"expires_at\":1796821200}`",
+            "description": "An approve step a run waits on: what the person reads, and until when it waits.\n\n`{\"run\":\"c1:gh-7:…\",\"workflow\":\"c1\",\"workflow_name\":\"Fix issues\",\"node\":\"ok\",\"name\":\"Merge?\",\"text\":\"Merge acme/app#7?\",\"asked_at\":\"2026-12-09T13:00:00Z\",\"ask\":4,\"expires_at\":1796821200}`",
             "type": "object",
             "properties": {
               "run": {
@@ -87372,6 +87398,12 @@
                 "description": "RFC 3339.",
                 "type": "string"
               },
+              "ask": {
+                "description": "Names this ask among the run's asks; an answer carries it back.",
+                "type": "integer",
+                "format": "uint",
+                "minimum": 0
+              },
               "expires_at": {
                 "description": "Unix seconds. Past it the run takes the step's `expired` port.",
                 "type": "integer",
@@ -87386,6 +87418,7 @@
               "name",
               "text",
               "asked_at",
+              "ask",
               "expires_at"
             ]
           },
@@ -93145,7 +93178,7 @@
             ]
           },
           "WorkflowApproval": {
-            "description": "An approve step a run waits on: what the person reads, and until when it waits.\n\n`{\"run\":\"c1:gh-7:…\",\"workflow\":\"c1\",\"workflow_name\":\"Fix issues\",\"node\":\"ok\",\"name\":\"Merge?\",\"text\":\"Merge acme/app#7?\",\"asked_at\":\"2026-12-09T13:00:00Z\",\"expires_at\":1796821200}`",
+            "description": "An approve step a run waits on: what the person reads, and until when it waits.\n\n`{\"run\":\"c1:gh-7:…\",\"workflow\":\"c1\",\"workflow_name\":\"Fix issues\",\"node\":\"ok\",\"name\":\"Merge?\",\"text\":\"Merge acme/app#7?\",\"asked_at\":\"2026-12-09T13:00:00Z\",\"ask\":4,\"expires_at\":1796821200}`",
             "type": "object",
             "properties": {
               "run": {
@@ -93172,6 +93205,12 @@
                 "description": "RFC 3339.",
                 "type": "string"
               },
+              "ask": {
+                "description": "Names this ask among the run's asks; an answer carries it back.",
+                "type": "integer",
+                "format": "uint",
+                "minimum": 0
+              },
               "expires_at": {
                 "description": "Unix seconds. Past it the run takes the step's `expired` port.",
                 "type": "integer",
@@ -93186,6 +93225,7 @@
               "name",
               "text",
               "asked_at",
+              "ask",
               "expires_at"
             ]
           },

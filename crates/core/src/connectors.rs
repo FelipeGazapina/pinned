@@ -2171,7 +2171,7 @@ pub struct Check {
 
 /// An approve step a run waits on: what the person reads, and until when it waits.
 ///
-/// `{"run":"c1:gh-7:…","workflow":"c1","workflow_name":"Fix issues","node":"ok","name":"Merge?","text":"Merge acme/app#7?","asked_at":"2026-12-09T13:00:00Z","expires_at":1796821200}`
+/// `{"run":"c1:gh-7:…","workflow":"c1","workflow_name":"Fix issues","node":"ok","name":"Merge?","text":"Merge acme/app#7?","asked_at":"2026-12-09T13:00:00Z","ask":4,"expires_at":1796821200}`
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, schemars::JsonSchema)]
 pub struct WorkflowApproval {
     pub run: String,
@@ -2184,6 +2184,8 @@ pub struct WorkflowApproval {
     pub text: String,
     /// RFC 3339.
     pub asked_at: String,
+    /// Names this ask among the run's asks; an answer carries it back.
+    pub ask: usize,
     /// Unix seconds. Past it the run takes the step's `expired` port.
     pub expires_at: i64,
 }
@@ -8716,6 +8718,7 @@ impl Connectors {
                     name,
                     text,
                     asked_at: waits.since,
+                    ask: waits.ask,
                     expires_at: waits.until,
                 })
             })
@@ -8740,20 +8743,21 @@ impl Connectors {
 
     /// A person's answer to the approve step `node` that run `run` waits on: the run goes on down
     /// the step's `out` port when `approve`, its `rejected` port otherwise, at the check this wakes.
-    /// Refused when the run no longer waits there, so a second answer changes nothing. `asked_at`
-    /// names the request answered, when a run asks the same step twice; empty takes the current one.
+    /// Refused when the run no longer waits there, so a second answer changes nothing. `ask` names
+    /// the request answered (`WorkflowApproval::ask`): an answer to an earlier ask of the same
+    /// step is refused.
     /// An answer that comes after the time ran out is refused, and the run takes `expired` then.
-    pub fn decide_approval(&self, run: &str, node: &str, asked_at: &str, approve: bool) -> Result<(), String> {
-        self.decide_approval_at(run, node, asked_at, approve, Utc::now())
+    pub fn decide_approval(&self, run: &str, node: &str, ask: usize, approve: bool) -> Result<(), String> {
+        self.decide_approval_at(run, node, ask, approve, Utc::now())
     }
 
-    fn decide_approval_at(&self, run: &str, node: &str, asked_at: &str, approve: bool, now: DateTime<Utc>) -> Result<(), String> {
+    fn decide_approval_at(&self, run: &str, node: &str, ask: usize, approve: bool, now: DateTime<Utc>) -> Result<(), String> {
         let late = {
             let mut runs = self.runs.lock().unwrap();
             let found = runs.iter_mut().find(|found| found.id.0 == run).ok_or_else(|| format!("there is no workflow run {run}"))?;
             let waits = runner::awaiting_approval(found).filter(|waits| waits.node.0 == node);
             let Some(waits) = waits else { return Err("this run no longer waits for that approval".into()) };
-            if !asked_at.is_empty() && waits.since != asked_at {
+            if waits.ask != ask {
                 return Err("this run already had that approval answered and asks again: answer the new one".into());
             }
             let late = now.timestamp() >= waits.until;
@@ -12949,14 +12953,18 @@ mod tests {
         assert_eq!(asked[0].expires_at - asked_at, 3600, "it waits the step's hour");
 
         let run = asked[0].run.clone();
-        assert_eq!(connectors.decide_approval(&run, "yes", "", true), Err("this run no longer waits for that approval".into()), "an answer names the step it answers");
-        assert!(connectors.decide_approval(&run, "ok", "2026-10-29T11:00:00Z", true).is_err(), "an answer to an earlier request of the step is refused");
-        connectors.decide_approval(&run, "ok", &asked[0].asked_at, false).unwrap();
+        assert_eq!(connectors.decide_approval(&run, "yes", asked[0].ask, true), Err("this run no longer waits for that approval".into()), "an answer names the step it answers");
+        assert_eq!(
+            connectors.decide_approval(&run, "ok", asked[0].ask - 1, true),
+            Err("this run already had that approval answered and asks again: answer the new one".into()),
+            "an answer to another ask of the step is refused, even one with the same time"
+        );
+        connectors.decide_approval(&run, "ok", asked[0].ask, false).unwrap();
         block_on(connectors.drive(&open)).unwrap();
         let status = connectors.runs.lock().unwrap()[0].status.clone();
         assert_eq!((status, stopped_at(&connectors)), (Status::Done, vec!["no".to_owned()]));
         assert!(connectors.approvals().is_empty());
-        assert!(connectors.decide_approval(&run, "ok", "", true).is_err(), "the first answer stands");
+        assert!(connectors.decide_approval(&run, "ok", asked[0].ask, true).is_err(), "the first answer stands");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -12969,7 +12977,7 @@ mod tests {
         let asked = connectors.approvals().remove(0);
         let after = DateTime::from_timestamp(asked.expires_at + 1, 0).unwrap();
         assert_eq!(
-            connectors.decide_approval_at(&asked.run, "ok", &asked.asked_at, true, after),
+            connectors.decide_approval_at(&asked.run, "ok", asked.ask, true, after),
             Err("this approval's time ran out before the answer, so the run takes its expired path".into())
         );
         block_on(connectors.drive(&open)).unwrap();

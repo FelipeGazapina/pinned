@@ -16,7 +16,7 @@ let workflowApprovals = [];
 /** The approvals answered here whose run the next check has not moved on yet, by key. */
 const workflowAnswered = new Set();
 /** HTML-safe: the key travels through a card's data-key attribute. */
-const workflowApprovalKey = (a) => JSON.stringify([a.run, a.node, a.asked_at]);
+const workflowApprovalKey = (a) => JSON.stringify([a.run, a.node, a.ask]);
 
 function workflowAlertIds(key) {
   try {
@@ -116,7 +116,7 @@ async function decideWorkflowApproval(card, approve) {
   workflowAnswered.add(key);
   if (typeof modelChanged === "function") modelChanged({ repaintThread: false });
   try {
-    await connectorCall("decide_workflow_approval", { run: a.run, node: a.node, asked_at: a.asked_at, approve });
+    await connectorCall("decide_workflow_approval", { run: a.run, node: a.node, ask: a.ask, approve });
   } catch (error) {
     workflowAnswered.delete(key);
     console.warn("pinned: the approval did not go through:", error);

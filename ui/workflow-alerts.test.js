@@ -74,7 +74,7 @@ test("a long reason is cut, and an empty one still says the run stopped", () => 
   assert.equal(run("workflowAlertText(args.f).body", { f: failed("r", 0, " ") }), "it stopped without saying why");
 });
 
-const approval = (run, minutesAgo) => ({ run, workflow: "c1", workflow_name: "Fix issues", node: "ok", name: "Merge?", text: "Merge acme/app#7?", asked_at: new Date(NOW - minutesAgo * 60000).toISOString(), expires_at: NOW / 1000 + 3600 });
+const approval = (run, minutesAgo) => ({ run, workflow: "c1", workflow_name: "Fix issues", node: "ok", name: "Merge?", text: "Merge acme/app#7?", asked_at: new Date(NOW - minutesAgo * 60000).toISOString(), ask: 3, expires_at: NOW / 1000 + 3600 });
 
 test("an approval asks once with a notification, shows Approve on Needs you, and answering sends the run's step", async () => {
   const { run, notified, calls } = app();
@@ -86,7 +86,7 @@ test("an approval asks once with a notification, shows Approve on Needs you, and
   assert.deepEqual(cards, [["workflow-approval", "Merge acme/app#7?", "Fix issues"], ["workflow", "Resolve labeled GitHub issues", "Workflow"]], "the ask before the failure");
 
   await run("decideWorkflowApproval(workflowAlertCards()[0], true)");
-  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [["decide_workflow_approval", { run: "r1", node: "ok", asked_at: check.approvals[0].asked_at, approve: true }]], "the answer names the request it answers");
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [["decide_workflow_approval", { run: "r1", node: "ok", ask: 3, approve: true }]], "the answer names the request it answers");
   assert.deepEqual(run("workflowAlertCards().map((c) => c.kind)"), ["workflow"], "the answered card goes at once");
   run("onWorkflowAlerts(args.check, args.now)", { check: { failed_runs: check.failed_runs, approvals: [] }, now: NOW });
   assert.equal(run("workflowAnswered.size"), 0, "the next check that no longer lists it forgets the answer");

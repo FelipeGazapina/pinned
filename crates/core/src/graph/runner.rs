@@ -97,8 +97,14 @@ enum Phase {
     /// The frame above is the called graph. When it pops, follow this node's `out`.
     InCall,
     /// The front node is an approve step, asked at `since` (RFC 3339). `status` is `Waiting` until
-    /// a person decides, or `until` (unix seconds) passes.
-    WaitApproval { since: String, until: i64 },
+    /// a person decides, or `until` (unix seconds) passes. `ask` is the position of the ask in the
+    /// run's log, which only grows, so each ask of a run has its own, even within one second.
+    WaitApproval {
+        since: String,
+        until: i64,
+        #[serde(default)]
+        ask: usize,
+    },
 }
 
 /// Captured when a classify effect is issued. Port choice reads it on `supply`.
@@ -298,6 +304,8 @@ pub struct Awaiting {
     pub node: NodeId,
     pub since: String,
     pub until: i64,
+    /// Names this ask among the run's asks: `Phase::WaitApproval::ask`.
+    pub ask: usize,
 }
 
 /// The approve step `run` waits on, if it waits on one.
@@ -306,8 +314,8 @@ pub fn awaiting_approval(run: &Run) -> Option<Awaiting> {
         return None;
     }
     let frame = run.stack.last()?;
-    let Phase::WaitApproval { since, until } = &frame.phase else { return None };
-    Some(Awaiting { connector: frame.connector.clone(), node: frame.queue.first()?.clone(), since: since.clone(), until: *until })
+    let Phase::WaitApproval { since, until, ask } = &frame.phase else { return None };
+    Some(Awaiting { connector: frame.connector.clone(), node: frame.queue.first()?.clone(), since: since.clone(), until: *until, ask: *ask })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -940,11 +948,12 @@ fn apply(
         }
         (Effect::Ask { connector, text, timeout_minutes }, Supplied::Done) => {
             let node = front_node(run)?;
+            let ask = run.log.len();
             record(run, &connector, &node, json!({ "approval": "asked", "text": text }), at);
             let until = chrono::DateTime::parse_from_rfc3339(at).map_err(|e| format!("the ask came back at {at:?}: {e}"))?.timestamp() + i64::from(timeout_minutes) * 60;
             run.status = Status::Waiting;
             if let Some(frame) = run.stack.last_mut() {
-                frame.phase = Phase::WaitApproval { since: at.to_owned(), until };
+                frame.phase = Phase::WaitApproval { since: at.to_owned(), until, ask };
             }
             Ok(())
         }
@@ -3680,7 +3689,7 @@ mod tests {
         assert_eq!(run.status, Status::Waiting);
         assert_eq!(drive(&mut run, lib), Drive::Park);
         let until = chrono::DateTime::parse_from_rfc3339(at).unwrap().timestamp() + 30 * 60;
-        assert_eq!(super::awaiting_approval(&run), Some(super::Awaiting { connector: "c1".into(), node: nid("ok"), since: at.into(), until }));
+        assert_eq!(super::awaiting_approval(&run), Some(super::Awaiting { connector: "c1".into(), node: nid("ok"), since: at.into(), until, ask: run.log.len() - 1 }), "the ask is named by its place in the log");
         run
     }
 
