@@ -8063,7 +8063,7 @@
                 ]
               },
               {
-                "description": "From a signed-in client: the user's answer to card `id` (`AskView::id`), which goes to the\nsession that asked.",
+                "description": "From a signed-in client: the user's answer to card `id` (`AskView::id`), which goes to the\nsession that asked. `version` is the `AskView::version` the user read: the hub refuses the\nanswer once the card moved past it. An app that predates it sends none, and is answered by\nthe card as it reads now.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -8075,6 +8075,14 @@
                   },
                   "reply": {
                     "$ref": "#/$defs/AskReply"
+                  },
+                  "version": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "uint32",
+                    "minimum": 0
                   }
                 },
                 "required": [
@@ -24433,7 +24441,7 @@
                 ]
               },
               {
-                "description": "From a signed-in client: the user's answer to card `id` (`AskView::id`), which goes to the\nsession that asked.",
+                "description": "From a signed-in client: the user's answer to card `id` (`AskView::id`), which goes to the\nsession that asked. `version` is the `AskView::version` the user read: the hub refuses the\nanswer once the card moved past it. An app that predates it sends none, and is answered by\nthe card as it reads now.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -24445,6 +24453,14 @@
                   },
                   "reply": {
                     "$ref": "#/$defs/AskReply"
+                  },
+                  "version": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "uint32",
+                    "minimum": 0
                   }
                 },
                 "required": [
@@ -36384,7 +36400,7 @@
                 ]
               },
               {
-                "description": "From a signed-in client: the user's answer to card `id` (`AskView::id`), which goes to the\nsession that asked.",
+                "description": "From a signed-in client: the user's answer to card `id` (`AskView::id`), which goes to the\nsession that asked. `version` is the `AskView::version` the user read: the hub refuses the\nanswer once the card moved past it. An app that predates it sends none, and is answered by\nthe card as it reads now.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -36396,6 +36412,14 @@
                   },
                   "reply": {
                     "$ref": "#/$defs/AskReply"
+                  },
+                  "version": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "uint32",
+                    "minimum": 0
                   }
                 },
                 "required": [
@@ -49484,7 +49508,7 @@
                 ]
               },
               {
-                "description": "From a signed-in client: the user's answer to card `id` (`AskView::id`), which goes to the\nsession that asked.",
+                "description": "From a signed-in client: the user's answer to card `id` (`AskView::id`), which goes to the\nsession that asked. `version` is the `AskView::version` the user read: the hub refuses the\nanswer once the card moved past it. An app that predates it sends none, and is answered by\nthe card as it reads now.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -49496,6 +49520,14 @@
                   },
                   "reply": {
                     "$ref": "#/$defs/AskReply"
+                  },
+                  "version": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "uint32",
+                    "minimum": 0
                   }
                 },
                 "required": [
@@ -88739,6 +88771,13 @@
               "card": {
                 "$ref": "#/$defs/AskCard"
               },
+              "version": {
+                "description": "1, and one more each time the agent replaces the card with one that reads otherwise. An\nanswer names the version the user read, and the hub refuses it once the card moved on.",
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
               "answers": {
                 "description": "The latest answer to each answered question.",
                 "type": "array",
@@ -88766,6 +88805,7 @@
               "id",
               "scope",
               "card",
+              "version",
               "answers",
               "note",
               "asker",
@@ -94674,6 +94714,13 @@
               },
               "card": {
                 "$ref": "#/$defs/AskCard"
+              },
+              "version": {
+                "description": "1, and one more each time the agent replaces the card with one that reads otherwise. An\nanswer names the version the user read, and the hub refuses it once the card moved on.",
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
               },
               "answers": {
                 "description": "The latest answer to each answered question.",

@@ -1733,8 +1733,15 @@ pub enum HubCall {
         repo: Option<String>,
     },
     /// From a signed-in client: the user's answer to card `id` (`AskView::id`), which goes to the
-    /// session that asked.
-    AnswerAsk { id: String, reply: crate::asks::AskReply },
+    /// session that asked. `version` is the `AskView::version` the user read: the hub refuses the
+    /// answer once the card moved past it. An app that predates it sends none, and is answered by
+    /// the card as it reads now.
+    AnswerAsk {
+        id: String,
+        reply: crate::asks::AskReply,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<u32>,
+    },
     /// From a machine: closes the cards `ids` (`AskCard::id`) of the scope of the session in `tab`,
     /// as done, or as withdrawn when the question went stale.
     CloseAsks {
@@ -2235,7 +2242,7 @@ mod tests {
         round_trip(HubCall::Asks { tab: None, repo: None }, json!({ "cmd": "asks" }));
         round_trip(HubCall::Asks { tab: Some("tab-2".into()), repo: Some("github.com/acme/site".into()) }, json!({ "cmd": "asks", "tab": "tab-2", "repo": "github.com/acme/site" }));
         round_trip(
-            HubCall::AnswerAsk { id: "6f1c".into(), reply: AskReply::Choice { question: "send".into(), option: Some(0) } },
+            HubCall::AnswerAsk { id: "6f1c".into(), reply: AskReply::Choice { question: "send".into(), option: Some(0) }, version: None },
             json!({ "cmd": "answer_ask", "id": "6f1c", "reply": { "kind": "choice", "question": "send", "option": 0 } }),
         );
         round_trip(HubCall::CloseAsks { tab: "tab-2".into(), repo: None, ids: vec!["r5-aviso".into()], withdraw: false }, json!({ "cmd": "close_asks", "tab": "tab-2", "ids": ["r5-aviso"] }));

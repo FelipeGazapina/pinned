@@ -8,8 +8,9 @@
 use crate::db::{AskedBy, NewAsk, Put, Untold, UntoldOf};
 use crate::hub::{Account, Hub};
 use pinned_core::asks::{answer_notice, note_notice, AskCard, AskReply, CloseHow, NOTE_CHARS};
+use pinned_core::machine::repo_key;
 use pinned_core::surface::ActorRole;
-use pinned_core::wire::{Call, ToClient};
+use pinned_core::wire::{Call, ProjectView, ToClient};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,10 +25,19 @@ pub const OPEN_PER_ACCOUNT: i64 = 40;
 
 pub const NO_CARD: &str = "this account has no such card";
 
+/// An answer to a version of the card that is no longer its version. The app reads this refusal
+/// as its own "The card changed" line.
+pub const CHANGED: &str = "the card changed; read it again before you answer";
+
 /// How often the hub closes the cards answered a day ago and drops old closed ones.
 const PRUNE_EVERY: Duration = Duration::from_secs(10 * 60);
 
 const NO_SESSION: &str = "this machine runs no session in that tab";
+
+const NOT_ITS_REPO: &str = "the repo is not the remote of this session's project on its machine";
+
+/// How long the hub waits for a machine to list its projects.
+const LIST_WAIT: Duration = Duration::from_secs(5);
 
 /// The session in a machine's tab that asks, and the scope its cards live in: the global
 /// orchestrator's, or a Captain's project, named by its repo key on every machine and by the
@@ -41,27 +51,50 @@ struct Seat {
 }
 
 /// The seat of the session in `tab` on `machine`, which must be one that machine reports. `repo`
-/// is the repo key of a Captain's project, as the node read it from the folder's remote.
-fn seat(account: &Account, machine: &str, tab: &str, repo: Option<&str>) -> Result<Seat, String> {
+/// is the repo key of a Captain's project, as the node read it from the folder's remote. It must
+/// be the remote of the project `machine` lists for the tab's folder, so a session never names
+/// another project's scope; the same repo on another machine names the same scope.
+async fn seat(hub: &Hub, account: &Account, machine: &str, tab: &str, repo: Option<&str>) -> Result<Seat, String> {
     let view = account.tab(machine, tab).ok_or(NO_SESSION)?;
     let id = Uuid::parse_str(machine).map_err(|_| NO_SESSION)?;
     let role = ActorRole::of(&view);
     let scope = match (role, repo) {
         (ActorRole::GlobalOrchestrator, _) => "orchestrator".to_owned(),
-        (ActorRole::Captain, Some(repo)) => format!("captain:{}", pinned_core::machine::repo_key(repo).ok_or("the repo names no repository")?),
+        (ActorRole::Captain, Some(repo)) => {
+            let key = repo_key(repo).ok_or("the repo names no repository")?;
+            if project_repo(hub, account, machine, &view.cwd).await.as_deref() != Some(key.as_str()) {
+                return Err(NOT_ITS_REPO.into());
+            }
+            format!("captain:{key}")
+        }
         (ActorRole::Captain, None) => format!("captain:{machine}:{}", view.cwd),
         _ => return Err("only the global orchestrator or a Captain asks the user with a card".into()),
     };
     Ok(Seat { scope, machine: id, tab: view.id, session: view.session, role })
 }
 
+/// The repo key of the project holding folder `cwd` among those `machine` lists, the innermost
+/// when projects nest: as it lists them now, or as it last did when it does not answer.
+async fn project_repo(hub: &Hub, account: &Account, machine: &str, cwd: &str) -> Option<String> {
+    let listed = hub.call_machine(account, machine, Call::ListProjects, LIST_WAIT).await.map_err(String::from);
+    let projects = match listed.and_then(|value| serde_json::from_value::<Vec<ProjectView>>(value).map_err(|e| e.to_string())) {
+        Ok(projects) => {
+            account.listed(machine, projects.clone());
+            projects
+        }
+        Err(_) => account.last_listed(machine),
+    };
+    let holds = |p: &&ProjectView| cwd == p.path || cwd.strip_prefix(&p.path).is_some_and(|rest| rest.starts_with('/'));
+    projects.iter().filter(holds).max_by_key(|p| p.path.len())?.repo.as_deref().and_then(repo_key)
+}
+
 /// Whether a stored card belongs to a session other than `seat`'s that still runs: the tab that
-/// asked it still reports the same Claude session. A Captain that reopened elsewhere takes over
-/// the cards its project's ended session left.
+/// asked it still runs the same Claude session. A Captain that reopened elsewhere takes over the
+/// cards its project's ended or stopped session left.
 fn taken<'a>(account: &'a Account, seat: &'a Seat) -> impl Fn(&AskedBy) -> bool + 'a {
     move |asked| {
         let same = asked.session == seat.session && (seat.session.is_some() || (asked.machine == seat.machine && asked.tab == seat.tab));
-        !same && account.tab(&asked.machine.to_string(), &asked.tab).is_some_and(|t| t.session == asked.session)
+        !same && account.tab(&asked.machine.to_string(), &asked.tab).is_some_and(|t| t.running && t.session == asked.session)
     }
 }
 
@@ -72,7 +105,7 @@ pub fn taken_refusal(key: &str) -> String {
 /// From a machine: the session in `tab` puts `card` up, or replaces its open card of the same id.
 /// Answers the hub's id for the card and the questions whose answers it kept and dropped.
 pub async fn ask(hub: &Hub, account: &Account, machine: &str, tab: &str, card: AskCard, repo: Option<&str>) -> Result<Value, String> {
-    let seat = seat(account, machine, tab, repo)?;
+    let seat = seat(hub, account, machine, tab, repo).await?;
     let card = pinned_core::asks::checked(card)?;
     let new = NewAsk { scope: &seat.scope, machine: seat.machine, tab: &seat.tab, session: seat.session.as_deref(), role: seat.role, card: &card };
     match hub.db.put_ask(account.id, &new, taken(account, &seat)).await? {
@@ -91,7 +124,7 @@ pub async fn ask(hub: &Hub, account: &Account, machine: &str, tab: &str, card: A
 /// when that machine reports the global orchestrator in `tab`, as its `confirmations` are.
 pub async fn scope_cards(hub: &Hub, account: &Account, machine: &str, tab: Option<&str>, repo: Option<&str>) -> Result<Value, String> {
     let tab = tab.ok_or("a machine lists the cards of one of its sessions: name its tab")?;
-    let seat = seat(account, machine, tab, repo)?;
+    let seat = seat(hub, account, machine, tab, repo).await?;
     let scope = (seat.role != ActorRole::GlobalOrchestrator).then_some(seat.scope.as_str());
     json_of(hub.db.asks(account.id, scope).await?)
 }
@@ -99,16 +132,17 @@ pub async fn scope_cards(hub: &Hub, account: &Account, machine: &str, tab: Optio
 /// From a machine: the session in `tab` closes its scope's cards `ids`, as done or withdrawn. A
 /// card already closed stays as it closed.
 pub async fn close(hub: &Hub, account: &Account, machine: &str, tab: &str, repo: Option<&str>, ids: &[String], withdraw: bool) -> Result<Value, String> {
-    let seat = seat(account, machine, tab, repo)?;
-    let how = if withdraw { CloseHow::Withdrawn } else { CloseHow::Done };
+    let seat = seat(hub, account, machine, tab, repo).await?;
+    let how =if withdraw { CloseHow::Withdrawn } else { CloseHow::Done };
     hub.db.close_asks(account.id, &seat.scope, ids, how, taken(account, &seat)).await??;
     push(hub, account).await;
     Ok(Value::Null)
 }
 
-/// From the user's own app: `reply` to card `id`. Answers the card as it now reads, then tells the
-/// session that asked. A note that looks like a key is refused before anything is stored.
-pub async fn answer(hub: &Arc<Hub>, account: &Arc<Account>, id: &str, reply: AskReply) -> Result<Value, String> {
+/// From the user's own app: `reply` to card `id`, of the version `read` the user answered, or of the
+/// card as it now reads with none. Answers the card as it now reads, then tells the session that
+/// asked. A note that looks like a key is refused before anything is stored.
+pub async fn answer(hub: &Arc<Hub>, account: &Arc<Account>, id: &str, reply: AskReply, read: Option<u32>) -> Result<Value, String> {
     let id = Uuid::parse_str(id).map_err(|_| NO_CARD)?;
     if let AskReply::Note { text } = &reply {
         if text.chars().count() > NOTE_CHARS {
@@ -118,7 +152,7 @@ pub async fn answer(hub: &Arc<Hub>, account: &Arc<Account>, id: &str, reply: Ask
             return Err("the note looks like a password or key; it was not saved or sent".into());
         }
     }
-    hub.db.answer_ask(account.id, id, account.id, &reply).await??;
+    hub.db.answer_ask(account.id, id, account.id, &reply, read).await??;
     let cards = hub.db.asks(account.id, None).await?;
     let answered = cards.iter().find(|c| c.id == id.to_string()).cloned();
     account.broadcast(&ToClient::Asks { items: cards });
@@ -145,40 +179,55 @@ const NOTE: &str = "_note";
 /// rest of that card for its session, or for the next session of its scope, which reads them with
 /// `Asks`. It never opens a tab, starts a session or enqueues a message to deliver one. True when
 /// none is held.
+///
+/// One card is told at a time, `Hub::hold_telling` held from reading what is untold to marking it
+/// queued, so a save never reaches the session before one made earlier. Only the hub process that
+/// holds a machine's socket reaches it, so that process's hold is the only one that counts.
 pub async fn tell(hub: &Hub, account: &Account, of: UntoldOf) -> Result<bool, String> {
-    let untold = hub.db.untold_asks(account.id, of).await?;
+    let cards = match of {
+        UntoldOf::Card(id) => vec![id],
+        UntoldOf::Machine(_) => hub.db.untold_asks(account.id, of).await?.iter().map(|card| card.id).collect(),
+    };
     let mut queued = false;
-    let told = tell_each(hub, account, &untold, &mut queued).await;
+    let told = tell_each(hub, account, &cards, &mut queued).await;
     if queued {
         push(hub, account).await;
     }
     told
 }
 
-/// `tell` of the cards `untold`, which sets `queued` once a notice was queued.
-async fn tell_each(hub: &Hub, account: &Account, untold: &[Untold], queued: &mut bool) -> Result<bool, String> {
+/// `tell` of the cards `cards`, which sets `queued` once a notice was queued.
+async fn tell_each(hub: &Hub, account: &Account, cards: &[Uuid], queued: &mut bool) -> Result<bool, String> {
     let mut all = true;
-    for card in untold {
-        let (machine, id) = (card.machine.to_string(), card.id);
-        let answers = card.answers.iter().filter_map(|answer| {
-            let question = card.card.qs.iter().find(|q| q.id == answer.question)?;
-            Some((answer_notice(YOU, &card.card, question, answer.was, answer.now), answer.question.as_str(), answer.rev))
-        });
-        let note = card.note.iter().map(|(note, rev)| (note_notice(&card.card.id, note), NOTE, *rev));
-        for (text, question, rev) in answers.chain(note) {
-            let call = Call::Notice { tab: card.tab.clone(), session: card.session.clone(), text, id: format!("ask:{id}:{question}:{rev}") };
-            if hub.call_machine(account, &machine, call, crate::surface::NOTICE_WAIT).await.map_err(String::from)? != Value::Bool(true) {
-                all = false;
-                break;
-            }
-            match question {
-                NOTE => hub.db.told_note(id, rev).await?,
-                _ => hub.db.told_answer(id, question, rev).await?,
-            }
-            *queued = true;
+    for &id in cards {
+        let _telling = hub.hold_telling(id).await;
+        for card in hub.db.untold_asks(account.id, UntoldOf::Card(id)).await? {
+            all &= tell_card(hub, account, &card, queued).await?;
         }
     }
     Ok(all)
+}
+
+/// `tell` of one card's untold answers and note, oldest first: false once its machine holds one.
+async fn tell_card(hub: &Hub, account: &Account, card: &Untold, queued: &mut bool) -> Result<bool, String> {
+    let (machine, id) = (card.machine.to_string(), card.id);
+    let answers = card.answers.iter().filter_map(|answer| {
+        let question = card.card.qs.iter().find(|q| q.id == answer.question)?;
+        Some((answer_notice(YOU, &card.card, question, answer.was, answer.now), answer.question.as_str(), answer.rev))
+    });
+    let note = card.note.iter().map(|(note, rev)| (note_notice(&card.card.id, note), NOTE, *rev));
+    for (text, question, rev) in answers.chain(note) {
+        let call = Call::Notice { tab: card.tab.clone(), session: card.session.clone(), text, id: format!("ask:{id}:{question}:{rev}") };
+        if hub.call_machine(account, &machine, call, crate::surface::NOTICE_WAIT).await.map_err(String::from)? != Value::Bool(true) {
+            return Ok(false);
+        }
+        match question {
+            NOTE => hub.db.told_note(id, rev).await?,
+            _ => hub.db.told_answer(id, question, rev).await?,
+        }
+        *queued = true;
+    }
+    Ok(true)
 }
 
 /// The account's cards, to every client of the account.

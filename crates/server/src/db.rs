@@ -136,6 +136,8 @@ create table if not exists asks (id uuid primary key, account uuid not null refe
 create index if not exists asks_open on asks (account) where closed_at is null;
 -- The note's rev the session that asked has queued: its notice is sent while `note_rev` is newer.
 alter table asks add column if not exists note_sent_rev int not null default 0;
+-- The card's version: one more each time a replace changes it, which an answer names.
+alter table asks add column if not exists version int not null default 1;
 -- Each answer to a question of a card, one more `rev` per change, with the question and its option
 -- labels in order as the user read them. `choice` is null once cleared. A replace that changes the
 -- question or its labels marks its answers `dropped`, and the next answer takes the next rev.
@@ -2781,7 +2783,8 @@ impl Db {
 
     /// Puts `ask.card` up in its scope, or replaces the open card of the same id there. A replace
     /// keeps each answer whose question and option labels, in order, read the same, and drops the
-    /// rest. The account's row is locked while it counts, so two asks never both pass a cap.
+    /// rest, and moves the card's version on when the card reads otherwise. The account's row is
+    /// locked while it counts, so two asks never both pass a cap.
     /// `taken` says whether the session that asked a stored card is another one that still runs.
     pub async fn put_ask(&self, account: Uuid, ask: &NewAsk<'_>, taken: impl Fn(&AskedBy) -> bool) -> Result<Put, String> {
         let card = serde_json::to_value(ask.card).map_err(|e| e.to_string())?;
@@ -2795,7 +2798,10 @@ impl Db {
             Some(row) if taken(&AskedBy { machine: row.get(1), tab: row.get(2), session: row.get(3) }) => return Ok(Put::Taken),
             Some(row) => {
                 let id: Uuid = row.get(0);
-                tx.execute("update asks set card = $2, machine = $3, tab = $4, session = $5, role = $6, updated_at = now() where id = $1", &[&id, &card, &ask.machine, &ask.tab, &ask.session, &role])
+                tx.execute(
+                    "update asks set card = $2, version = version + (card <> $2)::int, machine = $3, tab = $4, session = $5, role = $6, updated_at = now() where id = $1",
+                    &[&id, &card, &ask.machine, &ask.tab, &ask.session, &role],
+                )
                     .await
                     .map_err(err)?;
                 id
@@ -2844,7 +2850,7 @@ impl Db {
         let rows = client
             .query(
                 "select a.id, a.scope, a.card, a.note, a.machine, coalesce(m.name, ''), a.tab, a.role, extract(epoch from a.created_at)::bigint,
-                        extract(epoch from a.closed_at)::bigint, a.closed_by
+                        extract(epoch from a.closed_at)::bigint, a.closed_by, a.version
                    from asks a left join machines m on m.id = a.machine and m.account = a.account
                   where a.account = $1 and ($2::text is null or a.scope = $2) order by a.closed_at desc nulls first, a.created_at",
                 &[&account, &scope],
@@ -2893,23 +2899,32 @@ impl Db {
             };
             let project = scope.strip_prefix("captain:").filter(|rest| !rest.contains(':')).map(str::to_owned);
             let asker = Asker::Session { machine: r.get::<_, Uuid>(4).to_string(), machine_name: r.get(5), tab: r.get(6), role, project };
-            views.push(AskView { id: id.to_string(), scope, card, answers, note: r.get(3), asker, created_at: r.get(8), state });
+            let version = u32::try_from(r.get::<_, i32>(11)).unwrap_or(0);
+            views.push(AskView { id: id.to_string(), scope, card, version, answers, note: r.get(3), asker, created_at: r.get(8), state });
         }
         Ok(views)
     }
 
     /// Writes the user's `reply` to the account's card `id`: a new rev of a question's answer, or
-    /// a new note. Refused, with the refusal, for a card withdrawn or closed over a day ago.
-    pub async fn answer_ask(&self, account: Uuid, id: Uuid, by: Uuid, reply: &AskReply) -> Result<Result<(), &'static str>, String> {
+    /// a new note. Refused, with the refusal, for a card withdrawn or closed over a day ago, and
+    /// for one whose version is no longer `read`, the one the user answered; with no `read`, the
+    /// card as it reads now is answered.
+    pub async fn answer_ask(&self, account: Uuid, id: Uuid, by: Uuid, reply: &AskReply, read: Option<u32>) -> Result<Result<(), &'static str>, String> {
         let mut held = self.transaction_client().await?;
         let tx = held.as_mut().expect("opened above").transaction().await.map_err(err)?;
         let row = tx
-            .query_opt("select card, closed_at is not null and (closed_by = 'withdrawn' or closed_at < now() - interval '24 hours') from asks where account = $1 and id = $2 for update", &[&account, &id])
+            .query_opt(
+                "select card, closed_at is not null and (closed_by = 'withdrawn' or closed_at < now() - interval '24 hours'), version from asks where account = $1 and id = $2 for update",
+                &[&account, &id],
+            )
             .await
             .map_err(err)?;
         let Some(row) = row else { return Ok(Err(crate::asks::NO_CARD)) };
         if row.get::<_, bool>(1) {
             return Ok(Err("this card is closed; its answers no longer change"));
+        }
+        if read.is_some_and(|read| i64::from(read) != i64::from(row.get::<_, i32>(2))) {
+            return Ok(Err(crate::asks::CHANGED));
         }
         match reply {
             AskReply::Choice { question, option } => {

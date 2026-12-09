@@ -49,6 +49,10 @@ pub struct AskView {
     /// Whose cards these are: `orchestrator`, `captain:<repo key>` or `captain:<machine>:<path>`.
     pub scope: String,
     pub card: AskCard,
+    /// 1, and one more each time the agent replaces the card with one that reads otherwise. An
+    /// answer names the version the user read, and the hub refuses it once the card moved on.
+    #[serde(default)]
+    pub version: u32,
     /// The latest answer to each answered question.
     pub answers: Vec<AskAnswer>,
     /// The user's free note on the card, empty when they wrote none.
@@ -350,6 +354,7 @@ mod tests {
             id: "6f1c0000-0000-4000-8000-000000000001".into(),
             scope: "captain:github.com/acme/site".into(),
             card: card(),
+            version: 2,
             answers: vec![answer],
             note: "manda amanhã".into(),
             asker,
@@ -357,7 +362,7 @@ mod tests {
             state: AskState::Open,
         };
         let view_json = json!({
-            "id": "6f1c0000-0000-4000-8000-000000000001", "scope": "captain:github.com/acme/site", "card": card_json,
+            "id": "6f1c0000-0000-4000-8000-000000000001", "scope": "captain:github.com/acme/site", "card": card_json, "version": 2,
             "answers": [answer_json], "note": "manda amanhã", "asker": asker_json, "created_at": 1_765_000_000, "state": { "kind": "open" },
         });
         round_trip(view, view_json);

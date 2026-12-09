@@ -534,28 +534,34 @@ function needsYouSend(group) {
   return Promise.allSettled(picked.filter(([card, pick]) => needsYouPickHolds(card, pick)).map(([card, pick]) => needsYouAnswer(card, pick.choice)));
 }
 
+/** What the card says once the agent changed it after it was drawn. */
+const ASK_CHANGED = "The card changed. Read it again before you answer.";
+/** The hub's refusal of an answer to a version of the card it moved past, asks.rs's CHANGED. */
+const ASK_CHANGED_REFUSAL = "the card changed; read it again before you answer";
+
 /** Sends `reply` to an agent's card with answer_ask, which only the owner's unlocked app may send:
  * the hub client asks for the password first when the hub wants it. The hub numbers the answer one
- * rev past the last. Nothing is sent when the card no longer reads as drawn. The card then reads as
- * the hub answers it, and says `done`, or why it was not sent. True once sent. */
+ * rev past the last. Nothing is sent when the card no longer reads as drawn, and the hub refuses the
+ * answer when the version drawn is no longer the card's. The card then reads as the hub answers it,
+ * and says `done`, or why it was not sent. True once sent. */
 async function needsYouAskReply(card, reply, done = null) {
   const latest = needsYouAsks.find((view) => view.id === card.view.id);
   if (!latest || askShape(latest) !== askShape(card.view)) {
-    needsYouAskState.set(card.key, { text: "The card changed. Read it again before you answer." });
+    needsYouAskState.set(card.key, { text: ASK_CHANGED });
     drawNeedsYou();
     return false;
   }
   needsYouAskState.set(card.key, { text: "Sending…", sending: true });
   drawNeedsYou();
   try {
-    const view = await (hub ? hub.hub({ cmd: "answer_ask", id: latest.id, reply }) : Promise.reject("not connected to the hub"));
+    const view = await (hub ? hub.hub({ cmd: "answer_ask", id: latest.id, version: card.view.version, reply }) : Promise.reject("not connected to the hub"));
     needsYouAsks = needsYouAsks.map((v) => (v.id === view.id ? view : v));
     if (done) needsYouAskState.set(card.key, { text: done });
     else needsYouAskState.delete(card.key);
     if (reply.kind === "choice") needsYouUnfolded.delete(card.key);
     return true;
   } catch (e) {
-    needsYouAskState.set(card.key, { text: `Not sent: ${e}` });
+    needsYouAskState.set(card.key, { text: e === ASK_CHANGED_REFUSAL ? ASK_CHANGED : `Not sent: ${e}` });
     return false;
   } finally {
     needsYouAsksChanged();

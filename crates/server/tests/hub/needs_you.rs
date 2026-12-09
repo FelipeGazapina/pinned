@@ -737,6 +737,8 @@ fn a_captain_puts_a_card_up_through_its_node_the_global_orchestrator_waits_on_it
     let saved = json!([{ "cwd": project, "session": "cap-1", "env": [["PINNED_ROLE", "orchestrator"], ["PINNED_PROJECT", project]], "bypass": false, "interrupted": false }]);
     std::fs::write(dir.join("sessions.json"), saved.to_string()).unwrap();
     let node = Node::resume(&dir, creds);
+    // The Captain's folder is one of the machine's projects, as opening a Captain records it.
+    node.machine.open_project(project.clone().into());
     node.machine.listen(|_| Err("unexpected".into())).unwrap();
     let captain = node.machine.tabs().into_iter().find(|t| t.session.as_deref() == Some("cap-1")).unwrap().id;
     ana.wait("the Captain's tab at the hub", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().is_some_and(|t| t.iter().any(|t| t["id"] == captain.as_str() && t["session"] == "cap-1")));
@@ -788,6 +790,7 @@ fn a_pick_reaches_a_busy_captain_typed_once_when_it_goes_idle_a_change_and_a_not
         machine_of_node.start_claude(&tab, 80, 24).unwrap();
     }
     let node = Node { machine: machine_of_node, link: Some(link) };
+    node.machine.open_project(project.clone().into());
     node.machine.listen(|_| Err("unexpected".into())).unwrap();
     let captain = node.machine.tabs().into_iter().find(|t| t.session.as_deref() == Some("cap-1")).unwrap().id;
     ana.wait("the Captain's tab at the hub", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().is_some_and(|t| t.iter().any(|t| t["id"] == captain.as_str() && t["session"] == "cap-1")));
