@@ -79,17 +79,18 @@ const waitingCases = JSON.parse(readFileSync(new URL("../crates/core/src/waiting
 
 test("a thread waits on the user, or holds an offer, in exactly the cases the orchestrator's waiting() and sessions use", () => {
   const view = (c) => ({ ...waitingCases.base, ...c.view });
+  const tabCases = waitingCases.cases.filter((c) => !c.card);
   assert.deepEqual(
-    waitingCases.cases.map((c) => [c.case, waitingKindOf(view(c))]),
-    waitingCases.cases.map((c) => [c.case, c.waits]),
+    tabCases.map((c) => [c.case, waitingKindOf(view(c))]),
+    tabCases.map((c) => [c.case, c.waits]),
   );
   assert.deepEqual(
     waitingCases.cases.map((c) => [c.case, offerOf(view(c), waitingCases.now) !== null]),
     waitingCases.cases.map((c) => [c.case, c.offer === true]),
   );
   assert.deepEqual(
-    waitingCases.cases.filter((c) => c.waits === "needs_input").map((c) => [c.case, askOf(view(c)).kind]),
-    waitingCases.cases.filter((c) => c.waits === "needs_input").map((c) => [c.case, c.ask]),
+    tabCases.filter((c) => c.waits === "needs_input").map((c) => [c.case, askOf(view(c)).kind]),
+    tabCases.filter((c) => c.waits === "needs_input").map((c) => [c.case, c.ask]),
     "an approval and a question tell apart as the orchestrator's waiting() tells them",
   );
   assert.equal(waitingKindOf(null), null);

@@ -1560,8 +1560,9 @@ mod tests {
         let verdict = |case: &serde_json::Value| {
             let tab = tab_of(case);
             let machines = [MachineSnapshot { id: "m-1", name: "MacBook", online: true, version: "0.17.21", projects: &[], tabs: std::slice::from_ref(&tab), problem: None }];
-            let overview = overview_at(&machines, now);
-            let waiting = overview.waiting.first();
+            let mut waiting = overview_at(&machines, now).waiting;
+            waiting.extend(case.get("card").and_then(|card| card_waiting(serde_json::from_value(card.clone()).unwrap())));
+            let waiting = waiting.first();
             (case["case"].clone(), serde_json::to_value(waiting.map(|w| w.kind)).unwrap(), serde_json::to_value(waiting.and_then(|w| w.ask)).unwrap(), offer_of(&tab, now).is_some())
         };
         let cases_list = cases["cases"].as_array().unwrap();
@@ -1647,7 +1648,7 @@ mod tests {
     #[test]
     fn a_session_waits_on_input_or_is_in_error_exactly_when_it_waits_on_the_user() {
         let cases: serde_json::Value = serde_json::from_str(include_str!("waiting_cases.json")).unwrap();
-        for case in cases["cases"].as_array().unwrap().iter().filter(|c| c["view"]["orchestrator_global"] != true) {
+        for case in cases["cases"].as_array().unwrap().iter().filter(|c| c["view"]["orchestrator_global"] != true && c["card"].is_null()) {
             let mut view = cases["base"].clone();
             view.as_object_mut().unwrap().extend(case["view"].as_object().unwrap().clone());
             let state = SessionState::of(&serde_json::from_value(view).unwrap());

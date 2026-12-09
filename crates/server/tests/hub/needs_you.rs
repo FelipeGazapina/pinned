@@ -355,6 +355,37 @@ fn a_machine_asks_lists_and_closes_only_for_a_session_it_runs_and_no_refusal_quo
 }
 
 #[test]
+fn the_global_orchestrators_machine_lists_every_card_of_the_account_and_any_other_seat_its_own_scope_only() {
+    let mut c = Cards::start("asks_go_account");
+    let ids = |listed: Result<Value, String>| {
+        let mut ids: Vec<String> = listed.unwrap().as_array().unwrap().iter().map(|a| a["card"]["id"].as_str().unwrap().to_owned()).collect();
+        ids.sort();
+        ids
+    };
+    c.captain_asks(card("s1")).unwrap();
+    c.ask("tab-api", Some(API), card("a1")).unwrap();
+    c.ask("tab-docs", None, card("d1")).unwrap();
+    c.ask("tab-go", None, card("g1")).unwrap();
+
+    let all = c.mac.ask(json!({ "cmd": "asks", "tab": "tab-go" })).unwrap();
+    assert_eq!(ids(Ok(all.clone())), ["a1", "d1", "g1", "s1"], "the global orchestrator lists the Captains' cards with its own");
+    assert_eq!(all, c.ana.hub(json!({ "cmd": "asks" })).unwrap(), "as the user's app lists them");
+    let site = all.as_array().unwrap().iter().find(|a| a["card"]["id"] == "s1").unwrap();
+    assert_eq!((&site["asker"]["machine"], &site["asker"]["tab"], &site["asker"]["project"]), (&json!(c.mac_id), &json!("tab-cap"), &json!(SITE)), "each card names the Captain that asked");
+
+    assert_eq!(ids(c.mac.ask(json!({ "cmd": "asks", "tab": "tab-cap2", "repo": SITE }))), ["s1"], "a second Captain of a project lists that project's cards only");
+    assert_eq!(ids(c.mac.ask(json!({ "cmd": "asks", "tab": "tab-api", "repo": API }))), ["a1"]);
+
+    let (_, spare_token) = account::register_machine(&c.hub.url, &c.ana_token, "ana-spare", "linux").unwrap();
+    let not_global = tab("tab-fake", "/a", "fake-1", json!({ "role": "orchestrator", "orchestrator_global": false }));
+    let spare = RawMachine::start_with(&c.hub.url, &spare_token, vec![json!({ "kind": "tabs", "tabs": [not_global] })], |_| RawReply::Ok(Value::Null));
+    c.ana.wait("ana-spare's tab", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().is_some_and(|t| t.len() == 1 && t[0]["id"] == "tab-fake"));
+    assert_eq!(spare.ask(json!({ "cmd": "asks", "tab": "tab-fake", "repo": "orchestrator" })), Err("the repo names no repository".into()), "no repo names the orchestrator's scope");
+    assert_eq!(spare.ask(json!({ "cmd": "asks", "tab": "tab-fake" })), Ok(json!([])), "a Captain in the global orchestrator's folder lists only its own machine and folder");
+    assert_eq!(spare.ask(json!({ "cmd": "asks", "tab": "tab-fake", "repo": SITE })), Ok(c.mac.ask(json!({ "cmd": "asks", "tab": "tab-cap2", "repo": SITE })).unwrap()), "with a repo, only that project's cards");
+}
+
+#[test]
 fn a_note_that_looks_like_a_key_is_refused_stored_nowhere_and_never_delivered() {
     let mut c = Cards::start("asks_note");
     let id = c.captain_asks(card("r5")).unwrap()["id"].clone();
@@ -560,7 +591,7 @@ fn an_answer_queued_then_its_tab_closed_before_idle_is_read_by_the_next_captain_
 }
 
 #[test]
-fn a_captain_puts_a_card_up_through_its_node_reads_the_users_answer_and_closes_it() {
+fn a_captain_puts_a_card_up_through_its_node_the_global_orchestrator_waits_on_it_and_the_captain_reads_the_answer_and_closes_it() {
     let hub = TestHub::start("asks_node");
     let (token, _, mut ana) = signed_in(&hub.url, "ana@example.test");
     ana.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
@@ -582,6 +613,13 @@ fn a_captain_puts_a_card_up_through_its_node_reads_the_users_answer_and_closes_i
     let id = asked["id"].clone();
     let listed = ana.hub(json!({ "cmd": "asks" })).unwrap();
     assert_eq!((&listed[0]["id"], &listed[0]["scope"], &listed[0]["asker"]["tab"], &listed[0]["asker"]["project"]), (&id, &json!(format!("captain:{SITE}")), &json!(captain), &json!(SITE)), "the node named the project by its remote");
+
+    ana.call(&machine.id, json!({ "cmd": "set_global_orchestrator_settings", "settings": { "host": true } })).unwrap();
+    let go = ana.call(&machine.id, json!({ "cmd": "open_global_orchestrator" })).unwrap().as_str().unwrap().to_owned();
+    ana.wait("the global orchestrator's tab at the hub", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().is_some_and(|t| t.iter().any(|t| t["id"] == go.as_str())));
+    let waiting = session_tool(&dir, &go, json!({ "name": "waiting" })).unwrap();
+    let card_waits = waiting.as_array().unwrap().iter().find(|w| w["questions"] == json!(format!("ask:{}", id.as_str().unwrap()))).map(|w| (w["machine"].clone(), w["tab"].clone(), w["project"].clone(), w["kind"].clone(), w["ask"].clone()));
+    assert_eq!(card_waits, Some((json!(machine.id), json!(captain), json!(SITE), json!("needs_input"), json!("question"))), "the global orchestrator's waiting lists the Captain's card in the Captain's tab: {waiting}");
 
     ana.hub(json!({ "cmd": "answer_ask", "id": id, "reply": choice("send", Some(1)) })).unwrap();
     let read = session_tool(&dir, &captain, json!({ "name": "needs_you_cards" })).unwrap();

@@ -18550,6 +18550,27 @@ while True:
 
     #[test]
     #[cfg(unix)]
+    fn waiting_of_the_global_orchestrator_lists_a_captains_open_card_with_that_captains_tab_and_project() {
+        let dir = temp("cards-captain-waiting");
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let go = m.open_global_orchestrator().unwrap();
+        let card: Value = serde_json::from_str(CARD).unwrap();
+        let captain = json!({ "kind": "session", "machine": "m-2", "machine_name": "studio", "tab": "tab-cap", "role": "captain", "project": "github.com/acme/site" });
+        let cards = json!([{ "id": "c1", "scope": "captain:github.com/acme/site", "card": card, "answers": [], "note": "", "asker": captain, "created_at": 1_700_000_000, "state": { "kind": "open" } }]);
+        hub_keeping(&m, move |call| match call {
+            HubCall::Confirmations => Ok(json!([])),
+            HubCall::Asks { .. } => Ok(cards.clone()),
+            _ => Err("this hub runs pinned 0.18.20, which can't answer that".into()),
+        });
+
+        let waiting: Value = serde_json::from_str(&tool_call(&m, &go, json!({ "name": "waiting" })).unwrap()).unwrap();
+        let captains = json!({ "machine": "m-2", "machine_name": "studio", "tab": "tab-cap", "project": "github.com/acme/site", "kind": "needs_input", "ask": "question", "title": "Send the notice?", "message": "Send it?", "since": 1_700_000_000, "questions": "ask:c1" });
+        assert_eq!(waiting, json!([captains]), "the card waits in the tab of the Captain that asked, not in the global orchestrator's");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn unqueue_takes_back_a_waiting_message_so_the_next_moves_up_and_alone_is_typed() {
         let (m, dir, path, tab, file) = busy_captain_with_two_waiting("unqueue-first");
 
