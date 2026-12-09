@@ -92,6 +92,8 @@ struct Repo {
     garble: bool,
     /// Serves the next POST, then answers it with this status, as a GitHub that did the work and then failed.
     fail_after_post: Option<u16>,
+    /// Answers every request that adds labels with this status, as GitHub does for a token that may not label.
+    refuse_labels: Option<u16>,
 }
 
 impl Repo {
@@ -349,6 +351,11 @@ impl FakeGithub {
         self.repo().fail_after_post = Some(status);
     }
 
+    /// Every request that adds labels to an issue is answered `status`, and adds none.
+    pub fn refuse_labels(&self, status: u16) {
+        self.repo().refuse_labels = Some(status);
+    }
+
     /// A comment by `login` that says it was written at `created_at`.
     pub fn add_comment_at(&self, number: u64, login: &str, body: &str, created_at: &str) -> u64 {
         self.repo().comment(number, login, "NONE", body, Some(created_at)).expect("no such issue in the fake")
@@ -484,6 +491,9 @@ fn serve_now(shared: &Shared, method: Method, uri: Uri, headers: HeaderMap, body
         }
         ("POST", ["repos", _, _, "issues", _, "labels"]) => {
             let Some(n) = number_at(4, &repo) else { return not_found() };
+            if let Some(status) = repo.refuse_labels {
+                return reply(StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN), json!({ "message": "Resource not accessible by integration" }));
+            }
             let at = repo.clock();
             let issue = &mut repo.issues[n - 1];
             for label in sent["labels"].as_array().into_iter().flatten().filter_map(Value::as_str) {

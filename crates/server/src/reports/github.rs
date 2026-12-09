@@ -87,6 +87,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Issue {
     pub number: u64,
     pub html_url: String,
+    /// Why GitHub did not put the labels on the issue `create_issue` filed, when it did not.
+    #[serde(skip)]
+    pub labels_failed: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -279,12 +282,13 @@ impl Github {
 
     /// GitHub drops the labels of a new issue, without an error, when the token has no push access to the
     /// repository, so they go on in a second call, which needs Issues: write alone. The issue stands when that
-    /// call fails.
+    /// call fails, and `labels_failed` says why, for the caller to tell.
     pub async fn create_issue(&self, title: &str, body: &str, labels: &[String]) -> Result<Issue> {
-        let issue: Issue = decode(self.post(&format!("/repos/{}/issues", self.repo), &json!({ "title": title, "body": body })).await?)?;
+        let mut issue: Issue = decode(self.post(&format!("/repos/{}/issues", self.repo), &json!({ "title": title, "body": body })).await?)?;
         if !labels.is_empty() {
             if let Err(e) = self.post(&format!("/repos/{}/issues/{}/labels", self.repo, issue.number), &json!({ "labels": labels })).await {
                 eprintln!("pinned-server: labels on GitHub issue #{} failed: {e}", issue.number);
+                issue.labels_failed = Some(e.to_string());
             }
         }
         Ok(issue)
@@ -444,7 +448,7 @@ mod tests {
     async fn an_issue_is_created_with_its_labels_and_read_back() {
         let (fake, github) = setup().await;
         let issue = github.create_issue("Crash on launch", "It dies at startup.", &labels(&["bug", "from-app"])).await.unwrap();
-        assert_eq!(issue, Issue { number: 1, html_url: "https://github.com/acme/app/issues/1".into() });
+        assert_eq!(issue, Issue { number: 1, html_url: "https://github.com/acme/app/issues/1".into(), labels_failed: None });
         let info = github.issue(1).await.unwrap();
         assert_eq!(
             info,
