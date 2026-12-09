@@ -22,7 +22,7 @@ pub async fn serve(hub: &Arc<Hub>, account: &Arc<Account>, from: &str, call: Hub
     match call {
         HubCall::Delegate { tab, task, request, repo, access, delegator, limits } => {
             let machine_name = account.name_of(from).unwrap_or_else(|| from.to_owned());
-            let access = handed_on(account, from, &tab, access, &request);
+            let access = handed_on(hub, account, from, &tab, access, &request).await;
             let origin = Origin { machine: from.to_owned(), machine_name, tab, task, access, delegator, limits };
             delegate(hub, account, from, origin, *request, repo).await
         }
@@ -35,13 +35,13 @@ pub async fn serve(hub: &Arc<Hub>, account: &Arc<Account>, from: &str, call: Hub
 }
 
 /// `access` held to what the tab `tab` of `from`, as that machine last reported it, may hand a
-/// child: Full only from a Captain, the global orchestrator or a session the user opened, in Full access, and no more than
+/// child: Full only from a Captain, the global orchestrator on the machine that hosts it or a session the user opened, in Full access, and no more than
 /// read-only from a session whose mode reads only. It is held to what `request` asks for too: a
 /// machine up to 0.18.20 sends its tab's widest access, and one that runs the worker starts it in
 /// that access when the request names no runtimeMode.
-fn handed_on(account: &Account, from: &str, tab: &str, access: Access, request: &Request) -> Access {
+async fn handed_on(hub: &Hub, account: &Account, from: &str, tab: &str, access: Access, request: &Request) -> Access {
     let ceiling = match account.tab(from, tab) {
-        Some(view) if crate::surface::hands_on_full(&view) => Access::Full,
+        Some(view) if crate::surface::hands_on_full(hub, account, from, &view).await => Access::Full,
         Some(view) if view.read_only => Access::ReadOnly,
         _ => Access::Auto,
     };

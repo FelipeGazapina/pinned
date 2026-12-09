@@ -450,12 +450,12 @@ pub(crate) async fn only_host(hub: &Hub, account: &Account, from: &Source<'_>, w
 }
 
 /// Whether a Capitão the global orchestrator opens through `from` is in Full access: for the
-/// person's own client, and for the host only while its global orchestrator's tab, as the host last
-/// reported it, may hand Full access on.
+/// person's own client, and for the host, which `only_host` let through, only while its global
+/// orchestrator's tab, as the host last reported it, may hand Full access on.
 fn orchestrator_hands_on_full(account: &Account, from: &Source<'_>) -> bool {
     match from {
         Source::Client => true,
-        Source::Machine(host) => account.tabs_of(host).is_some_and(|tabs| tabs.iter().any(|t| t.orchestrator_global && crate::surface::hands_on_full(t))),
+        Source::Machine(host) => account.tabs_of(host).is_some_and(|tabs| tabs.iter().any(|t| t.orchestrator_global && crate::surface::full_by_right(t))),
     }
 }
 
