@@ -2317,11 +2317,11 @@ fn the_hub_keeps_a_socket_whose_frames_take_longer_than_the_silence_window_to_ar
     assert_eq!(heard, ["the machine's push answered null with a pong after each fragment", "the client's push answered null with a pong after each fragment"]);
 }
 
-/// A client of the hub at `url`, through `line`, that pushes 30 MiB and then asks for it back.
-fn a_client_asking_for_a_big_reply(url: &str, line: &str) -> WebSocket<MaybeTlsStream<TcpStream>> {
+/// A client of the hub at `url`, through `line`, that pushes `size` bytes of base64 and then asks for it back.
+fn a_client_asking_for_a_big_reply(url: &str, line: &str, size: usize) -> WebSocket<MaybeTlsStream<TcpStream>> {
     let [_, client] = machine_and_client(url);
     // Made before the socket opens, since making it takes this test's build longer than the window.
-    let push = client.push(1, &[("claude/one.jsonl", &base64::engine::general_purpose::STANDARD.encode(vec![7u8; 30 << 20]))]);
+    let push = client.push(1, &[("claude/one.jsonl", &base64::engine::general_purpose::STANDARD.encode(vec![7u8; size / 4 * 3]))]);
     let mut ws = client.connect(line);
     ws.send(push).unwrap();
     assert_push_answered(&read_machine(&mut ws, |frame| frame["type"] == "reply" && frame["id"] == 1));
@@ -2336,7 +2336,7 @@ fn the_hub_keeps_a_client_that_takes_a_reply_longer_than_the_silence_window_and_
     // At most about 3 MiB/s, so the 40 MiB reply takes over 13 s to come down: a hub that dropped
     // the client a window after it last sent could not finish the reply in the close wait it gives.
     let (line, carried) = slow_line(http_addr(&hub.url), Way::Down, Duration::from_millis(20));
-    let mut ws = a_client_asking_for_a_big_reply(&hub.url, &line);
+    let mut ws = a_client_asking_for_a_big_reply(&hub.url, &line, 40 << 20);
     // The client pings while the hub makes the reply, which can take a loaded test the whole
     // window, and sends nothing once a MiB of the reply has gone down the line.
     let (asked, reply_leaving) = (Instant::now(), carried.load(Ordering::SeqCst) + (1 << 20));
@@ -2372,7 +2372,7 @@ fn the_hub_keeps_a_client_that_takes_a_reply_longer_than_the_silence_window_and_
 fn the_hub_drops_a_client_that_stops_taking_its_reply_and_sends_nothing_for_the_silence_window() {
     const WINDOW: Duration = Duration::from_secs(2);
     let hub = TestHub::start_with_silence("stalled_downlink", WINDOW);
-    let mut ws = a_client_asking_for_a_big_reply(&hub.url, &hub.url);
+    let mut ws = a_client_asking_for_a_big_reply(&hub.url, &hub.url, 40 << 20);
     // The 40 MiB reply is far past what loopback's socket buffers hold, so the hub's write waits.
     std::thread::sleep(WINDOW + Duration::from_secs(1));
     // Read below WebSocket, where nothing is answered.
@@ -2417,6 +2417,202 @@ fn the_hub_drops_a_socket_that_sends_nothing_for_the_silence_window() {
         ended.push(format!("the hub closed the silent {}'s socket", side.name));
     }
     assert_eq!(ended, ["the hub closed the silent machine's socket", "the hub closed the silent client's socket"]);
+}
+
+/// When the hub closed its side of a `buffering_proxy`, once it has.
+type HubClosed = Arc<Mutex<Option<Instant>>>;
+
+/// A proxy to `upstream` like Railway's edge: it takes all the hub sends at once, into memory, and
+/// hands it to the client at `rate` bytes a second, dropping what it still holds once the hub
+/// closes. It carries the client's bytes up as they come, but not the client's leaving. Answers its
+/// address, the bytes it has handed the client, and when the hub closed.
+fn buffering_proxy(upstream: std::net::SocketAddr, rate: u64) -> (String, Arc<AtomicU64>, HubClosed) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (handed, hub_closed) = (Arc::new(AtomicU64::new(0)), Arc::new(Mutex::new(None)));
+    let (handing, closing) = (handed.clone(), hub_closed.clone());
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let (Ok(mut to_client), Ok(mut from_hub)) = (client, TcpStream::connect(upstream)) else { continue };
+            let (mut from_client, mut to_hub) = (to_client.try_clone().unwrap(), from_hub.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; 64 << 10];
+                while let Ok(n @ 1..) = from_client.read(&mut buf) {
+                    if to_hub.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            });
+            let held = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+            let (holding, hub_closing) = (held.clone(), closing.clone());
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; 64 << 10];
+                while let Ok(n @ 1..) = from_hub.read(&mut buf) {
+                    holding.lock().unwrap().extend(&buf[..n]);
+                }
+                *hub_closing.lock().unwrap() = Some(Instant::now());
+            });
+            let (handing, hub_closed) = (handing.clone(), closing.clone());
+            std::thread::spawn(move || {
+                while hub_closed.lock().unwrap().is_none() {
+                    let step: Vec<u8> = {
+                        let mut held = held.lock().unwrap();
+                        let n = held.len().min((rate / 20) as usize);
+                        held.drain(..n).collect()
+                    };
+                    if to_client.write_all(&step).is_err() {
+                        break;
+                    }
+                    handing.fetch_add(step.len() as u64, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let _ = to_client.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    (url, handed, hub_closed)
+}
+
+/// A client of `hub` behind a `buffering_proxy` at `rate` bytes a second that asks for a reply of
+/// `size` bytes of data. Answers its socket, the bytes the proxy has handed it and when the hub closed.
+fn a_client_behind_a_buffering_proxy(hub: &TestHub, size: usize, rate: u64) -> (WebSocket<MaybeTlsStream<TcpStream>>, Arc<AtomicU64>, HubClosed) {
+    let (proxy, handed, hub_closed) = buffering_proxy(http_addr(&hub.url), rate);
+    let mut ws = a_client_asking_for_a_big_reply(&hub.url, &proxy, size);
+    // Shorter than the proxy's 50 ms between steps, so a read gives way while a frame still comes.
+    if let MaybeTlsStream::Plain(stream) = ws.get_mut() {
+        stream.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+    }
+    (ws, handed, hub_closed)
+}
+
+/// Reads `ws` as the web app does, sending nothing of its own but the pongs that answer the hub's
+/// pings, until the pull's reply comes, the socket ends, or `stop` holds. Gives up `within`.
+fn read_quietly(ws: &mut WebSocket<MaybeTlsStream<TcpStream>>, within: Duration, stop: impl Fn() -> bool) -> String {
+    let asked = Instant::now();
+    while !stop() {
+        match ws.read() {
+            Ok(Message::Text(text)) => {
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                if frame["type"] == "reply" && frame["id"] == 2 {
+                    return format!("the pull with {} bytes of data", frame["ok"][0]["data"].as_str().unwrap().len());
+                }
+            }
+            Ok(Message::Close(close)) => return format!("closed with {close:?} after {:?}", asked.elapsed()),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(error)) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                assert!(asked.elapsed() < within, "the reply never came");
+            }
+            Err(error) => return format!("{error} after {:?}", asked.elapsed()),
+        }
+    }
+    "stopped".to_owned()
+}
+
+/// A client that asks `hub` for `size` bytes through a buffering proxy at `rate` bytes a second
+/// and sends nothing while they come down. Answers what it got, and how much had come if not the reply.
+fn a_quiet_download_behind_a_buffering_proxy(hub: &TestHub, size: usize, rate: u64, within: Duration) -> String {
+    let (mut ws, handed, _) = a_client_behind_a_buffering_proxy(hub, size, rate);
+    match read_quietly(&mut ws, within, || false) {
+        got if got.starts_with("the pull") => got,
+        got => format!("{got}, with {} bytes handed down", handed.load(Ordering::SeqCst)),
+    }
+}
+
+/// A client that asks `hub` for `size` bytes through a buffering proxy at `rate` bytes a second
+/// and, as a closed tab does, closes once a quarter of them has come. Answers how long the hub took to close.
+fn a_tab_closed_mid_download_behind_a_buffering_proxy(hub: &TestHub, size: usize, rate: u64, within: Duration) -> Duration {
+    let (mut ws, handed, hub_closed) = a_client_behind_a_buffering_proxy(hub, size, rate);
+    let got = read_quietly(&mut ws, within, || handed.load(Ordering::SeqCst) >= size as u64 / 4);
+    assert_eq!(got, "stopped", "the hub dropped the client before the tab closed");
+    let _ = ws.close(None);
+    let _ = ws.flush();
+    let left = Instant::now();
+    drop(ws);
+    loop {
+        if let Some(closed) = *hub_closed.lock().unwrap() {
+            return closed - left;
+        }
+        assert!(left.elapsed() < within, "the hub kept a closed tab's socket for {within:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A client that asks `hub` for `size` bytes through a buffering proxy at `rate` bytes a second,
+/// reads them all quietly, answers the first ping that comes after them, and then neither reads nor
+/// leaves, as a tab on a machine gone to sleep. Answers the bytes that ping says the hub had handed,
+/// and how long after the pong the hub closed.
+fn a_client_gone_after_echoing_a_ping_behind_a_buffering_proxy(hub: &TestHub, size: usize, rate: u64, within: Duration) -> (u64, Duration) {
+    let (mut ws, _, hub_closed) = a_client_behind_a_buffering_proxy(hub, size, rate);
+    assert_eq!(read_quietly(&mut ws, within, || false), format!("the pull with {size} bytes of data"));
+    let read = Instant::now();
+    let handed = loop {
+        match ws.read() {
+            Ok(Message::Ping(handed)) => break u64::from_be_bytes(handed.as_ref().try_into().unwrap()),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(error)) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                assert!(read.elapsed() < within, "no ping came after the reply");
+            }
+            Err(error) => panic!("the socket ended before a ping came after the reply: {error}"),
+        }
+    };
+    ws.flush().unwrap();
+    let answered = Instant::now();
+    loop {
+        if let Some(closed) = *hub_closed.lock().unwrap() {
+            return (handed, closed - answered);
+        }
+        assert!(answered.elapsed() < within, "the hub kept a gone client's socket for {within:?} after its pong");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// 8 MiB at 512 KiB/s takes 16 s, eight of the 2 s windows, as 24 MB at 50 KB/s takes eight of the
+// hub's 60 s windows behind Railway's proxy.
+const BUFFERED_WINDOW: Duration = Duration::from_secs(2);
+const BUFFERED_SIZE: usize = 8 << 20;
+const BUFFERED_RATE: u64 = 512 << 10;
+
+#[test]
+fn the_hub_keeps_a_quiet_client_whose_reply_a_buffering_proxy_takes_at_once_and_hands_down_slowly() {
+    let hub = TestHub::start_with_silence("buffered_downlink", BUFFERED_WINDOW);
+    let got = a_quiet_download_behind_a_buffering_proxy(&hub, BUFFERED_SIZE, BUFFERED_RATE, WAIT * 4);
+    assert_eq!(got, format!("the pull with {BUFFERED_SIZE} bytes of data"));
+}
+
+#[test]
+fn the_hub_closes_a_tab_closed_mid_download_behind_a_buffering_proxy_within_the_silence_window_and_close_wait() {
+    let hub = TestHub::start_with_silence("buffered_tab_closed", BUFFERED_WINDOW);
+    let took = a_tab_closed_mid_download_behind_a_buffering_proxy(&hub, BUFFERED_SIZE, BUFFERED_RATE, WAIT * 4);
+    assert!(took < BUFFERED_WINDOW + pinned_server::http::CLOSE_WAIT, "the hub closed a closed tab's socket {took:?} after it left");
+}
+
+#[test]
+fn the_hub_drops_a_client_gone_behind_a_buffering_proxy_a_silence_window_after_its_pong_echoes_all_it_was_handed() {
+    let hub = TestHub::start_with_silence("buffered_gone", BUFFERED_WINDOW);
+    let (handed, took) = a_client_gone_after_echoing_a_ping_behind_a_buffering_proxy(&hub, BUFFERED_SIZE, BUFFERED_RATE, WAIT * 4);
+    eprintln!("the ping after the reply said {handed} bytes were handed, and the hub closed {took:?} after its pong");
+    assert!(handed > BUFFERED_SIZE as u64, "the ping after the reply said only {handed} bytes were handed");
+    // A hub that did not take the echo would still give the client the time to read `handed` at 16 KiB/s, over 8 minutes.
+    assert!(took < BUFFERED_WINDOW + pinned_server::http::CLOSE_WAIT, "the hub closed a gone client's socket {took:?} after its pong");
+}
+
+#[test]
+#[ignore = "about 9 minutes: 24 MB at 50 KB/s against the hub's real 60 s silence window"]
+fn the_hub_keeps_a_quiet_client_taking_24_mb_at_50_kb_a_second_behind_a_buffering_proxy() {
+    let hub = TestHub::start("buffered_downlink_real");
+    let started = Instant::now();
+    let got = a_quiet_download_behind_a_buffering_proxy(&hub, 24_000_000, 50_000, Duration::from_secs(900));
+    eprintln!("the quiet download ended after {:?}: {got}", started.elapsed());
+    assert_eq!(got, "the pull with 24000000 bytes of data");
+}
+
+#[test]
+#[ignore = "about 3 minutes: a tab closed a quarter into 24 MB at 50 KB/s, against the hub's real 60 s silence window"]
+fn the_hub_closes_a_tab_closed_mid_download_of_24_mb_behind_a_buffering_proxy_within_65_s() {
+    let hub = TestHub::start("buffered_tab_closed_real");
+    let took = a_tab_closed_mid_download_behind_a_buffering_proxy(&hub, 24_000_000, 50_000, Duration::from_secs(600));
+    eprintln!("the hub closed a closed tab's socket {took:?} after it left");
+    assert!(took < Duration::from_secs(65), "the hub closed a closed tab's socket {took:?} after it left");
 }
 
 #[test]
