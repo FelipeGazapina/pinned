@@ -558,3 +558,38 @@ fn an_answer_queued_then_its_tab_closed_before_idle_is_read_by_the_next_captain_
     assert_eq!((&read[0]["id"], &answer["question"], &answer["choice"], &answer["rev"], &answer["queued"]), (&id, &json!("send"), &json!(1), &json!(1), &json!(true)), "the next Captain reads the answer the closed tab never typed");
     assert_eq!(c.mac.calls("notice"), 1, "nothing more was sent for it");
 }
+
+#[test]
+fn a_captain_puts_a_card_up_through_its_node_reads_the_users_answer_and_closes_it() {
+    let hub = TestHub::start("asks_node");
+    let (token, _, mut ana) = signed_in(&hub.url, "ana@example.test");
+    ana.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    let dir = temp("asks-node");
+    let project = dir.join("site");
+    origin(&project, "git@github.com:acme/site.git");
+    let project = project.display().to_string();
+    let (machine, machine_token) = account::register_machine(&hub.url, &token, "ana-mac", "linux").unwrap();
+    let creds = Credentials { hub: hub.url.clone(), email: "ana@example.test".into(), user_token: token.clone(), machine_id: machine.id.clone(), machine_token };
+    let saved = json!([{ "cwd": project, "session": "cap-1", "env": [["PINNED_ROLE", "orchestrator"], ["PINNED_PROJECT", project]], "bypass": false, "interrupted": false }]);
+    std::fs::write(dir.join("sessions.json"), saved.to_string()).unwrap();
+    let node = Node::resume(&dir, creds);
+    node.machine.listen(|_| Err("unexpected".into())).unwrap();
+    let captain = node.machine.tabs().into_iter().find(|t| t.session.as_deref() == Some("cap-1")).unwrap().id;
+    ana.wait("the Captain's tab at the hub", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().is_some_and(|t| t.iter().any(|t| t["id"] == captain.as_str() && t["session"] == "cap-1")));
+
+    let asked = session_tool(&dir, &captain, json!({ "name": "ask_user", "card": card("r5-aviso") })).unwrap();
+    assert_eq!((&asked["kept"], &asked["dropped"]), (&json!([]), &json!([])), "{asked}");
+    let id = asked["id"].clone();
+    let listed = ana.hub(json!({ "cmd": "asks" })).unwrap();
+    assert_eq!((&listed[0]["id"], &listed[0]["scope"], &listed[0]["asker"]["tab"], &listed[0]["asker"]["project"]), (&id, &json!(format!("captain:{SITE}")), &json!(captain), &json!(SITE)), "the node named the project by its remote");
+
+    ana.hub(json!({ "cmd": "answer_ask", "id": id, "reply": choice("send", Some(1)) })).unwrap();
+    let read = session_tool(&dir, &captain, json!({ "name": "needs_you_cards" })).unwrap();
+    let answer = &read[0]["answers"][0];
+    assert_eq!((&read[0]["id"], &read[0]["card"]["id"], &answer["question"], &answer["choice"], &answer["rev"]), (&id, &json!("r5-aviso"), &json!("send"), &json!(1), &json!(1)), "{read}");
+
+    assert_eq!(session_tool(&dir, &captain, json!({ "name": "ask_user", "close": ["r5-aviso"] })), Ok(json!("Closed r5-aviso.")));
+    let read = session_tool(&dir, &captain, json!({ "name": "needs_you_cards" })).unwrap();
+    assert_eq!((&read[0]["id"], &read[0]["state"]["kind"], &read[0]["state"]["how"]), (&id, &json!("closed"), &json!("done")), "{read}");
+    assert_eq!(session_tool(&dir, &captain, json!({ "name": "ask_user", "card": card("r5-aviso") })), Err("card r5-aviso is closed; use a new id".into()));
+}

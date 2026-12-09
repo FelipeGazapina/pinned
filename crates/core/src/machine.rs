@@ -18368,6 +18368,126 @@ while True:
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Sets `m`'s hub to answer each call with `answer`, and answers every call it got, as JSON.
+    fn hub_keeping(m: &Machine, answer: impl Fn(&HubCall) -> Result<Value, String> + Send + Sync + 'static) -> Arc<Mutex<Vec<Value>>> {
+        let calls = Arc::new(Mutex::new(vec![]));
+        let kept = calls.clone();
+        m.set_hub(Arc::new(move |call| {
+            let answered = answer(&call);
+            kept.lock().unwrap().push(serde_json::to_value(&call).unwrap());
+            answered
+        }));
+        calls
+    }
+
+    /// The answer to the MCP tool call `call` of the session in `tab`, as `pinned mcp` sends it.
+    fn tool_call(m: &Machine, tab: &str, call: Value) -> Result<String, String> {
+        m.project_tool(tab, serde_json::from_value(call).unwrap())
+    }
+
+    const CARD: &str = r#"{"id":"r5-notice","group":"acme","title":"Send the notice?","ctx":["The fix shipped."],"qs":[{"id":"send","q":"Send it?","opts":[{"label":"Send"},{"label":"Not yet"}],"rec":0}]}"#;
+
+    #[test]
+    #[cfg(unix)]
+    fn a_captain_in_a_folder_with_a_remote_sends_its_repo_key_and_one_without_sends_none() {
+        let dir = temp("cards-repo");
+        let (site, docs) = (dir.join("site"), dir.join("docs"));
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(&site).unwrap();
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "git@github.com:Acme/Site.git"]] {
+            assert!(process::command("git").arg("-C").arg(&site).args(args).status().unwrap().success());
+        }
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let (site_captain, docs_captain) = (m.open_orchestrator(&site.display().to_string(), true).unwrap(), m.open_orchestrator(&docs.display().to_string(), true).unwrap());
+        let calls = hub_keeping(&m, |call| match call {
+            HubCall::Ask { .. } => Ok(json!({ "id": "6f1c0000-0000-4000-8000-000000000001", "kept": [], "dropped": [] })),
+            HubCall::Asks { .. } => Ok(json!([])),
+            _ => Ok(Value::Null),
+        });
+        let card: Value = serde_json::from_str(CARD).unwrap();
+
+        let asked = r#"{"id":"6f1c0000-0000-4000-8000-000000000001","kept":[],"dropped":[]}"#;
+        assert_eq!(tool_call(&m, &site_captain, json!({ "name": "ask_user", "card": card })), Ok(asked.into()));
+        assert_eq!(tool_call(&m, &docs_captain, json!({ "name": "ask_user", "card": card })), Ok(asked.into()));
+        assert_eq!(tool_call(&m, &site_captain, json!({ "name": "needs_you_cards" })), Ok("[]".into()));
+        assert_eq!(tool_call(&m, &docs_captain, json!({ "name": "ask_user", "close": ["r5-notice"], "withdraw": true })), Ok("Closed r5-notice.".into()));
+        let repo = "github.com/acme/site";
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                json!({ "cmd": "ask", "tab": site_captain, "card": card, "repo": repo }),
+                json!({ "cmd": "ask", "tab": docs_captain, "card": card }),
+                json!({ "cmd": "asks", "tab": site_captain, "repo": repo }),
+                json!({ "cmd": "close_asks", "tab": docs_captain, "ids": ["r5-notice"], "withdraw": true }),
+            ],
+            "a folder with no remote sends no repo, and the hub holds its cards to this machine and folder"
+        );
+
+        let mut one_option = card.clone();
+        one_option["qs"][0]["opts"] = json!([{ "label": "Send" }]);
+        assert_eq!(tool_call(&m, &site_captain, json!({ "name": "ask_user", "card": one_option })), Err("question 1: 2 to 4 options".into()));
+        let both = "ask_user takes either card, or close with withdraw when the questions went stale";
+        assert_eq!(tool_call(&m, &site_captain, json!({ "name": "ask_user", "card": card, "close": ["r4"] })), Err(both.into()));
+        assert_eq!(tool_call(&m, &site_captain, json!({ "name": "ask_user" })), Err(both.into()));
+        assert_eq!(calls.lock().unwrap().len(), 4, "a refused card never reaches the hub");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_old_hub_answers_that_it_is_too_old_for_needs_you_cards_and_the_waiting_tool_still_reads() {
+        let dir = temp("cards-old-hub");
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let go = m.open_global_orchestrator().unwrap();
+        let card: Value = serde_json::from_str(CARD).unwrap();
+        let old = "this hub runs pinned 0.18.20, which can't answer that: unknown variant `ask`, expected one of `tabs`";
+        hub_keeping(&m, move |call| match call {
+            HubCall::Confirmations => Ok(json!([])),
+            _ => Err(old.into()),
+        });
+        let too_old = Err("the hub is too old for Needs you cards".to_owned());
+        assert_eq!(tool_call(&m, &go, json!({ "name": "ask_user", "card": card })), too_old);
+        assert_eq!(tool_call(&m, &go, json!({ "name": "ask_user", "close": ["r5-notice"] })), too_old);
+        assert_eq!(tool_call(&m, &go, json!({ "name": "needs_you_cards" })), too_old);
+        assert_eq!(tool_call(&m, &go, json!({ "name": "waiting" })), Ok("[]".into()), "an old hub lists no card, and the rest still reads");
+
+        m.forget_hub();
+        assert_eq!(tool_call(&m, &go, json!({ "name": "needs_you_cards" })), Err("Needs you cards live on the hub, and this machine is not signed in to a hub".into()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn waiting_lists_an_open_card_with_a_question_unanswered_as_its_session_waiting_and_skips_a_run_card() {
+        let dir = temp("cards-waiting");
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let go = m.open_global_orchestrator().unwrap();
+        let card: Value = serde_json::from_str(CARD).unwrap();
+        let view = |id: &str, asker: Value, answers: Value, state: Value| json!({ "id": id, "scope": "orchestrator", "card": card, "answers": answers, "note": "", "asker": asker, "created_at": 1_700_000_000, "state": state });
+        let session = json!({ "kind": "session", "machine": "m-1", "machine_name": "mini", "tab": "tab-go", "role": "global_orchestrator" });
+        let answered = json!([{ "question": "send", "choice": 0, "rev": 1, "by": "you", "at": 1_700_000_100, "queued": true }]);
+        let cleared = json!([{ "question": "send", "choice": null, "rev": 2, "by": "you", "at": 1_700_000_200 }]);
+        let open = json!({ "kind": "open" });
+        let cards = json!([
+            view("a1", session.clone(), json!([]), open.clone()),
+            view("a2", json!({ "kind": "run", "run": "run-7", "node": "ask" }), json!([]), open.clone()),
+            view("a3", session.clone(), answered, open.clone()),
+            view("a4", session.clone(), cleared, open),
+            view("a5", session, json!([]), json!({ "kind": "closed", "at": 1_700_000_300, "how": "withdrawn" })),
+        ]);
+        let calls = hub_keeping(&m, move |call| match call {
+            HubCall::Confirmations => Ok(json!([])),
+            HubCall::Asks { .. } => Ok(cards.clone()),
+            _ => Err("this hub runs pinned 0.18.20, which can't answer that".into()),
+        });
+
+        let waiting: Value = serde_json::from_str(&tool_call(&m, &go, json!({ "name": "waiting" })).unwrap()).unwrap();
+        let waits = |id: &str| json!({ "machine": "m-1", "machine_name": "mini", "tab": "tab-go", "kind": "needs_input", "ask": "question", "title": "Send the notice?", "message": "Send it?", "since": 1_700_000_000, "questions": format!("ask:{id}") });
+        assert_eq!(waiting, json!([waits("a1"), waits("a4")]), "an open card with a question unanswered waits on the user; a run's card, an answered one and a closed one do not");
+        assert!(calls.lock().unwrap().contains(&json!({ "cmd": "asks", "tab": go })), "{:?}", calls.lock().unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     #[cfg(unix)]
     fn unqueue_takes_back_a_waiting_message_so_the_next_moves_up_and_alone_is_typed() {
