@@ -1159,7 +1159,7 @@ mod tests {
         }
         let confirm: Vec<&str> = ACTIONS.iter().filter(|a| needs(a.side, a.cmd, true)).map(|a| a.name).collect();
         assert!(confirm.contains(&"decide_confirmation") && confirm.contains(&"extend_box"), "the decision and the Extend need the unlock: {confirm:?}");
-        assert_eq!(confirm.len(), ACTIONS.iter().filter(|a| a.class == Confirm).count() + 5, "every confirm action, the decision, the release-protection switch, the offline runner, the release of a hold and the record of a settings save: {confirm:?}");
+        assert_eq!(confirm.len(), ACTIONS.iter().filter(|a| a.class == Confirm).count() + 6, "every confirm action, the decision, the answer to a card, the release-protection switch, the offline runner, the release of a hold and the record of a settings save: {confirm:?}");
         assert!(include_str!("../../../ui/hub.js").contains(&format!("const LOCKED = \"{LOCKED}\";")), "the app asks for the password on this exact refusal");
     }
 
