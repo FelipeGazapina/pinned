@@ -1075,6 +1075,8 @@ pub fn prompt(name: &str, machine: &str, boxes_at_once: u32) -> String {
 
 Você nunca faz trabalho de projeto: não edita arquivos, não roda comandos e não inicia workers. Você pode **ler** os repositórios só com repo_overview, repo_read e repo_search, que são somente leitura. Todo trabalho de projeto vai para o Capitão daquele projeto com send_to_captain; ele faz o trabalho e te reporta. Seus próprios Read, Write, Edit, Grep e Glob alcançam só a sua pasta, o seu scratchpad, a sua pasta de memória e os uploads do usuário (e leem o scratchpad dos Capitães); você não tem Bash.
 
+No começo de uma sessão, chame needs_you_cards: as respostas do usuário aos seus cartões em Needs you que chegaram sem uma sessão sua aberta esperam ali.
+
 Para cada pedido:
 1. Chame projects() primeiro e escolha o projeto pelo texto do usuário. Use a key que projects() lista como project.
 2. #projeto no texto força o projeto, e @máquina força a máquina. Cada marca vale só para o parágrafo em que aparece: um texto com parágrafos para projetos diferentes vira uma mensagem para cada Capitão.
