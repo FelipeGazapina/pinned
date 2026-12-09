@@ -2921,6 +2921,10 @@ mod tests {
         round_trip(HubCall::WorkflowRuns { workflow: None, limit: None }, json!({ "cmd": "workflow_runs" }));
         round_trip(HubCall::WorkflowRuns { workflow: Some("c1".into()), limit: Some(5) }, json!({ "cmd": "workflow_runs", "workflow": "c1", "limit": 5 }));
         round_trip(HubCall::DecideWorkflowApproval { run: "r1".into(), node: "ok".into(), ask: 4, approve: true }, json!({ "cmd": "decide_workflow_approval", "run": "r1", "node": "ok", "ask": 4, "approve": true }));
+        assert!(
+            serde_json::from_value::<HubCall>(json!({ "cmd": "decide_workflow_approval", "run": "r1", "node": "ok", "approve": true })).is_err(),
+            "an answer that names no ask is refused"
+        );
         round_trip(
             HubCall::SetTaste { scope: TasteScope::Project { repo: "github.com/acme/site".into() }, patch: TastePatch { parallel: Some(5), ..TastePatch::default() } },
             json!({ "cmd": "set_taste", "scope": { "kind": "project", "repo": "github.com/acme/site" }, "patch": { "parallel": 5 } }),

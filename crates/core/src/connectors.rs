@@ -12969,6 +12969,33 @@ mod tests {
     }
 
     #[test]
+    fn a_step_asked_again_takes_only_an_answer_to_its_new_ask() {
+        let mut connector = approving_connector();
+        if let Some(graph) = connector.graph.as_mut() {
+            graph.edges.retain(|edge| edge.port.0 != "rejected");
+            graph.edges.push(Edge { from: NodeId("ok".into()), port: PortId("rejected".into()), to: NodeId("ok".into()) });
+        }
+        let (connectors, dir) = stored("approval-asked-again", vec![connector]);
+        connectors.begin("c1".into(), Subject::LinearIssue { issue: "uuid".into() }, issue_trigger(), "2026-10-29T12:00:00Z").unwrap();
+        let open = |_: Work| async { Err::<Option<Placement>, String>("no session in this workflow".into()) };
+        block_on(connectors.drive(&open)).unwrap();
+        let first = connectors.approvals().remove(0);
+        connectors.decide_approval(&first.run, "ok", first.ask, false).unwrap();
+        block_on(connectors.drive(&open)).unwrap();
+        let second = connectors.approvals().remove(0);
+        assert_eq!((second.node.as_str(), second.ask > first.ask), ("ok", true), "a rejection asks the same step again, under a new number");
+        assert_eq!(
+            connectors.decide_approval(&first.run, "ok", first.ask, true),
+            Err("this run already had that approval answered and asks again: answer the new one".into()),
+            "a late yes to the first ask does not approve the second, whatever the times"
+        );
+        connectors.decide_approval(&second.run, "ok", second.ask, true).unwrap();
+        block_on(connectors.drive(&open)).unwrap();
+        assert_eq!(stopped_at(&connectors), vec!["yes".to_owned()]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn an_answer_after_the_approval_ran_out_takes_the_expired_port() {
         let (connectors, dir) = stored("approval-late", vec![approving_connector()]);
         connectors.begin("c1".into(), Subject::LinearIssue { issue: "uuid".into() }, issue_trigger(), "2026-10-29T12:00:00Z").unwrap();
