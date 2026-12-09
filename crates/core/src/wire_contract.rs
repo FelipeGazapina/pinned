@@ -520,7 +520,7 @@ fn node_of(schema: &Value, root: &Value, expanding: &mut Vec<String>) -> Node {
             let name = if nullable_option && !is_null_branch(&branch) {
                 "some".to_owned()
             } else {
-                branch_name(&resolved, root)
+                branch_name(&branch, root)
             };
             let merged = match &parent {
                 Some(parent) => merge_objects(parent, &resolved),
@@ -658,10 +658,13 @@ fn is_null_branch(branch: &Value) -> bool {
 }
 
 fn branch_name(branch: &Value, root: &Value) -> String {
-    let branch = concrete(branch, root, &mut Vec::new());
-    if let Some(tag) = tag_const(&branch) {
+    let resolved = concrete(branch, root, &mut Vec::new());
+    // `concrete` drops the keys beside a `$ref`, where a `#[serde(tag = "type")]` newtype variant
+    // keeps its tag. Only the name reads them: as constraints they would loosen the comparison.
+    if let Some(tag) = tag_const(&resolved).or_else(|| tag_const(branch)) {
         return tag;
     }
+    let branch = resolved;
     if let Some(value) = branch.get("const").and_then(|c| c.as_str()) {
         return value.to_owned();
     }
@@ -779,12 +782,7 @@ fn concrete(schema: &Value, root: &Value, seen: &mut Vec<String>) -> Value {
         seen.push(reference.to_owned());
         let resolved = concrete(def, root, seen);
         seen.pop();
-        // Keywords beside a `$ref` apply too: a `#[serde(tag = "type")]` newtype variant puts its
-        // tag const there, and the branch is named by it.
-        match strip_key(schema, "$ref") {
-            Value::Object(siblings) if siblings.is_empty() => resolved,
-            siblings => merge_objects(&resolved, &siblings),
-        }
+        resolved
     } else {
         schema.clone()
     };
