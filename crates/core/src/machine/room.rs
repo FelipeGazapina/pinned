@@ -22,7 +22,7 @@ impl Machine {
     pub(super) fn room_open(&self, tab: Option<&str>, call: RoomOpen) -> Result<String, String> {
         let tab = tab.filter(|id| !id.is_empty()).ok_or("only a project's Captain opens a room")?;
         let project = self.captain_project(tab)?;
-        let names = room::check_names(&call.seats.iter().map(seat_name).collect::<Vec<_>>())?;
+        let names = self.seat_names(tab, &call.seats)?;
         let brief = room::check_brief(&call.brief)?;
         let isolations = call.seats.iter().map(|seat| isolation_of(seat.isolation.as_deref())).collect::<Result<Vec<_>, _>>()?;
         let limits = self.caller_limits(tab)?;
@@ -366,6 +366,31 @@ impl Machine {
         }
     }
 
+    /// Each seat's name, its own or its profile's, once every profile a seat names is found. A room
+    /// with an unknown profile opens nothing.
+    fn seat_names(&self, captain: &str, seats: &[RoomSeatSpec]) -> Result<Vec<String>, String> {
+        let cwd = self.tab(captain, |t| t.cwd.clone())?;
+        let mut names = vec![];
+        let mut borrowed = false;
+        for seat in seats {
+            let profile = seat.profile.as_deref().map(str::trim).filter(|asked| !asked.is_empty()).map(|asked| self.worker_profile(&cwd, asked)).transpose()?;
+            match (seat.name.trim(), profile) {
+                ("", Some(profile)) => {
+                    let name = profile.name.trim().to_owned();
+                    room::check_name(&name).map_err(|error| format!("profile {name}'s name cannot name a seat ({error}): give that seat a name"))?;
+                    borrowed = true;
+                    names.push(name);
+                }
+                ("", None) => return Err("give each seat a name or a profile".into()),
+                (name, _) => names.push(name.to_owned()),
+            }
+        }
+        room::check_names(&names).map_err(|error| match borrowed {
+            true => format!("{error}: give a name to each seat that shares a profile"),
+            false => error,
+        })
+    }
+
     fn seat_of_task(&self, task: &str) -> Option<(String, String)> {
         self.delegates.get(task).and_then(|info| info.client_request_id).as_deref().and_then(room::seat_of).map(|(id, name)| (id.to_owned(), name.to_owned()))
     }
@@ -513,14 +538,6 @@ fn seats_do_not_fit(seats: usize, parallel: u32) -> String {
 
 fn stamp(at: u64) -> String {
     chrono::DateTime::from_timestamp_millis(at as i64).map(|time| time.to_rfc3339()).unwrap_or_else(|| "1970-01-01T00:00:00Z".into())
-}
-
-/// The seat's own name, or its profile's.
-fn seat_name(seat: &RoomSeatSpec) -> String {
-    match (seat.name.trim(), seat.profile.as_deref().map(str::trim)) {
-        ("", Some(profile)) => profile.to_owned(),
-        (name, _) => name.to_owned(),
-    }
 }
 
 fn page_items(saved: &room::Room) -> Vec<(u64, thread::Item)> {

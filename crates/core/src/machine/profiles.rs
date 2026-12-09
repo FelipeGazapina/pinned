@@ -35,24 +35,7 @@ impl Machine {
                 self.delegates.lineage(id).ok_or_else(|| format!("no task {id}"))?.cwd
             }
         };
-        let tastes = self.tastes();
-        let lists = &tastes.worker_profiles;
-        let own = match super::captain_scope(&history::project_of(&cwd)) {
-            TasteScope::Project { repo } => lists.projects.get(&repo).cloned().unwrap_or_default(),
-            _ => vec![],
-        };
-        let Some(profile) = own.iter().chain(&lists.account).find(|profile| same_name(&profile.name, &asked)) else {
-            let mut names: Vec<&str> = vec![];
-            for profile in own.iter().chain(&lists.account) {
-                if !names.iter().any(|name| same_name(name, &profile.name)) {
-                    names.push(profile.name.trim());
-                }
-            }
-            return Err(match names.is_empty() {
-                true => format!("no worker profile is named {asked:?}, and there are none yet: the user adds them under Settings › Way of working. Nothing started."),
-                false => format!("no worker profile is named {asked:?}. The profiles here are {}. Nothing started.", names.join(", ")),
-            });
-        };
+        let profile = self.worker_profile(&cwd, &asked)?;
         let name = profile.name.trim();
         // A model or effort the call names wins. One from the profile passes the call's own checks.
         if request.target.model.is_none() {
@@ -78,6 +61,29 @@ impl Machine {
         }
         request.profile = Some(profile.name.clone());
         Ok(request)
+    }
+
+    /// The worker profile named `asked` for a session in `cwd`: the project's first, then the account's.
+    pub(super) fn worker_profile(&self, cwd: &std::path::Path, asked: &str) -> Result<WorkerProfile, String> {
+        let tastes = self.tastes();
+        let lists = &tastes.worker_profiles;
+        let own = match super::captain_scope(&history::project_of(cwd)) {
+            TasteScope::Project { repo } => lists.projects.get(&repo).cloned().unwrap_or_default(),
+            _ => vec![],
+        };
+        if let Some(profile) = own.iter().chain(&lists.account).find(|profile| same_name(&profile.name, asked)) {
+            return Ok(profile.clone());
+        }
+        let mut names: Vec<&str> = vec![];
+        for profile in own.iter().chain(&lists.account) {
+            if !names.iter().any(|name| same_name(name, &profile.name)) {
+                names.push(profile.name.trim());
+            }
+        }
+        Err(match names.is_empty() {
+            true => format!("no worker profile is named {asked:?}, and there are none yet: the user adds them under Settings › Way of working. Nothing started."),
+            false => format!("no worker profile is named {asked:?}. The profiles here are {}. Nothing started.", names.join(", ")),
+        })
     }
 
     pub(super) fn profile_propose(&self, _tab: Option<&str>, _task: Option<&str>, _call: ProfilePropose) -> Result<String, String> {
@@ -136,7 +142,7 @@ mod tests {
         m.set_local_worker_profiles(None, profiles(json!([scout]))).unwrap();
         let open = crate::team_tools::request("room_open", &json!({ "brief": "Fix the parser.", "seats": [{ "profile": "scout" }, { "name": "Beto" }] })).unwrap();
         let body: Value = serde_json::from_str(&m.team_tool(Some(&captain), None, open).unwrap()).unwrap();
-        let seat = body["seats"].as_array().unwrap().iter().find(|seat| seat["name"] == "scout").expect("the seat named after its profile").clone();
+        let seat = body["seats"].as_array().unwrap().iter().find(|seat| seat["name"] == "Scout").expect("the seat named after its profile").clone();
         let args = started(&dir.join("claude"), seat["tab"].as_str().unwrap());
         assert!(has(&args, ["--model", "claude-haiku-5-5"]) && has(&args, ["--effort", "high"]), "{args:?}");
         assert!(args.iter().any(|arg| arg.contains("You map code.\n\nYou sit in room")), "{args:?}");
@@ -151,6 +157,19 @@ mod tests {
         let refused = m.team_tool(Some(&captain), None, open).unwrap_err();
         assert!(refused.contains("no worker profile is named \"ghost\""), "{refused}");
         assert_eq!(m.delegates.working_in(&dir.join("app")), 0, "the seat that started is cancelled");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_room_seat_profile_is_refused_before_anything_starts_and_names_what_the_seat_needs() {
+        let (m, dir, captain) = limited_captain("profile-room-names", TastePatch { parallel: Some(2), ..TastePatch::default() });
+        m.set_local_worker_profiles(None, profiles(json!([{ "name": "Scout" }, { "name": "a:b" }]))).unwrap();
+        let refused = |seats: Value| m.team_tool(Some(&captain), None, crate::team_tools::request("room_open", &json!({ "brief": "Fix the parser.", "seats": seats })).unwrap()).unwrap_err();
+        assert_eq!(refused(json!([{ "name": "Ana" }, {}])), "give each seat a name or a profile");
+        assert!(refused(json!([{ "profile": "scout" }, { "profile": "Scout" }])).contains("give a name to each seat that shares a profile"));
+        assert!(refused(json!([{ "name": "Ana" }, { "profile": "a:b" }])).starts_with("profile a:b's name cannot name a seat"));
+        assert!(refused(json!([{ "name": "Ana" }, { "name": "Beto", "profile": "ghost" }])).contains("no worker profile is named \"ghost\""));
+        assert_eq!(m.tabs.lock().unwrap().len(), 1, "no room tab and no seat started");
         let _ = std::fs::remove_dir_all(dir);
     }
 
