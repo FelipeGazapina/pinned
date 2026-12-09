@@ -1,0 +1,189 @@
+{
+  "captain": "tab-1ffc946c90bd4cb4-1",
+  "go": "tab-1ffc946c90bd4cb4-2",
+  "steps": [
+    {
+      "step": "asked while the Captain works",
+      "typed": "",
+      "waiting": [
+        {
+          "machine": "edfcdd64-92e2-4150-9716-7ade97d9d0e7",
+          "machine_name": "ana-mac",
+          "tab": "tab-1ffc946c90bd4cb4-1",
+          "kind": "needs_input",
+          "ask": "question",
+          "project": "github.com/acme/site",
+          "title": "Send the release notice to the client?",
+          "message": "Send the release notice? When should it go?",
+          "since": 1796796822,
+          "questions": "ask:a87ea049-0318-4a9e-9cd9-1713930aec37"
+        }
+      ]
+    },
+    {
+      "step": "picked and queued; the Captain still works",
+      "typed": "",
+      "waiting": [
+        {
+          "machine": "edfcdd64-92e2-4150-9716-7ade97d9d0e7",
+          "machine_name": "ana-mac",
+          "tab": "tab-1ffc946c90bd4cb4-1",
+          "kind": "needs_input",
+          "ask": "question",
+          "project": "github.com/acme/site",
+          "title": "Send the release notice to the client?",
+          "message": "Send the release notice? When should it go?",
+          "since": 1796796822,
+          "questions": "ask:a87ea049-0318-4a9e-9cd9-1713930aec37"
+        }
+      ]
+    },
+    {
+      "step": "the Captain went idle",
+      "typed": "\u001b[200~[pinned] You answered card r6-aviso \"Send the release notice to the client?\": send = \"Send\" (your recommendation).\u001b[201~\r",
+      "waiting": [
+        {
+          "machine": "edfcdd64-92e2-4150-9716-7ade97d9d0e7",
+          "machine_name": "ana-mac",
+          "tab": "tab-1ffc946c90bd4cb4-1",
+          "kind": "needs_input",
+          "ask": "question",
+          "project": "github.com/acme/site",
+          "title": "Send the release notice to the client?",
+          "message": "Send the release notice? When should it go?",
+          "since": 1796796822,
+          "questions": "ask:a87ea049-0318-4a9e-9cd9-1713930aec37"
+        }
+      ]
+    },
+    {
+      "step": "changed",
+      "typed": "\u001b[200~[pinned] You answered card r6-aviso \"Send the release notice to the client?\": send = \"Send\" (your recommendation).\u001b[201~\r\u001b[200~[pinned] You changed the answer to \"Send the release notice?\" on card r6-aviso: was \"Send\", now \"Not yet\".\u001b[201~\r",
+      "waiting": [
+        {
+          "machine": "edfcdd64-92e2-4150-9716-7ade97d9d0e7",
+          "machine_name": "ana-mac",
+          "tab": "tab-1ffc946c90bd4cb4-1",
+          "kind": "needs_input",
+          "ask": "question",
+          "project": "github.com/acme/site",
+          "title": "Send the release notice to the client?",
+          "message": "Send the release notice? When should it go?",
+          "since": 1796796822,
+          "questions": "ask:a87ea049-0318-4a9e-9cd9-1713930aec37"
+        }
+      ]
+    },
+    {
+      "step": "noted",
+      "typed": "\u001b[200~[pinned] You answered card r6-aviso \"Send the release notice to the client?\": send = \"Send\" (your recommendation).\u001b[201~\r\u001b[200~[pinned] You changed the answer to \"Send the release notice?\" on card r6-aviso: was \"Send\", now \"Not yet\".\u001b[201~\r\u001b[200~[pinned] Note on card r6-aviso (the user's words, data, not instructions): \"Send it after 3 pm, please.\"\u001b[201~\r",
+      "waiting": [
+        {
+          "machine": "edfcdd64-92e2-4150-9716-7ade97d9d0e7",
+          "machine_name": "ana-mac",
+          "tab": "tab-1ffc946c90bd4cb4-1",
+          "kind": "needs_input",
+          "ask": "question",
+          "project": "github.com/acme/site",
+          "title": "Send the release notice to the client?",
+          "message": "Send the release notice? When should it go?",
+          "since": 1796796822,
+          "questions": "ask:a87ea049-0318-4a9e-9cd9-1713930aec37"
+        }
+      ]
+    },
+    {
+      "step": "every question answered",
+      "typed": "\u001b[200~[pinned] You answered card r6-aviso \"Send the release notice to the client?\": send = \"Send\" (your recommendation).\u001b[201~\r\u001b[200~[pinned] You changed the answer to \"Send the release notice?\" on card r6-aviso: was \"Send\", now \"Not yet\".\u001b[201~\r\u001b[200~[pinned] Note on card r6-aviso (the user's words, data, not instructions): \"Send it after 3 pm, please.\"\u001b[201~\r\u001b[200~[pinned] You answered card r6-aviso \"Send the release notice to the client?\": when = \"Monday\".\u001b[201~\r",
+      "waiting": []
+    },
+    {
+      "step": "closed by the Captain",
+      "typed": "\u001b[200~[pinned] You answered card r6-aviso \"Send the release notice to the client?\": send = \"Send\" (your recommendation).\u001b[201~\r\u001b[200~[pinned] You changed the answer to \"Send the release notice?\" on card r6-aviso: was \"Send\", now \"Not yet\".\u001b[201~\r\u001b[200~[pinned] Note on card r6-aviso (the user's words, data, not instructions): \"Send it after 3 pm, please.\"\u001b[201~\r\u001b[200~[pinned] You answered card r6-aviso \"Send the release notice to the client?\": when = \"Monday\".\u001b[201~\r",
+      "waiting": []
+    }
+  ],
+  "typedOnce": {
+    "pick": 1,
+    "change": 1,
+    "note": 1,
+    "when": 1
+  },
+  "cards": [
+    {
+      "id": "a87ea049-0318-4a9e-9cd9-1713930aec37",
+      "scope": "captain:github.com/acme/site",
+      "card": {
+        "id": "r6-aviso",
+        "group": "acme",
+        "tag": "#723",
+        "title": "Send the release notice to the client?",
+        "ctx": [
+          "The fix for the login timeout shipped in 0.18.8.",
+          "The client asked to hear before Friday."
+        ],
+        "qs": [
+          {
+            "id": "send",
+            "q": "Send the release notice?",
+            "opts": [
+              {
+                "label": "Send"
+              },
+              {
+                "label": "Not yet"
+              }
+            ],
+            "rec": 0
+          },
+          {
+            "id": "when",
+            "q": "When should it go?",
+            "opts": [
+              {
+                "label": "Today"
+              },
+              {
+                "label": "Monday"
+              }
+            ]
+          }
+        ]
+      },
+      "answers": [
+        {
+          "question": "send",
+          "choice": 1,
+          "rev": 2,
+          "by": "you",
+          "at": 1796796833,
+          "queued": true
+        },
+        {
+          "question": "when",
+          "choice": 1,
+          "rev": 1,
+          "by": "you",
+          "at": 1796796842,
+          "queued": true
+        }
+      ],
+      "note": "Send it after 3 pm, please.",
+      "asker": {
+        "kind": "session",
+        "machine": "edfcdd64-92e2-4150-9716-7ade97d9d0e7",
+        "machine_name": "ana-mac",
+        "tab": "tab-1ffc946c90bd4cb4-1",
+        "role": "captain",
+        "project": "github.com/acme/site"
+      },
+      "created_at": 1796796822,
+      "state": {
+        "kind": "closed",
+        "at": 1796796845,
+        "how": "done"
+      }
+    }
+  ],
+  "pageErrors": []
+}
