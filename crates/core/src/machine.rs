@@ -22723,6 +22723,72 @@ Review each worker's diff before you accept its work.";
     }
 
     #[test]
+    fn a_closed_tabs_untyped_answer_to_a_card_leaves_the_queue_is_free_to_come_again_and_the_hub_is_told() {
+        let m = machine();
+        let calls = hub_keeping(&m, |_| Ok(Value::Null));
+        let tab = m.open_tab(None, false).unwrap();
+        m.record_session(&tab, "cap-1".into(), None);
+        for id in ["ask:6f1c:send:1", "c-1"] {
+            assert_eq!(notice_call(&m, &tab, Some("cap-1"), id), Ok(json!(true)));
+        }
+        m.close_tab(&tab);
+        assert_eq!(m.delegates.queued().get(&tab), None, "nothing waits for a tab that is gone");
+        let dropped = json!({ "cmd": "notices_dropped", "ids": ["ask:6f1c:send:1"] });
+        assert_eq!(dropped_sent(&calls, 1, Duration::from_secs(5)), [dropped.clone()]);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(dropped_sent(&calls, 2, Duration::ZERO), [dropped], "told once, and a confirmation's notice is not the hub's to hold again");
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "ask:6f1c:send:1"), Ok(json!(false)), "its key is free and no tab runs cap-1, so its sender holds it");
+    }
+
+    #[test]
+    fn a_dropped_answer_the_hub_did_not_hear_of_is_sent_again_after_a_restart_once_the_hub_is_reached_and_no_more_once_it_answers() {
+        let root = temp("dropped-owed");
+        let m = Machine::new(launch(), Some(root.join("config")), None, |_| {});
+        let calls = hub_keeping(&m, |_| Err(crate::link::OFFLINE.into()));
+        let tab = m.open_tab(None, false).unwrap();
+        m.record_session(&tab, "cap-1".into(), None);
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "ask:6f1c:send:1"), Ok(json!(true)));
+        m.record_session(&tab, "cap-2".into(), None);
+        let dropped = json!({ "cmd": "notices_dropped", "ids": ["ask:6f1c:send:1"] });
+        assert_eq!(dropped_sent(&calls, 2, Duration::from_secs(8)), [dropped.clone(), dropped.clone()], "an unreached hub is asked again");
+        m.quit();
+        drop(m);
+
+        let m = Machine::new(launch(), Some(root.join("config")), None, |_| {});
+        let calls = hub_keeping(&m, |_| Ok(Value::Null));
+        assert_eq!(dropped_sent(&calls, 1, Duration::from_secs(8)), [dropped.clone()], "a restart keeps what the hub did not hear");
+        std::thread::sleep(Duration::from_secs(5));
+        assert_eq!(dropped_sent(&calls, 2, Duration::ZERO), [dropped], "the hub answered, so it is not sent again");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_hub_that_refuses_the_dropped_answers_is_not_asked_again() {
+        let m = machine();
+        let calls = hub_keeping(&m, |_| Err("unknown variant `notices_dropped`".into()));
+        let tab = m.open_tab(None, false).unwrap();
+        m.record_session(&tab, "cap-1".into(), None);
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "ask:6f1c:send:1"), Ok(json!(true)));
+        m.record_session(&tab, "cap-2".into(), None);
+        let dropped = json!({ "cmd": "notices_dropped", "ids": ["ask:6f1c:send:1"] });
+        assert_eq!(dropped_sent(&calls, 1, Duration::from_secs(5)), [dropped.clone()]);
+        std::thread::sleep(Duration::from_secs(5));
+        assert_eq!(dropped_sent(&calls, 2, Duration::ZERO), [dropped], "an older hub's refusal is its answer");
+    }
+
+    /// The `notices_dropped` calls of `calls`, once `count` came or `wait` passed.
+    fn dropped_sent(calls: &Mutex<Vec<Value>>, count: usize, wait: Duration) -> Vec<Value> {
+        let deadline = Instant::now() + wait;
+        loop {
+            let sent: Vec<Value> = calls.lock().unwrap().iter().filter(|call| call["cmd"] == "notices_dropped").cloned().collect();
+            if sent.len() >= count || Instant::now() >= deadline {
+                return sent;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
     fn a_replaced_cards_untyped_answers_to_a_changed_question_leave_the_queue_free_to_come_again_and_a_kept_questions_answer_stays() {
         let m = machine();
         let tab = m.open_tab(None, false).unwrap();

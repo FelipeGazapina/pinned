@@ -1245,3 +1245,92 @@ fn a_captain_that_takes_over_a_card_and_changes_a_question_an_older_node_cannot_
     let disregard = json!({ "cmd": "notice", "tab": "tab-cap2", "session": "cap-2", "id": format!("replaced:{card_id}:send:1"), "text": "[pinned] Card r8 was replaced: disregard the earlier answer to send." });
     assert_eq!(calls.iter().filter(|call| call["id"].as_str().is_some_and(|id| id.starts_with("replaced:"))).collect::<Vec<_>>(), [&disregard], "the Captain that took the card over is told once");
 }
+
+#[test]
+fn an_answer_queued_for_a_busy_captain_whose_tab_closes_shows_held_and_is_typed_once_into_the_captain_that_takes_the_card_over() {
+    let hub = TestHub::start("asks_tab_closed");
+    let (token, _, mut ana) = signed_in(&hub.url, "ana@example.test");
+    ana.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    let dir = temp("asks-tab-closed");
+    let project = dir.join("site");
+    origin(&project, "git@github.com:acme/site.git");
+    let project = project.display().to_string();
+    let (machine, machine_token) = account::register_machine(&hub.url, &token, "ana-mac", "linux").unwrap();
+    let m = machine.id.clone();
+    let creds = Credentials { hub: hub.url.clone(), email: "ana@example.test".into(), user_token: token.clone(), machine_id: m.clone(), machine_token };
+    let saved = json!(["cap-1", "cap-2"].map(|session| json!({ "cwd": project, "session": session, "env": [["PINNED_ROLE", "orchestrator"], ["PINNED_PROJECT", project]], "bypass": false, "interrupted": false })));
+    std::fs::write(dir.join("sessions.json"), saved.to_string()).unwrap();
+    // A claude that takes the terminal as claude does, so whatever the node types shows on screen.
+    let machine_of_node = launched(&dir);
+    std::fs::write(dir.join("claude"), "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && { echo '{\"loggedIn\":true}'; exit 0; }\nstty raw -echo\nexec cat\n").unwrap();
+    let link = link::spawn(creds, machine_of_node.clone(), "0.0.0-test");
+    for tab in machine_of_node.restore_tabs() {
+        machine_of_node.start_claude(&tab, 80, 24).unwrap();
+    }
+    let node = Node { machine: machine_of_node, link: Some(link) };
+    node.machine.open_project(project.clone().into());
+    node.machine.listen(|_| Err("unexpected".into())).unwrap();
+    let tab_of = |session: &str| node.machine.tabs().into_iter().find(|t| t.session.as_deref() == Some(session)).unwrap().id;
+    let (first, second) = (tab_of("cap-1"), tab_of("cap-2"));
+    let tabs_at_hub = |f: &Value, with_first: bool| {
+        let tabs = f["event"]["tabs"].as_array().filter(|_| f["type"] == "event" && f["event"]["kind"] == "tabs");
+        tabs.is_some_and(|t| t.iter().any(|t| t["id"] == second.as_str() && t["session"] == "cap-2") && t.iter().any(|t| t["id"] == first.as_str() && t["session"] == "cap-1") == with_first)
+    };
+    ana.wait("both Captains' tabs at the hub", |f| tabs_at_hub(f, true));
+    ana.send(json!({ "type": "attach", "machine": m, "tab": &second }));
+    let turn = |tab: &str, session: &str, status: &str| hook(&dir, json!({ "kind": "agent", "status": status, "tab": tab, "session": session }));
+    let queued = |f: &Value, queued: bool| f["type"] == "asks" && f["items"][0]["answers"][0]["queued"] == queued;
+    turn(&first, "cap-1", "working");
+    let id = session_tool(&dir, &first, json!({ "name": "ask_user", "card": card("r5-aviso") })).unwrap()["id"].clone();
+    ana.hub(json!({ "cmd": "answer_ask", "id": id, "reply": choice("send", Some(0)) })).unwrap();
+    let from = wait_frame(&mut ana, 0, "the pick queued for the busy Captain", |f| queued(f, true));
+
+    // The user closes cap-1's tab before it ends its turn.
+    node.machine.close_tab(&first);
+    ana.wait("cap-1's tab gone at the hub", |f| tabs_at_hub(f, false));
+    let from = wait_frame(&mut ana, from, "the pick held again", |f| queued(f, false));
+    let read = session_tool(&dir, &second, json!({ "name": "needs_you_cards" })).unwrap();
+    let answer = &read[0]["answers"][0];
+    assert_eq!((&read[0]["id"], &answer["question"], &answer["rev"], &answer["queued"]), (&id, &json!("send"), &json!(1), &json!(false)), "cap-2 reads the answer as held: {read}");
+
+    // cap-2, the other Captain of the project, takes the card over and gets the pick, typed once.
+    turn(&second, "cap-2", "working");
+    let taken = session_tool(&dir, &second, json!({ "name": "ask_user", "card": card("r5-aviso") })).unwrap();
+    assert_eq!((&taken["id"], &taken["kept"]), (&id, &json!(["send"])));
+    wait_frame(&mut ana, from, "the held pick queued for cap-2", |f| queued(f, true));
+    turn(&second, "cap-2", "done");
+    let picked = "[pinned] You answered card r5-aviso \"Send the notice?\": send = \"Send\" (your recommendation).";
+    ana.wait_output(&m, &second, picked);
+    turn(&second, "cap-2", "working");
+    turn(&second, "cap-2", "done");
+    std::thread::sleep(Duration::from_millis(2500));
+    let screen = ana.output(&m, &second);
+    assert_eq!(screen.matches(picked).count(), 1, "typed once into cap-2: {screen:?}");
+}
+
+/// The ids of the notices `ana-mac` gets, in order, when it connects again after the user saved
+/// `saves` to a card of its first Captain while it was offline.
+fn told_after_offline(name: &str, saves: &[Value]) -> Vec<String> {
+    let there = Arc::new(AtomicBool::new(true));
+    let mut c = Cards::start_answering(name, takes_notices(&there));
+    let id = c.captain_asks(card("r5")).unwrap()["id"].clone();
+    c.mac_offline();
+    for save in saves {
+        c.answer(&id, save.clone()).unwrap();
+    }
+    c.mac_back(takes_notices(&there));
+    wait_for("every save told", || Cards::told(&c.mac).len() == saves.len());
+    let card_id = id.as_str().unwrap();
+    Cards::told(&c.mac).into_iter().map(|(told, _)| told.replace(card_id, "card")).collect()
+}
+
+#[test]
+fn a_note_saved_offline_before_a_pick_reaches_the_session_before_it() {
+    assert_eq!(told_after_offline("asks_offline_note_first", &[note("manda amanhã"), choice("send", Some(0))]), ["ask:card:_note:1", "ask:card:send:1"]);
+}
+
+#[test]
+fn a_note_saved_offline_between_two_picks_reaches_the_session_between_them() {
+    let saves = [choice("send", Some(0)), note("manda amanhã"), choice("when", Some(1))];
+    assert_eq!(told_after_offline("asks_offline_note_between", &saves), ["ask:card:send:1", "ask:card:_note:1", "ask:card:when:1"]);
+}
