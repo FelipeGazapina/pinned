@@ -5,11 +5,11 @@
 //! A machine holds a lesser credential than a login, so each machine call is held to the scope of
 //! a session that machine reports, and only the user's own app answers a card.
 
-use crate::db::{AskedBy, NewAsk, Put};
+use crate::db::{AskedBy, NewAsk, Put, Untold, UntoldOf};
 use crate::hub::{Account, Hub};
-use pinned_core::asks::{AskCard, AskReply, CloseHow};
+use pinned_core::asks::{answer_notice, note_notice, AskCard, AskReply, CloseHow, NOTE_CHARS};
 use pinned_core::surface::ActorRole;
-use pinned_core::wire::ToClient;
+use pinned_core::wire::{Call, ToClient};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,9 +23,6 @@ pub const OPEN_PER_SCOPE: i64 = 10;
 pub const OPEN_PER_ACCOUNT: i64 = 40;
 
 pub const NO_CARD: &str = "this account has no such card";
-
-/// The longest note the user may write on a card.
-const NOTE_CHARS: usize = 2000;
 
 /// How often the hub closes the cards answered a day ago and drops old closed ones.
 const PRUNE_EVERY: Duration = Duration::from_secs(10 * 60);
@@ -107,9 +104,9 @@ pub async fn close(hub: &Hub, account: &Account, machine: &str, tab: &str, repo:
     Ok(Value::Null)
 }
 
-/// From the user's own app: `reply` to card `id`. Answers the card as it now reads. A note that
-/// looks like a key is refused before anything is stored.
-pub async fn answer(hub: &Hub, account: &Account, id: &str, reply: AskReply) -> Result<Value, String> {
+/// From the user's own app: `reply` to card `id`. Answers the card as it now reads, then tells the
+/// session that asked. A note that looks like a key is refused before anything is stored.
+pub async fn answer(hub: &Arc<Hub>, account: &Arc<Account>, id: &str, reply: AskReply) -> Result<Value, String> {
     let id = Uuid::parse_str(id).map_err(|_| NO_CARD)?;
     if let AskReply::Note { text } = &reply {
         if text.chars().count() > NOTE_CHARS {
@@ -123,7 +120,63 @@ pub async fn answer(hub: &Hub, account: &Account, id: &str, reply: AskReply) -> 
     let cards = hub.db.asks(account.id, None).await?;
     let answered = cards.iter().find(|c| c.id == id.to_string()).cloned();
     account.broadcast(&ToClient::Asks { items: cards });
+    let (hub, account) = (hub.clone(), account.clone());
+    tokio::spawn(async move {
+        match tell(&hub, &account, UntoldOf::Card(id)).await {
+            Ok(true) => {}
+            Ok(false) => eprintln!("pinned-server: no tab runs the session that asked card {id}; the hub holds its answer for that session or the next of its scope"),
+            Err(e) => eprintln!("pinned-server: the session that asked card {id} gets its answer once its machine connects: {e}"),
+        }
+    });
     json_of(answered.ok_or(NO_CARD)?)
+}
+
+/// The answerer a session reads on a personal account.
+const YOU: &str = "You";
+
+/// The question part of a note's notice id: no question id holds `_`.
+const NOTE: &str = "_note";
+
+/// Tells the session that asked each card of `of` every answer and note it has not queued, oldest
+/// first, as `Call::Notice` to its machine. The machine types them once the session is idle, drops
+/// a notice it already took, and answers false when no tab runs that session: then the hub holds the
+/// rest of that card for its session, or for the next session of its scope, which reads them with
+/// `Asks`. It never opens a tab, starts a session or enqueues a message to deliver one. True when
+/// none is held.
+pub async fn tell(hub: &Hub, account: &Account, of: UntoldOf) -> Result<bool, String> {
+    let untold = hub.db.untold_asks(account.id, of).await?;
+    let mut queued = false;
+    let told = tell_each(hub, account, &untold, &mut queued).await;
+    if queued {
+        push(hub, account).await;
+    }
+    told
+}
+
+/// `tell` of the cards `untold`, which sets `queued` once a notice was queued.
+async fn tell_each(hub: &Hub, account: &Account, untold: &[Untold], queued: &mut bool) -> Result<bool, String> {
+    let mut all = true;
+    for card in untold {
+        let (machine, id) = (card.machine.to_string(), card.id);
+        let answers = card.answers.iter().filter_map(|answer| {
+            let question = card.card.qs.iter().find(|q| q.id == answer.question)?;
+            Some((answer_notice(YOU, &card.card, question, answer.was, answer.now), answer.question.as_str(), answer.rev))
+        });
+        let note = card.note.iter().map(|(note, rev)| (note_notice(&card.card.id, note), NOTE, *rev));
+        for (text, question, rev) in answers.chain(note) {
+            let call = Call::Notice { tab: card.tab.clone(), session: card.session.clone(), text, id: format!("ask:{id}:{question}:{rev}") };
+            if hub.call_machine(account, &machine, call, crate::surface::NOTICE_WAIT).await.map_err(String::from)? != Value::Bool(true) {
+                all = false;
+                break;
+            }
+            match question {
+                NOTE => hub.db.told_note(id, rev).await?,
+                _ => hub.db.told_answer(id, question, rev).await?,
+            }
+            *queued = true;
+        }
+    }
+    Ok(all)
 }
 
 /// The account's cards, to every client of the account.

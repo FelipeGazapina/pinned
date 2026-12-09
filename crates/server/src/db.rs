@@ -134,6 +134,8 @@ create table if not exists asks (id uuid primary key, account uuid not null refe
   created_at timestamptz not null default now(), updated_at timestamptz not null default now(),
   closed_at timestamptz, closed_by text, unique (account, scope, key));
 create index if not exists asks_open on asks (account) where closed_at is null;
+-- The note's rev the session that asked has queued: its notice is sent while `note_rev` is newer.
+alter table asks add column if not exists note_sent_rev int not null default 0;
 -- Each answer to a question of a card, one more `rev` per change, with the question and its option
 -- labels in order as the user read them. `choice` is null once cleared. A replace that changes the
 -- question or its labels marks its answers `dropped`, and the next answer takes the next rev.
@@ -645,6 +647,33 @@ pub enum Put {
     Taken,
     ScopeFull,
     AccountFull,
+}
+
+/// A card whose session that asked has not queued every answer and note: where they go, and what.
+pub struct Untold {
+    pub id: Uuid,
+    pub machine: Uuid,
+    pub tab: String,
+    pub session: Option<String>,
+    pub card: AskCard,
+    /// Each answer its session has not queued, in the order the user gave them.
+    pub answers: Vec<UntoldAnswer>,
+    /// The note and its rev, when the session has not queued that rev.
+    pub note: Option<(String, i32)>,
+}
+
+/// One rev of the answer to a question: the choice before it, if any, and its own.
+pub struct UntoldAnswer {
+    pub question: String,
+    pub rev: i32,
+    pub was: Option<u8>,
+    pub now: Option<u8>,
+}
+
+/// Which cards' untold answers to read: one card's, or those of every card a machine's session asked.
+pub enum UntoldOf {
+    Card(Uuid),
+    Machine(Uuid),
 }
 
 /// A question's option labels in order, as an answer to it keeps them.
@@ -2903,6 +2932,63 @@ impl Db {
         }
         tx.commit().await.map_err(err)?;
         Ok(Ok(()))
+    }
+
+    /// The account's cards, of `of`, with an answer or a note their session has not queued. A
+    /// dropped answer is no answer: it is never told, and the one after it changed from nothing.
+    pub async fn untold_asks(&self, account: Uuid, of: UntoldOf) -> Result<Vec<Untold>, String> {
+        let (card, machine) = match of {
+            UntoldOf::Card(id) => (Some(id), None),
+            UntoldOf::Machine(id) => (None, Some(id)),
+        };
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "select a.id, a.machine, a.tab, a.session, a.card, a.note, a.note_rev, a.note_rev > a.note_sent_rev from asks a
+                  where a.account = $1 and (a.id = $2 or a.machine = $3)
+                    and (a.note_rev > a.note_sent_rev or exists (select 1 from ask_answers x where x.ask = a.id and not x.dropped and x.queued_at is null))
+                  order by a.created_at",
+                &[&account, &card, &machine],
+            )
+            .await
+            .map_err(err)?;
+        let ids: Vec<Uuid> = rows.iter().map(|r| r.get(0)).collect();
+        let answers = client
+            .query("select ask, question, rev, choice, queued_at is null, at from ask_answers where ask = any($1) and not dropped order by ask, question, rev", &[&ids])
+            .await
+            .map_err(err)?;
+        let mut untold = vec![];
+        for r in rows {
+            let id: Uuid = r.get(0);
+            let Ok(card) = serde_json::from_value::<AskCard>(r.get(4)) else {
+                eprintln!("pinned-server: account {account}'s card {id} does not read; its answers are not told");
+                continue;
+            };
+            let mut waiting = vec![];
+            let mut before: Option<(String, Option<u8>)> = None;
+            for a in answers.iter().filter(|a| a.get::<_, Uuid>(0) == id) {
+                let (question, rev, now): (String, i32, Option<u8>) = (a.get(1), a.get(2), a.get::<_, Option<i16>>(3).and_then(|c| u8::try_from(c).ok()));
+                let was = before.take().filter(|(asked, _)| asked == &question).and_then(|(_, choice)| choice);
+                if a.get::<_, bool>(4) {
+                    waiting.push((a.get::<_, std::time::SystemTime>(5), UntoldAnswer { question: question.clone(), rev, was, now }));
+                }
+                before = Some((question, now));
+            }
+            waiting.sort_by_key(|(at, answer)| (*at, answer.rev));
+            let note = r.get::<_, bool>(7).then(|| (r.get(5), r.get(6)));
+            untold.push(Untold { id, machine: r.get(1), tab: r.get(2), session: r.get(3), card, answers: waiting.into_iter().map(|(_, answer)| answer).collect(), note });
+        }
+        Ok(untold)
+    }
+
+    /// The session that asked card `ask` queued rev `rev` of the answer to `question`.
+    pub async fn told_answer(&self, ask: Uuid, question: &str, rev: i32) -> Result<(), String> {
+        self.client().await?.execute("update ask_answers set queued_at = now() where ask = $1 and question = $2 and rev = $3 and queued_at is null", &[&ask, &question, &rev]).await.map_err(err).map(drop)
+    }
+
+    /// The session that asked card `ask` queued rev `rev` of its note.
+    pub async fn told_note(&self, ask: Uuid, rev: i32) -> Result<(), String> {
+        self.client().await?.execute("update asks set note_sent_rev = greatest(note_sent_rev, $2) where id = $1", &[&ask, &rev]).await.map_err(err).map(drop)
     }
 
     /// Closes the cards `keys` of the account's `scope` that are open, as `how`. Refused, with the
