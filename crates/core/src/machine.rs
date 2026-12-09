@@ -22662,6 +22662,42 @@ Review each worker's diff before you accept its work.";
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn a_notice_a_clear_dropped_is_queued_again_once_its_session_runs_in_the_tab_again_and_typed_once() {
+        let m = machine();
+        let tab = m.open_tab(None, false).unwrap();
+        m.record_session(&tab, "cap-1".into(), None);
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(true)));
+        m.record_session(&tab, "cap-2".into(), None);
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(false)), "no tab runs cap-1, so its sender holds it");
+        m.record_session(&tab, "cap-1".into(), None);
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(true)));
+        assert_eq!(m.view(&tab).unwrap().queued, 1, "the dropped notice was never typed, so cap-1 takes it when it is sent again");
+        assert_eq!(m.take_notices(&turn_done(&tab, "cap-1")).0, "[pinned] The user approved your remove_machine request (c-1): done.");
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(true)));
+        assert_eq!(m.view(&tab).unwrap().queued, 0, "once queued again it is taken, and queued no more");
+    }
+
+    #[test]
+    fn the_machine_tells_the_hub_of_each_answer_to_a_card_a_clear_dropped_untyped_and_of_no_other_notice() {
+        let m = machine();
+        let calls = hub_keeping(&m, |_| Ok(Value::Null));
+        let tab = m.open_tab(None, false).unwrap();
+        m.record_session(&tab, "cap-1".into(), None);
+        for (session, id) in [(Some("cap-1"), "ask:6f1c:send:1"), (Some("cap-1"), "c-1"), (None, "ask:6f1c:when:1"), (Some("cap-1"), "ask:6f1c:_note:2")] {
+            assert_eq!(notice_call(&m, &tab, session, id), Ok(json!(true)));
+        }
+        m.record_session(&tab, "cap-2".into(), None);
+        m.record_session(&tab, "cap-2".into(), None);
+        let dropped = json!({ "cmd": "notices_dropped", "ids": ["ask:6f1c:send:1", "ask:6f1c:_note:2"] });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !calls.lock().unwrap().contains(&dropped) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(*calls.lock().unwrap(), [dropped], "a confirmation's notice and one for no session are not the hub's to hold again");
+    }
+
     fn notice_call(m: &Machine, tab: &str, session: Option<&str>, id: &str) -> Result<Value, String> {
         m.call(Call::Notice { tab: tab.into(), session: session.map(Into::into), text: format!("[pinned] The user approved your remove_machine request ({id}): done."), id: id.into() })
     }

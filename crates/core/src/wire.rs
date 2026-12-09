@@ -2251,6 +2251,13 @@ mod tests {
     }
 
     #[test]
+    fn a_machine_names_the_notices_a_clear_dropped_untyped() {
+        let sent = json!({ "cmd": "notices_dropped", "ids": ["ask:6f1c:send:2", "ask:6f1c:_note:1"] });
+        let call: HubCall = serde_json::from_value(sent.clone()).expect("a hub reads notices_dropped");
+        assert_eq!(serde_json::to_value(call).unwrap(), sent);
+    }
+
+    #[test]
     fn an_answer_names_the_version_of_the_card_it_answers_and_an_older_apps_names_none() {
         let reply = json!({ "kind": "choice", "question": "send", "option": 1 });
         for call in [json!({ "cmd": "answer_ask", "id": "6f1c", "reply": reply, "version": 3 }), json!({ "cmd": "answer_ask", "id": "6f1c", "reply": reply })] {

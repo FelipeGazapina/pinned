@@ -964,3 +964,141 @@ fn an_answer_queued_while_its_captain_works_is_typed_into_no_session_a_clear_sta
     let answer = &read[0]["answers"][0];
     assert_eq!((&read[0]["id"], &read[0]["card"]["id"], &answer["question"], &answer["choice"], &answer["rev"]), (&id, &json!("r5-aviso"), &json!("send"), &json!(0), &json!(1)), "cap-2, the next Captain of the project, reads the answer the hub holds: {read}");
 }
+
+#[test]
+fn an_answer_a_clear_dropped_untyped_is_held_again_from_the_machine_that_asked_at_its_latest_rev_and_told_once_its_session_runs_again() {
+    let there = Arc::new(AtomicBool::new(true));
+    let mut c = Cards::start_answering("asks_dropped", takes_notices(&there));
+    let id = c.captain_asks(card("r5")).unwrap()["id"].clone();
+    let card_id = id.as_str().unwrap().to_owned();
+    let at = |q: &str, rev: u32| format!("ask:{card_id}:{q}:{rev}");
+    c.answer(&id, choice("send", Some(0))).unwrap();
+    c.answer(&id, choice("when", Some(0))).unwrap();
+    c.answer(&id, choice("when", Some(1))).unwrap();
+    c.answer(&id, note("manda amanhã")).unwrap();
+    wait_for("every answer queued", || c.count("select count(*)::text from ask_answers where queued_at is not null") == "3");
+    wait_for("the note queued", || c.count("select note_sent_rev::text from asks") == "1");
+    // A /clear in tab-cap left cap-1's queue untyped: cap-1 runs nowhere now.
+    there.store(false, Ordering::SeqCst);
+    let dropped = json!({ "cmd": "notices_dropped", "ids": [at("send", 1), at("when", 1), at("_note", 1)] });
+
+    assert_eq!(c.ana.hub(dropped.clone()), Err("only a machine says which of its notices it dropped".into()));
+    let (_, spare_token) = account::register_machine(&c.hub.url, &c.ana_token, "ana-spare", "linux").unwrap();
+    let spare = RawMachine::start_with(&c.hub.url, &spare_token, vec![json!({ "kind": "tabs", "tabs": [] })], |_| RawReply::Ok(Value::Null));
+    assert_eq!(spare.ask(dropped.clone()), Ok(Value::Null));
+    assert_eq!((answer_of(&mut c, &id, "send"), c.count("select note_sent_rev::text from asks")), ((json!(0), json!(1), json!(true)), "1".to_owned()), "another machine holds no notice of a card it did not ask");
+
+    let tried = c.mac.calls("notice");
+    let from = c.ana.frames.len();
+    assert_eq!(c.mac.ask(dropped), Ok(Value::Null));
+    wait_frame(&mut c.ana, from, "the dropped answer held in ana's app", |f| f["type"] == "asks" && f["items"][0]["answers"][0]["queued"] == false);
+    assert_eq!(
+        (answer_of(&mut c, &id, "send"), answer_of(&mut c, &id, "when"), c.count("select note_sent_rev::text from asks")),
+        ((json!(0), json!(1), json!(false)), (json!(1), json!(2), json!(true)), "0".to_owned()),
+        "the latest rev is held again, and when's rev 1 is not: rev 2 replaced it"
+    );
+    wait_for("the hub's try of the session that asked", || c.mac.calls("notice") == tried + 1);
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(c.mac.calls("notice"), tried + 1, "no tab runs cap-1, so the hub holds the rest of the card");
+
+    // cap-1 runs in tab-cap again: the hub tells it what it holds, once.
+    c.end_first_captain();
+    there.store(true, Ordering::SeqCst);
+    c.mac.outbox.lock().unwrap().push(json!({ "type": "event", "event": { "kind": "tabs", "tabs": Cards::tabs(true) } }));
+    wait_for("the held answer and note told again", || c.count("select count(*)::text from ask_answers where queued_at is null") == "0" && c.count("select note_sent_rev::text from asks") == "1");
+    std::thread::sleep(Duration::from_millis(1500));
+    let again: Vec<Value> = c.mac.calls.lock().unwrap().iter().filter(|call| call["cmd"] == "notice").skip(tried + 1).map(|call| json!([call["tab"], call["session"], call["id"]])).collect();
+    assert_eq!(again, [json!(["tab-cap", "cap-1", at("send", 1)]), json!(["tab-cap", "cap-1", at("_note", 1)])], "each held notice told once, to the session the card names");
+}
+
+#[test]
+fn a_captain_that_takes_over_a_card_whose_answer_a_clear_dropped_is_told_that_answer_once() {
+    let cap_1 = Arc::new(AtomicBool::new(true));
+    let there = cap_1.clone();
+    let mut c = Cards::start_answering("asks_dropped_taken", move |call| match call["cmd"] == "notice" {
+        true => RawReply::Ok(json!(call["session"] == "cap-2" || there.load(Ordering::SeqCst))),
+        false => RawReply::Ok(Value::Null),
+    });
+    let id = c.captain_asks(card("r5")).unwrap()["id"].clone();
+    let card_id = id.as_str().unwrap().to_owned();
+    c.answer(&id, choice("send", Some(0))).unwrap();
+    c.ana.wait("the answer queued", |f| f["type"] == "asks" && f["items"][0]["answers"][0]["queued"] == true);
+    cap_1.store(false, Ordering::SeqCst);
+    c.end_first_captain();
+    assert_eq!(c.mac.ask(json!({ "cmd": "notices_dropped", "ids": [format!("ask:{card_id}:send:1")] })), Ok(Value::Null));
+    wait_for("the answer held", || c.count("select count(*)::text from ask_answers where queued_at is null") == "1");
+
+    assert_eq!(c.ask("tab-cap2", Some(SITE), card("r5")), Ok(json!({ "id": id, "kept": ["send"], "dropped": [] })), "cap-2, the next Captain of the project, takes the card over");
+    wait_for("the answer queued for cap-2", || c.count("select count(*)::text from ask_answers where queued_at is null") == "0");
+    std::thread::sleep(Duration::from_millis(1500));
+    let to_cap_2: Vec<Value> = c.mac.calls.lock().unwrap().iter().filter(|call| call["cmd"] == "notice" && call["session"] == "cap-2").map(|call| json!([call["tab"], call["id"]])).collect();
+    assert_eq!(to_cap_2, [json!(["tab-cap2", format!("ask:{card_id}:send:1")])], "the card names cap-2 now, so the answer it holds goes to cap-2, once");
+    assert_eq!(answer_of(&mut c, &id, "send"), (json!(0), json!(1), json!(true)));
+}
+
+#[test]
+fn an_answer_a_clear_dropped_shows_held_is_typed_into_no_other_session_and_once_into_its_own_when_it_runs_again() {
+    let hub = TestHub::start("asks_dropped_resumed");
+    let (token, _, mut ana) = signed_in(&hub.url, "ana@example.test");
+    ana.hub(json!({ "cmd": "unlock", "password": "correct horse" })).unwrap();
+    let dir = temp("asks-dropped-resumed");
+    let project = dir.join("site");
+    origin(&project, "git@github.com:acme/site.git");
+    let project = project.display().to_string();
+    let (machine, machine_token) = account::register_machine(&hub.url, &token, "ana-mac", "linux").unwrap();
+    let m = machine.id.clone();
+    let creds = Credentials { hub: hub.url.clone(), email: "ana@example.test".into(), user_token: token.clone(), machine_id: m.clone(), machine_token };
+    let saved = json!([{ "cwd": project, "session": "cap-1", "env": [["PINNED_ROLE", "orchestrator"], ["PINNED_PROJECT", project]], "bypass": false, "interrupted": false }]);
+    std::fs::write(dir.join("sessions.json"), saved.to_string()).unwrap();
+    // A claude that takes the terminal as claude does, so whatever the node types shows on screen.
+    let machine_of_node = launched(&dir);
+    std::fs::write(dir.join("claude"), "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && { echo '{\"loggedIn\":true}'; exit 0; }\nstty raw -echo\nexec cat\n").unwrap();
+    let link = link::spawn(creds, machine_of_node.clone(), "0.0.0-test");
+    for tab in machine_of_node.restore_tabs() {
+        machine_of_node.start_claude(&tab, 80, 24).unwrap();
+    }
+    let node = Node { machine: machine_of_node, link: Some(link) };
+    node.machine.open_project(project.clone().into());
+    node.machine.listen(|_| Err("unexpected".into())).unwrap();
+    let captain = node.machine.tabs().into_iter().find(|t| t.session.as_deref() == Some("cap-1")).unwrap().id;
+    let runs = |ana: &mut Client, session: &str| {
+        let what = format!("the Captain's tab running {session} at the hub");
+        ana.wait(&what, |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().is_some_and(|t| t.iter().any(|t| t["id"] == captain.as_str() && t["session"] == session)));
+    };
+    runs(&mut ana, "cap-1");
+    ana.send(json!({ "type": "attach", "machine": m, "tab": &captain }));
+    let turn = |session: &str, status: &str| hook(&dir, json!({ "kind": "agent", "status": status, "tab": captain, "session": session }));
+    let queued = |f: &Value, queued: bool| f["type"] == "asks" && f["items"][0]["answers"][0]["queued"] == queued;
+    turn("cap-1", "working");
+    let id = session_tool(&dir, &captain, json!({ "name": "ask_user", "card": card("r5-aviso") })).unwrap()["id"].clone();
+    ana.hub(json!({ "cmd": "answer_ask", "id": id, "reply": choice("send", Some(0)) })).unwrap();
+    let from = wait_frame(&mut ana, 0, "the pick queued for the busy Captain", |f| queued(f, true));
+
+    // The user runs /clear in the Captain's tab before cap-1 ends its turn: cap-2 runs there now, and goes idle.
+    turn("cap-2", "working");
+    runs(&mut ana, "cap-2");
+    let from = wait_frame(&mut ana, from, "the dropped pick held again", |f| queued(f, false));
+    turn("cap-2", "done");
+    std::thread::sleep(Duration::from_millis(3000));
+
+    let picked = "[pinned] You answered card r5-aviso \"Send the notice?\": send = \"Send\" (your recommendation).";
+    let screen = ana.output(&m, &captain);
+    assert_eq!(screen.matches(picked).count(), 0, "cap-1's answer was typed into cap-2: {screen:?}");
+    let listed = ana.hub(json!({ "cmd": "asks" })).unwrap();
+    assert_eq!((&listed[0]["answers"][0]["rev"], &listed[0]["answers"][0]["queued"]), (&json!(1), &json!(false)), "the card says the hub holds the answer: {listed}");
+    let read = session_tool(&dir, &captain, json!({ "name": "needs_you_cards" })).unwrap();
+    let answer = &read[0]["answers"][0];
+    assert_eq!((&read[0]["id"], &answer["question"], &answer["choice"], &answer["rev"], &answer["queued"]), (&id, &json!("send"), &json!(0), &json!(1), &json!(false)), "cap-2 reads the answer as held: {read}");
+
+    // The user resumes cap-1 in the tab: it gets the answer the hub held, typed once.
+    turn("cap-1", "working");
+    runs(&mut ana, "cap-1");
+    wait_frame(&mut ana, from, "the held pick queued for cap-1 again", |f| queued(f, true));
+    turn("cap-1", "done");
+    ana.wait_output(&m, &captain, picked);
+    turn("cap-1", "working");
+    turn("cap-1", "done");
+    std::thread::sleep(Duration::from_millis(2500));
+    let screen = ana.output(&m, &captain);
+    assert_eq!(screen.matches(picked).count(), 1, "typed once into cap-1: {screen:?}");
+}
