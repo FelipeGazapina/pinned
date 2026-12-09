@@ -22,7 +22,7 @@ impl Machine {
     pub(super) fn room_open(&self, tab: Option<&str>, call: RoomOpen) -> Result<String, String> {
         let tab = tab.filter(|id| !id.is_empty()).ok_or("only a project's Captain opens a room")?;
         let project = self.captain_project(tab)?;
-        let names = room::check_names(&call.seats.iter().map(|seat| seat.name.clone()).collect::<Vec<_>>())?;
+        let names = room::check_names(&call.seats.iter().map(seat_name).collect::<Vec<_>>())?;
         let brief = room::check_brief(&call.brief)?;
         let isolations = call.seats.iter().map(|seat| isolation_of(seat.isolation.as_deref())).collect::<Result<Vec<_>, _>>()?;
         let limits = self.caller_limits(tab)?;
@@ -409,6 +409,9 @@ impl Machine {
         if !seat.tools.is_empty() {
             args["tools"] = json!(seat.tools);
         }
+        if let Some(profile) = &seat.profile {
+            args["profile"] = json!(profile);
+        }
         let request = crate::delegate::parse_request(&args)?;
         let body = self.start_delegate(Some(captain.to_owned()), None, Some("room_open".into()), request)?;
         let started: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
@@ -510,6 +513,14 @@ fn seats_do_not_fit(seats: usize, parallel: u32) -> String {
 
 fn stamp(at: u64) -> String {
     chrono::DateTime::from_timestamp_millis(at as i64).map(|time| time.to_rfc3339()).unwrap_or_else(|| "1970-01-01T00:00:00Z".into())
+}
+
+/// The seat's own name, or its profile's.
+fn seat_name(seat: &RoomSeatSpec) -> String {
+    match (seat.name.trim(), seat.profile.as_deref().map(str::trim)) {
+        ("", Some(profile)) => profile.to_owned(),
+        (name, _) => name.to_owned(),
+    }
 }
 
 fn page_items(saved: &room::Room) -> Vec<(u64, thread::Item)> {

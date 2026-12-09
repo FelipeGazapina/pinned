@@ -96,7 +96,12 @@ pub struct AskWorker {
 /// One worker a `room_open` seats. The name is how the others address them.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, schemars::JsonSchema)]
 pub struct RoomSeatSpec {
+    /// The profile's name when left out.
+    #[serde(default)]
     pub name: String,
+    /// The worker profile the seat runs as, as `delegate_task`'s `profile`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -352,7 +357,7 @@ pub fn definition(name: &str) -> Option<Value> {
                     "effort": { "type": "string", "description": "Reasoning effort. Leave it out for the project's default." },
                     "tools": { "type": "array", "items": { "type": "string" }, "description": "The tools this seat may use, as delegate_task's tools." },
                     "isolation": { "type": "string", "enum": ["shared", "worktree"], "description": "shared, the default, runs in this checkout. worktree gives the seat its own checkout: pass it when seats change files." }
-                }, "required": ["name"] } },
+                } } },
                 "postCap": { "type": "integer", "minimum": 1, "maximum": 200, "description": "The room closes after this many posts. 40 when left out." },
                 "rounds": { "type": "integer", "minimum": 1, "maximum": crate::room::MAX_ROUNDS, "description": "Run the room as a debate of this many rounds, each seat posting once a round. Leave it out for free talk." },
                 "synthesis": { "type": "string", "description": "The name of the seat that writes the synthesis after the last round. Needs rounds." }

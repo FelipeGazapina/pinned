@@ -130,6 +130,31 @@ mod tests {
     }
 
     #[test]
+    fn a_room_seat_with_a_profile_runs_as_the_profile_and_is_named_after_it() {
+        let (m, dir, captain) = limited_captain("profile-room", TastePatch { parallel: Some(2), ..TastePatch::default() });
+        let scout = json!({ "name": "Scout", "model": { "model": "claude-haiku-5-5" }, "effort": "high", "prompt": "You map code.", "tools": ["Read", "Grep"] });
+        m.set_local_worker_profiles(None, profiles(json!([scout]))).unwrap();
+        let open = crate::team_tools::request("room_open", &json!({ "brief": "Fix the parser.", "seats": [{ "profile": "scout" }, { "name": "Beto" }] })).unwrap();
+        let body: Value = serde_json::from_str(&m.team_tool(Some(&captain), None, open).unwrap()).unwrap();
+        let seat = body["seats"].as_array().unwrap().iter().find(|seat| seat["name"] == "scout").expect("the seat named after its profile").clone();
+        let args = started(&dir.join("claude"), seat["tab"].as_str().unwrap());
+        assert!(has(&args, ["--model", "claude-haiku-5-5"]) && has(&args, ["--effort", "high"]), "{args:?}");
+        assert!(args.iter().any(|arg| arg.contains("You map code.\n\nYou sit in room")), "{args:?}");
+        assert_eq!(m.delegates.get(seat["task"].as_str().unwrap()).unwrap().profile.as_deref(), Some("Scout"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_room_with_an_unknown_profile_opens_nothing() {
+        let (m, dir, captain) = limited_captain("profile-room-unknown", TastePatch { parallel: Some(2), ..TastePatch::default() });
+        let open = crate::team_tools::request("room_open", &json!({ "brief": "Fix the parser.", "seats": [{ "name": "Ana" }, { "name": "Beto", "profile": "ghost" }] })).unwrap();
+        let refused = m.team_tool(Some(&captain), None, open).unwrap_err();
+        assert!(refused.contains("no worker profile is named \"ghost\""), "{refused}");
+        assert_eq!(m.delegates.working_in(&dir.join("app")), 0, "the seat that started is cancelled");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_model_and_effort_the_call_names_win_over_its_profiles() {
         let (m, dir, captain) = limited_captain("profile-call-wins", TastePatch::default());
         m.set_local_worker_profiles(None, profiles(json!([{ "name": "scout", "model": { "model": "claude-haiku-5-5" }, "effort": "high", "tools": ["Read"] }]))).unwrap();
