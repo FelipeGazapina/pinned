@@ -3591,6 +3591,34 @@
                 ]
               },
               {
+                "description": "`{ question: Recalled }`. Takes back the notices of the answers to `questions` of the hub's\ncard `card` (ids `ask:<card>:<question>:<rev>`) that the hub sent as `tab` and that wait\nuntyped, as the card was replaced and those questions changed. Frees the key of each one\ntaken back. An older machine refuses it.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "recall_notices"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "card": {
+                    "type": "string"
+                  },
+                  "questions": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab",
+                  "card",
+                  "questions"
+                ]
+              },
+              {
                 "description": "`Vec<mcp::Server>`: the MCP servers Claude Code sessions here load under `account`, else the\naccount of the project at `path`, else the default one. User and local scope come from that\naccount's `.claude.json`, project scope from `path`'s `.mcp.json`. Each names its program or\nits URL's origin only, never its arguments, environment or headers.",
                 "type": "object",
                 "properties": {
@@ -20062,6 +20090,34 @@
                   "tab",
                   "text",
                   "id"
+                ]
+              },
+              {
+                "description": "`{ question: Recalled }`. Takes back the notices of the answers to `questions` of the hub's\ncard `card` (ids `ask:<card>:<question>:<rev>`) that the hub sent as `tab` and that wait\nuntyped, as the card was replaced and those questions changed. Frees the key of each one\ntaken back. An older machine refuses it.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "recall_notices"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "card": {
+                    "type": "string"
+                  },
+                  "questions": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab",
+                  "card",
+                  "questions"
                 ]
               },
               {
@@ -99671,6 +99727,34 @@
                 ]
               },
               {
+                "description": "`{ question: Recalled }`. Takes back the notices of the answers to `questions` of the hub's\ncard `card` (ids `ask:<card>:<question>:<rev>`) that the hub sent as `tab` and that wait\nuntyped, as the card was replaced and those questions changed. Frees the key of each one\ntaken back. An older machine refuses it.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "recall_notices"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "card": {
+                    "type": "string"
+                  },
+                  "questions": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab",
+                  "card",
+                  "questions"
+                ]
+              },
+              {
                 "description": "`Vec<mcp::Server>`: the MCP servers Claude Code sessions here load under `account`, else the\naccount of the project at `path`, else the default one. User and local scope come from that\naccount's `.claude.json`, project scope from `path`'s `.mcp.json`. Each names its program or\nits URL's origin only, never its arguments, environment or headers.",
                 "type": "object",
                 "properties": {
@@ -105815,6 +105899,34 @@
                   "tab",
                   "text",
                   "id"
+                ]
+              },
+              {
+                "description": "`{ question: Recalled }`. Takes back the notices of the answers to `questions` of the hub's\ncard `card` (ids `ask:<card>:<question>:<rev>`) that the hub sent as `tab` and that wait\nuntyped, as the card was replaced and those questions changed. Frees the key of each one\ntaken back. An older machine refuses it.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "recall_notices"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "card": {
+                    "type": "string"
+                  },
+                  "questions": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab",
+                  "card",
+                  "questions"
                 ]
               },
               {

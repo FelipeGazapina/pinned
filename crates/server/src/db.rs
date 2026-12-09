@@ -641,14 +641,23 @@ pub struct AskedBy {
 
 /// What `put_ask` did with a card.
 pub enum Put {
-    /// Stored as card `id`, keeping the answers of `kept` and dropping those of `dropped`.
-    Stored { id: Uuid, kept: Vec<String>, dropped: Vec<String> },
+    /// Stored as card `id`, keeping the answers of `kept` and dropping those of `dropped`, which
+    /// the session the card named before takes back as `recall` says.
+    Stored { id: Uuid, kept: Vec<String>, dropped: Vec<String>, recall: Option<Recall> },
     /// Its id names a closed card of the scope.
     Closed,
     /// Its id names an open card another live session asked.
     Taken,
     ScopeFull,
     AccountFull,
+}
+
+/// The machine and tab a replaced card named before, which its answers were told to, and each
+/// answer rev, as question and rev, the replace dropped.
+pub struct Recall {
+    pub machine: Uuid,
+    pub tab: String,
+    pub dropped: Vec<(String, i32)>,
 }
 
 /// A card whose session that asked has not queued every answer and note: where they go, and what.
@@ -2793,6 +2802,7 @@ impl Db {
         let tx = held.as_mut().expect("opened above").transaction().await.map_err(err)?;
         tx.execute("select 1 from accounts where id = $1 for update", &[&account]).await.map_err(err)?;
         let stored = tx.query_opt("select id, machine, tab, session, closed_at is not null from asks where account = $1 and scope = $2 and key = $3", &[&account, &ask.scope, &ask.card.id]).await.map_err(err)?;
+        let before: Option<(Uuid, String)> = stored.as_ref().map(|row| (row.get(1), row.get(2)));
         let id = match stored {
             Some(row) if row.get::<_, bool>(4) => return Ok(Put::Closed),
             Some(row) if taken(&AskedBy { machine: row.get(1), tab: row.get(2), session: row.get(3) }) => return Ok(Put::Taken),
@@ -2833,14 +2843,16 @@ impl Db {
                 false => dropped.push(question),
             }
         }
-        if !dropped.is_empty() {
-            tx.execute("update ask_answers set dropped = true where ask = $1 and question = any($2)", &[&id, &dropped]).await.map_err(err)?;
-        }
+        let revs = match dropped.is_empty() {
+            true => vec![],
+            false => tx.query("update ask_answers set dropped = true where ask = $1 and question = any($2) and not dropped returning question, rev", &[&id, &dropped]).await.map_err(err)?,
+        };
         tx.commit().await.map_err(err)?;
         let in_card = |question: &String| ask.card.qs.iter().position(|asked| &asked.id == question).unwrap_or(usize::MAX);
         kept.sort_by_key(in_card);
         dropped.sort_by_key(in_card);
-        Ok(Put::Stored { id, kept, dropped })
+        let recall = before.filter(|_| !revs.is_empty()).map(|(machine, tab)| Recall { machine, tab, dropped: revs.iter().map(|r| (r.get(0), r.get(1))).collect() });
+        Ok(Put::Stored { id, kept, dropped, recall })
     }
 
     /// The account's cards, or those of one scope: the open ones oldest first, then the closed
@@ -3004,6 +3016,23 @@ impl Db {
     /// The session that asked card `ask` queued rev `rev` of its note.
     pub async fn told_note(&self, ask: Uuid, rev: i32) -> Result<(), String> {
         self.client().await?.execute("update asks set note_sent_rev = greatest(note_sent_rev, $2) where id = $1", &[&ask, &rev]).await.map_err(err).map(drop)
+    }
+
+    /// Of the answer revs `revs` of card `ask`, as question and rev, the latest rev of each
+    /// question that its session was told.
+    pub async fn told_of(&self, ask: Uuid, revs: &[(String, i32)]) -> Result<Vec<(String, i32)>, String> {
+        let (questions, revs): (Vec<&str>, Vec<i32>) = revs.iter().map(|(question, rev)| (question.as_str(), *rev)).unzip();
+        let rows = self
+            .client()
+            .await?
+            .query(
+                "select x.question, max(x.rev) from ask_answers x join unnest($2::text[], $3::int[]) as d(question, rev) on d.question = x.question and d.rev = x.rev
+                  where x.ask = $1 and x.queued_at is not null group by x.question order by x.question",
+                &[&ask, &questions, &revs],
+            )
+            .await
+            .map_err(err)?;
+        Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
     }
 
     /// `machine` dropped untyped the queued rev `rev` of the answer to `question` of the account's

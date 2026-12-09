@@ -5,13 +5,14 @@
 //! A machine holds a lesser credential than a login, so each machine call is held to the scope of
 //! a session that machine reports, and only the user's own app answers a card.
 
-use crate::db::{AskedBy, NewAsk, Put, Untold, UntoldOf};
+use crate::db::{AskedBy, NewAsk, Put, Recall, Untold, UntoldOf};
 use crate::hub::{Account, Hub};
-use pinned_core::asks::{answer_notice, note_notice, AskCard, AskReply, CloseHow, NOTE_CHARS};
+use pinned_core::asks::{answer_notice, note_notice, replaced_notice, AskCard, AskReply, CloseHow, NOTE_CHARS};
 use pinned_core::machine::repo_key;
 use pinned_core::surface::ActorRole;
-use pinned_core::wire::{Call, ProjectView, ToClient};
+use pinned_core::wire::{Call, ProjectView, Recalled, ToClient};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -104,13 +105,17 @@ pub fn taken_refusal(key: &str) -> String {
 
 /// From a machine: the session in `tab` puts `card` up, or replaces its open card of the same id.
 /// Answers the hub's id for the card and the questions whose answers it kept and dropped. A card
-/// another session left names this session now, which is then told the answers the hub held.
+/// another session left names this session now, which is then told the answers the hub held. The
+/// answers to the questions it dropped are taken back first, as `take_back` does.
 pub async fn ask(hub: &Arc<Hub>, account: &Arc<Account>, machine: &str, tab: &str, card: AskCard, repo: Option<&str>) -> Result<Value, String> {
     let seat = seat(hub, account, machine, tab, repo).await?;
     let card = pinned_core::asks::checked(card)?;
     let new = NewAsk { scope: &seat.scope, machine: seat.machine, tab: &seat.tab, session: seat.session.as_deref(), role: seat.role, card: &card };
     match hub.db.put_ask(account.id, &new, taken(account, &seat)).await? {
-        Put::Stored { id, kept, dropped } => {
+        Put::Stored { id, kept, dropped, recall } => {
+            if let Some(recall) = recall {
+                take_back(hub, account, id, &card.id, &seat, recall).await;
+            }
             push(hub, account).await;
             spawn_tell(hub, account, UntoldOf::Card(id));
             Ok(json!({ "id": id.to_string(), "kept": kept, "dropped": dropped }))
@@ -119,6 +124,30 @@ pub async fn ask(hub: &Arc<Hub>, account: &Arc<Account>, machine: &str, tab: &st
         Put::Taken => Err(taken_refusal(&card.id)),
         Put::ScopeFull => Err(format!("{OPEN_PER_SCOPE} cards from this project wait on the user; close some first")),
         Put::AccountFull => Err(format!("{OPEN_PER_ACCOUNT} cards wait on the user; close some first")),
+    }
+}
+
+/// The session a replaced card `id` (`key`) named before takes back, with `Call::RecallNotices`,
+/// each answer the replace dropped that the hub told it. Where that session may have read one, or
+/// its machine cannot say, as an older one, the session at `now` is told to disregard it. Under the
+/// card's `Hub::hold_telling`, so no tell of the card interleaves.
+async fn take_back(hub: &Hub, account: &Account, id: Uuid, key: &str, now: &Seat, recall: Recall) {
+    let _telling = hub.hold_telling(id).await;
+    let told = match hub.db.told_of(id, &recall.dropped).await {
+        Ok(told) if told.is_empty() => return,
+        Ok(told) => told,
+        Err(e) => return eprintln!("pinned-server: could not read which dropped answers of card {id} were told: {e}"),
+    };
+    let call = Call::RecallNotices { tab: recall.tab, card: id.to_string(), questions: told.iter().map(|(question, _)| question.clone()).collect() };
+    let recalled: BTreeMap<String, Recalled> = match hub.call_machine(account, &recall.machine.to_string(), call, crate::surface::NOTICE_WAIT).await {
+        Ok(value) => serde_json::from_value(value).unwrap_or_default(),
+        Err(_) => BTreeMap::new(),
+    };
+    for (question, rev) in told.iter().filter(|(question, _)| recalled.get(question) != Some(&Recalled::Removed)) {
+        let call = Call::Notice { tab: now.tab.clone(), session: now.session.clone(), text: replaced_notice(key, question), id: format!("replaced:{id}:{question}:{rev}") };
+        if !matches!(hub.call_machine(account, &now.machine.to_string(), call, crate::surface::NOTICE_WAIT).await, Ok(Value::Bool(true))) {
+            eprintln!("pinned-server: the session that replaced card {id} was not told to disregard an answer it may have read");
+        }
     }
 }
 

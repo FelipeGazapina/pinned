@@ -3,7 +3,7 @@ use crate::agent::{role_env, role_of, session_of, AgentEvent, AgentStatus, Limit
 use crate::team_call::TEAM_BOX_ENV;
 use crate::stats::{ThreadStats, Tally};
 use crate::pinned_lines;
-use crate::wire::{CutBySleep, Call, HubCall, MachineEvent, Program, ProjectView, RunSpec, TabId, TabView, ThreadMatch, ThreadPage, UpdateStatus, EXE_PLACEHOLDER};
+use crate::wire::{CutBySleep, Call, HubCall, MachineEvent, Program, ProjectView, Recalled, RunSpec, TabId, TabView, ThreadMatch, ThreadPage, UpdateStatus, EXE_PLACEHOLDER};
 use crate::global_orchestrator::{self as global, BusyPolicy, CaptainReport, Handoff, Progress};
 use crate::taste::{self, TasteField, TastePatch, TasteScope, Tastes};
 use crate::approver::{self, Approval, Outcome};
@@ -1104,6 +1104,7 @@ const REACH: &[(&str, Reach)] = &[
     ("pr_stack", Reach::Own),
     ("pr_status", Reach::Own),
     ("pull_request", Reach::Own),
+    ("recall_notices", Reach::Own),
     ("refs", Reach::Own),
     ("remote_asked", Reach::Own),
     ("remote_ended", Reach::Own),
@@ -2061,6 +2062,7 @@ impl Machine {
             }
             Call::ActFor { caller, call, full, global } => self.act_for(&caller, full, global, call),
             Call::Notice { tab, session, text, id } => json(self.notice(&tab, session, text, &id)),
+            Call::RecallNotices { tab, card, questions } => json(self.recall_notices(&tab, &card, &questions)),
             Call::McpServers { account, path } => {
                 let path = path.map(PathBuf::from);
                 let account = self.account_for(account.as_deref(), path.as_deref().unwrap_or(Path::new("")))?;
@@ -6460,6 +6462,14 @@ impl Machine {
         }
         self.arm_delegate_pass();
         true
+    }
+
+    /// Takes back the untyped notices of card `card`'s answers to `questions` that the hub sent as
+    /// `tab`, for each question whether they left the queue, one may have been read, or none is known.
+    fn recall_notices(&self, tab: &str, card: &str, questions: &[String]) -> BTreeMap<String, Recalled> {
+        let recalled = questions.iter().map(|question| (question.clone(), self.delegates.recall_notices(&format!("{tab}/ask:{card}:{question}:")))).collect();
+        self.emit_tabs();
+        recalled
     }
 
     /// The memories of the tab's project that bear on the prompt starting a turn, for the hook to

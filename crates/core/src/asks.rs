@@ -155,6 +155,12 @@ pub fn note_notice(key: &str, note: &str) -> String {
     }
 }
 
+/// What the session card `key` names reads once the card was replaced with its question
+/// `question` changed, after a session may have read the user's answer to it.
+pub fn replaced_notice(key: &str, question: &str) -> String {
+    format!("[pinned] Card {key} was replaced: disregard the earlier answer to {question}.")
+}
+
 const ID_CHARS: usize = 40;
 const GROUP_CHARS: usize = 60;
 const TAG_CHARS: usize = 40;

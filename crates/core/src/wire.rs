@@ -918,6 +918,11 @@ pub enum Call {
         text: String,
         id: String,
     },
+    /// `{ question: Recalled }`. Takes back the notices of the answers to `questions` of the hub's
+    /// card `card` (ids `ask:<card>:<question>:<rev>`) that the hub sent as `tab` and that wait
+    /// untyped, as the card was replaced and those questions changed. Frees the key of each one
+    /// taken back. An older machine refuses it.
+    RecallNotices { tab: TabId, card: String, questions: Vec<String> },
     /// `Vec<mcp::Server>`: the MCP servers Claude Code sessions here load under `account`, else the
     /// account of the project at `path`, else the default one. User and local scope come from that
     /// account's `.claude.json`, project scope from `path`'s `.mcp.json`. Each names its program or
@@ -936,6 +941,18 @@ pub enum Call {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
     },
+}
+
+/// What `Call::RecallNotices` did with the notices of one question's answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recalled {
+    /// Each one waited untyped and left the queue.
+    Removed,
+    /// One was typed, or a hook is reading it: the session may have read the answer.
+    Typed,
+    /// None was queued as that tab, or the machine forgot it long ago.
+    Unknown,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -960,6 +977,7 @@ impl Call {
             self,
             Call::ActFor { .. }
                 | Call::Notice { .. }
+                | Call::RecallNotices { .. }
                 | Call::RunNow { .. }
                 | Call::OpenRun { .. }
                 | Call::Deliver { .. }

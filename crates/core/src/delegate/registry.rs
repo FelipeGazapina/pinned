@@ -1,4 +1,5 @@
 use super::*;
+use crate::wire::Recalled;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
 #[derive(Clone)]
@@ -1311,6 +1312,37 @@ impl Delegates {
         }
         self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: None, request: None, bound, notice: Some(key.to_owned()) });
         true
+    }
+
+    /// Takes back the notices keyed `prefix` and a rev that wait untyped, and frees their keys, so
+    /// their sender may send them again.
+    pub fn recall_notices(&self, prefix: &str) -> Recalled {
+        let ours = |key: &str| key.strip_prefix(prefix).is_some_and(|rev| rev.parse::<u32>().is_ok());
+        let (mut removed, mut reading) = (vec![], false);
+        self.reports.lock().unwrap().retain(|report| match report.notice.as_deref().filter(|key| ours(key)) {
+            Some(_) if report.claimed => {
+                reading = true;
+                true
+            }
+            Some(key) => {
+                removed.push(key.to_owned());
+                false
+            }
+            None => true,
+        });
+        let typed = {
+            let mut notices = self.notices.lock().unwrap();
+            notices.retain(|key| !removed.contains(key));
+            reading || notices.iter().any(|key| ours(key))
+        };
+        if !removed.is_empty() {
+            self.persist();
+        }
+        match (typed, removed.is_empty()) {
+            (true, _) => Recalled::Typed,
+            (false, false) => Recalled::Removed,
+            (false, true) => Recalled::Unknown,
+        }
     }
 
     /// Queues the news that task `id`'s remote worker waits on the user, as `queue_notice` does, tied

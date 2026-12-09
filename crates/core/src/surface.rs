@@ -270,6 +270,7 @@ pub const ACTIONS: &[Action] = &[
     n("state", Excluded, "the hub's way to read a machine's load and accounts before it refuses a delegation: call orchestrator_capabilities"),
     n("act_for", Excluded, "the hub's way to run an agent's act on its machine"),
     n("notice", Excluded, "the hub's way to tell a session what the user decided"),
+    n("recall_notices", Excluded, "the hub's way to take back a card's answers a session has not read once their questions changed"),
     n("escalation_request", Excluded, "the hub's way to pass a permission escalation to another machine"),
     n("escalation_decision", Excluded, "the hub's way to return a permission escalation decision"),
     // The account, on the hub.
@@ -381,6 +382,7 @@ pub const ACTIONS: &[Action] = &[
     h("asks", Excluded, "the global orchestrator and Captains read their cards and the user's answers with the needs_you_cards tool"),
     h("answer_ask", Excluded, "only the user answers a card, in the app"),
     h("close_asks", Excluded, "the global orchestrator and Captains close their cards with the ask_user tool"),
+    h("notices_dropped", Excluded, "only a machine says which card answers it dropped untyped"),
     h("unlock", Excluded, "the user's own password, which only the app sends"),
     h("agent_audit", Read, "The audit trail of agents' acts on this account, newest first: limit rows (50, at most 200) from unix second before and earlier.").wired(),
     h("list_mcp_servers", Read, "The account's own MCP servers, which every session pinned starts loads while enabled (Claude Code by --mcp-config, Codex by -c), alongside the servers its agent account configures itself, which keep a name they share: id, name, project (a repository, or every project), enabled, and transport (stdio command, args and env names, or http or sse url and header names). Never a secret's value.").wired(),
