@@ -3,7 +3,7 @@
 //! trail, and a `confirm` action waits for the user's approval in the app.
 
 use crate::boxes::{ExtendTurn, Opener};
-use crate::db::{Audit, Held};
+use crate::db::{Audit, Held, UntoldOf};
 use crate::hub::{Account, Hub};
 use pinned_core::surface::{self, ActAnswer, Action, ActorRole, AgentAct, AuditOutcome, Class, Confirmation, Decided, Decision, Parsed, Side};
 use pinned_core::connectors::{Connector, Placement, RunsOn};
@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 /// Under the minute a machine waits on the hub, so the session hears why a slow machine failed.
 const ACT_WAIT: Duration = Duration::from_secs(50);
-const NOTICE_WAIT: Duration = Duration::from_secs(20);
+pub const NOTICE_WAIT: Duration = Duration::from_secs(20);
 /// After a machine connects, when to try the notices it missed again: its tabs come back after
 /// the link, once the app restores them, and a notice finds its session only then.
 const NOTICE_TRIES: [Duration; 4] = [Duration::from_secs(3), Duration::from_secs(10), Duration::from_secs(30), Duration::from_secs(90)];
@@ -726,7 +726,8 @@ async fn notify(hub: &Hub, account: &Account, held: &Held) -> Result<bool, Strin
 }
 
 /// Sends the notices a machine missed while it was offline, once it is back, and again while its
-/// tabs come back.
+/// tabs come back: the decisions on its sessions' confirmations, and the answers and notes to the
+/// cards they asked.
 pub async fn deliver_notices(hub: Arc<Hub>, account: Arc<Account>, machine: String) {
     let Ok(id) = Uuid::parse_str(&machine) else { return };
     for wait in NOTICE_TRIES {
@@ -741,6 +742,10 @@ pub async fn deliver_notices(hub: Arc<Hub>, account: Arc<Account>, machine: Stri
                 Ok(queued) => waiting |= !queued,
                 Err(e) => return eprintln!("pinned-server: machine {machine} did not take the notice of confirmation {}: {e}", held.confirmation.id),
             }
+        }
+        match crate::asks::tell(&hub, &account, UntoldOf::Machine(id)).await {
+            Ok(told) => waiting |= !told,
+            Err(e) => return eprintln!("pinned-server: machine {machine} did not take the answers to its sessions' cards: {e}"),
         }
         if !waiting {
             return;

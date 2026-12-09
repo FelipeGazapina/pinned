@@ -3,7 +3,7 @@ use crate::agent::{role_env, role_of, session_of, AgentEvent, AgentStatus, Limit
 use crate::team_call::TEAM_BOX_ENV;
 use crate::stats::{ThreadStats, Tally};
 use crate::pinned_lines;
-use crate::wire::{CutBySleep, Call, HubCall, MachineEvent, Program, ProjectView, RunSpec, TabId, TabView, ThreadMatch, ThreadPage, UpdateStatus, EXE_PLACEHOLDER};
+use crate::wire::{CutBySleep, Call, HubCall, MachineEvent, Program, ProjectView, Recalled, RunSpec, TabId, TabView, ThreadMatch, ThreadPage, UpdateStatus, EXE_PLACEHOLDER};
 use crate::global_orchestrator::{self as global, BusyPolicy, CaptainReport, Handoff, Progress};
 use crate::taste::{self, TasteField, TastePatch, TasteScope, Tastes};
 use crate::approver::{self, Approval, Outcome};
@@ -1104,6 +1104,7 @@ const REACH: &[(&str, Reach)] = &[
     ("pr_stack", Reach::Own),
     ("pr_status", Reach::Own),
     ("pull_request", Reach::Own),
+    ("recall_notices", Reach::Own),
     ("refs", Reach::Own),
     ("remote_asked", Reach::Own),
     ("remote_ended", Reach::Own),
@@ -1574,6 +1575,9 @@ pub struct Machine {
     /// What each task running here for another machine last told that machine its worker waits on,
     /// by task id, and whether the hub passed it on.
     remote_asks: Mutex<HashMap<String, SentAsk>>,
+    /// When the dropped card answers the hub has not heard of were last sent, so they go again at
+    /// most every `REMOTE_LOOK`.
+    dropped_sent: Mutex<Option<Instant>>,
     memories: Arc<memory::Memories>,
     orchestration_dir: Option<PathBuf>,
     /// Each working worker thread's spend so far, by task, across every session it ran.
@@ -1853,6 +1857,7 @@ impl Machine {
             delegates,
             remote_ends: Mutex::default(),
             remote_asks: Mutex::default(),
+            dropped_sent: Mutex::default(),
             memories,
             orchestration_dir: dir.clone(),
             meters: Mutex::default(),
@@ -2061,6 +2066,7 @@ impl Machine {
             }
             Call::ActFor { caller, call, full, global } => self.act_for(&caller, full, global, call),
             Call::Notice { tab, session, text, id } => json(self.notice(&tab, session, text, &id)),
+            Call::RecallNotices { tab, card, questions } => json(self.recall_notices(&tab, &card, &questions)),
             Call::McpServers { account, path } => {
                 let path = path.map(PathBuf::from);
                 let account = self.account_for(account.as_deref(), path.as_deref().unwrap_or(Path::new("")))?;
@@ -4025,6 +4031,9 @@ impl Machine {
         if let Some(session) = gone {
             self.plans.lock().unwrap().drop_session(&session);
         }
+        // What waited for a session of the tab is typed nowhere now.
+        let freed = self.delegates.drop_tab_reports(tab);
+        self.tell_dropped(&freed);
         let made = closed.as_ref().and_then(|t| t.made.clone());
         let task = closed.as_ref().and_then(|t| t.task.clone());
         drop(closed);
@@ -5671,11 +5680,36 @@ impl Machine {
         }
     }
 
-    /// What waits on the user across the account's machines, for the `waiting` tool.
-    fn waiting(&self) -> Result<Vec<global::Waiting>, String> {
+    /// What waits on the user across the account's machines, for the `waiting` tool of the global
+    /// orchestrator in `tab`.
+    fn waiting(&self, tab: &str) -> Result<Vec<global::Waiting>, String> {
         let mut waiting = self.projects_overview()?.waiting;
         waiting.extend(self.confirmations_waiting());
+        waiting.extend(self.cards_waiting(tab));
         Ok(waiting)
+    }
+
+    /// The open Needs you cards that still have a question without an answer, each as the session
+    /// that asked waiting on the user. The hub answers the global orchestrator in `tab` with every
+    /// card of the account, the Captains' included. A card that no session asked, such as a workflow
+    /// run's, names no tab to wait in and is left out. None without a hub, or with one too old to
+    /// keep them.
+    fn cards_waiting(&self, tab: &str) -> Vec<global::Waiting> {
+        let Ok(Value::Array(items)) = self.needs_you(tab, |tab, repo| HubCall::Asks { tab: Some(tab), repo }) else { return vec![] };
+        items.into_iter().filter_map(|item| serde_json::from_value(item).ok()).filter_map(global::card_waiting).collect()
+    }
+
+    /// The hub's answer to a Needs you card call of the session in `tab`, made from its tab and
+    /// the repo key of its folder's remote, which names a Captain's project on every machine: with
+    /// none, the hub holds the cards to this machine and folder.
+    fn needs_you(&self, tab: &str, call: impl FnOnce(TabId, Option<String>) -> HubCall) -> Result<Value, String> {
+        let cwd = self.tab(tab, |t| t.cwd.clone())?;
+        let repo = git_remote(&history::project_of(&cwd)).and_then(|remote| repo_key(&remote));
+        match self.call_hub(call(tab.to_owned(), repo)) {
+            Err(e) if crate::link::is_unknown_command(&e) => Err(HUB_TOO_OLD_FOR_CARDS.into()),
+            Err(e) => Err(Self::why_no_hub(&e).map_or(e, |why| format!("Needs you cards live on the hub, and {why}"))),
+            answer => answer,
+        }
     }
 
     /// The agents' actions that wait on the user's approval, as the `waiting` tool lists them. None
@@ -5939,7 +5973,7 @@ impl Machine {
             }
             ProjectTool::Waiting => {
                 only_global()?;
-                text_json(self.waiting()?)
+                text_json(self.waiting(tab)?)
             }
             ProjectTool::TasteGet { .. } | ProjectTool::TasteSet { .. } | ProjectTool::TasteReset { .. } if !self.tab(tab, |t| taste::is_chat(&t.env))? => {
                 Err("only a thread opened with Chat to adjust on the Way of working page has this tool".into())
@@ -5990,6 +6024,16 @@ impl Machine {
             ProjectTool::DecidePermission { id, decision, reason, answer } => {
                 self.decide_permission(tab, &id, &decision, reason, answer)
             }
+            ProjectTool::AskUser { card: Some(card), close, withdraw: false } if close.is_empty() => {
+                let card = crate::asks::checked(card)?;
+                text_json(self.needs_you(tab, |tab, repo| HubCall::Ask { tab, card, repo })?)
+            }
+            ProjectTool::AskUser { card: None, close, withdraw } if !close.is_empty() => {
+                let closed = format!("Closed {}.", close.join(", "));
+                self.needs_you(tab, |tab, repo| HubCall::CloseAsks { tab, repo, ids: close, withdraw }).map(|_| closed)
+            }
+            ProjectTool::AskUser { .. } => Err("ask_user takes either card, or close with withdraw when the questions went stale".into()),
+            ProjectTool::NeedsYouCards => text_json(self.needs_you(tab, |tab, repo| HubCall::Asks { tab: Some(tab), repo })?),
             ProjectTool::MemorySearch { query, limit } => {
                 let found = self.memories.search(&self.project_of_tab(tab)?, &query, limit.unwrap_or(SEARCH_LIMIT))?;
                 if found.is_empty() {
@@ -6400,8 +6444,10 @@ impl Machine {
         Ok(folder)
     }
 
-    /// Queues `text` for the session in `tab`, or in the tab that now runs Claude session
-    /// `session`, as worker reports are queued: typed once it is idle. False when no tab has it.
+    /// Queues `text` for Claude session `session`, in `tab` or in the tab that runs it now, as worker
+    /// reports are queued: typed once it is idle, and dropped untyped if the tab moves to another
+    /// session first. With no `session`, for whatever `tab` runs. False when no tab runs `session`,
+    /// though `tab` runs another, so the sender holds it.
     /// A notice already taken, as `tab` and `id`, answers true and queues nothing, however long ago
     /// it was typed and across a restart.
     fn notice(&self, tab: &str, session: Option<String>, text: String, id: &str) -> bool {
@@ -6411,17 +6457,26 @@ impl Machine {
         }
         let found = {
             let tabs = self.tabs.lock().unwrap();
-            match tabs.get(tab) {
+            let runs = |t: &Tab| session.is_none() || t.claude_session == session;
+            match tabs.get(tab).filter(|t| runs(t)) {
                 Some(t) => Some((tab.to_owned(), t.claude_session.clone())),
                 None => session.as_deref().and_then(|session| tabs.iter().find(|(_, t)| t.claude_session.as_deref() == Some(session)).map(|(id, t)| (id.clone(), t.claude_session.clone()))),
             }
         };
         let Some((tab, running)) = found else { return false };
-        if self.delegates.queue_notice(&key, &tab, running.or(session), text) {
+        if self.delegates.queue_notice(&key, &tab, running, session.is_some(), text) {
             self.emit_tabs();
         }
         self.arm_delegate_pass();
         true
+    }
+
+    /// Takes back the untyped notices of card `card`'s answers to `questions` that the hub sent as
+    /// `tab`, for each question whether they left the queue, one may have been read, or none is known.
+    fn recall_notices(&self, tab: &str, card: &str, questions: &[String]) -> BTreeMap<String, Recalled> {
+        let recalled = questions.iter().map(|question| (question.clone(), self.delegates.recall_notices(&format!("{tab}/ask:{card}:{question}:")))).collect();
+        self.emit_tabs();
+        recalled
     }
 
     /// The memories of the tab's project that bear on the prompt starting a turn, for the hook to
@@ -6978,8 +7033,8 @@ impl Machine {
         *self.hub.lock().unwrap() = Some(hub);
         *self.mcp_loaded.lock().unwrap() = None;
         self.mcp_waited.store(false, Ordering::SeqCst);
-        // Ends kept from before a restart go out once there is a hub to take them.
-        if !self.delegates.remote_ends().is_empty() {
+        // Ends and dropped card answers kept from before a restart go out once there is a hub to take them.
+        if !self.delegates.remote_ends().is_empty() || !self.delegates.owed_dropped().is_empty() {
             self.arm_delegate_pass();
         }
     }
@@ -9137,6 +9192,7 @@ impl Machine {
                 machine.look_after_remotes(stopped);
                 machine.send_remote_ends(Instant::now());
                 machine.send_remote_asks(Instant::now());
+                machine.send_dropped(Instant::now());
                 machine.watch_sleep(unix_now());
                 machine.meter_workers();
                 machine.send_run_costs();
@@ -9650,7 +9706,41 @@ impl Machine {
             let tabs = self.tabs.lock().unwrap();
             tabs.iter().filter_map(|(id, tab)| tab.claude_session.clone().map(|session| (id.clone(), session))).collect()
         };
-        self.delegates.stamp_sessions(&sessions);
+        let freed = self.delegates.stamp_sessions(&sessions);
+        self.tell_dropped(&freed);
+    }
+
+    /// Tells the hub which answers and notes of its cards (`ask:` notices, keyed `tab/id`) left a
+    /// tab's queue untyped, so it holds them again for the session their card names. They are kept
+    /// on disk until the hub hears of them, and the delegate pass sends them, off the caller's
+    /// thread, which may hold a Machine lock.
+    fn tell_dropped(&self, keys: &[String]) {
+        let ids: Vec<String> = keys.iter().filter_map(|key| key.split_once('/')).map(|(_, id)| id).filter(|id| id.starts_with("ask:")).map(str::to_owned).collect();
+        if !ids.is_empty() {
+            self.delegates.owe_dropped(&ids);
+            self.arm_delegate_pass();
+        }
+    }
+
+    /// Sends the hub the dropped card answers and notes it has not heard of. A hub that cannot be
+    /// reached gets them again after `REMOTE_LOOK`, as after a restart; its answer ends them, and so
+    /// does a refusal, which is how an older hub that keeps them queued answers.
+    fn send_dropped(&self, now: Instant) {
+        let ids = self.delegates.owed_dropped();
+        {
+            let mut sent = self.dropped_sent.lock().unwrap();
+            if ids.is_empty() || sent.is_some_and(|at| now.saturating_duration_since(at) < REMOTE_LOOK) {
+                return;
+            }
+            *sent = Some(now);
+        }
+        match self.call_hub(HubCall::NoticesDropped { ids: ids.clone() }) {
+            Err(e) if e == NOT_LINKED || crate::link::is_unanswered(&e) => return,
+            Err(e) => eprintln!("pinned: the hub refused the card answers a tab dropped untyped, and still shows them queued: {e}"),
+            Ok(_) => {}
+        }
+        self.delegates.heard_dropped(&ids);
+        *self.dropped_sent.lock().unwrap() = None;
     }
 
     /// Reads what the tab's transcript gained, off the caller's thread, then sends the tabs again.
@@ -10291,6 +10381,9 @@ fn full_access_only(path: &str) -> String {
         "the Capitão of {path} runs in Full access, skipping its permission prompts, and takes a message only from the user or their global orchestrator in Full access on the machine that hosts it: ask the user to send it, or to put the global orchestrator in Full access"
     )
 }
+
+/// What `ask_user` and `needs_you_cards` answer when the hub predates the cards.
+const HUB_TOO_OLD_FOR_CARDS: &str = "the hub is too old for Needs you cards";
 
 fn needs_update(e: String) -> String {
     if crate::link::is_unknown_command(&e) {
@@ -18282,6 +18375,233 @@ while True:
     #[cfg(unix)]
     const SHIP_THE_FORM: &[u8] = b"\x1b[200~[Orchestrator] Ship the form.\x1b[201~\r";
 
+    /// An idle Capitão of a fresh project, whose session types into `typed.bin`.
+    #[cfg(unix)]
+    fn card_captain(name: &str) -> (Arc<Machine>, PathBuf, TabId, PathBuf) {
+        let dir = temp(name);
+        let project = dir.join("site");
+        std::fs::create_dir_all(&project).unwrap();
+        let file = dir.join("typed.bin");
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let tab = idle_captain(&m, &project.display().to_string(), &file);
+        (m, dir, tab, file)
+    }
+
+    /// The hub's notice of rev `rev` of the answer to question `question` of card r5, as it sends
+    /// it for each pick: true once the machine queued it. Answers the text.
+    #[cfg(unix)]
+    fn card_answered(m: &Machine, tab: &str, question: usize, rev: u32, was: Option<u8>, now: Option<u8>) -> String {
+        let qs: Vec<Value> = ["send", "when", "who"].iter().map(|id| json!({ "id": id, "q": format!("{id}?"), "opts": [{ "label": "Yes" }, { "label": "No" }], "rec": 0 })).collect();
+        let card: crate::asks::AskCard = serde_json::from_value(json!({ "id": "r5", "group": "acme", "title": "Send the notice?", "ctx": ["The fix shipped."], "qs": qs })).unwrap();
+        let text = crate::asks::answer_notice("You", &card, &card.qs[question], was, now);
+        let id = format!("ask:6f1c0000-0000-4000-8000-000000000001:{}:{rev}", card.qs[question].id);
+        assert_eq!(m.call(Call::Notice { tab: tab.into(), session: Some("s1".into()), text: text.clone(), id }), Ok(json!(true)));
+        text
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_answer_to_a_card_waits_while_the_captain_works_and_is_typed_once_when_its_turn_ends() {
+        let (m, dir, tab, file) = card_captain("card-busy");
+        m.record_event(hook(&tab, AgentStatus::Working));
+        let text = card_answered(&m, &tab, 0, 1, None, Some(0));
+        assert_eq!(text, "[pinned] You answered card r5 \"Send the notice?\": send = \"Yes\" (your recommendation).");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(std::fs::read(&file).unwrap(), b"", "the answer was typed over a running turn");
+        assert_eq!(m.view(&tab).unwrap().queued, 1, "the answer waits in the Capitão's queue");
+        card_answered(&m, &tab, 0, 1, None, Some(0));
+        assert_eq!(m.view(&tab).unwrap().queued, 1, "the same answer sent again was queued twice");
+
+        m.record_event(hook(&tab, AgentStatus::Done));
+        let once = paste(&text);
+        assert_eq!(typed(&file, &once), once);
+        card_answered(&m, &tab, 0, 1, None, Some(0));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(std::fs::read(&file).unwrap(), once, "the same answer was typed twice");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn three_answers_during_one_turn_land_as_one_prompt_and_one_answer_makes_one_turn() {
+        let (m, dir, tab, file) = card_captain("card-three");
+        m.record_event(hook(&tab, AgentStatus::Working));
+        let three = [card_answered(&m, &tab, 0, 1, None, Some(0)), card_answered(&m, &tab, 1, 1, None, Some(1)), card_answered(&m, &tab, 0, 2, Some(0), Some(1))];
+        assert_eq!(three[2], "[pinned] You changed the answer to \"send?\" on card r5: was \"Yes\", now \"No\".");
+        m.record_event(hook(&tab, AgentStatus::Done));
+        let one = paste(&three.join("\n"));
+        assert_eq!(typed(&file, &one), one, "the three answers are one prompt");
+
+        m.record_event(hook(&tab, AgentStatus::Working));
+        m.record_event(hook(&tab, AgentStatus::Done));
+        let both = [one, paste(&card_answered(&m, &tab, 2, 1, None, Some(0)))].concat();
+        assert_eq!(typed(&file, &both), both, "one answer to an idle Capitão is one more prompt");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(std::fs::read(&file).unwrap(), both);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_answer_to_a_card_is_typed_into_a_captain_that_waits_on_the_user_and_never_into_a_permission_prompt() {
+        let (m, dir, tab, file) = card_captain("card-needs-input");
+        m.record_event(AgentEvent { message: Some("Claude is waiting for your input".into()), ..hook(&tab, AgentStatus::NeedsInput) });
+        assert_eq!(m.view(&tab).unwrap().status, Some(AgentStatus::NeedsInput));
+        let first = paste(&card_answered(&m, &tab, 0, 1, None, Some(1)));
+        assert_eq!(typed(&file, &first), first, "a Capitão that waits on the user takes the answer now");
+
+        m.record_event(hook(&tab, AgentStatus::Working));
+        m.record_event(AgentEvent { message: Some("Claude needs your permission to use Bash".into()), ..hook(&tab, AgentStatus::NeedsInput) });
+        let second = card_answered(&m, &tab, 1, 1, None, Some(0));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(std::fs::read(&file).unwrap(), first, "the answer was typed into a permission prompt mid-turn");
+        m.record_event(hook(&tab, AgentStatus::Done));
+        let both = [first, paste(&second)].concat();
+        assert_eq!(typed(&file, &both), both);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Sets `m`'s hub to answer each call with `answer`, and answers every call it got, as JSON.
+    fn hub_keeping(m: &Machine, answer: impl Fn(&HubCall) -> Result<Value, String> + Send + Sync + 'static) -> Arc<Mutex<Vec<Value>>> {
+        let calls = Arc::new(Mutex::new(vec![]));
+        let kept = calls.clone();
+        m.set_hub(Arc::new(move |call| {
+            let answered = answer(&call);
+            kept.lock().unwrap().push(serde_json::to_value(&call).unwrap());
+            answered
+        }));
+        calls
+    }
+
+    /// The answer to the MCP tool call `call` of the session in `tab`, as `pinned mcp` sends it.
+    fn tool_call(m: &Machine, tab: &str, call: Value) -> Result<String, String> {
+        m.project_tool(tab, serde_json::from_value(call).unwrap())
+    }
+
+    const CARD: &str = r#"{"id":"r5-notice","group":"acme","title":"Send the notice?","ctx":["The fix shipped."],"qs":[{"id":"send","q":"Send it?","opts":[{"label":"Send"},{"label":"Not yet"}],"rec":0}]}"#;
+
+    #[test]
+    #[cfg(unix)]
+    fn a_captain_in_a_folder_with_a_remote_sends_its_repo_key_and_one_without_sends_none() {
+        let dir = temp("cards-repo");
+        let (site, docs) = (dir.join("site"), dir.join("docs"));
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(&site).unwrap();
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "git@github.com:Acme/Site.git"]] {
+            assert!(process::command("git").arg("-C").arg(&site).args(args).status().unwrap().success());
+        }
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let (site_captain, docs_captain) = (m.open_orchestrator(&site.display().to_string(), true).unwrap(), m.open_orchestrator(&docs.display().to_string(), true).unwrap());
+        let calls = hub_keeping(&m, |call| match call {
+            HubCall::Ask { .. } => Ok(json!({ "id": "6f1c0000-0000-4000-8000-000000000001", "kept": [], "dropped": [] })),
+            HubCall::Asks { .. } => Ok(json!([])),
+            _ => Ok(Value::Null),
+        });
+        let card: Value = serde_json::from_str(CARD).unwrap();
+
+        let asked = r#"{"id":"6f1c0000-0000-4000-8000-000000000001","kept":[],"dropped":[]}"#;
+        assert_eq!(tool_call(&m, &site_captain, json!({ "name": "ask_user", "card": card })), Ok(asked.into()));
+        assert_eq!(tool_call(&m, &docs_captain, json!({ "name": "ask_user", "card": card })), Ok(asked.into()));
+        assert_eq!(tool_call(&m, &site_captain, json!({ "name": "needs_you_cards" })), Ok("[]".into()));
+        assert_eq!(tool_call(&m, &docs_captain, json!({ "name": "ask_user", "close": ["r5-notice"], "withdraw": true })), Ok("Closed r5-notice.".into()));
+        let repo = "github.com/acme/site";
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                json!({ "cmd": "ask", "tab": site_captain, "card": card, "repo": repo }),
+                json!({ "cmd": "ask", "tab": docs_captain, "card": card }),
+                json!({ "cmd": "asks", "tab": site_captain, "repo": repo }),
+                json!({ "cmd": "close_asks", "tab": docs_captain, "ids": ["r5-notice"], "withdraw": true }),
+            ],
+            "a folder with no remote sends no repo, and the hub holds its cards to this machine and folder"
+        );
+
+        let mut one_option = card.clone();
+        one_option["qs"][0]["opts"] = json!([{ "label": "Send" }]);
+        assert_eq!(tool_call(&m, &site_captain, json!({ "name": "ask_user", "card": one_option })), Err("question 1: 2 to 4 options".into()));
+        let both = "ask_user takes either card, or close with withdraw when the questions went stale";
+        assert_eq!(tool_call(&m, &site_captain, json!({ "name": "ask_user", "card": card, "close": ["r4"] })), Err(both.into()));
+        assert_eq!(tool_call(&m, &site_captain, json!({ "name": "ask_user" })), Err(both.into()));
+        assert_eq!(calls.lock().unwrap().len(), 4, "a refused card never reaches the hub");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_old_hub_answers_that_it_is_too_old_for_needs_you_cards_and_the_waiting_tool_still_reads() {
+        let dir = temp("cards-old-hub");
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let go = m.open_global_orchestrator().unwrap();
+        let card: Value = serde_json::from_str(CARD).unwrap();
+        let old = "this hub runs pinned 0.18.20, which can't answer that: unknown variant `ask`, expected one of `tabs`";
+        hub_keeping(&m, move |call| match call {
+            HubCall::Confirmations => Ok(json!([])),
+            _ => Err(old.into()),
+        });
+        let too_old = Err("the hub is too old for Needs you cards".to_owned());
+        assert_eq!(tool_call(&m, &go, json!({ "name": "ask_user", "card": card })), too_old);
+        assert_eq!(tool_call(&m, &go, json!({ "name": "ask_user", "close": ["r5-notice"] })), too_old);
+        assert_eq!(tool_call(&m, &go, json!({ "name": "needs_you_cards" })), too_old);
+        assert_eq!(tool_call(&m, &go, json!({ "name": "waiting" })), Ok("[]".into()), "an old hub lists no card, and the rest still reads");
+
+        m.forget_hub();
+        assert_eq!(tool_call(&m, &go, json!({ "name": "needs_you_cards" })), Err("Needs you cards live on the hub, and this machine is not signed in to a hub".into()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn waiting_lists_an_open_card_with_a_question_unanswered_as_its_session_waiting_and_leaves_out_a_card_whose_asker_it_cannot_read() {
+        let dir = temp("cards-waiting");
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let go = m.open_global_orchestrator().unwrap();
+        let card: Value = serde_json::from_str(CARD).unwrap();
+        let view = |id: &str, asker: Value, answers: Value, state: Value| json!({ "id": id, "scope": "orchestrator", "card": card, "answers": answers, "note": "", "asker": asker, "created_at": 1_700_000_000, "state": state });
+        let session = json!({ "kind": "session", "machine": "m-1", "machine_name": "mini", "tab": "tab-go", "role": "global_orchestrator" });
+        let answered = json!([{ "question": "send", "choice": 0, "rev": 1, "by": "you", "at": 1_700_000_100, "queued": true }]);
+        let cleared = json!([{ "question": "send", "choice": null, "rev": 2, "by": "you", "at": 1_700_000_200 }]);
+        let open = json!({ "kind": "open" });
+        let cards = json!([
+            view("a1", session.clone(), json!([]), open.clone()),
+            view("a2", json!({ "kind": "run", "run": "run-7", "node": "ask" }), json!([]), open.clone()),
+            view("a3", session.clone(), answered, open.clone()),
+            view("a4", session.clone(), cleared, open),
+            view("a5", session, json!([]), json!({ "kind": "closed", "at": 1_700_000_300, "how": "withdrawn" })),
+        ]);
+        let calls = hub_keeping(&m, move |call| match call {
+            HubCall::Confirmations => Ok(json!([])),
+            HubCall::Asks { .. } => Ok(cards.clone()),
+            _ => Err("this hub runs pinned 0.18.20, which can't answer that".into()),
+        });
+
+        let waiting: Value = serde_json::from_str(&tool_call(&m, &go, json!({ "name": "waiting" })).unwrap()).unwrap();
+        let waits = |id: &str| json!({ "machine": "m-1", "machine_name": "mini", "tab": "tab-go", "kind": "needs_input", "ask": "question", "title": "Send the notice?", "message": "Send it?", "since": 1_700_000_000, "questions": format!("ask:{id}") });
+        assert_eq!(waiting, json!([waits("a1"), waits("a4")]), "an open card with a question unanswered waits on the user; an answered one and a closed one do not, and a2, whose asker kind this node does not know, is left out while the rest still lists");
+        assert!(calls.lock().unwrap().contains(&json!({ "cmd": "asks", "tab": go })), "{:?}", calls.lock().unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn waiting_of_the_global_orchestrator_lists_a_captains_open_card_with_that_captains_tab_and_project() {
+        let dir = temp("cards-captain-waiting");
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let go = m.open_global_orchestrator().unwrap();
+        let card: Value = serde_json::from_str(CARD).unwrap();
+        let captain = json!({ "kind": "session", "machine": "m-2", "machine_name": "studio", "tab": "tab-cap", "role": "captain", "project": "github.com/acme/site" });
+        let cards = json!([{ "id": "c1", "scope": "captain:github.com/acme/site", "card": card, "answers": [], "note": "", "asker": captain, "created_at": 1_700_000_000, "state": { "kind": "open" } }]);
+        hub_keeping(&m, move |call| match call {
+            HubCall::Confirmations => Ok(json!([])),
+            HubCall::Asks { .. } => Ok(cards.clone()),
+            _ => Err("this hub runs pinned 0.18.20, which can't answer that".into()),
+        });
+
+        let waiting: Value = serde_json::from_str(&tool_call(&m, &go, json!({ "name": "waiting" })).unwrap()).unwrap();
+        let captains = json!({ "machine": "m-2", "machine_name": "studio", "tab": "tab-cap", "project": "github.com/acme/site", "kind": "needs_input", "ask": "question", "title": "Send the notice?", "message": "Send it?", "since": 1_700_000_000, "questions": "ask:c1" });
+        assert_eq!(waiting, json!([captains]), "the card waits in the tab of the Captain that asked, not in the global orchestrator's");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     #[cfg(unix)]
     fn unqueue_takes_back_a_waiting_message_so_the_next_moves_up_and_alone_is_typed() {
@@ -20442,7 +20762,7 @@ while True:
         m.set_project_account(&path, Some("work".into())).unwrap();
         let tab = m.open_tab(Some(path.clone()), false).unwrap();
         m.start_claude(&tab, 80, 24).unwrap();
-        let waiting = |m: &Machine| m.waiting().unwrap().into_iter().map(|w| (w.kind, w.message)).collect::<Vec<_>>();
+        let waiting = |m: &Machine| m.waiting(&tab).unwrap().into_iter().map(|w| (w.kind, w.message)).collect::<Vec<_>>();
         let offers = |m: &Machine| m.local_overview().sessions.unwrap().into_iter().filter_map(|s| s.message).collect::<Vec<_>>();
         let asks = |question: &str| vec![question.to_owned()];
 
@@ -22333,6 +22653,222 @@ Review each worker's diff before you accept its work.";
         assert_eq!(context, "[pinned] The user approved your remove_machine request (c-1): done.\n[pinned] The user approved your remove_machine request (c-2): done.");
     }
 
+    #[test]
+    fn a_notice_that_names_a_session_is_queued_only_in_a_tab_that_runs_that_session() {
+        let m = machine();
+        let (tab, other) = (m.open_tab(None, false).unwrap(), m.open_tab(None, false).unwrap());
+        m.tab(&tab, |t| t.claude_session = Some("cap-2".into())).unwrap();
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(false)), "the named tab runs another session now");
+        assert_eq!(m.view(&tab).unwrap().queued, 0, "nothing waits to be typed into cap-2");
+        m.tab(&other, |t| t.claude_session = Some("cap-1".into())).unwrap();
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(true)), "the tab that runs cap-1 takes it, and the refusal kept nothing");
+        assert_eq!((m.view(&tab).unwrap().queued, m.view(&other).unwrap().queued), (0, 1));
+        assert_eq!(notice_call(&m, &tab, None, "c-2"), Ok(json!(true)), "a notice that names no session goes to the named tab");
+        assert_eq!((m.view(&tab).unwrap().queued, m.view(&other).unwrap().queued), (1, 1));
+        let (context, _) = m.take_notices(&turn_done(&other, "cap-1"));
+        assert_eq!(context, "[pinned] The user approved your remove_machine request (c-1): done.");
+    }
+
+    #[test]
+    fn a_notice_queued_for_a_busy_session_is_dropped_when_its_tab_moves_to_another_session_and_never_typed_there() {
+        let m = machine();
+        let tab = m.open_tab(None, false).unwrap();
+        m.record_session(&tab, "cap-1".into(), None);
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(true)), "cap-1 is busy, so the notice waits in its tab");
+        assert_eq!(m.view(&tab).unwrap().queued, 1);
+        m.record_session(&tab, "cap-2".into(), None);
+        assert_eq!(m.view(&tab).unwrap().queued, 0, "the tab runs cap-2 now, so cap-1's notice left its queue");
+        assert_eq!(m.take_notices(&turn_done(&tab, "cap-2")).0, "", "cap-1's notice was typed into cap-2");
+    }
+
+    #[test]
+    fn a_worker_report_and_a_notice_for_no_session_queued_before_a_clear_are_typed_after_it_and_one_for_the_old_session_is_not() {
+        let m = machine();
+        let tab = m.open_tab(None, false).unwrap();
+        m.record_session(&tab, "cap-1".into(), None);
+        m.delegates.queue_report(&tab, Some("cap-1".into()), "[pinned] Worker tab-9 finished".into());
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(true)));
+        assert_eq!(notice_call(&m, &tab, None, "c-2"), Ok(json!(true)));
+        m.record_session(&tab, "cap-2".into(), None);
+        let (context, _) = m.take_notices(&turn_done(&tab, "cap-2"));
+        assert_eq!(context, "[pinned] Worker tab-9 finished\n[pinned] The user approved your remove_machine request (c-2): done.");
+    }
+
+    #[test]
+    fn a_notice_for_a_session_stays_bound_to_it_across_a_restart() {
+        let root = temp("notice-bound-restart");
+        let first = Machine::new(launch(), Some(root.join("config")), None, |_| {});
+        let tab = first.open_tab(None, false).unwrap();
+        first.record_session(&tab, "cap-1".into(), None);
+        assert_eq!(notice_call(&first, &tab, Some("cap-1"), "c-1"), Ok(json!(true)));
+        drop(first);
+
+        let second = Machine::new(launch(), Some(root.join("config")), None, |_| {});
+        let back = second.open_tab(None, false).unwrap();
+        second.record_session(&back, "cap-1".into(), None);
+        second.delegates.rebind(&[("cap-1".into(), back.clone())]);
+        assert_eq!(second.view(&back).unwrap().queued, 1, "the restored tab that runs cap-1 holds its notice");
+        second.record_session(&back, "cap-2".into(), None);
+        assert_eq!(second.view(&back).unwrap().queued, 0);
+        assert_eq!(second.take_notices(&turn_done(&back, "cap-2")).0, "", "after a restart, cap-1's notice was typed into cap-2");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_notice_a_clear_dropped_is_queued_again_once_its_session_runs_in_the_tab_again_and_typed_once() {
+        let m = machine();
+        let tab = m.open_tab(None, false).unwrap();
+        m.record_session(&tab, "cap-1".into(), None);
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(true)));
+        m.record_session(&tab, "cap-2".into(), None);
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(false)), "no tab runs cap-1, so its sender holds it");
+        m.record_session(&tab, "cap-1".into(), None);
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(true)));
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(true)), "once queued again it is taken");
+        assert_eq!(m.view(&tab).unwrap().queued, 1, "the dropped notice was never typed, so cap-1 takes it when it is sent again, once");
+        assert_eq!(m.take_notices(&turn_done(&tab, "cap-1")).0, "[pinned] The user approved your remove_machine request (c-1): done.");
+    }
+
+    #[test]
+    fn the_machine_tells_the_hub_of_each_answer_to_a_card_a_clear_dropped_untyped_and_of_no_other_notice() {
+        let m = machine();
+        let calls = hub_keeping(&m, |_| Ok(Value::Null));
+        let tab = m.open_tab(None, false).unwrap();
+        m.record_session(&tab, "cap-1".into(), None);
+        for (session, id) in [(Some("cap-1"), "ask:6f1c:send:1"), (Some("cap-1"), "c-1"), (None, "ask:6f1c:when:1"), (Some("cap-1"), "ask:6f1c:_note:2")] {
+            assert_eq!(notice_call(&m, &tab, session, id), Ok(json!(true)));
+        }
+        m.record_session(&tab, "cap-2".into(), None);
+        m.record_session(&tab, "cap-2".into(), None);
+        let dropped = json!({ "cmd": "notices_dropped", "ids": ["ask:6f1c:send:1", "ask:6f1c:_note:2"] });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !calls.lock().unwrap().contains(&dropped) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(*calls.lock().unwrap(), [dropped], "a confirmation's notice and one for no session are not the hub's to hold again");
+    }
+
+    #[test]
+    fn a_closed_tabs_untyped_answer_to_a_card_leaves_the_queue_is_free_to_come_again_and_the_hub_is_told() {
+        let m = machine();
+        let calls = hub_keeping(&m, |_| Ok(Value::Null));
+        let tab = m.open_tab(None, false).unwrap();
+        m.record_session(&tab, "cap-1".into(), None);
+        for id in ["ask:6f1c:send:1", "c-1"] {
+            assert_eq!(notice_call(&m, &tab, Some("cap-1"), id), Ok(json!(true)));
+        }
+        m.close_tab(&tab);
+        assert_eq!(m.delegates.queued().get(&tab), None, "nothing waits for a tab that is gone");
+        let dropped = json!({ "cmd": "notices_dropped", "ids": ["ask:6f1c:send:1"] });
+        assert_eq!(dropped_sent(&calls, 1, Duration::from_secs(5)), [dropped.clone()]);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(dropped_sent(&calls, 2, Duration::ZERO), [dropped], "told once, and a confirmation's notice is not the hub's to hold again");
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "ask:6f1c:send:1"), Ok(json!(false)), "its key is free and no tab runs cap-1, so its sender holds it");
+    }
+
+    #[test]
+    fn a_dropped_answer_the_hub_did_not_hear_of_is_sent_again_after_a_restart_once_the_hub_is_reached_and_no_more_once_it_answers() {
+        let root = temp("dropped-owed");
+        let m = Machine::new(launch(), Some(root.join("config")), None, |_| {});
+        let calls = hub_keeping(&m, |_| Err(crate::link::OFFLINE.into()));
+        let tab = m.open_tab(None, false).unwrap();
+        m.record_session(&tab, "cap-1".into(), None);
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "ask:6f1c:send:1"), Ok(json!(true)));
+        m.record_session(&tab, "cap-2".into(), None);
+        let dropped = json!({ "cmd": "notices_dropped", "ids": ["ask:6f1c:send:1"] });
+        assert_eq!(dropped_sent(&calls, 2, Duration::from_secs(8)), [dropped.clone(), dropped.clone()], "an unreached hub is asked again");
+        m.quit();
+        drop(m);
+
+        let m = Machine::new(launch(), Some(root.join("config")), None, |_| {});
+        let calls = hub_keeping(&m, |_| Ok(Value::Null));
+        assert_eq!(dropped_sent(&calls, 1, Duration::from_secs(8)), [dropped.clone()], "a restart keeps what the hub did not hear");
+        std::thread::sleep(Duration::from_secs(5));
+        assert_eq!(dropped_sent(&calls, 2, Duration::ZERO), [dropped], "the hub answered, so it is not sent again");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_hub_that_refuses_the_dropped_answers_is_not_asked_again() {
+        let m = machine();
+        let calls = hub_keeping(&m, |_| Err("unknown variant `notices_dropped`".into()));
+        let tab = m.open_tab(None, false).unwrap();
+        m.record_session(&tab, "cap-1".into(), None);
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "ask:6f1c:send:1"), Ok(json!(true)));
+        m.record_session(&tab, "cap-2".into(), None);
+        let dropped = json!({ "cmd": "notices_dropped", "ids": ["ask:6f1c:send:1"] });
+        assert_eq!(dropped_sent(&calls, 1, Duration::from_secs(5)), [dropped.clone()]);
+        std::thread::sleep(Duration::from_secs(5));
+        assert_eq!(dropped_sent(&calls, 2, Duration::ZERO), [dropped], "an older hub's refusal is its answer");
+    }
+
+    /// The `notices_dropped` calls of `calls`, once `count` came or `wait` passed.
+    fn dropped_sent(calls: &Mutex<Vec<Value>>, count: usize, wait: Duration) -> Vec<Value> {
+        let deadline = Instant::now() + wait;
+        loop {
+            let sent: Vec<Value> = calls.lock().unwrap().iter().filter(|call| call["cmd"] == "notices_dropped").cloned().collect();
+            if sent.len() >= count || Instant::now() >= deadline {
+                return sent;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_replaced_cards_untyped_answers_to_a_changed_question_leave_the_queue_free_to_come_again_and_a_kept_questions_answer_stays() {
+        let m = machine();
+        let tab = m.open_tab(None, false).unwrap();
+        m.record_session(&tab, "cap-1".into(), None);
+        for id in ["ask:6f1c:send:1", "ask:6f1c:send:2", "ask:6f1c:when:1"] {
+            assert_eq!(notice_call(&m, &tab, Some("cap-1"), id), Ok(json!(true)));
+        }
+        assert_eq!(recall_call(&m, &tab, "6f1c", &["send"]), Ok(json!({ "send": "removed" })));
+        assert_eq!(m.view(&tab).unwrap().queued, 1, "only the kept question's answer waits");
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "ask:6f1c:send:2"), Ok(json!(true)));
+        assert_eq!(m.view(&tab).unwrap().queued, 2, "its key is free, so the same notice is queued again");
+        assert_eq!(
+            m.take_notices(&turn_done(&tab, "cap-1")).0,
+            "[pinned] The user approved your remove_machine request (ask:6f1c:when:1): done.\n[pinned] The user approved your remove_machine request (ask:6f1c:send:2): done."
+        );
+    }
+
+    #[test]
+    fn a_replaced_cards_answer_already_typed_or_read_by_a_hook_now_counts_as_typed_and_its_untyped_rev_still_leaves() {
+        let m = machine();
+        let tab = m.open_tab(None, false).unwrap();
+        m.record_session(&tab, "cap-1".into(), None);
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "ask:6f1c:send:1"), Ok(json!(true)));
+        let (_, taken) = m.take_notices(&turn_done(&tab, "cap-1"));
+        m.handed(taken.unwrap(), true);
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "ask:6f1c:when:1"), Ok(json!(true)));
+        let (reading, _) = m.take_notices(&turn_done(&tab, "cap-1"));
+        assert_eq!(reading, "[pinned] The user approved your remove_machine request (ask:6f1c:when:1): done.", "a hook reads it now");
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "ask:6f1c:send:2"), Ok(json!(true)));
+        assert_eq!(recall_call(&m, &tab, "6f1c", &["send", "when"]), Ok(json!({ "send": "typed", "when": "typed" })));
+        assert_eq!(m.view(&tab).unwrap().queued, 1, "the rev of send that waited left; the one a hook reads stays");
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "ask:6f1c:send:1"), Ok(json!(true)));
+        assert_eq!(m.view(&tab).unwrap().queued, 1, "a typed notice's key stays taken");
+    }
+
+    #[test]
+    fn a_question_whose_answer_this_tab_never_queued_is_unknown_and_another_cards_or_tabs_notice_stays() {
+        let m = machine();
+        let (tab, other) = (m.open_tab(None, false).unwrap(), m.open_tab(None, false).unwrap());
+        m.record_session(&tab, "cap-1".into(), None);
+        m.record_session(&other, "cap-2".into(), None);
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "ask:9a9a:send:1"), Ok(json!(true)));
+        assert_eq!(notice_call(&m, &other, Some("cap-2"), "ask:6f1c:send:1"), Ok(json!(true)));
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "ask:6f1c:sender:1"), Ok(json!(true)));
+        assert_eq!(recall_call(&m, &tab, "6f1c", &["send"]), Ok(json!({ "send": "unknown" })));
+        assert_eq!((m.view(&tab).unwrap().queued, m.view(&other).unwrap().queued), (2, 1), "nothing else left a queue");
+    }
+
+    fn recall_call(m: &Machine, tab: &str, card: &str, questions: &[&str]) -> Result<Value, String> {
+        let call = json!({ "cmd": "recall_notices", "tab": tab, "card": card, "questions": questions });
+        m.call(serde_json::from_value(call).map_err(|e| e.to_string())?)
+    }
+
     fn notice_call(m: &Machine, tab: &str, session: Option<&str>, id: &str) -> Result<Value, String> {
         m.call(Call::Notice { tab: tab.into(), session: session.map(Into::into), text: format!("[pinned] The user approved your remove_machine request ({id}): done."), id: id.into() })
     }
@@ -22392,7 +22928,7 @@ Review each worker's diff before you accept its work.";
     fn the_notices_a_machine_remembers_are_the_newest_few_thousand() {
         let d = crate::delegate::Delegates::default();
         for n in 0..4001 {
-            assert!(d.queue_notice(&format!("t/{n}"), "t", None, format!("n{n}")));
+            assert!(d.queue_notice(&format!("t/{n}"), "t", None, false, format!("n{n}")));
         }
         assert!(!d.took_notice("t/0"), "the oldest id was kept");
         assert!(d.took_notice("t/4000"));

@@ -3591,6 +3591,34 @@
                 ]
               },
               {
+                "description": "`{ question: Recalled }`. Takes back the notices of the answers to `questions` of the hub's\ncard `card` (ids `ask:<card>:<question>:<rev>`) that the hub sent as `tab` and that wait\nuntyped, as the card was replaced and those questions changed. Frees the key of each one\ntaken back. An older machine refuses it.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "recall_notices"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "card": {
+                    "type": "string"
+                  },
+                  "questions": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab",
+                  "card",
+                  "questions"
+                ]
+              },
+              {
                 "description": "`Vec<mcp::Server>`: the MCP servers Claude Code sessions here load under `account`, else the\naccount of the project at `path`, else the default one. User and local scope come from that\naccount's `.claude.json`, project scope from `path`'s `.mcp.json`. Each names its program or\nits URL's origin only, never its arguments, environment or headers.",
                 "type": "object",
                 "properties": {
@@ -8008,6 +8036,140 @@
                   "cmd",
                   "id",
                   "approve"
+                ]
+              },
+              {
+                "description": "From a machine, for the global orchestrator or a Captain in `tab`: puts `card` on Needs you,\nor replaces the open card of the same id in its scope. `repo` is the repo key of a Captain's\nproject, which names it on every machine. `asks::checked` first.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "ask"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "card": {
+                    "$ref": "#/$defs/AskCard"
+                  },
+                  "repo": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab",
+                  "card"
+                ]
+              },
+              {
+                "description": "`Vec<asks::AskView>`: from a signed-in client, the account's cards; from a machine, those of\nthe scope of the session in `tab`.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "asks"
+                  },
+                  "tab": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "repo": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "From a signed-in client: the user's answer to card `id` (`AskView::id`), which goes to the\nsession that asked. `version` is the `AskView::version` the user read: the hub refuses the\nanswer once the card moved past it. An app that predates it sends none, and is answered by\nthe card as it reads now.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "answer_ask"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "reply": {
+                    "$ref": "#/$defs/AskReply"
+                  },
+                  "version": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "uint32",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "id",
+                  "reply"
+                ]
+              },
+              {
+                "description": "From a machine: closes the cards `ids` (`AskCard::id`) of the scope of the session in `tab`,\nas done, or as withdrawn when the question went stale.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "close_asks"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "repo": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "withdraw": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab",
+                  "ids"
+                ]
+              },
+              {
+                "description": "From a machine: the ids of the `Call::Notice`s of card answers and notes (`ask:…`) it queued\nfor a Claude session and dropped untyped once their tab moved to another session. The hub\nholds each again for the session its card names. An older hub refuses it and keeps them queued.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "notices_dropped"
+                  },
+                  "ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "ids"
                 ]
               },
               {
@@ -13324,6 +13486,160 @@
               "tab",
               "action",
               "args"
+            ]
+          },
+          "AskCard": {
+            "description": "One subject the agent asks the user about.\n\n`{\"id\":\"r5-aviso\",\"group\":\"acme\",\"tag\":\"#123\",\"title\":\"Send the notice?\",\"ctx\":[\"The fix shipped.\"],\"qs\":[…]}`",
+            "type": "object",
+            "properties": {
+              "id": {
+                "description": "The agent's name for the card, new each round: `r5-aviso`.",
+                "type": "string"
+              },
+              "group": {
+                "description": "The project or subject the card belongs to.",
+                "type": "string"
+              },
+              "tag": {
+                "description": "An issue or pull request, such as `#123`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "title": {
+                "type": "string"
+              },
+              "ctx": {
+                "description": "What the user reads first, one sentence per line.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "more": {
+                "description": "What the user reads when they open the card.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "qs": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/AskQuestion"
+                }
+              }
+            },
+            "required": [
+              "id",
+              "group",
+              "title",
+              "ctx",
+              "qs"
+            ]
+          },
+          "AskQuestion": {
+            "description": "One closed question of a card. Its options never mark themselves recommended: `rec` does.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "q": {
+                "type": "string"
+              },
+              "opts": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/QOption"
+                }
+              },
+              "rec": {
+                "description": "The option the agent recommends, by index. None recommends nothing.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255
+              }
+            },
+            "required": [
+              "id",
+              "q",
+              "opts"
+            ]
+          },
+          "QOption": {
+            "type": "object",
+            "properties": {
+              "label": {
+                "type": "string"
+              },
+              "description": {
+                "description": "One line: what choosing it leads to.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "recommended": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "label"
+            ]
+          },
+          "AskReply": {
+            "description": "What the user sends from a card.\n\n`{\"kind\":\"choice\",\"question\":\"send\",\"option\":0}`, `{\"kind\":\"choice\",\"question\":\"send\",\"option\":null}`, `{\"kind\":\"note\",\"text\":\"…\"}`",
+            "oneOf": [
+              {
+                "description": "Picks an option, or clears the answer with None.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "choice"
+                  },
+                  "question": {
+                    "type": "string"
+                  },
+                  "option": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "uint8",
+                    "minimum": 0,
+                    "maximum": 255
+                  }
+                },
+                "required": [
+                  "kind",
+                  "question",
+                  "option"
+                ]
+              },
+              {
+                "description": "Replaces the card's note.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "note"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "text"
+                ]
+              }
             ]
           },
           "IdeaStatus": {
@@ -19777,6 +20093,34 @@
                 ]
               },
               {
+                "description": "`{ question: Recalled }`. Takes back the notices of the answers to `questions` of the hub's\ncard `card` (ids `ask:<card>:<question>:<rev>`) that the hub sent as `tab` and that wait\nuntyped, as the card was replaced and those questions changed. Frees the key of each one\ntaken back. An older machine refuses it.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "recall_notices"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "card": {
+                    "type": "string"
+                  },
+                  "questions": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab",
+                  "card",
+                  "questions"
+                ]
+              },
+              {
                 "description": "`Vec<mcp::Server>`: the MCP servers Claude Code sessions here load under `account`, else the\naccount of the project at `path`, else the default one. User and local scope come from that\naccount's `.claude.json`, project scope from `path`'s `.mcp.json`. Each names its program or\nits URL's origin only, never its arguments, environment or headers.",
                 "type": "object",
                 "properties": {
@@ -24118,6 +24462,140 @@
                   "cmd",
                   "id",
                   "approve"
+                ]
+              },
+              {
+                "description": "From a machine, for the global orchestrator or a Captain in `tab`: puts `card` on Needs you,\nor replaces the open card of the same id in its scope. `repo` is the repo key of a Captain's\nproject, which names it on every machine. `asks::checked` first.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "ask"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "card": {
+                    "$ref": "#/$defs/AskCard"
+                  },
+                  "repo": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab",
+                  "card"
+                ]
+              },
+              {
+                "description": "`Vec<asks::AskView>`: from a signed-in client, the account's cards; from a machine, those of\nthe scope of the session in `tab`.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "asks"
+                  },
+                  "tab": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "repo": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "From a signed-in client: the user's answer to card `id` (`AskView::id`), which goes to the\nsession that asked. `version` is the `AskView::version` the user read: the hub refuses the\nanswer once the card moved past it. An app that predates it sends none, and is answered by\nthe card as it reads now.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "answer_ask"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "reply": {
+                    "$ref": "#/$defs/AskReply"
+                  },
+                  "version": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "uint32",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "id",
+                  "reply"
+                ]
+              },
+              {
+                "description": "From a machine: closes the cards `ids` (`AskCard::id`) of the scope of the session in `tab`,\nas done, or as withdrawn when the question went stale.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "close_asks"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "repo": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "withdraw": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab",
+                  "ids"
+                ]
+              },
+              {
+                "description": "From a machine: the ids of the `Call::Notice`s of card answers and notes (`ask:…`) it queued\nfor a Claude session and dropped untyped once their tab moved to another session. The hub\nholds each again for the session its card names. An older hub refuses it and keeps them queued.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "notices_dropped"
+                  },
+                  "ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "ids"
                 ]
               },
               {
@@ -29239,6 +29717,159 @@
             "required": [
               "tab",
               "action"
+            ]
+          },
+          "AskCard": {
+            "description": "One subject the agent asks the user about.\n\n`{\"id\":\"r5-aviso\",\"group\":\"acme\",\"tag\":\"#123\",\"title\":\"Send the notice?\",\"ctx\":[\"The fix shipped.\"],\"qs\":[…]}`",
+            "type": "object",
+            "properties": {
+              "id": {
+                "description": "The agent's name for the card, new each round: `r5-aviso`.",
+                "type": "string"
+              },
+              "group": {
+                "description": "The project or subject the card belongs to.",
+                "type": "string"
+              },
+              "tag": {
+                "description": "An issue or pull request, such as `#123`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "title": {
+                "type": "string"
+              },
+              "ctx": {
+                "description": "What the user reads first, one sentence per line.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "more": {
+                "description": "What the user reads when they open the card.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "qs": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/AskQuestion"
+                }
+              }
+            },
+            "required": [
+              "id",
+              "group",
+              "title",
+              "ctx",
+              "qs"
+            ]
+          },
+          "AskQuestion": {
+            "description": "One closed question of a card. Its options never mark themselves recommended: `rec` does.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "q": {
+                "type": "string"
+              },
+              "opts": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/QOption"
+                }
+              },
+              "rec": {
+                "description": "The option the agent recommends, by index. None recommends nothing.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255
+              }
+            },
+            "required": [
+              "id",
+              "q",
+              "opts"
+            ]
+          },
+          "QOption": {
+            "type": "object",
+            "properties": {
+              "label": {
+                "type": "string"
+              },
+              "description": {
+                "description": "One line: what choosing it leads to.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "recommended": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "label"
+            ]
+          },
+          "AskReply": {
+            "description": "What the user sends from a card.\n\n`{\"kind\":\"choice\",\"question\":\"send\",\"option\":0}`, `{\"kind\":\"choice\",\"question\":\"send\",\"option\":null}`, `{\"kind\":\"note\",\"text\":\"…\"}`",
+            "oneOf": [
+              {
+                "description": "Picks an option, or clears the answer with None.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "choice"
+                  },
+                  "question": {
+                    "type": "string"
+                  },
+                  "option": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "uint8",
+                    "minimum": 0,
+                    "maximum": 255
+                  }
+                },
+                "required": [
+                  "kind",
+                  "question"
+                ]
+              },
+              {
+                "description": "Replaces the card's note.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "note"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "text"
+                ]
+              }
             ]
           },
           "IdeaStatus": {
@@ -35813,6 +36444,140 @@
                 ]
               },
               {
+                "description": "From a machine, for the global orchestrator or a Captain in `tab`: puts `card` on Needs you,\nor replaces the open card of the same id in its scope. `repo` is the repo key of a Captain's\nproject, which names it on every machine. `asks::checked` first.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "ask"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "card": {
+                    "$ref": "#/$defs/AskCard"
+                  },
+                  "repo": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab",
+                  "card"
+                ]
+              },
+              {
+                "description": "`Vec<asks::AskView>`: from a signed-in client, the account's cards; from a machine, those of\nthe scope of the session in `tab`.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "asks"
+                  },
+                  "tab": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "repo": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "From a signed-in client: the user's answer to card `id` (`AskView::id`), which goes to the\nsession that asked. `version` is the `AskView::version` the user read: the hub refuses the\nanswer once the card moved past it. An app that predates it sends none, and is answered by\nthe card as it reads now.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "answer_ask"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "reply": {
+                    "$ref": "#/$defs/AskReply"
+                  },
+                  "version": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "uint32",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "id",
+                  "reply"
+                ]
+              },
+              {
+                "description": "From a machine: closes the cards `ids` (`AskCard::id`) of the scope of the session in `tab`,\nas done, or as withdrawn when the question went stale.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "close_asks"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "repo": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "withdraw": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab",
+                  "ids"
+                ]
+              },
+              {
+                "description": "From a machine: the ids of the `Call::Notice`s of card answers and notes (`ask:…`) it queued\nfor a Claude session and dropped untyped once their tab moved to another session. The hub\nholds each again for the session its card names. An older hub refuses it and keeps them queued.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "notices_dropped"
+                  },
+                  "ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "ids"
+                ]
+              },
+              {
                 "description": "From a signed-in client: `surface::Unlocked`, once `password` is the account's. Until its\n`until`, this connection runs the calls only the owner makes.",
                 "type": "object",
                 "properties": {
@@ -42088,6 +42853,139 @@
               "tab",
               "action",
               "args"
+            ]
+          },
+          "AskCard": {
+            "description": "One subject the agent asks the user about.\n\n`{\"id\":\"r5-aviso\",\"group\":\"acme\",\"tag\":\"#123\",\"title\":\"Send the notice?\",\"ctx\":[\"The fix shipped.\"],\"qs\":[…]}`",
+            "type": "object",
+            "properties": {
+              "id": {
+                "description": "The agent's name for the card, new each round: `r5-aviso`.",
+                "type": "string"
+              },
+              "group": {
+                "description": "The project or subject the card belongs to.",
+                "type": "string"
+              },
+              "tag": {
+                "description": "An issue or pull request, such as `#123`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "title": {
+                "type": "string"
+              },
+              "ctx": {
+                "description": "What the user reads first, one sentence per line.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "more": {
+                "description": "What the user reads when they open the card.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "qs": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/AskQuestion"
+                }
+              }
+            },
+            "required": [
+              "id",
+              "group",
+              "title",
+              "ctx",
+              "qs"
+            ]
+          },
+          "AskQuestion": {
+            "description": "One closed question of a card. Its options never mark themselves recommended: `rec` does.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "q": {
+                "type": "string"
+              },
+              "opts": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/QOption"
+                }
+              },
+              "rec": {
+                "description": "The option the agent recommends, by index. None recommends nothing.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255
+              }
+            },
+            "required": [
+              "id",
+              "q",
+              "opts"
+            ]
+          },
+          "AskReply": {
+            "description": "What the user sends from a card.\n\n`{\"kind\":\"choice\",\"question\":\"send\",\"option\":0}`, `{\"kind\":\"choice\",\"question\":\"send\",\"option\":null}`, `{\"kind\":\"note\",\"text\":\"…\"}`",
+            "oneOf": [
+              {
+                "description": "Picks an option, or clears the answer with None.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "choice"
+                  },
+                  "question": {
+                    "type": "string"
+                  },
+                  "option": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "uint8",
+                    "minimum": 0,
+                    "maximum": 255
+                  }
+                },
+                "required": [
+                  "kind",
+                  "question",
+                  "option"
+                ]
+              },
+              {
+                "description": "Replaces the card's note.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "note"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "text"
+                ]
+              }
             ]
           },
           "IdeaStatus": {
@@ -48674,6 +49572,140 @@
                 ]
               },
               {
+                "description": "From a machine, for the global orchestrator or a Captain in `tab`: puts `card` on Needs you,\nor replaces the open card of the same id in its scope. `repo` is the repo key of a Captain's\nproject, which names it on every machine. `asks::checked` first.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "ask"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "card": {
+                    "$ref": "#/$defs/AskCard"
+                  },
+                  "repo": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab",
+                  "card"
+                ]
+              },
+              {
+                "description": "`Vec<asks::AskView>`: from a signed-in client, the account's cards; from a machine, those of\nthe scope of the session in `tab`.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "asks"
+                  },
+                  "tab": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "repo": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              },
+              {
+                "description": "From a signed-in client: the user's answer to card `id` (`AskView::id`), which goes to the\nsession that asked. `version` is the `AskView::version` the user read: the hub refuses the\nanswer once the card moved past it. An app that predates it sends none, and is answered by\nthe card as it reads now.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "answer_ask"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "reply": {
+                    "$ref": "#/$defs/AskReply"
+                  },
+                  "version": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "uint32",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "id",
+                  "reply"
+                ]
+              },
+              {
+                "description": "From a machine: closes the cards `ids` (`AskCard::id`) of the scope of the session in `tab`,\nas done, or as withdrawn when the question went stale.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "close_asks"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "repo": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "withdraw": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab",
+                  "ids"
+                ]
+              },
+              {
+                "description": "From a machine: the ids of the `Call::Notice`s of card answers and notes (`ask:…`) it queued\nfor a Claude session and dropped untyped once their tab moved to another session. The hub\nholds each again for the session its card names. An older hub refuses it and keeps them queued.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "notices_dropped"
+                  },
+                  "ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "ids"
+                ]
+              },
+              {
                 "description": "From a signed-in client: `surface::Unlocked`, once `password` is the account's. Until its\n`until`, this connection runs the calls only the owner makes.",
                 "type": "object",
                 "properties": {
@@ -54736,6 +55768,138 @@
             "required": [
               "tab",
               "action"
+            ]
+          },
+          "AskCard": {
+            "description": "One subject the agent asks the user about.\n\n`{\"id\":\"r5-aviso\",\"group\":\"acme\",\"tag\":\"#123\",\"title\":\"Send the notice?\",\"ctx\":[\"The fix shipped.\"],\"qs\":[…]}`",
+            "type": "object",
+            "properties": {
+              "id": {
+                "description": "The agent's name for the card, new each round: `r5-aviso`.",
+                "type": "string"
+              },
+              "group": {
+                "description": "The project or subject the card belongs to.",
+                "type": "string"
+              },
+              "tag": {
+                "description": "An issue or pull request, such as `#123`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "title": {
+                "type": "string"
+              },
+              "ctx": {
+                "description": "What the user reads first, one sentence per line.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "more": {
+                "description": "What the user reads when they open the card.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "qs": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/AskQuestion"
+                }
+              }
+            },
+            "required": [
+              "id",
+              "group",
+              "title",
+              "ctx",
+              "qs"
+            ]
+          },
+          "AskQuestion": {
+            "description": "One closed question of a card. Its options never mark themselves recommended: `rec` does.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "q": {
+                "type": "string"
+              },
+              "opts": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/QOption"
+                }
+              },
+              "rec": {
+                "description": "The option the agent recommends, by index. None recommends nothing.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255
+              }
+            },
+            "required": [
+              "id",
+              "q",
+              "opts"
+            ]
+          },
+          "AskReply": {
+            "description": "What the user sends from a card.\n\n`{\"kind\":\"choice\",\"question\":\"send\",\"option\":0}`, `{\"kind\":\"choice\",\"question\":\"send\",\"option\":null}`, `{\"kind\":\"note\",\"text\":\"…\"}`",
+            "oneOf": [
+              {
+                "description": "Picks an option, or clears the answer with None.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "choice"
+                  },
+                  "question": {
+                    "type": "string"
+                  },
+                  "option": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "format": "uint8",
+                    "minimum": 0,
+                    "maximum": 255
+                  }
+                },
+                "required": [
+                  "kind",
+                  "question"
+                ]
+              },
+              {
+                "description": "Replaces the card's note.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "note"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "text"
+                ]
+              }
             ]
           },
           "IdeaStatus": {
@@ -82814,6 +83978,26 @@
             ]
           },
           {
+            "description": "The account's Needs you cards, after `Hello` and after any change.",
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "asks"
+              },
+              "items": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/AskView"
+                }
+              }
+            },
+            "required": [
+              "type",
+              "items"
+            ]
+          },
+          {
             "description": "A change on team `team`, to the clients of its members that listed their teams.\n\n`{\"type\":\"team\",\"team\":\"6f1c…\",\"event\":{\"kind\":\"call_opened\",\"call\":{…}}}`",
             "type": "object",
             "properties": {
@@ -87708,6 +88892,287 @@
               "denied"
             ]
           },
+          "AskView": {
+            "description": "A card as the hub keeps it, with the user's answers.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "description": "The hub's id for the card, which `HubCall::AnswerAsk` names.",
+                "type": "string"
+              },
+              "scope": {
+                "description": "Whose cards these are: `orchestrator`, `captain:<repo key>` or `captain:<machine>:<path>`.",
+                "type": "string"
+              },
+              "card": {
+                "$ref": "#/$defs/AskCard"
+              },
+              "version": {
+                "description": "1, and one more each time the agent replaces the card with one that reads otherwise. An\nanswer names the version the user read, and the hub refuses it once the card moved on.",
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "answers": {
+                "description": "The latest answer to each answered question.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/AskAnswer"
+                }
+              },
+              "note": {
+                "description": "The user's free note on the card, empty when they wrote none.",
+                "type": "string"
+              },
+              "asker": {
+                "$ref": "#/$defs/Asker"
+              },
+              "created_at": {
+                "description": "Unix seconds.",
+                "type": "integer",
+                "format": "int64"
+              },
+              "state": {
+                "$ref": "#/$defs/AskState"
+              }
+            },
+            "required": [
+              "id",
+              "scope",
+              "card",
+              "version",
+              "answers",
+              "note",
+              "asker",
+              "created_at",
+              "state"
+            ]
+          },
+          "AskCard": {
+            "description": "One subject the agent asks the user about.\n\n`{\"id\":\"r5-aviso\",\"group\":\"acme\",\"tag\":\"#123\",\"title\":\"Send the notice?\",\"ctx\":[\"The fix shipped.\"],\"qs\":[…]}`",
+            "type": "object",
+            "properties": {
+              "id": {
+                "description": "The agent's name for the card, new each round: `r5-aviso`.",
+                "type": "string"
+              },
+              "group": {
+                "description": "The project or subject the card belongs to.",
+                "type": "string"
+              },
+              "tag": {
+                "description": "An issue or pull request, such as `#123`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "title": {
+                "type": "string"
+              },
+              "ctx": {
+                "description": "What the user reads first, one sentence per line.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "more": {
+                "description": "What the user reads when they open the card.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "qs": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/AskQuestion"
+                }
+              }
+            },
+            "required": [
+              "id",
+              "group",
+              "title",
+              "ctx",
+              "qs"
+            ]
+          },
+          "AskQuestion": {
+            "description": "One closed question of a card. Its options never mark themselves recommended: `rec` does.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "q": {
+                "type": "string"
+              },
+              "opts": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/QOption"
+                }
+              },
+              "rec": {
+                "description": "The option the agent recommends, by index. None recommends nothing.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255
+              }
+            },
+            "required": [
+              "id",
+              "q",
+              "opts"
+            ]
+          },
+          "AskAnswer": {
+            "description": "The user's latest answer to one question of a card.",
+            "type": "object",
+            "properties": {
+              "question": {
+                "type": "string"
+              },
+              "choice": {
+                "description": "The option's index; None once the user cleared their answer.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255
+              },
+              "rev": {
+                "description": "1 for the first answer, one more for each change.",
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "by": {
+                "description": "\"you\" on a personal account, the member's display name on a team.",
+                "type": "string"
+              },
+              "at": {
+                "description": "Unix seconds.",
+                "type": "integer",
+                "format": "int64"
+              },
+              "queued": {
+                "description": "The answer waits in the asking session's queue. Nothing proves it was typed yet.",
+                "type": "boolean",
+                "default": false
+              }
+            },
+            "required": [
+              "question",
+              "choice",
+              "rev",
+              "by",
+              "at",
+              "queued"
+            ]
+          },
+          "Asker": {
+            "description": "The session that asked, which each answer goes back to.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "session"
+                  },
+                  "machine": {
+                    "type": "string"
+                  },
+                  "machine_name": {
+                    "type": "string"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "role": {
+                    "$ref": "#/$defs/ActorRole"
+                  },
+                  "project": {
+                    "description": "The repo key of a Captain's project.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine",
+                  "machine_name",
+                  "tab",
+                  "role"
+                ]
+              }
+            ]
+          },
+          "AskState": {
+            "oneOf": [
+              {
+                "description": "The user may answer, and each answer goes to the asking session.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "open"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Unix seconds `at`. The user may still change an answer for 24 hours after a `done` card closed.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "closed"
+                  },
+                  "at": {
+                    "type": "integer",
+                    "format": "int64"
+                  },
+                  "how": {
+                    "$ref": "#/$defs/CloseHow"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "at",
+                  "how"
+                ]
+              }
+            ]
+          },
+          "CloseHow": {
+            "oneOf": [
+              {
+                "description": "The agent has what it needed.",
+                "type": "string",
+                "const": "done"
+              },
+              {
+                "description": "The agent no longer asks: the question went stale.",
+                "type": "string",
+                "const": "withdrawn"
+              }
+            ]
+          },
           "TeamEvent": {
             "description": "A team change pushed to its members' clients, in `ToClient::Team`.\n\n`{\"kind\":\"call_opened\",\"call\":{…}}`, `{\"kind\":\"run_changed\",\"run\":{…}}`",
             "oneOf": [
@@ -88607,6 +90072,26 @@
                 "type": "array",
                 "items": {
                   "$ref": "#/$defs/Confirmation"
+                }
+              }
+            },
+            "required": [
+              "type",
+              "items"
+            ]
+          },
+          {
+            "description": "The account's Needs you cards, after `Hello` and after any change.",
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "asks"
+              },
+              "items": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/AskView"
                 }
               }
             },
@@ -93351,6 +94836,284 @@
               "denied"
             ]
           },
+          "AskView": {
+            "description": "A card as the hub keeps it, with the user's answers.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "description": "The hub's id for the card, which `HubCall::AnswerAsk` names.",
+                "type": "string"
+              },
+              "scope": {
+                "description": "Whose cards these are: `orchestrator`, `captain:<repo key>` or `captain:<machine>:<path>`.",
+                "type": "string"
+              },
+              "card": {
+                "$ref": "#/$defs/AskCard"
+              },
+              "version": {
+                "description": "1, and one more each time the agent replaces the card with one that reads otherwise. An\nanswer names the version the user read, and the hub refuses it once the card moved on.",
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "default": 0
+              },
+              "answers": {
+                "description": "The latest answer to each answered question.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/AskAnswer"
+                }
+              },
+              "note": {
+                "description": "The user's free note on the card, empty when they wrote none.",
+                "type": "string"
+              },
+              "asker": {
+                "$ref": "#/$defs/Asker"
+              },
+              "created_at": {
+                "description": "Unix seconds.",
+                "type": "integer",
+                "format": "int64"
+              },
+              "state": {
+                "$ref": "#/$defs/AskState"
+              }
+            },
+            "required": [
+              "id",
+              "scope",
+              "card",
+              "answers",
+              "note",
+              "asker",
+              "created_at",
+              "state"
+            ]
+          },
+          "AskCard": {
+            "description": "One subject the agent asks the user about.\n\n`{\"id\":\"r5-aviso\",\"group\":\"acme\",\"tag\":\"#123\",\"title\":\"Send the notice?\",\"ctx\":[\"The fix shipped.\"],\"qs\":[…]}`",
+            "type": "object",
+            "properties": {
+              "id": {
+                "description": "The agent's name for the card, new each round: `r5-aviso`.",
+                "type": "string"
+              },
+              "group": {
+                "description": "The project or subject the card belongs to.",
+                "type": "string"
+              },
+              "tag": {
+                "description": "An issue or pull request, such as `#123`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "title": {
+                "type": "string"
+              },
+              "ctx": {
+                "description": "What the user reads first, one sentence per line.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "more": {
+                "description": "What the user reads when they open the card.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "qs": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/AskQuestion"
+                }
+              }
+            },
+            "required": [
+              "id",
+              "group",
+              "title",
+              "ctx",
+              "qs"
+            ]
+          },
+          "AskQuestion": {
+            "description": "One closed question of a card. Its options never mark themselves recommended: `rec` does.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "q": {
+                "type": "string"
+              },
+              "opts": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/QOption"
+                }
+              },
+              "rec": {
+                "description": "The option the agent recommends, by index. None recommends nothing.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255
+              }
+            },
+            "required": [
+              "id",
+              "q",
+              "opts"
+            ]
+          },
+          "AskAnswer": {
+            "description": "The user's latest answer to one question of a card.",
+            "type": "object",
+            "properties": {
+              "question": {
+                "type": "string"
+              },
+              "choice": {
+                "description": "The option's index; None once the user cleared their answer.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "uint8",
+                "minimum": 0,
+                "maximum": 255
+              },
+              "rev": {
+                "description": "1 for the first answer, one more for each change.",
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "by": {
+                "description": "\"you\" on a personal account, the member's display name on a team.",
+                "type": "string"
+              },
+              "at": {
+                "description": "Unix seconds.",
+                "type": "integer",
+                "format": "int64"
+              },
+              "queued": {
+                "description": "The answer waits in the asking session's queue. Nothing proves it was typed yet.",
+                "type": "boolean",
+                "default": false
+              }
+            },
+            "required": [
+              "question",
+              "rev",
+              "by",
+              "at"
+            ]
+          },
+          "Asker": {
+            "description": "The session that asked, which each answer goes back to.",
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "session"
+                  },
+                  "machine": {
+                    "type": "string"
+                  },
+                  "machine_name": {
+                    "type": "string"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "role": {
+                    "$ref": "#/$defs/ActorRole"
+                  },
+                  "project": {
+                    "description": "The repo key of a Captain's project.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "machine",
+                  "machine_name",
+                  "tab",
+                  "role"
+                ]
+              }
+            ]
+          },
+          "AskState": {
+            "oneOf": [
+              {
+                "description": "The user may answer, and each answer goes to the asking session.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "open"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              },
+              {
+                "description": "Unix seconds `at`. The user may still change an answer for 24 hours after a `done` card closed.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "closed"
+                  },
+                  "at": {
+                    "type": "integer",
+                    "format": "int64"
+                  },
+                  "how": {
+                    "$ref": "#/$defs/CloseHow"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "at",
+                  "how"
+                ]
+              }
+            ]
+          },
+          "CloseHow": {
+            "oneOf": [
+              {
+                "description": "The agent has what it needed.",
+                "type": "string",
+                "const": "done"
+              },
+              {
+                "description": "The agent no longer asks: the question went stale.",
+                "type": "string",
+                "const": "withdrawn"
+              }
+            ]
+          },
           "TeamEvent": {
             "description": "A team change pushed to its members' clients, in `ToClient::Team`.\n\n`{\"kind\":\"call_opened\",\"call\":{…}}`, `{\"kind\":\"run_changed\",\"run\":{…}}`",
             "oneOf": [
@@ -97961,6 +99724,34 @@
                   "tab",
                   "text",
                   "id"
+                ]
+              },
+              {
+                "description": "`{ question: Recalled }`. Takes back the notices of the answers to `questions` of the hub's\ncard `card` (ids `ask:<card>:<question>:<rev>`) that the hub sent as `tab` and that wait\nuntyped, as the card was replaced and those questions changed. Frees the key of each one\ntaken back. An older machine refuses it.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "recall_notices"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "card": {
+                    "type": "string"
+                  },
+                  "questions": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab",
+                  "card",
+                  "questions"
                 ]
               },
               {
@@ -104108,6 +105899,34 @@
                   "tab",
                   "text",
                   "id"
+                ]
+              },
+              {
+                "description": "`{ question: Recalled }`. Takes back the notices of the answers to `questions` of the hub's\ncard `card` (ids `ask:<card>:<question>:<rev>`) that the hub sent as `tab` and that wait\nuntyped, as the card was replaced and those questions changed. Frees the key of each one\ntaken back. An older machine refuses it.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "recall_notices"
+                  },
+                  "tab": {
+                    "type": "string"
+                  },
+                  "card": {
+                    "type": "string"
+                  },
+                  "questions": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "tab",
+                  "card",
+                  "questions"
                 ]
               },
               {

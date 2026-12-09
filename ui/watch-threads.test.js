@@ -243,6 +243,7 @@ function page() {
     retryUploadImages() {},
     refreshSyncStopped() {},
     resetAgentSurface() {},
+    resetNeedsYouAsks() {},
     settingsOpen: () => false,
     noteHubLink() {},
     render: () => sandbox.publishThreadWatch(),

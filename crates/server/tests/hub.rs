@@ -7061,7 +7061,7 @@ fn the_global_orchestrators_sessions_read_session_and_waiting_reach_nothing_of_a
 fn repo_with_secrets(dir: &Path, remote: &str) {
     origin(dir, remote);
     std::fs::create_dir_all(dir.join("src")).unwrap();
-    std::fs::write(dir.join("src/lib.rs"), "pub fn needle() {}\nconst KEY: &str = \"ghp_notarealtoken\";\n").unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "pub fn needle() {}\nconst KEY: &str = \"ghp_notarealtokennotarealtoken0123\";\n").unwrap();
     std::fs::write(dir.join(".env"), "DATABASE_URL=postgres://u:p@db/x\n").unwrap();
     std::fs::write(dir.join("AGENTS.md"), "Run the tests before pushing.\n").unwrap();
     let git = |args: &[&str]| assert!(pinned_core::process::command("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).status().unwrap().success());
@@ -15431,6 +15431,8 @@ mod reports;
 mod reports_poller;
 #[path = "hub/plans.rs"]
 mod plans;
+#[path = "hub/needs_you.rs"]
+mod needs_you;
 #[path = "hub/telemetry.rs"]
 mod telemetry;
 

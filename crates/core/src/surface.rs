@@ -270,6 +270,7 @@ pub const ACTIONS: &[Action] = &[
     n("state", Excluded, "the hub's way to read a machine's load and accounts before it refuses a delegation: call orchestrator_capabilities"),
     n("act_for", Excluded, "the hub's way to run an agent's act on its machine"),
     n("notice", Excluded, "the hub's way to tell a session what the user decided"),
+    n("recall_notices", Excluded, "the hub's way to take back a card's answers a session has not read once their questions changed"),
     n("escalation_request", Excluded, "the hub's way to pass a permission escalation to another machine"),
     n("escalation_decision", Excluded, "the hub's way to return a permission escalation decision"),
     // The account, on the hub.
@@ -377,6 +378,11 @@ pub const ACTIONS: &[Action] = &[
     h("act", Excluded, "the surface itself: call act"),
     h("confirmations", Read, "The actions waiting on the user's approval, then the last 20 decided, with what each came to.").wired(),
     h("decide_confirmation", Excluded, "only the user decides, in the app"),
+    h("ask", Excluded, "the global orchestrator and Captains ask the user with the ask_user tool"),
+    h("asks", Excluded, "the global orchestrator and Captains read their cards and the user's answers with the needs_you_cards tool"),
+    h("answer_ask", Excluded, "only the user answers a card, in the app"),
+    h("close_asks", Excluded, "the global orchestrator and Captains close their cards with the ask_user tool"),
+    h("notices_dropped", Excluded, "only a machine says which card answers it dropped untyped"),
     h("unlock", Excluded, "the user's own password, which only the app sends"),
     h("agent_audit", Read, "The audit trail of agents' acts on this account, newest first: limit rows (50, at most 200) from unix second before and earlier.").wired(),
     h("list_mcp_servers", Read, "The account's own MCP servers, which every session pinned starts loads while enabled (Claude Code by --mcp-config, Codex by -c), alongside the servers its agent account configures itself, which keep a name they share: id, name, project (a repository, or every project), enabled, and transport (stdio command, args and env names, or http or sse url and header names). Never a secret's value.").wired(),
@@ -415,13 +421,14 @@ pub const ACTIONS: &[Action] = &[
 pub const LOCKED: &str = "unlock with your password in the app to do this";
 
 /// Whether a signed-in client must have unlocked with the password to run `cmd` on `side`: a
-/// decision, the release-protection switch, the offline runner and the release of a hold always,
+/// decision, an answer to a Needs you card, which an agent may act on as it would on an approval,
+/// the release-protection switch, the offline runner and the release of a hold always,
 /// and on a `locked` login a `confirm` action and the record of a settings page save, which the hub
 /// then writes to other machines as the `confirm` `set_global_orchestrator_settings` would.
 /// The app keeps its login on disk, where any process of the same user reads it; the unlock lives
 /// in the app's memory only.
 pub fn owner_only(side: Side, cmd: &str, locked: bool) -> bool {
-    if side == Side::Hub && matches!(cmd, "decide_confirmation" | "set_release_protection" | "set_offline_runner" | "release_workflows") {
+    if side == Side::Hub && matches!(cmd, "decide_confirmation" | "answer_ask" | "set_release_protection" | "set_offline_runner" | "release_workflows") {
         return true;
     }
     if side == Side::Hub && cmd == "record_global_orchestrator_save" {
@@ -1135,6 +1142,7 @@ mod tests {
     fn a_decision_always_needs_the_unlock_and_a_confirm_action_needs_it_on_a_locked_login() {
         let needs = |side, cmd, locked| owner_only(side, cmd, locked);
         assert!(needs(Side::Hub, "decide_confirmation", false) && needs(Side::Hub, "decide_confirmation", true));
+        assert!(needs(Side::Hub, "answer_ask", false) && needs(Side::Hub, "answer_ask", true), "answering a card needs the password, as an approval does");
         assert!(needs(Side::Hub, "set_release_protection", false) && needs(Side::Hub, "set_release_protection", true), "pre-approving releases needs the password");
         assert!(needs(Side::Hub, "set_offline_runner", false) && needs(Side::Hub, "set_offline_runner", true), "naming the offline runner needs the password");
         assert!(needs(Side::Hub, "release_workflows", false) && needs(Side::Hub, "release_workflows", true), "releasing a hold needs the password");
@@ -1153,7 +1161,7 @@ mod tests {
         }
         let confirm: Vec<&str> = ACTIONS.iter().filter(|a| needs(a.side, a.cmd, true)).map(|a| a.name).collect();
         assert!(confirm.contains(&"decide_confirmation") && confirm.contains(&"extend_box"), "the decision and the Extend need the unlock: {confirm:?}");
-        assert_eq!(confirm.len(), ACTIONS.iter().filter(|a| a.class == Confirm).count() + 5, "every confirm action, the decision, the release-protection switch, the offline runner, the release of a hold and the record of a settings save: {confirm:?}");
+        assert_eq!(confirm.len(), ACTIONS.iter().filter(|a| a.class == Confirm).count() + 6, "every confirm action, the decision, the answer to a card, the release-protection switch, the offline runner, the release of a hold and the record of a settings save: {confirm:?}");
         assert!(include_str!("../../../ui/hub.js").contains(&format!("const LOCKED = \"{LOCKED}\";")), "the app asks for the password on this exact refusal");
     }
 

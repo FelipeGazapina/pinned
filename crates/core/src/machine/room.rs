@@ -262,7 +262,7 @@ impl Machine {
                 }
             }
             let session = self.tab(&wake.tab, |t| t.claude_session.clone()).ok().flatten();
-            let queued = self.delegates.queue_notice(&wake.key, &wake.tab, session, wake.text);
+            let queued = self.delegates.queue_notice(&wake.key, &wake.tab, session, false, wake.text);
             if queued || self.delegates.took_notice(&wake.key) {
                 self.rooms.lock().unwrap().ack(id, &wake.who, wake.through);
             }

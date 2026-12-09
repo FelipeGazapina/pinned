@@ -162,7 +162,7 @@ pub fn permissions() -> Vec<String> {
 
 /// pinned's own tools that only read. A read-only session calls these without asking and is
 /// refused every other tool of `permissions`, which act.
-const READ_TOOLS: [&str; 25] = [
+const READ_TOOLS: [&str; 26] = [
     LIST_TOOL,
     CAPABILITIES_TOOL,
     STATUS_TOOL,
@@ -175,6 +175,7 @@ const READ_TOOLS: [&str; 25] = [
     "captain_queue",
     "read_captain",
     "waiting",
+    "needs_you_cards",
     "sessions",
     "read_session",
     "repo_overview",
@@ -293,6 +294,8 @@ enum Audience {
     GlobalOrchestrator,
     Captains,
     Approvers,
+    /// The sessions that ask the user with Needs you cards: the global orchestrator and Captains.
+    Askers,
     /// A thread the Way of working page opened to adjust the account's tastes.
     TasteChat,
 }
@@ -309,6 +312,7 @@ fn tool_definitions(reminders: bool, child: bool, seat: Seat) -> Value {
         Audience::GlobalOrchestrator => global,
         Audience::Captains => seat == Seat::Captain,
         Audience::Approvers => seat == Seat::Captain || global,
+        Audience::Askers => global || seat == Seat::Captain,
         Audience::TasteChat => seat == Seat::TasteChat,
     };
     let mut tools = if reminders { reminder_tools() } else { vec![] };
@@ -500,7 +504,7 @@ fn reminder_tools() -> Vec<Value> {
 
 /// Each project tool, named as `ProjectTool` tags it, and who is offered it. Every session gets the
 /// memory tools; one outside a project is told it has no memory.
-fn project_tools() -> [(Audience, serde_json::Value); 28] {
+fn project_tools() -> [(Audience, serde_json::Value); 30] {
     let no_args = serde_json::json!({ "type": "object", "properties": {} });
     let project = serde_json::json!({ "type": "string", "description": "The project's key from projects, its folder on this machine, or <machine>:<folder> for a folder on another machine." });
     let machine = serde_json::json!({ "type": "string", "description": "The machine's id or name from projects, with or without @. Pass it whenever projects lists the project on more than one machine." });
@@ -881,6 +885,60 @@ fn project_tools() -> [(Audience, serde_json::Value); 28] {
                 "required": ["id", "decision"],
             },
         })),
+        (Audience::Askers, serde_json::json!({
+            "name": "ask_user",
+            "description": "Ask the user on Needs you, which every machine of the account and their phone show: one card per subject, with 1 to 4 closed questions of 2 to 4 options each. The same id replaces your open card, and an answer stays only while its question and its options in order read the same; a closed id is refused, so each round takes a new id. Answers the card's hub id and the questions whose answers were kept and dropped. Each answer and the user's note reach you as a [pinned] notice, typed once you are idle. An action that needs the user's yes runs only after a [pinned] notice names that option: no default ever applies, a recommendation is never an answer, and an unanswered card waits with no timer. Never put a password, key or token in a card; one that looks like a key is refused. Pass close instead of card to close your cards once you have what you needed, with withdraw when the question went stale. At most 10 open cards per project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "card": {
+                        "type": "object",
+                        "description": "The card. Plain text throughout: each line one sentence, no HTML.",
+                        "properties": {
+                            "id": { "type": "string", "description": "Your name for the card, new each round: 1 to 40 characters from a-z, 0-9 and -, as in r5-notice." },
+                            "group": { "type": "string", "description": "The project or subject, up to 60 characters." },
+                            "tag": { "type": "string", "description": "An issue or pull request, such as #123, up to 40 characters." },
+                            "title": { "type": "string", "description": "Up to 120 characters." },
+                            "ctx": { "type": "array", "items": { "type": "string" }, "description": "What the user reads first: 1 to 6 lines of up to 300 characters." },
+                            "more": { "type": "array", "items": { "type": "string" }, "description": "What the user reads when they open the card: up to 8 lines of up to 300 characters." },
+                            "qs": {
+                                "type": "array",
+                                "description": "1 to 4 closed questions.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": { "type": "string", "description": "Unique in the card: 1 to 40 characters from a-z, 0-9 and -." },
+                                        "q": { "type": "string", "description": "The question, up to 300 characters." },
+                                        "opts": {
+                                            "type": "array",
+                                            "description": "2 to 4 options with different labels.",
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "label": { "type": "string", "description": "Up to 60 characters." },
+                                                    "description": { "type": "string", "description": "What choosing it leads to, up to 300 characters." },
+                                                },
+                                                "required": ["label"],
+                                            },
+                                        },
+                                        "rec": { "type": "integer", "description": "The index of the option you recommend. Leave it out to recommend none." },
+                                    },
+                                    "required": ["id", "q", "opts"],
+                                },
+                            },
+                        },
+                        "required": ["id", "group", "title", "ctx", "qs"],
+                    },
+                    "close": { "type": "array", "items": { "type": "string" }, "description": "The ids of your cards to close." },
+                    "withdraw": { "type": "boolean", "description": "With close: the questions went stale, rather than answered." },
+                },
+            },
+        })),
+        (Audience::Askers, serde_json::json!({
+            "name": "needs_you_cards",
+            "description": "Read your cards on Needs you as JSON: each with its hub id, scope, card, state (open, or closed done or withdrawn), the user's note, and every answer with its question, choice (the option's index, null once the user cleared it), rev (one more per change; act on the latest) and queued (it waits in your queue; nothing proves it was typed). Call it at the start of a session and when the user says they answered: an answer to a session that ended waits here for the next one of its project. The global orchestrator reads every card of the account, each asker naming the Captain's machine, tab and project, and closes only its own.",
+            "inputSchema": no_args,
+        })),
     ]
 }
 
@@ -1099,6 +1157,8 @@ fn send(message: &Message) -> Result<String, String> {
                 | ProjectTool::RepoSearch { .. }
                 | ProjectTool::TellOrchestrator { .. }
                 | ProjectTool::DecidePermission { .. }
+                | ProjectTool::AskUser { .. }
+                | ProjectTool::NeedsYouCards
                 | ProjectTool::TasteGet { .. }
                 | ProjectTool::TasteSet { .. }
                 | ProjectTool::TasteReset { .. }
@@ -1545,6 +1605,8 @@ fn restore_var(name: &str, value: Option<String>) {
                 "mcp__pinned__plan_fix",
                 "mcp__pinned__plan_close",
                 "mcp__pinned__decide_permission",
+                "mcp__pinned__ask_user",
+                "mcp__pinned__needs_you_cards",
                 "mcp__pinned__convex_tables",
                 "mcp__pinned__convex_data",
                 "mcp__pinned__convex_run",
@@ -1570,7 +1632,7 @@ fn restore_var(name: &str, value: Option<String>) {
         assert_eq!(ask("memory_forget", serde_json::json!({"id": 3}), Some("tab-2")), Ok(r#"{"kind":"project","tab":"tab-2","tool":{"name":"memory_forget","id":3}}"#.into()));
         assert_eq!(ask("memory_set_weight", serde_json::json!({"id": 3, "weight": 2}), Some("tab-2")), Ok(r#"{"kind":"project","tab":"tab-2","tool":{"name":"memory_set_weight","id":3,"weight":2.0}}"#.into()));
         assert_eq!(ask("memory_save", serde_json::json!({"title": "Deploys"}), Some("tab-2")), Err("memory_save: missing field `text`".into()));
-        assert_eq!(ask("delegate", serde_json::json!({ "task": "Fix it." }), Some("tab-2")), Err("delegate: unknown variant `delegate`, expected one of `agents`, `work_cost`, `memory_search`, `memory_save`, `memory_forget`, `memory_set_weight`, `projects`, `send_to_captain`, `captain_queue`, `unqueue`, `read_captain`, `waiting`, `sessions`, `read_session`, `repo_overview`, `repo_read`, `repo_search`, `tell_orchestrator`, `decide_permission`, `plan_set`, `plan_step`, `plan_fix`, `plan_close`, `taste_get`, `taste_set`, `taste_reset`, `actions`, `convex`, `act`".into()));
+        assert_eq!(ask("delegate", serde_json::json!({ "task": "Fix it." }), Some("tab-2")), Err("delegate: unknown variant `delegate`, expected one of `agents`, `work_cost`, `memory_search`, `memory_save`, `memory_forget`, `memory_set_weight`, `projects`, `send_to_captain`, `captain_queue`, `unqueue`, `read_captain`, `waiting`, `sessions`, `read_session`, `repo_overview`, `repo_read`, `repo_search`, `tell_orchestrator`, `decide_permission`, `ask_user`, `needs_you_cards`, `plan_set`, `plan_step`, `plan_fix`, `plan_close`, `taste_get`, `taste_set`, `taste_reset`, `actions`, `convex`, `act`".into()));
         assert_eq!(ask("agents", serde_json::json!({}), Some("")), Err("PINNED_TAB is not set: run this inside a pinned tab".into()));
         assert_eq!(
             ask("act", serde_json::json!({ "action": "rename_machine", "args": { "name": "Mini", "id": "m1" }, "request_id": "r-1" }), Some("tab-2")),
@@ -1777,7 +1839,7 @@ fn restore_var(name: &str, value: Option<String>) {
         assert_eq!(offered(None, None), today, "a plain thread sees what it saw before the global orchestrator");
         assert_eq!(offered(Some("worker"), None), [&today[..], &TEAM_WORKER].concat());
         assert_eq!(offered(Some("orchestrator"), None), [&today[..], &CAPTAIN_TOOLS, &TEAM_CAPTAIN].concat());
-        assert_eq!(offered(Some("global-orchestrator"), None), [&reminders[..], &["delegation_stats"], &memory, &["projects", "send_to_captain", "captain_queue", "unqueue", "read_captain", "waiting", "sessions", "read_session", "repo_overview", "repo_read", "repo_search", "decide_permission"]].concat());
+        assert_eq!(offered(Some("global-orchestrator"), None), [&reminders[..], &["delegation_stats"], &memory, &["projects", "send_to_captain", "captain_queue", "unqueue", "read_captain", "waiting", "sessions", "read_session", "repo_overview", "repo_read", "repo_search", "decide_permission", "ask_user", "needs_you_cards"]].concat());
         assert_eq!(offered(Some("taste-chat"), None), [&today[..], &["taste_get", "taste_set", "taste_reset"]].concat(), "only a taste chat may change the way of working");
         assert_eq!(offered(Some("taste-chat"), Some("task-1")), [&reminders[..], &["orchestrator_capabilities", "task_status", "task_cancel"], &memory, &TEAM_WORKER].concat(), "a taste chat's delegated child can't");
         assert_eq!(offered(Some("global-orchestrator"), Some("task-1")), [&reminders[..], &["orchestrator_capabilities", "task_status", "task_cancel"], &memory, &TEAM_WORKER].concat(), "a delegated child plays no role");
@@ -1803,7 +1865,7 @@ fn restore_var(name: &str, value: Option<String>) {
     }
 
     /// What a Captain is offered on top of what a plain thread is.
-    const CAPTAIN_TOOLS: [&str; 6] = ["tell_orchestrator", "plan_set", "plan_step", "plan_fix", "plan_close", "decide_permission"];
+    const CAPTAIN_TOOLS: [&str; 8] = ["tell_orchestrator", "plan_set", "plan_step", "plan_fix", "plan_close", "decide_permission", "ask_user", "needs_you_cards"];
     /// Team tools a worker is offered, after the project tools: the board's, and a room seat's.
     const TEAM_WORKER: [&str; 5] = ["board_note", "board_read", "room_post", "room_read", "room_done"];
     /// Team tools a project's Captain is offered. `room_done` is a seat's.
@@ -1840,6 +1902,36 @@ fn restore_var(name: &str, value: Option<String>) {
         assert_eq!(ask("plan_fix", json!({ "step": "s2", "steps": [{ "name": "Fix the test" }] })), Ok(r#"{"kind":"project","tab":"tab-9","tool":{"name":"plan_fix","step":"s2","steps":[{"name":"Fix the test","what":null}]}}"#.into()));
         assert_eq!(ask("plan_close", json!({ "plan": "p1", "reason": "The user dropped it." })), Ok(r#"{"kind":"project","tab":"tab-9","tool":{"name":"plan_close","plan":"p1","reason":"The user dropped it."}}"#.into()));
         assert_eq!(ask("plan_step", json!({ "step": "s2", "state": "late" })), Err("plan_step: unknown variant `late`, expected one of `pending`, `running`, `waiting`, `done`, `failed`".into()));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_the_global_orchestrator_and_a_captain_are_offered_the_needs_you_card_tools_and_no_agent_answers_a_card() {
+        let cards = ["ask_user", "needs_you_cards"];
+        for role in ["global-orchestrator", "orchestrator"] {
+            let names = offered(Some(role), None);
+            assert_eq!(cards.map(|tool| names.iter().filter(|name| *name == tool).count()), [1, 1], "{role} is offered {names:?}");
+        }
+        for (role, task) in [(Some("worker"), None), (Some("reviewer"), None), (None, None), (Some("taste-chat"), None), (Some("orchestrator"), Some("task-1")), (Some("global-orchestrator"), Some("task-1"))] {
+            let names = offered(role, task);
+            assert!(!names.iter().any(|name| cards.contains(&name.as_str())), "{role:?} with task {task:?} is offered {names:?}");
+        }
+        let (read, acting) = read_and_acting_permissions();
+        assert!(read.contains(&"mcp__pinned__needs_you_cards".to_owned()) && acting.contains(&"mcp__pinned__ask_user".to_owned()), "{read:?} / {acting:?}");
+        let answer = crate::surface::ACTIONS.iter().find(|action| action.name == "answer_ask").unwrap();
+        assert_eq!((answer.class, answer.wired, answer.about), (crate::surface::Class::Excluded, false, "only the user answers a card, in the app"), "no agent answers a card");
+
+        let listed = tool_definitions(true, false, Seat::GlobalOrchestrator);
+        let about = listed.as_array().unwrap().iter().find(|tool| tool["name"] == "ask_user").unwrap()["description"].as_str().unwrap().to_owned();
+        for rule in ["An action that needs the user's yes runs only after a [pinned] notice names that option", "no default ever applies", "Never put a password, key or token in a card"] {
+            assert!(about.contains(rule), "ask_user says {rule:?}: {about}");
+        }
+
+        let ask = |name, args| project_request(name, &args, Some("tab-9".into())).map(|m| serde_json::to_string(&m).unwrap());
+        let card = json!({ "id": "r5-notice", "group": "acme", "title": "Send the notice?", "ctx": ["The fix shipped."], "qs": [{ "id": "send", "q": "Send it?", "opts": [{ "label": "Send" }, { "label": "Not yet" }], "rec": 0 }] });
+        assert_eq!(ask("ask_user", json!({ "card": card })), Ok(format!(r#"{{"kind":"project","tab":"tab-9","tool":{{"name":"ask_user","card":{card}}}}}"#)));
+        assert_eq!(ask("ask_user", json!({ "close": ["r5-notice"], "withdraw": true })), Ok(r#"{"kind":"project","tab":"tab-9","tool":{"name":"ask_user","close":["r5-notice"],"withdraw":true}}"#.into()));
+        assert_eq!(ask("needs_you_cards", Value::Null), Ok(r#"{"kind":"project","tab":"tab-9","tool":{"name":"needs_you_cards"}}"#.into()));
     }
 
     #[test]

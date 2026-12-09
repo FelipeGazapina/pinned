@@ -12,6 +12,7 @@ use rand_core::{OsRng, RngCore};
 use pinned_core::account::{DictationEngine, DictationFeedback, DictationRating};
 use pinned_core::account_copy::{Fire, Item, Recorded};
 use pinned_core::agent::Subject;
+use pinned_core::asks::{AskAnswer, AskCard, AskQuestion, AskReply, AskState, AskView, Asker, CloseHow};
 use pinned_core::connectors::BoxSize;
 use pinned_core::delegate::TaskRecord;
 use pinned_core::global_orchestrator::{self as global, AccountSave};
@@ -124,6 +125,28 @@ create table if not exists agent_confirmations (id uuid primary key, account uui
 alter table agent_confirmations add column if not exists about text;
 -- Why the session asks, as it said in `act`: one line, secrets masked, at most 200 characters.
 alter table agent_confirmations add column if not exists reason text;
+-- A Needs you card: one per agent card id `key` in a `scope` (`orchestrator`, `captain:<repo key>`
+-- or `captain:<machine>:<path>`), the session that asked it last, and the user's note. `closed_by`
+-- is `done` or `withdrawn`.
+create table if not exists asks (id uuid primary key, account uuid not null references accounts on delete cascade,
+  scope text not null, key text not null, machine uuid not null, tab text not null, session text, role text not null,
+  card jsonb not null, note text not null default '', note_rev int not null default 0,
+  created_at timestamptz not null default now(), updated_at timestamptz not null default now(),
+  closed_at timestamptz, closed_by text, unique (account, scope, key));
+create index if not exists asks_open on asks (account) where closed_at is null;
+-- The note's rev the session that asked has queued: its notice is sent while `note_rev` is newer.
+alter table asks add column if not exists note_sent_rev int not null default 0;
+-- The card's version: one more each time a replace changes it, which an answer names.
+alter table asks add column if not exists version int not null default 1;
+-- When the note's latest rev was saved, so it is told in its place among the answers. Null before it.
+alter table asks add column if not exists note_at timestamptz;
+-- Each answer to a question of a card, one more `rev` per change, with the question and its option
+-- labels in order as the user read them. `choice` is null once cleared. A replace that changes the
+-- question or its labels marks its answers `dropped`, and the next answer takes the next rev.
+create table if not exists ask_answers (ask uuid not null references asks on delete cascade,
+  question text not null, q text not null, opts jsonb not null, choice smallint, rev int not null,
+  answered_by uuid references accounts on delete set null, at timestamptz not null default now(),
+  queued_at timestamptz, dropped boolean not null default false, primary key (ask, question, rev));
 -- A scheduled task per row, as the `schedule::Task` it is (without its hub-computed last run), and
 -- the columns the scheduler reads. `next_at` is unix seconds, computed on every save.
 create table if not exists tasks (id uuid primary key, account uuid not null references accounts on delete cascade,
@@ -599,6 +622,85 @@ pub struct Audit<'a> {
 pub struct Login {
     pub account: Uuid,
     pub locked: bool,
+}
+
+/// A card a session puts up, and that session: its scope, machine, tab, Claude session and role.
+pub struct NewAsk<'a> {
+    pub scope: &'a str,
+    pub machine: Uuid,
+    pub tab: &'a str,
+    pub session: Option<&'a str>,
+    pub role: ActorRole,
+    pub card: &'a AskCard,
+}
+
+/// The session that asked a stored card.
+pub struct AskedBy {
+    pub machine: Uuid,
+    pub tab: String,
+    pub session: Option<String>,
+}
+
+/// What `put_ask` did with a card.
+pub enum Put {
+    /// Stored as card `id`, keeping the answers of `kept` and dropping those of `dropped`, which
+    /// the session the card named before takes back as `recall` says.
+    Stored { id: Uuid, kept: Vec<String>, dropped: Vec<String>, recall: Option<Recall> },
+    /// Its id names a closed card of the scope.
+    Closed,
+    /// Its id names an open card another live session asked.
+    Taken,
+    ScopeFull,
+    AccountFull,
+}
+
+/// The machine and tab a replaced card named before, which its answers were told to, and each
+/// answer rev, as question and rev, the replace dropped.
+pub struct Recall {
+    pub machine: Uuid,
+    pub tab: String,
+    pub dropped: Vec<(String, i32)>,
+}
+
+/// A card whose session that asked has not queued every answer and note: where they go, and what.
+pub struct Untold {
+    pub id: Uuid,
+    pub machine: Uuid,
+    pub tab: String,
+    pub session: Option<String>,
+    pub card: AskCard,
+    /// Each answer and the note its session has not queued, in the order the user saved them.
+    pub saves: Vec<Save>,
+}
+
+/// One save of a card that its session has not queued.
+pub enum Save {
+    Answer(UntoldAnswer),
+    /// The note at its latest rev.
+    Note { text: String, rev: i32 },
+}
+
+/// One rev of the answer to a question: the choice before it, if any, and its own.
+pub struct UntoldAnswer {
+    pub question: String,
+    pub rev: i32,
+    pub was: Option<u8>,
+    pub now: Option<u8>,
+}
+
+/// Which cards' untold answers to read: one card's, or those of every card a machine's session asked.
+pub enum UntoldOf {
+    Card(Uuid),
+    Machine(Uuid),
+}
+
+/// A question's option labels in order, as an answer to it keeps them.
+fn labels(question: &AskQuestion) -> Value {
+    Value::from(question.opts.iter().map(|o| o.label.clone()).collect::<Vec<_>>())
+}
+
+fn role_text(role: ActorRole) -> String {
+    serde_json::to_value(role).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
 }
 
 /// A confirmation as the hub keeps it: what the user sees, and the Claude session that asked,
@@ -2693,6 +2795,328 @@ impl Db {
 
     pub async fn notified(&self, account: Uuid, id: Uuid) -> Result<(), String> {
         self.client().await?.execute("update agent_confirmations set notified = true where id = $1 and account = $2", &[&id, &account]).await.map_err(err).map(drop)
+    }
+
+    /// Puts `ask.card` up in its scope, or replaces the open card of the same id there. A replace
+    /// keeps each answer whose question and option labels, in order, read the same, and drops the
+    /// rest, and moves the card's version on when the card reads otherwise. The account's row is
+    /// locked while it counts, so two asks never both pass a cap.
+    /// `taken` says whether the session that asked a stored card is another one that still runs.
+    pub async fn put_ask(&self, account: Uuid, ask: &NewAsk<'_>, taken: impl Fn(&AskedBy) -> bool) -> Result<Put, String> {
+        let card = serde_json::to_value(ask.card).map_err(|e| e.to_string())?;
+        let role = role_text(ask.role);
+        let mut held = self.transaction_client().await?;
+        let tx = held.as_mut().expect("opened above").transaction().await.map_err(err)?;
+        tx.execute("select 1 from accounts where id = $1 for update", &[&account]).await.map_err(err)?;
+        let stored = tx.query_opt("select id, machine, tab, session, closed_at is not null from asks where account = $1 and scope = $2 and key = $3", &[&account, &ask.scope, &ask.card.id]).await.map_err(err)?;
+        let before: Option<(Uuid, String)> = stored.as_ref().map(|row| (row.get(1), row.get(2)));
+        let id = match stored {
+            Some(row) if row.get::<_, bool>(4) => return Ok(Put::Closed),
+            Some(row) if taken(&AskedBy { machine: row.get(1), tab: row.get(2), session: row.get(3) }) => return Ok(Put::Taken),
+            Some(row) => {
+                let id: Uuid = row.get(0);
+                tx.execute(
+                    "update asks set card = $2, version = version + (card <> $2)::int, machine = $3, tab = $4, session = $5, role = $6, updated_at = now() where id = $1",
+                    &[&id, &card, &ask.machine, &ask.tab, &ask.session, &role],
+                )
+                    .await
+                    .map_err(err)?;
+                id
+            }
+            None => {
+                let open = tx.query_one("select count(*) filter (where scope = $2), count(*) from asks where account = $1 and closed_at is null", &[&account, &ask.scope]).await.map_err(err)?;
+                if open.get::<_, i64>(0) >= crate::asks::OPEN_PER_SCOPE {
+                    return Ok(Put::ScopeFull);
+                }
+                if open.get::<_, i64>(1) >= crate::asks::OPEN_PER_ACCOUNT {
+                    return Ok(Put::AccountFull);
+                }
+                let id = Uuid::new_v4();
+                tx.execute(
+                    "insert into asks (id, account, scope, key, machine, tab, session, role, card) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                    &[&id, &account, &ask.scope, &ask.card.id, &ask.machine, &ask.tab, &ask.session, &role, &card],
+                )
+                .await
+                .map_err(err)?;
+                id
+            }
+        };
+        let answered = tx.query("select distinct on (question) question, q, opts from ask_answers where ask = $1 and not dropped order by question, rev desc", &[&id]).await.map_err(err)?;
+        let (mut kept, mut dropped) = (vec![], vec![]);
+        for row in answered {
+            let (question, q, opts): (String, String, Value) = (row.get(0), row.get(1), row.get(2));
+            match ask.card.qs.iter().any(|asked| asked.id == question && asked.q == q && labels(asked) == opts) {
+                true => kept.push(question),
+                false => dropped.push(question),
+            }
+        }
+        let revs = match dropped.is_empty() {
+            true => vec![],
+            false => tx.query("update ask_answers set dropped = true where ask = $1 and question = any($2) and not dropped returning question, rev", &[&id, &dropped]).await.map_err(err)?,
+        };
+        tx.commit().await.map_err(err)?;
+        let in_card = |question: &String| ask.card.qs.iter().position(|asked| &asked.id == question).unwrap_or(usize::MAX);
+        kept.sort_by_key(in_card);
+        dropped.sort_by_key(in_card);
+        let recall = before.filter(|_| !revs.is_empty()).map(|(machine, tab)| Recall { machine, tab, dropped: revs.iter().map(|r| (r.get(0), r.get(1))).collect() });
+        Ok(Put::Stored { id, kept, dropped, recall })
+    }
+
+    /// The account's cards, or those of one scope: the open ones oldest first, then the closed
+    /// ones newest first, each with the latest answer to each of its questions.
+    pub async fn asks(&self, account: Uuid, scope: Option<&str>) -> Result<Vec<AskView>, String> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "select a.id, a.scope, a.card, a.note, a.machine, coalesce(m.name, ''), a.tab, a.role, extract(epoch from a.created_at)::bigint,
+                        extract(epoch from a.closed_at)::bigint, a.closed_by, a.version
+                   from asks a left join machines m on m.id = a.machine and m.account = a.account
+                  where a.account = $1 and ($2::text is null or a.scope = $2) order by a.closed_at desc nulls first, a.created_at",
+                &[&account, &scope],
+            )
+            .await
+            .map_err(err)?;
+        let ids: Vec<Uuid> = rows.iter().map(|r| r.get(0)).collect();
+        let answers = client
+            .query(
+                "select distinct on (ask, question) ask, question, choice, rev, answered_by is null, extract(epoch from at)::bigint, queued_at is not null
+                   from ask_answers where ask = any($1) and not dropped order by ask, question, rev desc",
+                &[&ids],
+            )
+            .await
+            .map_err(err)?;
+        let mut views = vec![];
+        for r in rows {
+            let id: Uuid = r.get(0);
+            let (card, role) = match (serde_json::from_value::<AskCard>(r.get(2)), serde_json::from_value::<ActorRole>(Value::String(r.get(7)))) {
+                (Ok(card), Ok(role)) => (card, role),
+                _ => {
+                    eprintln!("pinned-server: account {account}'s card {id} does not read; it is left out");
+                    continue;
+                }
+            };
+            let scope: String = r.get(1);
+            let mut answers: Vec<AskAnswer> = answers
+                .iter()
+                .filter(|a| a.get::<_, Uuid>(0) == id)
+                .map(|a| AskAnswer {
+                    question: a.get(1),
+                    choice: a.get::<_, Option<i16>>(2).and_then(|choice| u8::try_from(choice).ok()),
+                    rev: u32::try_from(a.get::<_, i32>(3)).unwrap_or(0),
+                    by: match a.get::<_, bool>(4) {
+                        true => "a former member".into(),
+                        false => "you".into(),
+                    },
+                    at: a.get(5),
+                    queued: a.get(6),
+                })
+                .collect();
+            answers.sort_by_key(|a| card.qs.iter().position(|asked| asked.id == a.question));
+            let state = match r.get::<_, Option<i64>>(9) {
+                None => AskState::Open,
+                Some(at) => AskState::Closed { at, how: if r.get::<_, Option<String>>(10).as_deref() == Some("withdrawn") { CloseHow::Withdrawn } else { CloseHow::Done } },
+            };
+            let project = scope.strip_prefix("captain:").filter(|rest| !rest.contains(':')).map(str::to_owned);
+            let asker = Asker::Session { machine: r.get::<_, Uuid>(4).to_string(), machine_name: r.get(5), tab: r.get(6), role, project };
+            let version = u32::try_from(r.get::<_, i32>(11)).unwrap_or(0);
+            views.push(AskView { id: id.to_string(), scope, card, version, answers, note: r.get(3), asker, created_at: r.get(8), state });
+        }
+        Ok(views)
+    }
+
+    /// Writes the user's `reply` to the account's card `id`: a new rev of a question's answer, or
+    /// a new note. Refused, with the refusal, for a card withdrawn or closed over a day ago, and
+    /// for one whose version is no longer `read`, the one the user answered; with no `read`, the
+    /// card as it reads now is answered.
+    pub async fn answer_ask(&self, account: Uuid, id: Uuid, by: Uuid, reply: &AskReply, read: Option<u32>) -> Result<Result<(), &'static str>, String> {
+        let mut held = self.transaction_client().await?;
+        let tx = held.as_mut().expect("opened above").transaction().await.map_err(err)?;
+        let row = tx
+            .query_opt(
+                "select card, closed_at is not null and (closed_by = 'withdrawn' or closed_at < now() - interval '24 hours'), version from asks where account = $1 and id = $2 for update",
+                &[&account, &id],
+            )
+            .await
+            .map_err(err)?;
+        let Some(row) = row else { return Ok(Err(crate::asks::NO_CARD)) };
+        if row.get::<_, bool>(1) {
+            return Ok(Err("this card is closed; its answers no longer change"));
+        }
+        if read.is_some_and(|read| i64::from(read) != i64::from(row.get::<_, i32>(2))) {
+            return Ok(Err(crate::asks::CHANGED));
+        }
+        match reply {
+            AskReply::Choice { question, option } => {
+                let card: AskCard = serde_json::from_value(row.get(0)).map_err(|e| e.to_string())?;
+                let Some(asked) = card.qs.iter().find(|asked| &asked.id == question) else { return Ok(Err("this card has no such question")) };
+                if option.is_some_and(|option| usize::from(option) >= asked.opts.len()) {
+                    return Ok(Err("this question has no such option"));
+                }
+                tx.execute(
+                    "insert into ask_answers (ask, question, q, opts, choice, rev, answered_by)
+                     select $1, $2, $3, $4, $5, coalesce(max(rev), 0) + 1, $6 from ask_answers where ask = $1 and question = $2",
+                    &[&id, &asked.id, &asked.q, &labels(asked), &option.map(i16::from), &by],
+                )
+                .await
+                .map_err(err)?;
+            }
+            AskReply::Note { text } => {
+                tx.execute("update asks set note = $2, note_rev = note_rev + 1, note_at = now(), updated_at = now() where id = $1", &[&id, text]).await.map_err(err)?;
+            }
+        }
+        tx.commit().await.map_err(err)?;
+        Ok(Ok(()))
+    }
+
+    /// The account's cards, of `of`, with an answer or a note their session has not queued. A
+    /// dropped answer is no answer: it is never told, and the one after it changed from nothing.
+    pub async fn untold_asks(&self, account: Uuid, of: UntoldOf) -> Result<Vec<Untold>, String> {
+        let (card, machine) = match of {
+            UntoldOf::Card(id) => (Some(id), None),
+            UntoldOf::Machine(id) => (None, Some(id)),
+        };
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "select a.id, a.machine, a.tab, a.session, a.card, a.note, a.note_rev, a.note_rev > a.note_sent_rev, a.note_at from asks a
+                  where a.account = $1 and (a.id = $2 or a.machine = $3)
+                    and (a.note_rev > a.note_sent_rev or exists (select 1 from ask_answers x where x.ask = a.id and not x.dropped and x.queued_at is null))
+                  order by a.created_at",
+                &[&account, &card, &machine],
+            )
+            .await
+            .map_err(err)?;
+        let ids: Vec<Uuid> = rows.iter().map(|r| r.get(0)).collect();
+        let answers = client
+            .query("select ask, question, rev, choice, queued_at is null, at from ask_answers where ask = any($1) and not dropped order by ask, question, rev", &[&ids])
+            .await
+            .map_err(err)?;
+        let mut untold = vec![];
+        for r in rows {
+            let id: Uuid = r.get(0);
+            let Ok(card) = serde_json::from_value::<AskCard>(r.get(4)) else {
+                eprintln!("pinned-server: account {account}'s card {id} does not read; its answers are not told");
+                continue;
+            };
+            let mut waiting = vec![];
+            let mut before: Option<(String, Option<u8>)> = None;
+            for a in answers.iter().filter(|a| a.get::<_, Uuid>(0) == id) {
+                let (question, rev, now): (String, i32, Option<u8>) = (a.get(1), a.get(2), a.get::<_, Option<i16>>(3).and_then(|c| u8::try_from(c).ok()));
+                let was = before.take().filter(|(asked, _)| asked == &question).and_then(|(_, choice)| choice);
+                if a.get::<_, bool>(4) {
+                    waiting.push((Some(a.get::<_, std::time::SystemTime>(5)), rev, Save::Answer(UntoldAnswer { question: question.clone(), rev, was, now })));
+                }
+                before = Some((question, now));
+            }
+            if r.get::<_, bool>(7) {
+                waiting.push((r.get(8), r.get(6), Save::Note { text: r.get(5), rev: r.get(6) }));
+            }
+            // A note saved before its time was kept goes last.
+            waiting.sort_by_key(|(at, rev, _)| (at.is_none(), *at, *rev));
+            untold.push(Untold { id, machine: r.get(1), tab: r.get(2), session: r.get(3), card, saves: waiting.into_iter().map(|(.., save)| save).collect() });
+        }
+        Ok(untold)
+    }
+
+    /// The session that asked card `ask` queued rev `rev` of the answer to `question`.
+    pub async fn told_answer(&self, ask: Uuid, question: &str, rev: i32) -> Result<(), String> {
+        self.client().await?.execute("update ask_answers set queued_at = now() where ask = $1 and question = $2 and rev = $3 and queued_at is null", &[&ask, &question, &rev]).await.map_err(err).map(drop)
+    }
+
+    /// The session that asked card `ask` queued rev `rev` of its note.
+    pub async fn told_note(&self, ask: Uuid, rev: i32) -> Result<(), String> {
+        self.client().await?.execute("update asks set note_sent_rev = greatest(note_sent_rev, $2) where id = $1", &[&ask, &rev]).await.map_err(err).map(drop)
+    }
+
+    /// Of the answer revs `revs` of card `ask`, as question and rev, the latest rev of each
+    /// question that its session was told.
+    pub async fn told_of(&self, ask: Uuid, revs: &[(String, i32)]) -> Result<Vec<(String, i32)>, String> {
+        let (questions, revs): (Vec<&str>, Vec<i32>) = revs.iter().map(|(question, rev)| (question.as_str(), *rev)).unzip();
+        let rows = self
+            .client()
+            .await?
+            .query(
+                "select x.question, max(x.rev) from ask_answers x join unnest($2::text[], $3::int[]) as d(question, rev) on d.question = x.question and d.rev = x.rev
+                  where x.ask = $1 and x.queued_at is not null group by x.question order by x.question",
+                &[&ask, &questions, &revs],
+            )
+            .await
+            .map_err(err)?;
+        Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+
+    /// `machine` dropped untyped the queued rev `rev` of the answer to `question` of the account's
+    /// card `ask`, which it asked: unqueued while it is the latest rev. Whether it was.
+    pub async fn untold_answer(&self, account: Uuid, machine: Uuid, ask: Uuid, question: &str, rev: i32) -> Result<bool, String> {
+        let changed = self
+            .client()
+            .await?
+            .execute(
+                "update ask_answers x set queued_at = null from asks a
+                  where a.id = x.ask and a.id = $1 and a.account = $2 and a.machine = $3 and x.question = $4 and x.rev = $5
+                    and x.queued_at is not null and not x.dropped and x.rev = (select max(rev) from ask_answers where ask = $1 and question = $4)",
+                &[&ask, &account, &machine, &question, &rev],
+            )
+            .await
+            .map_err(err)?;
+        Ok(changed > 0)
+    }
+
+    /// `machine` dropped untyped the queued rev `rev` of the note of the account's card `ask`, which
+    /// it asked: unqueued while it is the latest rev. Whether it was.
+    pub async fn untold_note(&self, account: Uuid, machine: Uuid, ask: Uuid, rev: i32) -> Result<bool, String> {
+        let changed = self
+            .client()
+            .await?
+            .execute("update asks set note_sent_rev = $4 - 1 where id = $1 and account = $2 and machine = $3 and note_rev = $4 and note_sent_rev >= $4", &[&ask, &account, &machine, &rev])
+            .await
+            .map_err(err)?;
+        Ok(changed > 0)
+    }
+
+    /// Closes the cards `keys` of the account's `scope` that are open, as `how`. Refused, with the
+    /// refusal, when a key names no card of the scope, or a card another live session asked.
+    pub async fn close_asks(&self, account: Uuid, scope: &str, keys: &[String], how: CloseHow, taken: impl Fn(&AskedBy) -> bool) -> Result<Result<(), String>, String> {
+        let mut held = self.transaction_client().await?;
+        let tx = held.as_mut().expect("opened above").transaction().await.map_err(err)?;
+        let rows = tx.query("select key, machine, tab, session, closed_at is null from asks where account = $1 and scope = $2 and key = any($3) for update", &[&account, &scope, &keys]).await.map_err(err)?;
+        for (n, key) in keys.iter().enumerate() {
+            let Some(row) = rows.iter().find(|r| r.get::<_, &str>(0) == key.as_str()) else { return Ok(Err(format!("id {} names no card of this session's scope", n + 1))) };
+            if row.get::<_, bool>(4) && taken(&AskedBy { machine: row.get(1), tab: row.get(2), session: row.get(3) }) {
+                return Ok(Err(crate::asks::taken_refusal(key)));
+            }
+        }
+        let how = match how {
+            CloseHow::Done => "done",
+            CloseHow::Withdrawn => "withdrawn",
+        };
+        tx.execute("update asks set closed_at = now(), closed_by = $4, updated_at = now() where account = $1 and scope = $2 and key = any($3) and closed_at is null", &[&account, &scope, &keys, &how])
+            .await
+            .map_err(err)?;
+        tx.commit().await.map_err(err)?;
+        Ok(Ok(()))
+    }
+
+    /// Closes each open card whose every question has had an answer for a day, then deletes the
+    /// closed cards older than 30 days and those past each account's 100 newest closed. An open card
+    /// never goes. The accounts whose cards changed.
+    pub async fn prune_asks(&self) -> Result<BTreeSet<Uuid>, String> {
+        let client = self.client().await?;
+        let mut changed = BTreeSet::new();
+        for sql in [
+            "update asks a set closed_at = now(), closed_by = 'done', updated_at = now()
+              where a.closed_at is null
+                and (select max(x.at) from ask_answers x where x.ask = a.id and not x.dropped) < now() - interval '24 hours'
+                and not exists (select 1 from jsonb_array_elements(a.card->'qs') q
+                                 where (select x.choice from ask_answers x where x.ask = a.id and x.question = q.value->>'id' and not x.dropped order by x.rev desc limit 1) is null)
+              returning a.account",
+            "delete from asks where closed_at < now() - interval '30 days' returning account",
+            "delete from asks where id in (select id from (select id, row_number() over (partition by account order by closed_at desc) as n from asks where closed_at is not null) newest where n > 100)
+              returning account",
+        ] {
+            changed.extend(client.query(sql, &[]).await.map_err(err)?.iter().map(|r| r.get::<_, Uuid>(0)));
+        }
+        Ok(changed)
     }
 
     /// The account's codes nobody has used yet, newest first.

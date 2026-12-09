@@ -597,6 +597,12 @@ impl Hub {
         self.hold(format!("held:{}:{origin}:{task}", account.id)).await
     }
 
+    /// One telling of Needs you card `card`'s answers and note at a time, from reading what is
+    /// untold to marking it queued.
+    pub async fn hold_telling(&self, card: Uuid) -> tokio::sync::OwnedMutexGuard<()> {
+        self.hold(format!("ask:{card}")).await
+    }
+
     async fn hold(&self, key: String) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
             let mut locks = self.agent_locks.lock().unwrap();
@@ -1479,6 +1485,11 @@ impl Hub {
             HubCall::Act { .. } => return Err("only an agent session on a machine acts".into()),
             HubCall::Confirmations => return json(self.db.confirmations(account.id).await?),
             HubCall::DecideConfirmation { id, approve, entered, reason } => return crate::surface::decide(self, account, &id, approve, entered, reason).await,
+            HubCall::Ask { .. } => return Err("only a Captain or the global orchestrator asks, from its machine".into()),
+            HubCall::Asks { .. } => return json(self.db.asks(account.id, None).await?),
+            HubCall::AnswerAsk { id, reply, version } => return crate::asks::answer(self, account, &id, reply, version).await,
+            HubCall::CloseAsks { .. } => return Err("only the session that asked closes its cards".into()),
+            HubCall::NoticesDropped { .. } => return Err("only a machine says which of its notices it dropped".into()),
             HubCall::Unlock { .. } => return Err("only the app unlocks, on its own connection".into()),
             HubCall::AgentAudit { before, limit } => {
                 let limit = i64::from(limit.unwrap_or(50).clamp(1, 200));

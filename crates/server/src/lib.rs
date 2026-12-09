@@ -1,3 +1,4 @@
+pub mod asks;
 pub mod box_exit;
 pub mod box_gate;
 pub mod boxes;
@@ -117,6 +118,7 @@ pub async fn start(config: Config) -> Result<Running, String> {
     hub.watch_all().await?;
     teams::spawn_tick(&hub);
     scheduler::spawn(&hub);
+    asks::spawn_prune(&hub);
     // Counts of what the hub holds, so memory that grows can be told apart by cause.
     let census = Arc::downgrade(&hub);
     tokio::spawn(async move {

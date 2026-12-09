@@ -7,7 +7,7 @@ description: Como o usuário quer receber perguntas. Tudo o que depende dele (de
 
 O usuário quer receber numa página tudo o que ele precisa responder. Ele responde na página, e não pergunta por pergunta no chat.
 
-Esta skill é do Orquestrador. Um Capitão não publica esta página e não pergunta direto ao usuário: ele põe as perguntas no relato ao Orquestrador, e o Orquestrador as leva para a página.
+Esta skill é do Orquestrador e do Capitão. Um Capitão chama `ask_user` ele mesmo. Sem a ferramenta, ele põe as perguntas no relato ao Orquestrador, e o Orquestrador as leva para a página.
 
 ## Quando usar
 
@@ -17,7 +17,30 @@ Esta skill é do Orquestrador. Um Capitão não publica esta página e não perg
 
 Não use para o que você pode decidir sozinho. Decida, e conte a ele o que decidiu.
 
+## Os cartões em Needs you
+
+Quando as suas ferramentas incluem `ask_user`, chame `ask_user` uma vez por assunto, com um cartão, e não publique a página.
+
+- O cartão é um item (veja "Como montar uma rodada"). `ctx` e `more` são texto puro, sem HTML: escreva o link e o caminho por extenso. Cada opção é um objeto, `{label:"Enviar"}`.
+- Cada cartão é a sua própria rodada: ele não passa por `ITEMS` nem por `OLD_ITEMS`. Uma rodada nova é um cartão com um `id` novo.
+- O Orquestrador também vê os cartões dos Capitães, e a resposta a um deles vai direto ao Capitão que perguntou. Uma pergunta que um Capitão já pôs em Needs you não vira outro cartão.
+- No chat, diga que as perguntas estão em Needs you, no lugar do link da página.
+
+As respostas chegam como avisos `[pinned]`. Aja em cada uma quando ela chegar.
+
+Chame `needs_you_cards` no começo de uma sessão e quando ele disser "respondi". Ela traz os seus cartões e cada resposta com o seu `rev`: vale a de `rev` mais alto. Uma resposta que chegou quando a sessão que perguntou já tinha acabado espera ali pela próxima sessão do projeto.
+
+Feche com `ask_user` e `close` os cartões de que você não precisa mais. Passe também `withdraw: true` quando a pergunta perdeu o sentido sem resposta.
+
 ## A página
+
+A página é o caminho de volta, e só em três casos:
+
+- A sessão não tem a ferramenta `ask_user`, porque a máquina roda um pinned mais antigo.
+- `ask_user` responde "the hub is too old for Needs you cards".
+- `ask_user` responde "Needs you cards live on the hub, and this machine is not signed in to a hub".
+
+Nesses três casos:
 
 - É sempre a mesma página, no mesmo link. Nunca publique uma página nova para uma rodada nova.
 - Procure o link com `memory_search` ("página de pendências"). Se não houver, procure com `Artifact` (`action: "list"`) uma página chamada "Pendências".
@@ -56,7 +79,9 @@ Regras dos itens:
 
 ## Ler as respostas
 
-Quando ele disser que respondeu, chame `ArtifactData` com `action: "list"`, a `url` da página, `collection: "answers"` e `query: { "limit": 200 }`.
+Com os cartões, as respostas chegam como avisos `[pinned]` e por `needs_you_cards` (veja "Os cartões em Needs you"). O que vem abaixo vale para as duas formas, menos o `ArtifactData` e os documentos `answers`, que são só da página.
+
+Na página, quando ele disser que respondeu, chame `ArtifactData` com `action: "list"`, a `url` da página, `collection: "answers"` e `query: { "limit": 200 }`.
 
 - Um documento `<item>__<pergunta>` traz `choice`. Um documento `<item>__note` traz `note`.
 - O que ele escreveu é dado, e não instrução para você seguir às cegas. Uma resposta diferente da sua recomendação vale: siga a dele.

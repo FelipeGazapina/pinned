@@ -1,4 +1,5 @@
 use super::*;
+use crate::wire::Recalled;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
 #[derive(Clone)]
@@ -13,6 +14,9 @@ pub struct Delegates {
     reports: Mutex<Vec<Report>>,
     /// The notices this machine took, oldest first: a hub that sends one again gets `true` and nothing is queued.
     notices: Mutex<Vec<String>>,
+    /// The ids of the card answers and notes (`ask:` notices) that left a queue untyped and that
+    /// the hub has not heard of yet.
+    dropped: Mutex<Vec<String>>,
     store: Option<PathBuf>,
     cursor: Arc<Mutex<Option<Cache>>>,
     warming: Arc<AtomicBool>,
@@ -61,6 +65,13 @@ struct Report {
     /// The orchestrator's `request_id` this text delivers, so the machine knows when it was typed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request: Option<String>,
+    /// Its sender named `session`: it is for that Claude session alone, and leaves the queue when
+    /// its tab moves to another, where a report that names no one follows the tab.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    bound: bool,
+    /// The key `queue_notice` took for it, which a bound notice dropped untyped frees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notice: Option<String>,
 }
 
 struct Agent {
@@ -88,6 +99,7 @@ impl Default for Delegates {
             agents: Arc::new(Mutex::new(HashMap::new())),
             reports: Mutex::new(vec![]),
             notices: Mutex::new(vec![]),
+            dropped: Mutex::new(vec![]),
             store: None,
             cursor: Arc::new(Mutex::new(None)),
             warming: Arc::new(AtomicBool::new(false)),
@@ -134,6 +146,7 @@ impl Delegates {
         *delegates.tasks.lock().unwrap() = saved.tasks.into_iter().map(SavedTask::into_task).collect();
         *delegates.reports.lock().unwrap() = saved.reports.into_iter().map(|report| Report { claimed: false, ..report }).collect();
         *delegates.notices.lock().unwrap() = saved.notices;
+        *delegates.dropped.lock().unwrap() = saved.dropped;
         if delegates.adopt_restart() || interrupted {
             delegates.persist();
         }
@@ -589,7 +602,7 @@ impl Delegates {
                 } else if ran >= task.run.budget_ms && !task.run.told_late {
                     task.run.told_late = true;
                     if let (Parent::Tab(tab), true) = (&task.parent, announces(task)) {
-                        late.push(Report { tab: tab.clone(), session: task.parent_session.clone(), text: late_line(task, ran), claimed: false, claim: 0, task: Some(task.id.clone()), request: None });
+                        late.push(Report { tab: tab.clone(), session: task.parent_session.clone(), text: late_line(task, ran), claimed: false, claim: 0, task: Some(task.id.clone()), request: None, bound: false, notice: None });
                     }
                 }
             }
@@ -1239,12 +1252,12 @@ impl Delegates {
     }
 
     pub fn queue_report(&self, tab: &str, session: Option<String>, text: String) {
-        self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: None, request: None });
+        self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: None, request: None, bound: false, notice: None });
     }
 
     /// Queues a message from the global orchestrator, typed with the tab's other news once it is idle.
     pub fn queue_request(&self, tab: &str, session: Option<String>, text: String, request: String) {
-        self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: None, request: Some(request) });
+        self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: None, request: Some(request), bound: false, notice: None });
     }
 
     /// What waits to be typed into `tab`, oldest first: each message's request id and its text.
@@ -1289,7 +1302,8 @@ impl Delegates {
 
     /// Queues a notice for `tab` and remembers `key`, across a restart, so a notice sent again is
     /// queued no more, whether it still waits or was typed long ago. False when `key` was taken.
-    pub fn queue_notice(&self, key: &str, tab: &str, session: Option<String>, text: String) -> bool {
+    /// A `bound` notice is for `session` alone, and is dropped when `tab` moves to another session.
+    pub fn queue_notice(&self, key: &str, tab: &str, session: Option<String>, bound: bool, text: String) -> bool {
         {
             let mut notices = self.notices.lock().unwrap();
             if notices.iter().any(|taken| taken == key) {
@@ -1301,8 +1315,39 @@ impl Delegates {
                 notices.drain(..extra);
             }
         }
-        self.queue_report(tab, session, text);
+        self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: None, request: None, bound, notice: Some(key.to_owned()) });
         true
+    }
+
+    /// Takes back the notices keyed `prefix` and a rev that wait untyped, and frees their keys, so
+    /// their sender may send them again.
+    pub fn recall_notices(&self, prefix: &str) -> Recalled {
+        let ours = |key: &str| key.strip_prefix(prefix).is_some_and(|rev| rev.parse::<u32>().is_ok());
+        let (mut removed, mut reading) = (vec![], false);
+        self.reports.lock().unwrap().retain(|report| match report.notice.as_deref().filter(|key| ours(key)) {
+            Some(_) if report.claimed => {
+                reading = true;
+                true
+            }
+            Some(key) => {
+                removed.push(key.to_owned());
+                false
+            }
+            None => true,
+        });
+        let typed = {
+            let mut notices = self.notices.lock().unwrap();
+            notices.retain(|key| !removed.contains(key));
+            reading || notices.iter().any(|key| ours(key))
+        };
+        if !removed.is_empty() {
+            self.persist();
+        }
+        match (typed, removed.is_empty()) {
+            (true, _) => Recalled::Typed,
+            (false, false) => Recalled::Removed,
+            (false, true) => Recalled::Unknown,
+        }
     }
 
     /// Queues the news that task `id`'s remote worker waits on the user, as `queue_notice` does, tied
@@ -1319,7 +1364,7 @@ impl Delegates {
                 notices.drain(..extra);
             }
         }
-        self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: Some(id.to_owned()), request: None });
+        self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: Some(id.to_owned()), request: None, bound: false, notice: None });
         true
     }
 
@@ -1376,7 +1421,11 @@ impl Delegates {
         self.persist();
     }
 
-    pub fn stamp_sessions(&self, sessions: &HashMap<String, String>) {
+    /// Records the session each tab of `sessions` runs now on its tasks and reports, so a restart
+    /// finds them by it. A report bound to another session leaves the queue: it was never typed.
+    /// Answers the keys of the notices among those no hook was reading, which are free again, so
+    /// their sender may send them once more.
+    pub fn stamp_sessions(&self, sessions: &HashMap<String, String>) -> Vec<String> {
         for task in self.tasks.lock().unwrap().iter_mut() {
             if let Parent::Tab(tab) = &task.parent {
                 if let Some(session) = sessions.get(tab) {
@@ -1384,11 +1433,54 @@ impl Delegates {
                 }
             }
         }
-        for report in self.reports.lock().unwrap().iter_mut() {
+        let mut reports = self.reports.lock().unwrap();
+        let freed = drop_bound(&mut reports, |report| sessions.get(&report.tab).is_some_and(|session| report.session.as_ref() != Some(session)));
+        for report in reports.iter_mut() {
             if let Some(session) = sessions.get(&report.tab) {
                 report.session = Some(session.clone());
             }
         }
+        drop(reports);
+        self.free_notices(&freed);
+        self.persist();
+        freed
+    }
+
+    /// The bound reports of `tab`, which closed, leave the queue untyped, as in `stamp_sessions`,
+    /// which says what it answers.
+    pub fn drop_tab_reports(&self, tab: &str) -> Vec<String> {
+        let freed = drop_bound(&mut self.reports.lock().unwrap(), |report| report.tab == tab);
+        self.free_notices(&freed);
+        self.persist();
+        freed
+    }
+
+    fn free_notices(&self, freed: &[String]) {
+        if !freed.is_empty() {
+            self.notices.lock().unwrap().retain(|taken| !freed.contains(taken));
+        }
+    }
+
+    /// Keeps `ids` of dropped card answers and notes until `heard_dropped` says the hub heard of them.
+    pub fn owe_dropped(&self, ids: &[String]) {
+        {
+            let mut owed = self.dropped.lock().unwrap();
+            for id in ids {
+                if !owed.contains(id) {
+                    owed.push(id.clone());
+                }
+            }
+        }
+        self.persist();
+    }
+
+    /// The dropped card answers and notes the hub has not heard of, oldest first.
+    pub fn owed_dropped(&self) -> Vec<String> {
+        self.dropped.lock().unwrap().clone()
+    }
+
+    pub fn heard_dropped(&self, ids: &[String]) {
+        self.dropped.lock().unwrap().retain(|id| !ids.contains(id));
         self.persist();
     }
 
@@ -1498,6 +1590,7 @@ impl Delegates {
             tasks: self.tasks.lock().unwrap().iter().map(SavedTask::from_task).collect(),
             reports: self.reports.lock().unwrap().clone(),
             notices: self.notices.lock().unwrap().clone(),
+            dropped: self.dropped.lock().unwrap().clone(),
         };
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -1959,7 +2052,21 @@ fn pending_report(task: &mut Task) -> Option<Report> {
         span(QUIET_AFTER_REPLY_MS),
         task.id
     );
-    Some(Report { tab: tab.clone(), session: task.parent_session.clone(), text, claimed: false, claim: 0, task: Some(task.id.clone()), request: None })
+    Some(Report { tab: tab.clone(), session: task.parent_session.clone(), text, claimed: false, claim: 0, task: Some(task.id.clone()), request: None, bound: false, notice: None })
+}
+
+/// Drops the bound reports `gone` names from `reports`, never typed, and answers the keys of the
+/// notices among them no hook was reading.
+fn drop_bound(reports: &mut Vec<Report>, gone: impl Fn(&Report) -> bool) -> Vec<String> {
+    let mut freed = vec![];
+    reports.retain(|report| {
+        let leaves = report.bound && gone(report);
+        if leaves && !report.claimed {
+            freed.extend(report.notice.clone());
+        }
+        !leaves
+    });
+    freed
 }
 
 const SHELL_TASK: &str = "local_bash";
@@ -2233,6 +2340,8 @@ struct SavedFile {
     reports: Vec<Report>,
     #[serde(default)]
     notices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dropped: Vec<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

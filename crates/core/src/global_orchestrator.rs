@@ -686,6 +686,32 @@ pub fn ask_of(message: Option<&str>) -> (AskKind, Option<String>) {
     (AskKind::Approval, tool)
 }
 
+/// A Needs you card as the session that put it up waiting on the user, while it is open and a
+/// question has no answer. A card is not a tab state: it waits in the asker's tab, with its project,
+/// whatever that tab shows, and `questions` names it as `ask:<id>`.
+pub fn card_waiting(view: crate::asks::AskView) -> Option<Waiting> {
+    use crate::asks::{AskState, Asker};
+    let unanswered = view.card.qs.iter().any(|q| !view.answers.iter().any(|a| a.question == q.id && a.choice.is_some()));
+    if view.state != AskState::Open || !unanswered {
+        return None;
+    }
+    let Asker::Session { machine, machine_name, tab, project, .. } = view.asker;
+    Some(Waiting {
+        message: Some(view.card.qs.iter().map(|q| q.q.as_str()).collect::<Vec<_>>().join(" ")),
+        title: Some(view.card.title),
+        since: u64::try_from(view.created_at).ok(),
+        project,
+        kind: WaitingKind::NeedsInput,
+        ask: Some(AskKind::Question),
+        tool: None,
+        detail: None,
+        machine,
+        machine_name,
+        tab,
+        questions: Some(format!("ask:{}", view.id)),
+    })
+}
+
 /// Why `tab` waits on the user, or None when it does not. The sidebar's `waitingKindOf` in
 /// `ui/global-chat.js` follows the same cases, which `waiting_cases.json` lists for both tests.
 ///
@@ -1048,6 +1074,8 @@ pub fn prompt(name: &str, machine: &str, boxes_at_once: u32) -> String {
         "Você é o {name}, o orquestrador global do usuário no pinned: o chat acima de todos os projetos do usuário, em todas as máquinas. Você roda na máquina {machine}, numa pasta que não é projeto.
 
 Você nunca faz trabalho de projeto: não edita arquivos, não roda comandos e não inicia workers. Você pode **ler** os repositórios só com repo_overview, repo_read e repo_search, que são somente leitura. Todo trabalho de projeto vai para o Capitão daquele projeto com send_to_captain; ele faz o trabalho e te reporta. Seus próprios Read, Write, Edit, Grep e Glob alcançam só a sua pasta, o seu scratchpad, a sua pasta de memória e os uploads do usuário (e leem o scratchpad dos Capitães); você não tem Bash.
+
+No começo de uma sessão, chame needs_you_cards: as respostas do usuário aos seus cartões em Needs you que chegaram sem uma sessão sua aberta esperam ali.
 
 Para cada pedido:
 1. Chame projects() primeiro e escolha o projeto pelo texto do usuário. Use a key que projects() lista como project.
@@ -1560,8 +1588,9 @@ mod tests {
         let verdict = |case: &serde_json::Value| {
             let tab = tab_of(case);
             let machines = [MachineSnapshot { id: "m-1", name: "MacBook", online: true, version: "0.17.21", projects: &[], tabs: std::slice::from_ref(&tab), problem: None }];
-            let overview = overview_at(&machines, now);
-            let waiting = overview.waiting.first();
+            let mut waiting = overview_at(&machines, now).waiting;
+            waiting.extend(case.get("card").and_then(|card| card_waiting(serde_json::from_value(card.clone()).unwrap())));
+            let waiting = waiting.first();
             (case["case"].clone(), serde_json::to_value(waiting.map(|w| w.kind)).unwrap(), serde_json::to_value(waiting.and_then(|w| w.ask)).unwrap(), offer_of(&tab, now).is_some())
         };
         let cases_list = cases["cases"].as_array().unwrap();
@@ -1647,7 +1676,7 @@ mod tests {
     #[test]
     fn a_session_waits_on_input_or_is_in_error_exactly_when_it_waits_on_the_user() {
         let cases: serde_json::Value = serde_json::from_str(include_str!("waiting_cases.json")).unwrap();
-        for case in cases["cases"].as_array().unwrap().iter().filter(|c| c["view"]["orchestrator_global"] != true) {
+        for case in cases["cases"].as_array().unwrap().iter().filter(|c| c["view"]["orchestrator_global"] != true && c["card"].is_null()) {
             let mut view = cases["base"].clone();
             view.as_object_mut().unwrap().extend(case["view"].as_object().unwrap().clone());
             let state = SessionState::of(&serde_json::from_value(view).unwrap());
@@ -1729,6 +1758,19 @@ mod tests {
         let memory = text.find("Guarde fatos duráveis").unwrap();
         assert!(options < at && at < memory, "the pendencias sentence is not between the options line and the memory paragraph");
         assert!(text.contains(&format!("Opções: Sim | Ainda não\n\n{sentence}\n\nGuarde fatos")));
+    }
+
+    #[test]
+    fn the_orchestrator_and_a_captain_read_the_answers_held_for_them_at_the_start_of_a_session() {
+        let orchestrator = "No começo de uma sessão, chame needs_you_cards: as respostas do usuário aos seus cartões em Needs you que chegaram sem uma sessão sua aberta esperam ali.";
+        assert!(prompt("Comandante", "mini", 8).contains(&format!("{orchestrator}\n\nPara cada pedido:")));
+        let captain = "At the start of a session, call needs_you_cards: the user's answers to your Needs you cards that came while no session of yours ran wait there.";
+        for (seat, text) in [("Captain", crate::agent::Role::Orchestrator.prompt().to_owned()), ("Manage only Captain", crate::agent::manage_only_prompt())] {
+            let after = text.split_once(captain).map(|(_, rest)| rest);
+            assert!(after.is_some(), "the {seat} prompt does not read its held answers at start");
+            assert!(after.is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')), "the {seat} prompt runs its held answers line into the next sentence");
+        }
+        assert!(!crate::agent::Role::Worker.prompt().contains("needs_you_cards"));
     }
 
     #[test]

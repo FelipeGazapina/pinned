@@ -918,6 +918,11 @@ pub enum Call {
         text: String,
         id: String,
     },
+    /// `{ question: Recalled }`. Takes back the notices of the answers to `questions` of the hub's
+    /// card `card` (ids `ask:<card>:<question>:<rev>`) that the hub sent as `tab` and that wait
+    /// untyped, as the card was replaced and those questions changed. Frees the key of each one
+    /// taken back. An older machine refuses it.
+    RecallNotices { tab: TabId, card: String, questions: Vec<String> },
     /// `Vec<mcp::Server>`: the MCP servers Claude Code sessions here load under `account`, else the
     /// account of the project at `path`, else the default one. User and local scope come from that
     /// account's `.claude.json`, project scope from `path`'s `.mcp.json`. Each names its program or
@@ -936,6 +941,18 @@ pub enum Call {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
     },
+}
+
+/// What `Call::RecallNotices` did with the notices of one question's answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recalled {
+    /// Each one waited untyped and left the queue.
+    Removed,
+    /// One was typed, or a hook is reading it: the session may have read the answer.
+    Typed,
+    /// None was queued as that tab, or the machine forgot it long ago.
+    Unknown,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -960,6 +977,7 @@ impl Call {
             self,
             Call::ActFor { .. }
                 | Call::Notice { .. }
+                | Call::RecallNotices { .. }
                 | Call::RunNow { .. }
                 | Call::OpenRun { .. }
                 | Call::Deliver { .. }
@@ -1715,6 +1733,47 @@ pub enum HubCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// From a machine, for the global orchestrator or a Captain in `tab`: puts `card` on Needs you,
+    /// or replaces the open card of the same id in its scope. `repo` is the repo key of a Captain's
+    /// project, which names it on every machine. `asks::checked` first.
+    Ask {
+        tab: TabId,
+        card: crate::asks::AskCard,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+    },
+    /// `Vec<asks::AskView>`: from a signed-in client, the account's cards; from a machine, those of
+    /// the scope of the session in `tab`.
+    Asks {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<TabId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+    },
+    /// From a signed-in client: the user's answer to card `id` (`AskView::id`), which goes to the
+    /// session that asked. `version` is the `AskView::version` the user read: the hub refuses the
+    /// answer once the card moved past it. An app that predates it sends none, and is answered by
+    /// the card as it reads now.
+    AnswerAsk {
+        id: String,
+        reply: crate::asks::AskReply,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<u32>,
+    },
+    /// From a machine: closes the cards `ids` (`AskCard::id`) of the scope of the session in `tab`,
+    /// as done, or as withdrawn when the question went stale.
+    CloseAsks {
+        tab: TabId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        withdraw: bool,
+    },
+    /// From a machine: the ids of the `Call::Notice`s of card answers and notes (`ask:…`) it queued
+    /// for a Claude session and dropped untyped once their tab moved to another session. The hub
+    /// holds each again for the session its card names. An older hub refuses it and keeps them queued.
+    NoticesDropped { ids: Vec<String> },
     /// From a signed-in client: `surface::Unlocked`, once `password` is the account's. Until its
     /// `until`, this connection runs the calls only the owner makes.
     Unlock { password: String },
@@ -2125,6 +2184,8 @@ pub enum ToClient {
     SessionMarks { marks: Vec<crate::marks::SessionMarks> },
     /// The agents' actions waiting on the user's approval, after `Hello` and after any change.
     Confirmations { items: Vec<crate::surface::Confirmation> },
+    /// The account's Needs you cards, after `Hello` and after any change.
+    Asks { items: Vec<crate::asks::AskView> },
     /// A change on team `team`, to the clients of its members that listed their teams.
     ///
     /// `{"type":"team","team":"6f1c…","event":{"kind":"call_opened","call":{…}}}`
@@ -2181,6 +2242,57 @@ mod tests {
         assert_eq!(serde_json::to_value(&frame).unwrap(), expected);
         let parsed: T = serde_json::from_value(expected.clone()).unwrap();
         assert_eq!(serde_json::to_value(parsed).unwrap(), expected);
+    }
+
+    #[test]
+    fn the_needs_you_card_calls_round_trip() {
+        use crate::asks::{AskCard, AskQuestion, AskReply};
+        use crate::questions::QOption;
+        let opt = |label: &str| QOption { label: label.into(), description: None, recommended: false };
+        let card = AskCard {
+            id: "r5-aviso".into(),
+            group: "acme".into(),
+            tag: None,
+            title: "Send the notice?".into(),
+            ctx: vec!["The fix shipped.".into()],
+            more: vec![],
+            qs: vec![AskQuestion { id: "send".into(), q: "Send it?".into(), opts: vec![opt("Send"), opt("Not yet")], rec: None }],
+        };
+        let card_json = json!({ "id": "r5-aviso", "group": "acme", "title": "Send the notice?", "ctx": ["The fix shipped."], "qs": [{ "id": "send", "q": "Send it?", "opts": [{ "label": "Send" }, { "label": "Not yet" }] }] });
+        round_trip(HubCall::Ask { tab: "tab-2".into(), card: card.clone(), repo: Some("github.com/acme/site".into()) }, json!({ "cmd": "ask", "tab": "tab-2", "card": card_json, "repo": "github.com/acme/site" }));
+        round_trip(HubCall::Ask { tab: "tab-2".into(), card, repo: None }, json!({ "cmd": "ask", "tab": "tab-2", "card": card_json }));
+        round_trip(HubCall::Asks { tab: None, repo: None }, json!({ "cmd": "asks" }));
+        round_trip(HubCall::Asks { tab: Some("tab-2".into()), repo: Some("github.com/acme/site".into()) }, json!({ "cmd": "asks", "tab": "tab-2", "repo": "github.com/acme/site" }));
+        round_trip(
+            HubCall::AnswerAsk { id: "6f1c".into(), reply: AskReply::Choice { question: "send".into(), option: Some(0) }, version: None },
+            json!({ "cmd": "answer_ask", "id": "6f1c", "reply": { "kind": "choice", "question": "send", "option": 0 } }),
+        );
+        round_trip(HubCall::CloseAsks { tab: "tab-2".into(), repo: None, ids: vec!["r5-aviso".into()], withdraw: false }, json!({ "cmd": "close_asks", "tab": "tab-2", "ids": ["r5-aviso"] }));
+        round_trip(HubCall::CloseAsks { tab: "tab-2".into(), repo: None, ids: vec!["r5-aviso".into()], withdraw: true }, json!({ "cmd": "close_asks", "tab": "tab-2", "ids": ["r5-aviso"], "withdraw": true }));
+        round_trip(ToClient::Asks { items: vec![] }, json!({ "type": "asks", "items": [] }));
+    }
+
+    #[test]
+    fn a_machine_names_the_notices_a_clear_dropped_untyped() {
+        let sent = json!({ "cmd": "notices_dropped", "ids": ["ask:6f1c:send:2", "ask:6f1c:_note:1"] });
+        let call: HubCall = serde_json::from_value(sent.clone()).expect("a hub reads notices_dropped");
+        assert_eq!(serde_json::to_value(call).unwrap(), sent);
+    }
+
+    #[test]
+    fn the_hub_names_the_card_and_questions_whose_untyped_answers_a_tab_takes_back() {
+        let sent = json!({ "cmd": "recall_notices", "tab": "tab-2", "card": "6f1c", "questions": ["send", "when"] });
+        let call: Call = serde_json::from_value(sent.clone()).expect("a machine reads recall_notices");
+        assert!(call.only_the_hub_sends(), "a client never sends it");
+        assert_eq!(serde_json::to_value(call).unwrap(), sent);
+    }
+
+    #[test]
+    fn an_answer_names_the_version_of_the_card_it_answers_and_an_older_apps_names_none() {
+        let reply = json!({ "kind": "choice", "question": "send", "option": 1 });
+        for call in [json!({ "cmd": "answer_ask", "id": "6f1c", "reply": reply, "version": 3 }), json!({ "cmd": "answer_ask", "id": "6f1c", "reply": reply })] {
+            assert_eq!(serde_json::to_value(serde_json::from_value::<HubCall>(call.clone()).unwrap()).unwrap(), call);
+        }
     }
 
     #[test]
