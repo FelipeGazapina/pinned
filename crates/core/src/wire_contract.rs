@@ -1711,4 +1711,60 @@ A\tcrates/core/wire-contract/0.14.0.json
             }]
         );
     }
+
+    #[test]
+    fn a_type_beside_a_ref_does_not_widen_what_the_ref_accepts() {
+        let old = serde_json::json!({ "$defs": { "T": { "type": ["string", "null"] } }, "$ref": "#/$defs/T" });
+        let new = serde_json::json!({
+            "$defs": { "T": { "type": "string" } },
+            "$ref": "#/$defs/T",
+            "type": ["string", "null"]
+        });
+        assert_eq!(
+            diff(&contract("0.18.15", vec![("T", old)], vec![]), &contract("0.18.16", vec![("T", new)], vec![])),
+            vec![Break {
+                version: "0.18.15".into(),
+                direction: "inbound".into(),
+                path: "T".into(),
+                kind: "type_change".into(),
+                impact: "apps 0.18.15 send `T` as null|string; this hub reads it as string".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_ref_to_false_accepts_nothing_whatever_sits_beside_it() {
+        let old = serde_json::json!({ "$defs": { "T": { "type": "string" } }, "$ref": "#/$defs/T" });
+        let new = serde_json::json!({ "$defs": { "T": false }, "$ref": "#/$defs/T", "type": "string" });
+        assert_eq!(
+            diff(&contract("0.18.15", vec![("T", old)], vec![]), &contract("0.18.16", vec![("T", new)], vec![])),
+            vec![Break {
+                version: "0.18.15".into(),
+                direction: "inbound".into(),
+                path: "T".into(),
+                kind: "type_change".into(),
+                impact: "apps 0.18.15 send `T` as string; this hub reads it as any".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn an_all_of_beside_a_ref_to_the_same_def_ends() {
+        let old = serde_json::json!({ "type": "integer" });
+        let new = serde_json::json!({
+            "$defs": { "A": { "type": "string" } },
+            "$ref": "#/$defs/A",
+            "allOf": [{ "$ref": "#/$defs/A" }]
+        });
+        assert_eq!(
+            diff(&contract("0.18.15", vec![("A", old)], vec![]), &contract("0.18.16", vec![("A", new)], vec![])),
+            vec![Break {
+                version: "0.18.15".into(),
+                direction: "inbound".into(),
+                path: "A".into(),
+                kind: "type_change".into(),
+                impact: "apps 0.18.15 send `A` as integer; this hub reads it as string".into(),
+            }]
+        );
+    }
 }
