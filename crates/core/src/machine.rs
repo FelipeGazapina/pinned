@@ -6435,8 +6435,9 @@ impl Machine {
         Ok(folder)
     }
 
-    /// Queues `text` for the session in `tab`, or in the tab that now runs Claude session
-    /// `session`, as worker reports are queued: typed once it is idle. False when no tab has it.
+    /// Queues `text` for Claude session `session`, in `tab` or in the tab that runs it now, as worker
+    /// reports are queued: typed once it is idle. With no `session`, for whatever `tab` runs. False
+    /// when no tab runs `session`, though `tab` runs another, so the sender holds it.
     /// A notice already taken, as `tab` and `id`, answers true and queues nothing, however long ago
     /// it was typed and across a restart.
     fn notice(&self, tab: &str, session: Option<String>, text: String, id: &str) -> bool {
@@ -6446,13 +6447,14 @@ impl Machine {
         }
         let found = {
             let tabs = self.tabs.lock().unwrap();
-            match tabs.get(tab) {
+            let runs = |t: &Tab| session.is_none() || t.claude_session == session;
+            match tabs.get(tab).filter(|t| runs(t)) {
                 Some(t) => Some((tab.to_owned(), t.claude_session.clone())),
                 None => session.as_deref().and_then(|session| tabs.iter().find(|(_, t)| t.claude_session.as_deref() == Some(session)).map(|(id, t)| (id.clone(), t.claude_session.clone()))),
             }
         };
         let Some((tab, running)) = found else { return false };
-        if self.delegates.queue_notice(&key, &tab, running.or(session), text) {
+        if self.delegates.queue_notice(&key, &tab, running, text) {
             self.emit_tabs();
         }
         self.arm_delegate_pass();
