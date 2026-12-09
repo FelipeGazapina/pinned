@@ -6436,8 +6436,9 @@ impl Machine {
     }
 
     /// Queues `text` for Claude session `session`, in `tab` or in the tab that runs it now, as worker
-    /// reports are queued: typed once it is idle. With no `session`, for whatever `tab` runs. False
-    /// when no tab runs `session`, though `tab` runs another, so the sender holds it.
+    /// reports are queued: typed once it is idle, and dropped untyped if the tab moves to another
+    /// session first. With no `session`, for whatever `tab` runs. False when no tab runs `session`,
+    /// though `tab` runs another, so the sender holds it.
     /// A notice already taken, as `tab` and `id`, answers true and queues nothing, however long ago
     /// it was typed and across a restart.
     fn notice(&self, tab: &str, session: Option<String>, text: String, id: &str) -> bool {
@@ -6454,7 +6455,7 @@ impl Machine {
             }
         };
         let Some((tab, running)) = found else { return false };
-        if self.delegates.queue_notice(&key, &tab, running, text) {
+        if self.delegates.queue_notice(&key, &tab, running, session.is_some(), text) {
             self.emit_tabs();
         }
         self.arm_delegate_pass();
@@ -22720,7 +22721,7 @@ Review each worker's diff before you accept its work.";
     fn the_notices_a_machine_remembers_are_the_newest_few_thousand() {
         let d = crate::delegate::Delegates::default();
         for n in 0..4001 {
-            assert!(d.queue_notice(&format!("t/{n}"), "t", None, format!("n{n}")));
+            assert!(d.queue_notice(&format!("t/{n}"), "t", None, false, format!("n{n}")));
         }
         assert!(!d.took_notice("t/0"), "the oldest id was kept");
         assert!(d.took_notice("t/4000"));
