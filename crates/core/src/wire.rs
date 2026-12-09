@@ -175,6 +175,10 @@ pub struct TabView {
     /// thread there delegated here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawned_on: Option<MachineId>,
+    /// The agent session whose act opened this tab: its tab on this machine, or empty for one on
+    /// another machine. Such a tab is no session the user opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_by: Option<TabId>,
     /// The tab is the account's global orchestrator, the chat above every project's Capitão. Its
     /// `role` is empty, so an older app shows it as a plain thread.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -411,6 +415,13 @@ pub enum Call {
         sender: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         busy: Option<BusyPolicy>,
+        /// The sender is the user, or their global orchestrator in Full access on the machine that
+        /// hosts it: a Capitão it opens, or one open that runs no session and starts on it, skips
+        /// its permission prompts. Without it, a Capitão in Full access refuses the message and
+        /// keeps its mode. Through `act` one it opens follows the caller's own session. A running
+        /// Capitão keeps its mode.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bypass: bool,
     },
     /// `{ project, queue }`: what waits to be typed into the Capitão of the project at `path`, in
     /// the order it will be typed. Each item has its `position`, `request_id`, `sender`, `at` (Unix
@@ -886,7 +897,17 @@ pub enum Call {
     /// What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this
     /// machine, as the hub passes on that session's `act`. A call that starts a session holds it to
     /// the caller's delegation limits (`surface::Action::starts_work`).
-    ActFor { caller: TabId, call: Value },
+    /// A session asking from another machine is no tab here, so `caller` is empty and the hub says
+    /// who it is: `full`, it may hand on Full access; `global`, it is the user's global orchestrator
+    /// in Full access, on the machine that hosts it.
+    ActFor {
+        caller: TabId,
+        call: Value,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        full: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        global: bool,
+    },
     /// `true` once `text` is queued for the tab, as worker reports are: typed once its session is
     /// idle. A `tab` gone since, as after a restart, is found by its Claude `session`. `false` when
     /// no tab has it. A repeat of `id` queues nothing.
@@ -1591,7 +1612,7 @@ pub enum HubCall {
     /// From a machine: the started task's JSON. Runs `request` on the machine or in the Upstash Box
     /// its target names, for the asking machine's tab `tab`, whose own id for the task is `task`.
     /// `repo` is the caller's git origin, which the worker's checkout is found or cloned by;
-    /// `access` is the widest the caller may hand a child; `delegator` and `limits` are who asked
+    /// `access` is the one the caller settled for this worker from its request; `delegator` and `limits` are who asked
     /// and the limits it runs under, which the worker is held to and recorded with.
     Delegate {
         tab: TabId,
@@ -2311,6 +2332,7 @@ mod tests {
             role: None,
             spawned_by: None,
             spawned_on: None,
+            opened_by: None,
             orchestrator_global: false,
             taste_chat: false,
             orchestrator_turn: false,
@@ -2447,11 +2469,11 @@ mod tests {
     #[test]
     fn global_orchestrator_calls_keep_their_wire_shape() {
         round_trip(
-            Call::Enqueue { path: "/w/site".into(), text: "Ship the form.".into(), request_id: "r-1".into(), sender: "Orchestrator".into(), busy: Some(BusyPolicy::Refuse) },
-            json!({ "cmd": "enqueue", "path": "/w/site", "text": "Ship the form.", "request_id": "r-1", "sender": "Orchestrator", "busy": "refuse" }),
+            Call::Enqueue { path: "/w/site".into(), text: "Ship the form.".into(), request_id: "r-1".into(), sender: "Orchestrator".into(), busy: Some(BusyPolicy::Refuse), bypass: true },
+            json!({ "cmd": "enqueue", "path": "/w/site", "text": "Ship the form.", "request_id": "r-1", "sender": "Orchestrator", "busy": "refuse", "bypass": true }),
         );
         let bare: Call = serde_json::from_value(json!({ "cmd": "enqueue", "path": "/w/site", "text": "x", "request_id": "r-2" })).unwrap();
-        assert_eq!(bare, Call::Enqueue { path: "/w/site".into(), text: "x".into(), request_id: "r-2".into(), sender: String::new(), busy: None });
+        assert_eq!(bare, Call::Enqueue { path: "/w/site".into(), text: "x".into(), request_id: "r-2".into(), sender: String::new(), busy: None, bypass: false });
         round_trip(Call::OpenGlobalOrchestrator, json!({ "cmd": "open_global_orchestrator" }));
         round_trip(Call::GlobalOrchestratorSettings, json!({ "cmd": "global_orchestrator_settings" }));
         let partial: Call = serde_json::from_value(json!({ "cmd": "set_global_orchestrator_settings", "settings": { "name": "Almirante", "host": true } })).unwrap();
@@ -2491,7 +2513,7 @@ mod tests {
             target_tier: crate::escalation::Decider::Orchestrator,
             target_machine: None,
             target_tab: None,
-            subject: crate::escalation::Subject::GuardedCommand { command: "git push --force".into(), label: "force-push".into() },
+            subject: crate::escalation::Subject::GuardedCommand { command: "git push --force".into(), label: "force-push".into(), paths: vec![], decider: None },
             captain_note: None,
         };
         round_trip(
@@ -2505,6 +2527,38 @@ mod tests {
                 decision: crate::escalation::Decision::Allow { note: None },
             },
             json!({ "cmd": "escalation_decision", "id": "esc-1", "tier": "orchestrator", "decision": { "kind": "allow" } }),
+        );
+    }
+
+    #[test]
+    fn a_held_delete_carries_its_paths_and_its_deciding_tier_on_the_wire() {
+        use crate::escalation::{Decider, RelayEscalation, Subject};
+        let esc = RelayEscalation {
+            id: "esc-2".into(),
+            origin_machine: "m1".into(),
+            origin_machine_name: "MacBook".into(),
+            origin_tab: "tab-1".into(),
+            project: "/w/site".into(),
+            requester_title: "Fix".into(),
+            requester_is_captain: false,
+            target_tier: Decider::Captain,
+            target_machine: None,
+            target_tab: None,
+            subject: Subject::GuardedCommand {
+                command: "rm -rf /tmp/pgdata /tmp/cache".into(),
+                label: "delete outside the worktree".into(),
+                paths: vec!["/tmp/pgdata".into(), "/tmp/cache".into()],
+                decider: Some(Decider::Captain),
+            },
+            captain_note: None,
+        };
+        round_trip(
+            Call::EscalationRequest { escalation: esc },
+            json!({ "cmd": "escalation_request", "escalation": {
+                "id": "esc-2", "origin_machine": "m1", "origin_machine_name": "MacBook", "origin_tab": "tab-1", "project": "/w/site",
+                "requester_title": "Fix", "requester_is_captain": false, "target_tier": "captain",
+                "subject": { "kind": "guarded_command", "command": "rm -rf /tmp/pgdata /tmp/cache", "label": "delete outside the worktree", "paths": ["/tmp/pgdata", "/tmp/cache"], "decider": "captain" }
+            } }),
         );
     }
 

@@ -130,7 +130,7 @@ const SYNC: &str = "machines keep their projects in step with the hub by themsel
 pub const ACTIONS: &[Action] = &[
     // Sessions on a machine.
     n("tabs", Read, "Every session on the machine as JSON: id, folder, agent account, title, status, role, Claude session id and who started it.").wired(),
-    n("open_tab", Write, "Opens a new session tab in the folder path (null: the machine's default folder), not started, and answers its id. Start it with start_claude. bypass runs it with permissions skipped.").wired(),
+    n("open_tab", Write, "Opens a new session tab in the folder path (null: the machine's default folder), not started, and answers its id. Start it with start_claude. bypass runs it with permissions skipped, which only a Captain, the global orchestrator or a session the user opened, in Full access, may ask for.").wired(),
     n("open_scratch", Write, "Opens a new session tab in the folder for threads without a project, not started, and answers its id.").wired(),
     n("auto_resume", Excluded, "a thread's own switch for continuing after a usage limit, which the user sets"),
     n("start_claude", Write, "Starts the session in tab and answers its folder. It becomes your worker: it counts against its project's workers-at-once limit, is held to the time limit and budget, its first finished turn ends it as a task, and you get its notice. cols and rows size its terminal; 120 and 32 suit.").wired().starts_work().quiet(),
@@ -167,8 +167,8 @@ pub const ACTIONS: &[Action] = &[
     n("set_account_key", Confirm, "Replaces an agent account's API key. The user enters it in the app.").wired().asks(&["key"]),
     n("remove_account", Confirm, "Removes an agent account from the machine, built-in ones too, and the box Claude token kept for it. Refused while a tab, task, project, workflow or worker profile uses it.").wired(),
     n("set_project_account", Write, "Runs the project at path under another agent account, or the default one with null.").wired(),
-    n("open_orchestrator", Write, "Opens the Captain tab of the project at path, not started, and answers its id.").wired(),
-    n("enqueue", Write, "Hands text to the Captain of the project at path: typed when it is idle, its first prompt when stopped, else queued. It is signed with your own role. Starting a stopped Captain is held to the project's tier, effort and workers-at-once limits.").wired().starts_work(),
+    n("open_orchestrator", Write, "Opens the Captain tab of the project at path, not started, and answers its id. A new one opens in Full access only for a Captain, the global orchestrator or a session the user opened, in Full access.").wired(),
+    n("enqueue", Write, "Hands text to the Captain of the project at path: typed when it is idle, its first prompt when stopped, else queued. It is signed with your own role. Starting a stopped Captain is held to the project's tier, effort and workers-at-once limits. A Captain it opens follows your own session's access. A Captain in Full access, running or not, takes it only from the global orchestrator in Full access or the session in Full access that opened it, and keeps its mode.").wired().starts_work().checks(enqueue_check),
     n("captain_queue", Excluded, "the global orchestrator's look at a Captain's queue: it calls captain_queue, which the hub relays"),
     n("unqueue", Excluded, "the global orchestrator takes its own queued message back with unqueue, which the hub relays"),
     n("orchestrator_report", Excluded, "a Captain's report to the global orchestrator: a Captain calls tell_orchestrator"),
@@ -253,7 +253,7 @@ pub const ACTIONS: &[Action] = &[
     n("device", Write, "Runs op against the machine's simulators and emulators.").wired().quiet(),
     n("subagent", Read, "The conversation of the subagent a session's Agent tool call tool started.").wired(),
     n("rewind", Write, "Restarts a session on a copy of its conversation that stops before the prompt before, optionally putting its files back as they were.").wired(),
-    n("fork", Write, "Opens a new tab, not started, that resumes a copy of a session's conversation through the message through.").wired(),
+    n("fork", Write, "Opens a new tab, not started, that resumes a copy of a session's conversation through the message through. The copy keeps Full access only for a Captain, the global orchestrator or a session the user opened, in Full access. A Captain, the global orchestrator, a taste chat or a connector's session is never forked this way.").wired(),
     n("save_file", Excluded, FILES),
     n("open_task", Write, "Opens a tab, not started, that resumes a delegated task's conversation."),
     n("cancel_task", Write, "Stops a delegated task that the session in tab owns."),
@@ -482,6 +482,15 @@ pub fn parse(action: &Action, args: &Value) -> Result<Parsed, String> {
     Ok(parsed)
 }
 
+/// `enqueue`'s `bypass` is the global orchestrator's own, which its machine sends: through `act` a
+/// Captain it opens follows the caller's session, so an agent that asks for it is told so.
+fn enqueue_check(call: &Parsed) -> Result<(), String> {
+    match call {
+        Parsed::Node(Call::Enqueue { bypass: true, .. }) => Err("enqueue: bypass is not an act argument: a Captain an enqueue opens follows your own session's access".into()),
+        _ => Ok(()),
+    }
+}
+
 /// `args` without the action's asked fields, as a confirmation keeps them.
 pub fn without_asked(action: &Action, args: &Value) -> Value {
     match args {
@@ -591,7 +600,7 @@ fn args_schema(action: &Action) -> Value {
     schemas.get(action.cmd).cloned().unwrap_or_else(|| serde_json::json!({ "type": "object", "properties": {} }))
 }
 
-fn node_schemas() -> &'static BTreeMap<String, Value> {
+pub(crate) fn node_schemas() -> &'static BTreeMap<String, Value> {
     static SCHEMAS: OnceLock<BTreeMap<String, Value>> = OnceLock::new();
     SCHEMAS.get_or_init(variant_schemas::<Call>)
 }
@@ -1238,6 +1247,14 @@ mod tests {
         assert!(find("enqueue").is_some_and(|a| a.starts_work), "a message that starts a Captain goes through the limits");
         assert!(find("run_workflow").is_some_and(|a| a.starts_work && a.class == Write), "a Run now goes through the limits, with no approval");
         assert_eq!(find("run_now").map(|a| a.class), Some(Excluded), "only the hub starts a Run now on a machine");
+    }
+
+    #[test]
+    fn an_agents_enqueue_asks_for_no_bypass_of_its_own() {
+        let enqueue = find("enqueue").unwrap();
+        let sent = |bypass: Value| parse(enqueue, &json!({ "path": "/w/site", "text": "Ship it.", "request_id": "r-1", "bypass": bypass })).map(|_| ());
+        assert_eq!(sent(json!(true)), Err("enqueue: bypass is not an act argument: a Captain an enqueue opens follows your own session's access".into()));
+        assert_eq!(sent(json!(false)), Ok(()));
     }
 
     #[test]

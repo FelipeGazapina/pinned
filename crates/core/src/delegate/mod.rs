@@ -163,34 +163,22 @@ pub fn granted_brief(task: &str, tools: &[String]) -> String {
     format!("Granted tools: {}.\n\n{task}", tools.join(", "))
 }
 
-/// `asked` cannot be wider than `ceiling`. A plan request is already read-only before this.
-/// An explicit `auto`, and an omitted mode, narrow to read-only under that ceiling. `full-access` does not.
+/// The access a child opens with. An omitted mode, or `inherit`, opens it in auto, or read-only
+/// under a read-only `ceiling`: a child never takes its parent's bypass unasked. `full-access`
+/// needs a `ceiling` of full, which only a Captain, the Global Orchestrator or a session the user
+/// opened holds, while it runs with bypass.
 pub fn resolve_access(ceiling: Access, request: &Request) -> Result<Access, String> {
     if request.interaction == Interaction::Plan {
         return Ok(Access::ReadOnly);
     }
-    let asked = match request.runtime {
-        None => ceiling,
-        Some(RuntimeMode::Auto) if ceiling == Access::ReadOnly => Access::ReadOnly,
-        Some(RuntimeMode::Auto) => Access::Auto,
-        Some(RuntimeMode::FullAccess) => Access::Full,
-    };
-    if tighten(ceiling, asked) != asked {
-        return Err(format!(
-            "runtimeMode \"{}\" is wider than this session's \"{}\"",
-            match asked {
-                Access::Full => "full-access",
-                Access::Auto => "auto",
-                Access::ReadOnly => "read-only",
-            },
-            match ceiling {
-                Access::Full => "full-access",
-                Access::Auto => "auto",
-                Access::ReadOnly => "read-only",
-            }
-        ));
+    match request.runtime {
+        Some(RuntimeMode::FullAccess) if ceiling != Access::Full => Err(format!(
+            "runtimeMode \"full-access\" is wider than this session's \"{}\": only a Captain, the Global Orchestrator or a session the user opened, running in Full access, opens a worker in full-access",
+            ceiling.as_str()
+        )),
+        Some(RuntimeMode::FullAccess) => Ok(Access::Full),
+        None | Some(RuntimeMode::Auto) => Ok(tighten(ceiling, Access::Auto)),
     }
-    Ok(asked)
 }
 
 /// `asked` cannot be wider than `ceiling`. A plan request is already read-only before this.
@@ -216,7 +204,9 @@ pub enum Mode {
     Wait,
 }
 
-/// How wide a child may act. Omitted means the parent's own mode.
+/// How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent
+/// that reads only; `full-access` only when a Captain, the Global Orchestrator or a session the user
+/// opened asks, in Full access.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum RuntimeMode {
@@ -336,7 +326,8 @@ pub struct RemoteEnd {
 }
 
 /// What a task that runs on another machine waits on the user for: its thread there is blocked on
-/// an approval or a question. The machine that runs it reports it as it starts and again, as `None`,
+/// an approval or a question, or sleeps while memory there keeps it from waking for its news. The
+/// machine that runs it reports it as it starts and again, as `None`,
 /// once it is answered, and the thread that delegated the task keeps it until then.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, schemars::JsonSchema)]
 pub struct RemoteAsk {
@@ -586,9 +577,11 @@ pub struct Run {
     pub open_turns: u32,
     pub last_error: Option<String>,
     pub background: Vec<Background>,
-    /// Time that does not count toward the time limit: the worker waited on the user.
+    /// Time that does not count toward the time limit: the worker waited on the user, or on
+    /// memory to wake it.
     pub paused: Duration,
-    /// Since when the worker waits on the user (an approval or a question), while it does.
+    /// Since when the worker waits on the user (an approval or a question), or on memory to wake
+    /// it for its news, while it does.
     pub user_wait: Option<Instant>,
     /// The thread's turn finished and the task is held only for work it left running: a limit
     /// that passes now ends it with its reply as the result.
@@ -2908,23 +2901,23 @@ exec '{real}' "$@"
     }
 
     #[test]
-    fn a_wider_runtime_mode_is_rejected_and_a_bypassed_parent_can_hand_over_auto() {
+    fn a_child_opens_in_full_access_only_when_asked_under_a_full_parent() {
         let mut request = parse_request(&json!({"task": "look"})).unwrap();
+        assert_eq!(resolve_access(Access::Full, &request).unwrap(), Access::Auto, "a child that names no mode does not take its parent's bypass");
+        assert_eq!(resolve_access(Access::ReadOnly, &request).unwrap(), Access::ReadOnly);
         request.runtime = Some(RuntimeMode::FullAccess);
+        assert_eq!(resolve_access(Access::Full, &request).unwrap(), Access::Full);
         assert_eq!(
             resolve_access(Access::Auto, &request).unwrap_err(),
-            "runtimeMode \"full-access\" is wider than this session's \"auto\""
+            "runtimeMode \"full-access\" is wider than this session's \"auto\": only a Captain, the Global Orchestrator or a session the user opened, running in Full access, opens a worker in full-access"
+        );
+        assert_eq!(
+            resolve_access(Access::ReadOnly, &request).unwrap_err(),
+            "runtimeMode \"full-access\" is wider than this session's \"read-only\": only a Captain, the Global Orchestrator or a session the user opened, running in Full access, opens a worker in full-access"
         );
         request.runtime = Some(RuntimeMode::Auto);
         assert_eq!(resolve_access(Access::Full, &request).unwrap(), Access::Auto);
         assert_eq!(resolve_access(Access::ReadOnly, &request).unwrap(), Access::ReadOnly);
-        request.runtime = None;
-        assert_eq!(resolve_access(Access::ReadOnly, &request).unwrap(), Access::ReadOnly);
-        request.runtime = Some(RuntimeMode::FullAccess);
-        assert_eq!(
-            resolve_access(Access::ReadOnly, &request).unwrap_err(),
-            "runtimeMode \"full-access\" is wider than this session's \"read-only\""
-        );
         request.runtime = None;
         request.interaction = Interaction::Plan;
         assert_eq!(resolve_access(Access::Full, &request).unwrap(), Access::ReadOnly);

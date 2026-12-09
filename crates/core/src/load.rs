@@ -21,7 +21,7 @@ pub struct Load {
     pub cpu_percent: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_total_mb: Option<u64>,
-    /// Memory that a new process can take without swapping: free, inactive and cached.
+    /// Memory that a new process can take without swapping, as `memory` reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_available_mb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -164,12 +164,43 @@ fn percent_of(load: f64, cpus: u32) -> u32 {
     (load / f64::from(cpus) * 100.0).round().min(100.0) as u32
 }
 
-/// Reads this machine's load. `disk` is a folder on the disk that holds the projects.
-pub fn sample(disk: &std::path::Path) -> Load {
+/// Reads this machine's load, with `memory` as it reads its memory. `disk` is a folder on the
+/// disk that holds the projects.
+pub fn sample(disk: &std::path::Path, memory: Memory) -> Load {
     let cpus = std::thread::available_parallelism().ok().and_then(|n| u32::try_from(n.get()).ok());
-    let (mem_total_mb, mem_available_mb) = memory();
+    let Memory { total_mb: mem_total_mb, available_mb: mem_available_mb, .. } = memory;
     let (disk_total_mb, disk_free_mb) = disk_of(disk);
     Load { cpus, cpu_percent: cpus.and_then(|cpus| load_average().map(|load| percent_of(load, cpus))), mem_total_mb, mem_available_mb, disk_total_mb, disk_free_mb }
+}
+
+/// How the OS rates memory pressure, from least to worst.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Pressure {
+    Normal,
+    Warn,
+    Critical,
+}
+
+/// This machine's memory as a new session meets it. A field is None where the OS gives no reading.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Memory {
+    pub total_mb: Option<u64>,
+    /// What a new process can take without swapping.
+    pub available_mb: Option<u64>,
+    pub pressure: Option<Pressure>,
+    /// The OS that rates `pressure`, as a refusal names it.
+    pub os: &'static str,
+}
+
+/// The pressure `kern.memorystatus_vm_pressure_level` stands for: 1 normal, 2 warn, 4 critical.
+#[cfg(any(target_os = "macos", test))]
+fn pressure_of(level: u32) -> Option<Pressure> {
+    match level {
+        1 => Some(Pressure::Normal),
+        2 => Some(Pressure::Warn),
+        4 => Some(Pressure::Critical),
+        _ => None,
+    }
 }
 
 /// The memory Keep memory free holds back on a machine of `total_mb`: `percent` of it, and never
@@ -178,31 +209,66 @@ pub fn reserve_mb(total_mb: u64, percent: u32) -> Option<u64> {
     (percent > 0).then(|| (total_mb * u64::from(percent) / 100).max(crate::placement::MIN_MEMORY_MB))
 }
 
-/// What a session counts for while it warms up: its agent CLI and MCP servers take a minute or two
-/// to reach their memory, so sessions started together would each still see it free.
-pub const WARMING_MB: u64 = 600;
-
-/// How long a session counts at `WARMING_MB` after it starts.
+/// How long a session counts for the memory it has yet to reach after it starts: its agent CLI and
+/// MCP servers take a minute or two to get there, so sessions started together would each still
+/// see that memory free.
 pub const WARMING: std::time::Duration = std::time::Duration::from_secs(2 * 60);
+
+/// What a session is, as far as the memory it reaches goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Warmup {
+    /// A Captain, and a session with no worker's role: the user's own, the global orchestrator.
+    Captain,
+    /// A worker in a worktree of its own, which builds and tests there.
+    HeavyWorker,
+    /// A worker in its project's folder, and a reviewer.
+    LightWorker,
+}
+
+impl Warmup {
+    /// The resident MB its agent CLI and MCP servers reach once they are up.
+    fn peak_mb(self) -> u64 {
+        match self {
+            Warmup::Captain | Warmup::HeavyWorker => 600,
+            Warmup::LightWorker => 300,
+        }
+    }
+}
+
+/// What a session of `kind`, `age` old and holding `rss_mb` now, still takes: the rest of its
+/// peak while it warms up, and nothing once `WARMING` has passed.
+pub fn warming_mb(kind: Warmup, age: std::time::Duration, rss_mb: u64) -> u64 {
+    if age >= WARMING {
+        return 0;
+    }
+    kind.peak_mb().saturating_sub(rss_mb)
+}
 
 /// Part of every `memory_short` answer, so the poller of a workflow can tell that its run waits
 /// for memory rather than failed.
 pub const HELD_FOR_MEMORY: &str = "Keep memory free holds back";
 
-/// Why the machine named `name` starts no session now: it has less memory free than Keep memory
-/// free, `percent` of it, holds back, after `warming` sessions started in the last `WARMING` take
-/// `WARMING_MB` each. `pinned_mb` is what pinned and its sessions hold, which the answer names.
-/// None when it has enough, or when it can't read its memory.
-pub fn memory_short(name: &str, load: &Load, pinned_mb: Option<u64>, percent: u32, warming: usize) -> Option<String> {
-    let (total, free) = (load.mem_total_mb?, load.mem_available_mb?);
+/// Why the machine named `name` starts no session now. Critical pressure always holds it. Otherwise
+/// it holds when less memory is free than Keep memory free, `percent` of it, holds back, after the
+/// sessions started in the last `WARMING` take what `warming` lists for each. `pinned_mb` is what
+/// pinned and its sessions hold, which the answer names. None when it has enough, or when it can't
+/// read its memory.
+pub fn memory_short(name: &str, memory: &Memory, pinned_mb: Option<u64>, percent: u32, warming: &[u64]) -> Option<String> {
+    let gb = |mb: u64| format!("{:.1} GB", mb as f64 / 1024.0);
+    let pinned = pinned_mb.map(|mb| format!(", and pinned with its sessions and workers uses {}", gb(mb))).unwrap_or_default();
+    if memory.pressure == Some(Pressure::Critical) {
+        return Some(format!(
+            "{} memory pressure is critical on {name}{pinned}, so no new worker, Captain or workflow run starts there now, whatever {HELD_FOR_MEMORY}. Wait for a session to finish and try again.",
+            memory.os
+        ));
+    }
+    let (total, free) = (memory.total_mb?, memory.available_mb?);
     let reserve = reserve_mb(total, percent)?;
-    let warming_mb = warming as u64 * WARMING_MB;
+    let warming_mb: u64 = warming.iter().sum();
     if free.saturating_sub(warming_mb) >= reserve {
         return None;
     }
-    let gb = |mb: u64| format!("{:.1} GB", mb as f64 / 1024.0);
-    let pinned = pinned_mb.map(|mb| format!(", and pinned with its sessions and workers uses {}", gb(mb))).unwrap_or_default();
-    let warming = match warming {
+    let warming = match warming.iter().filter(|mb| **mb > 0).count() {
         0 => String::new(),
         1 => format!(". 1 session that just started will take about {} more", gb(warming_mb)),
         n => format!(". {n} sessions that just started will take about {} more", gb(warming_mb)),
@@ -215,14 +281,72 @@ pub fn memory_short(name: &str, load: &Load, pinned_mb: Option<u64>, percent: u3
     ))
 }
 
-/// Resident MB of this process and every process under it: pinned's sessions, their workers and
-/// what they run. None where `ps` can't be read.
-pub fn pinned_mb() -> Option<u64> {
-    processes().map(|table| tree_mb(&table, std::process::id()))
+/// Why a Captain starts no more on the machine named `name` while the OS rates memory pressure
+/// warn: the sessions started in the last `WARMING` still take more than is free, so a burst of
+/// Captains would not all fit. Keep memory free does not hold a Captain, so only that counts.
+/// None when what they take fits in what is free, or when the machine can't read its memory.
+pub fn warming_short(name: &str, memory: &Memory, warming: &[u64]) -> Option<String> {
+    let free = memory.available_mb?;
+    let taking: u64 = warming.iter().sum();
+    if taking <= free {
+        return None;
+    }
+    let gb = |mb: u64| format!("{:.1} GB", mb as f64 / 1024.0);
+    // Under 1 GB free, or within a tenth of a GB of it, GB would read 0.0 or the same twice.
+    let (taking, free) = match (gb(taking), gb(free)) {
+        (taking_gb, free_gb) if free >= 1024 && taking_gb != free_gb => (taking_gb, free_gb),
+        _ => (format!("{taking} MB"), format!("{free} MB")),
+    };
+    let sessions = match warming.iter().filter(|mb| **mb > 0).count() {
+        1 => "1 session that just started".to_owned(),
+        n => format!("{n} sessions that just started"),
+    };
+    Some(format!(
+        "{} memory pressure is warn on {name}, and {sessions} will take about {taking} more of the {free} it has free, so no new Captain starts there now. The hold lifts once they have warmed up, within about {} minutes; or send it to another machine or a box.",
+        memory.os,
+        WARMING.as_secs() / 60,
+    ))
 }
 
 /// One row of the process table: pid, parent pid, resident KB.
 type Process = (u32, u32, u64);
+
+/// The process table, as `ps` lists it.
+pub struct Processes(Vec<Process>);
+
+impl Processes {
+    /// The table now. None where `ps` can't be read.
+    pub fn read() -> Option<Processes> {
+        #[cfg(test)]
+        TABLE_READS.with(|reads| reads.set(reads.get() + 1));
+        processes().map(Processes)
+    }
+
+    /// Resident MB of `root` and every process under it.
+    pub fn tree_mb(&self, root: u32) -> u64 {
+        tree_mb(&self.0, root)
+    }
+
+    /// Resident MB of this process and every process under it: pinned's sessions, their workers
+    /// and what they run.
+    pub fn pinned_mb(&self) -> u64 {
+        self.tree_mb(std::process::id())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread read the process table, so a test sees when `ps` runs.
+    pub(crate) static TABLE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl Processes {
+    /// The table `ps -A -o pid=,ppid=,rss=` printed as `text`.
+    pub(crate) fn listed(text: &str) -> Processes {
+        Processes(table_of(text))
+    }
+}
 
 /// Resident MB of `root` and every process under it in `table`.
 fn tree_mb(table: &[Process], root: u32) -> u64 {
@@ -301,40 +425,111 @@ fn disk_of(_folder: &std::path::Path) -> (Option<u64>, Option<u64>) {
     (None, None)
 }
 
+/// This machine's memory now.
 #[cfg(target_os = "linux")]
-fn memory() -> (Option<u64>, Option<u64>) {
-    let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let kb = |key: &str| text.lines().find_map(|line| line.strip_prefix(key)?.trim().trim_end_matches("kB").trim().parse::<u64>().ok());
-    (kb("MemTotal:").map(|kb| kb / 1024), kb("MemAvailable:").map(|kb| kb / 1024))
+pub fn memory() -> Memory {
+    memory_under("/".as_ref())
 }
 
+/// The memory of the Linux whose `/proc` and `/sys` are under `root`. Its pressure is the worse of
+/// the cgroup's own and the whole machine's: a box's container stalls on its cap while the host is
+/// calm, and a cgroup with no cap, as a systemd slice, stalls whenever the host does.
+#[cfg(any(target_os = "linux", test))]
+fn memory_under(root: &std::path::Path) -> Memory {
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).ok();
+    // The cgroup v2 this process runs in, as a box's container caps it.
+    let group = read("proc/self/cgroup").and_then(|text| text.lines().find_map(|line| line.strip_prefix("0::").map(|dir| format!("sys/fs/cgroup/{}", dir.trim_start_matches('/')))));
+    let in_group = |file: &str| group.as_ref().and_then(|dir| read(&format!("{}/{file}", dir.trim_end_matches('/'))));
+    let cgroup = Cgroup { max: in_group("memory.max"), current: in_group("memory.current"), stat: in_group("memory.stat") };
+    let psis: Vec<String> = [in_group("memory.pressure"), read("proc/pressure/memory")].into_iter().flatten().collect();
+    linux_memory(&read("proc/meminfo").unwrap_or_default(), &cgroup, &psis)
+}
+
+/// What a cgroup v2 says of its memory: `memory.max`, `memory.current` and `memory.stat`.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct Cgroup {
+    max: Option<String>,
+    current: Option<String>,
+    stat: Option<String>,
+}
+
+/// `/proc/meminfo`'s total and MemAvailable, each lowered to what the cgroup leaves, with the
+/// worst pressure the PSI files `psis` rate.
+#[cfg(any(target_os = "linux", test))]
+fn linux_memory(meminfo: &str, cgroup: &Cgroup, psis: &[impl AsRef<str>]) -> Memory {
+    const MB: u64 = 1024 * 1024;
+    let kb = |key: &str| meminfo.lines().find_map(|line| line.strip_prefix(key)?.trim().trim_end_matches("kB").trim().parse::<u64>().ok());
+    let bytes = |text: &Option<String>| text.as_deref()?.trim().parse::<u64>().ok();
+    // A cgroup with no cap says `max`. Its inactive file cache is reclaimed before it swaps, as MemAvailable counts it.
+    let cap = bytes(&cgroup.max);
+    let inactive = cgroup.stat.as_deref().and_then(|stat| stat.lines().find_map(|line| line.strip_prefix("inactive_file ")?.trim().parse::<u64>().ok())).unwrap_or(0);
+    let left = cap.zip(bytes(&cgroup.current)).map(|(cap, current)| cap.saturating_sub(current.saturating_sub(inactive)) / MB);
+    let lowest = |a: Option<u64>, b: Option<u64>| a.into_iter().chain(b).min();
+    Memory {
+        total_mb: lowest(kb("MemTotal:").map(|kb| kb / 1024), cap.map(|cap| cap / MB)),
+        available_mb: lowest(kb("MemAvailable:").map(|kb| kb / 1024), left),
+        pressure: psis.iter().filter_map(|psi| pressure_of_psi(psi.as_ref())).max(),
+        os: "Linux",
+    }
+}
+
+/// The pressure a memory PSI file, a cgroup's `memory.pressure` or `/proc/pressure/memory`, rates. Warn once tasks stalled on memory over 10% of the
+/// last 10 seconds (`some avg10`). Critical once every task did at the same time over 10% of
+/// them (`full avg10`): the machine then does no work at all while it reclaims, well before the
+/// 60% at which systemd-oomd starts killing.
+#[cfg(any(target_os = "linux", test))]
+fn pressure_of_psi(text: &str) -> Option<Pressure> {
+    let avg10 = |kind: &str| text.lines().find_map(|line| line.strip_prefix(kind)?.split_whitespace().find_map(|field| field.strip_prefix("avg10="))?.parse::<f64>().ok());
+    let some = avg10("some ")?;
+    Some(match avg10("full ") {
+        Some(full) if full > 10.0 => Pressure::Critical,
+        _ if some > 10.0 => Pressure::Warn,
+        _ => Pressure::Normal,
+    })
+}
+
+/// This machine's memory now: what macOS calls free (`kern.memorystatus_level`, a percent) and its
+/// pressure, else `vm_stat`'s free pages.
 #[cfg(target_os = "macos")]
-fn memory() -> (Option<u64>, Option<u64>) {
-    let mut total: u64 = 0;
-    let mut len = std::mem::size_of::<u64>();
-    // SAFETY: `hw.memsize` is one u64, and `len` says so.
-    let known = unsafe { libc::sysctlbyname(c"hw.memsize".as_ptr(), (&raw mut total).cast(), &mut len, std::ptr::null_mut(), 0) } == 0;
-    let out = crate::process::command("vm_stat").output().ok().and_then(|out| String::from_utf8(out.stdout).ok()).unwrap_or_default();
-    (known.then_some(total / (1024 * 1024)), available_from_vm_stat(&out))
+pub fn memory() -> Memory {
+    let total_mb = sysctl::<u64>(c"hw.memsize").map(|bytes| bytes / (1024 * 1024));
+    let free_percent = sysctl::<u32>(c"kern.memorystatus_level").filter(|percent| *percent <= 100);
+    let available_mb = match total_mb.zip(free_percent) {
+        Some((total, percent)) => Some(total * u64::from(percent) / 100),
+        None => available_from_vm_stat(&crate::process::command("vm_stat").output().ok().and_then(|out| String::from_utf8(out.stdout).ok()).unwrap_or_default()),
+    };
+    Memory { total_mb, available_mb, pressure: sysctl::<u32>(c"kern.memorystatus_vm_pressure_level").and_then(pressure_of), os: "macOS" }
+}
+
+/// The value of the sysctl `name`, when it is a `T`.
+#[cfg(target_os = "macos")]
+fn sysctl<T: Default>(name: &std::ffi::CStr) -> Option<T> {
+    let mut value = T::default();
+    let mut len = std::mem::size_of::<T>();
+    // SAFETY: the buffer holds one `T`, and `len` says so; a value of another size is refused below.
+    let read = unsafe { libc::sysctlbyname(name.as_ptr(), (&raw mut value).cast(), &mut len, std::ptr::null_mut(), 0) } == 0;
+    (read && len == std::mem::size_of::<T>()).then_some(value)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn memory() -> (Option<u64>, Option<u64>) {
-    (None, None)
+pub fn memory() -> Memory {
+    Memory::default()
 }
 
-/// Free, inactive and speculative pages of `vm_stat`'s output, in MB.
+/// Free, inactive, speculative and purgeable pages of `vm_stat`'s output, in MB.
 #[cfg(any(target_os = "macos", test))]
 fn available_from_vm_stat(text: &str) -> Option<u64> {
     let size = text.lines().next()?.split("page size of ").nth(1)?.split_whitespace().next()?.parse::<u64>().ok()?;
     let pages = |key: &str| text.lines().find_map(|line| line.strip_prefix(key)?.trim().trim_end_matches('.').parse::<u64>().ok());
-    let free = pages("Pages free:")? + pages("Pages inactive:").unwrap_or(0) + pages("Pages speculative:").unwrap_or(0);
+    let free = pages("Pages free:")? + ["Pages inactive:", "Pages speculative:", "Pages purgeable:"].into_iter().filter_map(pages).sum::<u64>();
     Some(free * size / (1024 * 1024))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn account(id: &str, kind: &str, can: bool, models: &[&str]) -> AccountState {
         AccountState { id: id.into(), driver_kind: kind.into(), can_run_child_task: can, limited: false, models: models.iter().map(|m| (*m).into()).collect() }
@@ -410,8 +605,8 @@ mod tests {
 
     #[test]
     fn vm_stat_pages_become_available_megabytes() {
-        let out = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                               1000.\nPages active:                             5000.\nPages inactive:                           3000.\nPages speculative:                        1000.\n";
-        assert_eq!(available_from_vm_stat(out), Some(5000 * 16384 / (1024 * 1024)));
+        let out = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                               1000.\nPages active:                             5000.\nPages inactive:                           3000.\nPages speculative:                        1000.\nPages purgeable:                           500.\n";
+        assert_eq!(available_from_vm_stat(out), Some(5500 * 16384 / (1024 * 1024)));
     }
 
     #[test]
@@ -421,28 +616,141 @@ mod tests {
 
     #[test]
     fn a_machine_short_of_memory_says_how_short_and_how_much_pinned_holds() {
-        let load = Load { mem_total_mb: Some(32_768), mem_available_mb: Some(1_024), ..Default::default() };
+        let load = Memory { total_mb: Some(32_768), available_mb: Some(1_024), ..Default::default() };
         assert_eq!(
-            memory_short("mac", &load, Some(19_340), 15, 0).as_deref(),
+            memory_short("mac", &load, Some(19_340), 15, &[]).as_deref(),
             Some("mac has 1.0 GB of its 32.0 GB of memory free, and pinned with its sessions and workers uses 18.9 GB. Keep memory free holds back 4.8 GB (15%), so no new worker, Captain or workflow run starts there now. Wait for a session to finish and try again, or lower Keep memory free in Settings › Way of working.")
         );
-        assert!(memory_short("mac", &load, None, 15, 0).unwrap().starts_with("mac has 1.0 GB of its 32.0 GB of memory free. Keep"), "without pinned's own use");
-        assert!(memory_short("mac", &load, None, 15, 0).unwrap().contains(HELD_FOR_MEMORY));
-        assert_eq!(memory_short("mac", &Load { mem_available_mb: Some(5_000), ..load.clone() }, None, 15, 0), None, "enough free");
-        assert_eq!(memory_short("mac", &load, None, 0, 3), None, "0 turns it off");
-        assert_eq!(memory_short("mac", &Load { mem_total_mb: None, ..load }, None, 15, 0), None, "a machine that can't read its memory is not held");
+        assert!(memory_short("mac", &load, None, 15, &[]).unwrap().starts_with("mac has 1.0 GB of its 32.0 GB of memory free. Keep"), "without pinned's own use");
+        assert!(memory_short("mac", &load, None, 15, &[]).unwrap().contains(HELD_FOR_MEMORY));
+        assert_eq!(memory_short("mac", &Memory { available_mb: Some(5_000), ..load }, None, 15, &[]), None, "enough free");
+        assert_eq!(memory_short("mac", &load, None, 0, &[600; 3]), None, "0 turns it off");
+        assert_eq!(memory_short("mac", &Memory { total_mb: None, ..load }, None, 15, &[]), None, "a machine that can't read its memory is not held");
+        assert_eq!(memory_short("mac", &Memory { pressure: Some(Pressure::Warn), ..load }, None, 15, &[]), memory_short("mac", &load, None, 15, &[]), "warn pressure leaves the floor to decide");
     }
 
     #[test]
     fn sessions_that_just_started_count_before_their_memory_shows() {
         // 4.8 GB held back of 32 GB, 7 GB free: room for three warming sessions, not four.
-        let load = Load { mem_total_mb: Some(32_768), mem_available_mb: Some(7_000), ..Default::default() };
-        assert_eq!(memory_short("mac", &load, None, 15, 3), None);
+        let load = Memory { total_mb: Some(32_768), available_mb: Some(7_000), ..Default::default() };
+        assert_eq!(memory_short("mac", &load, None, 15, &[600; 3]), None);
         assert_eq!(
-            memory_short("mac", &load, None, 15, 4).as_deref(),
+            memory_short("mac", &load, None, 15, &[600, 600, 600, 600, 0]).as_deref(),
             Some("mac has 6.8 GB of its 32.0 GB of memory free. 4 sessions that just started will take about 2.3 GB more. Keep memory free holds back 4.8 GB (15%), so no new worker, Captain or workflow run starts there now. Wait for a session to finish and try again, or lower Keep memory free in Settings › Way of working.")
         );
-        assert!(memory_short("mac", &load, None, 15, 20).unwrap().contains("20 sessions"), "more than memory holds never underflows");
+        assert!(memory_short("mac", &load, None, 15, &[600; 20]).unwrap().contains("20 sessions"), "more than memory holds never underflows");
+    }
+
+    #[test]
+    fn a_light_worker_does_not_reserve_600_mb() {
+        let young = Duration::from_secs(30);
+        assert_eq!(
+            (warming_mb(Warmup::LightWorker, young, 100), warming_mb(Warmup::Captain, young, 0), warming_mb(Warmup::HeavyWorker, young, 700), warming_mb(Warmup::Captain, WARMING, 0)),
+            (200, 600, 0, 0)
+        );
+    }
+
+    #[test]
+    fn a_warming_session_still_takes_the_rest_of_its_kinds_peak_over_its_process_tree() {
+        let table = Processes::listed("  10     1  102400\n  11    10  204800\n");
+        assert_eq!((table.tree_mb(10), table.tree_mb(11), table.tree_mb(u32::MAX)), (300, 200, 0));
+        let young = Duration::from_secs(30);
+        let each: Vec<u64> = [(Warmup::Captain, 300), (Warmup::LightWorker, 200), (Warmup::HeavyWorker, 0)].iter().map(|(kind, rss)| warming_mb(*kind, young, *rss)).collect();
+        assert_eq!(each, [300, 100, 600]);
+    }
+
+    #[test]
+    fn a_captain_under_warn_pressure_waits_while_the_sessions_warming_up_take_more_than_is_free() {
+        let mac = |free| Memory { total_mb: Some(32_768), available_mb: Some(free), pressure: Some(Pressure::Warn), os: "macOS" };
+        assert_eq!(warming_short("mac", &mac(1_024), &[600, 600, 0]), Some("macOS memory pressure is warn on mac, and 2 sessions that just started will take about 1.2 GB more of the 1.0 GB it has free, so no new Captain starts there now. The hold lifts once they have warmed up, within about 2 minutes; or send it to another machine or a box.".to_owned()));
+        assert_eq!(warming_short("mac", &mac(1_200), &[600, 600]), None, "what they take fits exactly");
+        assert_eq!(warming_short("mac", &mac(1_024), &[]), None, "no session is warming, and the floor does not hold a Captain");
+        assert_eq!(warming_short("mac", &Memory { available_mb: None, ..mac(0) }, &[600; 3]), None, "a machine that can't read its memory is not held");
+    }
+
+    #[test]
+    fn a_warn_hold_counts_in_mb_where_gb_would_read_zero_or_the_same_twice() {
+        let mac = |free| Memory { total_mb: Some(32_768), available_mb: Some(free), pressure: Some(Pressure::Warn), os: "macOS" };
+        let amounts = |free, warming: &[u64]| warming_short("mac", &mac(free), warming).unwrap().split(", so no new Captain").next().unwrap().to_owned();
+        assert_eq!(amounts(40, &[50]), "macOS memory pressure is warn on mac, and 1 session that just started will take about 50 MB more of the 40 MB it has free");
+        assert_eq!(amounts(200, &[300]), "macOS memory pressure is warn on mac, and 1 session that just started will take about 300 MB more of the 200 MB it has free", "under 1 GB free");
+        assert_eq!(amounts(1_100, &[600, 530]), "macOS memory pressure is warn on mac, and 2 sessions that just started will take about 1130 MB more of the 1100 MB it has free", "both read 1.1 GB");
+        assert_eq!(amounts(1_024, &[600, 600]), "macOS memory pressure is warn on mac, and 2 sessions that just started will take about 1.2 GB more of the 1.0 GB it has free");
+    }
+
+    #[test]
+    fn macos_pressure_levels_read_as_pressure() {
+        assert_eq!((pressure_of(4), pressure_of(2), pressure_of(1), pressure_of(0)), (Some(Pressure::Critical), Some(Pressure::Warn), Some(Pressure::Normal), None));
+    }
+
+    #[test]
+    fn critical_pressure_holds_a_machine_with_plenty_free() {
+        let mac = Memory { total_mb: Some(32_768), available_mb: Some(10_240), pressure: Some(Pressure::Critical), os: "macOS" };
+        assert_eq!(
+            memory_short("mac", &mac, Some(3_072), 15, &[]).as_deref(),
+            Some("macOS memory pressure is critical on mac, and pinned with its sessions and workers uses 3.0 GB, so no new worker, Captain or workflow run starts there now, whatever Keep memory free holds back. Wait for a session to finish and try again.")
+        );
+        assert!(memory_short("mac", &mac, None, 0, &[]).unwrap().contains("macOS memory pressure is critical"), "Keep memory free off still holds it");
+        assert_eq!(memory_short("mac", &Memory { pressure: Some(Pressure::Normal), ..mac }, None, 15, &[]), None);
+    }
+
+    #[test]
+    fn linux_pressure_is_warn_past_ten_percent_stalled_and_critical_once_every_task_stalls() {
+        let full = |avg10: &str| format!("some avg10=50.00 avg60=3.00 avg300=1.00 total=1\nfull avg10={avg10} avg60=0.00 avg300=0.00 total=1\n");
+        assert_eq!(
+            (pressure_of_psi("some avg10=12.50 avg60=3.00 avg300=1.00 total=1"), pressure_of_psi("some avg10=0.01 avg60=0.04 avg300=0.01 total=2\nfull avg10=0.01 avg60=0.04 avg300=0.01 total=2\n"), pressure_of_psi(&full("10.50")), pressure_of_psi(&full("2.00")), pressure_of_psi("")),
+            (Some(Pressure::Warn), Some(Pressure::Normal), Some(Pressure::Critical), Some(Pressure::Warn), None)
+        );
+    }
+
+    #[test]
+    fn a_box_cgroup_caps_what_linux_says_is_free() {
+        let meminfo = "MemTotal:       259072000 kB\nMemFree:        60000000 kB\nMemAvailable:   183500000 kB\n";
+        let boxed = Cgroup { max: Some("8589934592\n".into()), current: Some("2883264512\n".into()), stat: Some("anon 400000000\ninactive_file 2379882496\nactive_file 1000\n".into()) };
+        assert_eq!(linux_memory(meminfo, &boxed, &["some avg10=0.01 avg60=0.04 avg300=0.01 total=2"]), Memory { total_mb: Some(8_192), available_mb: Some(7_711), pressure: Some(Pressure::Normal), os: "Linux" });
+        let uncapped = Cgroup { max: Some("max\n".into()), ..boxed };
+        assert_eq!(linux_memory(meminfo, &uncapped, &[] as &[&str]), Memory { total_mb: Some(253_000), available_mb: Some(179_199), pressure: None, os: "Linux" });
+        assert_eq!(linux_memory(meminfo, &Cgroup::default(), &[] as &[&str]).available_mb, Some(179_199), "no cgroup files");
+    }
+
+    #[test]
+    fn a_cgroup_with_no_cap_reads_the_hosts_critical_pressure_over_its_own_calm_one() {
+        let root = std::env::temp_dir().join(format!("pinned-load-uncapped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("proc/meminfo", "MemTotal:       259072000 kB\nMemAvailable:   183500000 kB\n");
+        write("proc/self/cgroup", "0::/system.slice/pinned.service\n");
+        write("proc/pressure/memory", "some avg10=80.00 avg60=40.00 avg300=9.00 total=99\nfull avg10=55.00 avg60=20.00 avg300=4.00 total=77\n");
+        write("sys/fs/cgroup/system.slice/pinned.service/memory.max", "max\n");
+        write("sys/fs/cgroup/system.slice/pinned.service/memory.current", "2883264512\n");
+        write("sys/fs/cgroup/system.slice/pinned.service/memory.pressure", "some avg10=0.01 avg60=0.04 avg300=0.01 total=2\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n");
+        assert_eq!(memory_under(&root).pressure, Some(Pressure::Critical), "the host stalls, so the slice's sessions stall with it");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_box_reads_the_worse_of_its_own_cgroups_memory_pressure_and_the_hosts() {
+        let root = std::env::temp_dir().join(format!("pinned-load-psi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("proc/meminfo", "MemTotal:       259072000 kB\nMemAvailable:   183500000 kB\n");
+        write("proc/self/cgroup", "0::/box/agent\n");
+        write("proc/pressure/memory", "some avg10=0.01 avg60=0.04 avg300=0.01 total=2\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n");
+        write("sys/fs/cgroup/box/agent/memory.max", "8589934592\n");
+        write("sys/fs/cgroup/box/agent/memory.current", "2883264512\n");
+        write("sys/fs/cgroup/box/agent/memory.pressure", "some avg10=35.00 avg60=9.00 avg300=2.00 total=9\nfull avg10=4.00 avg60=1.00 avg300=0.10 total=3\n");
+        assert_eq!(memory_under(&root), Memory { total_mb: Some(8_192), available_mb: Some(5_442), pressure: Some(Pressure::Warn), os: "Linux" }, "the box stalls on its cap while the host is calm");
+        std::fs::remove_file(root.join("sys/fs/cgroup/box/agent/memory.pressure")).unwrap();
+        assert_eq!(memory_under(&root).pressure, Some(Pressure::Normal), "a cgroup with no memory.pressure reads the host's");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -453,11 +761,12 @@ mod tests {
 
     #[test]
     fn this_machines_sample_reads_a_disk() {
-        let load = sample(&std::env::temp_dir());
+        let load = sample(&std::env::temp_dir(), Memory { total_mb: Some(32_768), available_mb: Some(1_024), pressure: None, os: "macOS" });
         assert!(load.cpus.is_some_and(|c| c > 0), "{load:?}");
+        assert_eq!((load.mem_total_mb, load.mem_available_mb), (Some(32_768), Some(1_024)), "the memory it is given");
         #[cfg(unix)]
         assert!(load.disk_total_mb.is_some_and(|total| total > 0) && load.disk_free_mb.is_some(), "{load:?}");
         #[cfg(unix)]
-        assert!(pinned_mb().is_some_and(|mb| mb > 0), "the test process holds memory");
+        assert!(Processes::read().is_some_and(|table| table.pinned_mb() > 0), "the test process holds memory");
     }
 }

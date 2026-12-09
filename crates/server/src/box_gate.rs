@@ -286,6 +286,12 @@ mod tests {
     }
 
     #[test]
+    fn a_box_may_not_open_a_capitao_in_another_box_even_for_its_own_project() {
+        let captain_box = call(serde_json::json!({ "cmd": "relay", "request_id": "r-1", "to": { "kind": "captain_box", "repo": "https://github.com/acme/site.git", "text": "Ship it.", "path": "/w/site" } }));
+        assert_eq!(box_may_send(&captain_box), Err(refusal("sessions on its other machines")));
+    }
+
+    #[test]
     fn a_box_still_asks_to_extend_itself_and_only_itself() {
         let extend = |machine: &str| Parsed::Hub(call(serde_json::json!({ "cmd": "extend_box", "machine": machine, "extra_usd": 1.0 })));
         assert_eq!(box_may_act(BOX, &extend(BOX), true, false), Ok(()));

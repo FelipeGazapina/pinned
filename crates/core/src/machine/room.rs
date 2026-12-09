@@ -560,7 +560,7 @@ mod tests {
         m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
         m.set_local_taste(&TasteScope::Captains, TastePatch { tier: Some(Tier::High), parallel: Some(2), ..TastePatch::default() }).unwrap();
         let path = m.open_project(project).display().to_string();
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
         let open = |brief: &str| {
             let tool = crate::team_tools::request("room_open", &json!({ "brief": brief, "seats": [{ "name": "Ana" }, { "name": "Beto" }] })).unwrap();
             m.team_tool(Some(&captain), None, tool)
@@ -574,6 +574,8 @@ mod tests {
         };
         let (ana_task, ana_tab) = seat("Ana");
         let (beto_task, beto_tab) = seat("Beto");
+        assert!(m.tab(&captain, |t| t.bypass).unwrap(), "a new Captain opens in Full access");
+        assert_eq!((m.tab(&ana_tab, |t| t.bypass).unwrap(), m.delegates.get(&ana_task).unwrap().access), (false, crate::delegate::Access::Auto), "its seat opens in auto");
         assert!(!m.delegates.get(&ana_task).unwrap().state.terminal());
         assert!(!m.delegates.get(&beto_task).unwrap().state.terminal());
         assert_eq!(m.delegates.working_in(Path::new(&path)), 2);
@@ -651,7 +653,7 @@ mod tests {
     #[cfg(unix)]
     fn captain_on(m: &Machine, dir: &Path, app: &str) -> (String, String) {
         let path = m.open_project(dir.join(app)).display().to_string();
-        let captain = m.open_orchestrator(&path).unwrap();
+        let captain = m.open_orchestrator(&path, true).unwrap();
         (captain, path)
     }
 
@@ -780,11 +782,60 @@ mod tests {
         assert!(m.rooms.lock().unwrap().unacked_keys().contains(&key), "the wake stays owed");
 
         // the Captain returns on a new tab and the rooms reopen onto it
-        let back = m.open_orchestrator(&path).unwrap();
+        let back = m.open_orchestrator(&path, true).unwrap();
         m.reopen_rooms();
         assert_eq!(m.rooms.lock().unwrap().get(&id).unwrap().owner_tab, back);
         assert!(m.delegates.queued().get(&back).copied().unwrap_or(0) > 0, "the waiting post reaches the Captain's new tab");
         assert!(!m.rooms.lock().unwrap().unacked_keys().contains(&key));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_room_post_that_memory_kept_from_waking_its_sleeping_captain_after_a_restart_reaches_it_once_memory_lets_it() {
+        use crate::load::{Memory, Pressure};
+        let dir = std::env::temp_dir().join(format!("pinned-room-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("app")).unwrap();
+        let m = machine_on(&dir);
+        let (captain, path) = captain_on(&m, &dir, "app");
+        let body = open_room(&m, &captain, "Fix the parser.");
+        let (ana_task, ana_tab) = seat_of(&body, "Ana");
+        // a restart clears the tab map without settling anything, so the post stays owed to the Captain
+        m.tabs.lock().unwrap().remove(&captain).unwrap();
+        posted(&m, &ana_tab, &ana_task, "Captain, the split is wrong", json!(["captain"])).unwrap();
+        m.quitting.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(m);
+
+        let claude = dir.join("claude-typed");
+        let script = "#!/bin/sh\nif [ \"$1 $2\" = \"auth status\" ]; then echo '{\"loggedIn\":true,\"email\":\"ana@acme.dev\"}'; exit 0; fi\nprintf '%s\\0' \"$@\" > \"$0.tmp.$PINNED_TAB\" && mv \"$0.tmp.$PINNED_TAB\" \"$0.$PINNED_TAB\"\nsleep 0.2\nstty raw -echo\nexec cat > \"$0.typed.$PINNED_TAB\"\n";
+        std::fs::write(&claude, script).unwrap();
+        std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let again = Machine::new(super::super::Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let reads = |pressure: Pressure| {
+            let memory = Memory { total_mb: Some(32_768), available_mb: Some(10_240), pressure: Some(pressure), os: "Linux" };
+            *again.memory.lock().unwrap() = std::sync::Arc::new(move || memory);
+        };
+        reads(Pressure::Critical);
+        // The Captain's tab opens before the page asks to restore the tabs, and it kept its conversation and let its process go.
+        let back = again.open_orchestrator(&path, false).unwrap();
+        again.tab(&back, |t| (t.claude_session, t.launch, t.asleep) = (Some("s-captain".into()), crate::delegate::resume_args(Provider::Claude, "s-captain"), true)).unwrap();
+        assert_eq!(again.restore_tabs(), Vec::<String>::new());
+        assert_eq!(again.tab(&back, |t| (t.asleep, t.session.is_some())), Ok((true, false)), "memory keeps the sleeping Captain from waking for the post");
+        assert!(again.delegates.has_news(&back), "the post waits for the Captain");
+        std::thread::sleep(std::time::Duration::from_millis(1_500));
+        assert_eq!(again.tab(&back, |t| t.session.is_some()), Ok(false), "it does not wake while memory holds it");
+
+        reads(Pressure::Normal);
+        let typed = format!("{}.typed.{back}", claude.display());
+        let start = std::time::Instant::now();
+        while !std::fs::read_to_string(&typed).unwrap_or_default().ends_with('\r') && start.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        // The seats did not come back, so the room closed with the restart.
+        let read = std::fs::read_to_string(&typed).unwrap_or_default();
+        assert_eq!(read, "\u{1b}[200~[room room-1]\nAna: Captain, the split is wrong\n[room room-1]\nroom-1 is closed\u{1b}[201~\r", "the post reaches the Captain once memory lets it wake");
+        assert!(!again.delegates.has_news(&back), "nothing waits once it is typed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

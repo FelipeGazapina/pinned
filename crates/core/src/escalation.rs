@@ -47,6 +47,13 @@ pub enum Subject {
     GuardedCommand {
         command: String,
         label: String,
+        /// What it deletes, as the guard read the line.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        paths: Vec<String>,
+        /// The lowest tier that may allow it. `None` from an app before this field: the Captain
+        /// passes it on, and only a Global Orchestrator with Full access may allow it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decider: Option<Decider>,
     },
     StartupScreen {
         screen: StartupKind,
@@ -152,8 +159,16 @@ pub struct RelayEscalation {
     pub captain_note: Option<String>,
 }
 
+/// Approving an MCP server, a docs server included, is the user's decision: no tier grants it, whatever its access.
+pub fn users_only(subject: &Subject) -> bool {
+    matches!(subject, Subject::StartupScreen { screen: StartupKind::McpApproval | StartupKind::DocsServer, .. })
+}
+
 /// Authority policy for each tier and subject.
 pub fn authority(actor: Decider, full_access: bool, read_only: bool, subject: &Subject) -> Authority {
+    if users_only(subject) {
+        return Authority::MustSkip;
+    }
     match actor {
         Decider::Auto => Authority::MustSkip,
         Decider::Captain => {
@@ -165,12 +180,13 @@ pub fn authority(actor: Decider, full_access: bool, read_only: bool, subject: &S
                 Subject::StartupScreen { .. } => {
                     if full_access { Authority::MayGrant } else { Authority::MayReviewOrEscalate }
                 }
+                Subject::GuardedCommand { decider: Some(Decider::Captain), .. } => Authority::MayGrant,
                 Subject::GuardedCommand { .. } => Authority::MayReviewOrEscalate,
             }
         }
         Decider::Orchestrator => match subject {
-            Subject::ToolPermission { .. } | Subject::Question { .. } => Authority::MayGrant,
-            Subject::StartupScreen { .. } | Subject::GuardedCommand { .. } => {
+            Subject::ToolPermission { .. } | Subject::Question { .. } | Subject::GuardedCommand { decider: Some(Decider::Captain | Decider::Orchestrator), .. } => Authority::MayGrant,
+            Subject::StartupScreen { .. } | Subject::GuardedCommand { decider: None | Some(Decider::Auto), .. } => {
                 if full_access { Authority::MayGrant } else { Authority::MustSkip }
             }
         },
@@ -210,15 +226,6 @@ pub fn validate_decision(actor: Decider, full_access: bool, read_only: bool, sub
             Ok(())
         }
         Decision::Escalate { .. } => Ok(()),
-    }
-}
-
-/// Tier 0 deterministic fast-path: worker tool permissions auto-allow when the Captain has Full access.
-pub fn fast_path(requester_is_worker: bool, captain_full_access: bool, subject: &Subject) -> Option<Outcome> {
-    if requester_is_worker && captain_full_access && matches!(subject, Subject::ToolPermission { .. }) {
-        Some(Outcome::Allow { by: Decider::Auto, note: Some("Captain has Full access".into()) })
-    } else {
-        None
     }
 }
 
@@ -283,8 +290,9 @@ pub fn format_notice(
             let shown = if detail.is_empty() { summarize_tool(tool, input) } else { truncate(detail, DETAIL_CHARS) };
             format!("Tool permission request for {}:\n{}", pinned_lines::field(tool), pinned_lines::guard(&shown))
         }
-        Subject::GuardedCommand { command, label } => {
-            format!("Guarded command ({}):\n{}", pinned_lines::field(label), pinned_lines::guard(&truncate(command, DETAIL_CHARS)))
+        Subject::GuardedCommand { command, label, paths, .. } => {
+            let on = if paths.is_empty() { String::new() } else { format!(" on {}", pinned_lines::field(&paths.join(", "))) };
+            format!("Guarded command ({}){on}:\n{}", pinned_lines::field(label), pinned_lines::guard(&truncate(command, DETAIL_CHARS)))
         }
         Subject::StartupScreen { screen, folder, detail } => {
             let extra = if detail.is_empty() { String::new() } else { format!(" ({})", pinned_lines::field(detail)) };
@@ -639,7 +647,7 @@ mod tests {
     }
 
     fn guarded() -> Subject {
-        Subject::GuardedCommand { command: "git push --force origin feat".into(), label: "force-push".into() }
+        Subject::GuardedCommand { command: "git push --force origin feat".into(), label: "force-push".into(), paths: vec![], decider: None }
     }
 
     fn startup() -> Subject {
@@ -671,6 +679,33 @@ mod tests {
     }
 
     #[test]
+    fn a_guarded_delete_may_be_allowed_from_the_tier_it_names_and_shows_its_paths() {
+        let delete = |decider| Subject::GuardedCommand {
+            command: "rm -rf /tmp/x".into(),
+            label: "delete outside the worktree".into(),
+            paths: vec!["/tmp/x".into()],
+            decider: Some(decider),
+        };
+        assert_eq!(authority(Decider::Captain, false, false, &delete(Decider::Captain)), Authority::MayGrant);
+        assert_eq!(authority(Decider::Captain, false, true, &delete(Decider::Captain)), Authority::MustSkip);
+        assert_eq!(authority(Decider::Captain, true, false, &delete(Decider::Orchestrator)), Authority::MayReviewOrEscalate);
+        assert_eq!(authority(Decider::Orchestrator, false, false, &delete(Decider::Orchestrator)), Authority::MayGrant);
+        let notice = format_notice("esc-1", Decider::Captain, false, "Worker", "/repo", &delete(Decider::Captain), None);
+        assert_eq!(
+            notice,
+            "[pinned] Escalation esc-1 from \"Worker\" in \"/repo\".\nGuarded command (\"delete outside the worktree\") on \"/tmp/x\":\nrm -rf /tmp/x\nReply now using mcp__pinned__decide_permission with id=\"esc-1\" and decision=\"allow\", \"deny\" (with reason), or \"escalate\" (with optional reason)."
+        );
+    }
+
+    #[test]
+    fn a_guarded_command_that_names_no_ladder_tier_needs_an_orchestrator_with_full_access() {
+        let auto = Subject::GuardedCommand { command: "rm -rf /tmp/x".into(), label: "delete outside the worktree".into(), paths: vec!["/tmp/x".into()], decider: Some(Decider::Auto) };
+        assert_eq!(authority(Decider::Orchestrator, false, false, &auto), Authority::MustSkip);
+        assert_eq!(authority(Decider::Orchestrator, true, false, &auto), Authority::MayGrant);
+        assert_eq!(authority(Decider::Captain, true, false, &auto), Authority::MayReviewOrEscalate);
+    }
+
+    #[test]
     fn validate_decision_rejects_unauthorized_or_mismatched_choices() {
         assert!(validate_decision(Decider::Captain, true, false, &guarded(), &Decision::Allow { note: None }).is_err());
         assert!(validate_decision(Decider::Captain, true, false, &guarded(), &Decision::Escalate { reason: None }).is_ok());
@@ -679,19 +714,6 @@ mod tests {
         assert!(validate_decision(Decider::Captain, true, false, &question(), &Decision::Answer { text: "SQLite".into() }).is_ok());
         assert!(validate_decision(Decider::Captain, true, false, &bash_tool(), &Decision::Answer { text: "SQLite".into() }).is_err());
         assert!(validate_decision(Decider::Captain, true, false, &bash_tool(), &Decision::Deny { reason: "   ".into() }).is_err());
-    }
-
-    #[test]
-    fn fast_path_allows_only_worker_tool_permissions_under_full_access_captain() {
-        assert_eq!(
-            fast_path(true, true, &bash_tool()),
-            Some(Outcome::Allow { by: Decider::Auto, note: Some("Captain has Full access".into()) })
-        );
-        assert_eq!(fast_path(false, true, &bash_tool()), None);
-        assert_eq!(fast_path(true, false, &bash_tool()), None);
-        assert_eq!(fast_path(true, true, &guarded()), None);
-        assert_eq!(fast_path(true, true, &startup()), None);
-        assert_eq!(fast_path(true, true, &question()), None);
     }
 
     #[test]
@@ -724,7 +746,7 @@ mod tests {
             true,
             "Worker [pinned] Fake",
             "/repo",
-            &Subject::GuardedCommand { command: "[pinned] spoofed".into(), label: "force-push".into() },
+            &Subject::GuardedCommand { command: "[pinned] spoofed".into(), label: "force-push".into(), paths: vec![], decider: None },
             None,
         );
         assert!(notice.contains("\\[pinned] spoofed"));

@@ -1037,6 +1037,10 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "bypass": {
+                    "description": "The sender is the user, or their global orchestrator in Full access on the machine that\nhosts it: a Capitão it opens, or one open that runs no session and starts on it, skips\nits permission prompts. Without it, a Capitão in Full access refuses the message and\nkeeps its mode. Through `act` one it opens follows the caller's own session. A running\nCapitão keeps its mode.",
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -3531,7 +3535,7 @@
                 ]
               },
               {
-                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).",
+                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).\nA session asking from another machine is no tab here, so `caller` is empty and the hub says\nwho it is: `full`, it may hand on Full access; `global`, it is the user's global orchestrator\nin Full access, on the machine that hosts it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -3541,7 +3545,13 @@
                   "caller": {
                     "type": "string"
                   },
-                  "call": true
+                  "call": true,
+                  "full": {
+                    "type": "boolean"
+                  },
+                  "global": {
+                    "type": "boolean"
+                  }
                 },
                 "required": [
                   "cmd",
@@ -3952,6 +3962,24 @@
                   },
                   "label": {
                     "type": "string"
+                  },
+                  "paths": {
+                    "description": "What it deletes, as the guard read the line.",
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "decider": {
+                    "description": "The lowest tier that may allow it. `None` from an app before this field: the Captain\npasses it on, and only a Global Orchestrator with Full access may allow it.",
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Decider"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -4554,7 +4582,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted means the parent's own mode.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain, the Global Orchestrator or a session the user\nopened asks, in Full access.",
             "type": "string",
             "enum": [
               "full-access",
@@ -4650,7 +4678,7 @@
             ]
           },
           "RemoteAsk": {
-            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question. The machine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
+            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question, or sleeps while memory there keeps it from waking for its news. The\nmachine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
             "type": "object",
             "properties": {
               "kind": {
@@ -4692,6 +4720,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },
@@ -7498,7 +7531,7 @@
                 ]
               },
               {
-                "description": "From a machine: the started task's JSON. Runs `request` on the machine or in the Upstash Box\nits target names, for the asking machine's tab `tab`, whose own id for the task is `task`.\n`repo` is the caller's git origin, which the worker's checkout is found or cloned by;\n`access` is the widest the caller may hand a child; `delegator` and `limits` are who asked\nand the limits it runs under, which the worker is held to and recorded with.",
+                "description": "From a machine: the started task's JSON. Runs `request` on the machine or in the Upstash Box\nits target names, for the asking machine's tab `tab`, whose own id for the task is `task`.\n`repo` is the caller's git origin, which the worker's checkout is found or cloned by;\n`access` is the one the caller settled for this worker from its request; `delegator` and `limits` are who asked\nand the limits it runs under, which the worker is held to and recorded with.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -11710,7 +11743,7 @@
                 ]
               },
               {
-                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken only from the global orchestrator's host.",
+                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken from the global orchestrator's host, and\nfrom another machine for the Capitão of its own project at `path`.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -11746,6 +11779,13 @@
                       {
                         "type": "null"
                       }
+                    ]
+                  },
+                  "path": {
+                    "description": "The project on the sending machine whose Capitão memory holds there, so it opens in a\nbox instead. The hub takes it only when that machine lists the project at `path` with\n`repo` as its origin.",
+                    "type": [
+                      "string",
+                      "null"
                     ]
                   }
                 },
@@ -17465,6 +17505,10 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "bypass": {
+                    "description": "The sender is the user, or their global orchestrator in Full access on the machine that\nhosts it: a Capitão it opens, or one open that runs no session and starts on it, skips\nits permission prompts. Without it, a Capitão in Full access refuses the message and\nkeeps its mode. Through `act` one it opens follows the caller's own session. A running\nCapitão keeps its mode.",
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -19937,7 +19981,7 @@
                 ]
               },
               {
-                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).",
+                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).\nA session asking from another machine is no tab here, so `caller` is empty and the hub says\nwho it is: `full`, it may hand on Full access; `global`, it is the user's global orchestrator\nin Full access, on the machine that hosts it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -19947,7 +19991,13 @@
                   "caller": {
                     "type": "string"
                   },
-                  "call": true
+                  "call": true,
+                  "full": {
+                    "type": "boolean"
+                  },
+                  "global": {
+                    "type": "boolean"
+                  }
                 },
                 "required": [
                   "cmd",
@@ -20350,6 +20400,24 @@
                   },
                   "label": {
                     "type": "string"
+                  },
+                  "paths": {
+                    "description": "What it deletes, as the guard read the line.",
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "decider": {
+                    "description": "The lowest tier that may allow it. `None` from an app before this field: the Captain\npasses it on, and only a Global Orchestrator with Full access may allow it.",
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Decider"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -20939,7 +21007,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted means the parent's own mode.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain, the Global Orchestrator or a session the user\nopened asks, in Full access.",
             "type": "string",
             "enum": [
               "full-access",
@@ -21035,7 +21103,7 @@
             ]
           },
           "RemoteAsk": {
-            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question. The machine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
+            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question, or sleeps while memory there keeps it from waking for its news. The\nmachine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
             "type": "object",
             "properties": {
               "kind": {
@@ -21077,6 +21145,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },
@@ -23830,7 +23903,7 @@
                 ]
               },
               {
-                "description": "From a machine: the started task's JSON. Runs `request` on the machine or in the Upstash Box\nits target names, for the asking machine's tab `tab`, whose own id for the task is `task`.\n`repo` is the caller's git origin, which the worker's checkout is found or cloned by;\n`access` is the widest the caller may hand a child; `delegator` and `limits` are who asked\nand the limits it runs under, which the worker is held to and recorded with.",
+                "description": "From a machine: the started task's JSON. Runs `request` on the machine or in the Upstash Box\nits target names, for the asking machine's tab `tab`, whose own id for the task is `task`.\n`repo` is the caller's git origin, which the worker's checkout is found or cloned by;\n`access` is the one the caller settled for this worker from its request; `delegator` and `limits` are who asked\nand the limits it runs under, which the worker is held to and recorded with.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -27915,7 +27988,7 @@
                 ]
               },
               {
-                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken only from the global orchestrator's host.",
+                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken from the global orchestrator's host, and\nfrom another machine for the Capitão of its own project at `path`.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -27951,6 +28024,13 @@
                       {
                         "type": "null"
                       }
+                    ]
+                  },
+                  "path": {
+                    "description": "The project on the sending machine whose Capitão memory holds there, so it opens in a\nbox instead. The hub takes it only when that machine lists the project at `path` with\n`repo` as its origin.",
+                    "type": [
+                      "string",
+                      "null"
                     ]
                   }
                 },
@@ -33179,6 +33259,13 @@
                   "null"
                 ]
               },
+              "opened_by": {
+                "description": "The agent session whose act opened this tab: its tab on this machine, or empty for one on\nanother machine. Such a tab is no session the user opened.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "orchestrator_global": {
                 "description": "The tab is the account's global orchestrator, the chat above every project's Capitão. Its\n`role` is empty, so an older app shows it as a plain thread.",
                 "type": "boolean"
@@ -34012,7 +34099,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -35765,7 +35852,7 @@
                 ]
               },
               {
-                "description": "From a machine: the started task's JSON. Runs `request` on the machine or in the Upstash Box\nits target names, for the asking machine's tab `tab`, whose own id for the task is `task`.\n`repo` is the caller's git origin, which the worker's checkout is found or cloned by;\n`access` is the widest the caller may hand a child; `delegator` and `limits` are who asked\nand the limits it runs under, which the worker is held to and recorded with.",
+                "description": "From a machine: the started task's JSON. Runs `request` on the machine or in the Upstash Box\nits target names, for the asking machine's tab `tab`, whose own id for the task is `task`.\n`repo` is the caller's git origin, which the worker's checkout is found or cloned by;\n`access` is the one the caller settled for this worker from its request; `delegator` and `limits` are who asked\nand the limits it runs under, which the worker is held to and recorded with.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -39951,7 +40038,7 @@
                 ]
               },
               {
-                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken only from the global orchestrator's host.",
+                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken from the global orchestrator's host, and\nfrom another machine for the Capitão of its own project at `path`.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -39987,6 +40074,13 @@
                       {
                         "type": "null"
                       }
+                    ]
+                  },
+                  "path": {
+                    "description": "The project on the sending machine whose Capitão memory holds there, so it opens in a\nbox instead. The hub takes it only when that machine lists the project at `path` with\n`repo` as its origin.",
+                    "type": [
+                      "string",
+                      "null"
                     ]
                   }
                 },
@@ -40265,6 +40359,24 @@
                   },
                   "label": {
                     "type": "string"
+                  },
+                  "paths": {
+                    "description": "What it deletes, as the guard read the line.",
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "decider": {
+                    "description": "The lowest tier that may allow it. `None` from an app before this field: the Captain\npasses it on, and only a Global Orchestrator with Full access may allow it.",
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Decider"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -41838,7 +41950,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted means the parent's own mode.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain, the Global Orchestrator or a session the user\nopened asks, in Full access.",
             "type": "string",
             "enum": [
               "full-access",
@@ -42041,7 +42153,7 @@
             ]
           },
           "RemoteAsk": {
-            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question. The machine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
+            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question, or sleeps while memory there keeps it from waking for its news. The\nmachine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
             "type": "object",
             "properties": {
               "kind": {
@@ -42083,6 +42195,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },
@@ -46287,6 +46404,13 @@
                   "null"
                 ]
               },
+              "opened_by": {
+                "description": "The agent session whose act opened this tab: its tab on this machine, or empty for one on\nanother machine. Such a tab is no session the user opened.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "orchestrator_global": {
                 "description": "The tab is the account's global orchestrator, the chat above every project's Capitão. Its\n`role` is empty, so an older app shows it as a plain thread.",
                 "type": "boolean"
@@ -47092,7 +47216,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -48830,7 +48954,7 @@
                 ]
               },
               {
-                "description": "From a machine: the started task's JSON. Runs `request` on the machine or in the Upstash Box\nits target names, for the asking machine's tab `tab`, whose own id for the task is `task`.\n`repo` is the caller's git origin, which the worker's checkout is found or cloned by;\n`access` is the widest the caller may hand a child; `delegator` and `limits` are who asked\nand the limits it runs under, which the worker is held to and recorded with.",
+                "description": "From a machine: the started task's JSON. Runs `request` on the machine or in the Upstash Box\nits target names, for the asking machine's tab `tab`, whose own id for the task is `task`.\n`repo` is the caller's git origin, which the worker's checkout is found or cloned by;\n`access` is the one the caller settled for this worker from its request; `delegator` and `limits` are who asked\nand the limits it runs under, which the worker is held to and recorded with.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -52889,7 +53013,7 @@
                 ]
               },
               {
-                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken only from the global orchestrator's host.",
+                "description": "`text` for the Capitão of `repo` in an Upstash Box the hub opens with the account's own\nconnection, or the box that already runs it. Taken from the global orchestrator's host, and\nfrom another machine for the Capitão of its own project at `path`.",
                 "type": "object",
                 "properties": {
                   "kind": {
@@ -52925,6 +53049,13 @@
                       {
                         "type": "null"
                       }
+                    ]
+                  },
+                  "path": {
+                    "description": "The project on the sending machine whose Capitão memory holds there, so it opens in a\nbox instead. The hub takes it only when that machine lists the project at `path` with\n`repo` as its origin.",
+                    "type": [
+                      "string",
+                      "null"
                     ]
                   }
                 },
@@ -53195,6 +53326,24 @@
                   },
                   "label": {
                     "type": "string"
+                  },
+                  "paths": {
+                    "description": "What it deletes, as the guard read the line.",
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "decider": {
+                    "description": "The lowest tier that may allow it. `None` from an app before this field: the Captain\npasses it on, and only a Global Orchestrator with Full access may allow it.",
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Decider"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -54693,7 +54842,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted means the parent's own mode.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain, the Global Orchestrator or a session the user\nopened asks, in Full access.",
             "type": "string",
             "enum": [
               "full-access",
@@ -54896,7 +55045,7 @@
             ]
           },
           "RemoteAsk": {
-            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question. The machine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
+            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question, or sleeps while memory there keeps it from waking for its news. The\nmachine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
             "type": "object",
             "properties": {
               "kind": {
@@ -54938,6 +55087,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },
@@ -66409,7 +66563,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -66708,7 +66862,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -67774,7 +67928,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -67918,6 +68072,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },
@@ -68407,7 +68566,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -68551,6 +68710,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },
@@ -69170,7 +69334,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -69493,7 +69657,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -70235,7 +70399,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -70549,7 +70713,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -78500,6 +78664,13 @@
               "null"
             ]
           },
+          "opened_by": {
+            "description": "The agent session whose act opened this tab: its tab on this machine, or empty for one on\nanother machine. Such a tab is no session the user opened.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "orchestrator_global": {
             "description": "The tab is the account's global orchestrator, the chat above every project's Capitão. Its\n`role` is empty, so an older app shows it as a plain thread.",
             "type": "boolean"
@@ -79172,6 +79343,13 @@
           },
           "spawned_on": {
             "description": "The machine whose tab `spawned_by` names, when that tab is on another machine: a worker a\nthread there delegated here.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "opened_by": {
+            "description": "The agent session whose act opened this tab: its tab on this machine, or empty for one on\nanother machine. Such a tab is no session the user opened.",
             "type": [
               "string",
               "null"
@@ -83932,7 +84110,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -84211,6 +84389,13 @@
               },
               "spawned_on": {
                 "description": "The machine whose tab `spawned_by` names, when that tab is on another machine: a worker a\nthread there delegated here.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "opened_by": {
+                "description": "The agent session whose act opened this tab: its tab on this machine, or empty for one on\nanother machine. Such a tab is no session the user opened.",
                 "type": [
                   "string",
                   "null"
@@ -90010,7 +90195,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -90288,6 +90473,13 @@
               },
               "spawned_on": {
                 "description": "The machine whose tab `spawned_by` names, when that tab is on another machine: a worker a\nthread there delegated here.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "opened_by": {
+                "description": "The agent session whose act opened this tab: its tab on this machine, or empty for one on\nanother machine. Such a tab is no session the user opened.",
                 "type": [
                   "string",
                   "null"
@@ -95841,7 +96033,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -96798,6 +96990,10 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "bypass": {
+                    "description": "The sender is the user, or their global orchestrator in Full access on the machine that\nhosts it: a Capitão it opens, or one open that runs no session and starts on it, skips\nits permission prompts. Without it, a Capitão in Full access refuses the message and\nkeeps its mode. Through `act` one it opens follows the caller's own session. A running\nCapitão keeps its mode.",
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -99292,7 +99488,7 @@
                 ]
               },
               {
-                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).",
+                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).\nA session asking from another machine is no tab here, so `caller` is empty and the hub says\nwho it is: `full`, it may hand on Full access; `global`, it is the user's global orchestrator\nin Full access, on the machine that hosts it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -99302,7 +99498,13 @@
                   "caller": {
                     "type": "string"
                   },
-                  "call": true
+                  "call": true,
+                  "full": {
+                    "type": "boolean"
+                  },
+                  "global": {
+                    "type": "boolean"
+                  }
                 },
                 "required": [
                   "cmd",
@@ -99713,6 +99915,24 @@
                   },
                   "label": {
                     "type": "string"
+                  },
+                  "paths": {
+                    "description": "What it deletes, as the guard read the line.",
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "decider": {
+                    "description": "The lowest tier that may allow it. `None` from an app before this field: the Captain\npasses it on, and only a Global Orchestrator with Full access may allow it.",
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Decider"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -100315,7 +100535,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted means the parent's own mode.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain, the Global Orchestrator or a session the user\nopened asks, in Full access.",
             "type": "string",
             "enum": [
               "full-access",
@@ -100411,7 +100631,7 @@
             ]
           },
           "RemoteAsk": {
-            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question. The machine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
+            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question, or sleeps while memory there keeps it from waking for its news. The\nmachine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
             "type": "object",
             "properties": {
               "kind": {
@@ -100453,6 +100673,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },
@@ -101980,7 +102205,7 @@
                 "minimum": 0
               },
               "mem_available_mb": {
-                "description": "Memory that a new process can take without swapping: free, inactive and cached.",
+                "description": "Memory that a new process can take without swapping, as `memory` reads it.",
                 "type": [
                   "integer",
                   "null"
@@ -102934,6 +103159,10 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "bypass": {
+                    "description": "The sender is the user, or their global orchestrator in Full access on the machine that\nhosts it: a Capitão it opens, or one open that runs no session and starts on it, skips\nits permission prompts. Without it, a Capitão in Full access refuses the message and\nkeeps its mode. Through `act` one it opens follows the caller's own session. A running\nCapitão keeps its mode.",
+                    "type": "boolean"
                   }
                 },
                 "required": [
@@ -105406,7 +105635,7 @@
                 ]
               },
               {
-                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).",
+                "description": "What `call`, a `Call` as JSON, answers when run for the agent session in tab `caller` on this\nmachine, as the hub passes on that session's `act`. A call that starts a session holds it to\nthe caller's delegation limits (`surface::Action::starts_work`).\nA session asking from another machine is no tab here, so `caller` is empty and the hub says\nwho it is: `full`, it may hand on Full access; `global`, it is the user's global orchestrator\nin Full access, on the machine that hosts it.",
                 "type": "object",
                 "properties": {
                   "cmd": {
@@ -105416,7 +105645,13 @@
                   "caller": {
                     "type": "string"
                   },
-                  "call": true
+                  "call": true,
+                  "full": {
+                    "type": "boolean"
+                  },
+                  "global": {
+                    "type": "boolean"
+                  }
                 },
                 "required": [
                   "cmd",
@@ -105819,6 +106054,24 @@
                   },
                   "label": {
                     "type": "string"
+                  },
+                  "paths": {
+                    "description": "What it deletes, as the guard read the line.",
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "decider": {
+                    "description": "The lowest tier that may allow it. `None` from an app before this field: the Captain\npasses it on, and only a Global Orchestrator with Full access may allow it.",
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Decider"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -106408,7 +106661,7 @@
             ]
           },
           "RuntimeMode": {
-            "description": "How wide a child may act. Omitted means the parent's own mode.",
+            "description": "How wide a child may act. Omitted, or `inherit`, it runs in auto, or read-only under a parent\nthat reads only; `full-access` only when a Captain, the Global Orchestrator or a session the user\nopened asks, in Full access.",
             "type": "string",
             "enum": [
               "full-access",
@@ -106504,7 +106757,7 @@
             ]
           },
           "RemoteAsk": {
-            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question. The machine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
+            "description": "What a task that runs on another machine waits on the user for: its thread there is blocked on\nan approval or a question, or sleeps while memory there keeps it from waking for its news. The\nmachine that runs it reports it as it starts and again, as `None`,\nonce it is answered, and the thread that delegated the task keeps it until then.",
             "type": "object",
             "properties": {
               "kind": {
@@ -106546,6 +106799,11 @@
                 "description": "The session asked a question (`AskUserQuestion`).",
                 "type": "string",
                 "const": "question"
+              },
+              {
+                "description": "No one: the session sleeps, and memory on its machine keeps it from waking for its news.\nIts task's time limit waits as it does for the user.",
+                "type": "string",
+                "const": "memory"
               }
             ]
           },

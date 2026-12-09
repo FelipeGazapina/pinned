@@ -922,7 +922,13 @@ async fn connection(shared: &Arc<Shared>, creds: &Credentials, machine: &Arc<Mac
     }
 
     let (out, mut incoming) = channel::unbounded_channel();
-    shared.connect_out(out.clone());
+    // The hub reads a tab's access from the tabs it last heard, so they go out ahead of any call
+    // made once the socket is up, such as a delegate's, and every later read of them goes out after.
+    machine.send_tabs(|tabs| {
+        let tabs = MachineFrame::Event { event: MachineEvent::Tabs { tabs } };
+        let _ = out.send(Outgoing { text: serde_json::to_string(&tabs).unwrap(), wrote: None });
+        shared.connect_out(out.clone());
+    });
     let calls = in_order(shared.clone(), machine.clone());
     eprintln!("pinned: connected to {}", creds.hub);
     let (sharing, reporting) = (machine.clone(), shared.clone());
@@ -939,7 +945,6 @@ async fn connection(shared: &Arc<Shared>, creds: &Credentials, machine: &Arc<Mac
             crate::telemetry::send_kept(config, |call| reporting.call(call));
         }
     });
-    shared.send(&MachineFrame::Event { event: MachineEvent::Tabs { tabs: machine.tabs() } });
     for (account, usage) in machine.usage() {
         shared.send(&MachineFrame::Event { event: MachineEvent::Usage { usage, account } });
     }
@@ -1155,9 +1160,9 @@ pub fn is_unknown_command(err: &str) -> bool {
 fn from_an_older_hub(call: Call) -> Call {
     match call {
         Call::RemoveAccount { account, workflows: None, token_only: false } => Call::RemoveAccount { account, workflows: Some(Vec::new()), token_only: false },
-        Call::ActFor { caller, mut call } if matches!(serde_json::from_value(call.clone()), Ok(Call::RemoveAccount { workflows: None, token_only: false, .. })) => {
+        Call::ActFor { caller, mut call, full, global } if matches!(serde_json::from_value(call.clone()), Ok(Call::RemoveAccount { workflows: None, token_only: false, .. })) => {
             call["workflows"] = Value::Array(Vec::new());
-            Call::ActFor { caller, call }
+            Call::ActFor { caller, call, full, global }
         }
         call => call,
     }
@@ -1532,6 +1537,63 @@ mod tests {
             });
         });
         url
+    }
+
+    /// The hub reads a tab's access from the tabs it last heard, so on a reconnect the tabs reach it
+    /// before any call the machine makes once the socket is up. The tabs are held while the socket
+    /// comes up, so a call made the moment it is up lands where the tabs would have gone. The wait
+    /// for the link to come up counts from the hub's hello, so a slow handshake does not pass as
+    /// a link the held tabs kept down.
+    #[test]
+    fn the_tabs_reach_the_hub_before_any_call_made_once_the_socket_is_up() {
+        let (dir, _file, machine, _shared, _frames) = stopped_sync_fixture("link-tabs-first");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let (heard, hears) = mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async move {
+                let (socket, _) = tokio::net::TcpListener::from_std(listener).unwrap().accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+                socket.next().await;
+                let hello = r#"{"type":"hello","machine":{"id":"m-1","name":"mac","os":"macos","online":true,"last_seen":0}}"#;
+                socket.send(Frame::Text(hello.into())).await.unwrap();
+                while let Some(Ok(frame)) = socket.next().await {
+                    if let Frame::Text(text) = frame {
+                        let sent: Value = serde_json::from_str(&text).unwrap();
+                        let _ = heard.send(format!("{} {}", sent["type"].as_str().unwrap_or_default(), sent["event"]["kind"].as_str().or(sent["call"]["cmd"].as_str()).unwrap_or_default()));
+                    }
+                }
+            });
+        });
+        let held = machine.hold_tabs();
+        let link = spawn(creds(url), machine.clone(), "0.0.0-test");
+        let mut up = link.shared.up.subscribe();
+        let came_up = |up: &mut watch::Receiver<bool>, within: Duration| {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async { tokio::time::timeout(within, up.wait_for(|up| *up)).await.is_ok() })
+        };
+        let hello = Instant::now();
+        while !link.shared.had_hello.load(Ordering::SeqCst) {
+            assert!(hello.elapsed() < Duration::from_secs(30), "the hub never said hello");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if came_up(&mut up, Duration::from_millis(500)) {
+            assert!(link.shared.send(&MachineFrame::Call { id: 1, call: HubCall::Overview }));
+            drop(held);
+        } else {
+            drop(held);
+            assert!(came_up(&mut up, Duration::from_secs(30)), "the link never came up");
+            assert!(link.shared.send(&MachineFrame::Call { id: 1, call: HubCall::Overview }));
+        }
+        let mut order = vec![];
+        while !order.iter().any(|f| f == "call overview") {
+            order.push(hears.recv_timeout(Duration::from_secs(30)).expect("the hub heard the call"));
+        }
+        assert!(order.iter().any(|f| f == "event tabs"), "the call reached the hub before the tabs: {order:?}");
+        drop(link);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2282,6 +2344,7 @@ mod tests {
                 first_run_wait: std::time::Duration::from_secs(60),
                 starting_limit: std::time::Duration::from_secs(600),
                 claude_home: None,
+                memory: Some(crate::load::Memory::default()),
             },
             None,
             None,
@@ -2359,6 +2422,7 @@ mod tests {
                 first_run_wait: std::time::Duration::from_secs(60),
                 starting_limit: std::time::Duration::from_secs(600),
                 claude_home: None,
+                memory: Some(crate::load::Memory::default()),
             },
             None,
             None,
