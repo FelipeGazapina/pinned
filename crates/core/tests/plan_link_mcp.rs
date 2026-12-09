@@ -127,6 +127,7 @@ esac"#,
         first_run_wait: Duration::from_secs(60),
         starting_limit: Duration::from_secs(600),
         claude_home: None,
+        memory: Some(pinned_core::load::Memory::default()),
     };
     let machine = Machine::new(launch, Some(config), None, |_| {});
     machine.listen(|_| Err("not a connector callback".into())).unwrap();

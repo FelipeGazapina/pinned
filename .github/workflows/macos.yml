@@ -11,6 +11,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/macos.yml"
+      - "crates/core/src/preauth/**"
   workflow_dispatch:
 
 jobs:
@@ -26,6 +27,13 @@ jobs:
       - uses: swatinem/rust-cache@v2
       - run: npm ci
       - run: cargo test -p pinned dictation
+      # macOS links /tmp and /var into /private, folds case and has BSD find. Core tests refuse a real HOME.
+      - name: The worker guard and the never list read macOS paths
+        run: |
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export HOME="$(mktemp -d)" TMPDIR=/tmp/pt
+          mkdir -p "$TMPDIR"
+          cargo test -p pinned-core --lib preauth::
       # Ad-hoc, as a release without the APPLE_* secrets builds it; no updater signature needed here.
       - run: npx tauri build --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
       - name: The app and its dictation helper carry the microphone entitlement

@@ -887,6 +887,24 @@ pub fn agent_box_record(row: &BoxRow, opener: &Opener, started: u64, ended: u64,
     }
 }
 
+/// A Captain box's answer to the message it opened for, and to a repeat of it while it boots.
+fn captain_opened(row: &BoxRow) -> serde_json::Value {
+    serde_json::json!({ "outcome": "iniciado", "machine": row.machine.to_string(), "machineName": machine_name(&row.spec), "box": row.id })
+}
+
+/// The Captain box `subject` names when `room` refused a new one: another message opened it since
+/// `box_for` looked and may hold the last place under a limit, so this one goes to that box rather
+/// than hear the limit. The refusal when there is none.
+async fn opened_meanwhile(hub: &Hub, account: &Account, subject: &Subject, room: Result<(), String>) -> Result<Option<String>, String> {
+    let Err(full) = room else { return Ok(None) };
+    hub.db.box_for(account.id, CAPTAIN_CONNECTOR, subject).await?.map(Some).ok_or(full)
+}
+
+/// The Captain box row `id`.
+async fn captain_row(hub: &Hub, account: &Account, id: &str) -> Result<BoxRow, String> {
+    hub.db.box_by_id(account.id, id).await?.ok_or("its box just went; send it again")?.map_err(|r| format!("box {} {}", r.id, r.why))
+}
+
 /// A worker box's answer to the `delegate_task` that made it, and to every repeat of it.
 fn started_box(row: &BoxRow) -> serde_json::Value {
     serde_json::json!({ "machine": row.machine.to_string(), "machineName": machine_name(&row.spec), "box": row.id, "workState": "working" })
@@ -1536,31 +1554,42 @@ impl Boxes {
         let key = connectors.box_api_key().ok_or(NOT_CONNECTED)?;
         let repo = origin_repo(repo).ok_or("a box clones a GitHub repository, and this project's origin is none")?;
         let subject = Subject::LinearIssue { issue: format!("the Captain of {repo}") };
-        let existing = hub.db.box_for(account.id, CAPTAIN_CONNECTOR, &subject).await?;
-        if existing.is_none() {
-            self.agents_have_room(hub, account).await?;
-        }
+        let existing = match hub.db.box_for(account.id, CAPTAIN_CONNECTOR, &subject).await? {
+            Some(id) => Some(id),
+            None => opened_meanwhile(hub, account, &subject, self.agents_have_room(hub, account).await).await?,
+        };
         allowed(&connectors, connectors.box_access().orchestrator, "Captains", CAPTAIN_CONNECTOR, &subject).await?;
-        let work = BoxWork::Captain { request_id, text, sender, busy, bypass };
-        if let Some(id) = existing {
-            let row = hub.db.box_by_id(account.id, &id).await?.ok_or("its box just went; send it again")?.map_err(|r| format!("box {} {}", r.id, r.why))?;
-            return match row.phase {
-                Phase::Running => {
-                    let placed = self.place_work(hub, account, &row, &work).await.map_err(|e| format!("Upstash Box: {e}"))?;
-                    Ok(serde_json::json!({ "outcome": "entregue", "tab": placed.tab, "machine": placed.machine, "machineName": machine_name(&row.spec), "box": row.id }))
+        let work = BoxWork::Captain { request_id: request_id.clone(), text, sender, busy, bypass };
+        let row = match existing {
+            Some(id) => captain_row(hub, account, &id).await?,
+            None => {
+                let signs_in = project_account(hub, account, None, Some(&repo)).await?;
+                token_kept(&connectors, &signs_in, Some(&project_name(None, Some(&repo))))?;
+                match opened_meanwhile(hub, account, &subject, self.within_cap(&hub.db.boxes(account.id).await?)).await? {
+                    Some(id) => captain_row(hub, account, &id).await?,
+                    None => {
+                        let name = machine::repo_name(&repo).unwrap_or("repo").to_owned();
+                        let budget_usd = box_budget(hub, account, Some(&repo), None).await?;
+                        let spec = RunSpec { folder: String::new(), repo: Some(repo), args: vec!["--name".into(), format!("Captain {name}")], env: vec![], token: None, account: Some(signs_in), budget_usd };
+                        // Another message may have opened the project's box since `box_for` looked, and the reserve answers that row.
+                        self.reserve_work(hub, account, CAPTAIN_CONNECTOR, subject, spec, size, work.clone(), &key).await?
+                    }
                 }
-                Phase::Creating | Phase::Booting => Err("Upstash Box: this project's box is still booting; send it again once projects() lists its Captain".into()),
-                Phase::Ending(_) => Err("Upstash Box: this project's last box is still being deleted; send it again in a minute".into()),
-            };
+            }
+        };
+        match row.phase {
+            // The box's Capitão answers as one on a machine does: entregue, na_fila, iniciado or ocupado.
+            Phase::Running => {
+                let (machine, mut answer) = self.hand_work(hub, account, &row, &work).await.map_err(|e| format!("Upstash Box: {e}"))?;
+                let answer_fields = answer.as_object_mut().ok_or("Upstash Box: the box's Captain answered the message with no outcome")?;
+                answer_fields.extend([("machine".to_owned(), machine.into()), ("machineName".to_owned(), machine_name(&row.spec).into()), ("box".to_owned(), row.id.clone().into())]);
+                Ok(answer)
+            }
+            // The message the box opened for, and every repeat of it, answers what opening it answered.
+            Phase::Creating | Phase::Booting if matches!(&row.work, BoxWork::Captain { request_id: opened_for, .. } if *opened_for == request_id) => Ok(captain_opened(&row)),
+            Phase::Creating | Phase::Booting => Err("Upstash Box: this project's box is still booting; send it again once projects() lists its Captain".into()),
+            Phase::Ending(_) => Err("Upstash Box: this project's last box is still being deleted; send it again in a minute".into()),
         }
-        let signs_in = project_account(hub, account, None, Some(&repo)).await?;
-        token_kept(&connectors, &signs_in, Some(&project_name(None, Some(&repo))))?;
-        self.within_cap(&hub.db.boxes(account.id).await?)?;
-        let name = machine::repo_name(&repo).unwrap_or("repo").to_owned();
-        let budget_usd = box_budget(hub, account, Some(&repo), None).await?;
-        let spec = RunSpec { folder: String::new(), repo: Some(repo), args: vec!["--name".into(), format!("Captain {name}")], env: vec![], token: None, account: Some(signs_in), budget_usd };
-        let row = self.reserve_work(hub, account, CAPTAIN_CONNECTOR, subject, spec, size, work, &key).await?;
-        Ok(serde_json::json!({ "outcome": "iniciado", "machine": row.machine.to_string(), "machineName": machine_name(&row.spec), "box": row.id }))
     }
 
     /// Writes a row for `work` and boots its box in the background, at `size` or the default box
@@ -1979,9 +2008,17 @@ impl Boxes {
         }
     }
 
-    /// Hands a worker or a Captain's message to the row's machine. The machine answers a worker sent
-    /// again with the task it started, and a message sent again with its first outcome.
+    /// Hands a worker or a Captain's message to the row's machine, as `hand_work` does, and where it runs.
     async fn place_work(&self, hub: &Hub, account: &Arc<Account>, row: &BoxRow, work: &BoxWork) -> Result<Placement, String> {
+        let (machine, answer) = self.hand_work(hub, account, row, work).await?;
+        let tab = answer["tabId"].as_str().or(answer["tab"].as_str()).ok_or("the box started no thread")?;
+        Ok(Placement { machine, tab: tab.to_owned() })
+    }
+
+    /// Hands a worker or a Captain's message to the row's machine, and what the machine answered.
+    /// The machine answers a worker sent again with the task it started, and a message sent again
+    /// with its first outcome.
+    async fn hand_work(&self, hub: &Hub, account: &Arc<Account>, row: &BoxRow, work: &BoxWork) -> Result<(String, serde_json::Value), String> {
         let machine = row.machine.to_string();
         let repo = row.spec.repo.clone();
         let token = hub.connectors(account).await?.github_token().filter(|_| repo.as_deref().is_some_and(github::hosts));
@@ -1996,8 +2033,7 @@ impl Boxes {
                 call(Call::Enqueue { path, text: text.clone(), request_id: request_id.clone(), sender: sender.clone(), busy: *busy, bypass: *bypass }).await.map_err(String::from)?
             }
         };
-        let tab = answer["tabId"].as_str().or(answer["tab"].as_str()).ok_or("the box started no thread")?;
-        Ok(Placement { machine, tab: tab.to_owned() })
+        Ok((machine, answer))
     }
 
     /// Hands `spec` to `machine` for this connector and subject.
