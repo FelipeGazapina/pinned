@@ -3672,6 +3672,7 @@ fn read_runs(bytes: Option<Vec<u8>>) -> (Vec<runner::Run>, Option<String>) {
     match serde_json::from_slice(&bytes) {
         Ok(mut runs) => {
             prune_finished_runs(&mut runs);
+            date_old_failures(&mut runs);
             (runs, None)
         }
         Err(e) => (Vec::new(), Some(format!("could not read workflow runs: {e}"))),
@@ -6995,6 +6996,14 @@ impl Connectors {
         }
         self.save_runs()?;
         Ok(format!("set {{{{vars.{name}}}}} for this workflow run"))
+    }
+}
+
+/// A run that failed before `failed_at` existed is dated by its last step as it loads, so the
+/// next save does not stamp it now and announce an old failure as new.
+fn date_old_failures(runs: &mut [runner::Run]) {
+    for run in runs.iter_mut().filter(|run| matches!(run.status, Status::Failed { .. }) && run.failed_at.is_none()) {
+        run.failed_at = Some(run.log.last().map_or_else(|| DateTime::<Utc>::UNIX_EPOCH.to_rfc3339(), |entry| entry.at.clone()));
     }
 }
 
@@ -12890,6 +12899,11 @@ mod tests {
         let listed = connectors.failed_runs(now);
         assert_eq!(listed.len(), FAILED_RUNS_LISTED);
         assert_eq!((listed[0].run.as_str(), listed[0].at.as_str()), ("long", "2026-12-09T12:58:00Z"), "a run started yesterday that failed just now is listed first");
+
+        let old = serde_json::to_vec(&[failed("before-upgrade", "2026-11-01T08:00:00Z", None)]).unwrap();
+        let (mut loaded, _) = read_runs(Some(old));
+        stamp_failed(&mut loaded, "2026-12-09T12:59:30Z");
+        assert_eq!(loaded[0].failed_at.as_deref(), Some("2026-11-01T08:00:00Z"), "a failure stored before the upgrade keeps its own date when an unrelated save stamps");
 
         let mut fresh = failed("unstamped", "2026-12-09T09:00:00Z", None);
         stamp_failed(std::slice::from_mut(&mut fresh), "2026-12-09T12:59:30Z");
