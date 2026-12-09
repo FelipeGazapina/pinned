@@ -2939,7 +2939,7 @@ impl Db {
               where a.closed_at is null
                 and (select max(x.at) from ask_answers x where x.ask = a.id and not x.dropped) < now() - interval '24 hours'
                 and not exists (select 1 from jsonb_array_elements(a.card->'qs') q
-                                 where (select x.choice from ask_answers x where x.ask = a.id and x.question = q->>'id' and not x.dropped order by x.rev desc limit 1) is null)
+                                 where (select x.choice from ask_answers x where x.ask = a.id and x.question = q.value->>'id' and not x.dropped order by x.rev desc limit 1) is null)
               returning a.account",
             "delete from asks where closed_at < now() - interval '30 days' returning account",
             "delete from asks where id in (select id from (select id, row_number() over (partition by account order by closed_at desc) as n from asks where closed_at is not null) newest where n > 100)

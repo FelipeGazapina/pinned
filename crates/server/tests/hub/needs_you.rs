@@ -351,3 +351,52 @@ fn deleting_an_account_or_a_team_drops_its_cards_and_their_answers() {
     admin_on(&c.hub.database, &format!("delete from accounts where id = '{ana}'"));
     assert_eq!(rows(&c), ("0".into(), "0".into()), "ana's card and answer went with her account");
 }
+
+#[test]
+fn a_card_closes_a_day_after_its_last_answer_and_closed_cards_go_after_30_days_or_past_the_100_newest() {
+    let mut c = Cards::start("asks_prune");
+    let both = c.captain_asks(card("both")).unwrap()["id"].clone();
+    let one = c.captain_asks(card("one")).unwrap()["id"].clone();
+    let fresh = c.captain_asks(card("fresh")).unwrap()["id"].clone();
+    for (id, question) in [(&both, "send"), (&both, "when"), (&one, "send"), (&fresh, "send")] {
+        c.answer(id, choice(question, Some(0))).unwrap();
+    }
+    c.answer(&fresh, choice("when", Some(1))).unwrap();
+    let cleared = c.captain_asks(card("cleared")).unwrap()["id"].clone();
+    c.answer(&cleared, choice("send", Some(0))).unwrap();
+    c.answer(&cleared, choice("when", Some(0))).unwrap();
+    c.answer(&cleared, choice("when", None)).unwrap();
+    admin_on(&c.hub.database, &format!("update ask_answers set at = now() - interval '25 hours' where ask <> '{}'", fresh.as_str().unwrap()));
+    let prune = |c: &Cards| c.hub.runtime.block_on(pinned_server::asks::prune(c.hub.hub())).unwrap();
+    prune(&c);
+    let state = |c: &mut Cards, id: &Value| c.listed(id)["state"]["kind"].as_str().unwrap_or("gone").to_owned();
+    assert_eq!(c.listed(&both)["state"]["how"], "done", "every question answered a day ago: closed");
+    c.ana.wait("the closed card in ana's app", |f| f["type"] == "asks" && f["items"].as_array().unwrap().iter().any(|a| a["id"] == both && a["state"]["kind"] == "closed"));
+    assert_eq!(state(&mut c, &one), "open", "a question still unanswered");
+    assert_eq!(state(&mut c, &fresh), "open", "answered less than a day ago");
+    assert_eq!(state(&mut c, &cleared), "open", "a cleared answer is no answer");
+    assert_eq!(c.answer(&both, choice("send", Some(1))).map(|v| v["answers"][0]["rev"].clone()), Ok(json!(2)), "an answer still changes within a day of the close");
+
+    admin_on(&c.hub.database, &format!("update asks set closed_at = now() - interval '31 days' where id = '{}'", both.as_str().unwrap()));
+    admin_on(&c.hub.database, &format!("update asks set created_at = now() - interval '90 days' where id = '{}'", one.as_str().unwrap()));
+    prune(&c);
+    assert_eq!((state(&mut c, &both), state(&mut c, &one)), ("gone".into(), "open".into()), "a card closed 31 days ago goes; an open card never does");
+    assert_eq!(c.count("select count(*)::text from ask_answers a where not exists (select 1 from asks where id = a.ask)"), "0");
+
+    admin_on(
+        &c.hub.database,
+        &format!(
+            "insert into asks (id, account, scope, key, machine, tab, role, card, closed_at, closed_by)
+             select gen_random_uuid(), '{}', 'orchestrator', 'old-' || n, '{}', 'tab-go', 'global_orchestrator', '{}', now() - n * interval '1 minute', 'done'
+               from generate_series(1, 101) n",
+            c.ana_id,
+            c.mac_id,
+            card("old")
+        ),
+    );
+    prune(&c);
+    assert_eq!(c.count("select count(*)::text from asks where closed_at is not null"), "100", "the 100 newest closed cards stay");
+    assert_eq!(c.count("select count(*)::text from asks where key in ('old-1', 'old-100')"), "2");
+    assert_eq!(c.count("select count(*)::text from asks where key = 'old-101'"), "0", "the oldest past the 100 goes");
+    assert_eq!(c.count("select count(*)::text from asks where closed_at is null"), "3", "every open card stays");
+}
