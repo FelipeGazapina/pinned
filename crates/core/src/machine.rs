@@ -1486,6 +1486,9 @@ enum Look {
     Full,
 }
 
+/// How many pages sent `once` a machine remembers before it starts over.
+const OPENED_KEPT: usize = 512;
+
 pub struct Machine {
     launch: Launch,
     default_cwd: PathBuf,
@@ -9515,8 +9518,19 @@ impl Machine {
         if !url.starts_with("https://") && !url.starts_with("http://") {
             return Err(format!("not a web address: {url}"));
         }
-        if once && !self.opened.lock().unwrap().insert(url.clone()) {
-            return Ok(String::new());
+        if hooks::on_host(&url) {
+            return Err(format!("{url} works only on this machine"));
+        }
+        if once {
+            let mut opened = self.opened.lock().unwrap();
+            if opened.contains(&url) {
+                return Ok(String::new());
+            }
+            // A long run forgets the oldest pages rather than keep every one it opened.
+            if opened.len() >= OPENED_KEPT {
+                opened.clear();
+            }
+            opened.insert(url.clone());
         }
         self.emit(Event::OpenUrl { tab, url });
         Ok(String::new())
@@ -14780,6 +14794,7 @@ pub(crate) mod tests {
         assert!(m.open_url(None, "https://example.com/login".into(), false).is_ok());
         assert!(m.open_url(None, "https://example.com/login".into(), false).is_ok(), "a tool that opens a page again");
         assert!(m.open_url(None, "file:///etc/passwd".into(), false).is_err());
+        assert!(m.open_url(None, "http://localhost:3000/".into(), false).is_err(), "a page only this machine reaches stays here");
         assert_eq!(
             *opened.lock().unwrap(),
             vec![(Some("tab-1".into()), artifact), (None, "https://example.com/login".into()), (None, "https://example.com/login".into())]

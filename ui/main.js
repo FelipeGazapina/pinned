@@ -1371,7 +1371,13 @@ function onMachineEvent(machine, event) {
 }
 // A page a session here asks to open goes through the hub to the device the user used last, which may be
 // this one; with no hub it opens here.
-listen("machine", (event) => (event.kind === "open-url" ? hub?.online || openSessionPage(event.url) : onMachineEvent(LOCAL, event)));
+listen("machine", (event) => (event.kind === "open-url" ? hub?.online || openSessionPage(event.url, sessionPageFrom(LOCAL, event)) : onMachineEvent(LOCAL, event)));
+
+/** The thread that asked for a page, as the notice names it. */
+function sessionPageFrom(machine, event) {
+  const tab = event.tab && tabByKey(keyOf(machine, event.tab));
+  return tab ? `“${threadTitle(tab)}”` : "A thread";
+}
 
 const usageMeter = document.getElementById("usage");
 const LIMITS = [
@@ -1663,7 +1669,7 @@ function connectHub(signedIn) {
     marks: (rows) => marksHub.push(rows),
     // This Mac's own events come over Tauri, not back through the hub, but for a page to open: the
     // hub sends that only to the device the user used last.
-    event: (machine, event) => (event.kind === "open-url" ? openSessionPage(event.url) : machine !== account.machine_id && onMachineEvent(machine, event)),
+    event: (machine, event) => (event.kind === "open-url" ? openSessionPage(event.url, sessionPageFrom(machine === account.machine_id ? LOCAL : machine, event)) : machine !== account.machine_id && onMachineEvent(machine, event)),
     settings: (latest) => onHubSettings(latest),
     confirmations: (items) => onAgentConfirmations(items),
     team: (frame) => document.dispatchEvent(new CustomEvent("teams:event", { detail: frame })),

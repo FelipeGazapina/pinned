@@ -2195,6 +2195,9 @@ impl Account {
                 m.background = Some(*on);
                 return;
             }
+            // A team's account is many people's: a page one session opens is no one's to be shown.
+            // A person's own account (its `email`) is theirs alone, on every device they sign in on.
+            MachineEvent::OpenUrl { .. } if self.team => return,
             _ => {}
         }
         let thread_tab = match &event {
@@ -3281,6 +3284,14 @@ mod tests {
         assert_eq!((heard(&mut laptop_heard), heard(&mut phone_heard)), (1, 0), "back on the laptop");
         account.machine_event("m", 1, MachineEvent::TastesChanged);
         assert_eq!((heard(&mut laptop_heard), heard(&mut phone_heard)), (0, 0));
+        let team = Account { team: true, live: Mutex::default(), ..account };
+        let (member, mut member_heard, _) = Outbox::new();
+        team.client_connected(1, vec![], false, None, member, vec![]);
+        team.came_online("m", 1, "bot".into(), false, "0.18.20".into(), Outbox::new().0);
+        team.in_use(1);
+        heard(&mut member_heard);
+        team.machine_event("m", 1, open());
+        assert_eq!(heard(&mut member_heard), 0, "a team's page goes to none of its people");
     }
 
     /// Only a team's machine keeps how its gone sessions' last turns stood: a person's machine,

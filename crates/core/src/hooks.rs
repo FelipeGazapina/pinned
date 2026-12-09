@@ -347,12 +347,54 @@ fn published_artifact(payload: &str) -> Option<String> {
     (!id.is_empty()).then(|| format!("{page}{id}"))
 }
 
+/// Whether `url` only works on the machine that runs the session: a page on its own loopback,
+/// such as a dev server, or a sign-in whose answer comes back to it, as `gh auth login --web`'s,
+/// gcloud's and an MCP server's OAuth do through a `redirect_uri` on localhost.
+pub fn on_host(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = if host.starts_with('[') { host.split_inclusive(']').next().unwrap_or(host) } else { host.split(':').next().unwrap_or(host) };
+    let query = percent_decoded(&rest[end..]).to_ascii_lowercase();
+    loopback(&host.to_ascii_lowercase()) || ["//localhost", "//127.", "//[::1]", "//0.0.0.0", ".localhost"].iter().any(|at| query.contains(at))
+}
+
+fn loopback(host: &str) -> bool {
+    host == "localhost" || host.ends_with(".localhost") || host.starts_with("127.") || host == "[::1]" || host == "0.0.0.0"
+}
+
+/// `text` with its `%XX` escapes read, twice, since a `redirect_uri` inside a `state` is escaped twice.
+fn percent_decoded(text: &str) -> String {
+    let once = |text: &str| {
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let hex = bytes.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
+            match (bytes[i], hex) {
+                (b'%', Some(byte)) => {
+                    out.push(byte);
+                    i += 3;
+                }
+                (byte, _) => {
+                    out.push(byte);
+                    i += 1;
+                }
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    once(&once(text))
+}
+
 /// `pinned open-url <url>`, what a session's tools run as `BROWSER`: asks pinned to open the page
-/// on the device the user is on. Outside pinned, or when pinned does not answer, it opens here.
+/// on the device the user is on. A page only the host can reach (`on_host`) opens here, and so
+/// does any page outside pinned or when pinned does not take it.
 pub fn open_url(args: &[String]) -> Result<String, String> {
     let url = args.first().filter(|url| url.starts_with("https://") || url.starts_with("http://")).ok_or_else(|| format!("usage: pinned {OPEN_URL_SUBCOMMAND} <http(s) address>"))?;
     let tab = std::env::var(TAB_ENV).ok().filter(|tab| !tab.is_empty());
-    if let Ok(sock) = std::env::var(SOCK_ENV) {
+    if let Ok(sock) = std::env::var(SOCK_ENV).map_err(drop).and_then(|sock| if on_host(url) { Err(()) } else { Ok(sock) }) {
         let message = Message::OpenUrl { tab, url: url.clone(), once: false };
         if ask_guard(&sock, &message).is_ok() {
             return Ok(String::new());
@@ -1149,6 +1191,31 @@ mod tests {
         assert_eq!(published_artifact(&payload(serde_json::json!("2 comments on https://claude.ai/code/artifact/a1b2"))), None, "a read of its comments opens nothing");
         assert_eq!(published_artifact(&payload(serde_json::json!("Published nothing at https://claude.ai/code/artifact/"))), None);
         assert_eq!(published_artifact("{broken"), None);
+    }
+
+    #[test]
+    fn a_page_only_the_host_reaches_stays_on_the_host() {
+        for url in [
+            "http://localhost:3000/",
+            "http://127.0.0.1:8080/app",
+            "http://[::1]:5173",
+            "http://app.localhost/",
+            "http://user@localhost/",
+            "https://github.com/login/oauth/authorize?client_id=x&redirect_uri=http%3A%2F%2F127.0.0.1%3A43123%2Fcallback",
+            "https://accounts.google.com/o/oauth2/auth?redirect_uri=http://localhost:8085/&scope=openid",
+            "https://mcp.linear.app/authorize?state=abc&redirect_uri=http%253A%252F%252Flocalhost%253A3118%252Fcallback",
+        ] {
+            assert!(on_host(url), "{url}");
+        }
+        for url in [
+            "https://claude.ai/code/artifact/a1",
+            "https://github.com/login/device",
+            "https://example.com/?q=localhost",
+            "https://localhost.example.com/",
+            "https://github.com/FelipeGazapina/pinned/pull/753",
+        ] {
+            assert!(!on_host(url), "{url}");
+        }
     }
 
     #[test]

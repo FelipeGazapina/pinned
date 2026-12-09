@@ -402,14 +402,20 @@ function addressOf(raw) {
 /** "Open links in": where a plain click on a web link in the chat or a terminal goes. */
 const linksOpenInApp = () => load("gui-browser-links") === "app";
 
-/** Opens a page a session asked for (`open-url`), as a click on its link would. A browser blocks a page
- * no tap opened, so there a notice offers the link instead. */
-function openSessionPage(url) {
+/** Claude Code's artifacts, the pages a session opens with no question: claude.ai's own. */
+const ARTIFACT_PAGE = /^https:\/\/claude\.ai\/(code\/)?artifact\/[\w-]+([?#]|$)/;
+
+/** A page a session asked for (`open-url`). Its artifact opens as a click on its link would; any other
+ * page waits in a notice that names the thread, since no one clicked it and a session's tools can be
+ * steered by what they read. A browser blocks a page no tap opened, so there an artifact waits too. */
+function openSessionPage(url, from = "A thread") {
   if (!WEB_URL.test(url)) return;
+  const offer = (words) => tell(`${esc(from)} ${words} <a href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a>`, 30000);
+  if (!ARTIFACT_PAGE.test(url)) return offer("wants to open");
   if (TAURI || (guiOn() && linksOpenInApp())) return guiOn() ? openLink(url) : openOutside(url);
   const page = window.open(url, "_blank");
   if (page) page.opener = null;
-  else tell(`A session opened <a href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a>`, 15000);
+  else offer("published");
 }
 const recordsKeys = () => load("gui-browser-rec-keys") === "true";
 const recordsMouse = () => load("gui-browser-rec-mouse") === "true";
