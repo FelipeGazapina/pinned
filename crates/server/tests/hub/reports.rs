@@ -394,7 +394,7 @@ fn a_dev_hub_files_in_the_override_repository_only_with_an_accepted_api_and_is_o
     let mut ana = Client::connect(&hub.url, &signed_up(&hub, "ana@example.test"));
     reviewed_send(&mut ana, problem("Crash on launch", "It closes."), json!({})).unwrap();
     let posts: Vec<String> = fake.github.requests().into_iter().filter(|r| r.method == "POST").map(|r| r.path).collect();
-    assert_eq!(posts, ["/repos/octo-labs/tracker/issues"]);
+    assert_eq!(posts, ["/repos/octo-labs/tracker/issues", "/repos/octo-labs/tracker/issues/1/labels"]);
 }
 
 #[test]
@@ -1468,7 +1468,7 @@ fn a_dev_hub_with_a_local_fake_and_no_token_variable_files_there_with_its_own_fa
     let sent = reviewed_send(&mut ana, problem("Crash on launch", "It closes."), json!({})).unwrap();
     assert_eq!((sent["state"].clone(), sent["issue"].clone()), (json!({ "state": "open" }), json!(1)), "{sent}");
     let posts: Vec<String> = fake.github.requests().into_iter().filter(|r| r.method == "POST").map(|r| r.path).collect();
-    assert_eq!(posts, ["/repos/FelipeGazapina/pinned/issues"], "filed on the local fake, under pinned's own name");
+    assert_eq!(posts, ["/repos/FelipeGazapina/pinned/issues", "/repos/FelipeGazapina/pinned/issues/1/labels"], "filed on the local fake, under pinned's own name");
     let tokens = fake.github.tokens();
     assert!(!tokens.is_empty() && tokens.iter().all(|t| t == DEV_HUB_TOKEN), "{tokens:?}");
 }
