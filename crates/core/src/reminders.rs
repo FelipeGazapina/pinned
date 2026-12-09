@@ -1889,4 +1889,59 @@ fn restore_var(name: &str, value: Option<String>) {
         assert_eq!(config["mcpServers"]["pinned"]["args"], serde_json::json!(["mcp", "--no-reminders"]));
         let _ = std::fs::remove_file(file);
     }
+
+    /// Every tool any session is offered, and every team tool, turned on or not.
+    fn every_tool() -> Vec<Value> {
+        let seats = [Seat::GlobalOrchestrator, Seat::Captain, Seat::TasteChat, Seat::Worker, Seat::Other];
+        let mut tools: Vec<Value> = seats.into_iter().flat_map(|seat| [false, true].map(|child| tool_definitions(true, child, seat))).flat_map(|listed| listed.as_array().unwrap().clone()).collect();
+        tools.extend(crate::team_tools::NAMES.iter().filter_map(|name| crate::team_tools::definition(name)));
+        tools
+    }
+
+    /// Each description in `value`, and each word it calls a property, an enum value or a default.
+    fn walk(value: &Value, texts: &mut Vec<String>, words: &mut std::collections::HashSet<String>) {
+        match value {
+            Value::Object(map) => {
+                for (key, inner) in map {
+                    match key.as_str() {
+                        "description" => texts.extend(inner.as_str().map(str::to_owned)),
+                        "properties" => words.extend(inner.as_object().into_iter().flat_map(|props| props.keys().cloned())),
+                        "enum" | "default" => words.extend(inner.as_array().into_iter().flatten().chain(std::iter::once(inner)).filter_map(|v| v.as_str().map(str::to_owned))),
+                        _ => {}
+                    }
+                    walk(inner, texts, words);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| walk(item, texts, words)),
+            _ => {}
+        }
+    }
+
+    /// The snake_case words of `text`, such as `room_open`.
+    fn snake_words(text: &str) -> Vec<String> {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map(|word| word.trim_matches('_'))
+            .filter(|word| word.contains('_') && word.starts_with(|c: char| c.is_ascii_lowercase()) && word.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Fields of a tool's answer that a description names, which no schema lists.
+    const ANSWER_FIELDS: [&str; 13] = ["agents_usd", "box_usd", "cost_usd", "first_line", "last_activity", "na_fila", "next_line", "own_usd", "stopped_on_error", "total_usd", "waiting_on_input", "wall_ms", "worker_profiles"];
+
+    #[test]
+    fn every_tool_a_description_names_exists() {
+        let tools = every_tool();
+        let names: std::collections::HashSet<String> = tools.iter().filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect();
+        let (mut texts, mut words) = (Vec::new(), std::collections::HashSet::new());
+        for tool in &tools {
+            walk(tool, &mut texts, &mut words);
+        }
+        let mut missing: Vec<String> = texts.iter().flat_map(|text| snake_words(text)).filter(|word| !names.contains(word) && !words.contains(word) && !ANSWER_FIELDS.contains(&word.as_str())).collect();
+        missing.sort();
+        missing.dedup();
+        assert_eq!(missing, Vec::<String>::new(), "a description names a tool that is not there");
+        let delegate = &tools.iter().find(|tool| tool["name"] == DELEGATE_TOOL).unwrap()["description"];
+        assert!(snake_words(delegate.as_str().unwrap()).contains(&"room_open".to_owned()), "delegate_task points to room_open: {delegate}");
+    }
 }
