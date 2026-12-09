@@ -1889,7 +1889,7 @@ function graphNodeUi(node, c) {
   if (type === "trigger") return { ...(STEPS[WATCH_STEP[node.watch?.kind ?? "called"]] ?? STEPS["called-trigger"]), about: "Starts the run when something happens." };
   if (type === "join") return { tone: "join", icon: "⋀", app: "Workflow", title: "Join", about: "Waits for every connected trigger to match before continuing." };
   if (type === "classify") return { tone: "vercel", icon: "▲", app: "Vercel AI Gateway", title: "Classify", about: "Asks a model about the trigger, then continues down the matching answer." };
-  if (type === "switch") return { tone: "switch", icon: "⇉", app: "Workflow", title: "Switch", about: "Continues down the first case matching an earlier answer. Asks nothing itself." };
+  if (type === "switch") return { tone: "switch", icon: "⇉", app: "Workflow", title: "Switch", about: "Continues down the first case matching a value of the run, such as the outcome a session reported, or an earlier answer. Asks nothing itself." };
   if (type === "talk") return { ...agent, title: "Talk to the session", about: "Types text into the run's session, opening it first." };
   if (type === "session") return { ...agent, title: "Run a session", about: "Opens the run's session with this setup. Later session steps type into it." };
   if (type === "page") return { tone: "slack", icon: "@", app: "Slack", title: "Page a group", about: "Pings a Slack user group in the run's thread." };
@@ -1932,7 +1932,7 @@ function graphNodeSummary(node, c) {
     return names.length ? `Ask ${short}: ${names.join(", ")}` : `Ask ${short}`;
   }
   if (type === "switch") {
-    const question = node.question?.trim();
+    const question = (node.value ?? "").trim() || node.question?.trim();
     const equals = (node.cases ?? []).map((item) => item.equals?.trim()).filter(Boolean);
     if (!question) return "Pick a question";
     if (!equals.length) return `${question} continues`;
@@ -2305,10 +2305,15 @@ function switchFields(node, c) {
   const classifyIds = classifies.map((n) => n.id);
   const classifyValues = classifyIds.includes(node.classify) ? classifyIds : ["", ...classifyIds];
   const questionValues = names.includes(node.question) ? names : ["", ...names];
-  const classifySelect = classifies.length
+  const value = (node.value ?? "").trim();
+  const valueField = `<label>Value of the run ${input(`${base}.value`, node.value ?? "", 'list="switch-values" placeholder="Empty reads a classify answer" spellcheck="false"')}<datalist id="switch-values">${options(["vars.outcome", "trigger.title", "trigger.text", "issue.identifier"])}</datalist></label>
+    <p class="hint">vars.outcome is what a session step reports. Any name works under trigger., answers., issue. or vars.</p>`;
+  const classifySelect = value
+    ? ""
+    : classifies.length
     ? `<label>Classify ${select(`${base}.classify`, classifyValues, (id) => classifies.find((n) => n.id === id)?.name || "Choose a classify", node.classify ?? "")}</label>`
     : `<p class="hint">Add a classify node first. A switch reads an answer that node already gave.</p>`;
-  const questionSelect = !target
+  const questionSelect = value || !target
     ? ""
     : names.length
       ? `<label>Question ${select(`${base}.question`, questionValues, (name) => name || "Choose a question", node.question ?? "")}</label>`
@@ -2328,11 +2333,12 @@ function switchFields(node, c) {
       </div>`;
     })
     .join("");
-  return `${classifySelect}
+  return `${valueField}
+    ${classifySelect}
     ${questionSelect}
     ${cases}
     <div class="actions start"><button class="secondary" data-action="graph-add-case">Add case</button></div>
-    <p class="hint">The first case that matches the answer, ignoring case, takes that port. Anything else leaves through otherwise.</p>`;
+    <p class="hint">The first case that matches, ignoring case, takes that port. Anything else, or no value, leaves through otherwise.</p>`;
 }
 
 function choiceEnders(node) {
@@ -2473,6 +2479,9 @@ function graphNodePanel(c) {
       ${check(b("worktree"), node.worktree, `Separate git worktree per ${subject(c)}`)}
       <label>Instructions sent before the ${subject(c)}
         <textarea data-bind="${b("instructions")}" rows="4" placeholder="${esc(c.instructions)}">${esc(node.instructions ?? "")}</textarea></label>
+      <label>Outcomes it reports <input data-bind="${b("outcomes")}" data-list="" value="${esc((node.outcomes ?? []).join(", "))}" placeholder="done, blocked, needs-person" spellcheck="false"></label>
+      <p class="hint">When it finishes, the session reports one of these as {{vars.outcome}}, and a switch on vars.outcome sends the run down its path: on to the next step, to an approval, or to a person.</p>
+      ${(node.outcomes ?? []).some((o) => String(o).trim()) ? `<div class="actions start"><button class="secondary" data-action="graph-branch-outcomes">Branch on the outcome</button></div>` : ""}
       <div class="actions start"><button class="secondary" data-action="graph-open-session">Session defaults (box, run on…)</button></div>`;
   } else if (type === "approve") {
     const i = graphNodeIndex(node.id);
@@ -3389,6 +3398,13 @@ const actions = {
     syncLegacyFromGraph(view.draft);
     redraw();
   },
+  "graph-branch-outcomes"() {
+    const res = graphApi()?.branchOnOutcomes?.(view.draft.graph, view.open);
+    if (!res) return;
+    view.draft.graph = res.graph;
+    view.open = res.switchId;
+    redraw();
+  },
   "graph-add-case"() {
     const api = graphApi();
     const node = view.draft.graph.nodes.find((n) => n.id === view.open);
@@ -3693,6 +3709,13 @@ settingsPage.addEventListener("input", (e) => {
   if (!value && /^graph\.nodes\.(\d+)\.watch\.(forks|drafts)$/.test(path)) {
     const node = boundGraphNode(path);
     if (node?.watch) delete node.watch[path.endsWith(".forks") ? "forks" : "drafts"];
+  }
+  if (path.startsWith("graph.nodes.") && /\.(value|outcomes)$/.test(path) && ["switch", "session"].includes(graphNodeKind(boundGraphNode(path) ?? {}))) {
+    if (String(value ?? "").trim() === "" || Array.isArray(value) || /\.value$/.test(path)) {
+      bind(path, value);
+      redraw();
+      return;
+    }
   }
   if (path.startsWith("graph.nodes.") && (path.endsWith(".classify") || path.endsWith(".question") || /\.cases\.\d+\.equals$/.test(path))) {
     const node = boundGraphNode(path);

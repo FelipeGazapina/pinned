@@ -29,6 +29,8 @@ import {
   triggerFromWatch,
   validate,
   approveProblem,
+  branchOnOutcomes,
+  switchProblem,
   COL,
   OUT,
   ROW,
@@ -1010,4 +1012,39 @@ test("validate allows Join(github-pr, linear) -> move-column and Join(github-iss
     validate({ nodes: [iss, slk, rep], edges: [{ from: iss.id, port: OUT, to: rep.id }, { from: slk.id, port: OUT, to: rep.id }] }, () => true),
     /which a GitHub issue trigger does not give it/,
   );
+});
+
+test("branch on outcomes puts a switch on vars.outcome after the session, with a case per outcome and the old next step on otherwise", () => {
+  resetIds(40);
+  let graph = {
+    nodes: [
+      { id: "trigger-1", name: "T", position: [0, 0], type: "trigger", watch: { kind: "called" } },
+      { id: "session-1", name: "Fix", position: [1, 0], type: "session", outcomes: ["fixed", " blocked ", "fixed", ""] },
+      { id: "stop-1", name: "Stop", position: [2, 0], type: "stop" },
+    ],
+    edges: [
+      { from: "trigger-1", port: OUT, to: "session-1" },
+      { from: "session-1", port: OUT, to: "stop-1" },
+    ],
+  };
+  const made = branchOnOutcomes(graph, "session-1");
+  const sw = made.graph.nodes.find((n) => n.id === made.switchId);
+  assert.equal(sw.value, "vars.outcome");
+  assert.deepEqual(sw.cases.map((c) => [c.id, c.equals]), [["fixed", "fixed"], ["blocked", "blocked"]]);
+  const from = (id) => made.graph.edges.filter((e) => e.from === id).map((e) => [e.port, e.to]);
+  assert.deepEqual(from("session-1"), [[OUT, made.switchId]]);
+  assert.deepEqual(from(made.switchId), [[OUT, "stop-1"]]);
+  assert.equal(switchProblem(made.graph, sw), null);
+  graph = { ...graph, nodes: graph.nodes.map((n) => (n.id === "session-1" ? { ...n, outcomes: [] } : n)) };
+  assert.equal(branchOnOutcomes(graph, "session-1"), null);
+});
+
+test("a switch on a run value needs a known root and no classify", () => {
+  const graph = { nodes: [], edges: [] };
+  const sw = { id: "switch-1", name: "Route", type: "switch", value: "vars.outcome", cases: [{ id: "done", equals: "done" }] };
+  assert.equal(switchProblem(graph, sw), null);
+  assert.match(switchProblem(graph, { ...sw, value: "outcome" }), /must read a value under/);
+  assert.match(switchProblem(graph, { ...sw, value: "env.outcome" }), /must read a value under/);
+  assert.match(switchProblem(graph, { ...sw, value: "" }), /must follow a classify node/);
+  assert.match(switchProblem(graph, { ...sw, cases: [{ id: "x" }, { id: "x" }] }), /repeats the port/);
 });

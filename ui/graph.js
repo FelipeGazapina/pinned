@@ -104,6 +104,22 @@ export function ports(node) {
   return list;
 }
 
+/** Puts a switch on `vars.outcome` after session step `sessionId`, with a case per outcome it
+ * reports. What the step led to before moves to the switch's otherwise. Null when it reports none. */
+export function branchOnOutcomes(graph, sessionId) {
+  const session = nodeById(graph, sessionId);
+  const outcomes = [...new Set((session?.outcomes ?? []).map((o) => String(o).trim()).filter(Boolean))];
+  if (!outcomes.length) return null;
+  const cases = [];
+  for (const equals of outcomes) cases.push({ id: nextCaseId(cases, equals), equals });
+  const switchNode = { ...newNode("switch", graph), name: "Route on outcome", classify: "", question: "", value: "vars.outcome", cases };
+  const after = graph.edges.filter((e) => e.from === sessionId && e.port === OUT);
+  let next = { ...graph, edges: graph.edges.filter((e) => !after.includes(e)) };
+  next = append(next, sessionId, OUT, switchNode);
+  for (const e of after) next = connect(next, switchNode.id, OUT, e.to);
+  return { graph: next, switchId: switchNode.id };
+}
+
 export function nextCaseId(cases, equals = "") {
   const used = new Set((cases ?? []).map((item) => String(item.id)));
   used.add(OUT);
@@ -762,12 +778,24 @@ export function approveProblem(node) {
   return null;
 }
 
+/** What a switch's `value` may read: the run's data that templates fill. */
+export const SWITCH_ROOTS = ["trigger", "triggers", "answers", "issue", "vars"];
+
 export function switchProblem(graph, node) {
   if (nodeKind(node) !== "switch") return null;
+  const value = String(node.value ?? "").trim();
+  if (value) {
+    if (!value.includes(".") || !SWITCH_ROOTS.includes(value.split(".")[0])) return `“${node.name}” must read a value under ${SWITCH_ROOTS.map((r) => `${r}.`).join(", ")}`;
+    return casesProblem(node);
+  }
   const target = nodeById(graph, node.classify);
   if (!target || nodeKind(target) !== "classify") return `“${node.name}” must follow a classify node.`;
   const asked = (target.questions ?? []).some((q) => q.name && q.name === node.question);
   if (!asked) return `“${node.name}” must use a question on “${target.name}”.`;
+  return casesProblem(node);
+}
+
+function casesProblem(node) {
   const seen = new Set();
   for (const item of node.cases ?? []) {
     const id = String(item?.id ?? "");

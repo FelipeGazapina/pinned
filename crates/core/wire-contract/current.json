@@ -10991,13 +10991,18 @@
             ]
           },
           "Switch": {
-            "description": "Reads one answer from `classify` and takes the first case that matches, ignoring ASCII case.",
+            "description": "Reads one answer from `classify`, or the run's value at `value`, and takes the first case that\nmatches, ignoring ASCII case.",
             "type": "object",
             "properties": {
               "classify": {
+                "description": "Empty, with `question`, on a switch that reads `value`. Required on the wire: older apps send it.",
                 "type": "string"
               },
               "question": {
+                "type": "string"
+              },
+              "value": {
+                "description": "A path into the run's data, as a template names it without braces: `vars.outcome`,\n`trigger.title`, `answers.kind`, `issue.identifier`. Set, the switch reads it and asks no\nclassify; empty, it reads `classify`'s answer to `question`.",
                 "type": "string"
               },
               "cases": {
@@ -11062,6 +11067,13 @@
                 "description": "Instructions sent before the subject; empty inherits the owner's.",
                 "type": "string",
                 "default": ""
+              },
+              "outcomes": {
+                "description": "What the session reports when it finishes, as `vars.outcome`: the step asks it to run\n`pinned run set outcome <one of these>`, and a switch on `vars.outcome` takes the path.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             },
             "required": [
@@ -27052,13 +27064,18 @@
             ]
           },
           "Switch": {
-            "description": "Reads one answer from `classify` and takes the first case that matches, ignoring ASCII case.",
+            "description": "Reads one answer from `classify`, or the run's value at `value`, and takes the first case that\nmatches, ignoring ASCII case.",
             "type": "object",
             "properties": {
               "classify": {
+                "description": "Empty, with `question`, on a switch that reads `value`. Required on the wire: older apps send it.",
                 "type": "string"
               },
               "question": {
+                "type": "string"
+              },
+              "value": {
+                "description": "A path into the run's data, as a template names it without braces: `vars.outcome`,\n`trigger.title`, `answers.kind`, `issue.identifier`. Set, the switch reads it and asks no\nclassify; empty, it reads `classify`'s answer to `question`.",
                 "type": "string"
               },
               "cases": {
@@ -27123,6 +27140,13 @@
                 "description": "Instructions sent before the subject; empty inherits the owner's.",
                 "type": "string",
                 "default": ""
+              },
+              "outcomes": {
+                "description": "What the session reports when it finishes, as `vars.outcome`: the step asks it to run\n`pinned run set outcome <one of these>`, and a switch on `vars.outcome` takes the path.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             }
           },
@@ -38865,13 +38889,18 @@
             ]
           },
           "Switch": {
-            "description": "Reads one answer from `classify` and takes the first case that matches, ignoring ASCII case.",
+            "description": "Reads one answer from `classify`, or the run's value at `value`, and takes the first case that\nmatches, ignoring ASCII case.",
             "type": "object",
             "properties": {
               "classify": {
+                "description": "Empty, with `question`, on a switch that reads `value`. Required on the wire: older apps send it.",
                 "type": "string"
               },
               "question": {
+                "type": "string"
+              },
+              "value": {
+                "description": "A path into the run's data, as a template names it without braces: `vars.outcome`,\n`trigger.title`, `answers.kind`, `issue.identifier`. Set, the switch reads it and asks no\nclassify; empty, it reads `classify`'s answer to `question`.",
                 "type": "string"
               },
               "cases": {
@@ -38936,6 +38965,13 @@
                 "description": "Instructions sent before the subject; empty inherits the owner's.",
                 "type": "string",
                 "default": ""
+              },
+              "outcomes": {
+                "description": "What the session reports when it finishes, as `vars.outcome`: the step asks it to run\n`pinned run set outcome <one of these>`, and a switch on `vars.outcome` takes the path.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             },
             "required": [
@@ -51677,13 +51713,18 @@
             ]
           },
           "Switch": {
-            "description": "Reads one answer from `classify` and takes the first case that matches, ignoring ASCII case.",
+            "description": "Reads one answer from `classify`, or the run's value at `value`, and takes the first case that\nmatches, ignoring ASCII case.",
             "type": "object",
             "properties": {
               "classify": {
+                "description": "Empty, with `question`, on a switch that reads `value`. Required on the wire: older apps send it.",
                 "type": "string"
               },
               "question": {
+                "type": "string"
+              },
+              "value": {
+                "description": "A path into the run's data, as a template names it without braces: `vars.outcome`,\n`trigger.title`, `answers.kind`, `issue.identifier`. Set, the switch reads it and asks no\nclassify; empty, it reads `classify`'s answer to `question`.",
                 "type": "string"
               },
               "cases": {
@@ -51748,6 +51789,13 @@
                 "description": "Instructions sent before the subject; empty inherits the owner's.",
                 "type": "string",
                 "default": ""
+              },
+              "outcomes": {
+                "description": "What the session reports when it finishes, as `vars.outcome`: the step asks it to run\n`pinned run set outcome <one of these>`, and a switch on `vars.outcome` takes the path.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             }
           },
@@ -61537,13 +61585,18 @@
             ]
           },
           "Switch": {
-            "description": "Reads one answer from `classify` and takes the first case that matches, ignoring ASCII case.",
+            "description": "Reads one answer from `classify`, or the run's value at `value`, and takes the first case that\nmatches, ignoring ASCII case.",
             "type": "object",
             "properties": {
               "classify": {
+                "description": "Empty, with `question`, on a switch that reads `value`. Required on the wire: older apps send it.",
                 "type": "string"
               },
               "question": {
+                "type": "string"
+              },
+              "value": {
+                "description": "A path into the run's data, as a template names it without braces: `vars.outcome`,\n`trigger.title`, `answers.kind`, `issue.identifier`. Set, the switch reads it and asks no\nclassify; empty, it reads `classify`'s answer to `question`.",
                 "type": "string"
               },
               "cases": {
@@ -61608,6 +61661,13 @@
                 "description": "Instructions sent before the subject; empty inherits the owner's.",
                 "type": "string",
                 "default": ""
+              },
+              "outcomes": {
+                "description": "What the session reports when it finishes, as `vars.outcome`: the step asks it to run\n`pinned run set outcome <one of these>`, and a switch on `vars.outcome` takes the path.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             },
             "required": [
@@ -63550,13 +63610,18 @@
             ]
           },
           "Switch": {
-            "description": "Reads one answer from `classify` and takes the first case that matches, ignoring ASCII case.",
+            "description": "Reads one answer from `classify`, or the run's value at `value`, and takes the first case that\nmatches, ignoring ASCII case.",
             "type": "object",
             "properties": {
               "classify": {
+                "description": "Empty, with `question`, on a switch that reads `value`. Required on the wire: older apps send it.",
                 "type": "string"
               },
               "question": {
+                "type": "string"
+              },
+              "value": {
+                "description": "A path into the run's data, as a template names it without braces: `vars.outcome`,\n`trigger.title`, `answers.kind`, `issue.identifier`. Set, the switch reads it and asks no\nclassify; empty, it reads `classify`'s answer to `question`.",
                 "type": "string"
               },
               "cases": {
@@ -63621,6 +63686,13 @@
                 "description": "Instructions sent before the subject; empty inherits the owner's.",
                 "type": "string",
                 "default": ""
+              },
+              "outcomes": {
+                "description": "What the session reports when it finishes, as `vars.outcome`: the step asks it to run\n`pinned run set outcome <one of these>`, and a switch on `vars.outcome` takes the path.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             }
           },
@@ -72821,13 +72893,18 @@
             ]
           },
           "Switch": {
-            "description": "Reads one answer from `classify` and takes the first case that matches, ignoring ASCII case.",
+            "description": "Reads one answer from `classify`, or the run's value at `value`, and takes the first case that\nmatches, ignoring ASCII case.",
             "type": "object",
             "properties": {
               "classify": {
+                "description": "Empty, with `question`, on a switch that reads `value`. Required on the wire: older apps send it.",
                 "type": "string"
               },
               "question": {
+                "type": "string"
+              },
+              "value": {
+                "description": "A path into the run's data, as a template names it without braces: `vars.outcome`,\n`trigger.title`, `answers.kind`, `issue.identifier`. Set, the switch reads it and asks no\nclassify; empty, it reads `classify`'s answer to `question`.",
                 "type": "string"
               },
               "cases": {
@@ -72892,6 +72969,13 @@
                 "description": "Instructions sent before the subject; empty inherits the owner's.",
                 "type": "string",
                 "default": ""
+              },
+              "outcomes": {
+                "description": "What the session reports when it finishes, as `vars.outcome`: the step asks it to run\n`pinned run set outcome <one of these>`, and a switch on `vars.outcome` takes the path.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             },
             "required": [
@@ -76036,13 +76120,18 @@
             ]
           },
           "Switch": {
-            "description": "Reads one answer from `classify` and takes the first case that matches, ignoring ASCII case.",
+            "description": "Reads one answer from `classify`, or the run's value at `value`, and takes the first case that\nmatches, ignoring ASCII case.",
             "type": "object",
             "properties": {
               "classify": {
+                "description": "Empty, with `question`, on a switch that reads `value`. Required on the wire: older apps send it.",
                 "type": "string"
               },
               "question": {
+                "type": "string"
+              },
+              "value": {
+                "description": "A path into the run's data, as a template names it without braces: `vars.outcome`,\n`trigger.title`, `answers.kind`, `issue.identifier`. Set, the switch reads it and asks no\nclassify; empty, it reads `classify`'s answer to `question`.",
                 "type": "string"
               },
               "cases": {
@@ -76107,6 +76196,13 @@
                 "description": "Instructions sent before the subject; empty inherits the owner's.",
                 "type": "string",
                 "default": ""
+              },
+              "outcomes": {
+                "description": "What the session reports when it finishes, as `vars.outcome`: the step asks it to run\n`pinned run set outcome <one of these>`, and a switch on `vars.outcome` takes the path.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             }
           },
@@ -87049,13 +87145,18 @@
             ]
           },
           "Switch": {
-            "description": "Reads one answer from `classify` and takes the first case that matches, ignoring ASCII case.",
+            "description": "Reads one answer from `classify`, or the run's value at `value`, and takes the first case that\nmatches, ignoring ASCII case.",
             "type": "object",
             "properties": {
               "classify": {
+                "description": "Empty, with `question`, on a switch that reads `value`. Required on the wire: older apps send it.",
                 "type": "string"
               },
               "question": {
+                "type": "string"
+              },
+              "value": {
+                "description": "A path into the run's data, as a template names it without braces: `vars.outcome`,\n`trigger.title`, `answers.kind`, `issue.identifier`. Set, the switch reads it and asks no\nclassify; empty, it reads `classify`'s answer to `question`.",
                 "type": "string"
               },
               "cases": {
@@ -87120,6 +87221,13 @@
                 "description": "Instructions sent before the subject; empty inherits the owner's.",
                 "type": "string",
                 "default": ""
+              },
+              "outcomes": {
+                "description": "What the session reports when it finishes, as `vars.outcome`: the step asks it to run\n`pinned run set outcome <one of these>`, and a switch on `vars.outcome` takes the path.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             },
             "required": [
@@ -92849,13 +92957,18 @@
             ]
           },
           "Switch": {
-            "description": "Reads one answer from `classify` and takes the first case that matches, ignoring ASCII case.",
+            "description": "Reads one answer from `classify`, or the run's value at `value`, and takes the first case that\nmatches, ignoring ASCII case.",
             "type": "object",
             "properties": {
               "classify": {
+                "description": "Empty, with `question`, on a switch that reads `value`. Required on the wire: older apps send it.",
                 "type": "string"
               },
               "question": {
+                "type": "string"
+              },
+              "value": {
+                "description": "A path into the run's data, as a template names it without braces: `vars.outcome`,\n`trigger.title`, `answers.kind`, `issue.identifier`. Set, the switch reads it and asks no\nclassify; empty, it reads `classify`'s answer to `question`.",
                 "type": "string"
               },
               "cases": {
@@ -92920,6 +93033,13 @@
                 "description": "Instructions sent before the subject; empty inherits the owner's.",
                 "type": "string",
                 "default": ""
+              },
+              "outcomes": {
+                "description": "What the session reports when it finishes, as `vars.outcome`: the step asks it to run\n`pinned run set outcome <one of these>`, and a switch on `vars.outcome` takes the path.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             }
           },

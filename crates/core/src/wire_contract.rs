@@ -779,7 +779,9 @@ fn concrete(schema: &Value, root: &Value, seen: &mut Vec<String>) -> Value {
         seen.push(reference.to_owned());
         let resolved = concrete(def, root, seen);
         seen.pop();
-        resolved
+        // A `$ref` beside other keys, as a newtype variant's tag sits beside its struct, keeps them.
+        let siblings = strip_key(schema, "$ref");
+        if siblings.as_object().is_some_and(|obj| !obj.is_empty()) { merge_objects(&resolved, &siblings) } else { resolved }
     } else {
         schema.clone()
     };
@@ -1306,6 +1308,21 @@ mod tests {
                 impact: "apps 0.8.4 read `MachineView.online`; this hub no longer sends it".into(),
             }]
         );
+    }
+
+    #[test]
+    fn an_optional_field_on_a_newtype_variant_keeps_the_variant_named_by_its_tag() {
+        let schema = |switch: Value| {
+            serde_json::json!({
+                "oneOf": [{ "type": "object", "properties": { "type": { "type": "string", "const": "switch" } }, "$ref": "#/$defs/Switch", "required": ["type"] }],
+                "$defs": { "Switch": switch },
+            })
+        };
+        let before = schema(serde_json::json!({ "type": "object", "properties": { "question": { "type": "string" } }, "required": ["question"] }));
+        let after = schema(serde_json::json!({ "type": "object", "properties": { "question": { "type": "string" }, "value": { "type": "string" } }, "required": ["question"] }));
+        let inbound = diff(&contract("0.16.0", vec![("Node", before.clone())], vec![]), &contract("0.18.0", vec![("Node", after.clone())], vec![]));
+        let outbound = diff(&contract("0.16.0", vec![], vec![("Node", before)]), &contract("0.18.0", vec![], vec![("Node", after)]));
+        assert_eq!((inbound, outbound), (vec![], vec![]));
     }
 
     #[test]

@@ -8021,6 +8021,11 @@ fn fill(text: &str, data: &Value, mut put: impl FnMut(&mut String, &str, Option<
     out
 }
 
+/// The run's value at `path`, as a `{{path}}` span would read it, or None when it has none.
+pub(crate) fn run_value(path: &str, run: &runner::Run) -> Option<String> {
+    lookup_path(&template_data(run, trigger_of(run).ok().as_ref(), false), path)
+}
+
 fn lookup_path(data: &Value, path: &str) -> Option<String> {
     let mut current = data;
     for part in path.split('.').map(str::trim).filter(|part| !part.is_empty()) {

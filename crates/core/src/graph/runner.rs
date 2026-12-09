@@ -744,7 +744,7 @@ fn step(run: &mut Run, library: &Library) -> Next {
             Ok(effect) => Next::Act(effect),
             Err(why) => Next::Fail(why),
         },
-        NodeKind::Session(setup) => match talk_effect(run, &connector, &setup.prompt, &setup) {
+        NodeKind::Session(setup) => match talk_effect(run, &connector, &setup.prompt_with_outcomes(), &setup) {
             Ok(effect) => Next::Act(effect),
             Err(why) => Next::Fail(why),
         },
@@ -1100,6 +1100,16 @@ fn follow_out(run: &mut Run) {
 }
 
 fn switch_port(run: &Run, switch: &Switch) -> (PortId, Option<String>) {
+    let path = switch.value.trim();
+    if !path.is_empty() {
+        let Some(value) = crate::connectors::run_value(path, run).filter(|v| !v.trim().is_empty()) else {
+            return (out_port(), Some(format!("{path} has no value")));
+        };
+        return match switch.cases.iter().find(|case| case.equals.trim().eq_ignore_ascii_case(value.trim())) {
+            Some(case) => (case.id.clone(), None),
+            None => (out_port(), None),
+        };
+    }
     let unanswered = || {
         (
             out_port(),
@@ -2270,6 +2280,7 @@ mod tests {
         NodeKind::Switch(Switch {
             classify: nid("ask"),
             question: "agent".into(),
+            value: String::new(),
             cases,
         })
     }
@@ -3677,5 +3688,49 @@ mod tests {
         push(&mut run, Wake::Decided { node: nid("ok"), decision: super::Decision::Rejected }, AT);
         push(&mut run, Wake::Decided { node: nid("ok"), decision: super::Decision::Approved }, AT);
         assert_eq!(reply_after(&lib, &mut run), Effect::Reply { connector: "c1".into(), text: "left alone".into() }, "the first decision stands");
+    }
+
+    #[test]
+    fn a_session_with_outcomes_asks_for_one_and_a_switch_on_vars_takes_the_path_it_reported() {
+        let setup = SessionSetup { outcomes: vec!["done".into(), " blocked ".into(), "".into()], ..SessionSetup::default() };
+        let switch = NodeKind::Switch(Switch {
+            classify: NodeId::default(),
+            question: String::new(),
+            value: "vars.outcome".into(),
+            cases: vec![Case { id: pid("done"), equals: "done".into() }, Case { id: pid("blocked"), equals: "blocked".into() }],
+        });
+        let reply = |text: &str| NodeKind::Reply { text: text.into() };
+        let lib = library(vec![(
+            "c1",
+            graph(
+                vec![
+                    node("t", "Trigger", trigger()),
+                    node("s", "Fix", session("Fix it.", setup)),
+                    node("route", "Route", switch),
+                    node("ok", "Ok", reply("shipped")),
+                    node("stuck", "Stuck", reply("needs a person")),
+                    node("other", "Other", reply("no outcome")),
+                ],
+                vec![edge("t", "out", "s"), edge("s", "out", "route"), edge("route", "done", "ok"), edge("route", "blocked", "stuck"), edge("route", "out", "other")],
+            ),
+        )]);
+        for (reported, text) in [(Some("Blocked"), "needs a person"), (Some("done"), "shipped"), (Some("maybe"), "no outcome"), (None, "no outcome")] {
+            let mut run = start(&lib, "c1", slack(), json!("go"), AT);
+            run.claimed = true;
+            let Drive::Act(Effect::Open { prompt, .. }) = drive(&mut run, &lib) else { panic!("the session opens first") };
+            assert!(prompt.ends_with("Fix it.\n\nWhen you finish this step, report how it went by running `pinned run set outcome <value>`, where <value> is exactly one of: done, blocked. The workflow picks its next step from it."), "{prompt}");
+            supply(&mut run, opened(), AT);
+            if let Some(reported) = reported {
+                run.context["vars"] = json!({ "outcome": reported });
+            }
+            push(&mut run, Wake::TurnEnded { claude: None, failed: false, error_to: vec![] }, AT);
+            assert_eq!(reply_after(&lib, &mut run), Effect::Reply { connector: "c1".into(), text: text.into() }, "{reported:?}");
+        }
+    }
+
+    #[test]
+    fn a_session_with_no_outcomes_keeps_its_text_as_written() {
+        assert_eq!(SessionSetup { prompt: "Fix it.".into(), ..SessionSetup::default() }.prompt_with_outcomes(), "Fix it.");
+        assert!(SessionSetup { outcomes: vec!["done".into()], ..SessionSetup::default() }.prompt_with_outcomes().starts_with("When you finish this step"));
     }
 }
