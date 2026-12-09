@@ -107,6 +107,8 @@ pub const STARTING_LIMIT: Duration = Duration::from_secs(10 * 60);
 const TURN_LOG_WAIT: (u32, Duration) = (25, Duration::from_millis(200));
 /// How often the transcripts of tabs that work are read for their turns and tokens, between turn ends.
 const COUNTS_EVERY: Duration = Duration::from_secs(3);
+/// How often the timer asks `sweep_new_prs` whether a sweep is due.
+const SWEEP_LOOK_EVERY: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(60) };
 const THREAD_LOOK_EVERY: Duration = Duration::from_millis(40);
 /// The most items a `Call::Thread` with a limit asks for that a machine reads back.
 const THREAD_PAGE_MAX: usize = 5000;
@@ -7199,10 +7201,10 @@ impl Machine {
         self.recheck_approvals();
     }
 
-    /// Runs `sweep_new_prs` every minute from the machine's start, whether or not a pull request
-    /// is watched or a tab is restored.
+    /// Runs `sweep_new_prs` every `SWEEP_LOOK_EVERY` from the machine's start, whether or not a
+    /// pull request is watched or a tab is restored.
     fn start_sweeping(&self) {
-        self.every(Duration::from_secs(60), Machine::sweep_new_prs);
+        self.every(SWEEP_LOOK_EVERY, Machine::sweep_new_prs);
     }
 
     /// With Approve every pull request on, on the machine that hosts the global orchestrator:
@@ -28815,6 +28817,17 @@ Review each worker's diff before you accept its work.";
             m.sweep_new_prs();
             std::thread::sleep(Duration::from_millis(300));
             assert_eq!(m.approver_of_url(URL), None, "a pull request the Approver scored is not scored again");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn the_sweep_runs_on_its_own_timer_with_a_tab_open_and_no_pull_request_watched() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-sweep-timer"), true, &["src/parser.rs"]);
+            git(&dir.join("app"), &["remote", "add", "origin", "https://github.com/acme/site.git"]);
+            std::fs::write(dir.join("bin/list.json"), "[]").unwrap();
+            assert!(m.tab(&captain, |_| ()).is_ok() && m.pr_watches.of(&captain).is_empty(), "a tab is open and watches no pull request");
+            m.set_global_settings(global::Settings { host: true, auto_merge: true, ..global::Settings::default() }).unwrap();
+            wait_for("the timer's sweep", || gh_log(&dir).lines().any(|line| line.starts_with("pr list")));
             let _ = std::fs::remove_dir_all(dir);
         }
 
