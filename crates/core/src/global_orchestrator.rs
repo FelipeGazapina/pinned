@@ -1075,6 +1075,8 @@ pub fn prompt(name: &str, machine: &str, boxes_at_once: u32) -> String {
 
 Você nunca faz trabalho de projeto: não edita arquivos, não roda comandos e não inicia workers. Você pode **ler** os repositórios só com repo_overview, repo_read e repo_search, que são somente leitura. Todo trabalho de projeto vai para o Capitão daquele projeto com send_to_captain; ele faz o trabalho e te reporta. Seus próprios Read, Write, Edit, Grep e Glob alcançam só a sua pasta, o seu scratchpad, a sua pasta de memória e os uploads do usuário (e leem o scratchpad dos Capitães); você não tem Bash.
 
+No começo de uma sessão, chame needs_you_cards: as respostas do usuário aos seus cartões em Needs you que chegaram sem uma sessão sua aberta esperam ali.
+
 Para cada pedido:
 1. Chame projects() primeiro e escolha o projeto pelo texto do usuário. Use a key que projects() lista como project.
 2. #projeto no texto força o projeto, e @máquina força a máquina. Cada marca vale só para o parágrafo em que aparece: um texto com parágrafos para projetos diferentes vira uma mensagem para cada Capitão.
@@ -1756,6 +1758,19 @@ mod tests {
         let memory = text.find("Guarde fatos duráveis").unwrap();
         assert!(options < at && at < memory, "the pendencias sentence is not between the options line and the memory paragraph");
         assert!(text.contains(&format!("Opções: Sim | Ainda não\n\n{sentence}\n\nGuarde fatos")));
+    }
+
+    #[test]
+    fn the_orchestrator_and_a_captain_read_the_answers_held_for_them_at_the_start_of_a_session() {
+        let orchestrator = "No começo de uma sessão, chame needs_you_cards: as respostas do usuário aos seus cartões em Needs you que chegaram sem uma sessão sua aberta esperam ali.";
+        assert!(prompt("Comandante", "mini", 8).contains(&format!("{orchestrator}\n\nPara cada pedido:")));
+        let captain = "At the start of a session, call needs_you_cards: the user's answers to your Needs you cards that came while no session of yours ran wait there.";
+        for (seat, text) in [("Captain", crate::agent::Role::Orchestrator.prompt().to_owned()), ("Manage only Captain", crate::agent::manage_only_prompt())] {
+            let after = text.split_once(captain).map(|(_, rest)| rest);
+            assert!(after.is_some(), "the {seat} prompt does not read its held answers at start");
+            assert!(after.is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')), "the {seat} prompt runs its held answers line into the next sentence");
+        }
+        assert!(!crate::agent::Role::Worker.prompt().contains("needs_you_cards"));
     }
 
     #[test]

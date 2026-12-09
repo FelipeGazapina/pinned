@@ -78,4 +78,23 @@ mod tests {
         assert!(PENDENCIAS.contains("description: Como o usuário quer receber perguntas."));
         assert!(PENDENCIAS_TEMPLATE.contains("<title>Pendências</title>"));
     }
+
+    #[test]
+    fn the_pendencias_skill_asks_with_ask_user_and_keeps_the_page_for_a_node_or_hub_without_cards() {
+        for line in [
+            "Quando as suas ferramentas incluem `ask_user`, chame `ask_user` uma vez por assunto, com um cartão, e não publique a página.",
+            "As respostas chegam como avisos `[pinned]`. Aja em cada uma quando ela chegar.",
+            "Chame `needs_you_cards` no começo de uma sessão e quando ele disser \"respondi\".",
+            "Feche com `ask_user` e `close` os cartões de que você não precisa mais.",
+            "A página é o caminho de volta, e só em três casos:",
+            "- A sessão não tem a ferramenta `ask_user`, porque a máquina roda um pinned mais antigo.",
+            "- `ask_user` responde \"the hub is too old for Needs you cards\".",
+            "- `ask_user` responde \"Needs you cards live on the hub, and this machine is not signed in to a hub\".",
+            "Nesses três casos:",
+            "Um Capitão chama `ask_user` ele mesmo. Sem a ferramenta, ele põe as perguntas no relato ao Orquestrador, e o Orquestrador as leva para a página.",
+        ] {
+            assert!(PENDENCIAS.contains(line), "the pendencias skill lacks: {line}");
+        }
+        assert!(!PENDENCIAS.contains("Um Capitão não publica esta página e não pergunta direto ao usuário"));
+    }
 }
