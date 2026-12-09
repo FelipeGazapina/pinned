@@ -505,7 +505,7 @@ fn docs_file(path: &str) -> bool {
         return false;
     }
     let ext = name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or_default();
-    matches!(ext, "md" | "mdx" | "markdown" | "txt" | "rst" | "adoc")
+    matches!(ext, "md" | "mdx" | "markdown" | "rst" | "adoc")
         || lower.starts_with("docs/")
         || lower.contains("/docs/")
         || ["readme", "license", "changelog", "contributing", "notice"].iter().any(|start| name.starts_with(start))
@@ -875,6 +875,7 @@ mod tests {
         assert_eq!(kind_rule(&typed("docs"), &pr(&["README.md", "docs/setup.md", "guide/intro.rst", "LICENSE"])), []);
         assert_eq!(texts_of(kind_rule(&typed("docs"), &pr(&["README.md", "src/parser.rs"]))), ["the Approver called it a docs change, but it changes src/parser.rs, which is not one"]);
         assert_eq!(kind_rule(&typed("docs"), &pr(&["AGENTS.md"])), [Hold::KindFiles { kind: Kind::Docs, file: "AGENTS.md".into() }], "the agents' rules are not docs");
+        assert_eq!(kind_rule(&typed("docs"), &pr(&["README.txt", "requirements.txt"])), [Hold::KindFiles { kind: Kind::Docs, file: "requirements.txt".into() }], "a .txt is docs only by its name or folder");
         assert_eq!(kind_rule(&typed("test"), &pr(&["crates/server/tests/hub.rs", "ui/taste.test.js", "pkg/a_test.go", "tests/test_x.py"])), []);
         assert_eq!(kind_rule(&typed("test"), &pr(&["ui/taste.test.js", "ui/taste.js"])), [Hold::KindFiles { kind: Kind::Test, file: "ui/taste.js".into() }]);
         assert_eq!(kind_rule(&typed("bug"), &pr(&["src/parser.rs"])), [], "other types have no file rule");
