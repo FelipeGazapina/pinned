@@ -6999,10 +6999,36 @@ impl Connectors {
 }
 
 /// Puts back the variables a stored run had: only `run_set` writes them, so a drive that cloned
-/// the run before the session set one does not drop it.
+/// the run before the session set one does not drop it. Those the runner cleared stay cleared.
 fn keep_vars(run: &mut runner::Run, vars: Option<Value>) {
     if let Some(vars) = vars {
         run.context["vars"] = vars;
+    }
+    let Some(cleared) = run.context.as_object_mut().and_then(|context| context.remove(runner::CLEAR_VARS)) else {
+        return;
+    };
+    if let Some(vars) = run.context.get_mut("vars").and_then(Value::as_object_mut) {
+        for name in cleared.as_array().into_iter().flatten().filter_map(Value::as_str) {
+            vars.remove(name);
+        }
+    }
+}
+
+#[cfg(test)]
+mod keep_vars_tests {
+    use super::*;
+
+    #[test]
+    fn stored_variables_win_over_a_copy_except_those_the_runner_cleared() {
+        let lib = runner::Library::default();
+        let mut run = runner::start(&lib, "c1", crate::agent::Subject::SlackThread { channel: "C1".into(), thread: "1.2".into() }, json!(null), "2026-12-09T00:00:00Z");
+        run.context["vars"] = json!({});
+        keep_vars(&mut run, Some(json!({ "outcome": "done", "title": "kept" })));
+        assert_eq!(run.context["vars"], json!({ "outcome": "done", "title": "kept" }));
+        run.context[runner::CLEAR_VARS] = json!([runner::OUTCOME]);
+        keep_vars(&mut run, Some(json!({ "outcome": "done", "title": "kept" })));
+        assert_eq!(run.context["vars"], json!({ "title": "kept" }));
+        assert!(run.context.get(runner::CLEAR_VARS).is_none());
     }
 }
 

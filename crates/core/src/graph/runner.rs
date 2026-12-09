@@ -745,7 +745,12 @@ fn step(run: &mut Run, library: &Library) -> Next {
             Err(why) => Next::Fail(why),
         },
         NodeKind::Session(setup) => match talk_effect(run, &connector, &setup.prompt_with_outcomes(), &setup) {
-            Ok(effect) => Next::Act(effect),
+            Ok(effect) => {
+                if setup.outcomes.iter().any(|o| !o.trim().is_empty()) {
+                    forget_outcome(run);
+                }
+                Next::Act(effect)
+            }
             Err(why) => Next::Fail(why),
         },
         NodeKind::Call { workflow } => enter_call(run, library, &connector, &node_id, &workflow),
@@ -1098,6 +1103,20 @@ fn follow_out(run: &mut Run) {
         frame.phase = Phase::Follow(out_port());
     }
 }
+
+/// A session step that asks for an outcome drops the one an earlier step reported, so a switch
+/// reads only this step's. `CLEAR_VARS` tells the store, which keeps `vars` over a run's copy.
+fn forget_outcome(run: &mut Run) {
+    if let Some(vars) = run.context.get_mut("vars").and_then(Value::as_object_mut) {
+        vars.remove(OUTCOME);
+    }
+    run.context[CLEAR_VARS] = json!([OUTCOME]);
+}
+
+/// The variable a session step with outcomes reports.
+pub const OUTCOME: &str = "outcome";
+/// The run variables the runner dropped since the store last saved the run.
+pub const CLEAR_VARS: &str = "clearVars";
 
 fn switch_port(run: &Run, switch: &Switch) -> (PortId, Option<String>) {
     let path = switch.value.trim();
@@ -3732,5 +3751,20 @@ mod tests {
     fn a_session_with_no_outcomes_keeps_its_text_as_written() {
         assert_eq!(SessionSetup { prompt: "Fix it.".into(), ..SessionSetup::default() }.prompt_with_outcomes(), "Fix it.");
         assert!(SessionSetup { outcomes: vec!["done".into()], ..SessionSetup::default() }.prompt_with_outcomes().starts_with("When you finish this step"));
+    }
+
+    #[test]
+    fn a_session_with_outcomes_forgets_the_outcome_an_earlier_step_reported() {
+        let setup = |outcomes: Vec<String>| SessionSetup { outcomes, ..SessionSetup::default() };
+        for (outcomes, kept) in [(vec!["done".into()], None), (vec![], Some(json!("done")))] {
+            let lib = library(vec![("c1", graph(vec![node("t", "Trigger", trigger()), node("s", "Fix", session("Fix it.", setup(outcomes)))], vec![edge("t", "out", "s")]))]);
+            let mut run = start(&lib, "c1", slack(), json!("go"), AT);
+            run.claimed = true;
+            run.context["vars"] = json!({ "outcome": "done", "title": "kept" });
+            let Drive::Act(Effect::Open { .. }) = drive(&mut run, &lib) else { panic!("the session opens") };
+            assert_eq!(run.context["vars"].get("outcome").cloned(), kept);
+            assert_eq!(run.context["vars"]["title"], json!("kept"));
+            assert_eq!(run.context.get(super::CLEAR_VARS).is_some(), kept.is_none());
+        }
     }
 }
