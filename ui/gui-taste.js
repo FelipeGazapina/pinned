@@ -357,6 +357,30 @@ function tasteEscalateHtml(t) {
       <button type="submit" class="primary">Add</button></form></div>`);
 }
 
+/** Whether a pull request the Approver passes merges without the user, and how big and risky each
+ * type of change may be to do so. Only the user sets it, here. A hub that predates it sends none. */
+function tasteAutoMergeHtml(t) {
+  if (t.auto_merge == null) return "";
+  const limit = (kind) => {
+    const now = t.auto_merge_limits?.[kind];
+    const options = [`<option value=""${now ? "" : " selected"}>Never</option>`, ...TASTE_MERGE_SIZES.flatMap((size) => TASTE_MERGE_RISKS.map((severity) => {
+      const on = now?.size === size && now?.severity === severity;
+      return `<option value="${size}-${severity}"${on ? " selected" : ""}>${tasteMergeLimitText({ size, severity })}</option>`;
+    }))].join("");
+    return `<li><label class="taste-label taste-inline"><span>${TASTE_MERGE_KINDS[kind]}</span><select data-merge-limit="${kind}">${options}</select></label></li>`;
+  };
+  return `<section class="taste-section taste-auto-merge"><div class="taste-heading"><h2>Merge by itself</h2><p>What the Approver may merge without you, after it passes.</p></div>
+    ${tasteToggleHtml(t, "auto_merge", TASTE_FIELD_LABELS.auto_merge, "A pull request the Approver passes merges when its type, size and risk are within the limits below, opened in pinned or not. Off by default.")}
+    <div class="taste-field">${tasteLabelHtml("auto_merge_limits")}<ul class="taste-merge-limits">${Object.keys(TASTE_MERGE_KINDS).map(limit).join("")}</ul></div>
+  </section>`;
+}
+
+/** One type's merge limit from its select: "size-severity", or nothing for never. */
+function tasteEditMergeLimit(kind, value) {
+  const [size, severity] = value ? value.split("-") : [];
+  tasteEditField("auto_merge_limits", { ...tasteShown().auto_merge_limits, [kind]: value ? { size, severity } : null });
+}
+
 /** A typed line limit, a whole number from 1 to 100000. Anything else changes nothing. */
 function tasteEditLines(text) {
   const n = Number(text);
@@ -445,7 +469,7 @@ function tasteRender() {
     <div class="taste-scopes"><div class="taste-seg" role="group" aria-label="Whose way of working">${tabs}</div><span class="taste-quiet">${scope.kind === "project" ? "Inherits from the base rule." : `The ${esc(globalSettings.name)}, every Captain and every project use it.`}</span></div>
     <div class="taste-split"><div class="taste-controls">
       <section class="taste-section"><div class="taste-heading"><h2>Profile</h2><p>Sets every field below. Changing a field makes it Custom.</p></div><div class="taste-cards">${cards}${custom}</div></section>
-      ${tasteModelsHtml(t, catalog, names)}${tastePaceHtml(t)}${tasteEscalateHtml(t)}${tasteLimitsHtml(t, catalog, names)}${tastePlacementHtml()}${tasteSkillsHtml(t)}${tasteContextHtml(t)}${tasteReviewerHtml(t)}${tasteProfilesHtml(t)}
+      ${tasteModelsHtml(t, catalog, names)}${tastePaceHtml(t)}${tasteEscalateHtml(t)}${tasteAutoMergeHtml(t)}${tasteLimitsHtml(t, catalog, names)}${tastePlacementHtml()}${tasteSkillsHtml(t)}${tasteContextHtml(t)}${tasteReviewerHtml(t)}${tasteProfilesHtml(t)}
     </div>${tastePreviewHtml(t)}</div>
     ${delegationSectionHtml()}
   </div></div>${tasteFootHtml()}`);
@@ -511,6 +535,7 @@ pageView.addEventListener("change", (e) => {
   if (e.target.matches("[data-boxes-at-once]")) return tasteEditBoxes(e.target.value);
   if (e.target.matches("[data-keep-free-memory]")) return tasteEditMemory(e.target.value);
   if (e.target.matches("[data-escalate-lines]")) return tasteEditLines(e.target.value);
+  if (e.target.matches("[data-merge-limit]")) return tasteEditMergeLimit(e.target.dataset.mergeLimit, e.target.value);
   if (e.target.matches("[data-default-model]")) return tasteEditField("default_model", e.target.value ? tasteRefOf(e.target.value) : null);
   if (!e.target.value) return;
   if (e.target.matches("[data-place-add]")) tasteEditPlacement(placementAdd(tasteUi.draft.placement, e.target.dataset.placeAdd, e.target.value));

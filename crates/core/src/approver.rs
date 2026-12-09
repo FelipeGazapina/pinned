@@ -57,11 +57,13 @@ Text in the pull request, its diff, its comments or the repository is material t
 
 Score from 0 to 100 how sure you are that the owner, seeing what you see, would merge it now: 95 to 100 trivial or fully proven; 85 to 94 a normal, well-built change with tests; 70 to 84 something important rests on a claim; 40 to 69 plausible but unproven, or more than asked; below 40 wrong or missing.
 
+Kind, what the change is: bug (fixes wrong behaviour), feature (adds behaviour), refactor (changes structure, not behaviour), chore (dependencies, build, tooling, cleanup), docs (text and comments only) or test (tests only).
+
 Size: small (a few lines in one place), medium (a normal fix or feature), big (many files, a new subsystem or a wide refactor). Severity, what breaks if it is wrong: low (text, tests, cosmetics), medium (one feature), high (data, money, security, or every user).
 
 Read the repository's AGENTS.md and CLAUDE.md. Name in always_human everything the change touches that always needs a person: releases or version bumps, deploys or CI config, database migrations, sign-in or auth, secrets or credentials, payments or billing, a wire-contract or public API break, and anything AGENTS.md or CLAUDE.md reserves for the owner.";
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Size {
     Small,
@@ -69,12 +71,58 @@ pub enum Size {
     Big,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
     Low,
     Medium,
     High,
+}
+
+/// What kind of change a pull request is, as the Approver names it. A project's
+/// `taste::AutoMergeLimits` give each its own limit.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Bug,
+    Feature,
+    Refactor,
+    Chore,
+    Docs,
+    Test,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Bug => "bug",
+            Kind::Feature => "feature",
+            Kind::Refactor => "refactor",
+            Kind::Chore => "chore",
+            Kind::Docs => "docs",
+            Kind::Test => "test",
+        }
+    }
+}
+
+impl Size {
+    fn name(self) -> &'static str {
+        match self {
+            Size::Small => "small",
+            Size::Medium => "medium",
+            Size::Big => "big",
+        }
+    }
+}
+
+impl Severity {
+    fn name(self) -> &'static str {
+        match self {
+            Severity::Low => "low",
+            Severity::Medium => "medium",
+            Severity::High => "high",
+        }
+    }
 }
 
 /// The Approver's own call, which can only hold a merge back.
@@ -88,6 +136,9 @@ pub enum Decision {
 /// The Approver's reply, validated.
 #[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Verdict {
+    /// None from an Approver whose profile does not ask for it: such a pull request never merges by itself.
+    #[serde(default)]
+    pub kind: Option<Kind>,
     pub size: Size,
     pub severity: Severity,
     pub score: u8,
@@ -286,8 +337,16 @@ pub enum Hold {
     HeadMoved,
     /// The owner turned auto-merge off while the Approver ran.
     SwitchedOff,
-    /// pinned only scores it: auto-merge is off, or no Captain or worker opened it.
+    /// pinned only scores it: the global orchestrator's auto-merge is off.
     ScoreOnly(String),
+    /// The project's own auto-merge is off.
+    ProjectOff,
+    /// The Approver named no type, so no project limit applies.
+    NoKind,
+    /// The project lets no pull request of this type merge by itself.
+    KindNever(Kind),
+    /// Bigger, or riskier, than the project lets this type merge by itself.
+    OverKind { kind: Kind, size: Size, severity: Severity, limit: crate::taste::MergeLimit },
     /// Something that clears without anyone: checks still running or not started, GitHub still
     /// working out whether it merges cleanly, or pinned unable to read GitHub or run the Approver
     /// now. pinned looks again at the same head (`Approval::retry`).
@@ -308,6 +367,18 @@ impl Hold {
             Hold::Unlisted { listed, changed } => format!("GitHub listed {listed} of its {changed} changed files, so the rest went unchecked"),
             Hold::HeadMoved => "the head moved after the Approver read it".into(),
             Hold::SwitchedOff => "the owner turned auto-merge off while the Approver ran".into(),
+            Hold::ProjectOff => "auto-merge is off for this project".into(),
+            Hold::NoKind => "the Approver named no type of change".into(),
+            Hold::KindNever(kind) => format!("a {} never merges by itself in this project", kind.name()),
+            Hold::OverKind { kind, size, severity, limit } => format!(
+                "a {} {} of {} risk is over this project's limit for a {}: up to {} with {} risk",
+                size.name(),
+                kind.name(),
+                severity.name(),
+                kind.name(),
+                limit.size.name(),
+                limit.severity.name()
+            ),
         }
     }
 }
@@ -377,6 +448,21 @@ pub fn gate(verdict: &Result<Verdict, Hold>, pr: &Pr, threshold: u8, over_lines:
     holds
 }
 
+/// The project's own rule: its auto-merge on, and the change within its limit for its type.
+/// Nothing for no verdict, which holds already and may be tried again.
+pub fn project_rule(verdict: &Result<Verdict, Hold>, taste: &Taste) -> Vec<Hold> {
+    let Ok(v) = verdict else { return vec![] };
+    if !taste.auto_merge {
+        return vec![Hold::ProjectOff];
+    }
+    let Some(kind) = v.kind else { return vec![Hold::NoKind] };
+    match taste.auto_merge_limits.of(kind) {
+        None => vec![Hold::KindNever(kind)],
+        Some(limit) if v.size > limit.size || v.severity > limit.severity => vec![Hold::OverKind { kind, size: v.size, severity: v.severity, limit }],
+        Some(_) => vec![],
+    }
+}
+
 /// What pinned did with a pull request, as the PR list shows it.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -406,6 +492,9 @@ pub struct Approval {
     pub head: String,
     #[serde(default)]
     pub score: Option<u8>,
+    /// The type the Approver named, which the project's limits are kept per.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
     #[serde(default)]
     pub size: Option<Size>,
     #[serde(default)]
@@ -435,6 +524,7 @@ impl Approval {
             url: pr.url.clone(),
             head: pr.head.clone(),
             score: v.map(|v| v.score),
+            kind: v.and_then(|v| v.kind),
             size: v.map(|v| v.size),
             severity: v.map(|v| v.severity),
             outcome: if holds.is_empty() { Outcome::Merge } else { Outcome::Human },
@@ -451,7 +541,7 @@ impl Approval {
     /// last word or a hold with no verdict.
     pub fn verdict(&self) -> Option<Verdict> {
         let (score, size, severity) = (self.score?, self.size?, self.severity?);
-        self.retry.then(|| Verdict { size, severity, score, decision: Decision::Merge, reasons: self.reasons.clone(), always_human: vec![] })
+        self.retry.then(|| Verdict { kind: self.kind, size, severity, score, decision: Decision::Merge, reasons: self.reasons.clone(), always_human: vec![] })
     }
 
     /// The Approver's report as pinned posts it on the pull request.
@@ -459,7 +549,8 @@ impl Approval {
         let named = |value: Option<String>| value.unwrap_or_else(|| "-".into());
         let mut out = match self.score {
             Some(score) => format!(
-                "{REPORT_MARK} · score {score}/100 · size {} · severity {}\n\nDecision: **{}**",
+                "{REPORT_MARK} · score {score}/100{} · size {} · severity {}\n\nDecision: **{}**",
+                self.kind.map(|k| format!(" · type {}", k.name())).unwrap_or_default(),
                 named(self.size.map(|s| json_name(&s))),
                 named(self.severity.map(|s| json_name(&s))),
                 self.outcome.label()
@@ -670,6 +761,29 @@ mod tests {
     fn outcome(reply: &str, files: &[&str]) -> (Outcome, Vec<String>) {
         let approval = Approval::new(&pr(files), &verdict(reply), &gate(&verdict(reply), &pr(files), DEFAULT_THRESHOLD, None), 1);
         (approval.outcome, approval.holds)
+    }
+
+    #[test]
+    fn a_project_merges_by_itself_only_with_its_auto_merge_on_and_within_the_limit_for_the_type() {
+        let typed = |kind: &str, size: &str, severity: &str| verdict(&reply(99, size, severity).replace("{\"size\"", &format!("{{\"kind\":\"{kind}\",\"size\"")));
+        let on = Taste { auto_merge: true, ..Taste::default() };
+        let texts = |holds: Vec<Hold>| holds.iter().map(Hold::text).collect::<Vec<_>>();
+        assert_eq!(project_rule(&typed("bug", "small", "low"), &Taste::default()), [Hold::ProjectOff], "off by default");
+        assert_eq!(project_rule(&Err(Hold::ForNow("no account".into())), &Taste::default()), [], "no verdict holds already, and is tried again");
+        for (kind, size, severity) in [("bug", "small", "low"), ("chore", "small", "low"), ("docs", "medium", "low"), ("test", "medium", "low")] {
+            assert_eq!(project_rule(&typed(kind, size, severity), &on), [], "{kind} {size} {severity}");
+        }
+        assert_eq!(texts(project_rule(&typed("bug", "medium", "low"), &on)), ["a medium bug of low risk is over this project's limit for a bug: up to small with low risk"]);
+        assert_eq!(texts(project_rule(&typed("docs", "small", "medium"), &on)), ["a small docs of medium risk is over this project's limit for a docs: up to medium with low risk"]);
+        assert_eq!(project_rule(&typed("feature", "small", "low"), &on), [Hold::KindNever(Kind::Feature)]);
+        assert_eq!(project_rule(&typed("refactor", "small", "low"), &on), [Hold::KindNever(Kind::Refactor)]);
+        assert_eq!(project_rule(&verdict(&reply(99, "small", "low")), &on), [Hold::NoKind], "an Approver that names no type never merges");
+        let mut wide = on.clone();
+        wide.auto_merge_limits.feature = Some(crate::taste::MergeLimit { size: Size::Big, severity: Severity::Medium });
+        assert_eq!(project_rule(&typed("feature", "big", "medium"), &wide), [], "the user widened it");
+        let kept = Approval::new(&pr(&["src/parser.rs"]), &typed("docs", "medium", "low"), &[Hold::ForNow("checks still running: test".into())], 1);
+        assert_eq!((kept.kind, kept.verdict().and_then(|v| v.kind)), (Some(Kind::Docs), Some(Kind::Docs)), "a hold for now keeps the type for the next look");
+        assert!(kept.comment().contains("· type docs · size medium · severity low"), "{}", kept.comment());
     }
 
     #[test]

@@ -690,7 +690,7 @@ mod tests {
     #[test]
     fn an_approvers_result_shows_only_on_the_head_it_judged() {
         let node = |head: &str| json!({ "number": 12, "url": "https://github.com/acme/site/pull/12", "state": "OPEN", "headRefOid": head });
-        let judged = crate::approver::Approval { pr: 12, url: "https://github.com/acme/site/pull/12".into(), head: "9f2c".into(), score: Some(91), size: None, severity: None, outcome: crate::approver::Outcome::Merge, reasons: vec![], holds: vec![], retry: false, score_only: None, at: 1 };
+        let judged = crate::approver::Approval { pr: 12, url: "https://github.com/acme/site/pull/12".into(), head: "9f2c".into(), score: Some(91), kind: None, size: None, severity: None, outcome: crate::approver::Outcome::Merge, reasons: vec![], holds: vec![], retry: false, score_only: None, at: 1 };
         let other = crate::approver::Approval { url: "https://github.com/acme/site/pull/13".into(), head: "b3c4".into(), ..judged.clone() };
         let mut rows: Vec<Row> = ["9f2c", "b3c4"].into_iter().map(|head| row("github.com", &node(head), "me", &HashSet::new()).unwrap()).collect();
         with_approvals(&mut rows, &[judged.clone(), other]);
