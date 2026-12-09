@@ -419,13 +419,14 @@ pub const ACTIONS: &[Action] = &[
 pub const LOCKED: &str = "unlock with your password in the app to do this";
 
 /// Whether a signed-in client must have unlocked with the password to run `cmd` on `side`: a
-/// decision, the release-protection switch, the offline runner and the release of a hold always,
+/// decision, an answer to a Needs you card, which an agent may act on as it would on an approval,
+/// the release-protection switch, the offline runner and the release of a hold always,
 /// and on a `locked` login a `confirm` action and the record of a settings page save, which the hub
 /// then writes to other machines as the `confirm` `set_global_orchestrator_settings` would.
 /// The app keeps its login on disk, where any process of the same user reads it; the unlock lives
 /// in the app's memory only.
 pub fn owner_only(side: Side, cmd: &str, locked: bool) -> bool {
-    if side == Side::Hub && matches!(cmd, "decide_confirmation" | "set_release_protection" | "set_offline_runner" | "release_workflows") {
+    if side == Side::Hub && matches!(cmd, "decide_confirmation" | "answer_ask" | "set_release_protection" | "set_offline_runner" | "release_workflows") {
         return true;
     }
     if side == Side::Hub && cmd == "record_global_orchestrator_save" {
@@ -1139,6 +1140,7 @@ mod tests {
     fn a_decision_always_needs_the_unlock_and_a_confirm_action_needs_it_on_a_locked_login() {
         let needs = |side, cmd, locked| owner_only(side, cmd, locked);
         assert!(needs(Side::Hub, "decide_confirmation", false) && needs(Side::Hub, "decide_confirmation", true));
+        assert!(needs(Side::Hub, "answer_ask", false) && needs(Side::Hub, "answer_ask", true), "answering a card needs the password, as an approval does");
         assert!(needs(Side::Hub, "set_release_protection", false) && needs(Side::Hub, "set_release_protection", true), "pre-approving releases needs the password");
         assert!(needs(Side::Hub, "set_offline_runner", false) && needs(Side::Hub, "set_offline_runner", true), "naming the offline runner needs the password");
         assert!(needs(Side::Hub, "release_workflows", false) && needs(Side::Hub, "release_workflows", true), "releasing a hold needs the password");
