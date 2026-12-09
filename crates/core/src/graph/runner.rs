@@ -3713,6 +3713,26 @@ mod tests {
     }
 
     #[test]
+    fn asking_the_same_step_twice_in_the_same_second_gives_each_ask_its_own_number() {
+        let approve = NodeKind::Approve { text: "Merge?".into(), timeout_minutes: 30 };
+        let lib = library(vec![(
+            "c1",
+            graph(vec![node("t", "Trigger", trigger()), node("ok", "Ask", approve)], vec![edge("t", "out", "ok"), edge("ok", "rejected", "ok")]),
+        )]);
+        let at = "2026-10-29T13:00:00Z";
+        let mut run = start(&lib, "c1", slack(), json!("ship it"), AT);
+        assert!(matches!(drive(&mut run, &lib), Drive::Act(Effect::Ask { .. })));
+        supply(&mut run, Supplied::Done, at);
+        let first = super::awaiting_approval(&run).unwrap();
+        push(&mut run, Wake::Decided { node: nid("ok"), decision: super::Decision::Rejected }, at);
+        assert!(matches!(drive(&mut run, &lib), Drive::Act(Effect::Ask { .. })), "a rejection asks the same step again");
+        supply(&mut run, Supplied::Done, at);
+        let second = super::awaiting_approval(&run).unwrap();
+        assert_eq!((first.node.clone(), first.since.as_str()), (second.node.clone(), second.since.as_str()), "same step, same second");
+        assert_ne!(first.ask, second.ask, "yet each ask has its own number");
+    }
+
+    #[test]
     fn a_turn_ending_a_tab_going_or_a_decision_for_another_step_does_not_end_the_wait() {
         let lib = approving();
         let mut run = asked(&lib, "2026-10-29T13:00:00Z");
