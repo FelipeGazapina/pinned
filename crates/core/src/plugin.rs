@@ -86,9 +86,11 @@ mod tests {
             "As respostas chegam como avisos `[pinned]`. Aja em cada uma quando ela chegar.",
             "Chame `needs_you_cards` no começo de uma sessão e quando ele disser \"respondi\".",
             "Feche com `ask_user` e `close` os cartões de que você não precisa mais.",
-            "A página é o caminho de volta, e só em dois casos:",
+            "A página é o caminho de volta, e só em três casos:",
             "- A sessão não tem a ferramenta `ask_user`, porque a máquina roda um pinned mais antigo.",
             "- `ask_user` responde \"the hub is too old for Needs you cards\".",
+            "- `ask_user` responde \"Needs you cards live on the hub, and this machine is not signed in to a hub\".",
+            "Nesses três casos:",
             "Um Capitão chama `ask_user` ele mesmo. Sem a ferramenta, ele põe as perguntas no relato ao Orquestrador, e o Orquestrador as leva para a página.",
         ] {
             assert!(PENDENCIAS.contains(line), "the pendencias skill lacks: {line}");

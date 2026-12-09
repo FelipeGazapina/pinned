@@ -1766,7 +1766,9 @@ mod tests {
         assert!(prompt("Comandante", "mini", 8).contains(&format!("{orchestrator}\n\nPara cada pedido:")));
         let captain = "At the start of a session, call needs_you_cards: the user's answers to your Needs you cards that came while no session of yours ran wait there.";
         for (seat, text) in [("Captain", crate::agent::Role::Orchestrator.prompt().to_owned()), ("Manage only Captain", crate::agent::manage_only_prompt())] {
-            assert!(text.contains(captain), "the {seat} prompt does not read its held answers at start");
+            let after = text.split_once(captain).map(|(_, rest)| rest);
+            assert!(after.is_some(), "the {seat} prompt does not read its held answers at start");
+            assert!(after.is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')), "the {seat} prompt runs its held answers line into the next sentence");
         }
         assert!(!crate::agent::Role::Worker.prompt().contains("needs_you_cards"));
     }
