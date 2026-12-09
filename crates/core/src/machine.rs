@@ -1644,6 +1644,8 @@ pub struct Machine {
     approvals: Mutex<HashMap<String, Judging>>,
     /// When `sweep_new_prs` last looked for new pull requests, in Unix seconds.
     last_sweep: AtomicU64,
+    /// `start_sweeping` started its timer.
+    sweeping: AtomicBool,
     events: Box<dyn Fn(Event) + Send + Sync>,
     /// Arcs, so `emit` can call them without holding the lock a listener might subscribe under.
     listeners: Mutex<Vec<(u64, Arc<Listener>)>>,
@@ -1893,6 +1895,7 @@ impl Machine {
             reviews: Mutex::default(),
             approvals: Mutex::default(),
             last_sweep: AtomicU64::new(0),
+            sweeping: AtomicBool::new(false),
             events: Box::new(events),
             listeners: Mutex::new(vec![]),
             next_listener: AtomicU64::new(1),
@@ -4219,6 +4222,9 @@ impl Machine {
         settings.save(self.orchestration_dir.as_deref())?;
         let before = std::mem::replace(&mut *self.global.lock().unwrap(), settings.clone());
         self.tell_approval_change(&before, &settings);
+        if settings.approve_every_pr && settings.host {
+            self.start_sweeping();
+        }
         Ok(settings)
     }
 
@@ -4504,7 +4510,8 @@ impl Machine {
     /// the PR list, and the Captain hears it. A hold for now waits for the pull request watch's
     /// pass with `verdict`; its first one on a head is kept and heard, not commented, and the same
     /// hold again is not reported twice.
-    fn report_approval(&self, live: LiveApproval, verdict: Option<approver::Verdict>, approval: Approval) {
+    fn report_approval(&self, live: LiveApproval, verdict: Option<approver::Verdict>, mut approval: Approval) {
+        approval.score_only = live.score_only.map(str::to_owned);
         let url = live.pr.url.clone();
         let records = approver::records(self.orchestration_dir.as_deref());
         let repeat = approval.retry && approver::latest(&records, &approval.url, &approval.head).is_some_and(|kept| kept.retry);
@@ -4593,7 +4600,8 @@ impl Machine {
             let author = self.find_tab(&role_env(Role::Orchestrator, project)).unwrap_or_default();
             let pr = approver::Pr { number: approval.pr, url: approval.url.clone(), head: approval.head.clone(), ..approver::Pr::default() };
             let model = self.tab(&author, |t| t.model.clone()).ok().flatten();
-            let live = LiveApproval { tab: String::new(), author, seat: (Role::Orchestrator, project.clone()), cwd: project.clone(), model, pr, score_only: None };
+            let score_only = approval.score_only.as_deref().map(|why| if why == AUTO_MERGE_OFF { AUTO_MERGE_OFF } else { NOT_PINNEDS });
+            let live = LiveApproval { tab: String::new(), author, seat: (Role::Orchestrator, project.clone()), cwd: project.clone(), model, pr, score_only };
             self.approvals.lock().unwrap().entry(approval.url.clone()).or_insert(Judging::Waiting { live, verdict: approval.verdict(), since: approval.at });
             held = true;
         }
@@ -7193,7 +7201,13 @@ impl Machine {
             }
         }
         self.recheck_approvals();
-        self.sweep_new_prs();
+    }
+
+    /// Runs `sweep_new_prs` every minute from now on, whether or not a pull request is watched.
+    fn start_sweeping(&self) {
+        if !self.sweeping.swap(true, Ordering::Relaxed) {
+            self.every(Duration::from_secs(60), Machine::sweep_new_prs);
+        }
     }
 
     /// With Approve every pull request on, on the machine that hosts the global orchestrator:
@@ -7396,6 +7410,7 @@ impl Machine {
         self.tabs_restored.store(true, Ordering::Relaxed);
         self.reopen_rooms();
         self.recheck_held_approvals();
+        self.start_sweeping();
         self.arm_if_pending();
         ids
     }
@@ -28793,11 +28808,13 @@ Review each worker's diff before you accept its work.";
             m.sweep_new_prs();
             assert_eq!(gh_log(&dir), "", "only the machine that hosts the global orchestrator looks");
             m.set_global_settings(global::Settings { host: true, auto_merge: true, ..global::Settings::default() }).unwrap();
+            assert!(m.sweeping.load(Ordering::Relaxed), "the sweep's timer runs on the host, whether or not a pull request is watched");
             m.sweep_new_prs();
             let approver = approver_tab(&m);
             m.record_event(done(&approver, &verdict(97, "small", "low")));
             let kept = settled(&dir);
             assert_eq!((kept.score, kept.outcome, kept.holds.clone()), (Some(97), Outcome::Human, vec![NOT_PINNEDS.to_owned()]));
+            assert_eq!(kept.score_only.as_deref(), Some(NOT_PINNEDS), "kept, so a hold for now restored after a restart still never merges");
             let log = gh_log(&dir);
             assert!(log.lines().any(|line| line.starts_with("pr list")) && log.lines().any(|line| line.starts_with("pr comment")) && !merged(&log), "{log}");
             wait_for("the Approver's tab closed", || !m.tabs.lock().unwrap().contains_key(&approver));

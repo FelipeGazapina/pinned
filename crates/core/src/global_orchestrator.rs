@@ -69,9 +69,10 @@ pub struct Settings {
     #[serde(default)]
     pub auto_merge: bool,
     /// Every pull request opened in a project of the machine that hosts the global orchestrator, a
-    /// person's or another agent's included, gets one Approver run, and so does every pull request
-    /// a Captain or a worker finishes; each report goes on its pull request. Auto-merge alone
-    /// decides whether one merges (`approver::unjudged`).
+    /// person's or another agent's included, that is not a draft, opened within the last day and
+    /// has no Approver report or last word yet gets one Approver run, which only scores it and
+    /// reports on it, and never merges it (`approver::unjudged`). Every pull request a Captain or
+    /// a worker finishes gets one too, and auto-merge decides whether one of those merges.
     #[serde(default = "yes")]
     pub approve_every_pr: bool,
     /// The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).

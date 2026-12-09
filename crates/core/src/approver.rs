@@ -419,6 +419,10 @@ pub struct Approval {
     /// Every hold is `Hold::ForNow`: pinned looks at this head again, so this is not its last word.
     #[serde(default)]
     pub retry: bool,
+    /// Why the Approver only scores it (`Hold::ScoreOnly`), kept so a hold for now that waits
+    /// again after a restart still never merges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_only: Option<String>,
     /// Unix seconds.
     pub at: u64,
 }
@@ -437,6 +441,7 @@ impl Approval {
             reasons: v.map(|v| v.reasons.clone()).unwrap_or_default(),
             holds: holds.iter().map(Hold::text).collect(),
             retry: !holds.is_empty() && holds.iter().all(|hold| matches!(hold, Hold::ForNow(_))),
+            score_only: None,
             at,
         }
     }
@@ -677,6 +682,16 @@ mod tests {
         let held = Approval { retry: true, ..Approval::new(&Pr { number: 1, url: "https://github.com/acme/site/pull/1".into(), ..Pr::default() }, &Err(Hold::ForNow("no account".into())), &[Hold::ForNow("no account".into())], 1) };
         assert_eq!(unjudged(&list, &[judged, held], now), [(1, "https://github.com/acme/site/pull/1".to_owned()), (5, "https://github.com/acme/site/pull/5".to_owned())]);
         assert_eq!(unjudged(&json!({ "message": "not a list" }), &[], now), []);
+    }
+
+    #[test]
+    fn why_the_approver_only_scores_is_kept_and_an_older_record_has_none() {
+        let held = Approval { score_only: Some("no Captain or worker of pinned opened it, so pinned only scores it".into()), ..Approval::new(&pr(&["src/parser.rs"]), &Err(Hold::ForNow("no account".into())), &[Hold::ForNow("no account".into())], 1) };
+        let back: Approval = serde_json::from_value(serde_json::to_value(&held).unwrap()).unwrap();
+        assert_eq!(back.score_only, held.score_only);
+        let older: Approval = serde_json::from_value(json!({ "pr": 12, "url": "https://github.com/acme/site/pull/12", "head": "9f2c", "outcome": "human", "at": 1 })).unwrap();
+        assert_eq!(older.score_only, None);
+        assert!(!serde_json::to_string(&older).unwrap().contains("score_only"));
     }
 
     #[test]
