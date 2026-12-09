@@ -22616,6 +22616,51 @@ Review each worker's diff before you accept its work.";
         assert_eq!(context, "[pinned] The user approved your remove_machine request (c-1): done.");
     }
 
+    #[test]
+    fn a_notice_queued_for_a_busy_session_is_dropped_when_its_tab_moves_to_another_session_and_never_typed_there() {
+        let m = machine();
+        let tab = m.open_tab(None, false).unwrap();
+        m.record_session(&tab, "cap-1".into(), None);
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(true)), "cap-1 is busy, so the notice waits in its tab");
+        assert_eq!(m.view(&tab).unwrap().queued, 1);
+        m.record_session(&tab, "cap-2".into(), None);
+        assert_eq!(m.view(&tab).unwrap().queued, 0, "the tab runs cap-2 now, so cap-1's notice left its queue");
+        assert_eq!(m.take_notices(&turn_done(&tab, "cap-2")).0, "", "cap-1's notice was typed into cap-2");
+    }
+
+    #[test]
+    fn a_worker_report_and_a_notice_for_no_session_queued_before_a_clear_are_typed_after_it_and_one_for_the_old_session_is_not() {
+        let m = machine();
+        let tab = m.open_tab(None, false).unwrap();
+        m.record_session(&tab, "cap-1".into(), None);
+        m.delegates.queue_report(&tab, Some("cap-1".into()), "[pinned] Worker tab-9 finished".into());
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(true)));
+        assert_eq!(notice_call(&m, &tab, None, "c-2"), Ok(json!(true)));
+        m.record_session(&tab, "cap-2".into(), None);
+        let (context, _) = m.take_notices(&turn_done(&tab, "cap-2"));
+        assert_eq!(context, "[pinned] Worker tab-9 finished\n[pinned] The user approved your remove_machine request (c-2): done.");
+    }
+
+    #[test]
+    fn a_notice_for_a_session_stays_bound_to_it_across_a_restart() {
+        let root = temp("notice-bound-restart");
+        let first = Machine::new(launch(), Some(root.join("config")), None, |_| {});
+        let tab = first.open_tab(None, false).unwrap();
+        first.record_session(&tab, "cap-1".into(), None);
+        assert_eq!(notice_call(&first, &tab, Some("cap-1"), "c-1"), Ok(json!(true)));
+        drop(first);
+
+        let second = Machine::new(launch(), Some(root.join("config")), None, |_| {});
+        let back = second.open_tab(None, false).unwrap();
+        second.record_session(&back, "cap-1".into(), None);
+        second.delegates.rebind(&[("cap-1".into(), back.clone())]);
+        assert_eq!(second.view(&back).unwrap().queued, 1, "the restored tab that runs cap-1 holds its notice");
+        second.record_session(&back, "cap-2".into(), None);
+        assert_eq!(second.view(&back).unwrap().queued, 0);
+        assert_eq!(second.take_notices(&turn_done(&back, "cap-2")).0, "", "after a restart, cap-1's notice was typed into cap-2");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     fn notice_call(m: &Machine, tab: &str, session: Option<&str>, id: &str) -> Result<Value, String> {
         m.call(Call::Notice { tab: tab.into(), session: session.map(Into::into), text: format!("[pinned] The user approved your remove_machine request ({id}): done."), id: id.into() })
     }
