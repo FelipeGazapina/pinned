@@ -18282,6 +18282,92 @@ while True:
     #[cfg(unix)]
     const SHIP_THE_FORM: &[u8] = b"\x1b[200~[Orchestrator] Ship the form.\x1b[201~\r";
 
+    /// An idle Capitão of a fresh project, whose session types into `typed.bin`.
+    #[cfg(unix)]
+    fn card_captain(name: &str) -> (Arc<Machine>, PathBuf, TabId, PathBuf) {
+        let dir = temp(name);
+        let project = dir.join("site");
+        std::fs::create_dir_all(&project).unwrap();
+        let file = dir.join("typed.bin");
+        let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
+        let tab = idle_captain(&m, &project.display().to_string(), &file);
+        (m, dir, tab, file)
+    }
+
+    /// The hub's notice of rev `rev` of the answer to question `question` of card r5, as it sends
+    /// it for each pick: true once the machine queued it. Answers the text.
+    #[cfg(unix)]
+    fn card_answered(m: &Machine, tab: &str, question: usize, rev: u32, was: Option<u8>, now: Option<u8>) -> String {
+        let qs: Vec<Value> = ["send", "when", "who"].iter().map(|id| json!({ "id": id, "q": format!("{id}?"), "opts": [{ "label": "Yes" }, { "label": "No" }], "rec": 0 })).collect();
+        let card: crate::asks::AskCard = serde_json::from_value(json!({ "id": "r5", "group": "acme", "title": "Send the notice?", "ctx": ["The fix shipped."], "qs": qs })).unwrap();
+        let text = crate::asks::answer_notice("You", &card, &card.qs[question], was, now);
+        let id = format!("ask:6f1c0000-0000-4000-8000-000000000001:{}:{rev}", card.qs[question].id);
+        assert_eq!(m.call(Call::Notice { tab: tab.into(), session: Some("s1".into()), text: text.clone(), id }), Ok(json!(true)));
+        text
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_answer_to_a_card_waits_while_the_captain_works_and_is_typed_once_when_its_turn_ends() {
+        let (m, dir, tab, file) = card_captain("card-busy");
+        m.record_event(hook(&tab, AgentStatus::Working));
+        let text = card_answered(&m, &tab, 0, 1, None, Some(0));
+        assert_eq!(text, "[pinned] You answered card r5 \"Send the notice?\": send = \"Yes\" (your recommendation).");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(std::fs::read(&file).unwrap(), b"", "the answer was typed over a running turn");
+        assert_eq!(m.view(&tab).unwrap().queued, 1, "the answer waits in the Capitão's queue");
+        card_answered(&m, &tab, 0, 1, None, Some(0));
+        assert_eq!(m.view(&tab).unwrap().queued, 1, "the same answer sent again was queued twice");
+
+        m.record_event(hook(&tab, AgentStatus::Done));
+        let once = paste(&text);
+        assert_eq!(typed(&file, &once), once);
+        card_answered(&m, &tab, 0, 1, None, Some(0));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(std::fs::read(&file).unwrap(), once, "the same answer was typed twice");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn three_answers_during_one_turn_land_as_one_prompt_and_one_answer_makes_one_turn() {
+        let (m, dir, tab, file) = card_captain("card-three");
+        m.record_event(hook(&tab, AgentStatus::Working));
+        let three = [card_answered(&m, &tab, 0, 1, None, Some(0)), card_answered(&m, &tab, 1, 1, None, Some(1)), card_answered(&m, &tab, 0, 2, Some(0), Some(1))];
+        assert_eq!(three[2], "[pinned] You changed the answer to \"send?\" on card r5: was \"Yes\", now \"No\".");
+        m.record_event(hook(&tab, AgentStatus::Done));
+        let one = paste(&three.join("\n"));
+        assert_eq!(typed(&file, &one), one, "the three answers are one prompt");
+
+        m.record_event(hook(&tab, AgentStatus::Working));
+        m.record_event(hook(&tab, AgentStatus::Done));
+        let both = [one, paste(&card_answered(&m, &tab, 2, 1, None, Some(0)))].concat();
+        assert_eq!(typed(&file, &both), both, "one answer to an idle Capitão is one more prompt");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(std::fs::read(&file).unwrap(), both);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_answer_to_a_card_is_typed_into_a_captain_that_waits_on_the_user_and_never_into_a_permission_prompt() {
+        let (m, dir, tab, file) = card_captain("card-needs-input");
+        m.record_event(AgentEvent { message: Some("Claude is waiting for your input".into()), ..hook(&tab, AgentStatus::NeedsInput) });
+        assert_eq!(m.view(&tab).unwrap().status, Some(AgentStatus::NeedsInput));
+        let first = paste(&card_answered(&m, &tab, 0, 1, None, Some(1)));
+        assert_eq!(typed(&file, &first), first, "a Capitão that waits on the user takes the answer now");
+
+        m.record_event(hook(&tab, AgentStatus::Working));
+        m.record_event(AgentEvent { message: Some("Claude needs your permission to use Bash".into()), ..hook(&tab, AgentStatus::NeedsInput) });
+        let second = card_answered(&m, &tab, 1, 1, None, Some(0));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(std::fs::read(&file).unwrap(), first, "the answer was typed into a permission prompt mid-turn");
+        m.record_event(hook(&tab, AgentStatus::Done));
+        let both = [first, paste(&second)].concat();
+        assert_eq!(typed(&file, &both), both);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     #[cfg(unix)]
     fn unqueue_takes_back_a_waiting_message_so_the_next_moves_up_and_alone_is_typed() {
