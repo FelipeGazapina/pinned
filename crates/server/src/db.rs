@@ -3006,6 +3006,35 @@ impl Db {
         self.client().await?.execute("update asks set note_sent_rev = greatest(note_sent_rev, $2) where id = $1", &[&ask, &rev]).await.map_err(err).map(drop)
     }
 
+    /// `machine` dropped untyped the queued rev `rev` of the answer to `question` of the account's
+    /// card `ask`, which it asked: unqueued while it is the latest rev. Whether it was.
+    pub async fn untold_answer(&self, account: Uuid, machine: Uuid, ask: Uuid, question: &str, rev: i32) -> Result<bool, String> {
+        let changed = self
+            .client()
+            .await?
+            .execute(
+                "update ask_answers x set queued_at = null from asks a
+                  where a.id = x.ask and a.id = $1 and a.account = $2 and a.machine = $3 and x.question = $4 and x.rev = $5
+                    and x.queued_at is not null and not x.dropped and x.rev = (select max(rev) from ask_answers where ask = $1 and question = $4)",
+                &[&ask, &account, &machine, &question, &rev],
+            )
+            .await
+            .map_err(err)?;
+        Ok(changed > 0)
+    }
+
+    /// `machine` dropped untyped the queued rev `rev` of the note of the account's card `ask`, which
+    /// it asked: unqueued while it is the latest rev. Whether it was.
+    pub async fn untold_note(&self, account: Uuid, machine: Uuid, ask: Uuid, rev: i32) -> Result<bool, String> {
+        let changed = self
+            .client()
+            .await?
+            .execute("update asks set note_sent_rev = $4 - 1 where id = $1 and account = $2 and machine = $3 and note_rev = $4 and note_sent_rev >= $4", &[&ask, &account, &machine, &rev])
+            .await
+            .map_err(err)?;
+        Ok(changed > 0)
+    }
+
     /// Closes the cards `keys` of the account's `scope` that are open, as `how`. Refused, with the
     /// refusal, when a key names no card of the scope, or a card another live session asked.
     pub async fn close_asks(&self, account: Uuid, scope: &str, keys: &[String], how: CloseHow, taken: impl Fn(&AskedBy) -> bool) -> Result<Result<(), String>, String> {

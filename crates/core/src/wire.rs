@@ -1752,6 +1752,10 @@ pub enum HubCall {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         withdraw: bool,
     },
+    /// From a machine: the ids of the `Call::Notice`s of card answers and notes (`ask:…`) it queued
+    /// for a Claude session and dropped untyped once their tab moved to another session. The hub
+    /// holds each again for the session its card names. An older hub refuses it and keeps them queued.
+    NoticesDropped { ids: Vec<String> },
     /// From a signed-in client: `surface::Unlocked`, once `password` is the account's. Until its
     /// `until`, this connection runs the calls only the owner makes.
     Unlock { password: String },

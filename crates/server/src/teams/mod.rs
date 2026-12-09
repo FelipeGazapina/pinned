@@ -392,6 +392,7 @@ pub fn hub_rule(call: &HubCall) -> Rule {
         | HubCall::Asks { .. }
         | HubCall::AnswerAsk { .. }
         | HubCall::CloseAsks { .. }
+        | HubCall::NoticesDropped { .. }
         // The global orchestrator, the Capitães, tastes, delegation and its records.
         | HubCall::Relay { .. }
         | HubCall::Overview { .. }

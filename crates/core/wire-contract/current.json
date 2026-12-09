@@ -8125,6 +8125,26 @@
                 ]
               },
               {
+                "description": "From a machine: the ids of the `Call::Notice`s of card answers and notes (`ask:…`) it queued\nfor a Claude session and dropped untyped once their tab moved to another session. The hub\nholds each again for the session its card names. An older hub refuses it and keeps them queued.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "notices_dropped"
+                  },
+                  "ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "ids"
+                ]
+              },
+              {
                 "description": "From a signed-in client: `surface::Unlocked`, once `password` is the account's. Until its\n`until`, this connection runs the calls only the owner makes.",
                 "type": "object",
                 "properties": {
@@ -24503,6 +24523,26 @@
                 ]
               },
               {
+                "description": "From a machine: the ids of the `Call::Notice`s of card answers and notes (`ask:…`) it queued\nfor a Claude session and dropped untyped once their tab moved to another session. The hub\nholds each again for the session its card names. An older hub refuses it and keeps them queued.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "notices_dropped"
+                  },
+                  "ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "ids"
+                ]
+              },
+              {
                 "description": "From a signed-in client: `surface::Unlocked`, once `password` is the account's. Until its\n`until`, this connection runs the calls only the owner makes.",
                 "type": "object",
                 "properties": {
@@ -36458,6 +36498,26 @@
                 "required": [
                   "cmd",
                   "tab",
+                  "ids"
+                ]
+              },
+              {
+                "description": "From a machine: the ids of the `Call::Notice`s of card answers and notes (`ask:…`) it queued\nfor a Claude session and dropped untyped once their tab moved to another session. The hub\nholds each again for the session its card names. An older hub refuses it and keeps them queued.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "notices_dropped"
+                  },
+                  "ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "cmd",
                   "ids"
                 ]
               },
@@ -49566,6 +49626,26 @@
                 "required": [
                   "cmd",
                   "tab",
+                  "ids"
+                ]
+              },
+              {
+                "description": "From a machine: the ids of the `Call::Notice`s of card answers and notes (`ask:…`) it queued\nfor a Claude session and dropped untyped once their tab moved to another session. The hub\nholds each again for the session its card names. An older hub refuses it and keeps them queued.",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "notices_dropped"
+                  },
+                  "ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "cmd",
                   "ids"
                 ]
               },

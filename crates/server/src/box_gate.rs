@@ -95,7 +95,7 @@ pub fn box_may_send(call: &HubCall) -> Result<(), String> {
         | HubCall::Team { .. } => return Ok(()),
         // A Captain on the box asks the user on Needs you and reads the answers, as it reports to the
         // global orchestrator; the hub holds each to the scope of the box's own tab.
-        HubCall::Ask { .. } | HubCall::Asks { .. } | HubCall::CloseAsks { .. } => return Ok(()),
+        HubCall::Ask { .. } | HubCall::Asks { .. } | HubCall::CloseAsks { .. } | HubCall::NoticesDropped { .. } => return Ok(()),
         HubCall::Mirror { .. } | HubCall::Handback { .. } => return Err("a box may not keep a copy of the account's keys".into()),
         // A decision model asked with the account's key, with no spend limit, on text a box may have read anywhere.
         HubCall::Classify { .. } => return Err("a box may not spend the account's Vercel AI Gateway key".into()),

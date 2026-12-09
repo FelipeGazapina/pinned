@@ -1489,6 +1489,7 @@ impl Hub {
             HubCall::Asks { .. } => return json(self.db.asks(account.id, None).await?),
             HubCall::AnswerAsk { id, reply, version } => return crate::asks::answer(self, account, &id, reply, version).await,
             HubCall::CloseAsks { .. } => return Err("only the session that asked closes its cards".into()),
+            HubCall::NoticesDropped { .. } => return Err("only a machine says which of its notices it dropped".into()),
             HubCall::Unlock { .. } => return Err("only the app unlocks, on its own connection".into()),
             HubCall::AgentAudit { before, limit } => {
                 let limit = i64::from(limit.unwrap_or(50).clamp(1, 200));

@@ -65,6 +65,9 @@ struct Report {
     /// its tab moves to another, where a report that names no one follows the tab.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     bound: bool,
+    /// The key `queue_notice` took for it, which a bound notice dropped untyped frees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notice: Option<String>,
 }
 
 struct Agent {
@@ -593,7 +596,7 @@ impl Delegates {
                 } else if ran >= task.run.budget_ms && !task.run.told_late {
                     task.run.told_late = true;
                     if let (Parent::Tab(tab), true) = (&task.parent, announces(task)) {
-                        late.push(Report { tab: tab.clone(), session: task.parent_session.clone(), text: late_line(task, ran), claimed: false, claim: 0, task: Some(task.id.clone()), request: None, bound: false });
+                        late.push(Report { tab: tab.clone(), session: task.parent_session.clone(), text: late_line(task, ran), claimed: false, claim: 0, task: Some(task.id.clone()), request: None, bound: false, notice: None });
                     }
                 }
             }
@@ -1243,12 +1246,12 @@ impl Delegates {
     }
 
     pub fn queue_report(&self, tab: &str, session: Option<String>, text: String) {
-        self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: None, request: None, bound: false });
+        self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: None, request: None, bound: false, notice: None });
     }
 
     /// Queues a message from the global orchestrator, typed with the tab's other news once it is idle.
     pub fn queue_request(&self, tab: &str, session: Option<String>, text: String, request: String) {
-        self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: None, request: Some(request), bound: false });
+        self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: None, request: Some(request), bound: false, notice: None });
     }
 
     /// What waits to be typed into `tab`, oldest first: each message's request id and its text.
@@ -1306,7 +1309,7 @@ impl Delegates {
                 notices.drain(..extra);
             }
         }
-        self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: None, request: None, bound });
+        self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: None, request: None, bound, notice: Some(key.to_owned()) });
         true
     }
 
@@ -1324,7 +1327,7 @@ impl Delegates {
                 notices.drain(..extra);
             }
         }
-        self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: Some(id.to_owned()), request: None, bound: false });
+        self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: Some(id.to_owned()), request: None, bound: false, notice: None });
         true
     }
 
@@ -1383,7 +1386,9 @@ impl Delegates {
 
     /// Records the session each tab of `sessions` runs now on its tasks and reports, so a restart
     /// finds them by it. A report bound to another session leaves the queue: it was never typed.
-    pub fn stamp_sessions(&self, sessions: &HashMap<String, String>) {
+    /// Answers the keys of the notices among those no hook was reading, which are free again, so
+    /// their sender may send them once more.
+    pub fn stamp_sessions(&self, sessions: &HashMap<String, String>) -> Vec<String> {
         for task in self.tasks.lock().unwrap().iter_mut() {
             if let Parent::Tab(tab) = &task.parent {
                 if let Some(session) = sessions.get(tab) {
@@ -1391,15 +1396,26 @@ impl Delegates {
                 }
             }
         }
+        let mut freed = vec![];
         let mut reports = self.reports.lock().unwrap();
-        reports.retain(|report| !report.bound || sessions.get(&report.tab).is_none_or(|session| report.session.as_ref() == Some(session)));
+        reports.retain(|report| {
+            let stays = !report.bound || sessions.get(&report.tab).is_none_or(|session| report.session.as_ref() == Some(session));
+            if !stays && !report.claimed {
+                freed.extend(report.notice.clone());
+            }
+            stays
+        });
         for report in reports.iter_mut() {
             if let Some(session) = sessions.get(&report.tab) {
                 report.session = Some(session.clone());
             }
         }
         drop(reports);
+        if !freed.is_empty() {
+            self.notices.lock().unwrap().retain(|taken| !freed.contains(taken));
+        }
         self.persist();
+        freed
     }
 
     pub fn rebind(&self, sessions: &[(String, String)]) {
@@ -1969,7 +1985,7 @@ fn pending_report(task: &mut Task) -> Option<Report> {
         span(QUIET_AFTER_REPLY_MS),
         task.id
     );
-    Some(Report { tab: tab.clone(), session: task.parent_session.clone(), text, claimed: false, claim: 0, task: Some(task.id.clone()), request: None, bound: false })
+    Some(Report { tab: tab.clone(), session: task.parent_session.clone(), text, claimed: false, claim: 0, task: Some(task.id.clone()), request: None, bound: false, notice: None })
 }
 
 const SHELL_TASK: &str = "local_bash";

@@ -459,6 +459,7 @@ impl LocalHub<'_> {
             | HubCall::Asks { .. }
             | HubCall::AnswerAsk { .. }
             | HubCall::CloseAsks { .. }
+            | HubCall::NoticesDropped { .. }
             | HubCall::Unlock { .. }
             | HubCall::AgentAudit { .. }
             | HubCall::ListIdeas { .. }

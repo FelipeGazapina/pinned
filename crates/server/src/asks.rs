@@ -103,14 +103,16 @@ pub fn taken_refusal(key: &str) -> String {
 }
 
 /// From a machine: the session in `tab` puts `card` up, or replaces its open card of the same id.
-/// Answers the hub's id for the card and the questions whose answers it kept and dropped.
-pub async fn ask(hub: &Hub, account: &Account, machine: &str, tab: &str, card: AskCard, repo: Option<&str>) -> Result<Value, String> {
+/// Answers the hub's id for the card and the questions whose answers it kept and dropped. A card
+/// another session left names this session now, which is then told the answers the hub held.
+pub async fn ask(hub: &Arc<Hub>, account: &Arc<Account>, machine: &str, tab: &str, card: AskCard, repo: Option<&str>) -> Result<Value, String> {
     let seat = seat(hub, account, machine, tab, repo).await?;
     let card = pinned_core::asks::checked(card)?;
     let new = NewAsk { scope: &seat.scope, machine: seat.machine, tab: &seat.tab, session: seat.session.as_deref(), role: seat.role, card: &card };
     match hub.db.put_ask(account.id, &new, taken(account, &seat)).await? {
         Put::Stored { id, kept, dropped } => {
             push(hub, account).await;
+            spawn_tell(hub, account, UntoldOf::Card(id));
             Ok(json!({ "id": id.to_string(), "kept": kept, "dropped": dropped }))
         }
         Put::Closed => Err(format!("card {} is closed; use a new id", card.id)),
@@ -156,15 +158,46 @@ pub async fn answer(hub: &Arc<Hub>, account: &Arc<Account>, id: &str, reply: Ask
     let cards = hub.db.asks(account.id, None).await?;
     let answered = cards.iter().find(|c| c.id == id.to_string()).cloned();
     account.broadcast(&ToClient::Asks { items: cards });
+    spawn_tell(hub, account, UntoldOf::Card(id));
+    json_of(answered.ok_or(NO_CARD)?)
+}
+
+/// From a machine: the notices `ids` (`notice_id`) it queued for a session and dropped untyped
+/// once their tab moved to another session. Each answer or note of a card this machine asked is
+/// held again while it is still the latest rev, then told to the session the card names whenever
+/// it runs. Any other id changes nothing.
+pub async fn dropped(hub: &Arc<Hub>, account: &Arc<Account>, machine: &str, ids: &[String]) -> Result<Value, String> {
+    let Ok(machine) = Uuid::parse_str(machine) else { return Ok(Value::Null) };
+    let mut held = vec![];
+    for (card, question, rev) in ids.iter().filter_map(|id| notice_of(id)) {
+        let _telling = hub.hold_telling(card).await;
+        let untold = match question {
+            NOTE => hub.db.untold_note(account.id, machine, card, rev).await?,
+            _ => hub.db.untold_answer(account.id, machine, card, question, rev).await?,
+        };
+        if untold && !held.contains(&card) {
+            held.push(card);
+        }
+    }
+    if !held.is_empty() {
+        push(hub, account).await;
+    }
+    for card in held {
+        spawn_tell(hub, account, UntoldOf::Card(card));
+    }
+    Ok(Value::Null)
+}
+
+/// `tell`, off the caller's task.
+pub fn spawn_tell(hub: &Arc<Hub>, account: &Arc<Account>, of: UntoldOf) {
     let (hub, account) = (hub.clone(), account.clone());
     tokio::spawn(async move {
-        match tell(&hub, &account, UntoldOf::Card(id)).await {
+        match tell(&hub, &account, of).await {
             Ok(true) => {}
-            Ok(false) => eprintln!("pinned-server: no tab runs the session that asked card {id}; the hub holds its answer for that session or the next of its scope"),
-            Err(e) => eprintln!("pinned-server: the session that asked card {id} gets its answer once its machine connects: {e}"),
+            Ok(false) => eprintln!("pinned-server: no tab runs a session that asked a card of account {}; the hub holds its answers for that session or the next of its scope", account.id),
+            Err(e) => eprintln!("pinned-server: a session that asked a card of account {} gets its answers once its machine connects: {e}", account.id),
         }
     });
-    json_of(answered.ok_or(NO_CARD)?)
 }
 
 /// The answerer a session reads on a personal account.
@@ -172,6 +205,18 @@ const YOU: &str = "You";
 
 /// The question part of a note's notice id: no question id holds `_`.
 const NOTE: &str = "_note";
+
+/// The id of the notice of rev `rev` of card `card`'s answer to `question`, or of its note.
+fn notice_id(card: Uuid, question: &str, rev: i32) -> String {
+    format!("ask:{card}:{question}:{rev}")
+}
+
+/// The card, question and rev a `notice_id` names.
+fn notice_of(id: &str) -> Option<(Uuid, &str, i32)> {
+    let (card, rest) = id.strip_prefix("ask:")?.split_once(':')?;
+    let (question, rev) = rest.rsplit_once(':')?;
+    Some((Uuid::parse_str(card).ok()?, question, rev.parse().ok()?))
+}
 
 /// Tells the session that asked each card of `of` every answer and note it has not queued, oldest
 /// first, as `Call::Notice` to its machine. The machine types them once the session is idle, drops
@@ -217,7 +262,7 @@ async fn tell_card(hub: &Hub, account: &Account, card: &Untold, queued: &mut boo
     });
     let note = card.note.iter().map(|(note, rev)| (note_notice(&card.card.id, note), NOTE, *rev));
     for (text, question, rev) in answers.chain(note) {
-        let call = Call::Notice { tab: card.tab.clone(), session: card.session.clone(), text, id: format!("ask:{id}:{question}:{rev}") };
+        let call = Call::Notice { tab: card.tab.clone(), session: card.session.clone(), text, id: notice_id(id, question, rev) };
         if hub.call_machine(account, &machine, call, crate::surface::NOTICE_WAIT).await.map_err(String::from)? != Value::Bool(true) {
             return Ok(false);
         }

@@ -9688,7 +9688,22 @@ impl Machine {
             let tabs = self.tabs.lock().unwrap();
             tabs.iter().filter_map(|(id, tab)| tab.claude_session.clone().map(|session| (id.clone(), session))).collect()
         };
-        self.delegates.stamp_sessions(&sessions);
+        let freed = self.delegates.stamp_sessions(&sessions);
+        self.tell_dropped(&freed);
+    }
+
+    /// Tells the hub which answers and notes of its cards (`ask:` notices, keyed `tab/id`) left a
+    /// tab's queue untyped, so it holds them again for the session their card names. Off the
+    /// caller's thread, which may hold a Machine lock. An older hub refuses the call and keeps
+    /// them queued, as before.
+    fn tell_dropped(&self, keys: &[String]) {
+        let ids: Vec<String> = keys.iter().filter_map(|key| key.split_once('/')).map(|(_, id)| id).filter(|id| id.starts_with("ask:")).map(str::to_owned).collect();
+        let Some(machine) = self.me.upgrade().filter(|_| !ids.is_empty()) else { return };
+        std::thread::spawn(move || {
+            if let Err(e) = machine.call_hub(HubCall::NoticesDropped { ids }) {
+                eprintln!("pinned: the hub still shows queued the card answers a tab dropped untyped: {e}");
+            }
+        });
     }
 
     /// Reads what the tab's transcript gained, off the caller's thread, then sends the tabs again.
@@ -22672,10 +22687,9 @@ Review each worker's diff before you accept its work.";
         assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(false)), "no tab runs cap-1, so its sender holds it");
         m.record_session(&tab, "cap-1".into(), None);
         assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(true)));
-        assert_eq!(m.view(&tab).unwrap().queued, 1, "the dropped notice was never typed, so cap-1 takes it when it is sent again");
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(true)), "once queued again it is taken");
+        assert_eq!(m.view(&tab).unwrap().queued, 1, "the dropped notice was never typed, so cap-1 takes it when it is sent again, once");
         assert_eq!(m.take_notices(&turn_done(&tab, "cap-1")).0, "[pinned] The user approved your remove_machine request (c-1): done.");
-        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(true)));
-        assert_eq!(m.view(&tab).unwrap().queued, 0, "once queued again it is taken, and queued no more");
     }
 
     #[test]

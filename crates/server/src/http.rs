@@ -1264,7 +1264,12 @@ fn machine_frame(hub: &Arc<Hub>, account: &Arc<Account>, machine: &str, socket: 
                 MachineEvent::Tabs { tabs } => Some(tabs.clone()),
                 _ => None,
             };
+            // A session that runs now and did not before is told the card answers the hub held for it.
+            let runs_again = after.iter().flatten().any(|t| t.running && t.session.is_some() && account.tab(machine, &t.id).is_none_or(|was| !was.running || was.session != t.session));
             account.machine_event(machine, socket, event);
+            if let (true, Ok(id)) = (runs_again, uuid::Uuid::parse_str(machine)) {
+                crate::asks::spawn_tell(hub, account, crate::db::UntoldOf::Machine(id));
+            }
             if push {
                 let (hub, account) = (hub.clone(), account.clone());
                 tokio::spawn(async move { hub.push_machines(&account).await });
@@ -1457,12 +1462,14 @@ async fn forward(hub: Arc<Hub>, account: Arc<Account>, machine: String, socket: 
         return account.to_machine(&machine, socket, &ToMachine::Reply(Reply::new(id, result)));
     }
     // A Captain or the global orchestrator puts a card up on Needs you, lists or closes its
-    // scope's cards. Nothing of a card is logged: a refusal names a field, never what was sent.
-    if matches!(call, HubCall::Ask { .. } | HubCall::Asks { .. } | HubCall::CloseAsks { .. }) {
+    // scope's cards, and the node says which answers it dropped untyped. Nothing of a card is
+    // logged: a refusal names a field, never what was sent.
+    if matches!(call, HubCall::Ask { .. } | HubCall::Asks { .. } | HubCall::CloseAsks { .. } | HubCall::NoticesDropped { .. }) {
         let result = match call {
             HubCall::Ask { tab, card, repo } => crate::asks::ask(&hub, &account, &machine, &tab, card, repo.as_deref()).await,
             HubCall::Asks { tab, repo } => crate::asks::scope_cards(&hub, &account, &machine, tab.as_deref(), repo.as_deref()).await,
             HubCall::CloseAsks { tab, repo, ids, withdraw } => crate::asks::close(&hub, &account, &machine, &tab, repo.as_deref(), &ids, withdraw).await,
+            HubCall::NoticesDropped { ids } => crate::asks::dropped(&hub, &account, &machine, &ids).await,
             _ => unreachable!(),
         };
         return account.to_machine(&machine, socket, &ToMachine::Reply(Reply::new(id, result)));
