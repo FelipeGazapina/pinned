@@ -880,6 +880,7 @@ fn an_answer_to_a_captain_whose_tab_runs_another_session_now_is_typed_into_none_
         machine_of_node.start_claude(&tab, 80, 24).unwrap();
     }
     let node = Node { machine: machine_of_node, link: Some(link) };
+    node.machine.open_project(project.clone().into());
     node.machine.listen(|_| Err("unexpected".into())).unwrap();
     let captain = node.machine.tabs().into_iter().find(|t| t.session.as_deref() == Some("cap-1")).unwrap().id;
     let runs = |ana: &mut Client, session: &str| {
@@ -935,6 +936,7 @@ fn an_answer_queued_while_its_captain_works_is_typed_into_no_session_a_clear_sta
         machine_of_node.start_claude(&tab, 80, 24).unwrap();
     }
     let node = Node { machine: machine_of_node, link: Some(link) };
+    node.machine.open_project(project.clone().into());
     node.machine.listen(|_| Err("unexpected".into())).unwrap();
     let captain = node.machine.tabs().into_iter().find(|t| t.session.as_deref() == Some("cap-1")).unwrap().id;
     let runs = |ana: &mut Client, session: &str| {
