@@ -61,6 +61,10 @@ struct Report {
     /// The orchestrator's `request_id` this text delivers, so the machine knows when it was typed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request: Option<String>,
+    /// Its sender named `session`: it is for that Claude session alone, and leaves the queue when
+    /// its tab moves to another, where a report that names no one follows the tab.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    bound: bool,
 }
 
 struct Agent {
@@ -589,7 +593,7 @@ impl Delegates {
                 } else if ran >= task.run.budget_ms && !task.run.told_late {
                     task.run.told_late = true;
                     if let (Parent::Tab(tab), true) = (&task.parent, announces(task)) {
-                        late.push(Report { tab: tab.clone(), session: task.parent_session.clone(), text: late_line(task, ran), claimed: false, claim: 0, task: Some(task.id.clone()), request: None });
+                        late.push(Report { tab: tab.clone(), session: task.parent_session.clone(), text: late_line(task, ran), claimed: false, claim: 0, task: Some(task.id.clone()), request: None, bound: false });
                     }
                 }
             }
@@ -1239,12 +1243,12 @@ impl Delegates {
     }
 
     pub fn queue_report(&self, tab: &str, session: Option<String>, text: String) {
-        self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: None, request: None });
+        self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: None, request: None, bound: false });
     }
 
     /// Queues a message from the global orchestrator, typed with the tab's other news once it is idle.
     pub fn queue_request(&self, tab: &str, session: Option<String>, text: String, request: String) {
-        self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: None, request: Some(request) });
+        self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: None, request: Some(request), bound: false });
     }
 
     /// What waits to be typed into `tab`, oldest first: each message's request id and its text.
@@ -1289,7 +1293,8 @@ impl Delegates {
 
     /// Queues a notice for `tab` and remembers `key`, across a restart, so a notice sent again is
     /// queued no more, whether it still waits or was typed long ago. False when `key` was taken.
-    pub fn queue_notice(&self, key: &str, tab: &str, session: Option<String>, text: String) -> bool {
+    /// A `bound` notice is for `session` alone, and is dropped when `tab` moves to another session.
+    pub fn queue_notice(&self, key: &str, tab: &str, session: Option<String>, bound: bool, text: String) -> bool {
         {
             let mut notices = self.notices.lock().unwrap();
             if notices.iter().any(|taken| taken == key) {
@@ -1301,7 +1306,7 @@ impl Delegates {
                 notices.drain(..extra);
             }
         }
-        self.queue_report(tab, session, text);
+        self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: None, request: None, bound });
         true
     }
 
@@ -1319,7 +1324,7 @@ impl Delegates {
                 notices.drain(..extra);
             }
         }
-        self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: Some(id.to_owned()), request: None });
+        self.push_report(Report { tab: tab.to_owned(), session, text, claimed: false, claim: 0, task: Some(id.to_owned()), request: None, bound: false });
         true
     }
 
@@ -1376,6 +1381,8 @@ impl Delegates {
         self.persist();
     }
 
+    /// Records the session each tab of `sessions` runs now on its tasks and reports, so a restart
+    /// finds them by it. A report bound to another session leaves the queue: it was never typed.
     pub fn stamp_sessions(&self, sessions: &HashMap<String, String>) {
         for task in self.tasks.lock().unwrap().iter_mut() {
             if let Parent::Tab(tab) = &task.parent {
@@ -1384,11 +1391,14 @@ impl Delegates {
                 }
             }
         }
-        for report in self.reports.lock().unwrap().iter_mut() {
+        let mut reports = self.reports.lock().unwrap();
+        reports.retain(|report| !report.bound || sessions.get(&report.tab).is_none_or(|session| report.session.as_ref() == Some(session)));
+        for report in reports.iter_mut() {
             if let Some(session) = sessions.get(&report.tab) {
                 report.session = Some(session.clone());
             }
         }
+        drop(reports);
         self.persist();
     }
 
@@ -1959,7 +1969,7 @@ fn pending_report(task: &mut Task) -> Option<Report> {
         span(QUIET_AFTER_REPLY_MS),
         task.id
     );
-    Some(Report { tab: tab.clone(), session: task.parent_session.clone(), text, claimed: false, claim: 0, task: Some(task.id.clone()), request: None })
+    Some(Report { tab: tab.clone(), session: task.parent_session.clone(), text, claimed: false, claim: 0, task: Some(task.id.clone()), request: None, bound: false })
 }
 
 const SHELL_TASK: &str = "local_bash";

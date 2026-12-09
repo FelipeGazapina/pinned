@@ -6435,8 +6435,10 @@ impl Machine {
         Ok(folder)
     }
 
-    /// Queues `text` for the session in `tab`, or in the tab that now runs Claude session
-    /// `session`, as worker reports are queued: typed once it is idle. False when no tab has it.
+    /// Queues `text` for Claude session `session`, in `tab` or in the tab that runs it now, as worker
+    /// reports are queued: typed once it is idle, and dropped untyped if the tab moves to another
+    /// session first. With no `session`, for whatever `tab` runs. False when no tab runs `session`,
+    /// though `tab` runs another, so the sender holds it.
     /// A notice already taken, as `tab` and `id`, answers true and queues nothing, however long ago
     /// it was typed and across a restart.
     fn notice(&self, tab: &str, session: Option<String>, text: String, id: &str) -> bool {
@@ -6446,13 +6448,14 @@ impl Machine {
         }
         let found = {
             let tabs = self.tabs.lock().unwrap();
-            match tabs.get(tab) {
+            let runs = |t: &Tab| session.is_none() || t.claude_session == session;
+            match tabs.get(tab).filter(|t| runs(t)) {
                 Some(t) => Some((tab.to_owned(), t.claude_session.clone())),
                 None => session.as_deref().and_then(|session| tabs.iter().find(|(_, t)| t.claude_session.as_deref() == Some(session)).map(|(id, t)| (id.clone(), t.claude_session.clone()))),
             }
         };
         let Some((tab, running)) = found else { return false };
-        if self.delegates.queue_notice(&key, &tab, running.or(session), text) {
+        if self.delegates.queue_notice(&key, &tab, running, session.is_some(), text) {
             self.emit_tabs();
         }
         self.arm_delegate_pass();
@@ -18496,7 +18499,7 @@ while True:
 
     #[test]
     #[cfg(unix)]
-    fn waiting_lists_an_open_card_with_a_question_unanswered_as_its_session_waiting_and_skips_a_run_card() {
+    fn waiting_lists_an_open_card_with_a_question_unanswered_as_its_session_waiting_and_leaves_out_a_card_whose_asker_it_cannot_read() {
         let dir = temp("cards-waiting");
         let m = Machine::new(launch(), Some(dir.join("config")), None, |_| {});
         let go = m.open_global_orchestrator().unwrap();
@@ -18521,7 +18524,7 @@ while True:
 
         let waiting: Value = serde_json::from_str(&tool_call(&m, &go, json!({ "name": "waiting" })).unwrap()).unwrap();
         let waits = |id: &str| json!({ "machine": "m-1", "machine_name": "mini", "tab": "tab-go", "kind": "needs_input", "ask": "question", "title": "Send the notice?", "message": "Send it?", "since": 1_700_000_000, "questions": format!("ask:{id}") });
-        assert_eq!(waiting, json!([waits("a1"), waits("a4")]), "an open card with a question unanswered waits on the user; a run's card, an answered one and a closed one do not");
+        assert_eq!(waiting, json!([waits("a1"), waits("a4")]), "an open card with a question unanswered waits on the user; an answered one and a closed one do not, and a2, whose asker kind this node does not know, is left out while the rest still lists");
         assert!(calls.lock().unwrap().contains(&json!({ "cmd": "asks", "tab": go })), "{:?}", calls.lock().unwrap());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -22598,6 +22601,67 @@ Review each worker's diff before you accept its work.";
         assert_eq!(context, "[pinned] The user approved your remove_machine request (c-1): done.\n[pinned] The user approved your remove_machine request (c-2): done.");
     }
 
+    #[test]
+    fn a_notice_that_names_a_session_is_queued_only_in_a_tab_that_runs_that_session() {
+        let m = machine();
+        let (tab, other) = (m.open_tab(None, false).unwrap(), m.open_tab(None, false).unwrap());
+        m.tab(&tab, |t| t.claude_session = Some("cap-2".into())).unwrap();
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(false)), "the named tab runs another session now");
+        assert_eq!(m.view(&tab).unwrap().queued, 0, "nothing waits to be typed into cap-2");
+        m.tab(&other, |t| t.claude_session = Some("cap-1".into())).unwrap();
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(true)), "the tab that runs cap-1 takes it, and the refusal kept nothing");
+        assert_eq!((m.view(&tab).unwrap().queued, m.view(&other).unwrap().queued), (0, 1));
+        assert_eq!(notice_call(&m, &tab, None, "c-2"), Ok(json!(true)), "a notice that names no session goes to the named tab");
+        assert_eq!((m.view(&tab).unwrap().queued, m.view(&other).unwrap().queued), (1, 1));
+        let (context, _) = m.take_notices(&turn_done(&other, "cap-1"));
+        assert_eq!(context, "[pinned] The user approved your remove_machine request (c-1): done.");
+    }
+
+    #[test]
+    fn a_notice_queued_for_a_busy_session_is_dropped_when_its_tab_moves_to_another_session_and_never_typed_there() {
+        let m = machine();
+        let tab = m.open_tab(None, false).unwrap();
+        m.record_session(&tab, "cap-1".into(), None);
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(true)), "cap-1 is busy, so the notice waits in its tab");
+        assert_eq!(m.view(&tab).unwrap().queued, 1);
+        m.record_session(&tab, "cap-2".into(), None);
+        assert_eq!(m.view(&tab).unwrap().queued, 0, "the tab runs cap-2 now, so cap-1's notice left its queue");
+        assert_eq!(m.take_notices(&turn_done(&tab, "cap-2")).0, "", "cap-1's notice was typed into cap-2");
+    }
+
+    #[test]
+    fn a_worker_report_and_a_notice_for_no_session_queued_before_a_clear_are_typed_after_it_and_one_for_the_old_session_is_not() {
+        let m = machine();
+        let tab = m.open_tab(None, false).unwrap();
+        m.record_session(&tab, "cap-1".into(), None);
+        m.delegates.queue_report(&tab, Some("cap-1".into()), "[pinned] Worker tab-9 finished".into());
+        assert_eq!(notice_call(&m, &tab, Some("cap-1"), "c-1"), Ok(json!(true)));
+        assert_eq!(notice_call(&m, &tab, None, "c-2"), Ok(json!(true)));
+        m.record_session(&tab, "cap-2".into(), None);
+        let (context, _) = m.take_notices(&turn_done(&tab, "cap-2"));
+        assert_eq!(context, "[pinned] Worker tab-9 finished\n[pinned] The user approved your remove_machine request (c-2): done.");
+    }
+
+    #[test]
+    fn a_notice_for_a_session_stays_bound_to_it_across_a_restart() {
+        let root = temp("notice-bound-restart");
+        let first = Machine::new(launch(), Some(root.join("config")), None, |_| {});
+        let tab = first.open_tab(None, false).unwrap();
+        first.record_session(&tab, "cap-1".into(), None);
+        assert_eq!(notice_call(&first, &tab, Some("cap-1"), "c-1"), Ok(json!(true)));
+        drop(first);
+
+        let second = Machine::new(launch(), Some(root.join("config")), None, |_| {});
+        let back = second.open_tab(None, false).unwrap();
+        second.record_session(&back, "cap-1".into(), None);
+        second.delegates.rebind(&[("cap-1".into(), back.clone())]);
+        assert_eq!(second.view(&back).unwrap().queued, 1, "the restored tab that runs cap-1 holds its notice");
+        second.record_session(&back, "cap-2".into(), None);
+        assert_eq!(second.view(&back).unwrap().queued, 0);
+        assert_eq!(second.take_notices(&turn_done(&back, "cap-2")).0, "", "after a restart, cap-1's notice was typed into cap-2");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     fn notice_call(m: &Machine, tab: &str, session: Option<&str>, id: &str) -> Result<Value, String> {
         m.call(Call::Notice { tab: tab.into(), session: session.map(Into::into), text: format!("[pinned] The user approved your remove_machine request ({id}): done."), id: id.into() })
     }
@@ -22657,7 +22721,7 @@ Review each worker's diff before you accept its work.";
     fn the_notices_a_machine_remembers_are_the_newest_few_thousand() {
         let d = crate::delegate::Delegates::default();
         for n in 0..4001 {
-            assert!(d.queue_notice(&format!("t/{n}"), "t", None, format!("n{n}")));
+            assert!(d.queue_notice(&format!("t/{n}"), "t", None, false, format!("n{n}")));
         }
         assert!(!d.took_notice("t/0"), "the oldest id was kept");
         assert!(d.took_notice("t/4000"));
