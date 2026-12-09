@@ -2159,7 +2159,28 @@ struct Settled {
 pub struct Check {
     pub at: String,
     pub error: Option<String>,
+    /// The workflow runs that failed in the last day, newest first, so an app tells its user when
+    /// one fails instead of waiting for someone to open the workflow. An older hub leaves it out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_runs: Vec<FailedRun>,
 }
+
+/// A workflow run that failed: which run, which workflow, why, and when.
+///
+/// `{"run":"c1:gh-7:2026-12-09T13:00:00Z","workflow":"c1","workflow_name":"Resolve labeled GitHub issues","why":"…","at":"2026-12-09T13:00:02Z"}`
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, schemars::JsonSchema)]
+pub struct FailedRun {
+    pub run: String,
+    pub workflow: String,
+    pub workflow_name: String,
+    pub why: String,
+    /// RFC 3339 of its last step.
+    pub at: String,
+}
+
+/// How far back `Check::failed_runs` looks, and how many it lists at most.
+const FAILED_RUNS_SINCE: chrono::Duration = chrono::Duration::hours(24);
+const FAILED_RUNS_LISTED: usize = 10;
 
 #[derive(Serialize, Deserialize, Clone, schemars::JsonSchema)]
 pub struct Settings {
@@ -3913,7 +3934,7 @@ impl Connectors {
         let mut guards = Guards::default();
         guards.rebuild_pr_guards(&runs, now);
         let init_error = merge_error(store_broken.clone(), runs_broken.clone());
-        let checked = init_error.map(|why| Check { at: now.to_rfc3339(), error: Some(why) });
+        let checked = init_error.map(|why| Check { at: now.to_rfc3339(), error: Some(why), failed_runs: vec![] });
         Self {
             storage: Box::new(storage),
             exe,
@@ -8528,11 +8549,11 @@ impl Connectors {
         self.in_check.fetch_add(1, Ordering::AcqRel);
         if !self.finding.load(Ordering::Acquire) {
             self.in_check.fetch_sub(1, Ordering::AcqRel);
-            return self.checked.lock().unwrap().clone().unwrap_or_else(|| Check { at: now.to_rfc3339(), error: None });
+            return self.checked.lock().unwrap().clone().unwrap_or_else(|| Check { at: now.to_rfc3339(), error: None, failed_runs: vec![] });
         }
         let _checking = CountedWait(&self.in_check);
         if let Some(machine) = self.held_for() {
-            let check = Check { at: now.to_rfc3339(), error: Some(copy::held_error(&machine)) };
+            let check = Check { at: now.to_rfc3339(), error: Some(copy::held_error(&machine)), failed_runs: vec![] };
             *self.checked.lock().unwrap() = Some(check.clone());
             return check;
         }
@@ -8556,9 +8577,25 @@ impl Connectors {
         let error = self.unreadable().into_iter().fold(error, |error, why| merge_error(error, Some(why)));
         let error = merge_error(error, self.store_broken.lock().unwrap().clone());
         let error = merge_error(error, self.runs_broken.lock().unwrap().clone());
-        let check = Check { at: chrono::Utc::now().to_rfc3339(), error };
+        let at = chrono::Utc::now();
+        let check = Check { at: at.to_rfc3339(), error, failed_runs: self.failed_runs(at) };
         *self.checked.lock().unwrap() = Some(check.clone());
         check
+    }
+
+    /// The runs that failed since a day before `now`, newest first, at most ten.
+    pub fn failed_runs(&self, now: DateTime<Utc>) -> Vec<FailedRun> {
+        let since = now - FAILED_RUNS_SINCE;
+        self.workflow_runs(None, Some(200))
+            .into_iter()
+            .filter(|run| run.status == crate::wire::WorkflowRunStatus::Failed)
+            .filter_map(|run| {
+                let at = run.last_step_at.clone().or_else(|| run.started_at.clone())?;
+                let when = DateTime::parse_from_rfc3339(&at).ok()?.with_timezone(&Utc);
+                (when >= since).then(|| FailedRun { run: run.id, workflow: run.workflow, workflow_name: run.workflow_name, why: run.why.unwrap_or_default(), at })
+            })
+            .take(FAILED_RUNS_LISTED)
+            .collect()
     }
 
     /// Why each enabled workflow starts no run: a step, in its graph or one it calls, whose
@@ -12614,6 +12651,30 @@ mod tests {
         assert_eq!(connectors.workflow_runs(None, Some(1000)).len(), 200, "200 at most");
         assert_eq!(connectors.runs.lock().unwrap().len(), 305, "a read prunes nothing");
         assert!(!dir.join("runs.json").exists(), "a read saves nothing");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_check_lists_the_runs_that_failed_in_the_last_day_newest_first_with_why() {
+        let (connectors, dir) = stored("failed-runs", vec![linear_connector()]);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-09T13:00:00Z").unwrap().with_timezone(&Utc);
+        let run = |id: &str, status: serde_json::Value, at: &str| -> runner::Run {
+            let mut run = finished_run(id);
+            run.status = serde_json::from_value(status).unwrap();
+            run.log = vec![runner::Entry { at: at.into(), connector: "c1".into(), node: crate::graph::NodeId("t".into()), what: serde_json::json!({}) }];
+            run
+        };
+        let failed = |why: &str| serde_json::json!({ "failed": { "why": why } });
+        connectors.runs.lock().unwrap().extend([
+            run("old", failed("too old"), "2026-12-08T12:00:00Z"),
+            run("first", failed("opus is a high-tier model"), "2026-12-09T09:00:00Z"),
+            run("ok", serde_json::json!("done"), "2026-12-09T10:00:00Z"),
+            run("second", failed("no memory free"), "2026-12-09T12:59:00Z"),
+        ]);
+        let listed = connectors.failed_runs(now);
+        let seen: Vec<(&str, &str, &str)> = listed.iter().map(|f| (f.run.as_str(), f.workflow_name.as_str(), f.why.as_str())).collect();
+        assert_eq!(seen, [("second", "Resolve", "no memory free"), ("first", "Resolve", "opus is a high-tier model")], "newest first, a done run and one older than a day left out");
+        assert_eq!(listed[0].at, "2026-12-09T12:59:00Z");
         let _ = std::fs::remove_dir_all(dir);
     }
 

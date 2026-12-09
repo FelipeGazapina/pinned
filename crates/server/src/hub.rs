@@ -3040,7 +3040,7 @@ mod tests {
 
     /// A check that ran at `at`, which the log does not read, with `error`.
     fn check_at(at: &str, error: Option<&str>) -> pinned_core::connectors::Check {
-        pinned_core::connectors::Check { at: at.into(), error: error.map(Into::into) }
+        pinned_core::connectors::Check { at: at.into(), error: error.map(Into::into), failed_runs: vec![] }
     }
 
     #[test]

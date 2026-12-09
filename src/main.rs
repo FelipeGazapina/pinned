@@ -444,17 +444,27 @@ fn watch_reminders(app: AppHandle) {
     });
 }
 
+fn notify(app: &AppHandle, message: &str) {
+    notify_titled(app, "Reminder", message);
+}
+
+/// Shows a system notification from the app's window: a workflow run that failed, say.
+#[tauri::command]
+fn notify_os(app: AppHandle, title: String, body: String) {
+    notify_titled(&app, &title, &body);
+}
+
 #[cfg(target_os = "macos")]
-fn notify(_app: &AppHandle, message: &str) {
-    let escaped = message.replace('\\', "\\\\").replace('"', "\\\"");
-    let script = format!("display notification \"{escaped}\" with title \"Reminder\" sound name \"Glass\"");
+fn notify_titled(_app: &AppHandle, title: &str, message: &str) {
+    let quote = |text: &str| text.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!("display notification \"{}\" with title \"{}\" sound name \"Glass\"", quote(message), quote(title));
     let _ = pinned_core::process::command("osascript").args(["-e", &script]).status();
 }
 
 #[cfg(not(target_os = "macos"))]
-fn notify(app: &AppHandle, message: &str) {
+fn notify_titled(app: &AppHandle, title: &str, message: &str) {
     use tauri_plugin_notification::NotificationExt;
-    let _ = app.notification().builder().title("Reminder").body(message).show();
+    let _ = app.notification().builder().title(title).body(message).show();
 }
 
 /// Debug builds run the script `PINNED_PROBE` names in the main window once it has loaded, so a
@@ -583,6 +593,7 @@ fn main() {
     let builder = builder.plugin(tauri_plugin_notification::init());
     builder
         .invoke_handler(tauri::generate_handler![
+            notify_os,
             machine_call,
             machine_call_slow,
             read_dropped,

@@ -72677,11 +72677,47 @@
                   "string",
                   "null"
                 ]
+              },
+              "failed_runs": {
+                "description": "The workflow runs that failed in the last day, newest first, so an app tells its user when\none fails instead of waiting for someone to open the workflow. An older hub leaves it out.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/FailedRun"
+                }
               }
             },
             "required": [
               "at",
               "error"
+            ]
+          },
+          "FailedRun": {
+            "description": "A workflow run that failed: which run, which workflow, why, and when.\n\n`{\"run\":\"c1:gh-7:2026-12-09T13:00:00Z\",\"workflow\":\"c1\",\"workflow_name\":\"Resolve labeled GitHub issues\",\"why\":\"…\",\"at\":\"2026-12-09T13:00:02Z\"}`",
+            "type": "object",
+            "properties": {
+              "run": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              },
+              "workflow_name": {
+                "type": "string"
+              },
+              "why": {
+                "type": "string"
+              },
+              "at": {
+                "description": "RFC 3339 of its last step.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "run",
+              "workflow",
+              "workflow_name",
+              "why",
+              "at"
             ]
           },
           "BoxAccess": {
@@ -75770,9 +75806,45 @@
                   "string",
                   "null"
                 ]
+              },
+              "failed_runs": {
+                "description": "The workflow runs that failed in the last day, newest first, so an app tells its user when\none fails instead of waiting for someone to open the workflow. An older hub leaves it out.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/FailedRun"
+                }
               }
             },
             "required": [
+              "at"
+            ]
+          },
+          "FailedRun": {
+            "description": "A workflow run that failed: which run, which workflow, why, and when.\n\n`{\"run\":\"c1:gh-7:2026-12-09T13:00:00Z\",\"workflow\":\"c1\",\"workflow_name\":\"Resolve labeled GitHub issues\",\"why\":\"…\",\"at\":\"2026-12-09T13:00:02Z\"}`",
+            "type": "object",
+            "properties": {
+              "run": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              },
+              "workflow_name": {
+                "type": "string"
+              },
+              "why": {
+                "type": "string"
+              },
+              "at": {
+                "description": "RFC 3339 of its last step.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "run",
+              "workflow",
+              "workflow_name",
+              "why",
               "at"
             ]
           },
@@ -86681,11 +86753,47 @@
                   "string",
                   "null"
                 ]
+              },
+              "failed_runs": {
+                "description": "The workflow runs that failed in the last day, newest first, so an app tells its user when\none fails instead of waiting for someone to open the workflow. An older hub leaves it out.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/FailedRun"
+                }
               }
             },
             "required": [
               "at",
               "error"
+            ]
+          },
+          "FailedRun": {
+            "description": "A workflow run that failed: which run, which workflow, why, and when.\n\n`{\"run\":\"c1:gh-7:2026-12-09T13:00:00Z\",\"workflow\":\"c1\",\"workflow_name\":\"Resolve labeled GitHub issues\",\"why\":\"…\",\"at\":\"2026-12-09T13:00:02Z\"}`",
+            "type": "object",
+            "properties": {
+              "run": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              },
+              "workflow_name": {
+                "type": "string"
+              },
+              "why": {
+                "type": "string"
+              },
+              "at": {
+                "description": "RFC 3339 of its last step.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "run",
+              "workflow",
+              "workflow_name",
+              "why",
+              "at"
             ]
           },
           "BoxAccess": {
@@ -92359,9 +92467,45 @@
                   "string",
                   "null"
                 ]
+              },
+              "failed_runs": {
+                "description": "The workflow runs that failed in the last day, newest first, so an app tells its user when\none fails instead of waiting for someone to open the workflow. An older hub leaves it out.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/FailedRun"
+                }
               }
             },
             "required": [
+              "at"
+            ]
+          },
+          "FailedRun": {
+            "description": "A workflow run that failed: which run, which workflow, why, and when.\n\n`{\"run\":\"c1:gh-7:2026-12-09T13:00:00Z\",\"workflow\":\"c1\",\"workflow_name\":\"Resolve labeled GitHub issues\",\"why\":\"…\",\"at\":\"2026-12-09T13:00:02Z\"}`",
+            "type": "object",
+            "properties": {
+              "run": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              },
+              "workflow_name": {
+                "type": "string"
+              },
+              "why": {
+                "type": "string"
+              },
+              "at": {
+                "description": "RFC 3339 of its last step.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "run",
+              "workflow",
+              "workflow_name",
+              "why",
               "at"
             ]
           },

@@ -414,6 +414,7 @@ function onHubSettings(latest) {
   settingsGen++;
   settings = latest;
   settingsHub = hub;
+  if (typeof onWorkflowAlerts === "function") onWorkflowAlerts(latest?.checked);
   if (!settingsOpen()) return;
   if (page === "integrations") {
     const asks = document.getElementById("box-asks");
@@ -3796,4 +3797,5 @@ document.getElementById("settings-back").onclick = toggleSettings;
 listen("connectors-checked", (payload) => {
   settings.checked = payload;
   paintChecked();
+  if (typeof onWorkflowAlerts === "function") onWorkflowAlerts(payload);
 });

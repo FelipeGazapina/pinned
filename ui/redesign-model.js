@@ -323,7 +323,7 @@ visibleInterval(fetchReviews, REVIEWS_EVERY_MS);
 
 function navCounts() {
   return {
-    needsYou: agentConfirmations.length + needsYouItems().filter((i) => i.kind !== "review").length,
+    needsYou: agentConfirmations.length + needsYouItems().filter((i) => i.kind !== "review").length + (typeof workflowAlertCards === "function" ? workflowAlertCards().length : 0),
     orchestrator: unseenReports(),
     reviews: reviewCount,
     usage: usageNow(),
