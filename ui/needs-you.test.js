@@ -845,5 +845,7 @@ test("a leftover TabView.questions draws as a card with .ny-option buttons and a
     ["mini", { cmd: "answer_questions", tab: asked.view.id, id: "q-7", reply: { kind: "answered", answers: [{ chosen: ["main"] }, { chosen: ["Phone", "Tablet"] }] } }],
   ]);
   assert.equal(run("needsYouAnswers.get(args.key).state", { key }), "sent");
-  assert.doesNotMatch(shown(run, key).html, /data-ny="q-pick"/, "once answered, the card says so in place of its buttons");
+  const drawn = run("needsYouCardHtml(needsYouShown.get(args.key), needsYouAnswers.get(args.key))", { key });
+  assert.doesNotMatch(drawn, /data-ny="q-pick"/, "once answered, the card says so in place of its buttons");
+  assert.match(drawn, /Answered\. The thread goes on\./);
 });

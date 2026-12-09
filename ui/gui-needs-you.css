@@ -81,6 +81,38 @@ body[data-page="needs-you"] #page-view .page-head .range { display: block; }
 .ny-picked { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .ny-pick .ny-quiet { height: 44px; border-radius: 12px; }
 
+/* An agent's card (ask_user) and a thread's questionnaire, in the Pendências page's shape: a tag,
+   context lines, closed questions under a dashed rule, the recommendation marked, and a note. */
+.ny-tag { flex: none; padding: 1px 7px; border-radius: 4px; background: rgb(var(--g-primary-rgb) / 0.12); color: var(--ny-link); font: 12px/1.5 var(--g-mono); }
+.ny-ctx { display: flex; flex-direction: column; gap: 4px; margin: 0; padding-left: 18px; font-size: 15px; overflow-wrap: anywhere; }
+.ny-card code { padding: 0 4px; border-radius: 4px; background: var(--g-canvas); color: var(--g-code-fg); font: 13px var(--g-mono); }
+.ny-card a { color: var(--ny-link); overflow-wrap: anywhere; }
+.ny-more { font-size: 14px; color: var(--g-side-muted); }
+.ny-more summary { cursor: pointer; color: var(--ny-link); }
+.ny-more ul { display: flex; flex-direction: column; gap: 4px; margin: 6px 0 0; padding-left: 18px; }
+.ny-q { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding-top: 10px; border-top: 1px dashed var(--ny-edge); }
+.ny-q-head { align-self: flex-start; padding: 1px 7px; border-radius: 4px; background: rgb(var(--g-ink-rgb) / 0.06); color: var(--g-side-muted); font: 12px/1.5 var(--g-mono); }
+.ny-q-text { margin: 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.ny-q > .ny-about { margin: 0; }
+.ny-rec { color: var(--g-success); font: 11px/1.6 var(--g-mono); text-transform: lowercase; }
+.ny-q .ny-option[aria-pressed="true"] { border-color: var(--ny-link); background: rgb(var(--g-primary-rgb) / 0.1); box-shadow: none; }
+.ny-clear { align-self: flex-start; height: 36px; border: 1px dashed var(--ny-edge); border-radius: 10px; font-size: 13px; }
+.ny-note-box { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--g-side-muted); }
+.ny-note-field { box-sizing: border-box; width: 100%; min-height: 54px; padding: 8px 10px; border: 1px solid var(--ny-edge); border-radius: 10px; resize: vertical;
+  background: var(--g-canvas); color: var(--g-fg); font: inherit; font-size: 15px; }
+.ny-note-field:focus-visible { outline: 2px solid var(--ny-link); outline-offset: 1px; }
+.ny-note-field[aria-invalid="true"] { border-color: var(--g-error); outline-color: var(--g-error); }
+.ny-card:has(.ny-note-field[aria-invalid="true"]) > .ny-note { color: color-mix(in srgb, var(--g-error) 70%, var(--g-ink)); }
+.ny-card[data-folded] { flex-direction: row; align-items: center; min-height: 56px; padding: 8px 14px; box-sizing: border-box; }
+.ny-card[data-folded] .ny-link { padding: 0; min-width: 44px; justify-content: flex-end; }
+.ny-card[data-folded] .ny-sub { white-space: normal; }
+.ny-earlier { padding: 4px 4px 0; font-size: 14px; color: var(--g-side-muted); }
+.ny-earlier summary { cursor: pointer; padding: 8px 0; color: var(--ny-link); }
+.ny-earlier-list { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 0; padding: 0; list-style: none; }
+.ny-earlier-row { display: flex; flex-direction: column; min-width: 0; padding: 8px 12px; border: 1px solid var(--ny-line); border-radius: 12px; }
+.ny-earlier-row .ny-name { color: var(--g-fg); font-size: 15px; }
+.ny-earlier-row .ny-sub { white-space: normal; overflow-wrap: anywhere; }
+
 @media (max-width: 767px) {
   body[data-page="needs-you"] #page-view .page-head :is(h1, .range) { display: none; }
   body[data-page="needs-you"] #page-view .page-head { min-height: 54px; height: 54px; padding-top: 0; padding-bottom: 0; border-bottom: 0; }

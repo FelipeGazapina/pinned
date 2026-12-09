@@ -304,9 +304,23 @@ async function notify(tab) {
   });
 }
 
+/** A new agent's card, tagged by its id so a second notice of it replaces the first. Not while
+ * Needs you is in view, which already shows it. */
+async function notifyAsk(view) {
+  if (window.Notification?.permission !== "granted" || (!document.hidden && shellPage() === "needs-you")) return;
+  const registration = await navigator.serviceWorker?.getRegistration();
+  registration?.showNotification(`${askAskerName(view.asker)} asks: ${view.card.title}`, {
+    body: view.card.qs[0]?.q ?? "",
+    tag: `ask:${view.id}`,
+    renotify: true,
+    data: { ask: view.id },
+  });
+}
+
 /** A notification's tap opens its thread, and on a phone leaves the thread list for it, as a row's
- * tap does. */
+ * tap does. An agent's card's opens Needs you at that card. */
 function openNotified(data) {
+  if (data?.type === "activate-tab" && data.ask) return openAskCard(data.ask);
   const tab = data?.type === "activate-tab" && tabByKey(data.tab);
   if (!tab) return;
   activate(tab);
@@ -1646,6 +1660,7 @@ function connectHub(signedIn) {
     event: (machine, event) => machine !== account.machine_id && onMachineEvent(machine, event),
     settings: (latest) => onHubSettings(latest),
     confirmations: (items) => onAgentConfirmations(items),
+    asks: (items) => onNeedsYouAsks(items),
     team: (frame) => document.dispatchEvent(new CustomEvent("teams:event", { detail: frame })),
     locked: (error) => askOwnerPassword(error),
     online(on) {
@@ -1713,6 +1728,7 @@ function disconnectHub() {
   delete machines.get(LOCAL)?.ownView;
   delete machines.get(LOCAL)?.syncStopped;
   resetAgentSurface();
+  resetNeedsYouAsks();
   globalThis.pinnedTelemetry?.leave();
   render();
 }

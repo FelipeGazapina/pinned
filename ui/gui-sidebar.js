@@ -569,7 +569,7 @@ function drawThreadList(scope = projectGroups().find((g) => g.key === ui.project
 }
 
 function sidebarSummary() {
-  let waiting = agentConfirmations.length;
+  let waiting = agentConfirmations.length + asksWaiting();
   let running = false;
   let runningHere = false;
   for (const tab of tabs) {
