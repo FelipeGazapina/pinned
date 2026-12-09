@@ -779,9 +779,10 @@ fn concrete(schema: &Value, root: &Value, seen: &mut Vec<String>) -> Value {
         seen.push(reference.to_owned());
         let resolved = concrete(def, root, seen);
         seen.pop();
-        // A `$ref` beside other keys, as a newtype variant's tag sits beside its struct, keeps them.
+        // Only a newtype variant's tag beside its struct, `{"properties": {"type": {"const": ..}}, "$ref": ..}`,
+        // is kept, so the variant is named by its tag and its fields are compared one by one.
         let siblings = strip_key(schema, "$ref");
-        if siblings.as_object().is_some_and(|obj| !obj.is_empty()) { merge_objects(&resolved, &siblings) } else { resolved }
+        if tag_const(&siblings).is_some() { merge_objects(&resolved, &siblings) } else { resolved }
     } else {
         schema.clone()
     };
@@ -1081,6 +1082,7 @@ mod tests {
     use crate::connectors::RunsOn;
     use crate::wire::{HubCall, ToMachine};
     use crate::workspace::PrAction;
+    use serde_json::json;
 
     fn same(schema: Value) -> Schemas {
         Schemas {
@@ -1310,19 +1312,75 @@ mod tests {
         );
     }
 
+    /// A node schema whose one variant is a struct behind `$ref`, with `beside` next to the `$ref`.
+    fn newtype_node(beside: Value, fields: Value, required: &[&str]) -> Value {
+        let mut variant = beside;
+        variant["$ref"] = json!("#/$defs/Switch");
+        json!({ "oneOf": [variant], "$defs": { "Switch": { "type": "object", "properties": fields, "required": required } } })
+    }
+
+    fn tagged(tag: &str) -> Value {
+        json!({ "type": "object", "properties": { "type": { "type": "string", "const": tag } }, "required": ["type"] })
+    }
+
+    /// Each direction's breaks, as (direction, kind, path), going from `before` to `after`.
+    fn node_breaks(before: &Value, after: &Value) -> Vec<(String, String, String)> {
+        let mut found = diff(&contract("0.16.0", vec![("Node", before.clone())], vec![]), &contract("0.18.0", vec![("Node", after.clone())], vec![]));
+        found.extend(diff(&contract("0.16.0", vec![], vec![("Node", before.clone())]), &contract("0.18.0", vec![], vec![("Node", after.clone())])));
+        found.into_iter().map(|b| (b.direction, b.kind, b.path)).collect()
+    }
+
+    fn found(list: &[(&str, &str, &str)]) -> Vec<(String, String, String)> {
+        list.iter().map(|(d, k, p)| (d.to_string(), k.to_string(), p.to_string())).collect()
+    }
+
     #[test]
-    fn an_optional_field_on_a_newtype_variant_keeps_the_variant_named_by_its_tag() {
-        let schema = |switch: Value| {
-            serde_json::json!({
-                "oneOf": [{ "type": "object", "properties": { "type": { "type": "string", "const": "switch" } }, "$ref": "#/$defs/Switch", "required": ["type"] }],
-                "$defs": { "Switch": switch },
-            })
-        };
-        let before = schema(serde_json::json!({ "type": "object", "properties": { "question": { "type": "string" } }, "required": ["question"] }));
-        let after = schema(serde_json::json!({ "type": "object", "properties": { "question": { "type": "string" }, "value": { "type": "string" } }, "required": ["question"] }));
-        let inbound = diff(&contract("0.16.0", vec![("Node", before.clone())], vec![]), &contract("0.18.0", vec![("Node", after.clone())], vec![]));
-        let outbound = diff(&contract("0.16.0", vec![], vec![("Node", before)]), &contract("0.18.0", vec![], vec![("Node", after)]));
-        assert_eq!((inbound, outbound), (vec![], vec![]));
+    fn a_tagged_newtype_variant_takes_a_new_optional_field_and_still_reports_every_real_break() {
+        let string = json!({ "type": "string" });
+        let base = newtype_node(tagged("switch"), json!({ "question": string, "cases": string }), &["question", "cases"]);
+        let grown = newtype_node(tagged("switch"), json!({ "question": string, "cases": string, "value": string }), &["question", "cases"]);
+        assert_eq!(node_breaks(&base, &grown), found(&[]), "a new optional field is not a break");
+
+        let dropped = newtype_node(tagged("switch"), json!({ "cases": string }), &["cases"]);
+        assert_eq!(node_breaks(&base, &dropped), found(&[("outbound", "removed_field", "Node.switch.question")]), "a removed field");
+
+        let must = newtype_node(tagged("switch"), json!({ "question": string, "cases": string, "value": string }), &["question", "cases", "value"]);
+        assert_eq!(node_breaks(&base, &must), found(&[("inbound", "required_field", "Node.switch.value")]), "a new required field");
+        assert_eq!(node_breaks(&grown, &must), found(&[("inbound", "required_field", "Node.switch.value")]), "an optional field made required");
+
+        let retyped = newtype_node(tagged("switch"), json!({ "question": { "type": "integer" }, "cases": string }), &["question", "cases"]);
+        assert_eq!(
+            node_breaks(&base, &retyped),
+            found(&[("inbound", "type_change", "Node.switch.question"), ("outbound", "type_change", "Node.switch.question")]),
+            "a field whose type changed"
+        );
+
+        let renamed = newtype_node(tagged("route"), json!({ "question": string, "cases": string }), &["question", "cases"]);
+        assert_eq!(
+            node_breaks(&base, &renamed),
+            found(&[("inbound", "removed_variant", "Node.switch"), ("outbound", "removed_variant", "Node.switch")]),
+            "a renamed tag"
+        );
+
+        let untagged = newtype_node(json!({}), json!({ "question": string, "cases": string }), &["question", "cases"]);
+        assert_eq!(
+            node_breaks(&base, &untagged),
+            found(&[("inbound", "removed_variant", "Node.switch"), ("outbound", "removed_variant", "Node.switch")]),
+            "a removed tag"
+        );
+    }
+
+    #[test]
+    fn a_ref_beside_anything_but_a_tag_is_still_named_by_its_fields() {
+        let string = json!({ "type": "string" });
+        let described = |fields: Value| newtype_node(json!({ "description": "no tag here" }), fields, &["question"]);
+        let base = described(json!({ "question": string }));
+        let grown = described(json!({ "question": string, "value": string }));
+        assert_eq!(
+            node_breaks(&base, &grown),
+            found(&[("inbound", "removed_variant", "Node.question"), ("outbound", "removed_variant", "Node.question")]),
+            "without a tag the exception does not apply"
+        );
     }
 
     #[test]
