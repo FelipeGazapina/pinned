@@ -48,26 +48,38 @@ impl Caller {
         Actor::Agent { role: self.role, machine: self.machine.to_string(), tab: self.tab.clone(), session_title: self.title.clone() }
     }
 
-    fn of(account: &Account, machine: &str, tab: &str) -> Result<Caller, String> {
+    async fn of(hub: &Hub, account: &Account, machine: &str, tab: &str) -> Result<Caller, String> {
         let id = Uuid::parse_str(machine).map_err(|_| format!("this account has no machine {machine}"))?;
         let view = account.tab(machine, tab);
         let role = view.as_ref().map_or(ActorRole::Session, ActorRole::of);
+        let bypass = match &view {
+            Some(view) => hands_on_full(hub, account, machine, view).await,
+            None => false,
+        };
         Ok(Caller {
             machine: id,
             tab: tab.to_owned(),
             known: view.is_some(),
             role,
             session: view.as_ref().and_then(|v| v.session.clone()),
-            bypass: view.as_ref().is_some_and(hands_on_full),
+            bypass,
             title: view.and_then(|v| v.title.or(v.prompt_title)).unwrap_or_default(),
         })
     }
 }
 
-/// Whether the session in `tab`, as its machine last reported it, may hand on Full access: a
-/// Captain, the global orchestrator or a session the user opened (no thread of a delegated task,
-/// nor a tab an agent opened) whose session skips its own permission prompts.
-pub fn hands_on_full(tab: &TabView) -> bool {
+/// Whether the session in `tab` of `machine`, as that machine last reported it, may hand on Full
+/// access: `full_by_right`, and for the global orchestrator only while `relay::only_host` says
+/// `machine` hosts it.
+pub async fn hands_on_full(hub: &Hub, account: &Account, machine: &str, tab: &TabView) -> bool {
+    full_by_right(tab)
+        && (!matches!(ActorRole::of(tab), ActorRole::GlobalOrchestrator) || crate::relay::only_host(hub, account, &crate::relay::Source::Machine(machine), "hand on Full access").await.is_ok())
+}
+
+/// Whether the session in `tab`, as its machine last reported it, is one that may hand on Full
+/// access wherever it runs: a Captain, the global orchestrator or a session the user opened (no
+/// thread of a delegated task, nor a tab an agent opened) whose session skips its own permission prompts.
+pub fn full_by_right(tab: &TabView) -> bool {
     let by_right = match ActorRole::of(tab) {
         ActorRole::Captain | ActorRole::GlobalOrchestrator => true,
         ActorRole::Session => tab.spawned_by.is_none() && tab.opened_by.is_none(),
@@ -127,7 +139,7 @@ fn held_reason(reason: Option<&str>) -> Option<String> {
 pub async fn act(hub: &Arc<Hub>, account: &Arc<Account>, origin: &str, boxed: bool, act: AgentAct) -> Result<Value, String> {
     // An extend's wait counts from here, its own start, so its reads before its turn count in it.
     let deadline = ExtendTurn::deadline();
-    let caller = Caller::of(account, origin, &act.tab)?;
+    let caller = Caller::of(hub, account, origin, &act.tab).await?;
     let request_id = act.request_id.as_deref().filter(|id| !id.is_empty());
     let trail = Trail { hub, account: account.id, machine: caller.machine, tab: &caller.tab, role: caller.role, action: &act.action, args: surface::summary(&act.args), request_id, task: Default::default() };
     if let Some(id) = request_id {

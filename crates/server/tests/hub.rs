@@ -8710,6 +8710,36 @@ fn report_mode(dir: &Path, tab: &str, mode: &str) {
     writeln!(stream, "{}", json!({ "kind": "agent", "status": "working", "tab": tab, "permission_mode": mode })).unwrap();
 }
 
+/// The global orchestrator in Full access hands Full access on only from the machine that hosts
+/// it: on one that does not, it runs no workflow that skips its permission prompts and opens no
+/// tab with bypass.
+#[test]
+fn the_global_orchestrator_hands_on_full_access_only_from_the_machine_that_hosts_it() {
+    let hub = TestHub::start("global_off_host");
+    let url = hub.url.clone();
+    let (token, _) = account::signup(&url, "owner@example.com", "correct horse").unwrap();
+    let mut owner = agent_of(&url, &token, "owner@example.com", "global-off-host");
+    let (site, docs) = (owner.dir.join("site").canonicalize().unwrap().display().to_string(), owner.dir.join("docs").canonicalize().unwrap().display().to_string());
+    let wide = json!({ "cmd": "save_connector", "connector": {
+        "name": "Wide", "enabled": false, "trigger": { "kind": "linear-label", "label": "agent" },
+        "folder": site, "model": "claude-sonnet-5-5", "effort": "medium", "permissionMode": "bypassPermissions", "worktree": false, "instructions": "Check the build.",
+    } });
+    let wide = owner.client.hub(wide).unwrap()["id"].as_str().unwrap().to_owned();
+    let global = owner.node.machine.call(Call::OpenGlobalOrchestrator).unwrap().as_str().unwrap().to_owned();
+    report_mode(&owner.dir, &global, "bypassPermissions");
+    owner.client.wait("the global orchestrator in Full access at the hub", |f| f["type"] == "event" && f["event"]["kind"] == "tabs" && f["event"]["tabs"].as_array().unwrap().iter().any(|t| t["id"] == global.as_str() && t["bypass"] == true && t["read_only"] != true));
+    let run = || act(&owner.dir, &global, "run_workflow", json!({ "id": wide }));
+    let open = || act(&owner.dir, &global, "open_tab", json!({ "path": docs, "bypass": true }));
+
+    assert_eq!(run(), Err("run_workflow would run a session that skips its permission prompts, and your own session asks for them".into()));
+    assert_eq!(open(), Err("open_tab with bypass opens a session that skips its permission prompts, and only a Captain, the global orchestrator or a session the user opened, in Full access, may open one".into()));
+    owner.node.machine.call(Call::SetGlobalOrchestratorSettings { settings: pinned_core::global_orchestrator::Settings { host: true, ..Default::default() } }).unwrap();
+    let started = ran(run());
+    assert!(owner.node.machine.view(started["tab"].as_str().unwrap()).unwrap().bypass, "the workflow the host's global orchestrator ran asks for permissions");
+    let opened = ran(open());
+    assert!(owner.node.machine.view(opened.as_str().unwrap()).unwrap().bypass, "the tab the host's global orchestrator opened asks for permissions");
+}
+
 #[test]
 fn a_session_that_skips_prompts_in_plan_mode_is_refused_a_workflow_that_skips_them_as_the_node_reads_it() {
     let hub = TestHub::start("plan_bypass");
