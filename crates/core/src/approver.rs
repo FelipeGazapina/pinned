@@ -440,7 +440,7 @@ impl Approval {
             outcome: if holds.is_empty() { Outcome::Merge } else { Outcome::Human },
             reasons: v.map(|v| v.reasons.clone()).unwrap_or_default(),
             holds: holds.iter().map(Hold::text).collect(),
-            retry: !holds.is_empty() && holds.iter().all(|hold| matches!(hold, Hold::ForNow(_))),
+            retry: retries(verdict, holds),
             score_only: None,
             at,
         }
@@ -487,6 +487,14 @@ impl Approval {
         let again = if self.retry { " pinned looks again once that clears." } else { "" };
         format!("[pinned] Approver on PR #{} ({}): {score}, {}{why}.{again} Report this decision to the user; do not merge the pull request yourself.", self.pr, self.url, self.outcome.label())
     }
+}
+
+/// Whether pinned looks at the head again: every hold is for now, or the Approver never scored
+/// it for a reason that is for now and it only waits besides because pinned only scores it.
+fn retries(verdict: &Result<Verdict, Hold>, holds: &[Hold]) -> bool {
+    let for_now = |hold: &Hold| matches!(hold, Hold::ForNow(_));
+    let unscored = matches!(verdict, Err(Hold::ForNow(_))) && holds.iter().any(for_now) && holds.iter().all(|hold| for_now(hold) || matches!(hold, Hold::ScoreOnly(_)));
+    !holds.is_empty() && (holds.iter().all(for_now) || unscored)
 }
 
 fn json_name<T: Serialize>(value: &T) -> String {
@@ -682,6 +690,18 @@ mod tests {
         let held = Approval { retry: true, ..Approval::new(&Pr { number: 1, url: "https://github.com/acme/site/pull/1".into(), ..Pr::default() }, &Err(Hold::ForNow("no account".into())), &[Hold::ForNow("no account".into())], 1) };
         assert_eq!(unjudged(&list, &[judged, held], now), [(1, "https://github.com/acme/site/pull/1".to_owned()), (5, "https://github.com/acme/site/pull/5".to_owned())]);
         assert_eq!(unjudged(&json!({ "message": "not a list" }), &[], now), []);
+    }
+
+    #[test]
+    fn a_score_only_run_that_could_not_score_for_now_is_tried_again_and_a_scored_one_is_not() {
+        let for_now = Hold::ForNow("no account on this machine can run the Approver now".into());
+        let only = Hold::ScoreOnly("no Captain or worker of pinned opened it, so pinned only scores it".into());
+        let unscored = Approval::new(&pr(&["src/parser.rs"]), &Err(for_now.clone()), &[only.clone(), for_now.clone()], 1);
+        assert!(unscored.retry);
+        let scored = Approval::new(&pr(&["src/parser.rs"]), &verdict(&reply(91, "small", "low")), &[only.clone(), Hold::ForNow("checks still run".into())], 1);
+        assert!(!scored.retry, "a score is the last word of a run that only scores");
+        let failed = Approval::new(&pr(&["src/parser.rs"]), &Err(Hold::NoVerdict("the turn failed".into())), &[only, Hold::NoVerdict("the turn failed".into())], 1);
+        assert!(!failed.retry);
     }
 
     #[test]
