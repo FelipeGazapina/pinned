@@ -14,6 +14,9 @@ pub struct Delegates {
     reports: Mutex<Vec<Report>>,
     /// The notices this machine took, oldest first: a hub that sends one again gets `true` and nothing is queued.
     notices: Mutex<Vec<String>>,
+    /// The ids of the card answers and notes (`ask:` notices) that left a queue untyped and that
+    /// the hub has not heard of yet.
+    dropped: Mutex<Vec<String>>,
     store: Option<PathBuf>,
     cursor: Arc<Mutex<Option<Cache>>>,
     warming: Arc<AtomicBool>,
@@ -96,6 +99,7 @@ impl Default for Delegates {
             agents: Arc::new(Mutex::new(HashMap::new())),
             reports: Mutex::new(vec![]),
             notices: Mutex::new(vec![]),
+            dropped: Mutex::new(vec![]),
             store: None,
             cursor: Arc::new(Mutex::new(None)),
             warming: Arc::new(AtomicBool::new(false)),
@@ -142,6 +146,7 @@ impl Delegates {
         *delegates.tasks.lock().unwrap() = saved.tasks.into_iter().map(SavedTask::into_task).collect();
         *delegates.reports.lock().unwrap() = saved.reports.into_iter().map(|report| Report { claimed: false, ..report }).collect();
         *delegates.notices.lock().unwrap() = saved.notices;
+        *delegates.dropped.lock().unwrap() = saved.dropped;
         if delegates.adopt_restart() || interrupted {
             delegates.persist();
         }
@@ -1428,26 +1433,55 @@ impl Delegates {
                 }
             }
         }
-        let mut freed = vec![];
         let mut reports = self.reports.lock().unwrap();
-        reports.retain(|report| {
-            let stays = !report.bound || sessions.get(&report.tab).is_none_or(|session| report.session.as_ref() == Some(session));
-            if !stays && !report.claimed {
-                freed.extend(report.notice.clone());
-            }
-            stays
-        });
+        let freed = drop_bound(&mut reports, |report| sessions.get(&report.tab).is_some_and(|session| report.session.as_ref() != Some(session)));
         for report in reports.iter_mut() {
             if let Some(session) = sessions.get(&report.tab) {
                 report.session = Some(session.clone());
             }
         }
         drop(reports);
+        self.free_notices(&freed);
+        self.persist();
+        freed
+    }
+
+    /// The bound reports of `tab`, which closed, leave the queue untyped, as in `stamp_sessions`,
+    /// which says what it answers.
+    pub fn drop_tab_reports(&self, tab: &str) -> Vec<String> {
+        let freed = drop_bound(&mut self.reports.lock().unwrap(), |report| report.tab == tab);
+        self.free_notices(&freed);
+        self.persist();
+        freed
+    }
+
+    fn free_notices(&self, freed: &[String]) {
         if !freed.is_empty() {
             self.notices.lock().unwrap().retain(|taken| !freed.contains(taken));
         }
+    }
+
+    /// Keeps `ids` of dropped card answers and notes until `heard_dropped` says the hub heard of them.
+    pub fn owe_dropped(&self, ids: &[String]) {
+        {
+            let mut owed = self.dropped.lock().unwrap();
+            for id in ids {
+                if !owed.contains(id) {
+                    owed.push(id.clone());
+                }
+            }
+        }
         self.persist();
-        freed
+    }
+
+    /// The dropped card answers and notes the hub has not heard of, oldest first.
+    pub fn owed_dropped(&self) -> Vec<String> {
+        self.dropped.lock().unwrap().clone()
+    }
+
+    pub fn heard_dropped(&self, ids: &[String]) {
+        self.dropped.lock().unwrap().retain(|id| !ids.contains(id));
+        self.persist();
     }
 
     pub fn rebind(&self, sessions: &[(String, String)]) {
@@ -1556,6 +1590,7 @@ impl Delegates {
             tasks: self.tasks.lock().unwrap().iter().map(SavedTask::from_task).collect(),
             reports: self.reports.lock().unwrap().clone(),
             notices: self.notices.lock().unwrap().clone(),
+            dropped: self.dropped.lock().unwrap().clone(),
         };
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -2020,6 +2055,20 @@ fn pending_report(task: &mut Task) -> Option<Report> {
     Some(Report { tab: tab.clone(), session: task.parent_session.clone(), text, claimed: false, claim: 0, task: Some(task.id.clone()), request: None, bound: false, notice: None })
 }
 
+/// Drops the bound reports `gone` names from `reports`, never typed, and answers the keys of the
+/// notices among them no hook was reading.
+fn drop_bound(reports: &mut Vec<Report>, gone: impl Fn(&Report) -> bool) -> Vec<String> {
+    let mut freed = vec![];
+    reports.retain(|report| {
+        let leaves = report.bound && gone(report);
+        if leaves && !report.claimed {
+            freed.extend(report.notice.clone());
+        }
+        !leaves
+    });
+    freed
+}
+
 const SHELL_TASK: &str = "local_bash";
 
 fn stale(report: &Report, tasks: &[Task]) -> bool {
@@ -2291,6 +2340,8 @@ struct SavedFile {
     reports: Vec<Report>,
     #[serde(default)]
     notices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dropped: Vec<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

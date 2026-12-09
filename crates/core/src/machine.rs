@@ -1575,6 +1575,9 @@ pub struct Machine {
     /// What each task running here for another machine last told that machine its worker waits on,
     /// by task id, and whether the hub passed it on.
     remote_asks: Mutex<HashMap<String, SentAsk>>,
+    /// When the dropped card answers the hub has not heard of were last sent, so they go again at
+    /// most every `REMOTE_LOOK`.
+    dropped_sent: Mutex<Option<Instant>>,
     memories: Arc<memory::Memories>,
     orchestration_dir: Option<PathBuf>,
     /// Each working worker thread's spend so far, by task, across every session it ran.
@@ -1854,6 +1857,7 @@ impl Machine {
             delegates,
             remote_ends: Mutex::default(),
             remote_asks: Mutex::default(),
+            dropped_sent: Mutex::default(),
             memories,
             orchestration_dir: dir.clone(),
             meters: Mutex::default(),
@@ -4027,6 +4031,9 @@ impl Machine {
         if let Some(session) = gone {
             self.plans.lock().unwrap().drop_session(&session);
         }
+        // What waited for a session of the tab is typed nowhere now.
+        let freed = self.delegates.drop_tab_reports(tab);
+        self.tell_dropped(&freed);
         let made = closed.as_ref().and_then(|t| t.made.clone());
         let task = closed.as_ref().and_then(|t| t.task.clone());
         drop(closed);
@@ -7026,8 +7033,8 @@ impl Machine {
         *self.hub.lock().unwrap() = Some(hub);
         *self.mcp_loaded.lock().unwrap() = None;
         self.mcp_waited.store(false, Ordering::SeqCst);
-        // Ends kept from before a restart go out once there is a hub to take them.
-        if !self.delegates.remote_ends().is_empty() {
+        // Ends and dropped card answers kept from before a restart go out once there is a hub to take them.
+        if !self.delegates.remote_ends().is_empty() || !self.delegates.owed_dropped().is_empty() {
             self.arm_delegate_pass();
         }
     }
@@ -9185,6 +9192,7 @@ impl Machine {
                 machine.look_after_remotes(stopped);
                 machine.send_remote_ends(Instant::now());
                 machine.send_remote_asks(Instant::now());
+                machine.send_dropped(Instant::now());
                 machine.watch_sleep(unix_now());
                 machine.meter_workers();
                 machine.send_run_costs();
@@ -9703,17 +9711,36 @@ impl Machine {
     }
 
     /// Tells the hub which answers and notes of its cards (`ask:` notices, keyed `tab/id`) left a
-    /// tab's queue untyped, so it holds them again for the session their card names. Off the
-    /// caller's thread, which may hold a Machine lock. An older hub refuses the call and keeps
-    /// them queued, as before.
+    /// tab's queue untyped, so it holds them again for the session their card names. They are kept
+    /// on disk until the hub hears of them, and the delegate pass sends them, off the caller's
+    /// thread, which may hold a Machine lock.
     fn tell_dropped(&self, keys: &[String]) {
         let ids: Vec<String> = keys.iter().filter_map(|key| key.split_once('/')).map(|(_, id)| id).filter(|id| id.starts_with("ask:")).map(str::to_owned).collect();
-        let Some(machine) = self.me.upgrade().filter(|_| !ids.is_empty()) else { return };
-        std::thread::spawn(move || {
-            if let Err(e) = machine.call_hub(HubCall::NoticesDropped { ids }) {
-                eprintln!("pinned: the hub still shows queued the card answers a tab dropped untyped: {e}");
+        if !ids.is_empty() {
+            self.delegates.owe_dropped(&ids);
+            self.arm_delegate_pass();
+        }
+    }
+
+    /// Sends the hub the dropped card answers and notes it has not heard of. A hub that cannot be
+    /// reached gets them again after `REMOTE_LOOK`, as after a restart; its answer ends them, and so
+    /// does a refusal, which is how an older hub that keeps them queued answers.
+    fn send_dropped(&self, now: Instant) {
+        let ids = self.delegates.owed_dropped();
+        {
+            let mut sent = self.dropped_sent.lock().unwrap();
+            if ids.is_empty() || sent.is_some_and(|at| now.saturating_duration_since(at) < REMOTE_LOOK) {
+                return;
             }
-        });
+            *sent = Some(now);
+        }
+        match self.call_hub(HubCall::NoticesDropped { ids: ids.clone() }) {
+            Err(e) if e == NOT_LINKED || crate::link::is_unanswered(&e) => return,
+            Err(e) => eprintln!("pinned: the hub refused the card answers a tab dropped untyped, and still shows them queued: {e}"),
+            Ok(_) => {}
+        }
+        self.delegates.heard_dropped(&ids);
+        *self.dropped_sent.lock().unwrap() = None;
     }
 
     /// Reads what the tab's transcript gained, off the caller's thread, then sends the tabs again.

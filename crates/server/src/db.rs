@@ -138,6 +138,8 @@ create index if not exists asks_open on asks (account) where closed_at is null;
 alter table asks add column if not exists note_sent_rev int not null default 0;
 -- The card's version: one more each time a replace changes it, which an answer names.
 alter table asks add column if not exists version int not null default 1;
+-- When the note's latest rev was saved, so it is told in its place among the answers. Null before it.
+alter table asks add column if not exists note_at timestamptz;
 -- Each answer to a question of a card, one more `rev` per change, with the question and its option
 -- labels in order as the user read them. `choice` is null once cleared. A replace that changes the
 -- question or its labels marks its answers `dropped`, and the next answer takes the next rev.
@@ -667,10 +669,15 @@ pub struct Untold {
     pub tab: String,
     pub session: Option<String>,
     pub card: AskCard,
-    /// Each answer its session has not queued, in the order the user gave them.
-    pub answers: Vec<UntoldAnswer>,
-    /// The note and its rev, when the session has not queued that rev.
-    pub note: Option<(String, i32)>,
+    /// Each answer and the note its session has not queued, in the order the user saved them.
+    pub saves: Vec<Save>,
+}
+
+/// One save of a card that its session has not queued.
+pub enum Save {
+    Answer(UntoldAnswer),
+    /// The note at its latest rev.
+    Note { text: String, rev: i32 },
 }
 
 /// One rev of the answer to a question: the choice before it, if any, and its own.
@@ -2954,7 +2961,7 @@ impl Db {
                 .map_err(err)?;
             }
             AskReply::Note { text } => {
-                tx.execute("update asks set note = $2, note_rev = note_rev + 1, updated_at = now() where id = $1", &[&id, text]).await.map_err(err)?;
+                tx.execute("update asks set note = $2, note_rev = note_rev + 1, note_at = now(), updated_at = now() where id = $1", &[&id, text]).await.map_err(err)?;
             }
         }
         tx.commit().await.map_err(err)?;
@@ -2971,7 +2978,7 @@ impl Db {
         let client = self.client().await?;
         let rows = client
             .query(
-                "select a.id, a.machine, a.tab, a.session, a.card, a.note, a.note_rev, a.note_rev > a.note_sent_rev from asks a
+                "select a.id, a.machine, a.tab, a.session, a.card, a.note, a.note_rev, a.note_rev > a.note_sent_rev, a.note_at from asks a
                   where a.account = $1 and (a.id = $2 or a.machine = $3)
                     and (a.note_rev > a.note_sent_rev or exists (select 1 from ask_answers x where x.ask = a.id and not x.dropped and x.queued_at is null))
                   order by a.created_at",
@@ -2997,13 +3004,16 @@ impl Db {
                 let (question, rev, now): (String, i32, Option<u8>) = (a.get(1), a.get(2), a.get::<_, Option<i16>>(3).and_then(|c| u8::try_from(c).ok()));
                 let was = before.take().filter(|(asked, _)| asked == &question).and_then(|(_, choice)| choice);
                 if a.get::<_, bool>(4) {
-                    waiting.push((a.get::<_, std::time::SystemTime>(5), UntoldAnswer { question: question.clone(), rev, was, now }));
+                    waiting.push((Some(a.get::<_, std::time::SystemTime>(5)), rev, Save::Answer(UntoldAnswer { question: question.clone(), rev, was, now })));
                 }
                 before = Some((question, now));
             }
-            waiting.sort_by_key(|(at, answer)| (*at, answer.rev));
-            let note = r.get::<_, bool>(7).then(|| (r.get(5), r.get(6)));
-            untold.push(Untold { id, machine: r.get(1), tab: r.get(2), session: r.get(3), card, answers: waiting.into_iter().map(|(_, answer)| answer).collect(), note });
+            if r.get::<_, bool>(7) {
+                waiting.push((r.get(8), r.get(6), Save::Note { text: r.get(5), rev: r.get(6) }));
+            }
+            // A note saved before its time was kept goes last.
+            waiting.sort_by_key(|(at, rev, _)| (at.is_none(), *at, *rev));
+            untold.push(Untold { id, machine: r.get(1), tab: r.get(2), session: r.get(3), card, saves: waiting.into_iter().map(|(.., save)| save).collect() });
         }
         Ok(untold)
     }

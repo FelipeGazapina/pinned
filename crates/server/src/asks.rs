@@ -5,7 +5,7 @@
 //! A machine holds a lesser credential than a login, so each machine call is held to the scope of
 //! a session that machine reports, and only the user's own app answers a card.
 
-use crate::db::{AskedBy, NewAsk, Put, Recall, Untold, UntoldOf};
+use crate::db::{AskedBy, NewAsk, Put, Recall, Save, Untold, UntoldOf};
 use crate::hub::{Account, Hub};
 use pinned_core::asks::{answer_notice, note_notice, replaced_notice, AskCard, AskReply, CloseHow, NOTE_CHARS};
 use pinned_core::machine::repo_key;
@@ -285,12 +285,14 @@ async fn tell_each(hub: &Hub, account: &Account, cards: &[Uuid], queued: &mut bo
 /// `tell` of one card's untold answers and note, oldest first: false once its machine holds one.
 async fn tell_card(hub: &Hub, account: &Account, card: &Untold, queued: &mut bool) -> Result<bool, String> {
     let (machine, id) = (card.machine.to_string(), card.id);
-    let answers = card.answers.iter().filter_map(|answer| {
-        let question = card.card.qs.iter().find(|q| q.id == answer.question)?;
-        Some((answer_notice(YOU, &card.card, question, answer.was, answer.now), answer.question.as_str(), answer.rev))
+    let saves = card.saves.iter().filter_map(|save| match save {
+        Save::Answer(answer) => {
+            let question = card.card.qs.iter().find(|q| q.id == answer.question)?;
+            Some((answer_notice(YOU, &card.card, question, answer.was, answer.now), answer.question.as_str(), answer.rev))
+        }
+        Save::Note { text, rev } => Some((note_notice(&card.card.id, text), NOTE, *rev)),
     });
-    let note = card.note.iter().map(|(note, rev)| (note_notice(&card.card.id, note), NOTE, *rev));
-    for (text, question, rev) in answers.chain(note) {
+    for (text, question, rev) in saves {
         let call = Call::Notice { tab: card.tab.clone(), session: card.session.clone(), text, id: notice_id(id, question, rev) };
         if hub.call_machine(account, &machine, call, crate::surface::NOTICE_WAIT).await.map_err(String::from)? != Value::Bool(true) {
             return Ok(false);
