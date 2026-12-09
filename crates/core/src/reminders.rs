@@ -936,7 +936,7 @@ fn project_tools() -> [(Audience, serde_json::Value); 30] {
         })),
         (Audience::Askers, serde_json::json!({
             "name": "needs_you_cards",
-            "description": "Read your cards on Needs you as JSON: each with its hub id, scope, card, state (open, or closed done or withdrawn), the user's note, and every answer with its question, choice (the option's index, null once the user cleared it), rev (one more per change; act on the latest) and queued (it waits in your queue; nothing proves it was typed). Call it at the start of a session and when the user says they answered: an answer to a session that ended waits here for the next one of its project.",
+            "description": "Read your cards on Needs you as JSON: each with its hub id, scope, card, state (open, or closed done or withdrawn), the user's note, and every answer with its question, choice (the option's index, null once the user cleared it), rev (one more per change; act on the latest) and queued (it waits in your queue; nothing proves it was typed). Call it at the start of a session and when the user says they answered: an answer to a session that ended waits here for the next one of its project. The global orchestrator reads every card of the account, each asker naming the Captain's machine, tab and project, and closes only its own.",
             "inputSchema": no_args,
         })),
     ]

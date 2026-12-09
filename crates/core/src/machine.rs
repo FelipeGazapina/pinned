@@ -5680,36 +5680,14 @@ impl Machine {
         Ok(waiting)
     }
 
-    /// The open Needs you cards of the scope of the session in `tab` that still have a question
-    /// without an answer, each as the session that asked waiting on the user. A card that no session
-    /// asked, such as a workflow run's, names no tab to wait in and is left out. None without a hub,
-    /// or with one too old to keep them.
+    /// The open Needs you cards that still have a question without an answer, each as the session
+    /// that asked waiting on the user. The hub answers the global orchestrator in `tab` with every
+    /// card of the account, the Captains' included. A card that no session asked, such as a workflow
+    /// run's, names no tab to wait in and is left out. None without a hub, or with one too old to
+    /// keep them.
     fn cards_waiting(&self, tab: &str) -> Vec<global::Waiting> {
-        use crate::asks::{AskState, AskView, Asker};
         let Ok(Value::Array(items)) = self.needs_you(tab, |tab, repo| HubCall::Asks { tab: Some(tab), repo }) else { return vec![] };
-        let unanswered = |view: &AskView| view.card.qs.iter().any(|q| !view.answers.iter().any(|a| a.question == q.id && a.choice.is_some()));
-        items
-            .into_iter()
-            .filter_map(|item| serde_json::from_value::<AskView>(item).ok())
-            .filter(|view| view.state == AskState::Open && unanswered(view))
-            .map(|view| {
-                let Asker::Session { machine, machine_name, tab, project, .. } = view.asker;
-                global::Waiting {
-                    message: Some(view.card.qs.iter().map(|q| q.q.as_str()).collect::<Vec<_>>().join(" ")),
-                    title: Some(view.card.title),
-                    since: u64::try_from(view.created_at).ok(),
-                    project,
-                    kind: global::WaitingKind::NeedsInput,
-                    ask: Some(global::AskKind::Question),
-                    tool: None,
-                    detail: None,
-                    machine,
-                    machine_name,
-                    tab,
-                    questions: Some(format!("ask:{}", view.id)),
-                }
-            })
-            .collect()
+        items.into_iter().filter_map(|item| serde_json::from_value(item).ok()).filter_map(global::card_waiting).collect()
     }
 
     /// The hub's answer to a Needs you card call of the session in `tab`, made from its tab and

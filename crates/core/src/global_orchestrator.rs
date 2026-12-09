@@ -686,6 +686,32 @@ pub fn ask_of(message: Option<&str>) -> (AskKind, Option<String>) {
     (AskKind::Approval, tool)
 }
 
+/// A Needs you card as the session that put it up waiting on the user, while it is open and a
+/// question has no answer. A card is not a tab state: it waits in the asker's tab, with its project,
+/// whatever that tab shows, and `questions` names it as `ask:<id>`.
+pub fn card_waiting(view: crate::asks::AskView) -> Option<Waiting> {
+    use crate::asks::{AskState, Asker};
+    let unanswered = view.card.qs.iter().any(|q| !view.answers.iter().any(|a| a.question == q.id && a.choice.is_some()));
+    if view.state != AskState::Open || !unanswered {
+        return None;
+    }
+    let Asker::Session { machine, machine_name, tab, project, .. } = view.asker;
+    Some(Waiting {
+        message: Some(view.card.qs.iter().map(|q| q.q.as_str()).collect::<Vec<_>>().join(" ")),
+        title: Some(view.card.title),
+        since: u64::try_from(view.created_at).ok(),
+        project,
+        kind: WaitingKind::NeedsInput,
+        ask: Some(AskKind::Question),
+        tool: None,
+        detail: None,
+        machine,
+        machine_name,
+        tab,
+        questions: Some(format!("ask:{}", view.id)),
+    })
+}
+
 /// Why `tab` waits on the user, or None when it does not. The sidebar's `waitingKindOf` in
 /// `ui/global-chat.js` follows the same cases, which `waiting_cases.json` lists for both tests.
 ///

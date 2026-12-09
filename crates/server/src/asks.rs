@@ -87,11 +87,13 @@ pub async fn ask(hub: &Hub, account: &Account, machine: &str, tab: &str, card: A
     }
 }
 
-/// From a machine: the cards of the scope of the session in `tab`.
+/// From a machine: the cards of the scope of the session in `tab`, or every card of the account
+/// when that machine reports the global orchestrator in `tab`, as its `confirmations` are.
 pub async fn scope_cards(hub: &Hub, account: &Account, machine: &str, tab: Option<&str>, repo: Option<&str>) -> Result<Value, String> {
     let tab = tab.ok_or("a machine lists the cards of one of its sessions: name its tab")?;
     let seat = seat(account, machine, tab, repo)?;
-    json_of(hub.db.asks(account.id, Some(&seat.scope)).await?)
+    let scope = (seat.role != ActorRole::GlobalOrchestrator).then_some(seat.scope.as_str());
+    json_of(hub.db.asks(account.id, scope).await?)
 }
 
 /// From a machine: the session in `tab` closes its scope's cards `ids`, as done or withdrawn. A
