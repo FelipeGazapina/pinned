@@ -4460,6 +4460,7 @@ impl Machine {
             return self.leave_quietly(&live.pr.url);
         }
         let mut holds = vec![];
+        let by_rule = live.score_only.is_none() && settings.auto_merge;
         if let Some(why) = live.score_only {
             holds.push(approver::Hold::ScoreOnly(why.into()));
         } else if !settings.auto_merge {
@@ -4479,6 +4480,21 @@ impl Machine {
                 live.pr.clone()
             }
         };
+        if by_rule && verdict.is_ok() {
+            holds.extend(approver::kind_rule(&verdict, &now));
+            let permission = match approver::repo_of(&now.url) {
+                _ if now.fork => Ok(String::new()),
+                Some(repo) if !now.author.is_empty() => {
+                    let asked = format!("repos/{repo}/collaborators/{}/permission", now.author);
+                    workspace::run(&live.cwd, path, "gh", &["api", &asked, "--jq", ".permission"]).map(|out| out.trim().to_owned()).map_err(|e| match e {
+                        workspace::Failure::Missing => "the GitHub CLI is not installed on this machine".to_owned(),
+                        workspace::Failure::Said(said) => said,
+                    })
+                }
+                _ => Err("GitHub named no author".to_owned()),
+            };
+            holds.extend(approver::author_rule(&now, permission.as_deref().map_err(String::as_str)));
+        }
         holds.extend(approver::gate(&verdict, &now, settings.approval_threshold, Some(taste.escalate_over_lines)));
         let mut approval = Approval::new(&live.pr, &verdict, &holds, unix_now());
         if approval.outcome == Outcome::Merge {
@@ -28273,12 +28289,12 @@ Review each worker's diff before you accept its work.";
             git(&app, &["commit", "-q", "--allow-empty", "-m", "fix the parser"]);
             let bin = dir.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
-            let gh = "#!/bin/sh\nhere=$(dirname \"$0\")\nprintf '%s\\n' \"$*\" >> \"$here/gh.log\"\ncase \"$1 $2\" in\n\"pr list\") cat \"$here/list.json\" ;;\n\"pr view\") [ -f \"$here/view.fail\" ] && { echo 'HTTP 502: Bad Gateway' >&2; exit 1; }; cat \"$here/pr.json\" ;;\n\"pr merge\") if [ -f \"$here/merge.fail\" ]; then echo \"refused $4\" >&2; exit 1; fi ;;\n\"pr diff\") [ -f \"$here/diff.fail\" ] && { echo 'could not find pull request diff' >&2; exit 1; }; printf 'diff --git a/src/parser.rs b/src/parser.rs\\n+fn parse() {}\\n' ;;\nesac\n";
+            let gh = "#!/bin/sh\nhere=$(dirname \"$0\")\nprintf '%s\\n' \"$*\" >> \"$here/gh.log\"\ncase \"$1 $2\" in\n\"pr list\") cat \"$here/list.json\" ;;\n\"pr view\") [ -f \"$here/view.fail\" ] && { echo 'HTTP 502: Bad Gateway' >&2; exit 1; }; cat \"$here/pr.json\" ;;\n\"pr merge\") if [ -f \"$here/merge.fail\" ]; then echo \"refused $4\" >&2; exit 1; fi ;;\n\"api repos/acme/site/collaborators/\"*) cat \"$here/permission\" 2>/dev/null || echo write ;;\n\"pr diff\") [ -f \"$here/diff.fail\" ] && { echo 'could not find pull request diff' >&2; exit 1; }; printf 'diff --git a/src/parser.rs b/src/parser.rs\\n+fn parse() {}\\n' ;;\nesac\n";
             std::fs::write(bin.join("gh"), gh).unwrap();
             std::fs::set_permissions(bin.join("gh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
             let files: Vec<Value> = files.iter().map(|path| json!({ "path": path })).collect();
             let pr = json!({ "number": 12, "url": URL, "title": "Fix the parser", "state": "OPEN", "isDraft": false, "headRefOid": head(&dir), "mergeable": "MERGEABLE", "additions": 30, "deletions": 4, "changedFiles": files.len(), "files": files, "labels": [],
-                "statusCheckRollup": [{ "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS" }] });
+                "author": { "login": "felipe" }, "isCrossRepository": false, "statusCheckRollup": [{ "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS" }] });
             std::fs::write(bin.join("pr.json"), pr.to_string()).unwrap();
             let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
             let (m, _, captain) = limited_captain_on_dir(dir.clone(), Some(path));
@@ -28875,7 +28891,31 @@ Review each worker's diff before you accept its work.";
             finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
             m.record_event(done(&approver_tab(&m), &verdict(99, "medium", "low")));
             let kept = settled(&dir);
-            assert_eq!(kept.holds, ["a medium bug of low risk is over this project's limit for a bug: up to small with low risk"]);
+            assert_eq!(kept.holds, ["a medium bug fix of low risk is over this project's limit for a bug fix: up to small with low risk"]);
+            assert!(!merged(&gh_log(&dir)));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_pull_request_from_a_fork_or_from_someone_who_cannot_push_waits_for_the_user() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-outsider"), true, &["src/parser.rs"]);
+            std::fs::write(dir.join("bin/permission"), "read\n").unwrap();
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            m.record_event(done(&approver_tab(&m), &verdict(99, "small", "low")));
+            let kept = settled(&dir);
+            assert_eq!((kept.outcome, kept.holds.clone()), (Outcome::Human, vec!["felipe cannot push to this repository, and only the pull request of someone who can merges by itself".to_owned()]));
+            assert!(gh_log(&dir).contains("api repos/acme/site/collaborators/felipe/permission --jq .permission"));
+            assert!(!merged(&gh_log(&dir)));
+            let _ = std::fs::remove_dir_all(dir);
+
+            let (m, dir, captain) = captain_before_pr(temp("approver-fork"), true, &["src/parser.rs"]);
+            let pr = std::fs::read_to_string(dir.join("bin/pr.json")).unwrap();
+            std::fs::write(dir.join("bin/pr.json"), pr.replace("\"isCrossRepository\":false", "\"isCrossRepository\":true")).unwrap();
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            m.record_event(done(&approver_tab(&m), &verdict(99, "small", "low")));
+            let kept = settled(&dir);
+            assert_eq!(kept.holds, ["it comes from a fork, and only a branch of this repository merges by itself"]);
+            assert!(!gh_log(&dir).contains("collaborators"), "a fork needs no permission read");
             assert!(!merged(&gh_log(&dir)));
             let _ = std::fs::remove_dir_all(dir);
         }

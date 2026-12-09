@@ -18,7 +18,7 @@ pub const NAME: &str = "Approver";
 /// The score a merge needs when the owner set no threshold.
 pub const DEFAULT_THRESHOLD: u8 = crate::work_board::MERGE_BAR;
 /// What `gh pr view --json` reads.
-pub const PR_FIELDS: &str = "number,url,title,state,isDraft,headRefOid,mergeable,additions,deletions,changedFiles,files,labels,statusCheckRollup";
+pub const PR_FIELDS: &str = "number,url,title,state,isDraft,headRefOid,mergeable,additions,deletions,changedFiles,files,labels,statusCheckRollup,author,isCrossRepository";
 const REASONS: usize = 10;
 const REASON_CHARS: usize = 300;
 const RECORD_FILE: &str = "approvals.json";
@@ -101,6 +101,16 @@ impl Kind {
             Kind::Chore => "chore",
             Kind::Docs => "docs",
             Kind::Test => "test",
+        }
+    }
+
+    /// The type as a hold's sentence names a change of it.
+    fn noun(self) -> &'static str {
+        match self {
+            Kind::Bug => "bug fix",
+            Kind::Docs => "docs change",
+            Kind::Test => "test change",
+            other => other.name(),
         }
     }
 }
@@ -194,6 +204,10 @@ pub struct Pr {
     pub failed: Vec<String>,
     /// The checks still running, by name.
     pub pending: Vec<String>,
+    /// Who opened it, by GitHub login.
+    pub author: String,
+    /// Its branch is in another repository, as a fork's is.
+    pub fork: bool,
 }
 
 impl Pr {
@@ -226,6 +240,8 @@ impl Pr {
             passed: checks.iter().filter(passed).count(),
             failed: checks.iter().filter(failed).map(name).collect(),
             pending: checks.iter().filter(pending).map(name).collect(),
+            author: view["author"]["login"].as_str().unwrap_or_default().to_owned(),
+            fork: view["isCrossRepository"] == true,
         }
     }
 }
@@ -347,6 +363,12 @@ pub enum Hold {
     KindNever(Kind),
     /// Bigger, or riskier, than the project lets this type merge by itself.
     OverKind { kind: Kind, size: Size, severity: Severity, limit: crate::taste::MergeLimit },
+    /// The Approver named a type whose files this pull request goes beyond.
+    KindFiles { kind: Kind, file: String },
+    /// It comes from a fork.
+    Fork,
+    /// Its author may not push to the repository, or pinned could not tell: why, in words.
+    Outsider(String),
     /// Something that clears without anyone: checks still running or not started, GitHub still
     /// working out whether it merges cleanly, or pinned unable to read GitHub or run the Approver
     /// now. pinned looks again at the same head (`Approval::retry`).
@@ -369,13 +391,16 @@ impl Hold {
             Hold::SwitchedOff => "the owner turned auto-merge off while the Approver ran".into(),
             Hold::ProjectOff => "auto-merge is off for this project".into(),
             Hold::NoKind => "the Approver named no type of change".into(),
-            Hold::KindNever(kind) => format!("a {} never merges by itself in this project", kind.name()),
+            Hold::KindNever(kind) => format!("a {} never merges by itself in this project", kind.noun()),
+            Hold::KindFiles { kind, file } => format!("the Approver called it a {}, but it changes {file}, which is not one", kind.noun()),
+            Hold::Fork => "it comes from a fork, and only a branch of this repository merges by itself".into(),
+            Hold::Outsider(why) => why.clone(),
             Hold::OverKind { kind, size, severity, limit } => format!(
                 "a {} {} of {} risk is over this project's limit for a {}: up to {} with {} risk",
                 size.name(),
-                kind.name(),
+                kind.noun(),
                 severity.name(),
-                kind.name(),
+                kind.noun(),
                 limit.size.name(),
                 limit.severity.name()
             ),
@@ -461,6 +486,64 @@ pub fn project_rule(verdict: &Result<Verdict, Hold>, taste: &Taste) -> Vec<Hold>
         Some(limit) if v.size > limit.size || v.severity > limit.severity => vec![Hold::OverKind { kind, size: v.size, severity: v.severity, limit }],
         Some(_) => vec![],
     }
+}
+
+/// A docs or test type whose files are not all docs or tests holds, naming the first that is not:
+/// the Approver's type picks the limit, so the files must bear it out. Nothing for another type
+/// or no verdict.
+pub fn kind_rule(verdict: &Result<Verdict, Hold>, pr: &Pr) -> Vec<Hold> {
+    let Ok(Verdict { kind: Some(kind @ (Kind::Docs | Kind::Test)), .. }) = verdict else { return vec![] };
+    let fits = if *kind == Kind::Docs { docs_file } else { test_file };
+    pr.files.iter().find(|file| !fits(file)).map(|file| vec![Hold::KindFiles { kind: *kind, file: file.clone() }]).unwrap_or_default()
+}
+
+/// Prose a person reads, not the agents' own instructions (AGENTS.md, CLAUDE.md).
+fn docs_file(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or_default();
+    if matches!(name, "agents.md" | "claude.md") {
+        return false;
+    }
+    let ext = name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or_default();
+    matches!(ext, "md" | "mdx" | "markdown" | "txt" | "rst" | "adoc")
+        || lower.starts_with("docs/")
+        || lower.contains("/docs/")
+        || ["readme", "license", "changelog", "contributing", "notice"].iter().any(|start| name.starts_with(start))
+}
+
+/// A file under a tests folder, or named as a test is.
+fn test_file(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or_default();
+    let folder = ["tests/", "test/", "__tests__/", "spec/"].iter().any(|dir| lower.starts_with(dir) || lower.contains(&format!("/{dir}")));
+    folder
+        || name.contains(".test.")
+        || name.contains(".spec.")
+        || ["_test.go", "_test.rs", "_test.py", "_spec.rb"].iter().any(|end| name.ends_with(end))
+        || (name.starts_with("test_") && name.ends_with(".py"))
+}
+
+/// Only someone who may push to the repository has a pull request merge by itself, and never from
+/// a fork: the Approver judges text its author wrote. `permission` is GitHub's answer for the
+/// author (admin, maintain, write, triage, read or none) or why pinned could not read it.
+pub fn author_rule(pr: &Pr, permission: Result<&str, &str>) -> Vec<Hold> {
+    if pr.fork {
+        return vec![Hold::Fork];
+    }
+    let who = if pr.author.is_empty() { "its author" } else { pr.author.as_str() };
+    match permission {
+        Ok("admin" | "maintain" | "write") => vec![],
+        Ok(_) => vec![Hold::Outsider(format!("{who} cannot push to this repository, and only the pull request of someone who can merges by itself"))],
+        Err(why) => vec![Hold::Outsider(format!("pinned could not read whether {who} can push to this repository: {}", crate::pinned_lines::flat(why, 200)))],
+    }
+}
+
+/// `owner/name` of a pull request's GitHub URL.
+pub fn repo_of(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://github.com/")?;
+    let mut parts = rest.split('/');
+    let (owner, name) = (parts.next()?, parts.next()?);
+    (!owner.is_empty() && !name.is_empty() && parts.next() == Some("pull")).then(|| format!("{owner}/{name}"))
 }
 
 /// What pinned did with a pull request, as the PR list shows it.
@@ -773,8 +856,8 @@ mod tests {
         for (kind, size, severity) in [("bug", "small", "low"), ("chore", "small", "low"), ("docs", "medium", "low"), ("test", "medium", "low")] {
             assert_eq!(project_rule(&typed(kind, size, severity), &on), [], "{kind} {size} {severity}");
         }
-        assert_eq!(texts(project_rule(&typed("bug", "medium", "low"), &on)), ["a medium bug of low risk is over this project's limit for a bug: up to small with low risk"]);
-        assert_eq!(texts(project_rule(&typed("docs", "small", "medium"), &on)), ["a small docs of medium risk is over this project's limit for a docs: up to medium with low risk"]);
+        assert_eq!(texts(project_rule(&typed("bug", "medium", "low"), &on)), ["a medium bug fix of low risk is over this project's limit for a bug fix: up to small with low risk"]);
+        assert_eq!(texts(project_rule(&typed("docs", "small", "medium"), &on)), ["a small docs change of medium risk is over this project's limit for a docs change: up to medium with low risk"]);
         assert_eq!(project_rule(&typed("feature", "small", "low"), &on), [Hold::KindNever(Kind::Feature)]);
         assert_eq!(project_rule(&typed("refactor", "small", "low"), &on), [Hold::KindNever(Kind::Refactor)]);
         assert_eq!(project_rule(&verdict(&reply(99, "small", "low")), &on), [Hold::NoKind], "an Approver that names no type never merges");
@@ -784,6 +867,37 @@ mod tests {
         let kept = Approval::new(&pr(&["src/parser.rs"]), &typed("docs", "medium", "low"), &[Hold::ForNow("checks still running: test".into())], 1);
         assert_eq!((kept.kind, kept.verdict().and_then(|v| v.kind)), (Some(Kind::Docs), Some(Kind::Docs)), "a hold for now keeps the type for the next look");
         assert!(kept.comment().contains("· type docs · size medium · severity low"), "{}", kept.comment());
+    }
+
+    #[test]
+    fn a_docs_or_test_type_holds_when_a_file_is_not_docs_or_tests() {
+        let typed = |kind: &str| verdict(&reply(99, "small", "low").replace("{\"size\"", &format!("{{\"kind\":\"{kind}\",\"size\"")));
+        assert_eq!(kind_rule(&typed("docs"), &pr(&["README.md", "docs/setup.md", "guide/intro.rst", "LICENSE"])), []);
+        assert_eq!(texts_of(kind_rule(&typed("docs"), &pr(&["README.md", "src/parser.rs"]))), ["the Approver called it a docs change, but it changes src/parser.rs, which is not one"]);
+        assert_eq!(kind_rule(&typed("docs"), &pr(&["AGENTS.md"])), [Hold::KindFiles { kind: Kind::Docs, file: "AGENTS.md".into() }], "the agents' rules are not docs");
+        assert_eq!(kind_rule(&typed("test"), &pr(&["crates/server/tests/hub.rs", "ui/taste.test.js", "pkg/a_test.go", "tests/test_x.py"])), []);
+        assert_eq!(kind_rule(&typed("test"), &pr(&["ui/taste.test.js", "ui/taste.js"])), [Hold::KindFiles { kind: Kind::Test, file: "ui/taste.js".into() }]);
+        assert_eq!(kind_rule(&typed("bug"), &pr(&["src/parser.rs"])), [], "other types have no file rule");
+        assert_eq!(kind_rule(&Err(Hold::NoVerdict("x".into())), &pr(&["src/parser.rs"])), []);
+    }
+
+    #[test]
+    fn only_a_branch_of_someone_who_can_push_merges_by_itself() {
+        let mine = Pr { author: "felipe".into(), ..Pr::default() };
+        for permission in ["admin", "maintain", "write"] {
+            assert_eq!(author_rule(&mine, Ok(permission)), [], "{permission}");
+        }
+        assert_eq!(texts_of(author_rule(&Pr { author: "stranger".into(), ..Pr::default() }, Ok("read"))), ["stranger cannot push to this repository, and only the pull request of someone who can merges by itself"]);
+        assert_eq!(author_rule(&Pr { fork: true, ..mine.clone() }, Ok("admin")), [Hold::Fork], "a fork never merges by itself, whoever opened it");
+        assert_eq!(texts_of(author_rule(&mine, Err("HTTP 404: Not Found"))), ["pinned could not read whether felipe can push to this repository: HTTP 404: Not Found"]);
+        let read = Pr::read(&json!({ "author": { "login": "stranger" }, "isCrossRepository": true }));
+        assert_eq!((read.author.as_str(), read.fork), ("stranger", true));
+        assert_eq!(repo_of("https://github.com/acme/site/pull/12").as_deref(), Some("acme/site"));
+        assert_eq!(repo_of("https://gitlab.com/acme/site/pull/12"), None);
+    }
+
+    fn texts_of(holds: Vec<Hold>) -> Vec<String> {
+        holds.iter().map(Hold::text).collect()
     }
 
     #[test]
