@@ -104,6 +104,7 @@ async function globalOrchestratorSettingsHtml() {
     ${toggle("group-reports", view.group_reports, "Group consecutive reports", "Reports that arrive one after another become a single row in the chat.")}
     ${toggle("read-aloud", view.read_aloud, "Read summaries aloud on the phone", "The phone reads out the summary of each report that arrives.")}
     ${toggle("auto-merge", view.auto_merge, "Auto-merge", "When on, every pull request a Captain or a worker finishes goes through pinned's Approver, and its report goes on the pull request. It merges by GitHub auto-merge only when the score reaches the threshold, it is not both big and high severity, it touches nothing that always needs you (releases, deploys, migrations, auth, secrets, payments, API breaks, what AGENTS.md or CLAUDE.md keep for you) and its checks allow it. Otherwise it waits for your review. When off, every pull request waits for you.")}
+    ${toggle("approve-every-pr", view.approve_every_pr !== false, "Approve every pull request", "When on, pinned's Approver scores every pull request opened in a project of the machine that hosts the orchestrator, yours and other agents' included, and posts its score and reasons on the pull request. It looks every 5 minutes, at pull requests opened in the last day, one at a time, and scores each once. Only a pull request a Captain or a worker finished can merge by itself, and only with Auto-merge on.")}
     <div class="side-setting" data-setting="approval-threshold"><div><label for="go-approval-threshold">Approval threshold</label><p class="meta">The Approver's score, from 0 to 100, a pull request needs to merge by itself.</p></div>
       <div class="go-threshold"><input id="go-approval-threshold" type="number" min="0" max="100" step="1" value="${esc(String(view.approval_threshold))}" aria-label="Approval threshold"><button type="button" class="secondary" id="go-approver-profile">Approver profile</button></div></div>
     <div class="side-setting" data-setting="approval-profile"><div><label for="go-approval-profile">Approver notes</label><p class="meta">Added to the Approver profile's prompt. The approval profile you wrote before is kept here.</p></div>
@@ -159,6 +160,7 @@ function globalOrchestratorForm() {
     group_reports: document.getElementById("go-group-reports").checked,
     read_aloud: document.getElementById("go-read-aloud").checked,
     auto_merge: document.getElementById("go-auto-merge").checked,
+    approve_every_pr: document.getElementById("go-approve-every-pr").checked,
     approval_profile: document.getElementById("go-approval-profile").value,
     approval_threshold: goThreshold(document.getElementById("go-approval-threshold").value),
   };

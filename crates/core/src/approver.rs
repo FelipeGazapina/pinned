@@ -1,14 +1,17 @@
-//! The Approver, pinned's merge gate. With auto-merge on, a pull request a Captain or a worker
-//! finished gets one Approver run: a read-only session with the account's "Approver" worker
-//! profile scores it, and the rule below, not the agent, decides whether GitHub auto-merge goes on
-//! or the pull request waits for the user. `Machine::approve_finished_pr` runs it; this module has
-//! no I/O but the record file.
+//! The Approver, pinned's merge gate. A pull request a Captain or a worker finished gets one
+//! Approver run with auto-merge or Approve every pull request on, and with the latter every other
+//! pull request opened in a project of the global orchestrator's machine gets one too
+//! (`unjudged`): a read-only session with the account's "Approver" worker profile scores it, its
+//! report goes on the pull request, and the rule below, not the agent, decides whether GitHub
+//! auto-merge goes on or the pull request waits for the user. `Machine::approve_finished_pr` and
+//! `Machine::sweep_new_prs` run it; this module has no I/O but the record file.
 
 use crate::profiles::{ProfileAccess, ProfileAuthor, WorkerProfile};
 use crate::taste::{ModelRef, Taste, Tastes};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
+use std::time::Duration;
 
 /// The worker profile the Approver runs with, matched as profile names are.
 pub const NAME: &str = "Approver";
@@ -20,6 +23,32 @@ const REASONS: usize = 10;
 const REASON_CHARS: usize = 300;
 const RECORD_FILE: &str = "approvals.json";
 const RECORD_KEEP: usize = 500;
+
+/// How the Approver's report on a pull request starts, so a machine sees one another machine posted.
+pub const REPORT_MARK: &str = "**pinned Approver**";
+/// What `gh pr list --json` reads for `unjudged`.
+pub const SWEEP_FIELDS: &str = "number,url,isDraft,createdAt,comments";
+/// How long after it opened a pull request still gets its Approver run from the sweep, so turning
+/// the setting on or a machine that was off judges no backlog.
+pub const SWEEP_AGE: Duration = Duration::from_secs(24 * 3600);
+
+/// The pull requests of `list`, as `gh pr list --json SWEEP_FIELDS` reads them, that the sweep
+/// judges: not a draft, opened within `SWEEP_AGE` before `now`, no Approver last word kept here on
+/// any head of it (a hold for now is tried again) and no Approver report on it from any machine. One judged once is not judged again
+/// on a push; a Captain's or a worker's push still is (`Machine::approve_finished_pr`).
+pub fn unjudged(list: &Value, records: &[Approval], now: u64) -> Vec<(u64, String)> {
+    let reported = |pr: &Value| pr["comments"].as_array().is_some_and(|c| c.iter().any(|c| c["body"].as_str().is_some_and(|b| b.starts_with(REPORT_MARK))));
+    let recent = |pr: &Value| {
+        let opened = pr["createdAt"].as_str().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()).map(|at| at.timestamp());
+        opened.is_some_and(|at| at >= 0 && (at as u64) + SWEEP_AGE.as_secs() >= now)
+    };
+    let Some(list) = list.as_array() else { return vec![] };
+    list.iter()
+        .filter(|pr| pr["isDraft"] != true && recent(pr) && !reported(pr))
+        .filter_map(|pr| Some((pr["number"].as_u64()?, pr["url"].as_str().filter(|url| !url.is_empty())?.to_owned())))
+        .filter(|(_, url)| !records.iter().any(|kept| kept.url == *url && !kept.retry))
+        .collect()
+}
 
 /// The prompt of pinned's own Approver profile, for an account that has none.
 pub const DEFAULT_PROMPT: &str = "You are pinned's Approver. You judge one act: merging one pull request now, as it is. You never edit, push, merge, comment or approve on GitHub: pinned reads your verdict, applies the owner's merge rule in code, and posts your report on the pull request.
@@ -257,6 +286,8 @@ pub enum Hold {
     HeadMoved,
     /// The owner turned auto-merge off while the Approver ran.
     SwitchedOff,
+    /// pinned only scores it: auto-merge is off, or no Captain or worker opened it.
+    ScoreOnly(String),
     /// Something that clears without anyone: checks still running or not started, GitHub still
     /// working out whether it merges cleanly, or pinned unable to read GitHub or run the Approver
     /// now. pinned looks again at the same head (`Approval::retry`).
@@ -272,7 +303,7 @@ impl Hold {
             Hold::Declined => "the Approver would not merge it".into(),
             Hold::AlwaysHuman(what) => format!("it touches {what}, which always needs a person"),
             Hold::OverLines { lines, limit } => format!("it changes {lines} lines, over the owner's {limit}"),
-            Hold::Checks(what) | Hold::ForNow(what) => what.clone(),
+            Hold::Checks(what) | Hold::ForNow(what) | Hold::ScoreOnly(what) => what.clone(),
             Hold::Label(label) => format!("it carries the label {label}, which always needs a person"),
             Hold::Unlisted { listed, changed } => format!("GitHub listed {listed} of its {changed} changed files, so the rest went unchecked"),
             Hold::HeadMoved => "the head moved after the Approver read it".into(),
@@ -423,12 +454,12 @@ impl Approval {
         let named = |value: Option<String>| value.unwrap_or_else(|| "-".into());
         let mut out = match self.score {
             Some(score) => format!(
-                "**pinned Approver** · score {score}/100 · size {} · severity {}\n\nDecision: **{}**",
+                "{REPORT_MARK} · score {score}/100 · size {} · severity {}\n\nDecision: **{}**",
                 named(self.size.map(|s| json_name(&s))),
                 named(self.severity.map(|s| json_name(&s))),
                 self.outcome.label()
             ),
-            None => format!("**pinned Approver** · no valid verdict\n\nDecision: **{}**", self.outcome.label()),
+            None => format!("{REPORT_MARK} · no valid verdict\n\nDecision: **{}**", self.outcome.label()),
         };
         if self.outcome == Outcome::Merge {
             out += " (GitHub auto-merge is on; the branch's required checks and rules still decide)";
@@ -626,6 +657,34 @@ mod tests {
     fn outcome(reply: &str, files: &[&str]) -> (Outcome, Vec<String>) {
         let approval = Approval::new(&pr(files), &verdict(reply), &gate(&verdict(reply), &pr(files), DEFAULT_THRESHOLD, None), 1);
         (approval.outcome, approval.holds)
+    }
+
+    #[test]
+    fn the_sweep_judges_each_pull_request_opened_in_the_last_day_once_and_never_a_draft() {
+        // 2026-12-09T12:00:00Z
+        let now = 1_796_817_600;
+        let open = |n: u64, at: &str, draft: bool, comments: Value| json!({ "number": n, "url": format!("https://github.com/acme/site/pull/{n}"), "isDraft": draft, "createdAt": at, "comments": comments });
+        let list = json!([
+            open(1, "2026-12-09T11:00:00Z", false, json!([{ "body": "LGTM" }])),
+            open(2, "2026-12-09T11:00:00Z", true, json!([])),
+            open(3, "2026-12-07T11:00:00Z", false, json!([])),
+            open(4, "2026-12-09T11:00:00Z", false, json!([{ "body": "**pinned Approver** · score 80/100 · size small · severity low" }])),
+            open(5, "2026-12-08T12:00:00Z", false, json!([])),
+            open(6, "2026-12-09T11:30:00Z", false, json!([])),
+            open(7, "not a time", false, json!([])),
+        ]);
+        let judged = Approval::new(&Pr { number: 6, url: "https://github.com/acme/site/pull/6".into(), head: "9f2c".into(), ..Pr::default() }, &verdict(&reply(91, "small", "low")), &[], 1);
+        let held = Approval { retry: true, ..Approval::new(&Pr { number: 1, url: "https://github.com/acme/site/pull/1".into(), ..Pr::default() }, &Err(Hold::ForNow("no account".into())), &[Hold::ForNow("no account".into())], 1) };
+        assert_eq!(unjudged(&list, &[judged, held], now), [(1, "https://github.com/acme/site/pull/1".to_owned()), (5, "https://github.com/acme/site/pull/5".to_owned())]);
+        assert_eq!(unjudged(&json!({ "message": "not a list" }), &[], now), []);
+    }
+
+    #[test]
+    fn the_report_starts_with_the_mark_the_sweep_looks_for() {
+        let approval = Approval::new(&pr(&["src/parser.rs"]), &verdict(&reply(91, "medium", "medium")), &[], 1);
+        assert!(approval.comment().starts_with(REPORT_MARK));
+        let none = Approval::new(&pr(&["src/parser.rs"]), &Err(Hold::NoVerdict("the turn failed".into())), &[], 1);
+        assert!(none.comment().starts_with(REPORT_MARK));
     }
 
     #[test]

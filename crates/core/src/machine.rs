@@ -64,7 +64,16 @@ struct LiveApproval {
     /// The author's model, which the Approver runs on only when no other can.
     model: Option<String>,
     pr: approver::Pr,
+    /// Why the Approver only scores it and it never merges, when it does.
+    score_only: Option<&'static str>,
 }
+
+/// Why the Approver of a pull request that no Captain or worker opened only scores it.
+const NOT_PINNEDS: &str = "no Captain or worker of pinned opened it, so pinned only scores it";
+/// Why the Approver only scores a pull request a Captain or a worker finished with auto-merge off.
+const AUTO_MERGE_OFF: &str = "auto-merge is off, so pinned only scores it";
+/// How often the machine that hosts the global orchestrator looks for new pull requests to score.
+const SWEEP_EVERY: Duration = Duration::from_secs(5 * 60);
 
 /// How long an Approver step held for now waits for its pull request to clear.
 const APPROVAL_WAIT: Duration = Duration::from_secs(24 * 3600);
@@ -1633,6 +1642,8 @@ pub struct Machine {
     reviews: Mutex<HashMap<String, reviewer::LiveReview>>,
     /// The pull requests whose Approver step is under way, by URL.
     approvals: Mutex<HashMap<String, Judging>>,
+    /// When `sweep_new_prs` last looked for new pull requests, in Unix seconds.
+    last_sweep: AtomicU64,
     events: Box<dyn Fn(Event) + Send + Sync>,
     /// Arcs, so `emit` can call them without holding the lock a listener might subscribe under.
     listeners: Mutex<Vec<(u64, Arc<Listener>)>>,
@@ -1881,6 +1892,7 @@ impl Machine {
             boards: Mutex::default(),
             reviews: Mutex::default(),
             approvals: Mutex::default(),
+            last_sweep: AtomicU64::new(0),
             events: Box::new(events),
             listeners: Mutex::new(vec![]),
             next_listener: AtomicU64::new(1),
@@ -4211,14 +4223,15 @@ impl Machine {
     }
 
     /// pinned's Approver step for the Captain or worker in `author`, whose turn just ended. With
-    /// auto-merge on, the pull request its transcript links gets one read-only Approver session
+    /// auto-merge or Approve every pull request on, the pull request its transcript links gets one read-only Approver session
     /// when a turn pushed that no earlier turn end took up (`Tally::claim_push`, so it does not
     /// matter which read of the transcript counted the turn's end), the tab may write, runs on this
     /// machine, and its task is not held open by the Reviewer or a room seat, which calls again once
     /// it lets go (`finish_review`, `stop_seats`). A push that lands while the pull request's
     /// Approver is starting or running stays unjudged, and `settle_approval` calls again when that
     /// Approver ends on the head it read. The head must not have the Approver's last word yet. Its
-    /// verdict goes through `settle_approval`. Nothing starts with auto-merge off.
+    /// verdict goes through `settle_approval`. Nothing starts with auto-merge and Approve every pull
+    /// request both off; with auto-merge off it only scores.
     fn approve_finished_pr(&self, author: &str) {
         if let Some(live) = self.take_push(author) {
             self.start_approval(live);
@@ -4250,13 +4263,14 @@ impl Machine {
         if matches!(approvals.get(&link.url), Some(Judging::Starting | Judging::Running(_))) {
             return None;
         }
-        if !self.tab(author, |t| t.tally.claim_push()).unwrap_or(false) || !settings.auto_merge {
+        if !self.tab(author, |t| t.tally.claim_push()).unwrap_or(false) || !(settings.auto_merge || settings.approve_every_pr) {
             return None;
         }
         // A wait on a head held for now ends: the push is judged instead.
         approvals.insert(link.url.clone(), Judging::Starting);
         let pr = approver::Pr { number: link.number, url: link.url, ..approver::Pr::default() };
-        Some(LiveApproval { tab: String::new(), author: author.to_owned(), seat, cwd: project, model, pr })
+        let score_only = (!settings.auto_merge).then_some(AUTO_MERGE_OFF);
+        Some(LiveApproval { tab: String::new(), author: author.to_owned(), seat, cwd: project, model, pr, score_only })
     }
 
     fn start_approval(&self, live: LiveApproval) {
@@ -4445,7 +4459,9 @@ impl Machine {
             return self.leave_quietly(&live.pr.url);
         }
         let mut holds = vec![];
-        if !settings.auto_merge {
+        if let Some(why) = live.score_only {
+            holds.push(approver::Hold::ScoreOnly(why.into()));
+        } else if !settings.auto_merge {
             holds.push(approver::Hold::SwitchedOff);
         }
         let now = match again {
@@ -4577,7 +4593,7 @@ impl Machine {
             let author = self.find_tab(&role_env(Role::Orchestrator, project)).unwrap_or_default();
             let pr = approver::Pr { number: approval.pr, url: approval.url.clone(), head: approval.head.clone(), ..approver::Pr::default() };
             let model = self.tab(&author, |t| t.model.clone()).ok().flatten();
-            let live = LiveApproval { tab: String::new(), author, seat: (Role::Orchestrator, project.clone()), cwd: project.clone(), model, pr };
+            let live = LiveApproval { tab: String::new(), author, seat: (Role::Orchestrator, project.clone()), cwd: project.clone(), model, pr, score_only: None };
             self.approvals.lock().unwrap().entry(approval.url.clone()).or_insert(Judging::Waiting { live, verdict: approval.verdict(), since: approval.at });
             held = true;
         }
@@ -7177,6 +7193,49 @@ impl Machine {
             }
         }
         self.recheck_approvals();
+        self.sweep_new_prs();
+    }
+
+    /// With Approve every pull request on, on the machine that hosts the global orchestrator:
+    /// every `SWEEP_EVERY`, the open pull requests of each GitHub repository of a project here are
+    /// listed, and the first one `approver::unjudged` names gets its Approver, which only scores it
+    /// and reports on it, while no other Approver starts or runs here.
+    fn sweep_new_prs(&self) {
+        let settings = self.global_settings();
+        if !settings.approve_every_pr || !settings.host {
+            return;
+        }
+        let now = unix_now();
+        let last = self.last_sweep.load(Ordering::Relaxed);
+        if now < last + SWEEP_EVERY.as_secs() || self.last_sweep.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return;
+        }
+        if self.approvals.lock().unwrap().values().any(|judging| matches!(judging, Judging::Starting | Judging::Running(_))) {
+            return;
+        }
+        let records = approver::records(self.orchestration_dir.as_deref());
+        let projects: Vec<(PathBuf, String)> = self.projects.lock().unwrap().iter().filter_map(|p| Some((p.path.clone(), repo_key(&git_remote(&p.path)?)?))).collect();
+        let mut seen = HashSet::new();
+        for (project, key) in projects {
+            if !key.starts_with("github.com/") || !seen.insert(key) {
+                continue;
+            }
+            let listed = workspace::run(&project, self.launch.path_env.as_deref(), "gh", &["pr", "list", "--state", "open", "--limit", "50", "--json", approver::SWEEP_FIELDS]);
+            let Some(list) = listed.ok().and_then(|out| serde_json::from_str::<Value>(&out).ok()) else { continue };
+            for (number, url) in approver::unjudged(&list, &records, now) {
+                {
+                    let mut approvals = self.approvals.lock().unwrap();
+                    if approvals.contains_key(&url) {
+                        continue;
+                    }
+                    approvals.insert(url.clone(), Judging::Starting);
+                }
+                let author = self.find_tab(&role_env(Role::Orchestrator, &project)).unwrap_or_default();
+                let pr = approver::Pr { number, url, ..approver::Pr::default() };
+                let live = LiveApproval { tab: String::new(), author, seat: (Role::Orchestrator, project.clone()), cwd: project.clone(), model: None, pr, score_only: Some(NOT_PINNEDS) };
+                return self.start_approval_in_background(live);
+            }
+        }
     }
 
     /// Types the tab's pull request wake, if it has one. A wake that was not typed is put back.
@@ -20521,9 +20580,9 @@ while True:
     fn global_orchestrator_settings_are_saved_on_the_machine() {
         let dir = temp("global-settings");
         let m = Machine::new(launch(), Some(dir.clone()), None, |_| {});
-        assert_eq!(m.call(Call::GlobalOrchestratorSettings), Ok(json!({ "name": "Orchestrator", "host": false, "busy": "queue", "reports": "auto", "group_reports": true, "read_aloud": false, "auto_merge": false, "approval_profile": "", "approval_threshold": 90 })));
-        let settings = global::Settings { name: " Almirante ".into(), host: true, busy: BusyPolicy::Refuse, reports: global::ReportPolicy::ToolOnly, group_reports: false, read_aloud: true, auto_merge: true, approval_profile: " Merge docs only.\r\n".into(), approval_threshold: 85 };
-        let saved = json!({ "name": "Almirante", "host": true, "busy": "refuse", "reports": "tool_only", "group_reports": false, "read_aloud": true, "auto_merge": true, "approval_profile": "Merge docs only.", "approval_threshold": 85 });
+        assert_eq!(m.call(Call::GlobalOrchestratorSettings), Ok(json!({ "name": "Orchestrator", "host": false, "busy": "queue", "reports": "auto", "group_reports": true, "read_aloud": false, "auto_merge": false, "approve_every_pr": true, "approval_profile": "", "approval_threshold": 90 })));
+        let settings = global::Settings { name: " Almirante ".into(), host: true, busy: BusyPolicy::Refuse, reports: global::ReportPolicy::ToolOnly, group_reports: false, read_aloud: true, auto_merge: true, approve_every_pr: false, approval_profile: " Merge docs only.\r\n".into(), approval_threshold: 85 };
+        let saved = json!({ "name": "Almirante", "host": true, "busy": "refuse", "reports": "tool_only", "group_reports": false, "read_aloud": true, "auto_merge": true, "approve_every_pr": false, "approval_profile": "Merge docs only.", "approval_threshold": 85 });
         assert_eq!(m.call(Call::SetGlobalOrchestratorSettings { settings }), Ok(saved.clone()));
         let again = Machine::new(launch(), Some(dir.clone()), None, |_| {});
         assert_eq!(again.call(Call::GlobalOrchestratorSettings), Ok(saved));
@@ -28202,7 +28261,7 @@ Review each worker's diff before you accept its work.";
             git(&app, &["commit", "-q", "--allow-empty", "-m", "fix the parser"]);
             let bin = dir.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
-            let gh = "#!/bin/sh\nhere=$(dirname \"$0\")\nprintf '%s\\n' \"$*\" >> \"$here/gh.log\"\ncase \"$1 $2\" in\n\"pr view\") [ -f \"$here/view.fail\" ] && { echo 'HTTP 502: Bad Gateway' >&2; exit 1; }; cat \"$here/pr.json\" ;;\n\"pr merge\") if [ -f \"$here/merge.fail\" ]; then echo \"refused $4\" >&2; exit 1; fi ;;\n\"pr diff\") [ -f \"$here/diff.fail\" ] && { echo 'could not find pull request diff' >&2; exit 1; }; printf 'diff --git a/src/parser.rs b/src/parser.rs\\n+fn parse() {}\\n' ;;\nesac\n";
+            let gh = "#!/bin/sh\nhere=$(dirname \"$0\")\nprintf '%s\\n' \"$*\" >> \"$here/gh.log\"\ncase \"$1 $2\" in\n\"pr list\") cat \"$here/list.json\" ;;\n\"pr view\") [ -f \"$here/view.fail\" ] && { echo 'HTTP 502: Bad Gateway' >&2; exit 1; }; cat \"$here/pr.json\" ;;\n\"pr merge\") if [ -f \"$here/merge.fail\" ]; then echo \"refused $4\" >&2; exit 1; fi ;;\n\"pr diff\") [ -f \"$here/diff.fail\" ] && { echo 'could not find pull request diff' >&2; exit 1; }; printf 'diff --git a/src/parser.rs b/src/parser.rs\\n+fn parse() {}\\n' ;;\nesac\n";
             std::fs::write(bin.join("gh"), gh).unwrap();
             std::fs::set_permissions(bin.join("gh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
             let files: Vec<Value> = files.iter().map(|path| json!({ "path": path })).collect();
@@ -28213,7 +28272,7 @@ Review each worker's diff before you accept its work.";
             let (m, _, captain) = limited_captain_on_dir(dir.clone(), Some(path));
             // The built-in account's home is the real ~/.claude: a limit keeps the Approver off it.
             m.delegates.limits().mark("claude", "You've hit your monthly spend limit", Some(unix_now() + 7 * 86_400), None);
-            m.set_global_settings(global::Settings { auto_merge: on, ..global::Settings::default() }).unwrap();
+            m.set_global_settings(global::Settings { auto_merge: on, approve_every_pr: on, ..global::Settings::default() }).unwrap();
             (m, dir, captain)
         }
 
@@ -28711,7 +28770,46 @@ Review each worker's diff before you accept its work.";
         }
 
         #[test]
-        fn with_auto_merge_off_the_approver_does_not_start() {
+        fn with_auto_merge_off_and_approve_every_pr_on_the_approver_scores_and_reports_but_never_merges() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-score-only"), false, &["src/parser.rs"]);
+            m.set_global_settings(global::Settings { auto_merge: false, approve_every_pr: true, ..global::Settings::default() }).unwrap();
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            let approver = approver_tab(&m);
+            m.record_event(done(&approver, &verdict(97, "small", "low")));
+            let kept = settled(&dir);
+            assert_eq!((kept.score, kept.outcome, kept.holds.clone()), (Some(97), Outcome::Human, vec![AUTO_MERGE_OFF.to_owned()]));
+            let log = gh_log(&dir);
+            assert!(log.lines().any(|line| line.starts_with("pr comment")) && !merged(&log), "{log}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn the_hosts_sweep_scores_a_new_pull_request_no_captain_opened_once_and_never_merges_it() {
+            let (m, dir, _) = captain_before_pr(temp("approver-sweep"), true, &["src/parser.rs"]);
+            git(&dir.join("app"), &["remote", "add", "origin", "https://github.com/acme/site.git"]);
+            let opened = chrono::DateTime::from_timestamp(unix_now() as i64 - 600, 0).unwrap().to_rfc3339();
+            let list = json!([{ "number": 12, "url": URL, "isDraft": false, "createdAt": opened, "comments": [] }]);
+            std::fs::write(dir.join("bin/list.json"), list.to_string()).unwrap();
+            m.sweep_new_prs();
+            assert_eq!(gh_log(&dir), "", "only the machine that hosts the global orchestrator looks");
+            m.set_global_settings(global::Settings { host: true, auto_merge: true, ..global::Settings::default() }).unwrap();
+            m.sweep_new_prs();
+            let approver = approver_tab(&m);
+            m.record_event(done(&approver, &verdict(97, "small", "low")));
+            let kept = settled(&dir);
+            assert_eq!((kept.score, kept.outcome, kept.holds.clone()), (Some(97), Outcome::Human, vec![NOT_PINNEDS.to_owned()]));
+            let log = gh_log(&dir);
+            assert!(log.lines().any(|line| line.starts_with("pr list")) && log.lines().any(|line| line.starts_with("pr comment")) && !merged(&log), "{log}");
+            wait_for("the Approver's tab closed", || !m.tabs.lock().unwrap().contains_key(&approver));
+            m.last_sweep.store(0, Ordering::Relaxed);
+            m.sweep_new_prs();
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(m.approver_of_url(URL), None, "a pull request the Approver scored is not scored again");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn with_auto_merge_and_approve_every_pr_off_the_approver_does_not_start() {
             let (m, dir, captain) = captain_with_pr("approver-off", false, &["src/parser.rs"]);
             std::thread::sleep(Duration::from_millis(500));
             assert_eq!(m.approver_of_url(URL), None);

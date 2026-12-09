@@ -6,7 +6,7 @@
 const GO_NAME_PRESETS = ["Orchestrator", "Admiral", "Commander"];
 
 /** CONTRACTS §2's defaults, for machines that never answered. */
-const GO_DEFAULT_SETTINGS = { name: "Orchestrator", host: false, busy: "queue", reports: "auto", group_reports: true, read_aloud: false, auto_merge: false, approval_profile: "", approval_threshold: 90 };
+const GO_DEFAULT_SETTINGS = { name: "Orchestrator", host: false, busy: "queue", reports: "auto", group_reports: true, read_aloud: false, auto_merge: false, approve_every_pr: true, approval_profile: "", approval_threshold: 90 };
 
 /** global_orchestrator.rs's APPROVAL_PROFILE_MAX: the node keeps no more of the notes than this. */
 const GO_APPROVAL_PROFILE_MAX = 4000;
@@ -52,6 +52,7 @@ const GO_DRIFT_WORDS = {
   group_reports: (v) => `Group consecutive reports ${v ? "on" : "off"}`,
   read_aloud: (v) => `Read summaries aloud ${v ? "on" : "off"}`,
   auto_merge: (v) => `Auto-merge ${v ? "on" : "off"}`,
+  approve_every_pr: (v) => `Approve every pull request ${v ? "on" : "off"}`,
   approval_profile: () => "different Approver notes",
   approval_threshold: (v) => `an approval threshold of ${v}`,
 };
@@ -90,6 +91,7 @@ function globalSettingsWrites(view, machines) {
         group_reports: view.group_reports !== false,
         read_aloud: !!view.read_aloud,
         auto_merge: !!view.auto_merge,
+        approve_every_pr: view.approve_every_pr !== false,
         approval_profile: view.approval_profile ?? "",
         approval_threshold: goThreshold(view.approval_threshold),
       },

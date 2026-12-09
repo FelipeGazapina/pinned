@@ -68,6 +68,12 @@ pub struct Settings {
     /// owner's merge rule decides whether it merges or waits for a human review (`approver`).
     #[serde(default)]
     pub auto_merge: bool,
+    /// Every pull request opened in a project of the machine that hosts the global orchestrator, a
+    /// person's or another agent's included, gets one Approver run, and so does every pull request
+    /// a Captain or a worker finishes; each report goes on its pull request. Auto-merge alone
+    /// decides whether one merges (`approver::unjudged`).
+    #[serde(default = "yes")]
+    pub approve_every_pr: bool,
     /// The owner's approval notes, added to the Approver profile's prompt (`approver::prompt`).
     /// Earlier versions gave this text to the Captains and the orchestrator instead.
     #[serde(default)]
@@ -113,7 +119,7 @@ fn default_threshold() -> u8 {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { name: default_name(), host: false, busy: BusyPolicy::Queue, reports: ReportPolicy::Auto, group_reports: true, read_aloud: false, auto_merge: false, approval_profile: String::new(), approval_threshold: default_threshold() }
+        Settings { name: default_name(), host: false, busy: BusyPolicy::Queue, reports: ReportPolicy::Auto, group_reports: true, read_aloud: false, auto_merge: false, approve_every_pr: true, approval_profile: String::new(), approval_threshold: default_threshold() }
     }
 }
 
@@ -1210,7 +1216,7 @@ mod tests {
 
     #[test]
     fn settings_default_to_queueing_and_automatic_reports_and_keep_a_clean_name() {
-        assert_eq!(serde_json::to_value(Settings::default()).unwrap(), serde_json::json!({ "name": "Orchestrator", "host": false, "busy": "queue", "reports": "auto", "group_reports": true, "read_aloud": false, "auto_merge": false, "approval_profile": "", "approval_threshold": 90 }));
+        assert_eq!(serde_json::to_value(Settings::default()).unwrap(), serde_json::json!({ "name": "Orchestrator", "host": false, "busy": "queue", "reports": "auto", "group_reports": true, "read_aloud": false, "auto_merge": false, "approve_every_pr": true, "approval_profile": "", "approval_threshold": 90 }));
         let read: Settings = serde_json::from_str(r#"{"name":"Almirante","busy":"refuse","reports":"tool_only"}"#).unwrap();
         assert_eq!(read, Settings { name: "Almirante".into(), busy: BusyPolicy::Refuse, reports: ReportPolicy::ToolOnly, ..Settings::default() });
         assert_eq!(Settings { name: "  [Comandante]\n ".into(), ..Settings::default() }.cleaned().name, "Comandante");
