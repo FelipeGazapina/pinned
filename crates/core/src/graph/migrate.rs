@@ -123,6 +123,7 @@ fn lay_ask(built: &mut Built, mut column: i32, tails: &[Tail], ask: &Ask) -> (i3
             NodeKind::Switch(Switch {
                 classify: id.clone(),
                 question: question.name.clone(),
+                value: String::new(),
                 cases: cases.iter().map(|(port, equals)| Case { id: PortId(port.clone()), equals: equals.clone() }).collect(),
             }),
         );
@@ -399,6 +400,7 @@ mod tests {
             NodeKind::Switch(Switch {
                 classify: NodeId("ask".into()),
                 question: question.into(),
+                value: String::new(),
                 cases: cases.iter().map(|(id, equals)| Case { id: PortId((*id).into()), equals: (*equals).into() }).collect(),
             }),
         )

@@ -178,6 +178,7 @@ pub fn box_may_send(call: &HubCall) -> Result<(), String> {
         | HubCall::DenyAgent { .. }
         | HubCall::RevokeAgent { .. }
         | HubCall::DecideConfirmation { .. }
+        | HubCall::DecideWorkflowApproval { .. }
         | HubCall::Unlock { .. }
         // An agent's act: the call it carries is classed here too, where the hub admits it.
         | HubCall::Act { .. } => PEOPLE,

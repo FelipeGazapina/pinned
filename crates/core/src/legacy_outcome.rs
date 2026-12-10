@@ -617,7 +617,7 @@ fn walked(connectors: &[Connector], fixture: Fixture, scripted: ScriptedModel) -
                         }
                         Supplied::Done
                     }
-                    Effect::Reply { .. } | Effect::PostInChannel { .. } | Effect::FileIssue { .. } | Effect::TakeIssue { .. } | Effect::MoveColumn { .. } => Supplied::Done,
+                    Effect::Reply { .. } | Effect::PostInChannel { .. } | Effect::FileIssue { .. } | Effect::TakeIssue { .. } | Effect::MoveColumn { .. } | Effect::Ask { .. } => Supplied::Done,
                     Effect::Open { owner, prompt, seeded, .. } => {
                         if opened.is_none() {
                             opened = Some(open_observation(connectors, owner, &run, &library, prompt, *seeded));

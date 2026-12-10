@@ -401,6 +401,7 @@ impl LocalHub<'_> {
                 Err(error) => Answer::Done(Err(error)),
             },
             HubCall::WorkflowRuns { workflow, limit } if self.account.is_none() => done(Ok(self.connectors.workflow_runs(workflow.as_deref(), limit))),
+            HubCall::DecideWorkflowApproval { run, node, ask, approve } if self.account.is_none() => done(self.connectors.decide_approval(&run, &node, ask, approve)),
             HubCall::Mirror { .. }
             | HubCall::Handback { .. }
             | HubCall::SetOfflineRunner { .. }
@@ -445,6 +446,7 @@ impl LocalHub<'_> {
             | HubCall::RecordTasks { .. }
             | HubCall::DelegationStats { .. }
             | HubCall::WorkflowRuns { .. }
+            | HubCall::DecideWorkflowApproval { .. }
             | HubCall::UnclaimedEnds
             | HubCall::SessionMarks
             | HubCall::MarkSessions { .. }

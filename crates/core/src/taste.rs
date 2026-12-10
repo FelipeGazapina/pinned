@@ -773,6 +773,16 @@ impl Default for Limits {
 
 const RAISE: &str = "in Settings › Way of working";
 
+/// The listed model a `claude --model` alias stands for: `opus`, `sonnet`, `haiku` or `fable`, with
+/// or without `[1m]`, is a model of that family, so it has that family's tier.
+fn alias_model<'a>(claude: &'a [crate::claude_models::ClaudeModel], model: &str) -> Option<&'a crate::claude_models::ClaudeModel> {
+    let family = model.strip_suffix("[1m]").unwrap_or(model).to_ascii_lowercase();
+    if !["opus", "sonnet", "haiku", "fable"].contains(&family.as_str()) {
+        return None;
+    }
+    claude.iter().find(|m| m.slug.starts_with(&format!("claude-{family}-")))
+}
+
 impl Limits {
     /// The tighter of each limit, so a worker's own workers never get more than it has.
     pub fn narrow(self, outer: Limits) -> Limits {
@@ -794,6 +804,7 @@ impl Limits {
     /// `claude` is the machine's Claude models, so a model its claude's menu added has its tier.
     /// On a Claude login the tier of a model is the one `claude` lists for it, so a model id that
     /// list does not hold is refused under a tier cap: the words of an id are no proof of its cost.
+    /// An alias claude takes, such as `opus`, has the tier of the listed models of its family.
     /// An effort outside the five levels, such as Cursor's `fast`, passes unranked.
     pub fn admit(&self, account: &crate::accounts::Account, model: Option<&str>, effort: Option<&str>, claude: &[crate::claude_models::ClaudeModel]) -> Result<Option<String>, String> {
         let lists_claude = account.provider == crate::accounts::Provider::Claude && account.auth == crate::accounts::Auth::Login;
@@ -815,10 +826,11 @@ impl Limits {
             let Some(model) = model.filter(|m| !m.is_empty()) else {
                 return Err(format!("name a model: this project allows models up to the {tier} tier, and a worker without one runs on its account's default. Pick a {tier} model from orchestrator_capabilities, or raise Tier {RAISE}"));
             };
-            if lists_claude && !claude.iter().any(|m| m.slug == model) {
+            let listed = claude.iter().find(|m| m.slug == model).or_else(|| alias_model(claude, model));
+            if lists_claude && listed.is_none() {
                 return Err(format!("{model} is not in this machine's list of Claude models, so its tier is unknown and this project allows up to {tier}. Pick a model from orchestrator_capabilities or raise Tier {RAISE}"));
             }
-            let cost = crate::delegate::cost_in(claude, model);
+            let cost = listed.map_or_else(|| crate::delegate::cost_in(claude, model), |m| m.cost);
             if cost > self.tier {
                 return Err(format!("{model} is a {}-tier model; this project allows up to {tier}. Pick a {tier} model or raise Tier {RAISE}", cost.name()));
             }
@@ -2083,10 +2095,20 @@ Deploys go through the VPS."
     }
 
     #[test]
+    fn a_model_alias_has_its_family_tier_and_is_never_called_unlisted() {
+        let mid = Limits { tier: Tier::Mid, ..Limits::default() };
+        for alias in ["opus", "opus[1m]"] {
+            let error = admit_on_claude(&mid, Some(alias)).expect_err("opus is above mid");
+            assert!(error.starts_with(&format!("{alias} is a high-tier model; this project allows up to mid")), "{error}");
+        }
+        assert_eq!(admit_on_claude(&mid, Some("sonnet")), Ok(None), "sonnet is a mid model");
+        refused_as_unlisted(admit_on_claude(&mid, Some("opusplan")), "opusplan");
+    }
+
+    #[test]
     fn a_claude_model_id_the_machine_does_not_list_is_refused_under_a_mid_ceiling() {
         let mid = Limits { tier: Tier::Mid, ..Limits::default() };
         refused_as_unlisted(admit_on_claude(&mid, Some("claude-nova-9-9")), "claude-nova-9-9");
-        refused_as_unlisted(admit_on_claude(&mid, Some("sonnet")), "sonnet");
     }
 
     #[test]

@@ -394,7 +394,7 @@ fn a_dev_hub_files_in_the_override_repository_only_with_an_accepted_api_and_is_o
     let mut ana = Client::connect(&hub.url, &signed_up(&hub, "ana@example.test"));
     reviewed_send(&mut ana, problem("Crash on launch", "It closes."), json!({})).unwrap();
     let posts: Vec<String> = fake.github.requests().into_iter().filter(|r| r.method == "POST").map(|r| r.path).collect();
-    assert_eq!(posts, ["/repos/octo-labs/tracker/issues"]);
+    assert_eq!(posts, ["/repos/octo-labs/tracker/issues", "/repos/octo-labs/tracker/issues/1/labels"]);
 }
 
 #[test]
@@ -711,6 +711,7 @@ fn try_again_reuses_the_failed_row_finds_what_a_timed_out_send_filed_and_counts_
     assert_eq!((again["id"].clone(), again["state"].clone(), again["issue"].clone()), (json!(id), json!({ "state": "open" }), json!(8)), "{again}");
     assert_eq!(issues(), 1, "the issue the timed-out try filed is the report, and nothing is posted again");
     assert!(fake.github.body(8).ends_with(&format!("report {}", reports::ref_of(&id))));
+    assert_eq!(fake.github.labels(8), ["bug", "from-app", "needs-triage"], "the labels a timed-out try missed go on");
     assert_eq!(left_today(&mut ana), 4, "the row counts once");
     // The same request once more is the same report.
     assert_eq!(reviewed_send(&mut ana, draft, json!({ "request_id": "try-1" })).unwrap()["id"], json!(id));
@@ -783,6 +784,28 @@ fn try_again_as_a_case_after_a_new_issue_timed_out_links_the_filed_issue_and_add
     let again = reviewed_send(&mut ana, case, json!({ "request_id": "try-1" })).unwrap();
     assert_eq!((again["issue"].clone(), again["url"].clone(), again["state"].clone()), (json!(8), json!("https://github.com/acme/app/issues/8"), json!({ "state": "open" })), "{again}");
     assert_eq!((fake.github.issue_count(), fake.posts(), fake.github.comment_bodies(7).len()), (8, (1, 0), 0), "no second issue and no comment on #7");
+    assert_eq!(fake.github.labels(8), ["bug", "from-app", "needs-triage"], "the issue the first try filed gets its labels");
+}
+
+#[test]
+fn try_again_as_a_new_issue_after_a_case_timed_out_links_the_comment_and_labels_nothing() {
+    let fake = Fake::start();
+    fake.github.add_issue_numbered(7, "Diff slow", "The diff takes a minute.");
+    let hub = TestHub::start_reports("reports_again_case", Signup::Open, Policy::default(), false, Default::default(), "127.0.0.1:0", Some(fake.impatient()));
+    let mut ana = Client::connect(&hub.url, &signed_up(&hub, "ana@example.test"));
+
+    // The first try is a case for #7: GitHub adds the comment but answers too late.
+    let draft = problem("Crash on launch", "It closes.");
+    let mut case = draft.clone();
+    case["to_issue"] = json!(7);
+    fake.github.hang_next_post(Duration::from_secs(3));
+    assert_eq!(reviewed_send(&mut ana, case, json!({ "request_id": "try-1" })), could_not_send("GitHub may have filed this report. Check My reports before trying again."));
+    assert_eq!(fake.github.comment_bodies(7).len(), 1, "GitHub added it");
+
+    // Try again as a new issue: the comment the first try added is the report, and #7 gets no labels.
+    let again = reviewed_send(&mut ana, draft, json!({ "request_id": "try-1" })).unwrap();
+    assert_eq!(again["issue"], json!(7), "{again}");
+    assert_eq!((fake.github.issue_count(), fake.github.labels(7).len()), (7, 0), "no new issue, and the issue the comment went on keeps its labels");
 }
 
 #[test]
@@ -1468,7 +1491,7 @@ fn a_dev_hub_with_a_local_fake_and_no_token_variable_files_there_with_its_own_fa
     let sent = reviewed_send(&mut ana, problem("Crash on launch", "It closes."), json!({})).unwrap();
     assert_eq!((sent["state"].clone(), sent["issue"].clone()), (json!({ "state": "open" }), json!(1)), "{sent}");
     let posts: Vec<String> = fake.github.requests().into_iter().filter(|r| r.method == "POST").map(|r| r.path).collect();
-    assert_eq!(posts, ["/repos/FelipeGazapina/pinned/issues"], "filed on the local fake, under pinned's own name");
+    assert_eq!(posts, ["/repos/FelipeGazapina/pinned/issues", "/repos/FelipeGazapina/pinned/issues/1/labels"], "filed on the local fake, under pinned's own name");
     let tokens = fake.github.tokens();
     assert!(!tokens.is_empty() && tokens.iter().all(|t| t == DEV_HUB_TOKEN), "{tokens:?}");
 }
@@ -1537,4 +1560,19 @@ fn a_dev_hub_with_the_token_variable_and_no_local_fake_has_reporting_off_and_cal
     assert_eq!(reached.load(Ordering::SeqCst), 0, "no call left the hub: {}", hub.said());
     let said = hub.said();
     assert!(!said.contains("ghp_invented") && !said.contains("invented-for-this-test"), "{said}");
+}
+
+#[test]
+fn a_report_github_would_not_label_is_filed_and_the_answer_says_so() {
+    let fake = Fake::start();
+    fake.github.refuse_labels(403);
+    let hub = reporting("reports_unlabeled", Some(&fake));
+    let token = signed_up(&hub, "ana@example.test");
+    let mut app = Client::app(&hub.url, &token);
+    app.hub(json!({ "cmd": "unlock", "password": PASSWORD })).unwrap();
+    let sent = reviewed_send(&mut app, problem("Upload stops at 90%", "It stops at 90%."), json!({})).unwrap();
+    assert_eq!((sent["issue"].clone(), fake.posts()), (json!(1), (1, 0)), "{sent}");
+    assert!(fake.github.labels(1).is_empty());
+    let warning = sent["warning"].as_str().unwrap_or_default();
+    assert!(warning.starts_with("Issue #1 was filed without its labels bug, from-app, needs-triage: "), "{sent}");
 }

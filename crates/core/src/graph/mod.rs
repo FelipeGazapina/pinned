@@ -15,7 +15,7 @@ pub mod migrate;
 pub mod project;
 pub mod runner;
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, JsonSchema)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, JsonSchema)]
 #[serde(transparent)]
 pub struct NodeId(pub String);
 
@@ -33,6 +33,10 @@ impl PortId {
     pub const FALLBACK: &'static str = "fallback";
     /// A `Gate::Decide` node's port when no choice may take the message.
     pub const NOWHERE: &'static str = "nowhere";
+    /// An approve node's port when the person rejects. Approval takes `out`.
+    pub const REJECTED: &'static str = "rejected";
+    /// An approve node's port when nobody answers in time.
+    pub const EXPIRED: &'static str = "expired";
 }
 
 /// Invariants, checked by `Graph::validate` at save:
@@ -158,6 +162,16 @@ pub enum NodeKind {
         #[serde(default)]
         mode: crate::bunny::AccessMode,
     },
+    /// Stops the run until a person approves or rejects it: `text` is what they read, filled from
+    /// the run like a reply. `out` runs on approval, `rejected` on a rejection, and `expired` when
+    /// nobody answers within `timeout_minutes`.
+    #[serde(rename_all = "camelCase")]
+    Approve {
+        #[serde(default)]
+        text: String,
+        #[serde(default = "default_approve_timeout")]
+        timeout_minutes: u32,
+    },
     /// Walks another connector's graph inside this run, with this run's session.
     Call { workflow: String },
     /// Ends this branch on purpose. A port with no edge also ends its branch.
@@ -197,6 +211,25 @@ pub struct SessionSetup {
     /// Instructions sent before the subject; empty inherits the owner's.
     #[serde(default)]
     pub instructions: String,
+    /// What the session reports when it finishes, as `vars.outcome`: the step asks it to run
+    /// `pinned run set outcome <one of these>`, and a switch on `vars.outcome` takes the path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outcomes: Vec<String>,
+}
+
+impl SessionSetup {
+    /// The step's text, with the ask to report one of `outcomes` when it has any.
+    pub fn prompt_with_outcomes(&self) -> String {
+        let outcomes: Vec<&str> = self.outcomes.iter().map(|o| o.trim()).filter(|o| !o.is_empty()).collect();
+        if outcomes.is_empty() {
+            return self.prompt.clone();
+        }
+        let ask = format!(
+            "When you finish this step, report how it went by running `pinned run set outcome <value>`, where <value> is exactly one of: {}. The workflow picks its next step from it.",
+            outcomes.join(", ")
+        );
+        if self.prompt.trim().is_empty() { ask } else { format!("{}\n\n{ask}", self.prompt) }
+    }
 }
 
 /// The trigger kinds, without the routing a fixed-pipeline `SlackMessage` carried in `Decide`.
@@ -286,6 +319,30 @@ pub struct Join {
     pub window_minutes: u32,
 }
 
+/// What a switch's `value` may read: the run's data that templates fill.
+pub const SWITCH_ROOTS: [&str; 5] = ["trigger", "triggers", "answers", "issue", "vars"];
+
+fn check_cases(node: &Node, switch: &Switch) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for case in &switch.cases {
+        if case.id.0 == PortId::OUT {
+            return Err(format!("\"{}\" uses the port \"out\", which is the otherwise port", node.name));
+        }
+        if !seen.insert(case.id.0.clone()) {
+            return Err(format!("\"{}\" repeats the port \"{}\"", node.name, case.id.0));
+        }
+    }
+    Ok(())
+}
+
+/// A day: how long an approve step waits when it names no time.
+pub fn default_approve_timeout() -> u32 {
+    24 * 60
+}
+
+/// The most an approve step may wait: a week.
+pub const APPROVE_TIMEOUT_MAX: u32 = 7 * 24 * 60;
+
 impl Default for Join {
     fn default() -> Self {
         Self { match_by: JoinMatch::default(), window_minutes: default_join_window() }
@@ -355,12 +412,19 @@ pub enum Gate {
     Decide { unsure_below: f64, page_at: f64 },
 }
 
-/// Reads one answer from `classify` and takes the first case that matches, ignoring ASCII case.
+/// Reads one answer from `classify`, or the run's value at `value`, and takes the first case that
+/// matches, ignoring ASCII case.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Switch {
+    /// Empty, with `question`, on a switch that reads `value`. Required on the wire: older apps send it.
     pub classify: NodeId,
     pub question: String,
+    /// A path into the run's data, as a template names it without braces: `vars.outcome`,
+    /// `trigger.title`, `answers.kind`, `issue.identifier`. Set, the switch reads it and asks no
+    /// classify; empty, it reads `classify`'s answer to `question`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub value: String,
     /// In order. The first `equals` that matches the answer wins.
     pub cases: Vec<Case>,
 }
@@ -440,6 +504,11 @@ impl NodeKind {
             NodeKind::Talk { .. } | NodeKind::Session { .. } => {
                 vec![out_port(), Port { id: PortId(PortId::ERROR.into()), label: "error".into() }]
             }
+            NodeKind::Approve { .. } => vec![
+                Port { id: PortId(PortId::OUT.into()), label: "approved".into() },
+                Port { id: PortId(PortId::REJECTED.into()), label: "rejected".into() },
+                Port { id: PortId(PortId::EXPIRED.into()), label: "expired".into() },
+            ],
             NodeKind::Stop => Vec::new(),
             NodeKind::Classify(classify) => classify_ports(classify),
             NodeKind::Switch(switch) => switch_ports(switch),
@@ -495,6 +564,11 @@ impl Graph {
                 }
                 if tables.as_ref().is_some_and(Vec::is_empty) {
                     return Err(format!("\"{}\" limits Convex to no tables: pick some, or all tables", node.name));
+                }
+            }
+            if let NodeKind::Approve { timeout_minutes, .. } = &node.kind {
+                if !(1..=APPROVE_TIMEOUT_MAX).contains(timeout_minutes) {
+                    return Err(format!("\"{}\" must wait between 1 minute and a week ({APPROVE_TIMEOUT_MAX} minutes)", node.name));
                 }
             }
             if let NodeKind::BunnyStorage { prefix, .. } = &node.kind {
@@ -698,6 +772,18 @@ impl Graph {
     }
 
     fn check_switch(&self, node: &Node, switch: &Switch) -> Result<(), String> {
+        if !switch.value.trim().is_empty() {
+            let root = switch.value.trim().split('.').next().unwrap_or_default();
+            if !SWITCH_ROOTS.contains(&root) || !switch.value.contains('.') {
+                return Err(format!(
+                    "\"{}\" reads \"{}\": name a value under {}",
+                    node.name,
+                    switch.value,
+                    SWITCH_ROOTS.map(|r| format!("{r}.")).join(", ")
+                ));
+            }
+            return check_cases(node, switch);
+        }
         let Some(target) = self.node(&switch.classify) else {
             return Err(format!("\"{}\" switches on \"{}\", which is not a node", node.name, switch.classify.0));
         };
@@ -707,16 +793,7 @@ impl Graph {
         if !classify.questions.iter().any(|question| question.name == switch.question) {
             return Err(format!("\"{}\" switches on \"{}\", which \"{}\" does not ask", node.name, switch.question, target.name));
         }
-        let mut seen = BTreeSet::new();
-        for case in &switch.cases {
-            if case.id.0 == PortId::OUT {
-                return Err(format!("\"{}\" uses the port \"out\", which is the otherwise port", node.name));
-            }
-            if !seen.insert(case.id.0.clone()) {
-                return Err(format!("\"{}\" repeats the port \"{}\"", node.name, case.id.0));
-            }
-        }
-        Ok(())
+        check_cases(node, switch)
     }
 
     pub fn triggers(&self) -> Vec<&Node> {
@@ -807,6 +884,30 @@ mod tests {
     }
 
     #[test]
+    fn a_switch_on_a_run_value_needs_no_classify_and_a_known_root() {
+        let switch = |value: &str| Node {
+            id: NodeId("route".into()),
+            name: "Route".into(),
+            position: [0, 0],
+            group_name: None,
+            kind: NodeKind::Switch(Switch { classify: NodeId::default(), question: String::new(), value: value.into(), cases: vec![Case { id: PortId("done".into()), equals: "done".into() }] }),
+        };
+        let graph = |value: &str| Graph {
+            nodes: vec![Node { id: NodeId("t".into()), name: "T".into(), position: [0, 0], group_name: None, kind: NodeKind::Trigger { watch: Watch::Manual } }, switch(value)],
+            edges: vec![Edge { from: NodeId("t".into()), port: PortId("out".into()), to: NodeId("route".into()) }],
+        };
+        let none = BTreeSet::new();
+        for value in ["vars.outcome", "trigger.title", "answers.kind", "issue.identifier", "triggers.linear.title"] {
+            assert_eq!(graph(value).validate(&|_| true, &none), Ok(()), "{value}");
+        }
+        for value in ["outcome", "secrets.key", "vars"] {
+            assert!(graph(value).validate(&|_| true, &none).is_err_and(|e| e.contains("name a value under trigger., triggers., answers., issue., vars.")), "{value}");
+        }
+        let old: Switch = serde_json::from_value(serde_json::json!({ "classify": "c", "question": "q", "cases": [] })).unwrap();
+        assert_eq!((old.value.as_str(), serde_json::to_value(&old).unwrap().get("value")), ("", None), "a classify switch is stored as before");
+    }
+
+    #[test]
     fn ports_follow_the_node() {
         let error = || Port { id: PortId("error".into()), label: "error".into() };
         let out = || Port { id: PortId("out".into()), label: "out".into() };
@@ -815,6 +916,10 @@ mod tests {
         assert_eq!(NodeKind::StagePicked.ports(), vec![out()]);
         assert_eq!(NodeKind::Join(Join::default()).ports(), vec![out()]);
         assert_eq!(NodeKind::Stop.ports(), vec![]);
+        let approve = NodeKind::Approve { text: String::new(), timeout_minutes: 60 };
+        assert_eq!(approve.ports().into_iter().map(|p| (p.id.0, p.label)).collect::<Vec<_>>(), [("out".into(), "approved".into()), ("rejected".into(), "rejected".into()), ("expired".into(), "expired".into())]);
+        let stored: NodeKind = serde_json::from_value(serde_json::json!({ "type": "approve" })).unwrap();
+        assert_eq!(stored, NodeKind::Approve { text: String::new(), timeout_minutes: 24 * 60 }, "an approve step with no time waits a day");
         assert_eq!(NodeKind::ConvexData { connection: String::new(), tables: None }.ports(), vec![out()], "reading Convex has one way on");
         assert_eq!(NodeKind::BunnyStorage { zone: String::new(), prefix: String::new(), mode: crate::bunny::AccessMode::ReadWrite }.ports(), vec![out()]);
         assert_eq!(
@@ -838,6 +943,7 @@ mod tests {
             NodeKind::Switch(Switch {
                 classify: NodeId("ask".into()),
                 question: "agent".into(),
+                value: String::new(),
                 cases: vec![Case { id: PortId("no".into()), equals: "no".into() }],
             })
             .ports(),
@@ -1063,6 +1169,7 @@ mod tests {
         NodeKind::Switch(Switch {
             classify: NodeId(classify_id.into()),
             question: question.into(),
+            value: String::new(),
             cases: cases.iter().map(|(id, equals)| Case { id: PortId((*id).into()), equals: (*equals).into() }).collect(),
         })
     }
