@@ -542,3 +542,49 @@ test("a stopped global Orchestrator with an empty composer still starts its sess
   assert.deepEqual(r.starts, ["global"]);
   assert.deepEqual(r.calls, []);
 });
+
+test("an older host that refuses the prompt to a stopped global Orchestrator starts it instead and keeps the draft", async () => {
+  const r = rig();
+  const tab = open(r, stopped());
+  r.script.prompt = () => Promise.reject("tab global has no running session");
+  await typeAndSend(r, "Where were we?");
+  assert.deepEqual(r.starts, ["global"]);
+  assert.equal(r.prompt.value, "Where were we?", "the draft stays in the box");
+  assert.deepEqual(rows(r, tab), []);
+  assert.equal(r.composer.dataset.sending, undefined);
+});
+
+test("any other refusal to a stopped global Orchestrator does not start it", async () => {
+  const r = rig();
+  open(r, stopped());
+  r.script.prompt = () => Promise.reject("hub refused");
+  await typeAndSend(r, "Where were we?");
+  assert.deepEqual(r.starts, []);
+  assert.deepEqual(r.notes.at(-1), { text: "hub refused", error: true });
+});
+
+test("a stopped global Orchestrator skips a stale menu and claude's dialog, and sends the prompt", async () => {
+  const r = rig();
+  const tab = open(r, stopped());
+  tab.menu = { question: "Pick one", options: [{ n: 1, label: "Yes" }] };
+  let dialogs = 0;
+  r.closeClaudeDialog = async () => {
+    dialogs++;
+    return false;
+  };
+  await typeAndSend(r, "Where were we?");
+  assert.equal(dialogs, 0);
+  assert.deepEqual(promptCalls(r).map((c) => c.text), ["Where were we?"]);
+});
+
+test("a throw while closing claude's dialog still clears the sending flag", async () => {
+  const r = rig();
+  open(r);
+  r.closeClaudeDialog = async () => {
+    throw new Error("socket closed");
+  };
+  r.prompt.value = "rename the helper";
+  await r.send().catch(() => {});
+  assert.equal(r.composer.dataset.sending, undefined);
+  assert.equal(r.prompt.value, "rename the helper", "the draft is still there");
+});

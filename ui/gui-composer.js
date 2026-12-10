@@ -1265,11 +1265,12 @@ async function send() {
   // A stopped global Orchestrator takes the message as its first prompt; its core starts the session.
   if (!tab.view.running && !(isGlobalOrchestratorTab(tab) && text)) return startTab(tab);
   if (tab.answering || composer.dataset.sending === "true") return;
-  if (tab.menu && menuKind(tab.menu) === "question" && !files.length) {
+  // A stopped tab has no live menu to answer; one still set is stale.
+  if (tab.view.running && tab.menu && menuKind(tab.menu) === "question" && !files.length) {
     const tabs = questionTabs(tab);
     return questionStep(tab, !tabs || tabs.at >= tabs.headers.length - 1 ? "submit" : "next");
   }
-  if (tab.menu) {
+  if (tab.view.running && tab.menu) {
     const menu = tab.menu;
     const chosen = menu.options.find((o) => o.chosen);
     if (!text && freeOption(menu) && chosen && chosen !== freeOption(menu)) return chooseOption(tab, chosen.n, chosen.label);
@@ -1291,13 +1292,11 @@ async function send() {
   const chips = { ...chipsOf(tab) };
   const compactFirst = tab.view.running && !!compactOffer(tab) && !t.keepHistory && !/^\/compact\b/.test(text);
   composer.dataset.sending = "true";
-  if (!(await closeClaudeDialog(tab))) {
-    delete composer.dataset.sending;
-    return showComposerNote("Claude's dialog didn't close. Your message is still here.", true);
-  }
-  clearComposer(tab, false);
-  const row = typed && !typed.startsWith("/") ? raisePending(tab, t, typed) : null;
+  let row = null;
   try {
+    if (tab.view.running && !(await closeClaudeDialog(tab))) return showComposerNote("Claude's dialog didn't close. Your message is still here.", true);
+    clearComposer(tab, false);
+    row = typed && !typed.startsWith("/") ? raisePending(tab, t, typed) : null;
     // claude takes the message typed while it compacts as the next prompt.
     if (compactFirst) await callOn(tab.machine, { cmd: "prompt", tab: tab.view.id, text: "/compact" });
     await callOn(tab.machine, { cmd: "prompt", tab: tab.view.id, text });
@@ -1314,7 +1313,9 @@ async function send() {
       Object.assign(chipsOf(tab), chips);
       saveDraft(tab, draft);
       if (active === tab) prompt.value = draft;
-      showComposerNote(String(e), true);
+      // An older app refuses a prompt to a stopped tab; it starts the session the old way, the draft kept.
+      if (!tab.view.running && OLD_HOST.test(String(e))) startTab(tab);
+      else showComposerNote(String(e), true);
     }
   } finally {
     delete composer.dataset.sending;
@@ -1326,6 +1327,8 @@ async function send() {
 
 /** The hub link dropping with a call out: the message may or may not have reached the machine. */
 const LOST = /lost the connection to the hub/;
+/** An app older than the Orchestrator wake refusing a prompt to a stopped tab. */
+const OLD_HOST = /has no running session/;
 /** A pending row older than this no longer blocks the same words, so a prompt claude dropped can go again. */
 const PENDING_GUARD_MS = 120_000;
 let pendingSeq = 0;
