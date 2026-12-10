@@ -68392,7 +68392,7 @@
             ]
           },
           "WaitingEscalation": {
-            "description": "A held permission in `Waiting`: the id `decide_permission` takes, and who has it now, or\n\"decidido na tela do usuário\" once Claude Code's own dialog has it.",
+            "description": "A held permission in `Waiting`: the id `decide_permission` takes, and who has it now, or\n\"decidido na tela do usuário\" once the user answered Claude Code's own dialog for it.",
             "type": "object",
             "properties": {
               "id": {
@@ -69057,7 +69057,7 @@
             ]
           },
           "WaitingEscalation": {
-            "description": "A held permission in `Waiting`: the id `decide_permission` takes, and who has it now, or\n\"decidido na tela do usuário\" once Claude Code's own dialog has it.",
+            "description": "A held permission in `Waiting`: the id `decide_permission` takes, and who has it now, or\n\"decidido na tela do usuário\" once the user answered Claude Code's own dialog for it.",
             "type": "object",
             "properties": {
               "id": {
