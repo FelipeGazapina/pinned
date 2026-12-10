@@ -89,11 +89,20 @@ pub fn load(file: &Path) -> Vec<Turn> {
 /// `session`'s turns, newest first. Other sessions' lines are read for their session id alone, so
 /// their patches are never parsed.
 pub fn load_session(file: &Path, session: &str) -> Vec<Turn> {
+    load_lines(file, |line| session_of(line).is_some_and(|s| s == session))
+}
+
+/// The line's session id. `append` writes `session` first, so on its lines only that string is read
+/// and the patch after it isn't even scanned.
+fn session_of(line: &str) -> Option<String> {
     #[derive(Deserialize)]
     struct Probe {
         session: String,
     }
-    load_lines(file, |line| serde_json::from_str::<Probe>(line).is_ok_and(|p| p.session == session))
+    match line.strip_prefix("{\"session\":") {
+        Some(rest) => String::deserialize(&mut serde_json::Deserializer::from_str(rest)).ok(),
+        None => serde_json::from_str::<Probe>(line).ok().map(|p| p.session),
+    }
 }
 
 fn load_lines(file: &Path, keep: impl Fn(&str) -> bool) -> Vec<Turn> {
@@ -344,8 +353,9 @@ mod tests {
         std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(b"{\"session\":\"other\",\"files\":\"not a list\",\"patch\":7}\n").unwrap();
         append(&file, &turn("other", 2));
         append(&file, &turn("mine", 3));
+        std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(b"{\"ended\":4,\"session\":\"mine\"}\n{\"ended\":5,\"session\":\"other\"}\n{\"session\":\"mi\\u006ee\",\"ended\":6}\n").unwrap();
         let ended: Vec<u64> = load_session(&file, "mine").into_iter().map(|t| t.ended).collect();
-        assert_eq!(ended, vec![3, 1]);
+        assert_eq!(ended, vec![6, 4, 3, 1]);
         assert_eq!(load_session(&file, "nobody"), vec![]);
         assert_eq!(load_session(Path::new("/nonexistent/h.jsonl"), "mine"), vec![]);
         let _ = std::fs::remove_file(file);
