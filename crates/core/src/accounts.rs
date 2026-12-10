@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -60,10 +60,10 @@ pub struct Spec {
     pub default_home: &'static str,
     pub login: &'static [&'static str],
     pub status: &'static [&'static str],
-    /// A status check that takes longer than this counts as signed out.
+    /// A status check that takes longer than this gives no answer.
     pub status_wait: Duration,
-    /// Reads what the `status` command printed and how it exited.
-    pub parse_status: fn(&Output) -> Status,
+    /// Reads what the `status` command printed and how it exited. None when it printed no answer.
+    pub parse_status: fn(&Output) -> Option<Status>,
     /// Whether pinned's hooks, statusline, MCP config, plugin and `--resume` apply.
     pub harness: bool,
     pub bypass_flag: &'static str,
@@ -260,11 +260,22 @@ impl StatusCache {
         Some(ticket)
     }
 
-    /// Keeps the answer of the refresh `ticket`, unless `id` was forgotten while it asked.
-    pub fn finish(&self, id: &str, ticket: u64, status: Status) {
+    /// Keeps the answer of the refresh `ticket`, unless `id` was forgotten while it asked. A refresh
+    /// the CLI gave no answer leaves what was kept as old as it was, so the next refresh asks again.
+    pub fn finish(&self, id: &str, ticket: u64, status: Option<Status>) {
         let mut known = self.known.lock().unwrap();
-        if let Some(entry) = known.get_mut(id).filter(|entry| entry.asking == Some(ticket)) {
-            *entry = Known { seen: Some((Instant::now(), status)), asking: None };
+        let Some(entry) = known.get_mut(id).filter(|entry| entry.asking == Some(ticket)) else { return };
+        entry.asking = None;
+        if let Some(status) = status {
+            entry.seen = Some((Instant::now(), status));
+        }
+    }
+
+    /// Makes the status kept for `id` `by` older, as if it had been asked that much earlier.
+    #[cfg(test)]
+    pub(crate) fn age(&self, id: &str, by: Duration) {
+        if let Some((at, _)) = self.known.lock().unwrap().get_mut(id).and_then(|entry| entry.seen.as_mut()) {
+            *at -= by;
         }
     }
 }
@@ -561,13 +572,14 @@ impl Accounts {
     }
 
     /// Asks the account's CLI who is signed in. A Go account is signed in while its key
-    /// file holds a key. Its empty home would otherwise look signed out.
-    pub fn status(&self, account: &Account, cli: &Cli, path_env: Option<&str>) -> Status {
+    /// file holds a key. Its empty home would otherwise look signed out. A CLI that isn't installed
+    /// signs no one in. None when the CLI ran out of time or printed no answer.
+    pub fn status(&self, account: &Account, cli: &Cli, path_env: Option<&str>) -> Option<Status> {
         // The CLI keeps its login in the home: this crate's tests stop here in a real home.
         #[cfg(test)]
         crate::machine::refuse_real_home();
         if account.auth == Auth::OpenCodeGo {
-            return Status { signed_in: self.key(account).is_some(), plan: Some("OpenCode Go".into()), ..Status::default() };
+            return Some(Status { signed_in: self.key(account).is_some(), plan: Some("OpenCode Go".into()), ..Status::default() });
         }
         let spec = account.provider.spec();
         let mut cmd = cli.command();
@@ -576,13 +588,18 @@ impl Accounts {
         if let Some(path) = path_env {
             cmd.env("PATH", path);
         }
-        run(cmd, spec.status_wait).map(|out| (spec.parse_status)(&out)).unwrap_or_default()
+        let Ok(child) = cmd.spawn() else { return Some(Status::default()) };
+        waited(child, spec.status_wait).and_then(|out| (spec.parse_status)(&out))
     }
 }
 
 /// Runs `cmd` to its end, or kills it after `wait`. Its output must fit a pipe's buffer.
 pub(crate) fn run(mut cmd: Command, wait: Duration) -> Option<Output> {
-    let mut child = cmd.spawn().ok()?;
+    waited(cmd.spawn().ok()?, wait)
+}
+
+/// The output of `child` once it ends, or None when it took longer than `wait` and was killed.
+fn waited(mut child: Child, wait: Duration) -> Option<Output> {
     let start = Instant::now();
     while child.try_wait().ok()?.is_none() {
         if start.elapsed() > wait {
@@ -611,8 +628,8 @@ fn slug(name: &str) -> String {
     dashed.split('-').filter(|part| !part.is_empty()).collect::<Vec<_>>().join("-")
 }
 
-/// `claude auth status` prints JSON whether or not anyone is signed in.
-fn claude_status(out: &Output) -> Status {
+/// `claude auth status` prints JSON whether or not anyone is signed in, so anything else is no answer.
+fn claude_status(out: &Output) -> Option<Status> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Reported {
@@ -622,23 +639,21 @@ fn claude_status(out: &Output) -> Status {
         org_name: Option<String>,
         subscription_type: Option<String>,
     }
-    match serde_json::from_slice::<Reported>(&out.stdout) {
-        Ok(r) => Status { signed_in: r.logged_in, email: r.email, org: r.org_name, plan: r.subscription_type },
-        Err(_) => Status::default(),
-    }
+    let r = serde_json::from_slice::<Reported>(&out.stdout).ok()?;
+    Some(Status { signed_in: r.logged_in, email: r.email, org: r.org_name, plan: r.subscription_type })
 }
 
 /// `codex login status` says only how it is signed in, and exits 1 when it isn't.
-fn codex_status(out: &Output) -> Status {
-    Status { signed_in: out.status.success(), ..Status::default() }
+fn codex_status(out: &Output) -> Option<Status> {
+    Some(Status { signed_in: out.status.success(), ..Status::default() })
 }
 
 /// `cursor-agent status` prints `✓ Logged in as <email>` when the built-in account is signed in.
-fn cursor_status(out: &Output) -> Status {
+fn cursor_status(out: &Output) -> Option<Status> {
     let text = String::from_utf8_lossy(&out.stdout);
     let signed_in = out.status.success() && text.to_ascii_lowercase().contains("logged in");
     let email = text.split(" as ").nth(1).and_then(|rest| rest.split_whitespace().next()).filter(|s| s.contains('@')).map(str::to_owned);
-    Status { signed_in, email, ..Status::default() }
+    Some(Status { signed_in, email, ..Status::default() })
 }
 
 #[cfg(test)]
@@ -899,14 +914,35 @@ echo "✓ Logged in as ana@acme.dev""#);
         let status = |id: &str, bin: &Path| accounts.status(&accounts.get(id).unwrap(), &Cli::from(bin.to_owned()), None);
         assert_eq!(
             status("claude", &claude),
-            Status { signed_in: true, email: Some("ana@acme.dev".into()), org: Some("Acme".into()), plan: Some("max".into()) }
+            Some(Status { signed_in: true, email: Some("ana@acme.dev".into()), org: Some("Acme".into()), plan: Some("max".into()) })
         );
-        assert_eq!(status("work", &claude), Status::default());
-        assert_eq!(status("codex", &codex), Status { signed_in: true, ..Status::default() });
-        assert_eq!(status("side", &codex), Status::default());
-        assert_eq!(status("cursor", &cursor), Status { signed_in: true, email: Some("ana@acme.dev".into()), ..Status::default() });
-        assert_eq!(status("claude", &dir.join("missing")), Status::default(), "a CLI that isn't installed signs no one in");
+        assert_eq!(status("work", &claude), Some(Status::default()));
+        assert_eq!(status("codex", &codex), Some(Status { signed_in: true, ..Status::default() }));
+        assert_eq!(status("side", &codex), Some(Status::default()));
+        assert_eq!(status("cursor", &cursor), Some(Status { signed_in: true, email: Some("ana@acme.dev".into()), ..Status::default() }));
+        assert_eq!(status("claude", &dir.join("missing")), Some(Status::default()), "a CLI that isn't installed signs no one in");
+        let failing = script(&dir, "failing", "echo 'API Error: 500' >&2; exit 1");
+        assert_eq!(status("claude", &failing), None, "a CLI that printed no answer gives none");
+        let hung = script(&dir, "hung", "exec sleep 30");
+        let started = Instant::now();
+        assert_eq!(status("claude", &hung), None, "a CLI that ran out of time gives no answer");
+        assert!(started.elapsed() < STATUS_WAIT + Duration::from_secs(5), "the hung CLI was killed after its wait");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_refresh_keeps_only_an_answer() {
+        let cache = StatusCache::default();
+        let signed_in = Status { signed_in: true, ..Status::default() };
+        let ticket = cache.claim("work", STATUS_FRESH).unwrap();
+        cache.finish("work", ticket, Some(Status::default()));
+        cache.age("work", STATUS_FRESH);
+        let ticket = cache.claim("work", STATUS_FRESH).expect("a status five minutes old is asked again");
+        cache.finish("work", ticket, None);
+        assert_eq!(cache.get("work"), Some(Status::default()), "no answer keeps the one before");
+        let ticket = cache.claim("work", STATUS_FRESH).expect("no answer is asked again at once");
+        cache.finish("work", ticket, Some(signed_in.clone()));
+        assert_eq!((cache.get("work"), cache.claim("work", STATUS_FRESH)), (Some(signed_in), None));
     }
 
     #[test]
@@ -942,13 +978,13 @@ echo "✓ Logged in as ana@acme.dev""#);
         assert_eq!(accounts.set_key(&go, "  ").unwrap_err(), "OpenCode Go needs an API key");
         let login = accounts.add(Provider::Claude, "Work", Auth::Login).unwrap();
         assert_eq!(accounts.set_key(&login, "oc_sk_test").unwrap_err(), "only an OpenCode Go account takes an API key");
-        assert!(!accounts.status(&go, &PathBuf::from("missing").into(), None).signed_in);
+        assert!(!accounts.status(&go, &PathBuf::from("missing").into(), None).unwrap().signed_in);
         accounts.set_key(&go, "  oc_sk_test \n").unwrap();
         assert_eq!(accounts.key(&go).as_deref(), Some("oc_sk_test"));
-        assert!(accounts.status(&go, &PathBuf::from("missing").into(), None).signed_in);
+        assert!(accounts.status(&go, &PathBuf::from("missing").into(), None).unwrap().signed_in);
         let saved = std::fs::read_to_string(dir.join(FILE)).unwrap();
         assert!(!saved.contains("oc_sk_test"), "the key was written into accounts.json");
-        let view = View::new(go.clone(), accounts.status(&go, &PathBuf::from("missing").into(), None));
+        let view = View::new(go.clone(), accounts.status(&go, &PathBuf::from("missing").into(), None).unwrap());
         assert_eq!(view.provider_name, "OpenCode Go");
         assert!(!serde_json::to_string(&view).unwrap().contains("oc_sk_test"));
         #[cfg(unix)]
