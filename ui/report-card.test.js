@@ -31,6 +31,14 @@ test("a report's title is its first heading, and its summary the prose under it,
   assert.deepEqual(digest("**Feito:**\n- PR #12 aberto\n- CI verde"), { title: "Feito", summary: "PR #12 aberto; CI verde" });
 });
 
+test("underscores inside a name stay, and only an underscore around words is emphasis", () => {
+  assert.deepEqual(digest("Changed approve_every_pr in crates/core/src/global_orchestrator.rs. Set `auto_merge` and _snake_case_ on."), {
+    title: "Changed approve_every_pr in crates/core/src/global_orchestrator.rs.",
+    summary: "Set auto_merge and snake_case on.",
+  });
+  assert.equal(digest("Ran __init__ and _it worked_.").title, "Ran init and it worked.");
+});
+
 test("without a heading the first sentence is the title and the rest is the summary", () => {
   assert.deepEqual(digest("Published v2. Wrote the changelog.\nCI is green."), { title: "Published v2.", summary: "Wrote the changelog. CI is green." });
   assert.deepEqual(digest("Fechei o PR #12"), { title: "Fechei o PR #12", summary: "" });

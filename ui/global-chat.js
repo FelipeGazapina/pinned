@@ -31,12 +31,13 @@ function reportFoldLabel(blocks) {
 }
 
 /** A report's line of markdown as plain words: no heading or list mark, emphasis, code ticks or
- * link targets. */
+ * link targets. An underscore inside a word, as in `approve_every_pr`, is the word's own. */
 const plainLine = (line) =>
   line
     .replace(/^\s*(?:#{1,6}\s+|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+|>\s*)/, "")
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/(\*\*|__|\*|_|~~|`)(\S(?:.*?\S)?)\1/g, "$2")
+    .replace(/(\*\*|\*|~~|`)(\S(?:.*?\S)?)\1/g, "$2")
+    .replace(/(?<![\p{L}\p{N}_])(__|_)(\S(?:.*?\S)?)\1(?![\p{L}\p{N}_])/gu, "$2")
     .replace(/\s+/g, " ")
     .trim();
 
