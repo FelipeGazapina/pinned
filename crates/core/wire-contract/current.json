@@ -6610,6 +6610,37 @@
                 ]
               },
               {
+                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.\n`ask` names the request answered (`WorkflowApproval::ask`).",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "decide_workflow_approval"
+                  },
+                  "run": {
+                    "type": "string"
+                  },
+                  "node": {
+                    "type": "string"
+                  },
+                  "ask": {
+                    "type": "integer",
+                    "format": "uint",
+                    "minimum": 0
+                  },
+                  "approve": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "run",
+                  "node",
+                  "ask",
+                  "approve"
+                ]
+              },
+              {
                 "description": "Kept for older apps, whose Generate with AI button still sends it. The hub answers an error: an agent creates a workflow with `save_connector`.",
                 "type": "object",
                 "properties": {
@@ -10408,6 +10439,31 @@
                 ]
               },
               {
+                "description": "Stops the run until a person approves or rejects it: `text` is what they read, filled from\nthe run like a reply. `out` runs on approval, `rejected` on a rejection, and `expired` when\nnobody answers within `timeout_minutes`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "approve"
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "timeoutMinutes": {
+                    "type": "integer",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "default": 1440
+                  }
+                },
+                "required": [
+                  "type",
+                  "text",
+                  "timeoutMinutes"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -10941,13 +10997,18 @@
             ]
           },
           "Switch": {
-            "description": "Reads one answer from `classify` and takes the first case that matches, ignoring ASCII case.",
+            "description": "Reads one answer from `classify`, or the run's value at `value`, and takes the first case that\nmatches, ignoring ASCII case.",
             "type": "object",
             "properties": {
               "classify": {
+                "description": "Empty, with `question`, on a switch that reads `value`. Required on the wire: older apps send it.",
                 "type": "string"
               },
               "question": {
+                "type": "string"
+              },
+              "value": {
+                "description": "A path into the run's data, as a template names it without braces: `vars.outcome`,\n`trigger.title`, `answers.kind`, `issue.identifier`. Set, the switch reads it and asks no\nclassify; empty, it reads `classify`'s answer to `question`.",
                 "type": "string"
               },
               "cases": {
@@ -11012,6 +11073,13 @@
                 "description": "Instructions sent before the subject; empty inherits the owner's.",
                 "type": "string",
                 "default": ""
+              },
+              "outcomes": {
+                "description": "What the session reports when it finishes, as `vars.outcome`: the step asks it to run\n`pinned run set outcome <one of these>`, and a switch on `vars.outcome` takes the path.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             },
             "required": [
@@ -22730,6 +22798,37 @@
                 ]
               },
               {
+                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.\n`ask` names the request answered (`WorkflowApproval::ask`).",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "decide_workflow_approval"
+                  },
+                  "run": {
+                    "type": "string"
+                  },
+                  "node": {
+                    "type": "string"
+                  },
+                  "ask": {
+                    "type": "integer",
+                    "format": "uint",
+                    "minimum": 0
+                  },
+                  "approve": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "run",
+                  "node",
+                  "ask",
+                  "approve"
+                ]
+              },
+              {
                 "description": "Kept for older apps, whose Generate with AI button still sends it. The hub answers an error: an agent creates a workflow with `save_connector`.",
                 "type": "object",
                 "properties": {
@@ -26442,6 +26541,29 @@
                 ]
               },
               {
+                "description": "Stops the run until a person approves or rejects it: `text` is what they read, filled from\nthe run like a reply. `out` runs on approval, `rejected` on a rejection, and `expired` when\nnobody answers within `timeout_minutes`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "approve"
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "timeoutMinutes": {
+                    "type": "integer",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "default": 1440
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -26954,13 +27076,18 @@
             ]
           },
           "Switch": {
-            "description": "Reads one answer from `classify` and takes the first case that matches, ignoring ASCII case.",
+            "description": "Reads one answer from `classify`, or the run's value at `value`, and takes the first case that\nmatches, ignoring ASCII case.",
             "type": "object",
             "properties": {
               "classify": {
+                "description": "Empty, with `question`, on a switch that reads `value`. Required on the wire: older apps send it.",
                 "type": "string"
               },
               "question": {
+                "type": "string"
+              },
+              "value": {
+                "description": "A path into the run's data, as a template names it without braces: `vars.outcome`,\n`trigger.title`, `answers.kind`, `issue.identifier`. Set, the switch reads it and asks no\nclassify; empty, it reads `classify`'s answer to `question`.",
                 "type": "string"
               },
               "cases": {
@@ -27025,6 +27152,13 @@
                 "description": "Instructions sent before the subject; empty inherits the owner's.",
                 "type": "string",
                 "default": ""
+              },
+              "outcomes": {
+                "description": "What the session reports when it finishes, as `vars.outcome`: the step asks it to run\n`pinned run set outcome <one of these>`, and a switch on `vars.outcome` takes the path.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             }
           },
@@ -34412,6 +34546,37 @@
                 ]
               },
               {
+                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.\n`ask` names the request answered (`WorkflowApproval::ask`).",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "decide_workflow_approval"
+                  },
+                  "run": {
+                    "type": "string"
+                  },
+                  "node": {
+                    "type": "string"
+                  },
+                  "ask": {
+                    "type": "integer",
+                    "format": "uint",
+                    "minimum": 0
+                  },
+                  "approve": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "run",
+                  "node",
+                  "ask",
+                  "approve"
+                ]
+              },
+              {
                 "description": "Kept for older apps, whose Generate with AI button still sends it. The hub answers an error: an agent creates a workflow with `save_connector`.",
                 "type": "object",
                 "properties": {
@@ -38184,6 +38349,31 @@
                 ]
               },
               {
+                "description": "Stops the run until a person approves or rejects it: `text` is what they read, filled from\nthe run like a reply. `out` runs on approval, `rejected` on a rejection, and `expired` when\nnobody answers within `timeout_minutes`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "approve"
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "timeoutMinutes": {
+                    "type": "integer",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "default": 1440
+                  }
+                },
+                "required": [
+                  "type",
+                  "text",
+                  "timeoutMinutes"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -38717,13 +38907,18 @@
             ]
           },
           "Switch": {
-            "description": "Reads one answer from `classify` and takes the first case that matches, ignoring ASCII case.",
+            "description": "Reads one answer from `classify`, or the run's value at `value`, and takes the first case that\nmatches, ignoring ASCII case.",
             "type": "object",
             "properties": {
               "classify": {
+                "description": "Empty, with `question`, on a switch that reads `value`. Required on the wire: older apps send it.",
                 "type": "string"
               },
               "question": {
+                "type": "string"
+              },
+              "value": {
+                "description": "A path into the run's data, as a template names it without braces: `vars.outcome`,\n`trigger.title`, `answers.kind`, `issue.identifier`. Set, the switch reads it and asks no\nclassify; empty, it reads `classify`'s answer to `question`.",
                 "type": "string"
               },
               "cases": {
@@ -38788,6 +38983,13 @@
                 "description": "Instructions sent before the subject; empty inherits the owner's.",
                 "type": "string",
                 "default": ""
+              },
+              "outcomes": {
+                "description": "What the session reports when it finishes, as `vars.outcome`: the step asks it to run\n`pinned run set outcome <one of these>`, and a switch on `vars.outcome` takes the path.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             },
             "required": [
@@ -47283,6 +47485,37 @@
                 ]
               },
               {
+                "description": "`null`: a person's answer to the approve step `node` that workflow run `run` waits on\n(`Check::approvals`). Only the user's app sends it: a machine's session never decides.\n`ask` names the request answered (`WorkflowApproval::ask`).",
+                "type": "object",
+                "properties": {
+                  "cmd": {
+                    "type": "string",
+                    "const": "decide_workflow_approval"
+                  },
+                  "run": {
+                    "type": "string"
+                  },
+                  "node": {
+                    "type": "string"
+                  },
+                  "ask": {
+                    "type": "integer",
+                    "format": "uint",
+                    "minimum": 0
+                  },
+                  "approve": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "cmd",
+                  "run",
+                  "node",
+                  "ask",
+                  "approve"
+                ]
+              },
+              {
                 "description": "Kept for older apps, whose Generate with AI button still sends it. The hub answers an error: an agent creates a workflow with `save_connector`.",
                 "type": "object",
                 "properties": {
@@ -50969,6 +51202,29 @@
                 ]
               },
               {
+                "description": "Stops the run until a person approves or rejects it: `text` is what they read, filled from\nthe run like a reply. `out` runs on approval, `rejected` on a rejection, and `expired` when\nnobody answers within `timeout_minutes`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "approve"
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "timeoutMinutes": {
+                    "type": "integer",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "default": 1440
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -51481,13 +51737,18 @@
             ]
           },
           "Switch": {
-            "description": "Reads one answer from `classify` and takes the first case that matches, ignoring ASCII case.",
+            "description": "Reads one answer from `classify`, or the run's value at `value`, and takes the first case that\nmatches, ignoring ASCII case.",
             "type": "object",
             "properties": {
               "classify": {
+                "description": "Empty, with `question`, on a switch that reads `value`. Required on the wire: older apps send it.",
                 "type": "string"
               },
               "question": {
+                "type": "string"
+              },
+              "value": {
+                "description": "A path into the run's data, as a template names it without braces: `vars.outcome`,\n`trigger.title`, `answers.kind`, `issue.identifier`. Set, the switch reads it and asks no\nclassify; empty, it reads `classify`'s answer to `question`.",
                 "type": "string"
               },
               "cases": {
@@ -51552,6 +51813,13 @@
                 "description": "Instructions sent before the subject; empty inherits the owner's.",
                 "type": "string",
                 "default": ""
+              },
+              "outcomes": {
+                "description": "What the session reports when it finishes, as `vars.outcome`: the step asks it to run\n`pinned run set outcome <one of these>`, and a switch on `vars.outcome` takes the path.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             }
           },
@@ -60783,6 +61051,31 @@
                 ]
               },
               {
+                "description": "Stops the run until a person approves or rejects it: `text` is what they read, filled from\nthe run like a reply. `out` runs on approval, `rejected` on a rejection, and `expired` when\nnobody answers within `timeout_minutes`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "approve"
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "timeoutMinutes": {
+                    "type": "integer",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "default": 1440
+                  }
+                },
+                "required": [
+                  "type",
+                  "text",
+                  "timeoutMinutes"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -61316,13 +61609,18 @@
             ]
           },
           "Switch": {
-            "description": "Reads one answer from `classify` and takes the first case that matches, ignoring ASCII case.",
+            "description": "Reads one answer from `classify`, or the run's value at `value`, and takes the first case that\nmatches, ignoring ASCII case.",
             "type": "object",
             "properties": {
               "classify": {
+                "description": "Empty, with `question`, on a switch that reads `value`. Required on the wire: older apps send it.",
                 "type": "string"
               },
               "question": {
+                "type": "string"
+              },
+              "value": {
+                "description": "A path into the run's data, as a template names it without braces: `vars.outcome`,\n`trigger.title`, `answers.kind`, `issue.identifier`. Set, the switch reads it and asks no\nclassify; empty, it reads `classify`'s answer to `question`.",
                 "type": "string"
               },
               "cases": {
@@ -61387,6 +61685,13 @@
                 "description": "Instructions sent before the subject; empty inherits the owner's.",
                 "type": "string",
                 "default": ""
+              },
+              "outcomes": {
+                "description": "What the session reports when it finishes, as `vars.outcome`: the step asks it to run\n`pinned run set outcome <one of these>`, and a switch on `vars.outcome` takes the path.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             },
             "required": [
@@ -62794,6 +63099,29 @@
                 ]
               },
               {
+                "description": "Stops the run until a person approves or rejects it: `text` is what they read, filled from\nthe run like a reply. `out` runs on approval, `rejected` on a rejection, and `expired` when\nnobody answers within `timeout_minutes`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "approve"
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "timeoutMinutes": {
+                    "type": "integer",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "default": 1440
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -63306,13 +63634,18 @@
             ]
           },
           "Switch": {
-            "description": "Reads one answer from `classify` and takes the first case that matches, ignoring ASCII case.",
+            "description": "Reads one answer from `classify`, or the run's value at `value`, and takes the first case that\nmatches, ignoring ASCII case.",
             "type": "object",
             "properties": {
               "classify": {
+                "description": "Empty, with `question`, on a switch that reads `value`. Required on the wire: older apps send it.",
                 "type": "string"
               },
               "question": {
+                "type": "string"
+              },
+              "value": {
+                "description": "A path into the run's data, as a template names it without braces: `vars.outcome`,\n`trigger.title`, `answers.kind`, `issue.identifier`. Set, the switch reads it and asks no\nclassify; empty, it reads `classify`'s answer to `question`.",
                 "type": "string"
               },
               "cases": {
@@ -63377,6 +63710,13 @@
                 "description": "Instructions sent before the subject; empty inherits the owner's.",
                 "type": "string",
                 "default": ""
+              },
+              "outcomes": {
+                "description": "What the session reports when it finishes, as `vars.outcome`: the step asks it to run\n`pinned run set outcome <one of these>`, and a switch on `vars.outcome` takes the path.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             }
           },
@@ -72019,6 +72359,31 @@
                 ]
               },
               {
+                "description": "Stops the run until a person approves or rejects it: `text` is what they read, filled from\nthe run like a reply. `out` runs on approval, `rejected` on a rejection, and `expired` when\nnobody answers within `timeout_minutes`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "approve"
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "timeoutMinutes": {
+                    "type": "integer",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "default": 1440
+                  }
+                },
+                "required": [
+                  "type",
+                  "text",
+                  "timeoutMinutes"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -72552,13 +72917,18 @@
             ]
           },
           "Switch": {
-            "description": "Reads one answer from `classify` and takes the first case that matches, ignoring ASCII case.",
+            "description": "Reads one answer from `classify`, or the run's value at `value`, and takes the first case that\nmatches, ignoring ASCII case.",
             "type": "object",
             "properties": {
               "classify": {
+                "description": "Empty, with `question`, on a switch that reads `value`. Required on the wire: older apps send it.",
                 "type": "string"
               },
               "question": {
+                "type": "string"
+              },
+              "value": {
+                "description": "A path into the run's data, as a template names it without braces: `vars.outcome`,\n`trigger.title`, `answers.kind`, `issue.identifier`. Set, the switch reads it and asks no\nclassify; empty, it reads `classify`'s answer to `question`.",
                 "type": "string"
               },
               "cases": {
@@ -72623,6 +72993,13 @@
                 "description": "Instructions sent before the subject; empty inherits the owner's.",
                 "type": "string",
                 "default": ""
+              },
+              "outcomes": {
+                "description": "What the session reports when it finishes, as `vars.outcome`: the step asks it to run\n`pinned run set outcome <one of these>`, and a switch on `vars.outcome` takes the path.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             },
             "required": [
@@ -72677,11 +73054,106 @@
                   "string",
                   "null"
                 ]
+              },
+              "failed_runs": {
+                "description": "The workflow runs that failed in the last day, newest first, so an app tells its user when\none fails instead of waiting for someone to open the workflow. An older hub leaves it out.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/FailedRun"
+                }
+              },
+              "approvals": {
+                "description": "The approve steps waiting on a person, oldest first: an app asks its user and sends the\nanswer with `decide_workflow_approval`. An older hub leaves it out.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/WorkflowApproval"
+                }
               }
             },
             "required": [
               "at",
               "error"
+            ]
+          },
+          "FailedRun": {
+            "description": "A workflow run that failed: which run, which workflow, why, and when.\n\n`{\"run\":\"c1:gh-7:2026-12-09T13:00:00Z\",\"workflow\":\"c1\",\"workflow_name\":\"Resolve labeled GitHub issues\",\"why\":\"…\",\"at\":\"2026-12-09T13:00:02Z\"}`",
+            "type": "object",
+            "properties": {
+              "run": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              },
+              "workflow_name": {
+                "type": "string"
+              },
+              "why": {
+                "type": "string"
+              },
+              "at": {
+                "description": "RFC 3339 of its last step.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "run",
+              "workflow",
+              "workflow_name",
+              "why",
+              "at"
+            ]
+          },
+          "WorkflowApproval": {
+            "description": "An approve step a run waits on: what the person reads, and until when it waits.\n\n`{\"run\":\"c1:gh-7:…\",\"workflow\":\"c1\",\"workflow_name\":\"Fix issues\",\"node\":\"ok\",\"name\":\"Merge?\",\"text\":\"Merge acme/app#7?\",\"asked_at\":\"2026-12-09T13:00:00Z\",\"ask\":4,\"expires_at\":1796821200}`",
+            "type": "object",
+            "properties": {
+              "run": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              },
+              "workflow_name": {
+                "type": "string"
+              },
+              "node": {
+                "type": "string"
+              },
+              "name": {
+                "description": "The step's name in the workflow.",
+                "type": "string"
+              },
+              "text": {
+                "description": "The step's text, filled from the run.",
+                "type": "string"
+              },
+              "asked_at": {
+                "description": "RFC 3339.",
+                "type": "string"
+              },
+              "ask": {
+                "description": "Names this ask among the run's asks; an answer carries it back.",
+                "type": "integer",
+                "format": "uint",
+                "minimum": 0
+              },
+              "expires_at": {
+                "description": "Unix seconds. Past it the run takes the step's `expired` port.",
+                "type": "integer",
+                "format": "int64"
+              }
+            },
+            "required": [
+              "run",
+              "workflow",
+              "workflow_name",
+              "node",
+              "name",
+              "text",
+              "asked_at",
+              "ask",
+              "expires_at"
             ]
           },
           "BoxAccess": {
@@ -75144,6 +75616,29 @@
                 ]
               },
               {
+                "description": "Stops the run until a person approves or rejects it: `text` is what they read, filled from\nthe run like a reply. `out` runs on approval, `rejected` on a rejection, and `expired` when\nnobody answers within `timeout_minutes`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "approve"
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "timeoutMinutes": {
+                    "type": "integer",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "default": 1440
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -75656,13 +76151,18 @@
             ]
           },
           "Switch": {
-            "description": "Reads one answer from `classify` and takes the first case that matches, ignoring ASCII case.",
+            "description": "Reads one answer from `classify`, or the run's value at `value`, and takes the first case that\nmatches, ignoring ASCII case.",
             "type": "object",
             "properties": {
               "classify": {
+                "description": "Empty, with `question`, on a switch that reads `value`. Required on the wire: older apps send it.",
                 "type": "string"
               },
               "question": {
+                "type": "string"
+              },
+              "value": {
+                "description": "A path into the run's data, as a template names it without braces: `vars.outcome`,\n`trigger.title`, `answers.kind`, `issue.identifier`. Set, the switch reads it and asks no\nclassify; empty, it reads `classify`'s answer to `question`.",
                 "type": "string"
               },
               "cases": {
@@ -75727,6 +76227,13 @@
                 "description": "Instructions sent before the subject; empty inherits the owner's.",
                 "type": "string",
                 "default": ""
+              },
+              "outcomes": {
+                "description": "What the session reports when it finishes, as `vars.outcome`: the step asks it to run\n`pinned run set outcome <one of these>`, and a switch on `vars.outcome` takes the path.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             }
           },
@@ -75770,10 +76277,105 @@
                   "string",
                   "null"
                 ]
+              },
+              "failed_runs": {
+                "description": "The workflow runs that failed in the last day, newest first, so an app tells its user when\none fails instead of waiting for someone to open the workflow. An older hub leaves it out.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/FailedRun"
+                }
+              },
+              "approvals": {
+                "description": "The approve steps waiting on a person, oldest first: an app asks its user and sends the\nanswer with `decide_workflow_approval`. An older hub leaves it out.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/WorkflowApproval"
+                }
               }
             },
             "required": [
               "at"
+            ]
+          },
+          "FailedRun": {
+            "description": "A workflow run that failed: which run, which workflow, why, and when.\n\n`{\"run\":\"c1:gh-7:2026-12-09T13:00:00Z\",\"workflow\":\"c1\",\"workflow_name\":\"Resolve labeled GitHub issues\",\"why\":\"…\",\"at\":\"2026-12-09T13:00:02Z\"}`",
+            "type": "object",
+            "properties": {
+              "run": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              },
+              "workflow_name": {
+                "type": "string"
+              },
+              "why": {
+                "type": "string"
+              },
+              "at": {
+                "description": "RFC 3339 of its last step.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "run",
+              "workflow",
+              "workflow_name",
+              "why",
+              "at"
+            ]
+          },
+          "WorkflowApproval": {
+            "description": "An approve step a run waits on: what the person reads, and until when it waits.\n\n`{\"run\":\"c1:gh-7:…\",\"workflow\":\"c1\",\"workflow_name\":\"Fix issues\",\"node\":\"ok\",\"name\":\"Merge?\",\"text\":\"Merge acme/app#7?\",\"asked_at\":\"2026-12-09T13:00:00Z\",\"ask\":4,\"expires_at\":1796821200}`",
+            "type": "object",
+            "properties": {
+              "run": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              },
+              "workflow_name": {
+                "type": "string"
+              },
+              "node": {
+                "type": "string"
+              },
+              "name": {
+                "description": "The step's name in the workflow.",
+                "type": "string"
+              },
+              "text": {
+                "description": "The step's text, filled from the run.",
+                "type": "string"
+              },
+              "asked_at": {
+                "description": "RFC 3339.",
+                "type": "string"
+              },
+              "ask": {
+                "description": "Names this ask among the run's asks; an answer carries it back.",
+                "type": "integer",
+                "format": "uint",
+                "minimum": 0
+              },
+              "expires_at": {
+                "description": "Unix seconds. Past it the run takes the step's `expired` port.",
+                "type": "integer",
+                "format": "int64"
+              }
+            },
+            "required": [
+              "run",
+              "workflow",
+              "workflow_name",
+              "node",
+              "name",
+              "text",
+              "asked_at",
+              "ask",
+              "expires_at"
             ]
           },
           "BoxAccess": {
@@ -86023,6 +86625,31 @@
                 ]
               },
               {
+                "description": "Stops the run until a person approves or rejects it: `text` is what they read, filled from\nthe run like a reply. `out` runs on approval, `rejected` on a rejection, and `expired` when\nnobody answers within `timeout_minutes`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "approve"
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "timeoutMinutes": {
+                    "type": "integer",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "default": 1440
+                  }
+                },
+                "required": [
+                  "type",
+                  "text",
+                  "timeoutMinutes"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -86556,13 +87183,18 @@
             ]
           },
           "Switch": {
-            "description": "Reads one answer from `classify` and takes the first case that matches, ignoring ASCII case.",
+            "description": "Reads one answer from `classify`, or the run's value at `value`, and takes the first case that\nmatches, ignoring ASCII case.",
             "type": "object",
             "properties": {
               "classify": {
+                "description": "Empty, with `question`, on a switch that reads `value`. Required on the wire: older apps send it.",
                 "type": "string"
               },
               "question": {
+                "type": "string"
+              },
+              "value": {
+                "description": "A path into the run's data, as a template names it without braces: `vars.outcome`,\n`trigger.title`, `answers.kind`, `issue.identifier`. Set, the switch reads it and asks no\nclassify; empty, it reads `classify`'s answer to `question`.",
                 "type": "string"
               },
               "cases": {
@@ -86627,6 +87259,13 @@
                 "description": "Instructions sent before the subject; empty inherits the owner's.",
                 "type": "string",
                 "default": ""
+              },
+              "outcomes": {
+                "description": "What the session reports when it finishes, as `vars.outcome`: the step asks it to run\n`pinned run set outcome <one of these>`, and a switch on `vars.outcome` takes the path.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             },
             "required": [
@@ -86681,11 +87320,106 @@
                   "string",
                   "null"
                 ]
+              },
+              "failed_runs": {
+                "description": "The workflow runs that failed in the last day, newest first, so an app tells its user when\none fails instead of waiting for someone to open the workflow. An older hub leaves it out.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/FailedRun"
+                }
+              },
+              "approvals": {
+                "description": "The approve steps waiting on a person, oldest first: an app asks its user and sends the\nanswer with `decide_workflow_approval`. An older hub leaves it out.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/WorkflowApproval"
+                }
               }
             },
             "required": [
               "at",
               "error"
+            ]
+          },
+          "FailedRun": {
+            "description": "A workflow run that failed: which run, which workflow, why, and when.\n\n`{\"run\":\"c1:gh-7:2026-12-09T13:00:00Z\",\"workflow\":\"c1\",\"workflow_name\":\"Resolve labeled GitHub issues\",\"why\":\"…\",\"at\":\"2026-12-09T13:00:02Z\"}`",
+            "type": "object",
+            "properties": {
+              "run": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              },
+              "workflow_name": {
+                "type": "string"
+              },
+              "why": {
+                "type": "string"
+              },
+              "at": {
+                "description": "RFC 3339 of its last step.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "run",
+              "workflow",
+              "workflow_name",
+              "why",
+              "at"
+            ]
+          },
+          "WorkflowApproval": {
+            "description": "An approve step a run waits on: what the person reads, and until when it waits.\n\n`{\"run\":\"c1:gh-7:…\",\"workflow\":\"c1\",\"workflow_name\":\"Fix issues\",\"node\":\"ok\",\"name\":\"Merge?\",\"text\":\"Merge acme/app#7?\",\"asked_at\":\"2026-12-09T13:00:00Z\",\"ask\":4,\"expires_at\":1796821200}`",
+            "type": "object",
+            "properties": {
+              "run": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              },
+              "workflow_name": {
+                "type": "string"
+              },
+              "node": {
+                "type": "string"
+              },
+              "name": {
+                "description": "The step's name in the workflow.",
+                "type": "string"
+              },
+              "text": {
+                "description": "The step's text, filled from the run.",
+                "type": "string"
+              },
+              "asked_at": {
+                "description": "RFC 3339.",
+                "type": "string"
+              },
+              "ask": {
+                "description": "Names this ask among the run's asks; an answer carries it back.",
+                "type": "integer",
+                "format": "uint",
+                "minimum": 0
+              },
+              "expires_at": {
+                "description": "Unix seconds. Past it the run takes the step's `expired` port.",
+                "type": "integer",
+                "format": "int64"
+              }
+            },
+            "required": [
+              "run",
+              "workflow",
+              "workflow_name",
+              "node",
+              "name",
+              "text",
+              "asked_at",
+              "ask",
+              "expires_at"
             ]
           },
           "BoxAccess": {
@@ -91733,6 +92467,29 @@
                 ]
               },
               {
+                "description": "Stops the run until a person approves or rejects it: `text` is what they read, filled from\nthe run like a reply. `out` runs on approval, `rejected` on a rejection, and `expired` when\nnobody answers within `timeout_minutes`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "approve"
+                  },
+                  "text": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "timeoutMinutes": {
+                    "type": "integer",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "default": 1440
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              },
+              {
                 "description": "Walks another connector's graph inside this run, with this run's session.",
                 "type": "object",
                 "properties": {
@@ -92245,13 +93002,18 @@
             ]
           },
           "Switch": {
-            "description": "Reads one answer from `classify` and takes the first case that matches, ignoring ASCII case.",
+            "description": "Reads one answer from `classify`, or the run's value at `value`, and takes the first case that\nmatches, ignoring ASCII case.",
             "type": "object",
             "properties": {
               "classify": {
+                "description": "Empty, with `question`, on a switch that reads `value`. Required on the wire: older apps send it.",
                 "type": "string"
               },
               "question": {
+                "type": "string"
+              },
+              "value": {
+                "description": "A path into the run's data, as a template names it without braces: `vars.outcome`,\n`trigger.title`, `answers.kind`, `issue.identifier`. Set, the switch reads it and asks no\nclassify; empty, it reads `classify`'s answer to `question`.",
                 "type": "string"
               },
               "cases": {
@@ -92316,6 +93078,13 @@
                 "description": "Instructions sent before the subject; empty inherits the owner's.",
                 "type": "string",
                 "default": ""
+              },
+              "outcomes": {
+                "description": "What the session reports when it finishes, as `vars.outcome`: the step asks it to run\n`pinned run set outcome <one of these>`, and a switch on `vars.outcome` takes the path.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               }
             }
           },
@@ -92359,10 +93128,105 @@
                   "string",
                   "null"
                 ]
+              },
+              "failed_runs": {
+                "description": "The workflow runs that failed in the last day, newest first, so an app tells its user when\none fails instead of waiting for someone to open the workflow. An older hub leaves it out.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/FailedRun"
+                }
+              },
+              "approvals": {
+                "description": "The approve steps waiting on a person, oldest first: an app asks its user and sends the\nanswer with `decide_workflow_approval`. An older hub leaves it out.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/WorkflowApproval"
+                }
               }
             },
             "required": [
               "at"
+            ]
+          },
+          "FailedRun": {
+            "description": "A workflow run that failed: which run, which workflow, why, and when.\n\n`{\"run\":\"c1:gh-7:2026-12-09T13:00:00Z\",\"workflow\":\"c1\",\"workflow_name\":\"Resolve labeled GitHub issues\",\"why\":\"…\",\"at\":\"2026-12-09T13:00:02Z\"}`",
+            "type": "object",
+            "properties": {
+              "run": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              },
+              "workflow_name": {
+                "type": "string"
+              },
+              "why": {
+                "type": "string"
+              },
+              "at": {
+                "description": "RFC 3339 of its last step.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "run",
+              "workflow",
+              "workflow_name",
+              "why",
+              "at"
+            ]
+          },
+          "WorkflowApproval": {
+            "description": "An approve step a run waits on: what the person reads, and until when it waits.\n\n`{\"run\":\"c1:gh-7:…\",\"workflow\":\"c1\",\"workflow_name\":\"Fix issues\",\"node\":\"ok\",\"name\":\"Merge?\",\"text\":\"Merge acme/app#7?\",\"asked_at\":\"2026-12-09T13:00:00Z\",\"ask\":4,\"expires_at\":1796821200}`",
+            "type": "object",
+            "properties": {
+              "run": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              },
+              "workflow_name": {
+                "type": "string"
+              },
+              "node": {
+                "type": "string"
+              },
+              "name": {
+                "description": "The step's name in the workflow.",
+                "type": "string"
+              },
+              "text": {
+                "description": "The step's text, filled from the run.",
+                "type": "string"
+              },
+              "asked_at": {
+                "description": "RFC 3339.",
+                "type": "string"
+              },
+              "ask": {
+                "description": "Names this ask among the run's asks; an answer carries it back.",
+                "type": "integer",
+                "format": "uint",
+                "minimum": 0
+              },
+              "expires_at": {
+                "description": "Unix seconds. Past it the run takes the step's `expired` port.",
+                "type": "integer",
+                "format": "int64"
+              }
+            },
+            "required": [
+              "run",
+              "workflow",
+              "workflow_name",
+              "node",
+              "name",
+              "text",
+              "asked_at",
+              "ask",
+              "expires_at"
             ]
           },
           "BoxAccess": {

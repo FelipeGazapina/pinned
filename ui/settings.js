@@ -414,6 +414,7 @@ function onHubSettings(latest) {
   settingsGen++;
   settings = latest;
   settingsHub = hub;
+  if (typeof onWorkflowAlerts === "function") onWorkflowAlerts(latest?.checked);
   if (!settingsOpen()) return;
   if (page === "integrations") {
     const asks = document.getElementById("box-asks");
@@ -1888,7 +1889,7 @@ function graphNodeUi(node, c) {
   if (type === "trigger") return { ...(STEPS[WATCH_STEP[node.watch?.kind ?? "called"]] ?? STEPS["called-trigger"]), about: "Starts the run when something happens." };
   if (type === "join") return { tone: "join", icon: "⋀", app: "Workflow", title: "Join", about: "Waits for every connected trigger to match before continuing." };
   if (type === "classify") return { tone: "vercel", icon: "▲", app: "Vercel AI Gateway", title: "Classify", about: "Asks a model about the trigger, then continues down the matching answer." };
-  if (type === "switch") return { tone: "switch", icon: "⇉", app: "Workflow", title: "Switch", about: "Continues down the first case matching an earlier answer. Asks nothing itself." };
+  if (type === "switch") return { tone: "switch", icon: "⇉", app: "Workflow", title: "Switch", about: "Continues down the first case matching a value of the run, such as the outcome a session reported, or an earlier answer. Asks nothing itself." };
   if (type === "talk") return { ...agent, title: "Talk to the session", about: "Types text into the run's session, opening it first." };
   if (type === "session") return { ...agent, title: "Run a session", about: "Opens the run's session with this setup. Later session steps type into it." };
   if (type === "page") return { tone: "slack", icon: "@", app: "Slack", title: "Page a group", about: "Pings a Slack user group in the run's thread." };
@@ -1903,6 +1904,7 @@ function graphNodeUi(node, c) {
   if (type === "stage-picked") return { ...STEPS.picked, title: "Stage picked", about: "Moves the issue to the picked column when the session opens." };
   if (type === "call") return { tone: "called", icon: "↳", app: "Workflow", title: "Call workflow", about: "Runs another workflow's map with this run's session." };
   if (type === "stop") return { tone: "", icon: "■", app: "", title: "Stop", about: "Ends this branch on purpose." };
+  if (type === "approve") return { tone: "join", icon: "✋", app: "You", title: "Ask for approval", about: "Stops the run until a person approves or rejects it, or the time runs out." };
   return { tone: "", icon: "?", app: "", title: node.name ?? "Node" };
 }
 
@@ -1930,7 +1932,7 @@ function graphNodeSummary(node, c) {
     return names.length ? `Ask ${short}: ${names.join(", ")}` : `Ask ${short}`;
   }
   if (type === "switch") {
-    const question = node.question?.trim();
+    const question = (node.value ?? "").trim() || node.question?.trim();
     const equals = (node.cases ?? []).map((item) => item.equals?.trim()).filter(Boolean);
     if (!question) return "Pick a question";
     if (!equals.length) return `${question} continues`;
@@ -1966,7 +1968,15 @@ function graphNodeSummary(node, c) {
     return target?.name ?? (node.workflow ? "Missing workflow" : "Pick a workflow");
   }
   if (type === "stop") return "Ends this branch";
+  if (type === "approve") return approveSummary(node);
   return node.name ?? "";
+}
+
+/** "Waits 1 day for a yes", "Waits 90 min for a yes". */
+function approveSummary(node) {
+  const minutes = node.timeoutMinutes ?? 24 * 60;
+  const span = minutes % (24 * 60) === 0 ? `${minutes / (24 * 60)} day${minutes === 24 * 60 ? "" : "s"}` : minutes % 60 === 0 ? `${minutes / 60} h` : `${minutes} min`;
+  return `Waits ${span} for a yes`;
 }
 
 function legacyThreadStepsFor(c) {
@@ -2043,6 +2053,7 @@ function graphNodeIssues(node, c) {
     return problem ? [problem] : [];
   }
   if (type === "talk") return [];
+  if (type === "approve") return [graphApi()?.approveProblem?.(node), !(node.text ?? "").trim() && "Write what the person approves."].filter(Boolean);
   if (type === "session") return sessionNodeIssues(node, c);
   if (type === "page") return [noSubject(c, node) || (!slackRun(c, node) && "A page step needs a Slack thread on every path into it."), !node.group?.trim() && "Name the Slack user group to page."].filter(Boolean);
   if (type === "reply") return [noSubject(c, node) || (!slackRun(c, node) && "A reply step needs a Slack thread on every path into it."), !(node.text ?? "").trim() && "Write the reply text."].filter(Boolean);
@@ -2294,10 +2305,15 @@ function switchFields(node, c) {
   const classifyIds = classifies.map((n) => n.id);
   const classifyValues = classifyIds.includes(node.classify) ? classifyIds : ["", ...classifyIds];
   const questionValues = names.includes(node.question) ? names : ["", ...names];
-  const classifySelect = classifies.length
+  const value = (node.value ?? "").trim();
+  const valueField = `<label>Value of the run ${input(`${base}.value`, node.value ?? "", 'list="switch-values" placeholder="Empty reads a classify answer" spellcheck="false"')}<datalist id="switch-values">${options(["vars.outcome", "trigger.title", "trigger.text", "issue.identifier"])}</datalist></label>
+    <p class="hint">vars.outcome is what a session step reports. Any name works under trigger., answers., issue. or vars.</p>`;
+  const classifySelect = value
+    ? ""
+    : classifies.length
     ? `<label>Classify ${select(`${base}.classify`, classifyValues, (id) => classifies.find((n) => n.id === id)?.name || "Choose a classify", node.classify ?? "")}</label>`
     : `<p class="hint">Add a classify node first. A switch reads an answer that node already gave.</p>`;
-  const questionSelect = !target
+  const questionSelect = value || !target
     ? ""
     : names.length
       ? `<label>Question ${select(`${base}.question`, questionValues, (name) => name || "Choose a question", node.question ?? "")}</label>`
@@ -2317,11 +2333,12 @@ function switchFields(node, c) {
       </div>`;
     })
     .join("");
-  return `${classifySelect}
+  return `${valueField}
+    ${classifySelect}
     ${questionSelect}
     ${cases}
     <div class="actions start"><button class="secondary" data-action="graph-add-case">Add case</button></div>
-    <p class="hint">The first case that matches the answer, ignoring case, takes that port. Anything else leaves through otherwise.</p>`;
+    <p class="hint">The first case that matches, ignoring case, takes that port. Anything else, or no value, leaves through otherwise.</p>`;
 }
 
 function choiceEnders(node) {
@@ -2462,7 +2479,16 @@ function graphNodePanel(c) {
       ${check(b("worktree"), node.worktree, `Separate git worktree per ${subject(c)}`)}
       <label>Instructions sent before the ${subject(c)}
         <textarea data-bind="${b("instructions")}" rows="4" placeholder="${esc(c.instructions)}">${esc(node.instructions ?? "")}</textarea></label>
+      <label>Outcomes it reports <input data-bind="${b("outcomes")}" data-list="" value="${esc((node.outcomes ?? []).join(", "))}" placeholder="done, blocked, needs-person" spellcheck="false"></label>
+      <p class="hint">When it finishes, the session reports one of these as {{vars.outcome}}, and a switch on vars.outcome sends the run down its path: on to the next step, to an approval, or to a person.</p>
+      ${(node.outcomes ?? []).some((o) => String(o).trim()) ? `<div class="actions start"><button class="secondary" data-action="graph-branch-outcomes">Branch on the outcome</button></div>` : ""}
       <div class="actions start"><button class="secondary" data-action="graph-open-session">Session defaults (box, run on…)</button></div>`;
+  } else if (type === "approve") {
+    const i = graphNodeIndex(node.id);
+    body = `<label>What the person approves<textarea data-bind="graph.nodes.${i}.text" rows="4" placeholder="Merge the fix for {{trigger.title}}?">${esc(node.text ?? "")}</textarea></label>
+      <label>Wait at most (minutes) ${input(`graph.nodes.${i}.timeoutMinutes`, node.timeoutMinutes ?? 24 * 60, 'type="number" min="1" max="10080" step="1"')}</label>
+      ${hint}
+      <p class="hint">The run stops here and asks you on Needs you, with a notification. Approve takes the approved port, Reject the rejected port, and no answer in time the expired port. A port with nothing wired ends the run there.</p>`;
   } else if (type === "page") {
     const i = graphNodeIndex(node.id);
     body = `<label>Group ${input(`graph.nodes.${i}.group`, node.group ?? "", 'placeholder="@oncall" spellcheck="false"')}</label>`;
@@ -2818,6 +2844,9 @@ function tidy(c) {
         if (typeof node.windowMinutes === "string") {
           node.windowMinutes = node.windowMinutes.trim() === "" ? Number.NaN : Number(node.windowMinutes);
         }
+      }
+      if (type === "approve" && typeof node.timeoutMinutes === "string") {
+        node.timeoutMinutes = node.timeoutMinutes.trim() === "" ? Number.NaN : Number(node.timeoutMinutes);
       }
       if (type === "bunny-storage" && node.mode === "off") {
         node.zone = node.zone ?? "";
@@ -3369,6 +3398,13 @@ const actions = {
     syncLegacyFromGraph(view.draft);
     redraw();
   },
+  "graph-branch-outcomes"() {
+    const res = graphApi()?.branchOnOutcomes?.(view.draft.graph, view.open);
+    if (!res) return;
+    view.draft.graph = res.graph;
+    view.open = res.switchId;
+    redraw();
+  },
   "graph-add-case"() {
     const api = graphApi();
     const node = view.draft.graph.nodes.find((n) => n.id === view.open);
@@ -3654,6 +3690,15 @@ settingsPage.addEventListener("change", (e) => {
   });
 });
 
+/** A switch's `value` or a session's `outcomes` field. */
+function isOutcomeField(path) {
+  return !!path?.startsWith("graph.nodes.") && /\.(value|outcomes)$/.test(path) && ["switch", "session"].includes(graphNodeKind(boundGraphNode(path) ?? {}));
+}
+
+settingsPage.addEventListener("change", (e) => {
+  if (isOutcomeField(e.target.dataset.bind)) redraw();
+});
+
 settingsPage.addEventListener("input", (e) => {
   const path = e.target.dataset.bind;
   if (!path || reshapeFor(path)) return;
@@ -3663,7 +3708,7 @@ settingsPage.addEventListener("input", (e) => {
   if (path.includes(".choices") && path.startsWith("graph.nodes")) {
     value = value.map((label) => ({ id: label, label, description: "" }));
   }
-  if (path.endsWith(".windowMinutes")) {
+  if (path.endsWith(".windowMinutes") || path.endsWith(".timeoutMinutes")) {
     value = String(value).trim() === "" ? Number.NaN : Number(value);
   }
   bind(path, value);
@@ -3674,6 +3719,9 @@ settingsPage.addEventListener("input", (e) => {
     const node = boundGraphNode(path);
     if (node?.watch) delete node.watch[path.endsWith(".forks") ? "forks" : "drafts"];
   }
+  // A switch's value and a session's outcomes change the panel around them; it redraws when the
+  // field is left (the change listener below), so typing keeps focus and an unfinished list.
+  if (isOutcomeField(path)) return;
   if (path.startsWith("graph.nodes.") && (path.endsWith(".classify") || path.endsWith(".question") || /\.cases\.\d+\.equals$/.test(path))) {
     const node = boundGraphNode(path);
     if (node && graphNodeKind(node) === "switch") {
@@ -3796,4 +3844,5 @@ document.getElementById("settings-back").onclick = toggleSettings;
 listen("connectors-checked", (payload) => {
   settings.checked = payload;
   paintChecked();
+  if (typeof onWorkflowAlerts === "function") onWorkflowAlerts(payload);
 });

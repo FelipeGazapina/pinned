@@ -16,6 +16,8 @@ const NEEDS_YOU_KINDS = {
   plan: { label: "Plan", glyph: "needs", rank: 0 },
   limit: { label: "Usage limit", glyph: "failed", rank: 1 },
   failed: { label: "Failed", glyph: "failed", rank: 2 },
+  workflow: { label: "Workflow failed", glyph: "failed", rank: 2 },
+  "workflow-approval": { label: "Workflow approval", glyph: "needs", rank: 0 },
   stopped: { label: "Stopped on error", glyph: "failed", rank: 2 },
   sleep: { label: "Stopped", glyph: "failed", rank: 2 },
   review: { label: "Finished", glyph: "unread", rank: 3 },
@@ -67,7 +69,8 @@ function needsYouCards() {
   }));
   // What an approved request handed the user to see once, such as a pairing command.
   const shown = agentShown ? [{ key: "agent-shown", kind: "shown", title: agentShown.action, where: "", machine: null, since: null, tab: null, ask: null, limit: null, line: null, confirmation: null }] : [];
-  return [...shown, ...agents, ...threads.filter((card) => needsYouDismissed.get(card.key) !== card.since), ...offers].sort((a, b) => NEEDS_YOU_KINDS[a.kind].rank - NEEDS_YOU_KINDS[b.kind].rank || (b.since ?? 0) - (a.since ?? 0));
+  const workflows = typeof workflowAlertCards === "function" ? workflowAlertCards() : [];
+  return [...shown, ...agents, ...workflows, ...threads.filter((card) => needsYouDismissed.get(card.key) !== card.since), ...offers].sort((a, b) => NEEDS_YOU_KINDS[a.kind].rank - NEEDS_YOU_KINDS[b.kind].rank || (b.since ?? 0) - (a.since ?? 0));
 }
 
 const nyPlural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
@@ -77,7 +80,9 @@ function needsYouSummary(cards) {
   const threads = cards.filter((c) => c.tab && c.kind !== "offer");
   const machinesOf = new Set(threads.map((c) => c.machine));
   const agents = cards.filter((c) => c.kind === "agent").length;
-  return [threads.length && `${nyPlural(threads.length, "thread")} on ${nyPlural(machinesOf.size, "machine")}`, agents && nyPlural(agents, "agent request")].filter(Boolean).join(" · ");
+  const workflows = cards.filter((c) => c.kind === "workflow").length;
+  const approvals = cards.filter((c) => c.kind === "workflow-approval").length;
+  return [threads.length && `${nyPlural(threads.length, "thread")} on ${nyPlural(machinesOf.size, "machine")}`, agents && nyPlural(agents, "agent request"), approvals && nyPlural(approvals, "workflow approval"), workflows && nyPlural(workflows, "failed workflow run")].filter(Boolean).join(" · ");
 }
 
 /** What an answer from a card came to, by card key: `sig` is the ask it answered, `state` is
@@ -166,6 +171,10 @@ function needsYouActionsHtml(card, grouped = null) {
       return row(`${card.limit.switchTo.map((a) => nyButton("switch", `Continue under ${a.name}`, "ny-secondary ny-plain", ` data-account="${esc(a.id)}"`)).join("")}${nyButton("snooze", "Snooze", "ny-quiet")}`);
     case "failed":
       return row(nyOpen());
+    case "workflow":
+      return row(`${nyButton("runs", "See runs", "ny-primary")}${nyButton("dismiss", "Dismiss", "ny-secondary")}`);
+    case "workflow-approval":
+      return row(`${nyButton("reject-run", "Reject", "ny-secondary")}${nyButton("approve-run", "Approve", "ny-primary")}`);
     case "stopped":
       return row(`${nyButton("continue", "Try again", "ny-primary")}${nyButton("dismiss", "Dismiss", "ny-secondary")}`);
     case "sleep":
@@ -342,10 +351,14 @@ async function needsYouContinue(card) {
 const NEEDS_YOU_ACTS = {
   continue: (card) => needsYouContinue(card),
   dismiss: (card) => {
+    if (card.kind === "workflow") return dismissWorkflowAlert(card.run);
     needsYouDismissed.set(card.key, card.since);
     drawNeedsYou();
   },
   open: (card) => activate(card.tab),
+  runs: () => openSettings("workflow-runs"),
+  "approve-run": (card) => decideWorkflowApproval(card, true),
+  "reject-run": (card) => decideWorkflowApproval(card, false),
   approve: (card) => needsYouChoose(card, "approve", "Approve"),
   decline: (card) => needsYouChoose(card, "decline", "Decline"),
   option: (card, b) => {

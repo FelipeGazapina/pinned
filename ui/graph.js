@@ -11,6 +11,11 @@ export const OUT = "out";
 export const ERROR = "error";
 export const FALLBACK = "fallback";
 export const NOWHERE = "nowhere";
+export const REJECTED = "rejected";
+export const EXPIRED = "expired";
+/** How long an approve step waits when it names no time, and the most it may: a day, a week. */
+export const APPROVE_TIMEOUT = 24 * 60;
+export const APPROVE_TIMEOUT_MAX = 7 * 24 * 60;
 
 const DEFAULT_ASK = {
   model: "typesafe-ai/jev",
@@ -74,6 +79,7 @@ function findEdgeIndex(graph, edge) {
 export function ports(node) {
   const type = nodeKind(node);
   if (type === "stop") return [];
+  if (type === "approve") return [{ id: OUT, label: "approved" }, { id: REJECTED, label: "rejected" }, { id: EXPIRED, label: "expired" }];
   if (type === "talk" || type === "session") return [{ id: OUT, label: "" }, { id: ERROR, label: "error" }];
   if (type === "switch") {
     const list = (node.cases ?? []).map((item) => ({ id: String(item.id), label: item.equals ?? "" }));
@@ -96,6 +102,22 @@ export function ports(node) {
   const gate = node.gate ?? { kind: "direct" };
   if (gate.kind === "decide") list.push({ id: NOWHERE, label: "nowhere" });
   return list;
+}
+
+/** Puts a switch on `vars.outcome` after session step `sessionId`, with a case per outcome it
+ * reports. What the step led to before moves to the switch's otherwise. Null when it reports none. */
+export function branchOnOutcomes(graph, sessionId) {
+  const session = nodeById(graph, sessionId);
+  const outcomes = [...new Set((session?.outcomes ?? []).map((o) => String(o).trim()).filter(Boolean))];
+  if (!outcomes.length) return null;
+  const cases = [];
+  for (const equals of outcomes) cases.push({ id: nextCaseId(cases, equals), equals });
+  const switchNode = { ...newNode("switch", graph), name: "Route on outcome", classify: "", question: "", value: "vars.outcome", cases };
+  const after = graph.edges.filter((e) => e.from === sessionId && e.port === OUT);
+  let next = { ...graph, edges: graph.edges.filter((e) => !after.includes(e)) };
+  next = append(next, sessionId, OUT, switchNode);
+  for (const e of after) next = connect(next, switchNode.id, OUT, e.to);
+  return { graph: next, switchId: switchNode.id };
 }
 
 export function nextCaseId(cases, equals = "") {
@@ -223,6 +245,8 @@ export function newNode(type, graph, upstreamId, watch) {
       return { ...base, type: "stage-picked" };
     case "call":
       return { ...base, type: "call", workflow: "" };
+    case "approve":
+      return { ...base, name: uniqueName(used, "Approve"), type: "approve", text: "", timeoutMinutes: APPROVE_TIMEOUT };
     case "stop":
       return { ...base, type: "stop" };
     default:
@@ -735,7 +759,7 @@ export function validate(graph, called, allowLegacyThreadSteps = null) {
     if (nodeKind(n) === "call" && n.workflow) {
       if (!called(n.workflow)) return `“${n.name}” calls a missing workflow.`;
     }
-    const problem = switchProblem(graph, n);
+    const problem = switchProblem(graph, n) ?? approveProblem(n);
     if (problem) return problem;
   }
 
@@ -747,12 +771,31 @@ export function validate(graph, called, allowLegacyThreadSteps = null) {
   return checkCapabilities(graph, allowLegacyThreadSteps);
 }
 
+export function approveProblem(node) {
+  if (nodeKind(node) !== "approve") return null;
+  const minutes = node.timeoutMinutes ?? APPROVE_TIMEOUT;
+  if (!Number.isInteger(minutes) || minutes < 1 || minutes > APPROVE_TIMEOUT_MAX) return `“${node.name}” must wait between 1 minute and a week (${APPROVE_TIMEOUT_MAX} minutes).`;
+  return null;
+}
+
+/** What a switch's `value` may read: the run's data that templates fill. */
+export const SWITCH_ROOTS = ["trigger", "triggers", "answers", "issue", "vars"];
+
 export function switchProblem(graph, node) {
   if (nodeKind(node) !== "switch") return null;
+  const value = String(node.value ?? "").trim();
+  if (value) {
+    if (!value.includes(".") || !SWITCH_ROOTS.includes(value.split(".")[0])) return `“${node.name}” must read a value under ${SWITCH_ROOTS.map((r) => `${r}.`).join(", ")}`;
+    return casesProblem(node);
+  }
   const target = nodeById(graph, node.classify);
   if (!target || nodeKind(target) !== "classify") return `“${node.name}” must follow a classify node.`;
   const asked = (target.questions ?? []).some((q) => q.name && q.name === node.question);
   if (!asked) return `“${node.name}” must use a question on “${target.name}”.`;
+  return casesProblem(node);
+}
+
+function casesProblem(node) {
   const seen = new Set();
   for (const item of node.cases ?? []) {
     const id = String(item?.id ?? "");
@@ -948,4 +991,4 @@ export function missingSubjectSource(graph, nodeId) {
   return "a GitHub or observability trigger";
 }
 
-export const PICKER_TYPES = ["join", "classify", "switch", "session", "reply", "post-in-channel", "file-issue", "take-issue", "move-column", "proof", "convex-data", "bunny-storage", "page", "call", "stop"];
+export const PICKER_TYPES = ["join", "classify", "switch", "session", "approve", "reply", "post-in-channel", "file-issue", "take-issue", "move-column", "proof", "convex-data", "bunny-storage", "page", "call", "stop"];

@@ -43,6 +43,7 @@ function page(world) {
     nowS: () => S,
     tabs: [...items.map((i) => i.tab), ...(world.others ?? [])],
     needsYouItems: () => items,
+    workflowAlertCards: () => world.workflows ?? [],
     machines: new Map(),
     agentConfirmations: world.agents ?? [],
     agentTastes: world.tastes ?? null,
@@ -108,6 +109,21 @@ test("an approval carries its command, Decline, Approve and Open; one whose menu
   assert.match(card.html, /class="ticker ny-when" data-since="1794420480000"/, "it waited since the thread last reported, on a ticking clock");
   const later = shown(run, `thread:${unread.key}`);
   assert.deepEqual([later.head, later.pre, later.buttons], ["Approval api · macbook", "psql -f orders.sql", ["open Open"]]);
+});
+
+test("a failed workflow run shows why, with See runs and Dismiss, and the summary counts it", () => {
+  const why = "opus is a high-tier model; this project allows up to mid.";
+  const run = page({ workflows: [{ key: "workflow:r1", kind: "workflow", title: "Resolve labeled GitHub issues", where: "Workflow", machine: null, since: NOW - 60000, tab: null, ask: null, limit: null, line: why, confirmation: null, run: "r1" }] });
+  const card = shown(run, "workflow:r1");
+  assert.deepEqual([card.head, card.name, card.line, card.buttons], ["Workflow failed Workflow", "Resolve labeled GitHub issues", why, ["runs See runs", "dismiss Dismiss"]]);
+  assert.equal(run("needsYouSummary(needsYouCards())"), "1 failed workflow run");
+});
+
+test("a workflow approval reads its text and workflow, with Reject and Approve", () => {
+  const run = page({ workflows: [{ key: "approval:r1", kind: "workflow-approval", title: "Merge acme/app#7?", where: "Fix issues", machine: null, since: NOW - 60000, tab: null, ask: null, limit: null, line: "Waits until tomorrow", confirmation: null }] });
+  const card = shown(run, "approval:r1");
+  assert.deepEqual([card.head, card.name, card.line, card.buttons], ["Workflow approval Fix issues", "Merge acme/app#7?", "Waits until tomorrow", ["reject-run Reject", "approve-run Approve"]]);
+  assert.equal(run("needsYouSummary(needsYouCards())"), "1 workflow approval");
 });
 
 test("a turn that stopped on an API error shows its error with Try again and Dismiss, and no answer box", () => {
