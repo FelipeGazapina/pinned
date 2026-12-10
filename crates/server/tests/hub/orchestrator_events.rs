@@ -207,6 +207,7 @@ fn recording_node(dir: &Path, creds: Credentials) -> Node {
     let machine = launched(dir);
     std::fs::write(dir.join("claude"), "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && { echo '{\"loggedIn\":true}'; exit 0; }\nprintf '%s\\n' \"$@\" >> \"$0.$PINNED_TAB.args\"\nexec cat\n").unwrap();
     machine.listen(|_| Err("not in this test".into())).unwrap();
+    machine.restore_tabs();
     let link = link::spawn(creds, machine.clone(), "0.0.0-test");
     Node { machine, link: Some(link) }
 }
@@ -216,6 +217,7 @@ fn recording_node_keeping_input(dir: &Path, creds: Credentials) -> Node {
     let machine = launched(dir);
     std::fs::write(dir.join("claude"), "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && { echo '{\"loggedIn\":true}'; exit 0; }\nprintf '%s\\n' \"$@\" >> \"$0.$PINNED_TAB.args\"\nstty raw -echo\nexec tee -a \"$0.$PINNED_TAB.in\"\n").unwrap();
     machine.listen(|_| Err("not in this test".into())).unwrap();
+    machine.restore_tabs();
     let link = link::spawn(creds, machine.clone(), "0.0.0-test");
     Node { machine, link: Some(link) }
 }
@@ -288,6 +290,30 @@ fn an_app_that_does_not_know_the_wake_leaves_the_event_waiting() {
 }
 
 #[test]
+fn a_host_that_has_not_restored_its_tabs_leaves_the_event_waiting_with_no_try_spent() {
+    let hub = TestHub::start("orch_wake_unrestored");
+    let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let (_, machine_token) = account::register_machine(&hub.url, &token, "mini", "linux").unwrap();
+    let host = RawMachine::start(&hub.url, &machine_token, |call| match call["cmd"].as_str().unwrap() {
+        "global_orchestrator_settings" => RawReply::Ok(json!({ "host": true })),
+        "orchestrator_wake" => RawReply::Err(pinned_core::global_orchestrator::NOT_RESTORED.into()),
+        cmd => RawReply::Err(format!("not this test's: {cmd}")),
+    });
+    client.wait_machines(&[("mini", true)]);
+    let ann = Uuid::parse_str(&view.id).unwrap();
+    assert!(hub.runtime.block_on(hub.hub().db.put_orchestrator_event(ann, "report:1", "report", &json!({ "kind": "report", "report": { "project": "site", "path": "/w/site", "tab": "t", "text": "Done." } }))).unwrap());
+
+    for pass_number in 1..=6 {
+        hub.runtime.block_on(pass(hub.hub())).unwrap();
+        let row = hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, "report:1")).unwrap().unwrap();
+        assert_eq!((row.state.as_str(), row.tries), ("waiting", 0), "after pass {pass_number}");
+    }
+    assert!(host.calls("orchestrator_wake") >= 6, "each pass offered it");
+}
+
+#[test]
 fn an_older_host_app_gets_a_captain_report_as_orchestrator_report() {
     let hub = TestHub::start("orch_wake_report_old");
     let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
@@ -344,6 +370,7 @@ fn node_with_captain(hub: &TestHub, client: &mut Client, name: &str) -> (Node, S
     let dir = node_dir(name);
     let creds = pair(&hub.url, client, name, &dir);
     let node = Node::start(&dir, creds.clone());
+    node.machine.restore_tabs();
     wait_for("the node online", || node.online());
     std::fs::create_dir_all(dir.join("site")).unwrap();
     let path = node.machine.open_project(dir.join("site")).display().to_string();

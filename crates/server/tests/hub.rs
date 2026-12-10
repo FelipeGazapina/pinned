@@ -5549,6 +5549,10 @@ impl Fleet {
         let (mac_creds, mini_creds) = (pair(&url, &mut client, "mac", &mac_dir), pair(&url, &mut client, "mini", &mini_dir));
         let (mac_id, mini_id) = (mac_creds.machine_id.clone(), mini_creds.machine_id.clone());
         let (mac, mini) = (Node::start(&mac_dir, mac_creds), Node::start(&mini_dir, mini_creds));
+        // Either may host the global orchestrator, which takes a report only once its tabs are restored.
+        for node in [&mac, &mini] {
+            node.machine.restore_tabs();
+        }
         for dir in [&mac_dir, &mini_dir] {
             std::fs::write(dir.join("claude"), "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && { echo '{\"loggedIn\":true}'; exit 0; }\nprintf '%s\\n' \"$@\" >> \"$0.$PINNED_TAB.args\"\nexec cat\n").unwrap();
         }

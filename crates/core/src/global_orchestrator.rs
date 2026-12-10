@@ -652,6 +652,15 @@ pub fn wake_prompt() -> &'static str {
 - With nothing to decide, end the turn quietly: your reply asks nothing."
 }
 
+/// Why the host refuses a wake or a report before its app restored the saved tabs: opening the
+/// Orchestrator's tab first would keep every saved session from coming back.
+pub const NOT_RESTORED: &str = "the global orchestrator's machine has not restored its tabs yet";
+
+/// Whether a machine's refusal is `NOT_RESTORED`: the hub gives the event's try back.
+pub fn is_not_restored(error: &str) -> bool {
+    error.contains(NOT_RESTORED)
+}
+
 /// A report the hub could not take, with the request id it was first sent under. The hub stores a
 /// report once per id, so resending it under the same id cannot reach the orchestrator twice.
 #[derive(Serialize, Deserialize, Clone)]

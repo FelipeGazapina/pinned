@@ -4,7 +4,7 @@
 
 use crate::hub::{Account, Hub, Unanswered};
 use futures_util::future::join_all;
-use pinned_core::global_orchestrator::WakeEvent;
+use pinned_core::global_orchestrator::{is_not_restored, WakeEvent};
 use pinned_core::link::is_unknown_command;
 use pinned_core::wire::{Call, MachineId, TabView};
 use std::sync::Arc;
@@ -73,8 +73,8 @@ pub async fn pass(hub: &Arc<Hub>) -> Result<(), String> {
 
 /// Claims each event of the account a pass may claim for the host and hands it over with
 /// `Call::OrchestratorWake`. An app too old to know the call takes a Captain report as
-/// `Call::OrchestratorReport`; any other refusal, or a host gone offline, puts the event back to
-/// waiting with its try given back.
+/// `Call::OrchestratorReport`. That refusal, a host that has not restored its tabs yet, or a host
+/// gone offline, puts the event back to waiting with its try given back.
 pub async fn deliver(hub: Arc<Hub>, account: Arc<Account>) {
     let events = match hub.db.claimable_orchestrator_events(account.id, REDELIVER_SECS, BATCH).await {
         Ok(events) if !events.is_empty() => events,
@@ -112,7 +112,7 @@ pub async fn deliver(hub: Arc<Hub>, account: Arc<Account>) {
                     Err(e) => eprintln!("pinned-server: could not mark wake event {} of account {} delivered: {e}", claimed.id, account.id),
                 }
             }
-            Err(Unanswered::Refused(e)) if is_unknown_command(&e) || !account.is_online(&machine) => {
+            Err(Unanswered::Refused(e)) if is_unknown_command(&e) || is_not_restored(&e) || !account.is_online(&machine) => {
                 let handed = is_unknown_command(&e) && report_to_older_app(&hub, &account, &machine, claimed.id, &request_id, &wake).await;
                 if !handed {
                     if let Err(e) = hub.db.release_orchestrator_event(account.id, claimed.id).await {
