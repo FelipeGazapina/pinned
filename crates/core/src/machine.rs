@@ -25522,7 +25522,7 @@ Review each worker's diff before you accept its work.";
 
         read("COMPLETED", "FAILURE", json!([]), json!([]));
         m.read_watches();
-        let failed = "ci:https://github.com/o/r/pull/41:abc1234def5678:lint@";
+        let failed = "ci:https://github.com/o/r/pull/41:abc1234def5678:lint";
         assert_eq!(sorted(sent()), sorted(vec![(captain.clone(), failed.to_owned()), (worker.clone(), failed.to_owned())]), "the Capitão and the worker each send it once, and the plain session does not");
 
         m.read_watches();

@@ -598,7 +598,7 @@ impl PullRequestNews {
     pub fn key(&self) -> String {
         match &self.happened {
             PullRequestHappened::ChecksFailed { head, checks, runs } => {
-                let mut parts: Vec<String> = checks.iter().enumerate().map(|(i, name)| runs.get(i).map_or_else(|| name.clone(), |run| format!("{name}@{run}"))).collect();
+                let mut parts: Vec<String> = checks.iter().enumerate().map(|(i, name)| runs.get(i).filter(|run| !run.is_empty()).map_or_else(|| name.clone(), |run| format!("{name}@{run}"))).collect();
                 parts.sort();
                 format!("ci:{}:{head}:{}", self.url, parts.join(","))
             }
@@ -1977,6 +1977,8 @@ mod tests {
         );
         let key = |happened| PullRequestNews { url: url.into(), number: 41, happened }.key();
         assert_eq!(key(failed("abc1234def5678")), "ci:https://github.com/o/r/pull/41:abc1234def5678:lint,test (ubuntu)");
+        let empty_run = PullRequestHappened::ChecksFailed { head: "abc1234def5678".into(), checks: vec!["lint".into(), "test (ubuntu)".into()], runs: vec!["".into(), "https://ci/run/2".into()] };
+        assert_eq!(key(empty_run), "ci:https://github.com/o/r/pull/41:abc1234def5678:lint,test (ubuntu)@https://ci/run/2", "a check with an empty run is its name alone");
         assert_eq!(key(reviewed("monalisa", "", "")), "review:https://github.com/o/r/pull/41:monalisa@2026-12-10T09:00:00Z");
     }
 
