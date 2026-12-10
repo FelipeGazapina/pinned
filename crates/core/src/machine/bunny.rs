@@ -1165,6 +1165,7 @@ mod tests {
 
     #[test]
     fn local_paths_are_confined_for_non_bypass_and_global_orchestrator() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let root = tempfile::tempdir().unwrap();
         let workspace = root.path().join("project");
         let outside = root.path().join("outside");
