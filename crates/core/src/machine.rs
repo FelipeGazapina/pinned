@@ -3,7 +3,7 @@ use crate::agent::{role_env, role_of, session_of, AgentEvent, AgentStatus, Limit
 use crate::team_call::TEAM_BOX_ENV;
 use crate::stats::{ThreadStats, Tally};
 use crate::pinned_lines;
-use crate::wire::{CutBySleep, Call, HubCall, MachineEvent, Program, ProjectView, RunSpec, TabId, TabView, ThreadMatch, ThreadPage, UpdateStatus, EXE_PLACEHOLDER};
+use crate::wire::{CutBySleep, Call, HubCall, MachineEvent, Program, ProjectView, RunSpec, TabId, TabView, TermSize, ThreadMatch, ThreadPage, UpdateStatus, EXE_PLACEHOLDER};
 use crate::global_orchestrator::{self as global, BusyPolicy, CaptainReport, Handoff, Progress};
 use crate::taste::{self, TasteField, TastePatch, TasteScope, Tastes};
 use crate::approver::{self, Approval, Outcome};
@@ -1025,6 +1025,8 @@ struct Tab {
     /// Shared with the session's reader thread, which never takes the tabs lock. Never lock it
     /// while holding the tabs lock: a sink may call back into the machine.
     screen: Arc<Mutex<Screen>>,
+    /// The screen's size as clients see it, set with it, since `view` may not lock the screen.
+    pty_size: Option<TermSize>,
     /// The tab shows a headless child, which works with no session of the tab's own, until the
     /// tab starts one.
     headless: bool,
@@ -1375,6 +1377,7 @@ impl Tab {
             questions: None,
             read_only: self.permission_unknown || self.reads_only(),
             plans,
+            pty_size: self.pty_size,
         }
     }
 
@@ -3764,7 +3767,10 @@ impl Machine {
     /// `spawn`, keeping the session's own MCP config and settings `own` until the session ends.
     /// `asked` is what the start was asked with, which names the conversation it resumes.
     fn spawn_with(&self, tab: &str, cmd: CommandBuilder, size: PtySize, own: (Option<mcp::SessionFiles>, Option<mcp::SessionSettings>), asked: &[String]) -> Result<(), String> {
-        let (old, screen) = self.tab(tab, |t| (t.session.take(), t.screen.clone()))?;
+        let (old, screen) = self.tab(tab, |t| {
+            t.pty_size = Some(TermSize { cols: size.cols, rows: size.rows });
+            (t.session.take(), t.screen.clone())
+        })?;
         let session = {
             let mut screen = screen.lock().unwrap();
             screen.size = (size.rows, size.cols);
@@ -4016,10 +4022,16 @@ impl Machine {
         }
         let screen = self.tab(tab, |t| t.screen.clone())?;
         screen.lock().unwrap().resize(rows, cols);
-        self.tab(tab, |t| match t.session.as_ref() {
-            Some(s) => s.resize(pty::size(cols, rows)),
-            None => Ok(()),
-        })?
+        let size = Some(TermSize { cols, rows });
+        let changed = self.tab(tab, |t| {
+            t.session.as_ref().map_or(Ok(()), |s| s.resize(pty::size(cols, rows)))?;
+            Ok::<_, String>(std::mem::replace(&mut t.pty_size, size) != size)
+        })??;
+        // Every client on the tab hears the size, so one whose terminal differs sends its own when shown.
+        if changed {
+            self.emit_tabs();
+        }
+        Ok(())
     }
 
     /// Ends the tab's session and forgets it. Answers whether no tab is left.
@@ -9594,6 +9606,7 @@ impl Machine {
             permission_unknown: false,
             read_only: false,
             screen: Arc::default(),
+            pty_size: None,
         };
         self.tabs.lock().unwrap().insert(id.clone(), tab);
         id
@@ -13421,6 +13434,33 @@ pub(crate) mod tests {
         let view = m.view(&tab).unwrap();
         assert_eq!((view.starting, view.alive), (false, true));
         assert_eq!(heard.lock().unwrap().last(), Some(&(false, true)), "the hub hears the start end");
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn every_client_hears_the_size_the_terminal_has_after_a_start_or_another_clients_resize() {
+        let dir = temp("pty-size-heard");
+        let app = dir.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let claude = typed_claude(&dir);
+        let heard = Arc::new(Mutex::new(Vec::<Option<TermSize>>::new()));
+        let hears = heard.clone();
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), sock: dir.join("pinned.sock"), ..launch() }, Some(dir.join("config")), None, move |event| {
+            if let Event::Tabs { tabs } = event {
+                hears.lock().unwrap().extend(tabs.iter().map(|t| t.pty_size));
+            }
+        });
+        let tab = m.add_tab(app, Account::builtin(Provider::Claude), vec![], vec![], false, None);
+        let size = |cols, rows| Some(TermSize { cols, rows });
+        assert_eq!(m.view(&tab).unwrap().pty_size, None, "a terminal no client sized has no size to match");
+        m.resize_pty(&tab, 100, 45).unwrap();
+        m.start_claude(&tab, 80, 24).unwrap();
+        assert_eq!(m.view(&tab).unwrap().pty_size, size(80, 24), "a start sizes the terminal as it was asked, over a resize that came before it");
+        wait_for("the session's size", || kept(&claude, "size", &tab) == "24 80\n");
+        m.resize_pty(&tab, 80, 40).unwrap();
+        assert_eq!(heard.lock().unwrap().last(), Some(&size(80, 40)), "a resize the session draws nothing for still reaches every client");
         m.quit();
         let _ = std::fs::remove_dir_all(dir);
     }

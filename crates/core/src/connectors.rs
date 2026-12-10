@@ -19858,6 +19858,7 @@ mod tests {
             questions: None,
             read_only: false,
             plans: vec![],
+            pty_size: None,
         }
     }
 
