@@ -87,3 +87,9 @@ test("two subscriptions that differ in any window stay apart", () => {
   ];
   assert.equal(cards(limitsPage(envs)).length, 3);
 });
+
+test("two statusline accounts that match on a single timed window stay apart", () => {
+  const weeklyOnly = (used) => ({ seven_day: { used_percentage: used, resets_at: NOW + 3 * DAY } });
+  const envs = [{ id: "a", name: "a", usage: { claude: weeklyOnly(40) } }, { id: "b", name: "b", usage: { claude: weeklyOnly(40) } }];
+  assert.equal(cards(limitsPage(envs)).length, 2);
+});

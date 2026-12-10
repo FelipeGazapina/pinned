@@ -38,8 +38,7 @@ function boxPage({ answer, stuckAnswer = async () => [], hubOn = true } = {}) {
     setInterval: () => 0,
   };
   vm.createContext(context);
-  vm.runInContext(`${line(usageSrc, "const usd = ")}\n${line(read("settings.js"), "const BOX_SIZES = ")}
-    ${line(read("gui-add-project.js"), "const BOX_RATE_BY_SIZE = ")}\n${line(read("gui-add-project.js"), "const boxRate = ")}\n${sectionSrc}
+  vm.runInContext(`${line(usageSrc, "const usd = ")}\n${line(read("settings.js"), "const BOX_SIZES = ")}\n${sectionSrc}
     this.boxUsageHtml = boxUsageHtml; this.fetchBoxUsage = fetchBoxUsage; this.stuckMarkTitle = stuckMarkTitle;`, context);
   return context;
 }
@@ -62,7 +61,7 @@ test("state a: Upstash's numbers, pinned's count, the running box and the other 
   const html = show(A);
   assert.equal(
     text(html),
-    "Upstash Box This month Spent this month $1.50 as Upstash reports it Upstash billed $1.50 Active CPU 2.00 h Boxes open 2.0 h Tasks 2 " +
+    "Upstash Box This month Spent this month $1.50 as Upstash bills it Active CPU 2.00 h Boxes open 2.0 h Tasks 2 " +
       "Upstash bills a box for its active CPU time, not for the hours it is open. A fixed box is billed by the hour it exists. Storage is not counted. " +
       "Running now Box Size Belongs to Up for CPU hours Cost web site · worker Large site · worker 2 h 5 min 2.00 $1.50 " +
       "Other boxes (1) Box Size Belongs to Status CPU hours Cost last month Not opened by pinned — Not opened by pinned Deleted 1.00 $0.50",
@@ -90,7 +89,7 @@ test("the boxes this account did not open show as one count line, as text, with 
   assert.doesNotMatch(hostile, /<img/, "a markup value stays text");
 });
 
-test("when Upstash bills $0.00 the month is priced at its list price, and each box's cost is marked as an estimate", () => {
+test("when Upstash bills $0.00 that is what the month shows, with its list price beside it, and each box's cost is an estimate", () => {
   // The case that reads "0.59 CPU hours, $0.00" beside 98.8 box hours: Upstash gives no cost, so the page prices the CPU time itself.
   const box = (id, size, status, cpu, extra = {}) => ({ id, name: id, size, status, created: NOW - 3600, last_activity: null, cpu_hours: cpu, compute_usd: 0, pinned: { project: "site", role: "worker", machine: "m" }, ...extra });
   const html = show({
@@ -100,11 +99,11 @@ test("when Upstash bills $0.00 the month is priced at its list price, and each b
     others: { boxes: 0, cpu_hours: 0, compute_usd: 0 },
     pinned: { box_hours: 98.8, tasks: 195, since: NOW - 86400 },
   });
-  // 0.2 × $0.10 + 0.25 × $0.20 + 0.14 × $0.40 = $0.126
-  assert.match(text(html), /^Upstash Box This month Spent this month ~\$0\.13 at Upstash's list price Upstash billed \$0\.00 Active CPU 0\.59 h Boxes open 98\.8 h Tasks 195 /);
-  assert.match(text(html), /Upstash reports \$0\.00, as it does for use within the Free plan's 5 CPU hours a month; the estimate is the Pay as You Go price of the same use\./);
+  // (0.2 + 0.25 + 0.14) core-hours × $0.10, whatever the size
+  assert.match(text(html), /^Upstash Box This month Spent this month \$0\.00 as Upstash bills it ~\$0\.06 on Pay as You Go at list price Active CPU 0\.59 h Boxes open 98\.8 h Tasks 195 /);
+  assert.match(text(html), /Upstash bills \$0\.00 for use within the Free plan's 5 CPU hours a month\./);
   assert.match(html, /<td class="num estimate" title="Estimated at Upstash's list price: Upstash gave no cost for it">~\$0\.02<\/td>/, "a running box shows its cost, not a dash");
-  assert.match(text(html), /m site · worker Medium site · worker 1 h 0 min 0\.25 ~\$0\.05/);
+  assert.match(text(html), /m site · worker Medium site · worker 1 h 0 min 0\.25 ~\$0\.03/);
   const billed = show({ ...A, boxes: [{ ...A.boxes[0], compute_usd: 1.5 }] });
   assert.doesNotMatch(billed, /estimate/, "a box Upstash gives a cost for shows that cost as it is");
 });
@@ -114,7 +113,10 @@ test("a fixed box is priced by the hours it existed this month, not its CPU time
   const fixed = { id: "f", name: "fixed", size: "small", status: "running", created: NOW - 100 * 3600, cpu_hours: 50, compute_usd: 0, pinned: { project: "site", role: null, machine: "m" }, keep_alive: true };
   const html = show({ connected: true, error: null, boxes: [fixed], upstash: { cpu_hours: 50, compute_usd: 0, boxes: 0 }, pinned: { box_hours: 0, tasks: 0, since } });
   // Created before the month: only its 10 hours this month count, at $0.0111 an hour.
-  assert.match(text(html), /Spent this month ~\$0\.11 at Upstash's list price/);
+  assert.match(text(html), /Spent this month \$0\.00 as Upstash bills it ~\$0\.11 on Pay as You Go at list price/);
+  assert.doesNotMatch(text(html), /Free plan/, "50 CPU hours is past the Free plan's 5");
+  const gone = show({ connected: true, error: null, boxes: [{ ...fixed, status: "deleted", last_activity: null }], upstash: { cpu_hours: 0, compute_usd: 0, boxes: 0 }, pinned: { box_hours: 0, tasks: 0, since } });
+  assert.match(text(gone), /Deleted 50\.00 —$/, "a fixed box gone with no last activity is not priced up to now");
   assert.match(text(html), /fixed site Small · fixed site /);
 });
 
@@ -181,7 +183,7 @@ test("state d: no boxes says so beside both figures", () => {
   const html = show({ connected: true, error: null, boxes: [], upstash: { cpu_hours: 0, compute_usd: 0, boxes: 0 }, pinned: { box_hours: 0.25, tasks: 1, since: 1 } });
   assert.equal(
     text(html),
-    "Upstash Box This month Spent this month $0.00 as Upstash reports it Upstash billed $0.00 Active CPU 0.00 h Boxes open 0.3 h Tasks 1 " +
+    "Upstash Box This month Spent this month $0.00 as Upstash bills it Active CPU 0.00 h Boxes open 0.3 h Tasks 1 " +
       "Upstash bills a box for its active CPU time, not for the hours it is open. A fixed box is billed by the hour it exists. Storage is not counted. Running now No boxes right now.",
   );
 });
@@ -194,7 +196,7 @@ test("while the hub is slow the section shows Loading…, and a failed call show
   assert.match(slow.renders.at(-1), /aria-busy="true"/);
   answer(A);
   await pending;
-  assert.match(text(slow.renders.at(-1)), /Upstash billed \$1\.50 Active CPU 2\.00 h/);
+  assert.match(text(slow.renders.at(-1)), /Spent this month \$1\.50 as Upstash bills it Active CPU 2\.00 h/);
   assert.match(slow.renders.at(-1), /aria-busy="false"/);
 
   const failing = boxPage({ answer: async () => Promise.reject(new Error("hub is down")) });
@@ -211,7 +213,7 @@ test("an older answer never overwrites a newer one", async () => {
   await second;
   answers[0](A);
   await first;
-  assert.match(text(page.renders.at(-1)), /Upstash billed \$9\.00 Active CPU 9\.00 h/);
+  assert.match(text(page.renders.at(-1)), /Spent this month \$9\.00 as Upstash bills it Active CPU 9\.00 h/);
 });
 
 /** renderUsagePage and the page's open and refresh paths, over stubs that record what they were asked. */

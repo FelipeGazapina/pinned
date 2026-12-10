@@ -536,11 +536,12 @@ function limitAccounts() {
   }
   return kept;
 }
-/** Whether every window of `a` reads as `b`'s of the same id: the same whole percent and a reset within two minutes. One of them must have a reset time. */
+/** Whether every window of `a` reads as `b`'s of the same id: the same whole percent and a reset within two minutes. Two of them must have
+ * a reset time, so that two subscriptions that happen to match on one window right after a reset stay apart. */
 function sameWindows(a, b) {
   const pairs = a.windows.map((w) => [w, b.windows.find((x) => x.id === w.id)]);
   return pairs.length > 0 && pairs.every(([w, x]) => x && Math.round(w.used) === Math.round(x.used) && Math.abs((w.resets_at ?? 0) - (x.resets_at ?? 0)) <= 120)
-    && pairs.some(([w]) => w.resets_at);
+    && pairs.filter(([w]) => w.resets_at).length >= 2;
 }
 /** T3 Code's `poolMember`: a spent weekly window holds the session at 100% until it can refill. */
 function poolMember(account, w, now) {
@@ -691,18 +692,25 @@ function boxUpFor(created, now) {
   return days ? `${days} d ${hours} h` : hours ? `${hours} h ${minutes % 60} min` : `${minutes} min`;
 }
 const boxBelongs = (b) => (b.pinned ? [b.pinned.project, b.pinned.role].filter(Boolean).join(" · ") || "Opened by pinned" : "Not opened by pinned");
+/** Upstash's Pay as You Go price of a core-hour of active CPU, in USD, whatever the size: its FAQ prices 100% of a Small box's 2 cores
+ * for an hour at $0.20, and `total_cpu_ns` sums the time of every core. The table's $0.20 and $0.40 for Medium and Large read as
+ * the price of a box-hour at full load per pair of cores, which comes to the same rate. */
+const BOX_CORE_HOUR_USD = 0.1;
 /** Upstash's price for a fixed (keep-alive) box, in USD an hour it exists, by size: $8, $16 and $32 a month. */
 const BOX_KEEP_ALIVE_RATE = { small: 0.0111, medium: 0.0222, large: 0.0444 };
 /** What a box cost: Upstash's own figure when it gives one above zero, else its list price, marked as an estimate.
- * A fixed box is billed for the hours this month it exists, any other for its active CPU hours (`boxRate`). */
+ * A fixed box is billed for the hours this month it exists, any other for its active core-hours. Only the account's current
+ * fixed box carries `keep_alive`: one it used before is priced as a standard box. A fixed box that is gone and never reported
+ * activity is not priced, since when it ended is not known. */
 function boxCost(b, since, now) {
   if (b.compute_usd > 0) return { usd: b.compute_usd, estimate: false };
   if (b.keep_alive) {
-    const end = BOX_LIVE.includes(b.status) ? now : b.last_activity ?? now;
+    const end = BOX_LIVE.includes(b.status) ? now : b.last_activity;
+    if (!end) return null;
     const hours = Math.max(0, end - Math.max(b.created, since)) / 3600;
     return { usd: hours * (BOX_KEEP_ALIVE_RATE[b.size] ?? BOX_KEEP_ALIVE_RATE.medium), estimate: true };
   }
-  return typeof b.cpu_hours === "number" && Number.isFinite(b.cpu_hours) ? { usd: b.cpu_hours * boxRate(b.size), estimate: true } : null;
+  return typeof b.cpu_hours === "number" && Number.isFinite(b.cpu_hours) ? { usd: b.cpu_hours * BOX_CORE_HOUR_USD, estimate: true } : null;
 }
 const boxCostText = (c) => (c ? `${c.estimate ? "~" : ""}${usd(c.usd)}` : "—");
 const BOX_ESTIMATE_TITLE = "Estimated at Upstash's list price: Upstash gave no cost for it";
@@ -723,33 +731,33 @@ function boxTableHtml(boxes, label, third, since, now) {
     <tbody>${boxes.map((b) => boxRowHtml(b, since, now)).join("")}</tbody></table></div>`;
 }
 /** What the month's boxes come to: the boxes this account opened that count this month (made this month, or a fixed box), each at `boxCost`,
- * and the key's other boxes at Upstash's figure, else their CPU hours at the Small price, since their size is not kept. */
+ * and the key's other boxes at Upstash's figure, else their core-hours at the list price. */
 function boxMonthUsd(u, now) {
   const since = u.pinned?.since ?? 0;
   const own = (u.boxes ?? []).filter((b) => b.keep_alive || b.created >= since).map((b) => boxCost(b, since, now));
   const o = u.others ?? {};
-  const others = o.boxes > 0 ? { usd: o.compute_usd > 0 ? o.compute_usd : (o.cpu_hours ?? 0) * BOX_RATE_BY_SIZE.small, estimate: !(o.compute_usd > 0) } : null;
+  const others = o.boxes > 0 ? { usd: o.compute_usd > 0 ? o.compute_usd : (o.cpu_hours ?? 0) * BOX_CORE_HOUR_USD, estimate: !(o.compute_usd > 0) } : null;
   const parts = [...own, others].filter(Boolean);
   return { usd: parts.reduce((n, c) => n + c.usd, 0), estimate: parts.some((c) => c.estimate) };
 }
-/** The month's spend first, as one figure, then what it is made of: Upstash's own bill, the CPU time it bills, and the box time pinned counted. */
+/** What Upstash billed this month first, and beside it what the same use comes to at the Pay as You Go list price when that is more,
+ * then the CPU time it bills and the box time pinned counted. */
 function boxSpendHtml(u, now) {
   const up = u.error ? null : u.upstash;
   const p = u.pinned ?? { box_hours: 0, tasks: 0 };
   const month = up ? boxMonthUsd(u, now) : null;
   const billed = up?.compute_usd ?? 0;
-  const spent = month?.estimate && month.usd > billed ? month : { usd: billed, estimate: false };
+  const list = month?.estimate && month.usd > billed ? month.usd : null;
   const fact = (label, value, title = "") => `<div${title ? ` title="${esc(title)}"` : ""}><dt>${label}</dt><dd>${value}</dd></div>`;
   const facts = [
-    up ? fact("Upstash billed", usd(billed), `Upstash's compute cost for the ${up.boxes} box${up.boxes === 1 ? "" : "es"} it lists on this key this month, whoever opened them`) : "",
     up ? fact("Active CPU", `${boxHours(up.cpu_hours)} h`, "What Upstash bills a standard box for: the CPU time it used, not the hours it was open") : "",
     fact("Boxes open", `${p.box_hours.toFixed(1)} h`, "Box time pinned recorded for its delegated tasks; not a bill"),
     fact("Tasks", p.tasks.toLocaleString("en-US")),
   ].join("");
-  const lead = up ? `<div class="spend-lead"><span class="label">Spent this month</span><b${spent.estimate ? ` title="${BOX_ESTIMATE_TITLE}"` : ""}>${spent.estimate ? "~" : ""}${usd(spent.usd)}</b>
-      <span class="muted">${spent.estimate ? "at Upstash's list price" : "as Upstash reports it"}</span></div>` : "";
+  const lead = up ? `<div class="spend-lead" title="${esc(`Upstash's compute cost for the ${up.boxes} box${up.boxes === 1 ? "" : "es"} it lists on this key this month, whoever opened them`)}"><span class="label">Spent this month</span><b>${usd(billed)}</b>
+      <span class="muted">as Upstash bills it</span></div>${list === null ? "" : `<p class="list-price" title="${BOX_ESTIMATE_TITLE}"><b>~${usd(list)}</b> <span class="muted">on Pay as You Go at list price</span></p>`}` : "";
   const note = up ? `<p class="muted note">Upstash bills a box for its active CPU time, not for the hours it is open. ${
-    spent.estimate && billed === 0 ? "Upstash reports $0.00, as it does for use within the Free plan's 5 CPU hours a month; the estimate is the Pay as You Go price of the same use. " : ""}A fixed box is billed by the hour it exists. Storage is not counted.</p>` : "";
+    list !== null && billed === 0 && up.cpu_hours <= 5 ? "Upstash bills $0.00 for use within the Free plan's 5 CPU hours a month. " : ""}A fixed box is billed by the hour it exists. Storage is not counted.</p>` : "";
   return `<div class="box-spend">${lead}<dl class="spend-facts">${facts}</dl>${note}</div>`;
 }
 /** This month's other boxes on the key, as one line: a count and sums, never a name or a claim about who opened them. */
