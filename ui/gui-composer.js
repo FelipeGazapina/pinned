@@ -1123,14 +1123,15 @@ tasksTab.addEventListener("click", (e) => {
  * A phone keeps the full box, as Phone-Thread draws it. */
 let composerPressed = false;
 function rest() {
-  const away = threadView.scrollHeight - threadView.scrollTop - threadView.clientHeight > 40;
   const t = active && threadOf(active);
   const typing = document.activeElement === prompt || prompt.value.includes("\n");
   const phone = narrow(768);
   // A lane narrowed by the side panel rests as one row with the model, the mic and Send. A press in
   // the composer, or a menu open from it, holds the row or the full box, so what it points at stays put.
   const slim = composerPressed || !composerMenu.hidden ? composer.dataset.slim === "true" : !phone && composer.dataset.compact === "true" && !!t && !typing && approval.hidden && !t.attachments?.length && document.getElementById("chat").dataset.hero !== "true";
-  const resting = !phone && !slim && !!t && away && !typing && approval.hidden && composerMenu.hidden && !t.attachments?.length;
+  // How far the thread is scrolled lays the page out, so only a composer that could rest reads it,
+  // before anything here writes: a click in the prompt reads no layout.
+  const resting = !phone && !slim && !!t && !typing && approval.hidden && composerMenu.hidden && !t.attachments?.length && threadView.scrollHeight - threadView.scrollTop - threadView.clientHeight > 40;
   const changed = composer.dataset.slim !== String(slim) || composer.dataset.resting !== String(resting);
   if (composer.dataset.slim !== String(slim)) composer.dataset.slim = slim;
   if (composer.dataset.resting !== String(resting)) composer.dataset.resting = resting;

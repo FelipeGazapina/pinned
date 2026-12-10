@@ -563,6 +563,56 @@ test("desktop #prompt stays easy to click and never shows spurious scrollbars", 
   assert.equal(ctx.prompt.dataset.overflow, undefined);
 });
 
+test("the composer fits its prompt only when it leaves its rest, and reads the thread's layout only while it could rest", () => {
+  const composerJs = readFileSync(new URL("./gui-composer.js", import.meta.url), "utf8");
+  const start = composerJs.indexOf("let composerPressed = false;");
+  const end = composerJs.indexOf("const BOX_NON_PROMPT", start);
+  let layoutReads = 0;
+  let fits = 0;
+  const scroll = { height: 2000, top: 0, client: 600 };
+  const threadView = {};
+  for (const [name, key] of [["scrollHeight", "height"], ["scrollTop", "top"], ["clientHeight", "client"]]) {
+    Object.defineProperty(threadView, name, { get: () => (layoutReads++, scroll[key]) });
+  }
+  const prompt = { value: "" };
+  const thread = { attachments: [] };
+  const ctx = {
+    threadView,
+    prompt,
+    active: { key: "t" },
+    threadOf: () => thread,
+    narrow: () => false,
+    composer: { dataset: new Proxy({ compact: "false", slim: "false", resting: "true" }, { set: (data, key, value) => ((data[key] = String(value)), true) }) },
+    composerMenu: { hidden: true },
+    approval: { hidden: true },
+    document: { activeElement: prompt, getElementById: () => ({ dataset: {} }) },
+    hostControls() {},
+    fitPrompt: () => fits++,
+    renderMirror() {},
+  };
+  vm.createContext(ctx);
+  vm.runInContext(`${composerJs.slice(start, end)}\nglobalThis.rest = rest;`, ctx);
+
+  ctx.rest();
+  assert.equal(ctx.composer.dataset.resting, "false", "a focused prompt wakes the composer");
+  assert.equal(fits, 1);
+  ctx.rest();
+  assert.equal(fits, 1, "a click's second rest changes nothing and fits nothing");
+  assert.equal(layoutReads, 0, "a focused prompt never rests, so the thread's layout is not read");
+
+  ctx.document.activeElement = null;
+  ctx.rest();
+  assert.equal(ctx.composer.dataset.resting, "true", "a blurred prompt over a thread scrolled up rests");
+  assert.ok(layoutReads > 0);
+  assert.equal(fits, 1, "a resting composer does not fit its prompt");
+  scroll.top = 1400;
+  ctx.rest();
+  assert.equal(ctx.composer.dataset.resting, "false", "scrolled to the end it wakes");
+  assert.equal(fits, 2);
+  ctx.rest();
+  assert.equal(fits, 2);
+});
+
 test("composer controls do not shrink into #tag-hint, and #tag-hint hides when space is tight", () => {
   const composerRules = cssRules(readFileSync(new URL("./gui-composer.css", import.meta.url), "utf8"));
   const orchestratorRules = cssRules(readFileSync(new URL("./gui-orchestrator.css", import.meta.url), "utf8"));
