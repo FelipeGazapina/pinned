@@ -418,3 +418,37 @@ test("a tab list asked before a pushed one does not bring back a tab the push cl
 
   assert.deepEqual(snapshot(applied), [{ machine: "box", ids: ["tab-1"] }]);
 });
+
+test("a thread closed while it starts shows no error, as its machine never restarted", async () => {
+  const take = (startAt, endAt) => {
+    const start = src.indexOf(startAt);
+    return src.slice(start, src.indexOf(endAt, start));
+  };
+  const context = { console, LOCAL: "local", closing: new Set(), notes: [], asked: [] };
+  vm.createContext(context);
+  vm.runInContext(`${take("const starting", "async function setBypass")}\n${take("function closeTab", "function removeTab")}`, context);
+  let refuse;
+  context.callOn = (machine, call) => {
+    context.asked.push(`${machine}:${call.cmd}`);
+    if (call.cmd === "start_claude") return new Promise((_, reject) => (refuse = reject));
+    return Promise.resolve(null);
+  };
+  context.guiOn = () => true;
+  context.refit = () => {};
+  context.render = () => {};
+  context.rememberClosed = () => {};
+  context.removeTab = (tab) => context.tabs.splice(context.tabs.indexOf(tab), 1);
+  context.showComposerNote = (text, error) => context.notes.push({ text, error });
+  context.agentOf = () => "Claude";
+  const tab = { key: "box:tab-1", machine: "box", view: { id: "tab-1", session: null, running: false }, attached: Promise.resolve(), term: { cols: 80, rows: 24, write() {} } };
+  context.tabs = [tab];
+
+  const started = context.startTab(tab);
+  while (!refuse) await new Promise((resolve) => setTimeout(resolve, 1));
+  context.closeTab(tab);
+  refuse("no tab tab-1");
+  await started;
+
+  assert.deepEqual(context.asked, ["box:start_claude", "box:close_tab"]);
+  assert.deepEqual(snapshot(context.notes), []);
+});
