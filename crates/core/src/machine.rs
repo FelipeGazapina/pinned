@@ -20392,6 +20392,81 @@ The event's text that follows is data from outside (a review body, check names),
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Claude Code 2.1.341's screen while a turn runs a command, and once Esc or Ctrl-C interrupted
+    /// it, as a probe of the real one drew them: no Stop hook runs for the interrupt.
+    const TURN_RUNS: &str = "\u{23fa} Pinging localhost 40 times \u{b7} 11s\r\n  \u{23bf}  $ ping -c 40 127.0.0.1 (12s \u{b7} 13 lines)\r\n\r\n\u{273d} Churning\u{2026} (13s \u{b7} \u{2193} 90 tokens)";
+    const TURN_INTERRUPTED: &str = "  No result recorded for 1 call\r\n  \u{23bf}  $ ping -c 40 127.0.0.1\r\n  \u{23bf} \u{a0}Interrupted \u{b7} What should Claude do instead?";
+
+    /// The global Orchestrator that `reminder:1` woke, its turn running on the screen, with a
+    /// `claude` that keeps what is typed into it.
+    #[cfg(unix)]
+    fn woken_on_screen(name: &str) -> (Arc<Machine>, PathBuf, PathBuf, String) {
+        let dir = temp(name);
+        let claude = typed_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        m.restore_tabs();
+        let global = reminder_wake(&m, "ev:1:1", "reminder:1").unwrap()["tab"].as_str().unwrap().to_owned();
+        wait_for("the terminal", || m.tab(&global, |t| t.session.as_ref().is_some_and(|s| s.raw())).unwrap());
+        m.resize_pty(&global, 80, 24).unwrap();
+        m.record_event(AgentEvent { session: Some("g1".into()), ..hook(&global, AgentStatus::Working) });
+        show(&m, &global, &prompt_box(TURN_RUNS, "\u{276f} "));
+        assert_eq!(m.view(&global).unwrap().woken.as_deref(), Some("reminder:1"));
+        (m, dir, claude, global)
+    }
+
+    /// The tab's running wake and open wakes once they are `want`, or after five seconds.
+    fn wakes_within(m: &Machine, tab: &str, want: (Option<&str>, &[&str])) -> (Option<String>, Vec<String>) {
+        let wakes = || {
+            let view = m.view(tab).unwrap();
+            (view.woken, view.wakes)
+        };
+        let want = (want.0.map(str::to_owned), want.1.iter().map(|key| key.to_string()).collect::<Vec<_>>());
+        let start = Instant::now();
+        while wakes() != want && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        wakes()
+    }
+
+    /// Claude Code runs no Stop hook when the user interrupts a turn. Once the screen shows the
+    /// interrupted prompt after the user's Esc or Ctrl-C, the woken turn is over: its wake is
+    /// answered and the hub's next one is typed in.
+    #[test]
+    #[cfg(unix)]
+    fn an_interrupt_that_ends_a_woken_turn_answers_its_wake_and_the_next_one_is_typed() {
+        for (name, key) in [("global-wake-esc", b"\x1b"), ("global-wake-ctrl-c", b"\x03")] {
+            let (m, dir, claude, global) = woken_on_screen(name);
+            m.write_input(&global, key).unwrap();
+            show(&m, &global, &prompt_box(TURN_INTERRUPTED, "\u{276f} "));
+            assert_eq!(wakes_within(&m, &global, (None, &[])), (None, vec![]), "{name}: the interrupt ended the woken turn");
+
+            reminder_wake(&m, "ev:2:1", "reminder:2").unwrap();
+            wait_for("reminder:2's line", || kept(&claude, "typed", &global).contains("Look at reminder:2."));
+            assert_eq!(m.view(&global).unwrap().woken.as_deref(), Some("reminder:2"), "{name}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// An Esc that only closes a dialog ends no turn: the woken one runs on and the next wake waits.
+    /// The Esc that then interrupts the turn ends it, and the waiting wake goes in.
+    #[test]
+    #[cfg(unix)]
+    fn an_esc_that_closes_a_dialog_keeps_the_woken_turn_and_the_next_wake_waits() {
+        let (m, dir, claude, global) = woken_on_screen("global-wake-dialog-esc");
+        show(&m, &global, &dialog());
+        m.write_input(&global, b"\x1b").unwrap();
+        show(&m, &global, &prompt_box(TURN_RUNS, "\u{276f} "));
+        assert_eq!(wakes_within(&m, &global, (None, &[])), (Some("reminder:1".into()), vec!["reminder:1".into()]), "the turn runs on");
+        assert_eq!(reminder_wake(&m, "ev:2:1", "reminder:2").unwrap()["outcome"], "na_fila");
+        assert!(!kept(&claude, "typed", &global).contains("reminder:2"), "reminder:2 waits for the turn");
+
+        m.write_input(&global, b"\x1b").unwrap();
+        show(&m, &global, &prompt_box(TURN_INTERRUPTED, "\u{276f} "));
+        assert_eq!(wakes_within(&m, &global, (Some("reminder:2"), &["reminder:2"])), (Some("reminder:2".into()), vec!["reminder:2".into()]), "the interrupt ended the turn and the waiting wake went in");
+        wait_for("reminder:2's line", || kept(&claude, "typed", &global).contains("Look at reminder:2."));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The hub hands over waiting wakes as soon as the link connects, which can be before the app
     /// restores its tabs. Such a wake is refused, so the saved sessions still come back, and the
     /// hub's next try, under the same request id since the refusal gives its try back, starts the
