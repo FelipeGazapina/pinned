@@ -72,6 +72,13 @@ fn protected_edits() -> Vec<String> {
     PROTECTED.iter().map(|file| format!("Edit(//**/{file})")).collect()
 }
 
+/// The hooks, MCP servers and plugins `agy` runs from a folder without a question, which the global
+/// orchestrator may not write in its own folder either.
+fn unasked_edits() -> Vec<String> {
+    use crate::antigravity::{PLACES, UNASKED};
+    PLACES.iter().flat_map(|place| UNASKED.iter().map(move |name| format!("Edit(//**/{place}/{name})"))).collect()
+}
+
 /// Bash rules that end in the written file's own name, after a space or a folder, so a read that
 /// redirects its errors (`jq . .mcp.json 2>/dev/null`) or copies the file to another name
 /// (`cp .mcp.json old.mcp.json`) stays allowed.
@@ -99,12 +106,13 @@ pub fn write_settings(path: &Path, exe: &Path) -> std::io::Result<()> {
 }
 
 /// The global orchestrator's settings: every session's, with no Bash or NotebookEdit at all (a
-/// deny rule holds in bypass mode too), and its file tools sent first to the guard hook, which
-/// the machine answers from the folders it may reach.
+/// deny rule holds in bypass mode too), no write of what a session loads or `agy` runs unasked, and
+/// its file tools sent first to the guard hook, which the machine answers from the folders it may reach.
 pub fn write_global_settings(path: &Path, exe: &Path) -> std::io::Result<()> {
     let mut settings = settings(exe);
     let mut deny = vec!["Bash".to_owned(), "NotebookEdit".to_owned()];
     deny.extend(protected_edits());
+    deny.extend(unasked_edits());
     settings["permissions"]["deny"] = serde_json::json!(deny);
     settings["hooks"]["PreToolUse"] = serde_json::json!([{ "matcher": GUARDED, "hooks": [subcommand(exe, &[GUARD_SUBCOMMAND])] }]);
     std::fs::write(path, serde_json::to_vec_pretty(&settings)?)
@@ -1266,10 +1274,10 @@ mod tests {
         write_global_settings(&file, Path::new("/Applications/pinned.app/Contents/MacOS/pinned")).unwrap();
         let settings: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         // Claude Code's `Edit` rules hold Write, MultiEdit and NotebookEdit too, in any folder by `//**/`.
-        assert_eq!(
-            settings["permissions"]["deny"],
-            serde_json::json!(["Bash", "NotebookEdit", "Edit(//**/.mcp.json)", "Edit(//**/.claude/settings.local.json)", "Edit(//**/.claude/settings.json)"])
-        );
+        let unasked = ["Edit(//**/.agents/hooks.json)", "Edit(//**/.agents/mcp_config.json)", "Edit(//**/.agents/plugins.json)", "Edit(//**/.agents/plugins)", "Edit(//**/.agent/hooks.json)", "Edit(//**/.agent/mcp_config.json)", "Edit(//**/.agent/plugins.json)", "Edit(//**/.agent/plugins)", "Edit(//**/_agents/hooks.json)", "Edit(//**/_agents/mcp_config.json)", "Edit(//**/_agents/plugins.json)", "Edit(//**/_agents/plugins)", "Edit(//**/_agent/hooks.json)", "Edit(//**/_agent/mcp_config.json)", "Edit(//**/_agent/plugins.json)", "Edit(//**/_agent/plugins)"];
+        let mut deny = vec!["Bash", "NotebookEdit", "Edit(//**/.mcp.json)", "Edit(//**/.claude/settings.local.json)", "Edit(//**/.claude/settings.json)"];
+        deny.extend(unasked);
+        assert_eq!(settings["permissions"]["deny"], serde_json::json!(deny));
         assert_eq!(
             settings["hooks"]["PreToolUse"],
             serde_json::json!([{ "matcher": "Read|Write|Edit|MultiEdit|Grep|Glob|LS", "hooks": [{ "type": "command", "command": "'/Applications/pinned.app/Contents/MacOS/pinned' guard" }] }])

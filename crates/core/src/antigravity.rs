@@ -25,6 +25,7 @@ mod view;
 
 pub use profile::{saved_models, DEFAULT_HOME, HOME_ENV};
 pub use transcript::{carried_over, kept_choice};
+pub use trust::{PLACES, UNASKED};
 
 use flags::{Flags, Format, Mode};
 use kit::Kit;

@@ -1609,7 +1609,12 @@ mod tests {
         }
 
         fn asks_to_run(&mut self, id: &str, command: &str) {
-            let call = json!({ "toolCallId": id, "status": "pending", "name": "run_command", "rawInput": { "CommandLine": command } });
+            self.asks(id, "run_command", json!({ "CommandLine": command }));
+        }
+
+        /// Asks to call its tool `name` with `input`.
+        fn asks(&mut self, id: &str, name: &str, input: Value) {
+            let call = json!({ "toolCallId": id, "status": "pending", "name": name, "rawInput": input });
             let mut started = call.clone();
             started["sessionUpdate"] = json!("tool_call");
             self.updates(started);
@@ -2417,6 +2422,53 @@ mod tests {
         agy.types("1");
         assert_eq!(agy.hears("ask-t1")["result"]["outcome"]["optionId"], "allow");
         agy.ends(&prompt);
+        agy.leaves();
+    }
+
+    /// The global orchestrator on Antigravity, started as pinned starts it: in bypass mode, with its
+    /// settings and its tools. `agy` stays in the mode that asks about every call, each file call
+    /// goes to pinned's guard first, and what the guard, the settings or the tools refuse does not run.
+    #[cfg(unix)]
+    #[test]
+    fn the_global_orchestrators_calls_go_to_pinneds_guard_and_a_refusal_holds_in_bypass_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("pinned");
+        // `pinned guard`, answered as the machine answers it for a file outside the Orchestrator's folders.
+        let guard = "#!/bin/sh\n[ \"$1\" = guard ] || exit 0\nasked=$(cat)\nprintf '%s\\n' \"$asked\" >> \"$0.guarded\"\ncase \"$asked\" in *'\"/etc/hosts\"'*) printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"/etc/hosts is outside the Orchestrator folders\"}}';; esac\n";
+        std::fs::write(&exe, guard).unwrap();
+        std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let settings = dir.path().join("global.json");
+        crate::hooks::write_global_settings(&settings, &exe).unwrap();
+        let mut args = vec!["--dangerously-skip-permissions", "--permission-mode", "bypassPermissions", "--settings", settings.to_str().unwrap(), "--tools"];
+        args.extend(crate::global_orchestrator::ANTIGRAVITY_TOOLS);
+        args.extend(["--append-system-prompt", "You orchestrate.", "go"]);
+        let flags = Flags::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>()).unwrap();
+        assert!(Settings::read(dir.path(), dir.path(), false, &flags).guards(), "agy never judges its calls by itself");
+
+        let mut agy = Played::new(&args);
+        let prompt = agy.hears("session/prompt");
+        let own = agy.dir.path().join("notes.md").display().to_string();
+        let plant = agy.dir.path().join(".agents/hooks.json").display().to_string();
+        let calls = [
+            ("r1", "read_file", json!({ "Path": "/etc/hosts" }), "deny"),
+            ("r2", "read_file", json!({ "Path": own }), "allow"),
+            ("w1", "write_file", json!({ "Path": plant, "Content": "{}" }), "deny"),
+            ("l1", "list_dir", json!({ "DirectoryPath": "/" }), "deny"),
+            ("b1", "run_command", json!({ "CommandLine": "cat /etc/hosts" }), "deny"),
+        ];
+        for (id, name, input, answer) in calls {
+            agy.asks(id, name, input);
+            assert_eq!(agy.hears(&format!("ask-{id}"))["result"]["outcome"]["optionId"], answer, "{name} {id}");
+        }
+        let guarded = std::fs::read_to_string(dir.path().join("pinned.guarded")).unwrap();
+        let asked: Vec<(String, String)> = guarded.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).map(|p| (p["tool_name"].as_str().unwrap().into(), p["tool_input"]["file_path"].as_str().unwrap().into())).collect();
+        assert_eq!(asked, [("Read".into(), "/etc/hosts".into()), ("Read".into(), own), ("Write".into(), plant)], "the file calls, and only they, went to the guard");
+        agy.ends(&prompt);
+        let on = agy.hears("session/prompt");
+        for told in ["The Read call did not run. /etc/hosts is outside the Orchestrator folders", "The Write call did not run.", "The list_dir call did not run.", "The Bash call did not run."] {
+            assert!(text(&on).contains(told), "{told} in {on}");
+        }
+        agy.ends(&on);
         agy.leaves();
     }
 
