@@ -17,6 +17,7 @@ const speechTextOf = call("speechTextOf");
 const waitingKindOf = call("waitingKindOf");
 const offerOf = call("offerOf");
 const askOf = call("askOf");
+const alertOf = call("alertOf");
 // A top-level const stays in the vm's script scope, so it is read back through the vm itself.
 const globalSettings = vm.runInContext("globalSettings", context);
 
@@ -114,6 +115,40 @@ test("the list splits blocked threads from offers: a finished turn ending in a q
     "asked a day ago": [null, null],
     "asked by a worker": [null, null],
     "asked, then stopped": [null, null],
+  });
+});
+
+test("a woken orchestrator turn alerts only when it ended asking, and then as one that needs you; every other turn alerts as before", () => {
+  const go = { orchestrator_global: true, running: true };
+  const turns = {
+    "woken, ended quietly": { ...go, woke: true, status: "done" },
+    "woken, then Claude's idle notice": { ...go, woke: true, status: "needs-input", message: "Claude is waiting for your input" },
+    "woken, ended asking": { ...go, woke: true, status: "done", question: "Should I ask the Captain to fix it?" },
+    "woken, asked, then the idle notice": { ...go, woke: true, status: "needs-input", question: "Should I ask the Captain to fix it?" },
+    "woken, failed": { ...go, woke: true, status: "failed" },
+    "the user's turn of the orchestrator, ended": { ...go, status: "done" },
+    "the user's turn of the orchestrator, ended asking": { ...go, status: "done", question: "Want me to tag it?" },
+    "the user's turn of the orchestrator, a permission prompt": { ...go, status: "needs-input", interrupted: true },
+    "another thread, ended": { running: true, status: "done", question: "Want me to open a PR?" },
+    "another thread, needs you": { running: true, status: "needs-input", interrupted: true },
+    "another thread, failed": { running: true, status: "failed" },
+    "another thread, working": { running: true, status: "working" },
+    "another thread, never started": { running: true },
+  };
+  assert.deepEqual(Object.fromEntries(Object.entries(turns).map(([name, view]) => [name, alertOf(view)])), {
+    "woken, ended quietly": null,
+    "woken, then Claude's idle notice": null,
+    "woken, ended asking": "needs-input",
+    "woken, asked, then the idle notice": null,
+    "woken, failed": "failed",
+    "the user's turn of the orchestrator, ended": "done",
+    "the user's turn of the orchestrator, ended asking": "done",
+    "the user's turn of the orchestrator, a permission prompt": "needs-input",
+    "another thread, ended": "done",
+    "another thread, needs you": "needs-input",
+    "another thread, failed": "failed",
+    "another thread, working": null,
+    "another thread, never started": null,
   });
 });
 

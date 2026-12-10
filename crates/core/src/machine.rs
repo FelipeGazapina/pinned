@@ -994,6 +994,8 @@ struct Tab {
     message: Option<String>,
     /// What the last finished turn asked the user, until the next turn starts or fails.
     question: Option<String>,
+    /// The last finished turn answered a wake event, until the next turn starts.
+    woke: bool,
     /// The tool call or question the session waits on while a turn is blocked on the user.
     ask_detail: Option<String>,
     /// Prompts typed before the session took the terminal, typed in once it does.
@@ -1367,6 +1369,7 @@ impl Tab {
             question: self.question.clone(),
             ask_detail: self.ask_detail.clone().filter(|_| self.status == Some(AgentStatus::NeedsInput)),
             woken: None,
+            woke: self.woke,
             alive: self.session.is_some(),
             starting: self.starting,
             asleep: self.asleep,
@@ -9622,7 +9625,8 @@ impl Machine {
             let turn_ended = matches!(event.status, AgentStatus::Done | AgentStatus::Failed);
             // Before the queue types its next line.
             if turn_ended {
-                self.sent.lock().unwrap().answer_wakes(tab);
+                let woke = self.sent.lock().unwrap().answer_wakes(tab);
+                let _ = self.tab(tab, |t| t.woke = woke);
             }
             self.record_turn(tab, &event);
             if new_session || turn_ended {
@@ -9694,6 +9698,7 @@ impl Machine {
             title: None,
             message: None,
             question: None,
+            woke: false,
             ask_detail: None,
             held: vec![],
             keys: vec![],
@@ -10046,7 +10051,7 @@ impl Machine {
             // The turn that starts may end the shells an earlier one left, and its end says which still run.
             // Its conversation goes on, as one does that `/resume` brought back after `/clear`.
             if event.status == AgentStatus::Working {
-                (t.shells_left, t.cleared) = (false, false);
+                (t.shells_left, t.cleared, t.woke) = (false, false, false);
             }
             if event.title.is_some() {
                 t.title = event.title.clone();
@@ -20132,8 +20137,8 @@ while True:
         assert_eq!(started(&claude, &global)[8], "You were woken by the event below. No one asked you anything.
 - Act alone only when the next step is a Read or Write act, never one that waits for approval, and it can be undone. It must also be simple (a message to a Captain, re-running CI) or match an earlier decision of the user that memory_search finds; then name that memory's id in reason.
 - Pass reason on every Write act in this turn.
-- Otherwise don't act: ask the user one short question in this tab and end the turn.
-- With nothing to decide, end the turn quietly.
+- Otherwise don't act: make the last line of your reply in this tab one short question to the user, and end the turn.
+- With nothing to decide, end the turn quietly: your reply asks nothing.
 
 [pinned] Capitão site (MacBook) [m1 tab-1a-3]: Done: PR #12 is open.");
         assert_eq!(call(), Ok(first), "a repeated request_id answers the first outcome");
@@ -20142,6 +20147,44 @@ while True:
         assert_eq!(woken(), Some("report:1".into()));
         m.record_event(hook(&global, AgentStatus::Done));
         assert_eq!(woken(), None, "the turn the wake started ended");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A woken turn ends marked `woke`, with the question it ended on, if any: the app raises no
+    /// notice for one that ended quietly and "needs you" for one that asked. The next turn clears
+    /// the mark, and a turn the user started, or another tab's, never has it.
+    #[test]
+    #[cfg(unix)]
+    fn a_woken_turn_ends_marked_woke_with_what_it_asked_and_the_next_turn_clears_it() {
+        let turn = |m: &Machine, tab: &str, reply: &str| {
+            m.record_event(hook(tab, AgentStatus::Working));
+            assert!(!m.view(tab).unwrap().woke, "a running turn is not marked");
+            m.record_event(AgentEvent { reply: Some(reply.into()), ..hook(tab, AgentStatus::Done) });
+            let view = m.view(tab).unwrap();
+            (view.woke, view.question)
+        };
+        let woken = |name: &str| {
+            let dir = temp(name);
+            let claude = recording_claude(&dir);
+            let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+            let report = CaptainReport { machine: "m1".into(), machine_name: "MacBook".into(), project: "site".into(), path: "/w/site".into(), tab: "tab-1a-3".into(), text: "CI failed on PR #12.".into(), answers: vec![] };
+            let woke = m.call(Call::OrchestratorWake { request_id: "ev:1:1".into(), key: "report:1".into(), event: WakeEvent::Report { report } }).unwrap();
+            let global = woke["tab"].as_str().unwrap().to_owned();
+            let _ = started(&claude, &global);
+            (m, dir, global)
+        };
+
+        let (m, dir, global) = woken("global-woke-quiet");
+        assert_eq!(turn(&m, &global, "Re-ran CI on PR #12."), (true, None), "a woken turn that ended quietly");
+        m.record_event(AgentEvent { message: Some("Claude is waiting for your input".into()), ..hook(&global, AgentStatus::NeedsInput) });
+        assert_eq!(m.view(&global).map(|v| (v.status, v.woke)), Ok((Some(AgentStatus::NeedsInput), true)), "the idle notice keeps the mark");
+        assert_eq!(turn(&m, &global, "Merged. Want me to tag it?"), (false, Some("Want me to tag it?".into())), "a turn the user started");
+        let other = m.add_tab("/w/site".into(), Account::builtin(Provider::Claude), vec![], vec![], false, None);
+        assert_eq!(turn(&m, &other, "Done."), (false, None), "another tab");
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (m, dir, global) = woken("global-woke-asks");
+        assert_eq!(turn(&m, &global, "PR #12 failed lint twice.\n\nShould I ask the Captain to fix it?"), (true, Some("Should I ask the Captain to fix it?".into())), "a woken turn that ended asking");
         let _ = std::fs::remove_dir_all(dir);
     }
 

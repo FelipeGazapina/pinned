@@ -211,6 +211,11 @@ pub struct TabView {
     /// turn it runs. The hub marks the event done once it is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub woken: Option<String>,
+    /// The session's last finished turn was one a wake event started, which no one asked for. Its
+    /// end raises a notice only when it asked the user something, as `question` says. Cleared when
+    /// the next turn starts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub woke: bool,
     /// A process runs the tab's session now. `running` also holds for a conversation that sleeps.
     #[serde(default)]
     pub alive: bool,
@@ -2306,6 +2311,7 @@ mod tests {
             question: None,
             ask_detail: None,
             woken: None,
+            woke: false,
             alive: true,
             starting: false,
             asleep: false,

@@ -19850,6 +19850,7 @@ mod tests {
             question: None,
             ask_detail: None,
             woken: None,
+            woke: false,
             alive: true,
             starting: false,
             asleep: false,

@@ -33811,6 +33811,10 @@
                   "null"
                 ]
               },
+              "woke": {
+                "description": "The session's last finished turn was one a wake event started, which no one asked for. Its\nend raises a notice only when it asked the user something, as `question` says. Cleared when\nthe next turn starts.",
+                "type": "boolean"
+              },
               "alive": {
                 "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
                 "type": "boolean",
@@ -47143,6 +47147,10 @@
                   "string",
                   "null"
                 ]
+              },
+              "woke": {
+                "description": "The session's last finished turn was one a wake event started, which no one asked for. Its\nend raises a notice only when it asked the user something, as `question` says. Cleared when\nthe next turn starts.",
+                "type": "boolean"
               },
               "alive": {
                 "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
@@ -79911,6 +79919,10 @@
               "null"
             ]
           },
+          "woke": {
+            "description": "The session's last finished turn was one a wake event started, which no one asked for. Its\nend raises a notice only when it asked the user something, as `question` says. Cleared when\nthe next turn starts.",
+            "type": "boolean"
+          },
           "alive": {
             "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
             "type": "boolean",
@@ -80601,6 +80613,10 @@
               "string",
               "null"
             ]
+          },
+          "woke": {
+            "description": "The session's last finished turn was one a wake event started, which no one asked for. Its\nend raises a notice only when it asked the user something, as `question` says. Cleared when\nthe next turn starts.",
+            "type": "boolean"
           },
           "alive": {
             "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
@@ -86050,6 +86066,10 @@
                   "string",
                   "null"
                 ]
+              },
+              "woke": {
+                "description": "The session's last finished turn was one a wake event started, which no one asked for. Its\nend raises a notice only when it asked the user something, as `question` says. Cleared when\nthe next turn starts.",
+                "type": "boolean"
               },
               "alive": {
                 "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",
@@ -92003,6 +92023,10 @@
                   "string",
                   "null"
                 ]
+              },
+              "woke": {
+                "description": "The session's last finished turn was one a wake event started, which no one asked for. Its\nend raises a notice only when it asked the user something, as `question` says. Cleared when\nthe next turn starts.",
+                "type": "boolean"
               },
               "alive": {
                 "description": "A process runs the tab's session now. `running` also holds for a conversation that sleeps.",

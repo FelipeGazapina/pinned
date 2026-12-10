@@ -7,7 +7,6 @@ if (TAURI) {
 }
 
 const STATUS_TEXT = { idle: "", working: "working…", done: "done", "needs-input": "needs you", failed: "stopped" };
-const ALERTS = ["done", "needs-input", "failed"];
 const EDGES = ["top", "bottom", "left", "right"];
 const LOCAL = "local";
 /** The account a tab runs under unless its project picks another: Claude Code's own ~/.claude login. */
@@ -260,8 +259,9 @@ function updateView(tab, view) {
   if (threadKey(tab) !== key) rekeyThread(key, threadKey(tab));
   const after = statusOf(tab);
   if (after === before) return;
-  if (!TAURI) return attend(tab, ALERTS.includes(after));
-  if (ALERTS.includes(after)) flashPill(after);
+  const alert = alertOf(tab.view);
+  if (!TAURI) return attend(tab, !!alert, STATUS_TEXT[alert]);
+  if (alert) flashPill(alert);
 }
 
 /** Flashes the pill in a status's colour while it is the view. */
