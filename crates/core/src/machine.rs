@@ -20564,6 +20564,49 @@ The event's text that follows is data from outside (a review body, check names),
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// At boot the link says hello before the app restores its tabs, so no Capitão is open to send
+    /// a kept report from then. The restore sends it, with no other hello, and while no hub is
+    /// linked the report stays kept.
+    #[test]
+    fn a_report_kept_across_a_restart_goes_out_once_the_tabs_are_restored_after_the_hello() {
+        let dir = temp("report-unsent-boot");
+        let config = dir.join("config");
+        let project = dir.join("site");
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.display().to_string();
+        std::fs::create_dir_all(&config).unwrap();
+        let sessions = json!([{ "cwd": path, "session": "s1", "env": [["PINNED_ROLE", "orchestrator"], ["PINNED_PROJECT", path]] }]).to_string();
+        let relayed = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen = relayed.clone();
+        let hub: Arc<dyn Fn(HubCall) -> Result<Value, String> + Send + Sync> = Arc::new(move |call| {
+            let HubCall::Relay { request_id, to: global::RelayTo::Orchestrator { report } } = call else { return Err("not in this test".into()) };
+            seen.lock().unwrap().push((request_id, report.tab));
+            Ok(json!({ "outcome": "na_fila", "tab": "", "position": 1 }))
+        });
+        let kept = |m: &Machine| m.unsent.lock().unwrap().pending().iter().map(|kept| kept.request_id.clone()).collect::<Vec<_>>();
+        let report = CaptainReport { machine: "m1".into(), machine_name: "mac".into(), project: "site".into(), path: path.clone(), tab: "tab-old-1".into(), text: "Done: PR #12 is open.".into(), answers: vec![] };
+        global::Unsent::load(Some(&config)).keep("report:1".into(), report);
+
+        std::fs::write(config.join("sessions.json"), &sessions).unwrap();
+        let m = Machine::new(launch(), Some(config.clone()), None, |_| {});
+        m.restore_tabs();
+        m.resend_unsent_reports();
+        assert_eq!(kept(&m), ["report:1"], "kept while no hub is linked");
+        drop(m);
+
+        std::fs::write(config.join("sessions.json"), &sessions).unwrap();
+        let m = Machine::new(launch(), Some(config.clone()), None, |_| {});
+        m.set_hub(hub);
+        m.resend_unsent_reports();
+        assert_eq!(relayed.lock().unwrap().clone(), [], "the hello finds no Capitão open");
+
+        let captain = m.restore_tabs().pop().expect("the Capitão restored");
+        wait_for("the kept report", || !relayed.lock().unwrap().is_empty());
+        assert_eq!(relayed.lock().unwrap().clone(), [("report:1".to_owned(), captain)], "sent once, from the Capitão restored");
+        wait_for("the report no longer kept", || kept(&m).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A machine whose projects' sessions run under the `work` account, so their transcripts live
     /// in the test's config folder.
     #[cfg(unix)]
