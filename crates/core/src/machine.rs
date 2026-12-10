@@ -888,13 +888,14 @@ struct Dropped {
     cwd: PathBuf,
 }
 
-/// What a closed tab leaves to end: the delegates running under it, its thread's task, the tab
-/// with its session, and the worktrees the tabs still open own, which stay.
+/// What a closed tab leaves to end once its session is gone: the delegates running under it, its
+/// thread's task, the task and worktree the tab had, and the worktrees the tabs still open own, which stay.
 struct Closed {
     tab: TabId,
     delegates: Vec<String>,
     thread: Option<String>,
-    closed: Option<Tab>,
+    task: Option<String>,
+    made: Option<PathBuf>,
     owned: Vec<PathBuf>,
 }
 
@@ -4042,9 +4043,9 @@ impl Machine {
         last
     }
 
-    /// `close_tab` that answers once the tab is gone, and ends what it held on another thread:
-    /// stopping its delegates and session and removing its worktrees runs git and kill for seconds.
-    /// `quit` waits for that thread.
+    /// `close_tab` that answers once the tab and its session are gone, and ends the rest it held on
+    /// another thread: stopping its delegates and removing its worktrees runs git and kill for
+    /// seconds. `quit` waits for that thread.
     pub fn close_tab_soon(&self, tab: &str) -> bool {
         let (last, closed) = self.forget_tab(tab);
         self.join_closing(false);
@@ -4072,7 +4073,8 @@ impl Machine {
         }
     }
 
-    /// The part of a close the caller waits for: the tab leaves the list and the clients hear it.
+    /// The part of a close the caller waits for: the tab leaves the list, the clients hear it, and
+    /// its session's processes end, so a resume of its conversation sent next never runs beside them.
     fn forget_tab(&self, tab: &str) -> (bool, Closed) {
         self.escalations.cancel_for_tab(tab);
         self.approver_ended_without_verdict(tab, "the Approver was closed before its verdict".into());
@@ -4091,15 +4093,14 @@ impl Machine {
         }
         self.save_sessions();
         self.emit_tabs();
-        (last, Closed { tab: tab.to_owned(), delegates, thread, closed, owned })
-    }
-
-    /// Ends the closed tab's session's processes first, so a resume of its conversation never
-    /// runs beside them, then stops what the tab held and removes the worktrees no open tab owns.
-    fn end_closed(&self, Closed { tab, delegates, thread, closed, owned }: Closed) {
         let made = closed.as_ref().and_then(|t| t.made.clone());
         let task = closed.as_ref().and_then(|t| t.task.clone());
         drop(closed);
+        (last, Closed { tab: tab.to_owned(), delegates, thread, task, made, owned })
+    }
+
+    /// Stops what the closed tab held and removes the worktrees no open tab owns.
+    fn end_closed(&self, Closed { tab, delegates, thread, task, made, owned }: Closed) {
         let path = self.launch.path_env.clone();
         for id in delegates {
             let _ = self.delegates.cancel_tree(&id, "the parent tab closed", path.as_deref());
@@ -13075,6 +13076,27 @@ pub(crate) mod tests {
         wait_for("the closed tab's session to end", || !alive(pid));
         assert!(kept.is_dir(), "the session ran on until its delegate's worktree was gone");
         wait_for("the delegate's worktree to go", || !kept.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_closed_tab_s_session_is_gone_when_the_close_answers() {
+        let dir = temp("close-ends-session");
+        let (m, repo) = slow_git_repo(&dir);
+        let made = branches::new_worktree(&repo, None).unwrap();
+        let tab = m.add_tab(made.clone(), Account::builtin(Provider::Claude), vec![], vec![], false, None);
+        m.tab(&tab, |t| t.made = Some(made.clone())).unwrap();
+        m.spawn(&tab, sh("sh -c 'sleep 60 & wait' & sleep 60 & wait"), pty::size(80, 24)).unwrap();
+        let pid = m.tab(&tab, |t| t.session.as_ref().unwrap().pid()).unwrap().unwrap() as i32;
+
+        let start = Instant::now();
+        assert_eq!(m.call(Call::CloseTab { tab }), Ok(Value::Null));
+        let took = start.elapsed();
+
+        assert!(!alive(pid), "a resume of its conversation sent now would run beside the closed tab's session");
+        assert!(took < Duration::from_secs(1), "the close waited {took:?} on git");
+        wait_for("the closed tab's worktree to go", || !made.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 
