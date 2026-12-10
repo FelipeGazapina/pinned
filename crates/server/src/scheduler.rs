@@ -1,15 +1,35 @@
 //! The hub's scheduler: it fires the due scheduled tasks whose action is a workflow, as a Run now of
-//! that workflow, and records each occurrence as a `schedule::TaskRun`. Prompt tasks are not fired yet.
+//! that workflow, and the prompt tasks for the global Orchestrator, as a wake event its host gets
+//! (`orchestrator_events`), and records each occurrence as a `schedule::TaskRun`. Prompt tasks for
+//! any other target are not fired yet.
 //!
 //! An occurrence is claimed once, by its `task_runs` row (`Db::claim_task_run`), so a restart or a
 //! second hub on the database never starts it twice. A task that missed several slots runs once, for
 //! its stored `next_at`, and its next run is then the first one after now.
 
 use crate::hub::Hub;
-use pinned_core::schedule::{self, Action, OnMissed, RunState, Task, TaskRun};
+use pinned_core::global_orchestrator::WakeEvent;
+use pinned_core::schedule::{self, Action, OnMissed, RunState, Target, Task, TaskRun};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
+
+/// What a due task does when it fires.
+enum Fire {
+    Workflow(String),
+    Wake(WakeEvent),
+}
+
+impl Fire {
+    /// What `task`, due at `due_at`, does, or None for a task the scheduler does not fire.
+    fn of(task: &Task, due_at: i64) -> Option<Fire> {
+        match (&task.target, &task.action) {
+            (_, Action::Workflow { id }) => Some(Fire::Workflow(id.clone())),
+            (Target::Orchestrator, Action::Prompt { text }) => Some(Fire::Wake(WakeEvent::Reminder { task: task.id.clone(), title: task.title.clone(), text: text.clone(), due_at })),
+            _ => None,
+        }
+    }
+}
 
 /// How long the loop sleeps after each pass ends: a run may start this much after its slot.
 pub const EVERY: Duration = Duration::from_secs(30);
@@ -32,15 +52,27 @@ pub fn spawn(hub: &Arc<Hub>) {
     });
 }
 
-/// One pass: claims the occurrence of each due workflow task (at most `BATCH`), records a skip or a
-/// failure at once, and starts each run in a task of its own, so a machine slow to answer holds
-/// neither the other tasks nor the next pass. An occurrence another pass or hub claimed is left to it.
+/// One pass: claims the occurrence of each due task it fires (at most `BATCH`), records a skip or a
+/// failure at once, and starts each workflow run in a task of its own, so a machine slow to answer
+/// holds neither the other tasks nor the next pass. A prompt for the global Orchestrator is claimed
+/// with its wake event, keyed `reminder:{task}:{due_at}`, recorded done and handed to the host, or
+/// left waiting for it. An occurrence another pass or hub claimed is left to it.
 pub async fn pass(hub: &Arc<Hub>) -> Result<(), String> {
     let now = schedule::now();
-    for (account, task, due_at) in hub.db.due_workflow_tasks(now, BATCH).await? {
-        let Action::Workflow { id: workflow } = task.action.clone() else { continue };
+    for (account, task, due_at) in hub.db.due_tasks(now, BATCH).await? {
+        let Some(fire) = Fire::of(&task, due_at) else { continue };
         let (run, next_at) = decide(&task, due_at, now);
-        match hub.db.claim_task_run(account, &run, next_at).await {
+        let wake = match &fire {
+            Fire::Wake(event) if run.state == RunState::Due => match serde_json::to_value(event) {
+                Ok(body) => Some((format!("reminder:{}:{due_at}", task.id), body)),
+                Err(e) => {
+                    eprintln!("pinned-server: account {account}'s task {} due at {due_at} does not encode: {e}", task.id);
+                    continue;
+                }
+            },
+            _ => None,
+        };
+        match hub.db.claim_task_run(account, &run, next_at, wake.as_ref().map(|(key, body)| (key.as_str(), "reminder", body))).await {
             Ok(true) => {}
             Ok(false) => continue,
             Err(e) => {
@@ -52,6 +84,22 @@ pub async fn pass(hub: &Arc<Hub>) -> Result<(), String> {
             recorded(hub, account, &run).await;
             continue;
         }
+        let workflow = match fire {
+            Fire::Workflow(workflow) => workflow,
+            Fire::Wake(_) => {
+                // The event is stored: it reaches the Orchestrator once its host takes it.
+                let run = TaskRun { started_at: Some(schedule::now()), state: RunState::Done, ..run };
+                if let Err(e) = hub.db.record_task_run(account, &run).await {
+                    eprintln!("pinned-server: could not record account {account}'s task {} due at {}: {e}", run.task, run.due_at);
+                    continue;
+                }
+                recorded(hub, account, &run).await;
+                if let Ok(owner) = hub.account(account).await {
+                    tokio::spawn(crate::orchestrator_events::deliver(hub.clone(), owner));
+                }
+                continue;
+            }
+        };
         let hub = hub.clone();
         tokio::spawn(async move {
             let by = format!("the scheduled task {:?}", task.title);

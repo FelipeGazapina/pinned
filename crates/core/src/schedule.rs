@@ -1,6 +1,6 @@
 //! Scheduled tasks: when, who and what (0.18.2 Ideas + Tasks, PR 1). Types and the clock only. The hub
 //! stores them, and its scheduler (`pinned_server::scheduler`) fires the due tasks whose action is a
-//! workflow; prompt tasks are not fired yet.
+//! workflow and the prompt tasks for the global Orchestrator; other prompt tasks are not fired yet.
 //!
 //! `next_after` is the one place that turns a [`Schedule`] and a time zone into unix time. The hub
 //! evaluates with `chrono-tz`: a local time that a DST change skips runs at the first valid minute

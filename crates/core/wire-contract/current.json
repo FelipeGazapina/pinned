@@ -3905,6 +3905,36 @@
                   "kind",
                   "report"
                 ]
+              },
+              {
+                "description": "A scheduled task for the Orchestrator came due: `remind_me` in its tab saves one. `due_at` is\nunix seconds.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reminder"
+                  },
+                  "task": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "due_at": {
+                    "type": "integer",
+                    "format": "int64"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task",
+                  "title",
+                  "text",
+                  "due_at"
+                ]
               }
             ]
           },
@@ -20434,6 +20464,36 @@
                 "required": [
                   "kind",
                   "report"
+                ]
+              },
+              {
+                "description": "A scheduled task for the Orchestrator came due: `remind_me` in its tab saves one. `due_at` is\nunix seconds.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reminder"
+                  },
+                  "task": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "due_at": {
+                    "type": "integer",
+                    "format": "int64"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task",
+                  "title",
+                  "text",
+                  "due_at"
                 ]
               }
             ]
@@ -100681,6 +100741,36 @@
                   "kind",
                   "report"
                 ]
+              },
+              {
+                "description": "A scheduled task for the Orchestrator came due: `remind_me` in its tab saves one. `due_at` is\nunix seconds.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reminder"
+                  },
+                  "task": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "due_at": {
+                    "type": "integer",
+                    "format": "int64"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task",
+                  "title",
+                  "text",
+                  "due_at"
+                ]
               }
             ]
           },
@@ -106875,6 +106965,36 @@
                 "required": [
                   "kind",
                   "report"
+                ]
+              },
+              {
+                "description": "A scheduled task for the Orchestrator came due: `remind_me` in its tab saves one. `due_at` is\nunix seconds.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "reminder"
+                  },
+                  "task": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "due_at": {
+                    "type": "integer",
+                    "format": "int64"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task",
+                  "title",
+                  "text",
+                  "due_at"
                 ]
               }
             ]

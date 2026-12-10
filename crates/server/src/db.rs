@@ -346,6 +346,9 @@ pub struct OrchestratorEvent {
 /// The `orchestrator_events` columns an `OrchestratorEvent` is read from, in its field order.
 const ORCHESTRATOR_EVENT_COLUMNS: &str = "id, key, kind, body, state, machine, tab, tries";
 
+/// Stores an event (id, account, key, kind, body) once per (account, key).
+const PUT_ORCHESTRATOR_EVENT: &str = "insert into orchestrator_events (id, account, key, kind, body) values ($1, $2, $3, $4, $5) on conflict (account, key) do nothing";
+
 /// The account `$1`'s boxes its agents have open: its rows not ending that a workflow, a worker or a
 /// Captain holds, and the session boxes (connector `$2`) an agent opened, kept in `agent_boxes`. A
 /// session box the user opened is none, and neither is a workflow's Run now, the user's own act.
@@ -2469,16 +2472,18 @@ impl Db {
             .collect())
     }
 
-    /// The enabled tasks of every account whose action is a workflow and whose `next_at` is at or
-    /// before `now`, soonest first, at most `limit`: each with its account and its stored `next_at`.
-    /// A task that does not read is skipped and logged by its ids. Prompt and paused tasks are never read.
-    pub async fn due_workflow_tasks(&self, now: i64, limit: i64) -> Result<Vec<(Uuid, Task, i64)>, String> {
+    /// The enabled tasks of every account that the scheduler fires, a workflow or a prompt to the
+    /// global Orchestrator, whose `next_at` is at or before `now`, soonest first, at most `limit`: each
+    /// with its account and its stored `next_at`. A task that does not read is skipped and logged by
+    /// its ids. Other prompt tasks and paused tasks are never read.
+    pub async fn due_tasks(&self, now: i64, limit: i64) -> Result<Vec<(Uuid, Task, i64)>, String> {
         let rows = self
             .client()
             .await?
             .query(
                 "select id, account, task, next_at from tasks where enabled and next_at is not null and next_at <= $1
-                 and task->'action'->>'kind' = 'workflow' order by next_at limit $2",
+                 and (task->'action'->>'kind' = 'workflow' or (task->'action'->>'kind' = 'prompt' and task->'target'->>'kind' = 'orchestrator'))
+                 order by next_at limit $2",
                 &[&now, &limit],
             )
             .await
@@ -2490,8 +2495,10 @@ impl Db {
     /// inserts the occurrence's row and moves the task's `next_at` from `due_at` to `next_at`. False
     /// when the row was there already (another pass or another hub claimed it), or the task no longer
     /// waits on that `due_at` (edited or paused meanwhile); then nothing changed. A task deleted
-    /// meanwhile fails the insert on its foreign key, and nothing changes either.
-    pub async fn claim_task_run(&self, account: Uuid, run: &TaskRun, next_at: Option<i64>) -> Result<bool, String> {
+    /// meanwhile fails the insert on its foreign key, and nothing changes either. `wake`, an event's
+    /// key, kind and body, is stored in the same transaction, so the occurrence and the event that
+    /// carries it to the global Orchestrator commit together or not at all.
+    pub async fn claim_task_run(&self, account: Uuid, run: &TaskRun, next_at: Option<i64>, wake: Option<(&str, &str, &Value)>) -> Result<bool, String> {
         let (task, state, value) = run_row(run)?;
         let mut held = self.transaction_client().await?;
         let tx = held.as_mut().expect("opened above").transaction().await.map_err(err)?;
@@ -2508,6 +2515,9 @@ impl Db {
             .map_err(err)?;
         if moved == 0 {
             return Ok(false);
+        }
+        if let Some((key, kind, body)) = wake {
+            tx.execute(PUT_ORCHESTRATOR_EVENT, &[&Uuid::new_v4(), &account, &key, &kind, body]).await.map_err(err)?;
         }
         tx.commit().await.map_err(err)?;
         Ok(true)
@@ -2526,15 +2536,7 @@ impl Db {
 
     /// Stores an event once per (account, key): true when this call inserted it, false when that key was there already.
     pub async fn put_orchestrator_event(&self, account: Uuid, key: &str, kind: &str, body: &Value) -> Result<bool, String> {
-        let stored = self
-            .client()
-            .await?
-            .execute(
-                "insert into orchestrator_events (id, account, key, kind, body) values ($1, $2, $3, $4, $5) on conflict (account, key) do nothing",
-                &[&Uuid::new_v4(), &account, &key, &kind, body],
-            )
-            .await
-            .map_err(err)?;
+        let stored = self.client().await?.execute(PUT_ORCHESTRATOR_EVENT, &[&Uuid::new_v4(), &account, &key, &kind, body]).await.map_err(err)?;
         Ok(stored == 1)
     }
 

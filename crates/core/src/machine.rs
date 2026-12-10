@@ -7168,6 +7168,34 @@ impl Machine {
         }
     }
 
+    /// `remind_me` from the global Orchestrator's tab `tab`: saved on the hub as a one-time task for
+    /// the Orchestrator, with the agent's `save_schedule`, so it wakes the Orchestrator's host even
+    /// when this machine is off at the time. None for any other session, and while the hub is not
+    /// linked or can't be reached: the reminder is then this machine's own, as before.
+    fn remind_on_hub(&self, tab: &str, message: &str, when: &crate::agent::When) -> Option<Result<String, String>> {
+        if !self.tab(tab, |t| global::is_global(&t.env)).unwrap_or(false) {
+            return None;
+        }
+        let due = match reminders::due_time(chrono::Local::now(), when) {
+            Ok(due) => due,
+            Err(e) => return Some(Err(e)),
+        };
+        let task = reminders::orchestrator_task(tab, message, due.with_timezone(&chrono::Utc));
+        let act = surface::AgentAct { tab: tab.to_owned(), action: "save_schedule".into(), args: json!({ "task": task }), request_id: None, machine: None, reason: None };
+        let answer = match self.call_hub(HubCall::Act { act }) {
+            Err(e) if Self::why_no_hub(&e).is_some() => return None,
+            Err(e) => return Some(Err(e)),
+            Ok(answer) => answer,
+        };
+        Some(match (answer["outcome"].as_str(), answer["result"]["task"]["id"].as_str()) {
+            (Some("done"), Some(id)) => Ok(format!(
+                "Reminder {id} set for {}. The hub keeps it and types it here then, even if this machine is off at that time. To cancel it, act delete_schedule with id {id}.",
+                due.format("%H:%M on %Y-%m-%d")
+            )),
+            _ => text_json(answer),
+        })
+    }
+
     fn why_no_hub(error: &str) -> Option<&'static str> {
         match error {
             NOT_LINKED => Some("this machine is not signed in to a hub"),
@@ -7655,7 +7683,8 @@ impl Machine {
     }
 
     /// Answers the hook socket. Hook events and usage update the tabs and project tools act on
-    /// them; every other message, a connector session's callbacks and the reminders tools, goes to `other`.
+    /// them; every other message, a connector session's callbacks and the reminders tools, goes to
+    /// `other`. The global Orchestrator's `remind_me` goes to the hub while it is linked (`remind_on_hub`).
     pub fn listen(&self, other: impl Fn(Message) -> Result<String, String> + Send + Sync + 'static) -> std::io::Result<()> {
         let me = self.me.clone();
         hooks::answer(self.launch.sock.clone(), move |message| {
@@ -7702,6 +7731,10 @@ impl Machine {
                 Message::Bunny { tab, task, call } => machine.bunny(tab.as_deref(), task.as_deref(), call),
                 Message::Guard { tab, tool, input } => machine.guard(&tab, &tool, &input),
                 Message::Escalate { tab, subject } => serde_json::to_string(&machine.escalate(&tab, subject)).map_err(|e| e.to_string()),
+                Message::Remind { message, when, tab } => match tab.as_deref().and_then(|tab| machine.remind_on_hub(tab, &message, &when)) {
+                    Some(answer) => answer,
+                    None => other(Message::Remind { message, when, tab }),
+                },
                 message => other(message),
             };
             reply.into()
@@ -11092,6 +11125,60 @@ pub(crate) mod tests {
         }));
         assert_eq!(machine.call_hub(HubCall::Overview).unwrap(), json!({"ok": true}));
         assert!(overview.load(Ordering::SeqCst), "the hub was not handed the Overview");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn remind_me_in_the_global_orchestrator_saves_a_once_task_on_the_hub() {
+        use chrono::Timelike;
+        let dir = temp("remind-global");
+        let sock = dir.join("pinned.sock");
+        std::fs::create_dir_all(dir.join("app")).unwrap();
+        let m = Machine::new(Launch { sock: sock.clone(), bins: BTreeMap::from([(Provider::Claude, thread_claude(&dir))]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
+        let kept = Arc::new(Mutex::new(vec![]));
+        let local = kept.clone();
+        m.listen(move |message| {
+            local.lock().unwrap().push(serde_json::to_value(&message).unwrap());
+            Ok("Reminder #1 set locally.".into())
+        })
+        .unwrap();
+        let captain = m.open_orchestrator(&m.open_project(dir.join("app")).display().to_string(), true).unwrap();
+        let go = m.open_global_orchestrator().unwrap();
+        // Two hours from now on the local clock, on the minute, as `at` names it.
+        let due = (chrono::Local::now() + chrono::Duration::hours(2)).with_second(0).unwrap().with_nanosecond(0).unwrap();
+        let at = due.format("%H:%M").to_string();
+        let remind = |tab: &str| ask(&sock, &json!({ "kind": "remind", "message": "Check the deploy", "when": { "at": at }, "tab": tab }).to_string());
+
+        assert_eq!(remind(&go), Ok("Reminder #1 set locally.".into()), "with no hub the reminder stays this machine's");
+        let saved = Arc::new(Mutex::new(vec![]));
+        let seen = saved.clone();
+        m.set_hub(Arc::new(move |call| match call {
+            HubCall::Act { act } => {
+                seen.lock().unwrap().push(json!({ "tab": act.tab, "action": act.action, "args": act.args }));
+                Ok(json!({ "outcome": "done", "result": { "task": { "id": "7f1c" }, "next": [] } }))
+            }
+            _ => Err("not this test's".into()),
+        }));
+        assert_eq!(
+            remind(&go),
+            Ok(format!("Reminder 7f1c set for {}. The hub keeps it and types it here then, even if this machine is off at that time. To cancel it, act delete_schedule with id 7f1c.", due.format("%H:%M on %Y-%m-%d")))
+        );
+        let utc = due.with_timezone(&chrono::Utc).format("%Y-%m-%dT%H:%M:%S").to_string();
+        let task = json!({
+            "id": "", "title": "Check the deploy", "schedule": { "kind": "once", "at": utc }, "tz": "UTC",
+            "target": { "kind": "orchestrator" }, "action": { "kind": "prompt", "text": "Check the deploy" },
+            "enabled": true, "on_missed": "run-late", "approvals": [], "fallback": "wait", "idea": null,
+            "created_by": { "kind": "agent", "role": "global_orchestrator", "machine": "", "tab": go, "session_title": "" },
+            "created_at": 0, "updated_at": 0, "next_at": null, "last_run": null
+        });
+        assert_eq!(*saved.lock().unwrap(), [json!({ "tab": go, "action": "save_schedule", "args": { "task": task } })]);
+
+        assert_eq!(remind(&captain), Ok("Reminder #1 set locally.".into()), "a Captain's reminder stays local");
+        let message = |tab: &str| json!({ "kind": "remind", "message": "Check the deploy", "when": { "at": at }, "tab": tab });
+        assert_eq!(*kept.lock().unwrap(), [message(&go), message(&captain)]);
+        assert_eq!(saved.lock().unwrap().len(), 1, "and never reaches the hub");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

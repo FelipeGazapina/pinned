@@ -138,9 +138,10 @@ pub async fn tabs_changed(hub: Arc<Hub>, account: Arc<Account>, machine: Machine
 /// Hands a Captain report to an app too old for `Call::OrchestratorWake`, as `Call::OrchestratorReport`,
 /// the call every app knows. Such an app never shows its turn as `woken`, so an answer that names a
 /// tab marks the event delivered and done at once. Returns whether the app took the report: a `false`
-/// leaves the caller to release the claim.
+/// leaves the caller to release the claim. Any other event has no older call and waits for an app
+/// that knows the wake.
 async fn report_to_older_app(hub: &Hub, account: &Account, machine: &str, id: Uuid, request_id: &str, wake: &WakeEvent) -> bool {
-    let WakeEvent::Report { report } = wake;
+    let WakeEvent::Report { report } = wake else { return false };
     let call = Call::OrchestratorReport { request_id: request_id.to_owned(), report: report.clone() };
     let Ok(answer) = hub.call_machine(account, machine, call, WAIT).await else { return false };
     let Some(tab) = answer["tab"].as_str().filter(|tab| !tab.is_empty()) else { return false };

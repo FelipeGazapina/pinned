@@ -551,13 +551,21 @@ impl CaptainReport {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WakeEvent {
     Report { report: CaptainReport },
+    /// A scheduled task for the Orchestrator came due: `remind_me` in its tab saves one. `due_at` is
+    /// unix seconds.
+    Reminder { task: String, title: String, text: String, due_at: i64 },
 }
 
 impl WakeEvent {
-    /// The line typed into the Orchestrator's tab.
+    /// The line typed into the Orchestrator's tab. A reminder reads as the desktop notification of a
+    /// local one is titled, with the time it was due in UTC, since its host may have been off then.
     pub fn line(&self) -> String {
         match self {
             WakeEvent::Report { report } => report.line(),
+            WakeEvent::Reminder { text, due_at, .. } => {
+                let due = chrono::DateTime::from_timestamp(*due_at, 0).map_or_else(|| due_at.to_string(), |at| at.format("%H:%M on %Y-%m-%d UTC").to_string());
+                format!("[pinned] {} for {due}: {}", crate::reminders::TITLE, crate::pinned_lines::guard(text))
+            }
         }
     }
 }

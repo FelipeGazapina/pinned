@@ -513,6 +513,9 @@ pub enum Message {
     Remind {
         message: String,
         when: When,
+        /// The tab of the session that set it: the global Orchestrator's reminder goes to the hub.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
     },
     ListReminders,
     CancelReminder { id: u64 },
