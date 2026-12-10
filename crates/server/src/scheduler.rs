@@ -100,6 +100,7 @@ pub async fn pass(hub: &Arc<Hub>) -> Result<(), String> {
                 });
             }
             Start::Reminder(_) => {
+                // The scheduler's part ends once the event is stored; whether it reached the Orchestrator is tracked on its `orchestrator_events` row.
                 let run = TaskRun { started_at: Some(schedule::now()), state: RunState::Done, ..run };
                 match hub.db.record_task_run(account, &run).await {
                     Ok(()) => recorded(&hub, account, &run).await,
