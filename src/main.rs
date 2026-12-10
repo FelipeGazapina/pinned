@@ -266,13 +266,11 @@ fn focus_panel(app: AppHandle, window: Window) {
     let _ = (app, window);
 }
 
-/// Ends the tab's session. Signed out, the app exits with the last tab once its worktrees are
-/// gone; signed in, it stays up so other devices can still open sessions on this Mac.
+/// Ends the tab's session. Signed out, the app exits with the last tab once `quit` has removed its
+/// worktrees; signed in, it stays up so other devices can still open sessions on this Mac.
 #[tauri::command]
 fn close_tab(app: AppHandle, machine: State<Arc<Machine>>, account: State<account::Account>, tab: String) {
-    let (last, ending) = machine.close_tab_soon(&tab);
-    if last && !account.is_signed_in() {
-        let _ = ending.join();
+    if machine.close_tab_soon(&tab) && !account.is_signed_in() {
         machine.quit();
         app.exit(0);
     }
