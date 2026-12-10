@@ -207,6 +207,13 @@ test("a tab shown again at another size sends its machine the new size", async (
   assert.deepEqual(resizes(), ["resize_pty 100x30", "resize_pty 100x30", "resize_pty 140x45"]);
 });
 
+test("a tab another device resized, whose session wrote nothing since, gets this screen's size again when shown", async () => {
+  const { a, show, resizes } = await twoTabsOn({ cols: 100, rows: 30 });
+  a.view = { ...a.view, pty_size: { cols: 100, rows: 45 } };
+  await show(a);
+  assert.deepEqual(resizes(), ["resize_pty 100x30", "resize_pty 100x30", "resize_pty 100x30"]);
+});
+
 test("a tab whose session wrote since its last resize, as one another device resized redraws, gets this screen's size again", async () => {
   const { a, b, show, resizes, transport } = await twoTabsOn({ cols: 100, rows: 30 });
   transport.sinks.get("a").write(Uint8Array.of(27, 91, 72));
