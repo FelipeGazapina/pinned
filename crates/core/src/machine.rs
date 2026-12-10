@@ -3986,8 +3986,10 @@ impl Machine {
         }
         self.awake(tab)?;
         let mut cleared = false;
+        let mut interrupted = false;
         let (submitted, mode_unknown) = self.tab(tab, |t| {
             let submitted = note_draft(&mut t.draft, data);
+            interrupted = data == b"\x1b" && matches!(t.status, Some(AgentStatus::Working | AgentStatus::NeedsInput));
             // The terminal's own replies to the screen start with an escape and are not the user.
             cleared = !data.starts_with(b"\x1b") && t.cut_by_sleep.take().is_some();
             if submitted {
@@ -4013,6 +4015,10 @@ impl Machine {
             }
             Ok::<_, String>((submitted, mode_unknown))
         })??;
+        // Claude Code runs no Stop hook on a user interrupt, so no Done answers the wake of the turn Esc ends.
+        if interrupted && self.sent.lock().unwrap().answer_wakes(tab) {
+            self.emit_tabs();
+        }
         if mode_unknown || cleared {
             self.save_sessions();
             // The hub reads the tab's `read_only` from this frame, so the mode change reaches it now.
@@ -4059,6 +4065,7 @@ impl Machine {
         if let Some(session) = gone {
             self.plans.lock().unwrap().drop_session(&session);
         }
+        self.sent.lock().unwrap().answer_wakes(tab);
         let made = closed.as_ref().and_then(|t| t.made.clone());
         let task = closed.as_ref().and_then(|t| t.task.clone());
         drop(closed);
@@ -5102,7 +5109,7 @@ impl Machine {
     /// Hands a wake event to this machine's global orchestrator as `WakeEvent::line` under
     /// `global::wake_prompt`, as `deliver_report` does, and shows `key` as the tab's `woken` until the
     /// turn it starts ends. An event this machine already took, under any request id, answers its
-    /// first outcome without typing, unless a restart cut the turn it started.
+    /// last outcome without typing, unless that outcome's tab is gone, as after a restart or a close.
     pub fn deliver_wake(&self, request_id: &str, key: &str, event: &WakeEvent) -> Result<Handoff, String> {
         let handoff = self.deliver_global(request_id, &format!("{}\n\n{}", global::wake_prompt(), event.line()), "hub", Some(key.to_owned()))?;
         self.emit_tabs();
@@ -5122,8 +5129,8 @@ impl Machine {
         if let Some(earlier) = sent.find(request_id) {
             return if earlier.project == self.global_folder() { Ok(earlier.handoff.clone()) } else { Err(format!("request_id {request_id} was already used for another message")) };
         }
-        // One whose turn a restart cut names a tab that is gone, which the hub would wait on.
-        let held = |earlier: &&global::Sent| earlier.progress != Progress::Answered || self.tab(earlier.handoff.tab(), |_| ()).is_ok();
+        // One whose turn a restart cut, or whose tab closed, names a tab that is gone, which the hub would wait on.
+        let held = |earlier: &&global::Sent| self.tab(earlier.handoff.tab(), |_| ()).is_ok();
         if let Some(earlier) = woken.as_deref().and_then(|key| sent.find_wake(key)).filter(held) {
             return Ok(earlier.handoff.clone());
         }
@@ -9827,6 +9834,8 @@ impl Machine {
                 (t.status, t.stopped) = (None, Some(reason));
             }
         });
+        // No Done or Failed hook comes for the turn the session was in.
+        self.sent.lock().unwrap().answer_wakes(tab);
         if let Some(task) = self.thread_task(tab, true) {
             self.delegates.fail(&task, "its thread's session ended".into(), self.launch.path_env.as_deref());
         }
@@ -20363,8 +20372,9 @@ The event's text that follows is data from outside (a review body, check names),
 
         m.record_event(AgentEvent { session: Some("g2".into()), ..hook(&global, AgentStatus::Done) });
         assert_eq!(m.view(&global).unwrap().wakes, Vec::<String>::new());
-        reminder_wake(&m, "ev:2:1", "reminder:2").unwrap();
-        assert_eq!(m.view(&global).unwrap().woken.as_deref(), Some("reminder:2"));
+        let next = reminder_wake(&m, "ev:2:1", "reminder:2").unwrap();
+        assert_eq!(next["tab"], global.as_str());
+        assert_eq!(m.view(&global).unwrap().wakes, ["reminder:2"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

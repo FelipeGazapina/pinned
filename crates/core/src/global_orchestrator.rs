@@ -335,10 +335,10 @@ impl Ledger {
         self.cancelled.iter().chain(&self.sent).find(|s| s.request_id == request_id)
     }
 
-    /// The line of the wake event `key`, found as `find` finds a request. The hub stores an event
-    /// once per key and hands it again under a new request id when it heard no answer in time.
+    /// The newest line of the wake event `key`, found as `find` finds a request. The hub stores an
+    /// event once per key and hands it again under a new request id when it heard no answer in time.
     pub fn find_wake(&self, key: &str) -> Option<&Sent> {
-        self.cancelled.iter().chain(&self.sent).find(|s| s.woken.as_deref() == Some(key))
+        self.cancelled.iter().rev().chain(self.sent.iter().rev()).find(|s| s.woken.as_deref() == Some(key))
     }
 
     pub fn record(&mut self, sent: Sent) {
