@@ -254,7 +254,12 @@ pub async fn act(hub: &Arc<Hub>, account: &Arc<Account>, origin: &str, boxed: bo
     match ran {
         Ok(result) => {
             let widened = note_task(&trail, act.action.as_str(), &act.args, &result, widened);
-            trail.ran(AuditOutcome::Done, &alone.unwrap_or(widened)).await;
+            let detail = match alone {
+                Some(alone) if !widened.is_empty() => format!("{alone} · {widened}"),
+                Some(alone) => alone,
+                None => widened,
+            };
+            trail.ran(AuditOutcome::Done, &detail).await;
             json(ActAnswer::Done { result: surface::redact(result, admitted.action.hides) })
         }
         Err(error) => {

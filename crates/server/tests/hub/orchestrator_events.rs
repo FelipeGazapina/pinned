@@ -766,6 +766,15 @@ fn a_woken_orchestrators_write_act_with_a_reason_runs_and_its_activity_says_alon
 }
 
 #[test]
+fn a_woken_orchestrators_save_says_alone_and_what_it_saved() {
+    let mut s = WokenTurn::start("woken_saved");
+    let ran = s.act("tab-go", "save_schedule", json!({ "task": task_body("Digest") }), Some("The user said to keep the digest (memory m-7)")).unwrap();
+    assert_eq!(ran["outcome"], "done", "{ran}");
+    let next = ran["result"]["next"][0]["local"].as_str().unwrap();
+    assert_eq!(s.activity(), [row("tab-go", "save_schedule", "done", &format!("alone · ci:pr-41 · The user said to keep the digest (memory m-7) · saved \"Digest\"; next: {next}"))]);
+}
+
+#[test]
 fn a_woken_orchestrators_confirm_act_still_waits_for_the_owner() {
     let mut s = WokenTurn::start("woken_confirm");
     let held = s.act("tab-go", "disconnect_linear", json!({}), None).unwrap();
