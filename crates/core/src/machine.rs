@@ -25883,7 +25883,8 @@ Review each worker's diff before you accept its work.";
         m.read_watches();
         assert_eq!(taken.lock().unwrap().clone(), Vec::<String>::new(), "the hub failed");
         m.read_watches();
-        let failed = "ci:https://github.com/o/r/pull/41:abc1234def5678:lint";
+        // Ends in the first 16 hex of the sha256 of "lint".
+        let failed = "ci:https://github.com/o/r/pull/41:abc1234def5678:da966368ea663ea5";
         assert_eq!(taken.lock().unwrap().clone(), [failed], "the same pull request read again sends the news the hub did not take");
         m.read_watches();
         assert_eq!(taken.lock().unwrap().clone(), [failed], "a news the hub took is not sent again");
