@@ -3991,9 +3991,11 @@ impl Machine {
         self.awake(tab)?;
         let mut cleared = false;
         let mut interrupted = false;
+        // An Esc that closes a dialog, as the composer presses before it types, ends no turn.
+        let closes_dialog = data == b"\x1b" && self.blocker(tab) == Some(Blocker::Dialog);
         let (submitted, mode_unknown) = self.tab(tab, |t| {
             let submitted = note_draft(&mut t.draft, data);
-            interrupted = data == b"\x1b" && matches!(t.status, Some(AgentStatus::Working | AgentStatus::NeedsInput));
+            interrupted = data == b"\x1b" && !closes_dialog && matches!(t.status, Some(AgentStatus::Working | AgentStatus::NeedsInput));
             // The terminal's own replies to the screen start with an escape and are not the user.
             cleared = !data.starts_with(b"\x1b") && t.cut_by_sleep.take().is_some();
             if submitted {
@@ -20363,6 +20365,23 @@ The event's text that follows is data from outside (a review body, check names),
         let next = reminder_wake(&m, "ev:2:1", "reminder:2").unwrap();
         assert_eq!(next["tab"], global.as_str());
         assert_eq!(m.view(&global).unwrap().wakes, ["reminder:2"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// pinned's composer presses Esc to close a Claude dialog before it types, which ends no turn.
+    #[test]
+    #[cfg(unix)]
+    fn an_esc_that_closes_a_dialog_keeps_the_woken_turns_wake_and_one_with_no_dialog_ends_it() {
+        let (m, dir, _claude, global) = woken_orchestrator("global-wake-esc-dialog");
+        show(&m, &global, &dialog());
+        assert_eq!(m.blocker(&global), Some(Blocker::Dialog));
+        m.write_input(&global, b"\x1b").unwrap();
+        assert_eq!(m.view(&global).unwrap().woken.as_deref(), Some("reminder:1"), "the turn goes on");
+
+        show(&m, &global, ERASE);
+        m.write_input(&global, b"\x1b").unwrap();
+        let view = m.view(&global).unwrap();
+        assert_eq!((view.woken, view.wakes), (None, vec![]));
         let _ = std::fs::remove_dir_all(dir);
     }
 
