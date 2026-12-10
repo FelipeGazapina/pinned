@@ -30,7 +30,7 @@ fn wait_taken(client: &mut Client, machine: &str) {
 }
 
 /// A paired node that ran once with `settings`, then went offline: its dir and credentials.
-fn offline_node(client: &mut Client, hub: &TestHub, name: &str, settings: Value) -> (PathBuf, Credentials) {
+pub(super) fn offline_node(client: &mut Client, hub: &TestHub, name: &str, settings: Value) -> (PathBuf, Credentials) {
     let dir = node_dir(name);
     let creds = pair(&hub.url, client, name, &dir);
     let mut node = Node::start(&dir, creds.clone());

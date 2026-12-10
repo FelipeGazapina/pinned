@@ -2,7 +2,9 @@
 //! and hands its claim to one hub at a time. Each test opens `Db` on a database of its own, and two
 //! `Db`s on that database are two hubs.
 use super::*;
+use pinned_core::global_orchestrator::WakeEvent;
 use pinned_server::db::{Db, Sealer};
+use pinned_server::orchestrator_events::{deliver, pass};
 use uuid::Uuid;
 
 /// The URL of a database of the test's own, created empty. Postgres cuts names at 63 bytes, so `name` stays short.
@@ -176,4 +178,72 @@ fn only_the_machine_holding_the_claim_marks_it_delivered() {
     assert_eq!(stored(&runtime, &url, id), Some(("claimed".to_owned(), 1)));
     assert!(runtime.block_on(db.delivered_orchestrator_event(ann, id, "t1", "mac")).unwrap());
     assert_eq!(stored(&runtime, &url, id), Some(("delivered".to_owned(), 1)));
+}
+
+#[test]
+fn a_second_event_waits_while_the_first_is_delivered() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let url = fresh("serial");
+    let db = open(&runtime, &url, "hub");
+    let ann = account(&runtime, &db);
+    runtime.block_on(db.put_orchestrator_event(ann, "reply:ISS-1", "reply", &json!({}))).unwrap();
+    runtime.block_on(db.put_orchestrator_event(ann, "reply:ISS-2", "reply", &json!({}))).unwrap();
+    let listed = runtime.block_on(db.claimable_orchestrator_events(ann, 3600, 10)).unwrap();
+    let (first, second) = (listed[0].id, listed[1].id);
+
+    runtime.block_on(db.claim_orchestrator_event(ann, first, "mac", 60, 3600, 3)).unwrap().unwrap();
+    assert!(runtime.block_on(db.delivered_orchestrator_event(ann, first, "t1", "mac")).unwrap());
+    assert!(runtime.block_on(db.claim_orchestrator_event(ann, second, "mac", 60, 3600, 3)).unwrap().is_none());
+    assert_eq!(stored(&runtime, &url, second), Some(("waiting".to_owned(), 0)));
+
+    runtime.block_on(db.done_orchestrator_event(ann, first)).unwrap();
+    assert!(runtime.block_on(db.claim_orchestrator_event(ann, second, "mac", 60, 3600, 3)).unwrap().is_some());
+}
+
+/// The node of `dir` started with a claude that records each launch's arguments, linked to the hub.
+fn recording_node(dir: &Path, creds: Credentials) -> Node {
+    let machine = launched(dir);
+    std::fs::write(dir.join("claude"), "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && { echo '{\"loggedIn\":true}'; exit 0; }\nprintf '%s\\n' \"$@\" >> \"$0.$PINNED_TAB.args\"\nexec cat\n").unwrap();
+    machine.listen(|_| Err("not in this test".into())).unwrap();
+    let link = link::spawn(creds, machine.clone(), "0.0.0-test");
+    Node { machine, link: Some(link) }
+}
+
+#[test]
+fn an_event_waits_for_the_host_and_is_typed_once_when_it_connects() {
+    let hub = TestHub::start("orch_wake");
+    let (token, view) = account::signup(&hub.url, "ana@acme.dev", "correct horse").unwrap();
+    let mut client = Client::connect(&hub.url, &token);
+    client.wait("hello", |f| f["type"] == "hello");
+    let (dir, creds) = super::global_settings::offline_node(&mut client, &hub, "mini", json!({ "host": true }));
+    let ann = Uuid::parse_str(&view.id).unwrap();
+    let account = hub.runtime.block_on(hub.hub().account(ann)).unwrap();
+    let report = CaptainReport { machine: "m1".into(), machine_name: "MacBook".into(), project: "site".into(), path: "/w/site".into(), tab: "tab-1a-3".into(), text: "Done: PR #12 is open.".into(), answers: vec![] };
+    let body = serde_json::to_value(WakeEvent::Report { report: report.clone() }).unwrap();
+    assert!(hub.runtime.block_on(hub.hub().db.put_orchestrator_event(ann, "report:1", "report", &body)).unwrap());
+
+    hub.runtime.block_on(pass(hub.hub())).unwrap();
+    let waiting = hub.runtime.block_on(hub.hub().db.claimable_orchestrator_events(ann, 3600, 10)).unwrap();
+    assert_eq!(waiting.iter().map(|e| (e.state.as_str(), e.tries)).collect::<Vec<_>>(), [("waiting", 0)], "with its host offline the event waits");
+
+    let node = recording_node(&dir, creds.clone());
+    let delivered = || hub.runtime.block_on(hub.hub().db.delivered_orchestrator_events(ann, &creds.machine_id)).unwrap();
+    wait_for("the event delivered", || !delivered().is_empty());
+    let global = node.machine.tabs().into_iter().find(|t| t.orchestrator_global).unwrap();
+    assert_eq!(delivered().iter().map(|e| (e.tries, e.tab.clone())).collect::<Vec<_>>(), [(1, Some(global.id.clone()))]);
+    assert_eq!(global.woken.as_deref(), Some("report:1"));
+    let typed = || launches(&dir, &global.id).lines().filter(|l| *l == report.line()).count();
+    wait_for("the Orchestrator to start on the report", || typed() == 1);
+
+    hub.runtime.block_on(deliver(hub.hub().clone(), account.clone()));
+    hub.runtime.block_on(pass(hub.hub())).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(typed(), 1, "a delivered event is not typed again");
+    assert_eq!(node.machine.tabs().into_iter().find(|t| t.id == global.id).unwrap().queued, 0);
+    assert_eq!(delivered().iter().map(|e| e.tries).collect::<Vec<_>>(), [1]);
+
+    hook(&dir, json!({ "kind": "agent", "status": "done", "tab": global.id, "session": "g1" }));
+    let url = format!("{}/{}", postgres(), hub.database);
+    let id = waiting[0].id;
+    wait_for("the event done", || stored(&hub.runtime, &url, id) == Some(("done".to_owned(), 1)));
 }
