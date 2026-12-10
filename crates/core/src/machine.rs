@@ -3584,12 +3584,12 @@ impl Machine {
         if crosses && (global || !from.provider.spec().harness || !to.provider.spec().harness || (held.is_some() && !new_conversation)) {
             return Err(format!("account {} runs {}, which can't resume a conversation of {}", to.id, to.provider.spec().name, from.provider.spec().name));
         }
-        if cfg!(windows) && to.provider == Provider::Antigravity {
-            return Err(ANTIGRAVITY_NOT_ON_WINDOWS.into());
-        }
         let (session, told) = if crosses { (None, kept) } else { (kept, None) };
         if to.id == from.id {
             return self.tab(tab, |t| t.cwd.display().to_string());
+        }
+        if cfg!(windows) && to.provider == Provider::Antigravity {
+            return Err(ANTIGRAVITY_NOT_ON_WINDOWS.into());
         }
         if working {
             return Err(format!("{} is working in this tab. Switch accounts when the turn ends.", self.tab(tab, |t| t.agent())?));
