@@ -3991,11 +3991,11 @@ impl Machine {
         self.awake(tab)?;
         let mut cleared = false;
         let mut interrupted = false;
-        // An Esc that closes a dialog, as the composer presses before it types, ends no turn.
-        let closes_dialog = data == b"\x1b" && self.blocker(tab) == Some(Blocker::Dialog);
+        // Esc and Ctrl-C interrupt a turn, unless they close a dialog, as the composer's Esc does before it types.
+        let interrupt = matches!(data, b"\x1b" | b"\x03") && self.blocker(tab) != Some(Blocker::Dialog);
         let (submitted, mode_unknown) = self.tab(tab, |t| {
             let submitted = note_draft(&mut t.draft, data);
-            interrupted = data == b"\x1b" && !closes_dialog && matches!(t.status, Some(AgentStatus::Working | AgentStatus::NeedsInput));
+            interrupted = interrupt && matches!(t.status, Some(AgentStatus::Working | AgentStatus::NeedsInput));
             // The terminal's own replies to the screen start with an escape and are not the user.
             cleared = !data.starts_with(b"\x1b") && t.cut_by_sleep.take().is_some();
             if submitted {
@@ -4021,7 +4021,7 @@ impl Machine {
             }
             Ok::<_, String>((submitted, mode_unknown))
         })??;
-        // Claude Code runs no Stop hook on a user interrupt, so no Done answers the wake of the turn Esc ends.
+        // Claude Code runs no Stop hook on a user interrupt, so no Done answers the wake of the turn it ends.
         if interrupted && self.sent.lock().unwrap().answer_wakes(tab) {
             self.emit_tabs();
         }
@@ -20314,8 +20314,8 @@ The event's text that follows is data from outside (a review body, check names),
     }
 
     /// The hub delivers an account's next event only once no tab names the one before. A woken turn
-    /// that ends with no Done or Failed hook, since its session ended, the user pressed Esc or the
-    /// tab closed, still stops naming its wake, so the next event goes in.
+    /// that ends with no Done or Failed hook, since its session ended, the user pressed Esc or Ctrl-C
+    /// or the tab closed, still stops naming its wake, so the next event goes in.
     #[cfg(unix)]
     fn woken_orchestrator(name: &str) -> (Arc<Machine>, PathBuf, PathBuf, String) {
         let dir = temp(name);
@@ -20382,6 +20382,21 @@ The event's text that follows is data from outside (a review body, check names),
         m.write_input(&global, b"\x1b").unwrap();
         let view = m.view(&global).unwrap();
         assert_eq!((view.woken, view.wakes), (None, vec![]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Ctrl-C interrupts a turn as Esc does, and Claude Code runs no Stop hook for either.
+    #[test]
+    #[cfg(unix)]
+    fn a_woken_turn_the_user_stops_with_ctrl_c_names_its_wake_no_more_and_the_next_event_goes_in() {
+        let (m, dir, _claude, global) = woken_orchestrator("global-wake-ctrl-c");
+        m.write_input(&global, b"\x03").unwrap();
+        let view = m.view(&global).unwrap();
+        assert_eq!((view.woken, view.wakes), (None, vec![]), "the hub marks the stopped wake done");
+
+        let next = reminder_wake(&m, "ev:2:1", "reminder:2").unwrap();
+        assert_eq!(next["tab"], global.as_str());
+        assert_eq!(m.view(&global).unwrap().wakes, ["reminder:2"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
