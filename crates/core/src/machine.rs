@@ -912,6 +912,9 @@ struct Tab {
     /// as `mcp` is.
     own_settings: Option<mcp::SessionSettings>,
     starting: bool,
+    /// Counts the starts that got this far, so a start a later one replaced while it was on its
+    /// way runs no process: a model change, a restart or Full access while the tab starts wins.
+    launches: u64,
     /// When the running claude started, so a subagent an earlier claude left mid-step reads as stopped.
     started: Option<SystemTime>,
     /// Extra `claude` arguments for the first start only, so a restart doesn't redo the task.
@@ -3273,6 +3276,7 @@ impl Machine {
             }
             let slept = std::mem::take(&mut t.asleep);
             (t.starting, t.cleared) = (true, false);
+            t.launches += 1;
             t.waking = slept;
             // What was typed for a session this start replaces is not for the next one. What was
             // typed for a session that sleeps is why it starts.
@@ -3327,10 +3331,10 @@ impl Machine {
             if unread {
                 t.tally.resumed();
             }
-            Some((t.cwd.clone(), t.account.clone(), t.program, args, t.env.clone(), t.bypass, asked, slept, unread, resumed))
+            Some((t.cwd.clone(), t.account.clone(), t.program, args, t.env.clone(), t.bypass, asked, slept, unread, resumed, t.launches))
         })?;
         self.save_dropped(dropped);
-        let Some((cwd, account, program, args, env, bypass, asked, slept, unread, resumed)) = prepared else {
+        let Some((cwd, account, program, args, env, bypass, asked, slept, unread, resumed, launch)) = prepared else {
             return self.tab(tab, |t| t.cwd.display().to_string());
         };
         // The hub sees the start before claude runs, so it closes no tab on its way.
@@ -3390,10 +3394,14 @@ impl Machine {
             self.seed_first_run(&account, &cwd);
         }
         let cmd = self.launch.command(program, &account, tab, &cwd, bypass, args, &env, &plugin_dirs, mcp.as_ref(), own_settings.as_ref());
-        if let Err(error) = self.spawn_with(tab, cmd, pty::size(cols, rows), (mcp, own_settings), &asked) {
+        let ran = self.spawn_with(tab, cmd, pty::size(cols, rows), (mcp, own_settings), &asked, launch);
+        if let Err(error) = ran {
             // The next start asks for the same again: with its arguments gone it would open a new
-            // conversation in place of this one.
+            // conversation in place of this one. A later start that took the tab since keeps it.
             let _ = self.tab(tab, |t| {
+                if t.launches != launch {
+                    return;
+                }
                 (t.starting, t.waking, t.launch, t.asleep) = (false, false, asked, slept);
                 // A conversation that ended waits for the person again, and not for the next launch.
                 if resumed.is_some() && t.claude_session == resumed {
@@ -3407,6 +3415,10 @@ impl Machine {
             self.save_sessions();
             self.emit_tabs();
             return Err(error);
+        }
+        // A later start took the tab while this one was on its way, and runs in its place.
+        if ran == Ok(false) {
+            return Ok(cwd.display().to_string());
         }
         if first_run {
             self.watch_first_run(tab);
@@ -3777,18 +3789,23 @@ impl Machine {
 
     #[cfg(test)]
     fn spawn(&self, tab: &str, cmd: CommandBuilder, size: PtySize) -> Result<(), String> {
-        self.spawn_with(tab, cmd, size, (None, None), &[])
+        let launch = self.tab(tab, |t| t.launches)?;
+        self.spawn_with(tab, cmd, size, (None, None), &[], launch).map(|_| ())
     }
 
     /// `spawn`, keeping the session's own MCP config and settings `own` until the session ends.
-    /// `asked` is what the start was asked with, which names the conversation it resumes.
-    fn spawn_with(&self, tab: &str, cmd: CommandBuilder, size: PtySize, own: (Option<mcp::SessionFiles>, Option<mcp::SessionSettings>), asked: &[String]) -> Result<(), String> {
-        let (old, screen) = self.tab(tab, |t| (t.session.take(), t.screen.clone()))?;
-        let session = {
-            let mut screen = screen.lock().unwrap();
-            screen.size = (size.rows, size.cols);
-            screen.restart()
-        };
+    /// `asked` is what the start was asked with, which names the conversation it resumes. Answers
+    /// false, having run nothing, when a start after `launch` took the tab.
+    fn spawn_with(&self, tab: &str, cmd: CommandBuilder, size: PtySize, own: (Option<mcp::SessionFiles>, Option<mcp::SessionSettings>), asked: &[String], launch: u64) -> Result<bool, String> {
+        // The screen moves on under the tabs lock, so the latest start's session is the screen's.
+        let taken = self.tab(tab, |t| {
+            (t.launches == launch).then(|| {
+                let mut screen = t.screen.lock().unwrap();
+                screen.size = (size.rows, size.cols);
+                (t.session.take(), t.screen.clone(), screen.restart())
+            })
+        })?;
+        let Some((old, screen, session)) = taken else { return Ok(false) };
         // Only once the screen has moved on: dropping a session echoes the EOF it sends as "^D", which
         // would otherwise reach the viewers. It kills it silently, so its exit can't be mistaken for the new one's.
         drop(old);
@@ -3805,6 +3822,9 @@ impl Machine {
             },
         )?;
         let moved = self.tab(tab, |t| {
+            if t.launches != launch {
+                return Err((pty, own));
+            }
             t.session = Some(pty);
             (t.mcp, t.own_settings) = own;
             (t.starting, t.ended) = (false, false);
@@ -3819,8 +3839,10 @@ impl Machine {
             let ended = t.ended_session.take().filter(|ended| asked.contains(ended));
             let moved = ended.is_some();
             t.claude_session = t.claude_session.take().or(ended);
-            moved
+            Ok(moved)
         })?;
+        // Dropped here, out of the tabs lock, the session a later start replaced ends silently.
+        let Ok(moved) = moved else { return Ok(false) };
         if moved {
             self.save_sessions();
         }
@@ -3828,7 +3850,7 @@ impl Machine {
         if !self.rest_looked_for.swap(true, Ordering::Relaxed) {
             self.every(REST_LOOK_EVERY, |machine| machine.rest_sessions(SystemTime::now()));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Puts to sleep the quiet sessions that no client shows and that lose nothing by it: one
@@ -9628,6 +9650,7 @@ impl Machine {
             mcp: None,
             own_settings: None,
             starting: false,
+            launches: 0,
             started: None,
             launch,
             headless: false,
@@ -13669,6 +13692,37 @@ pub(crate) mod tests {
         assert_eq!(serde_json::to_value(&view).unwrap()["conversation"], Value::Null, "a node says so, unlike an older one that leaves it out");
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(unsaid_dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_model_change_while_the_tab_starts_runs_the_session_it_asked_for() {
+        let dir = temp("model-change-mid-start");
+        let app = dir.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let claude = dir.join("claude");
+        std::fs::write(&claude, "#!/bin/sh\necho \"$$ $*\" >> \"$0.log\"\nexec cat > /dev/null\n").unwrap();
+        std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), sock: dir.join("pinned.sock"), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let tab = m.add_tab(app, Account::builtin(Provider::Claude), vec![], vec![], false, None);
+        // A start asks the hub for the account's MCP servers after its last look at the tab and before
+        // its process runs, which is where the app's model change lands while the start runs off its main thread.
+        let (machine, changed, first) = (Arc::downgrade(&m), tab.clone(), AtomicBool::new(true));
+        m.set_hub(Arc::new(move |call| {
+            if matches!(call, HubCall::LoadMcpServers) && first.swap(false, Ordering::SeqCst) {
+                machine.upgrade().unwrap().set_model(&changed, "claude-opus-4-8", 80, 24, None).unwrap();
+            }
+            Err("not this test's".into())
+        }));
+
+        assert!(m.start_claude(&tab, 80, 24).is_ok());
+        let pid = m.tab(&tab, |t| t.session.as_ref().and_then(pty::Session::pid)).unwrap().unwrap();
+        let log = PathBuf::from(format!("{}.log", claude.display()));
+        let args = || std::fs::read_to_string(&log).unwrap_or_default().lines().find_map(|line| line.strip_prefix(&format!("{pid} ")).map(str::to_owned));
+        wait_for("the running session's claude to start", || args().is_some());
+        assert!(args().unwrap().contains("--model claude-opus-4-8"), "the start the model change replaced runs: {}", args().unwrap());
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
