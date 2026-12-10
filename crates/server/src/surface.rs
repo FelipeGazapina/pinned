@@ -23,6 +23,8 @@ const NOTICE_WAIT: Duration = Duration::from_secs(20);
 /// After a machine connects, when to try the notices it missed again: its tabs come back after
 /// the link, once the app restores them, and a notice finds its session only then.
 const NOTICE_TRIES: [Duration; 4] = [Duration::from_secs(3), Duration::from_secs(10), Duration::from_secs(30), Duration::from_secs(90)];
+/// Why a Write act of a turn a wake event started is refused without its `reason`.
+const WOKEN_WRITE_NEEDS_REASON: &str = "a wake event started this turn and no one asked you: pass reason, why you act alone, with every Write act";
 /// Why an approval a hub stopped in the middle of reads as failed: it may have run.
 const INTERRUPTED: &str = "the hub restarted before it could tell whether this ran; check before asking again";
 /// Longer than any decision takes to run. Younger ones without an outcome may still be running on
@@ -41,6 +43,8 @@ struct Caller {
     /// orchestrator or a session the user opened, whose session skips its own permission prompts. A
     /// session in plan mode, or in a mode its node does not know yet, does not.
     bypass: bool,
+    /// The key of the wake event whose turn the session runs: the global orchestrator acting alone.
+    woken: Option<String>,
 }
 
 impl Caller {
@@ -63,6 +67,7 @@ impl Caller {
             role,
             session: view.as_ref().and_then(|v| v.session.clone()),
             bypass,
+            woken: view.as_ref().and_then(|v| v.woken.clone()),
             title: view.and_then(|v| v.title.or(v.prompt_title)).unwrap_or_default(),
         })
     }
@@ -165,6 +170,7 @@ pub async fn act(hub: &Arc<Hub>, account: &Arc<Account>, origin: &str, boxed: bo
         }
     };
     let turn = admitted.turn.take();
+    let alone = admitted.alone.take();
     // A schedule act whose task cannot be read is refused here, before anything runs.
     let why = match schedule_needs_ok(hub, account, &admitted.call).await {
         Ok(why) => why,
@@ -248,7 +254,7 @@ pub async fn act(hub: &Arc<Hub>, account: &Arc<Account>, origin: &str, boxed: bo
     match ran {
         Ok(result) => {
             let widened = note_task(&trail, act.action.as_str(), &act.args, &result, widened);
-            trail.ran(AuditOutcome::Done, &widened).await;
+            trail.ran(AuditOutcome::Done, &alone.unwrap_or(widened)).await;
             json(ActAnswer::Done { result: surface::redact(result, admitted.action.hides) })
         }
         Err(error) => {
@@ -267,6 +273,8 @@ struct Admitted {
     on_origin: bool,
     /// An extend's box turn, held until the extend waits for the owner or has run.
     turn: Option<ExtendTurn>,
+    /// A Write act of a woken turn: its audit detail, `alone · <event key> · <reason>`.
+    alone: Option<String>,
 }
 
 async fn end_turn(turn: Option<ExtendTurn>) {
@@ -303,6 +311,12 @@ async fn admit(hub: &Hub, account: &Account, origin: &str, boxed: bool, caller: 
     if let Some(field) = surface::secret_arg(&act.args, action.sends) {
         return Err(format!("{}: {field}. The user enters it in the app.", surface::SECRET_REFUSAL));
     }
+    // In a turn a wake event started, no one asked: a Write act runs only with the reason the
+    // Agent activity shows it under.
+    let alone = match (&caller.woken, action.class) {
+        (Some(key), Class::Write) => Some(format!("alone · {key} · {}", held_reason(act.reason.as_deref()).ok_or(WOKEN_WRITE_NEEDS_REASON)?)),
+        _ => None,
+    };
     let call = surface::parse(action, &surface::with_blank_asks(action, &act.args))?;
     // Only the user changes a review setting, approved or not: an agent's change to one is refused here, before
     // any confirmation is held. The user's own app calls the hub's SetTaste directly and is not an agent's act.
@@ -392,7 +406,7 @@ async fn admit(hub: &Hub, account: &Account, origin: &str, boxed: bool, caller: 
         }
         turn = Some(held);
     }
-    Ok(Admitted { action, call, target, on_origin, turn })
+    Ok(Admitted { action, call, target, on_origin, turn, alone })
 }
 
 /// Why the extend just stored as `id` can never run: its box ended between the ask's check and its

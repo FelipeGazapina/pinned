@@ -701,3 +701,84 @@ fn an_older_host_leaves_a_pull_requests_news_waiting() {
     let row = hub.runtime.block_on(hub.hub().db.orchestrator_event_by_key(ann, key)).unwrap().unwrap();
     assert_eq!((row.state.as_str(), row.tries), ("waiting", 0), "it waits for the host to update, no try spent");
 }
+
+const ALONE_NEEDS_REASON: &str = "a wake event started this turn and no one asked you: pass reason, why you act alone, with every Write act";
+
+/// An account whose raw machine reports its global orchestrator `tab-go` in the turn the event
+/// `ci:pr-41` woke it, and a session `tab-agent` that no wake started.
+struct WokenTurn {
+    _hub: TestHub,
+    ana: Client,
+    raw: RawMachine,
+}
+
+impl WokenTurn {
+    fn start(name: &str) -> WokenTurn {
+        let hub = TestHub::start(name);
+        let (token, _, mut ana) = signed_in(&hub.url, "ana@example.test");
+        let tab = |id: &str, extra: Value| {
+            let mut tab = json!({ "id": id, "cwd": "/a/app", "bypass": false, "running": true, "status": "working", "title": id, "message": null, "resume_at": null, "opened": 1, "session": format!("conv-{id}") });
+            tab.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            tab
+        };
+        let tabs = [tab("tab-go", json!({ "orchestrator_global": true, "woken": "ci:pr-41" })), tab("tab-agent", json!({}))];
+        let (_, machine_token) = account::register_machine(&hub.url, &token, "ana-mac", "linux").unwrap();
+        let raw = RawMachine::start_with(&hub.url, &machine_token, vec![json!({ "kind": "tabs", "tabs": tabs })], |_| RawReply::Ok(Value::Null));
+        ana.wait("ana-mac's tabs", |f| f["type"] == "event" && f["event"]["kind"] == "tabs");
+        WokenTurn { _hub: hub, ana, raw }
+    }
+
+    fn act(&self, tab: &str, action: &str, args: Value, reason: Option<&str>) -> Result<Value, String> {
+        self.raw.ask(json!({ "cmd": "act", "act": { "tab": tab, "action": action, "args": args, "reason": reason } }))
+    }
+
+    /// A dry run of `save_schedule`: a Write act that stores nothing.
+    fn dry_run(&self, tab: &str, reason: Option<&str>) -> Result<Value, String> {
+        self.act(tab, "save_schedule", json!({ "task": task_body("Digest"), "dry_run": true }), reason)
+    }
+
+    /// The Agent activity rows as the user's app lists them, oldest first: tab, action, outcome and detail.
+    fn activity(&mut self) -> Vec<[String; 4]> {
+        let rows = self.ana.hub(json!({ "cmd": "agent_audit" })).unwrap();
+        let field = |row: &Value, name: &str| row[name].as_str().unwrap_or_default().to_owned();
+        rows.as_array().unwrap().iter().rev().map(|r| [field(r, "tab"), field(r, "action"), field(r, "outcome"), field(r, "detail")]).collect()
+    }
+}
+
+fn row(tab: &str, action: &str, outcome: &str, detail: &str) -> [String; 4] {
+    [tab.into(), action.into(), outcome.into(), detail.into()]
+}
+
+#[test]
+fn a_woken_orchestrators_write_act_without_a_reason_is_refused() {
+    let mut s = WokenTurn::start("woken_no_reason");
+    assert_eq!(s.dry_run("tab-go", None), Err(ALONE_NEEDS_REASON.into()));
+    assert_eq!(s.dry_run("tab-go", Some(" \n ")), Err(ALONE_NEEDS_REASON.into()), "a blank reason is none");
+    assert_eq!(s.activity(), [row("tab-go", "save_schedule", "refused", ALONE_NEEDS_REASON), row("tab-go", "save_schedule", "refused", ALONE_NEEDS_REASON)]);
+}
+
+#[test]
+fn a_woken_orchestrators_write_act_with_a_reason_runs_and_its_activity_says_alone() {
+    let mut s = WokenTurn::start("woken_reason");
+    let ran = s.dry_run("tab-go", Some("The user said to retry the digest (memory m-7)")).unwrap();
+    assert_eq!(ran["outcome"], "done", "{ran}");
+    assert_eq!(s.activity(), [row("tab-go", "save_schedule", "done", "alone · ci:pr-41 · The user said to retry the digest (memory m-7)")]);
+}
+
+#[test]
+fn a_woken_orchestrators_confirm_act_still_waits_for_the_owner() {
+    let mut s = WokenTurn::start("woken_confirm");
+    let held = s.act("tab-go", "disconnect_linear", json!({}), None).unwrap();
+    assert_eq!(held["outcome"], "pending", "{held}");
+    let waiting = s.ana.hub(json!({ "cmd": "confirmations" })).unwrap();
+    assert_eq!(waiting.as_array().unwrap().iter().map(|c| (c["id"].clone(), c["action"].clone())).collect::<Vec<_>>(), [(held["id"].clone(), json!("disconnect_linear"))]);
+    assert_eq!(s.activity(), [row("tab-go", "disconnect_linear", "pending", "")]);
+}
+
+#[test]
+fn a_write_act_outside_a_woken_turn_runs_without_a_reason() {
+    let mut s = WokenTurn::start("woken_other_tab");
+    let ran = s.dry_run("tab-agent", None).unwrap();
+    assert_eq!(ran["outcome"], "done", "{ran}");
+    assert_eq!(s.activity(), [row("tab-agent", "save_schedule", "done", "")]);
+}
