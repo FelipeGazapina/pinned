@@ -2626,6 +2626,25 @@ impl Db {
         Ok(row.as_ref().map(orchestrator_event))
     }
 
+    /// Marks failed waiting events older than `hours` (for `account`, or every account when `None`),
+    /// compare-and-set, returning each `(account, event)` this call marked so it is audited once.
+    pub async fn expire_waiting_orchestrator_events(&self, account: Option<Uuid>, hours: i64) -> Result<Vec<(Uuid, OrchestratorEvent)>, String> {
+        let rows = self
+            .client()
+            .await?
+            .query(
+                &format!(
+                    "update orchestrator_events set state = 'failed', done_at = now()
+                     where ($1::uuid is null or account = $1) and state = 'waiting' and created_at < now() - $2::bigint * interval '1 hour'
+                     returning {ORCHESTRATOR_EVENT_COLUMNS}, account"
+                ),
+                &[&account, &hours],
+            )
+            .await
+            .map_err(err)?;
+        Ok(rows.iter().map(|r| (r.get(8), orchestrator_event(r))).collect())
+    }
+
     /// Claims one event for `machine` for `lease_secs`, compare-and-set: Some for the one caller that won, None for every other.
     /// An event already tried `max_tries` times is not claimed: `fail_spent_orchestrator_event` marks
     /// it failed. While another event of the account is claimed or delivered and not claimable, none

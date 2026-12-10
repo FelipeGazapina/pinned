@@ -1146,11 +1146,16 @@ fn client_frame(server: &Arc<Server>, account: &Arc<Account>, client: u64, text:
                 });
             }
             call => {
+                let saves_global_settings = matches!(call, Call::SetGlobalOrchestratorSettings { .. });
                 // Sent before anything is spawned, so fast typing reaches the machine in order.
                 let sent = account.send_call(&machine, call);
                 let (hub, account) = (hub.clone(), account.clone());
                 tokio::spawn(async move {
                     let result = hub.client_call(&account, &machine, sent).await;
+                    if saves_global_settings && result.is_ok() {
+                        account.clear_host_backoff();
+                        tokio::spawn(crate::orchestrator_events::deliver(hub.clone(), account.clone()));
+                    }
                     if let Err(e) = &result {
                         eprintln!("pinned-server: client {client}'s call to {machine} failed: {e}");
                     }
@@ -1235,6 +1240,9 @@ async fn serve_machine(hub: Arc<Hub>, mut socket: WebSocket, heard: LastHeard, s
             eprintln!("pinned-server: could not record when machine {machine} was last seen: {e}");
         }
         hub.push_machines(&account).await;
+        if !row.dedicated {
+            tokio::spawn(crate::orchestrator_events::deliver(hub.clone(), account.clone()));
+        }
     }
     eprintln!("pinned-server: machine {machine} of account {} disconnected", account.id);
 }

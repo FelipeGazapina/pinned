@@ -22,6 +22,7 @@ pub async fn record(hub: &Arc<Hub>, account: &Arc<Account>, settings: Settings, 
     let pending = pending(&hub.db.machines(account.id).await?, &took);
     let id = Uuid::new_v4();
     hub.db.save_global_settings(account.id, id, &settings, &pending).await?;
+    account.clear_host_backoff();
     eprintln!("pinned-server: account {} recorded global orchestrator save {id}, pending on {} machines", account.id, pending.len());
     let pending: Vec<MachineId> = pending.iter().map(Uuid::to_string).collect();
     for machine in pending.iter().filter(|machine| account.is_online(machine)) {

@@ -26,9 +26,13 @@ const BATCH: i64 = 20;
 const WAIT: Duration = Duration::from_secs(30);
 /// How often a pass delivers what waits on every account.
 const EVERY: Duration = Duration::from_secs(30);
+/// How long `seat` skips polling machines after finding no unique host (zero or two+ hosts).
+const NO_HOST_BACKOFF: Duration = Duration::from_secs(5 * 60);
 /// How often done and failed events older than `KEEP_DAYS` are deleted.
 const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const KEEP_DAYS: i64 = 30;
+/// How long a waiting event waits for a host before it expires to `failed`.
+const EXPIRE_HOURS: i64 = 24;
 
 /// Where an account's events go now.
 enum Seat {
@@ -37,10 +41,16 @@ enum Seat {
 }
 
 /// The machine that hosts the account's global Orchestrator, else `Wait`.
+/// When no unique host is online (none or two+), backs off polling for `NO_HOST_BACKOFF` unless a
+/// machine connects/disconnects, global settings are saved through the hub, or tabs change.
 async fn seat(hub: &Hub, account: &Account) -> Seat {
+    let Some(epoch) = account.host_check_epoch() else { return Seat::Wait };
     match crate::relay::host(hub, account).await {
         Ok((machine, _)) => Seat::Machine(machine),
-        Err(_) => Seat::Wait,
+        Err(_) => {
+            account.defer_host_check(epoch, NO_HOST_BACKOFF);
+            Seat::Wait
+        }
     }
 }
 
@@ -66,20 +76,23 @@ pub fn spawn(hub: &Arc<Hub>) {
     });
 }
 
-/// Delivers what waits on each account this hub holds. An account no app of which is connected
-/// here has no host online here, so its events wait.
+/// Expires waiting events older than `EXPIRE_HOURS` and delivers what waits on each account this
+/// hub holds. An account no app of which is connected here has no host online here, so its fresh
+/// events wait.
 pub async fn pass(hub: &Arc<Hub>) -> Result<(), String> {
+    expire_waiting(hub, None).await;
     let accounts = hub.db.accounts_with_claimable_orchestrator_events(REDELIVER_SECS).await?;
     join_all(accounts.into_iter().filter_map(|id| hub.loaded(id)).map(|account| deliver(hub.clone(), account))).await;
     Ok(())
 }
 
-/// Claims each event of the account a pass may claim for the host and hands it over with
-/// `Call::OrchestratorWake`. One whose `MAX_TRIES` are spent is marked failed instead, which Agent
-/// activity shows. An app too old to know the call takes a Captain report as
-/// `Call::OrchestratorReport`. That refusal, a host that has not restored its tabs yet, or a host
-/// gone offline, puts the event back to waiting with its try given back.
+/// Expires waiting events of `account` older than `EXPIRE_HOURS`, then claims each event a pass
+/// may claim for the host and hands it over with `Call::OrchestratorWake`. One whose `MAX_TRIES`
+/// are spent is marked failed instead, which Agent activity shows. An app too old to know the call
+/// takes a Captain report as `Call::OrchestratorReport`. That refusal, a host that has not restored
+/// its tabs yet, or a host gone offline, puts the event back to waiting with its try given back.
 pub async fn deliver(hub: Arc<Hub>, account: Arc<Account>) {
+    expire_waiting(&hub, Some(account.id)).await;
     let events = match hub.db.claimable_orchestrator_events(account.id, REDELIVER_SECS, BATCH).await {
         Ok(events) if !events.is_empty() => events,
         Ok(_) => return,
@@ -89,7 +102,7 @@ pub async fn deliver(hub: Arc<Hub>, account: Arc<Account>) {
     for event in events {
         match hub.db.fail_spent_orchestrator_event(account.id, event.id, REDELIVER_SECS, MAX_TRIES).await {
             Ok(Some(spent)) => {
-                audit_spent(&hub, &account, &spent).await;
+                audit_spent(&hub, account.id, &spent).await;
                 continue;
             }
             Ok(None) => {}
@@ -145,6 +158,7 @@ pub async fn deliver(hub: Arc<Hub>, account: Arc<Account>) {
 /// what waits behind it. Called with each tab list of a machine that has the global
 /// Orchestrator's tab open.
 pub async fn tabs_changed(hub: Arc<Hub>, account: Arc<Account>, machine: MachineId, tabs: Vec<TabView>) {
+    account.clear_host_backoff();
     if settle(&hub, &account, &machine, &tabs).await {
         deliver(hub, account).await;
     }
@@ -174,23 +188,45 @@ async fn report_to_older_app(hub: &Hub, account: &Account, machine: &str, id: Uu
     true
 }
 
-/// Writes the Agent activity row that says `event` ran out of deliveries, so the person sees what never
-/// woke the Orchestrator: a report under the Capitão that sent it, any other event under the global
-/// Orchestrator of the machine it last went to.
-async fn audit_spent(hub: &Hub, account: &Account, event: &OrchestratorEvent) {
+/// Marks failed waiting events older than `EXPIRE_HOURS` (for `account`, or every account when
+/// `None`) and records an Agent activity row for each one this call expired.
+async fn expire_waiting(hub: &Hub, account: Option<Uuid>) {
+    match hub.db.expire_waiting_orchestrator_events(account, EXPIRE_HOURS).await {
+        Ok(expired) => {
+            for (account_id, event) in expired {
+                audit_expired(hub, account_id, &event).await;
+            }
+        }
+        Err(e) => eprintln!("pinned-server: could not expire waiting wake events: {e}"),
+    }
+}
+
+/// Writes the Agent activity row that says `event` ran out of deliveries.
+async fn audit_spent(hub: &Hub, account: Uuid, event: &OrchestratorEvent) {
+    let detail = format!("the global Orchestrator never took it: its {MAX_TRIES} deliveries ran out");
+    audit_failed(hub, account, event, &detail).await;
+}
+
+/// Writes the Agent activity row that says `event` expired waiting for a host.
+async fn audit_expired(hub: &Hub, account: Uuid, event: &OrchestratorEvent) {
+    let detail = format!("the global Orchestrator never took it: it expired after {EXPIRE_HOURS} hours waiting");
+    audit_failed(hub, account, event, &detail).await;
+}
+
+/// Writes the Agent activity row for a failed wake event: a report under the Capitão that sent it,
+/// any other event under the global Orchestrator of the machine it last went to (or the nil UUID
+/// when it expired before reaching any host).
+async fn audit_failed(hub: &Hub, account: Uuid, event: &OrchestratorEvent, detail: &str) {
     let wake: Option<WakeEvent> = serde_json::from_value(event.body.clone()).ok();
     let (machine, tab, role, action, args) = match &wake {
         Some(WakeEvent::Report { report }) => (report.machine.clone(), report.tab.clone(), ActorRole::Captain, "report_to_orchestrator", json!({ "project": report.project, "text": report.text })),
         _ => (event.machine.clone().unwrap_or_default(), event.tab.clone().unwrap_or_default(), ActorRole::GlobalOrchestrator, "wake_orchestrator", json!({ "key": event.key, "event": wake.as_ref().map(WakeEvent::line) })),
     };
-    let detail = format!("the global Orchestrator never took it: its {MAX_TRIES} deliveries ran out");
-    let Ok(machine) = Uuid::parse_str(&machine) else {
-        return eprintln!("pinned-server: wake event {} of account {} failed, {detail}", event.id, account.id);
-    };
+    let machine = Uuid::parse_str(&machine).unwrap_or(Uuid::nil());
     let args = summary(&args);
-    let row = Audit { account: account.id, machine, tab: &tab, role, action, args: &args, outcome: AuditOutcome::Failed, detail: &detail, request_id: Some(&event.key), task: None };
+    let row = Audit { account, machine, tab: &tab, role, action, args: &args, outcome: AuditOutcome::Failed, detail, request_id: Some(&event.key), task: None };
     if let Err(e) = hub.db.audit(&row).await {
-        eprintln!("pinned-server: wake event {} of account {} failed, and its activity row was not written: {e}", event.id, account.id);
+        eprintln!("pinned-server: wake event {} of account {account} failed, and its activity row was not written: {e}", event.id);
     }
 }
 
