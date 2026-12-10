@@ -520,6 +520,14 @@ struct Client {
     threads: HashMap<MachineId, HashSet<TabId>>,
     /// It sent a team call on this connection, so it hears its teams' events (`broadcast_team`).
     hears_teams: bool,
+    /// When the user last used it (`ClientFrame::InUse`). None until its app says so.
+    used: Option<Instant>,
+}
+
+/// The client the user used last, which opens a page a session asks for. None while no client
+/// has said it was used, as an older app never does: then every client hears of the page.
+fn in_hand(clients: &HashMap<u64, Client>) -> Option<u64> {
+    clients.iter().filter_map(|(id, c)| Some((c.used?, *id))).max().map(|(_, id)| id)
 }
 
 fn viewer(client: u64) -> String {
@@ -2191,18 +2199,32 @@ impl Account {
                 m.background = Some(*on);
                 return;
             }
+            // A team's account is many people's: a page one session opens is no one's to be shown.
+            // A person's own account (its `email`) is theirs alone, on every device they sign in on.
+            MachineEvent::OpenUrl { .. } if self.team => return,
             _ => {}
         }
         let thread_tab = match &event {
             MachineEvent::Thread { tab } => Some(tab.clone()),
             _ => None,
         };
+        let in_hand = matches!(event, MachineEvent::OpenUrl { .. }).then(|| in_hand(&live.clients)).flatten();
         let text = frame(&ToClient::Event { machine: machine.to_owned(), event });
-        for client in live.clients.values() {
+        for (id, client) in &live.clients {
             if thread_tab.as_ref().is_some_and(|tab| !client.threads.get(machine).is_some_and(|tabs| tabs.contains(tab))) {
                 continue;
             }
+            if in_hand.is_some_and(|hand| hand != *id) {
+                continue;
+            }
             let _ = client.out.send(text.clone());
+        }
+    }
+
+    /// The user just used client `id`, so a page a session opens goes to it.
+    pub fn in_use(&self, id: u64) {
+        if let Some(client) = self.live.lock().unwrap().clients.get_mut(&id) {
+            client.used = Some(Instant::now());
         }
     }
 
@@ -2269,7 +2291,7 @@ impl Account {
                 let _ = out.send(frame(&ToClient::Event { machine: id.clone(), event }));
             }
         }
-        live.clients.insert(id, Client { out, login, locked, unlocked, attached: HashSet::new(), threads: HashMap::new(), hears_teams: false });
+        live.clients.insert(id, Client { out, login, locked, unlocked, attached: HashSet::new(), threads: HashMap::new(), hears_teams: false, used: None });
     }
 
     /// Whether client `id` must unlock before `call` on `side`: only the account's owner makes it,
@@ -3233,6 +3255,47 @@ mod tests {
         assert!(heard.try_recv().is_err(), "clients get it with the machines list, not as an event");
         assert!(account.went_offline("m", Some(1)));
         assert_eq!(shown(&account), None, "an offline machine can't be switched");
+    }
+
+    #[test]
+    fn a_page_a_session_opens_goes_only_to_the_client_the_user_used_last() {
+        let account = Account { id: Uuid::nil(), email: String::new(), team: false, live: Mutex::default(), connectors: OnceCell::new(), watching: AtomicBool::new(false), updates: Mutex::default(), projects: Mutex::default(), tastes: Default::default(), marks: Default::default(), task_records: Default::default(), repo_reads: Default::default() };
+        let (laptop, mut laptop_heard, _) = Outbox::new();
+        let (phone, mut phone_heard, _) = Outbox::new();
+        account.client_connected(1, vec![], false, None, laptop, vec![]);
+        account.client_connected(2, vec![], false, None, phone, vec![]);
+        let (out, _sent, _) = Outbox::new();
+        account.came_online("m", 1, "studio".into(), false, "0.18.20".into(), out);
+        let open = || MachineEvent::OpenUrl { tab: Some("tab-1".into()), url: "https://claude.ai/code/artifact/a1".into() };
+        let heard = |rx: &mut OutboxQueue| {
+            let mut opened = 0;
+            while let Ok(text) = rx.try_recv() {
+                opened += usize::from(text.contains("open-url"));
+            }
+            opened
+        };
+        heard(&mut laptop_heard);
+        heard(&mut phone_heard);
+        account.machine_event("m", 1, open());
+        assert_eq!((heard(&mut laptop_heard), heard(&mut phone_heard)), (1, 1), "with no client known in use, every client hears it");
+        account.in_use(1);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        account.in_use(2);
+        account.machine_event("m", 1, open());
+        assert_eq!((heard(&mut laptop_heard), heard(&mut phone_heard)), (0, 1), "the phone, used last");
+        account.in_use(1);
+        account.machine_event("m", 1, open());
+        assert_eq!((heard(&mut laptop_heard), heard(&mut phone_heard)), (1, 0), "back on the laptop");
+        account.machine_event("m", 1, MachineEvent::TastesChanged);
+        assert_eq!((heard(&mut laptop_heard), heard(&mut phone_heard)), (0, 0));
+        let team = Account { team: true, live: Mutex::default(), ..account };
+        let (member, mut member_heard, _) = Outbox::new();
+        team.client_connected(1, vec![], false, None, member, vec![]);
+        team.came_online("m", 1, "bot".into(), false, "0.18.20".into(), Outbox::new().0);
+        team.in_use(1);
+        heard(&mut member_heard);
+        team.machine_event("m", 1, open());
+        assert_eq!(heard(&mut member_heard), 0, "a team's page goes to none of its people");
     }
 
     /// Only a team's machine keeps how its gone sessions' last turns stood: a person's machine,

@@ -68,9 +68,7 @@ struct LiveApproval {
     score_only: Option<&'static str>,
 }
 
-/// Why the Approver of a pull request that no Captain or worker opened only scores it.
-const NOT_PINNEDS: &str = "no Captain or worker of pinned opened it, so pinned only scores it";
-/// Why the Approver only scores a pull request a Captain or a worker finished with auto-merge off.
+/// Why the Approver only scores a pull request while the global orchestrator's auto-merge is off.
 const AUTO_MERGE_OFF: &str = "auto-merge is off, so pinned only scores it";
 /// How often the machine that hosts the global orchestrator looks for new pull requests to score.
 const SWEEP_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -1497,6 +1495,9 @@ enum Look {
     Full,
 }
 
+/// How many pages sent `once` a machine remembers before it starts over.
+const OPENED_KEPT: usize = 512;
+
 pub struct Machine {
     launch: Launch,
     default_cwd: PathBuf,
@@ -1649,6 +1650,8 @@ pub struct Machine {
     events: Box<dyn Fn(Event) + Send + Sync>,
     /// Arcs, so `emit` can call them without holding the lock a listener might subscribe under.
     listeners: Mutex<Vec<(u64, Arc<Listener>)>>,
+    /// The pages sessions asked to open once (`Message::OpenUrl`), so a republished artifact opens no second time.
+    opened: Mutex<HashSet<String>>,
     next_listener: AtomicU64,
     /// Held from a read of the tabs until it is sent, so the hub never hears an older read after a
     /// newer one, as a session's bypass from before Shift+Tab took it away.
@@ -1897,6 +1900,7 @@ impl Machine {
             last_sweep: AtomicU64::new(0),
             events: Box::new(events),
             listeners: Mutex::new(vec![]),
+            opened: Mutex::default(),
             next_listener: AtomicU64::new(1),
             tabs_sent: Mutex::new(()),
             me: me.clone(),
@@ -4462,10 +4466,13 @@ impl Machine {
             return self.leave_quietly(&live.pr.url);
         }
         let mut holds = vec![];
+        let by_rule = live.score_only.is_none() && settings.auto_merge;
         if let Some(why) = live.score_only {
             holds.push(approver::Hold::ScoreOnly(why.into()));
         } else if !settings.auto_merge {
             holds.push(approver::Hold::SwitchedOff);
+        } else {
+            holds.extend(approver::project_rule(&verdict, &taste));
         }
         let now = match again {
             Ok(now) => {
@@ -4479,6 +4486,21 @@ impl Machine {
                 live.pr.clone()
             }
         };
+        if by_rule && verdict.is_ok() {
+            holds.extend(approver::kind_rule(&verdict, &now));
+            let permission = match approver::repo_of(&now.url) {
+                _ if now.fork => Ok(String::new()),
+                Some(repo) if !now.author.is_empty() => {
+                    let asked = format!("repos/{repo}/collaborators/{}/permission", now.author);
+                    workspace::run(&live.cwd, path, "gh", &["api", &asked, "--jq", ".permission"]).map(|out| out.trim().to_owned()).map_err(|e| match e {
+                        workspace::Failure::Missing => "the GitHub CLI is not installed on this machine".to_owned(),
+                        workspace::Failure::Said(said) => said,
+                    })
+                }
+                _ => Err("GitHub named no author".to_owned()),
+            };
+            holds.extend(approver::author_rule(&now, permission.as_deref().map_err(String::as_str)));
+        }
         holds.extend(approver::gate(&verdict, &now, settings.approval_threshold, Some(taste.escalate_over_lines)));
         let mut approval = Approval::new(&live.pr, &verdict, &holds, unix_now());
         if approval.outcome == Outcome::Merge {
@@ -4598,7 +4620,7 @@ impl Machine {
             let author = self.find_tab(&role_env(Role::Orchestrator, project)).unwrap_or_default();
             let pr = approver::Pr { number: approval.pr, url: approval.url.clone(), head: approval.head.clone(), ..approver::Pr::default() };
             let model = self.tab(&author, |t| t.model.clone()).ok().flatten();
-            let score_only = approval.score_only.as_deref().map(|why| if why == AUTO_MERGE_OFF { AUTO_MERGE_OFF } else { NOT_PINNEDS });
+            let score_only = approval.score_only.is_some().then_some(AUTO_MERGE_OFF);
             let live = LiveApproval { tab: String::new(), author, seat: (Role::Orchestrator, project.clone()), cwd: project.clone(), model, pr, score_only };
             self.approvals.lock().unwrap().entry(approval.url.clone()).or_insert(Judging::Waiting { live, verdict: approval.verdict(), since: approval.at });
             held = true;
@@ -7209,8 +7231,8 @@ impl Machine {
 
     /// With Approve every pull request on, on the machine that hosts the global orchestrator:
     /// every `SWEEP_EVERY`, the open pull requests of each GitHub repository of a project here are
-    /// listed, and the first one `approver::unjudged` names gets its Approver, which only scores it
-    /// and reports on it, while no other Approver starts or runs here.
+    /// listed, and the first one `approver::unjudged` names gets its Approver, while no other
+    /// Approver starts or runs here. It merges as one a Captain or a worker finished would.
     fn sweep_new_prs(&self) {
         let settings = self.global_settings();
         if !settings.approve_every_pr || !settings.host {
@@ -7243,7 +7265,8 @@ impl Machine {
                 }
                 let author = self.find_tab(&role_env(Role::Orchestrator, &project)).unwrap_or_default();
                 let pr = approver::Pr { number, url, ..approver::Pr::default() };
-                let live = LiveApproval { tab: String::new(), author, seat: (Role::Orchestrator, project.clone()), cwd: project.clone(), model: None, pr, score_only: Some(NOT_PINNEDS) };
+                let score_only = (!settings.auto_merge).then_some(AUTO_MERGE_OFF);
+                let live = LiveApproval { tab: String::new(), author, seat: (Role::Orchestrator, project.clone()), cwd: project.clone(), model: None, pr, score_only };
                 return self.start_approval_in_background(live);
             }
         }
@@ -7607,6 +7630,7 @@ impl Machine {
                     let _ = machine.tab(&tab, |t| t.cleared = true);
                     Ok(String::new())
                 }
+                Message::OpenUrl { tab, url, once } => machine.open_url(tab, url, once),
                 Message::Usage { usage, account } => {
                     machine.record_usage(account.unwrap_or_else(accounts::default_account), usage);
                     Ok(String::new())
@@ -9573,6 +9597,30 @@ impl Machine {
         };
         self.tabs.lock().unwrap().insert(id.clone(), tab);
         id
+    }
+
+    /// Has the device the user is on open `url`: the app here when no hub links it, else the hub's
+    /// client the user used last. A page sent `once` opens the first time only.
+    fn open_url(&self, tab: Option<TabId>, url: String, once: bool) -> Result<String, String> {
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return Err(format!("not a web address: {url}"));
+        }
+        if hooks::on_host(&url) {
+            return Err(format!("{url} works only on this machine"));
+        }
+        if once {
+            let mut opened = self.opened.lock().unwrap();
+            if opened.contains(&url) {
+                return Ok(String::new());
+            }
+            // A long run forgets the oldest pages rather than keep every one it opened.
+            if opened.len() >= OPENED_KEPT {
+                opened.clear();
+            }
+            opened.insert(url.clone());
+        }
+        self.emit(Event::OpenUrl { tab, url });
+        Ok(String::new())
     }
 
     fn emit(&self, event: Event) {
@@ -14816,6 +14864,28 @@ pub(crate) mod tests {
         assert!(err.contains("No conversation found"), "{err}");
         assert!(refused.tabs().is_empty(), "the refused resume left a tab");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_page_a_session_opens_goes_to_the_user_once_when_asked_once() {
+        let opened = Arc::new(Mutex::new(vec![]));
+        let seen = opened.clone();
+        let m = Machine::new(launch(), None, Some("/repo".into()), move |event| {
+            if let MachineEvent::OpenUrl { tab, url } = event {
+                seen.lock().unwrap().push((tab, url));
+            }
+        });
+        let artifact = "https://claude.ai/code/artifact/a1".to_owned();
+        assert!(m.open_url(Some("tab-1".into()), artifact.clone(), true).is_ok());
+        assert!(m.open_url(Some("tab-1".into()), artifact.clone(), true).is_ok(), "a republish of the page");
+        assert!(m.open_url(None, "https://example.com/login".into(), false).is_ok());
+        assert!(m.open_url(None, "https://example.com/login".into(), false).is_ok(), "a tool that opens a page again");
+        assert!(m.open_url(None, "file:///etc/passwd".into(), false).is_err());
+        assert!(m.open_url(None, "http://localhost:3000/".into(), false).is_err(), "a page only this machine reaches stays here");
+        assert_eq!(
+            *opened.lock().unwrap(),
+            vec![(Some("tab-1".into()), artifact), (None, "https://example.com/login".into()), (None, "https://example.com/login".into())]
+        );
     }
 
     #[test]
@@ -28272,19 +28342,28 @@ Review each worker's diff before you accept its work.";
             git(&app, &["commit", "-q", "--allow-empty", "-m", "fix the parser"]);
             let bin = dir.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
-            let gh = "#!/bin/sh\nhere=$(dirname \"$0\")\nprintf '%s\\n' \"$*\" >> \"$here/gh.log\"\ncase \"$1 $2\" in\n\"pr list\") cat \"$here/list.json\" ;;\n\"pr view\") [ -f \"$here/view.fail\" ] && { echo 'HTTP 502: Bad Gateway' >&2; exit 1; }; cat \"$here/pr.json\" ;;\n\"pr merge\") if [ -f \"$here/merge.fail\" ]; then echo \"refused $4\" >&2; exit 1; fi ;;\n\"pr diff\") [ -f \"$here/diff.fail\" ] && { echo 'could not find pull request diff' >&2; exit 1; }; printf 'diff --git a/src/parser.rs b/src/parser.rs\\n+fn parse() {}\\n' ;;\nesac\n";
+            let gh = "#!/bin/sh\nhere=$(dirname \"$0\")\nprintf '%s\\n' \"$*\" >> \"$here/gh.log\"\ncase \"$1 $2\" in\n\"pr list\") cat \"$here/list.json\" ;;\n\"pr view\") [ -f \"$here/view.fail\" ] && { echo 'HTTP 502: Bad Gateway' >&2; exit 1; }; cat \"$here/pr.json\" ;;\n\"pr merge\") if [ -f \"$here/merge.fail\" ]; then echo \"refused $4\" >&2; exit 1; fi ;;\n\"api repos/acme/site/collaborators/\"*) cat \"$here/permission\" 2>/dev/null || echo write ;;\n\"pr diff\") [ -f \"$here/diff.fail\" ] && { echo 'could not find pull request diff' >&2; exit 1; }; printf 'diff --git a/src/parser.rs b/src/parser.rs\\n+fn parse() {}\\n' ;;\nesac\n";
             std::fs::write(bin.join("gh"), gh).unwrap();
             std::fs::set_permissions(bin.join("gh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
             let files: Vec<Value> = files.iter().map(|path| json!({ "path": path })).collect();
             let pr = json!({ "number": 12, "url": URL, "title": "Fix the parser", "state": "OPEN", "isDraft": false, "headRefOid": head(&dir), "mergeable": "MERGEABLE", "additions": 30, "deletions": 4, "changedFiles": files.len(), "files": files, "labels": [],
-                "statusCheckRollup": [{ "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS" }] });
+                "author": { "login": "felipe" }, "isCrossRepository": false, "statusCheckRollup": [{ "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS" }] });
             std::fs::write(bin.join("pr.json"), pr.to_string()).unwrap();
             let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
             let (m, _, captain) = limited_captain_on_dir(dir.clone(), Some(path));
             // The built-in account's home is the real ~/.claude: a limit keeps the Approver off it.
             m.delegates.limits().mark("claude", "You've hit your monthly spend limit", Some(unix_now() + 7 * 86_400), None);
             m.set_global_settings(global::Settings { auto_merge: on, approve_every_pr: on, ..global::Settings::default() }).unwrap();
+            if on {
+                m.set_local_taste(&TasteScope::Captains, TastePatch { auto_merge: Some(true), auto_merge_limits: Some(any_size()), ..TastePatch::default() }).unwrap();
+            }
             (m, dir, captain)
+        }
+
+        /// Limits that let a change of every type, size and severity merge, so only the rest of the rule holds one.
+        fn any_size() -> crate::taste::AutoMergeLimits {
+            let any = Some(crate::taste::MergeLimit { size: approver::Size::Big, severity: approver::Severity::High });
+            crate::taste::AutoMergeLimits { bug: any, chore: any, docs: any, test: any, feature: any, refactor: any }
         }
 
         /// `author`'s turn on `model` pushes to PR #12 and ends.
@@ -28344,7 +28423,7 @@ Review each worker's diff before you accept its work.";
         }
 
         fn verdict(score: u8, size: &str, severity: &str) -> String {
-            format!("Checked the diff and the test.\n```json\n{{\"size\":\"{size}\",\"severity\":\"{severity}\",\"score\":{score},\"decision\":\"merge\",\"reasons\":[\"A parser fix with a test that ran.\"],\"always_human\":[]}}\n```")
+            format!("Checked the diff and the test.\n```json\n{{\"kind\":\"bug\",\"size\":\"{size}\",\"severity\":\"{severity}\",\"score\":{score},\"decision\":\"merge\",\"reasons\":[\"A parser fix with a test that ran.\"],\"always_human\":[]}}\n```")
         }
 
         /// The Approver replies `reply`; returns what pinned did on GitHub after it and what it kept.
@@ -28590,7 +28669,7 @@ Review each worker's diff before you accept its work.";
             assert!(log.contains(&format!("pr merge --auto --squash --match-head-commit {} -- {URL}\n", kept.head)) && kept.head.len() == 40, "{log}");
             assert!(log.lines().filter(|line| line.starts_with("pr view")).count() == 2, "pinned read the pull request again before merging: {log}");
             assert!(!log.contains("--admin"), "{log}");
-            assert!(log.contains("**pinned Approver** · score 91/100 · size medium · severity medium") && log.contains("Decision: **merge automático**"), "{log}");
+            assert!(log.contains("**pinned Approver** · score 91/100 · type bug · size medium · severity medium") && log.contains("Decision: **merge automático**"), "{log}");
             assert_eq!((kept.score, kept.outcome, kept.holds), (Some(91), Outcome::Merge, vec![]));
         }
 
@@ -28795,7 +28874,7 @@ Review each worker's diff before you accept its work.";
         }
 
         #[test]
-        fn the_hosts_sweep_scores_a_new_pull_request_no_captain_opened_once_and_never_merges_it() {
+        fn the_hosts_sweep_judges_a_new_pull_request_no_captain_opened_once_by_the_projects_rule() {
             let (m, dir, _) = captain_before_pr(temp("approver-sweep"), true, &["src/parser.rs"]);
             git(&dir.join("app"), &["remote", "add", "origin", "https://github.com/acme/site.git"]);
             let opened = chrono::DateTime::from_timestamp(unix_now() as i64 - 600, 0).unwrap().to_rfc3339();
@@ -28808,10 +28887,9 @@ Review each worker's diff before you accept its work.";
             let approver = approver_tab(&m);
             m.record_event(done(&approver, &verdict(97, "small", "low")));
             let kept = settled(&dir);
-            assert_eq!((kept.score, kept.outcome, kept.holds.clone()), (Some(97), Outcome::Human, vec![NOT_PINNEDS.to_owned()]));
-            assert_eq!(kept.score_only.as_deref(), Some(NOT_PINNEDS), "kept, so a hold for now restored after a restart still never merges");
+            assert_eq!((kept.score, kept.outcome, kept.holds.clone()), (Some(97), Outcome::Merge, vec![]), "the project lets it merge, as it would a worker's");
             let log = gh_log(&dir);
-            assert!(log.lines().any(|line| line.starts_with("pr list")) && log.lines().any(|line| line.starts_with("pr comment")) && !merged(&log), "{log}");
+            assert!(log.lines().any(|line| line.starts_with("pr list")) && log.lines().any(|line| line.starts_with("pr comment")) && merged(&log), "{log}");
             wait_for("the Approver's tab closed", || !m.tabs.lock().unwrap().contains_key(&approver));
             m.last_sweep.store(0, Ordering::Relaxed);
             m.sweep_new_prs();
@@ -28841,11 +28919,56 @@ Review each worker's diff before you accept its work.";
             let pr = approver::Pr { number: 12, url: URL.into(), ..approver::Pr::default() };
             let hold = approver::Hold::ForNow("pinned could not read the pull request, so the Approver did not score it: HTTP 502".into());
             approver::record(Some(&dir.join("config")), Approval::new(&pr, &Err(hold.clone()), &[hold], unix_now())).unwrap();
-            m.set_global_settings(global::Settings { host: true, auto_merge: true, ..global::Settings::default() }).unwrap();
+            m.set_global_settings(global::Settings { host: true, auto_merge: false, ..global::Settings::default() }).unwrap();
             m.sweep_new_prs();
             wait_for("the sweep's hold kept", || approver::records(Some(&dir.join("config"))).len() == 2);
             let kept = approver::records(Some(&dir.join("config"))).pop().unwrap();
-            assert_eq!((kept.retry, kept.score_only.as_deref()), (true, Some(NOT_PINNEDS)), "a restart restores why it only scores");
+            assert_eq!((kept.retry, kept.score_only.as_deref()), (true, Some(AUTO_MERGE_OFF)), "a restart restores why it only scores");
+            assert!(!merged(&gh_log(&dir)));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_project_whose_auto_merge_is_off_or_whose_limit_the_change_passes_waits_for_the_user() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-project-off"), true, &["src/parser.rs"]);
+            m.reset_local_taste_field(&TasteScope::Captains, TasteField::AutoMerge).unwrap();
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            m.record_event(done(&approver_tab(&m), &verdict(99, "small", "low")));
+            let kept = settled(&dir);
+            assert_eq!((kept.outcome, kept.holds.clone(), kept.kind), (Outcome::Human, vec!["auto-merge is off for this project".to_owned()], Some(approver::Kind::Bug)), "off unless the user turns it on");
+            assert!(!merged(&gh_log(&dir)));
+            let _ = std::fs::remove_dir_all(dir);
+
+            let (m, dir, captain) = captain_before_pr(temp("approver-project-limit"), true, &["src/parser.rs"]);
+            m.reset_local_taste_field(&TasteScope::Captains, TasteField::AutoMergeLimits).unwrap();
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            m.record_event(done(&approver_tab(&m), &verdict(99, "medium", "low")));
+            let kept = settled(&dir);
+            assert_eq!(kept.holds, ["a medium bug fix of low risk is over this project's limit for a bug fix: up to small with low risk"]);
+            assert!(!merged(&gh_log(&dir)));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_pull_request_from_a_fork_or_from_someone_who_cannot_push_waits_for_the_user() {
+            let (m, dir, captain) = captain_before_pr(temp("approver-outsider"), true, &["src/parser.rs"]);
+            std::fs::write(dir.join("bin/permission"), "read\n").unwrap();
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            m.record_event(done(&approver_tab(&m), &verdict(99, "small", "low")));
+            let kept = settled(&dir);
+            assert_eq!((kept.outcome, kept.holds.clone()), (Outcome::Human, vec!["felipe cannot push to this repository, and only the pull request of someone who can merges by itself".to_owned()]));
+            assert!(gh_log(&dir).contains("api repos/acme/site/collaborators/felipe/permission --jq .permission"));
+            assert!(!merged(&gh_log(&dir)));
+            let _ = std::fs::remove_dir_all(dir);
+
+            let (m, dir, captain) = captain_before_pr(temp("approver-fork"), true, &["src/parser.rs"]);
+            let pr = std::fs::read_to_string(dir.join("bin/pr.json")).unwrap();
+            std::fs::write(dir.join("bin/pr.json"), pr.replace("\"isCrossRepository\":false", "\"isCrossRepository\":true")).unwrap();
+            finish_turn(&m, &captain, Some("claude-sonnet-5-5"));
+            m.record_event(done(&approver_tab(&m), &verdict(99, "small", "low")));
+            let kept = settled(&dir);
+            assert_eq!(kept.holds, ["it comes from a fork, and only a branch of this repository merges by itself"]);
+            assert!(!gh_log(&dir).contains("collaborators"), "a fork needs no permission read");
             assert!(!merged(&gh_log(&dir)));
             let _ = std::fs::remove_dir_all(dir);
         }

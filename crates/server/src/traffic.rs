@@ -138,6 +138,7 @@ fn event_label(event: &MachineEvent, to_client: bool) -> &'static str {
         MachineEvent::TastesChanged => ("client_event_tastes_changed", "machine_event_tastes_changed"),
         MachineEvent::State { .. } => ("client_event_state", "machine_event_state"),
         MachineEvent::Background { .. } => ("client_event_background", "machine_event_background"),
+        MachineEvent::OpenUrl { .. } => ("client_event_open_url", "machine_event_open_url"),
     };
     if to_client {
         client
@@ -183,6 +184,7 @@ impl Labeled for ClientFrame {
             ClientFrame::Hub { .. } => "client_hub",
             ClientFrame::Attach(_) => "client_attach",
             ClientFrame::Detach(_) => "client_detach",
+            ClientFrame::InUse => "client_in_use",
         }
     }
 }

@@ -96,7 +96,7 @@ function page({ answer = () => tastesWith(), projects = {}, machineViews = null,
     show: async () => (context.SHELL_PAGES.taste.show(), settle()),
     click: async (pattern) => (fire("click", { target: { closest: () => control(pattern) } }), settle()),
     place: async (list, value) => (fire("change", { target: { value, dataset: { placeAdd: list }, matches: (sel) => sel === "[data-place-add]" } }), settle()),
-    pick: (attr, value) => fire("change", { target: { value, matches: (sel) => sel === `[${attr}]` } }),
+    pick: (attr, value, dataset = {}) => fire("change", { target: { value, dataset, matches: (sel) => sel === `[${attr}]` } }),
     pickEffort: async (target) => (fire("change", { target }), settle()),
     type: (value) => fire("input", { target: { value, matches: (sel) => sel === "[data-note-input]" } }),
     submit: () => fire("submit", { target: { matches: (sel) => sel === "[data-note-form]" }, preventDefault() {} }),
@@ -1261,4 +1261,45 @@ test("a hub that predates the Claude Code memory switches draws none", async () 
     await old.click(new RegExp(`data-act="scope" data-kind="${kind}"`));
     assert.doesNotMatch(old.html(), /data-field="(worker_)?claude_memory"/, `the ${kind} tab`);
   }
+});
+
+const merging = { auto_merge: false, auto_merge_limits: { bug: { size: "small", severity: "low" }, chore: { size: "small", severity: "low" }, docs: { size: "medium", severity: "low" }, test: { size: "medium", severity: "low" }, feature: null, refactor: null } };
+const autoMerging = (over = {}) => tastesWith({ orchestrator: { ...balanced, ...merging }, captains: { ...balanced, ...merging }, ...over });
+const autoMergeSection = (html) => html.match(/<section class="taste-section taste-auto-merge">.*?<\/section>/s)?.[0];
+const mergeLimits = (html) => [...autoMergeSection(html).matchAll(/data-merge-limit="(\w+)">.*?<option value="([^"]*)" selected>/gs)].map(([, kind, value]) => [kind, value]);
+
+test("Merge by itself starts off, right after Escalate to me, with each type's limit", async () => {
+  const p = page({ answer: () => autoMerging() });
+  await p.show();
+  const html = p.html();
+  const section = autoMergeSection(html);
+  assert.ok(section, "the section is drawn");
+  assert.ok(html.indexOf("<h2>Escalate to me</h2>") < html.indexOf("<h2>Merge by itself</h2>") && html.indexOf("<h2>Merge by itself</h2>") < html.indexOf("<h2>Delegation limits</h2>"));
+  assert.match(section, /role="switch" aria-checked="false" aria-label="Merge by itself" data-act="toggle" data-field="auto_merge"/);
+  assert.deepEqual(mergeLimits(html), [["bug", "small-low"], ["chore", "small-low"], ["docs", "medium-low"], ["test", "medium-low"], ["feature", ""], ["refactor", ""]]);
+});
+
+test("a hub that predates Merge by itself shows no section for it", async () => {
+  const p = page({ answer: () => tastesWith() });
+  await p.show();
+  assert.doesNotMatch(p.html(), /Merge by itself/);
+});
+
+test("a project turns Merge by itself on and sets a type's limit, saving both for that project only", async () => {
+  const p = page({ answer: () => autoMerging({ projects: { [SITE]: {} } }) });
+  await p.show();
+  await p.click(/data-act="scope" data-kind="project"/);
+  await p.click(/data-field="auto_merge"/);
+  assert.match(autoMergeSection(p.html()), /aria-checked="true" aria-label="Merge by itself"/);
+  p.pick("data-merge-limit", "small-medium", { mergeLimit: "feature" });
+  await p.settle();
+  p.pick("data-merge-limit", "", { mergeLimit: "bug" });
+  await p.settle();
+  const section = autoMergeSection(p.html());
+  assert.deepEqual(mergeLimits(p.html()), [["bug", ""], ["chore", "small-low"], ["docs", "medium-low"], ["test", "medium-low"], ["feature", "small-medium"], ["refactor", ""]]);
+  assert.equal(section.match(/changed here/g).length, 2, "both fields are the project's own");
+  p.calls.length = 0;
+  await p.click(/data-act="save"/);
+  const limits = { ...merging.auto_merge_limits, bug: null, feature: { size: "small", severity: "medium" } };
+  assert.deepEqual(p.calls, [["set_taste", { scope: { kind: "project", repo: SITE }, patch: { auto_merge: true, auto_merge_limits: limits } }]]);
 });

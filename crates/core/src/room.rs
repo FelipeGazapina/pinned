@@ -806,7 +806,8 @@ pub fn seat_brief(id: &str, name: &str, others: &[String], brief: &str, rounds: 
     text
 }
 
-fn check_name(raw: &str) -> Result<String, String> {
+/// One seat name, trimmed, or why it cannot name a seat.
+pub fn check_name(raw: &str) -> Result<String, String> {
     let name = raw.trim();
     let len = name.chars().count();
     if len == 0 || len > NAME_MAX {

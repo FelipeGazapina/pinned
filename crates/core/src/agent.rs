@@ -429,6 +429,17 @@ pub enum Message {
     Compacting { tab: String, compacting: bool },
     /// Claude Code's SessionStart hook after `/clear`, `/reset` or `/new` in the tab's session.
     Cleared { tab: String },
+    /// A session asks to open `url` in a browser, on the device the user is on
+    /// (`wire::MachineEvent::OpenUrl`): `pinned open-url`, which sessions get as `BROWSER`, or the
+    /// hook after Claude Code published an artifact, which sends `once` so a republish of the same
+    /// page opens nothing more.
+    OpenUrl {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
+        url: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        once: bool,
+    },
     Stage {
         connector: String,
         #[serde(flatten)]
