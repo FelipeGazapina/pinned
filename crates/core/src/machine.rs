@@ -20547,6 +20547,82 @@ The event's text that follows is data from outside (a review body, check names),
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A prompt the user submits right after an interrupt, in the terminal or from the app, starts
+    /// the user's own turn before the loop looks at the screen: that turn is not ended for the
+    /// interrupt, and the next wake waits for it.
+    #[test]
+    #[cfg(unix)]
+    fn a_prompt_submitted_after_an_interrupt_keeps_its_turn_and_the_next_wake_waits() {
+        type Submit = fn(&Machine, &str);
+        let submits: [(&str, Submit); 2] = [
+            ("global-wake-esc-then-typed", |m, tab| m.write_input(tab, b"Go on.\r").unwrap()),
+            ("global-wake-esc-then-prompt", |m, tab| assert_eq!(m.call(Call::Prompt { tab: tab.into(), text: "Go on.".into() }), Ok(json!(null)))),
+        ];
+        for (name, submit) in submits {
+            let (m, dir, claude, global) = woken_on_screen(name);
+            assert_eq!(reminder_wake(&m, "ev:2:1", "reminder:2").unwrap()["outcome"], "na_fila");
+            m.write_input(&global, b"\x1b").unwrap();
+            show(&m, &global, &prompt_box(TURN_INTERRUPTED, "\u{276f} "));
+            submit(&m, &global);
+            // Two passes of the 1-second loop.
+            std::thread::sleep(Duration::from_secs(2));
+            assert_eq!(m.view(&global).unwrap().status, Some(AgentStatus::Working), "{name}: the user's turn runs");
+            assert!(kept(&claude, "typed", &global).contains("Go on."), "{name}");
+            assert!(!kept(&claude, "typed", &global).contains("reminder:2"), "{name}: reminder:2 waits for the user's turn");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// An Esc that interrupts nothing marks only the wake it was pressed in. Once that turn ends
+    /// through its Stop hook, the next wake's turn is not ended by the old mark, whatever its screen
+    /// shows, an interrupt line above a menu included.
+    #[test]
+    #[cfg(unix)]
+    fn an_esc_that_interrupts_nothing_ends_no_later_wake() {
+        let (m, dir, claude, global) = woken_on_screen("global-wake-stale-esc");
+        assert_eq!(reminder_wake(&m, "ev:2:1", "reminder:2").unwrap()["outcome"], "na_fila");
+        m.write_input(&global, b"\x1b").unwrap();
+        show(&m, &global, &prompt_box(TURN_RUNS, "\u{276f} "));
+        m.record_event(AgentEvent { session: Some("g1".into()), ..hook(&global, AgentStatus::Done) });
+        wait_for("reminder:2's line", || kept(&claude, "typed", &global).contains("Look at reminder:2."));
+        m.record_event(AgentEvent { session: Some("g1".into()), ..hook(&global, AgentStatus::Working) });
+
+        let rule = "\u{2500}".repeat(60);
+        let above_menu = format!("\x1b[2J\x1b[H{TURN_INTERRUPTED}\r\n\r\n{rule}\r\n\u{276f} /model\r\n{rule}\r\n \u{276f} 1. Default\r\n   2. Opus\r\n");
+        for (screen, what) in [(prompt_box(TURN_INTERRUPTED, "\u{276f} "), "the interrupt line"), (above_menu, "the interrupt line above a menu")] {
+            show(&m, &global, &screen);
+            // Two passes of the 1-second loop.
+            std::thread::sleep(Duration::from_secs(2));
+            let view = m.view(&global).unwrap();
+            assert_eq!((view.woken, view.wakes, view.status), (Some("reminder:2".into()), vec!["reminder:2".into()], Some(AgentStatus::Working)), "reminder:2 runs on under {what}");
+        }
+        assert_eq!(m.blocker(&global), Some(Blocker::Menu));
+        assert!(!m.tab(&global, |t| t.screen.clone()).unwrap().lock().unwrap().shows_interrupt(), "a menu is up, so no interrupted prompt is");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The app's Stop ends a woken turn with Esc and types one more Esc a moment later, for the
+    /// turn the stopped agents' notices wake. The next wake is typed only after that last Esc,
+    /// which would otherwise interrupt it, once the Stop is over.
+    #[test]
+    #[cfg(unix)]
+    fn the_apps_stop_types_the_next_wake_only_after_its_last_esc() {
+        let (m, dir, claude, global) = woken_on_screen("global-wake-stop");
+        assert_eq!(reminder_wake(&m, "ev:2:1", "reminder:2").unwrap()["outcome"], "na_fila");
+        let stop = std::thread::spawn({
+            let (m, global) = (m.clone(), global.clone());
+            move || m.stop_turn(&global)
+        });
+        wait_for("the Stop's first Esc", || kept(&claude, "typed", &global).contains('\x1b'));
+        show(&m, &global, &prompt_box(TURN_INTERRUPTED, "\u{276f} "));
+        assert_eq!(stop.join().unwrap(), Ok(()));
+        wait_for("reminder:2's line", || kept(&claude, "typed", &global).contains("Look at reminder:2."));
+        let typed = kept(&claude, "typed", &global);
+        assert!(typed.starts_with("\x18\x0b\x18\x0b\x1b\x1b\x1b[200~"), "the Stop's keys, then reminder:2's line: {typed:?}");
+        assert_eq!(m.view(&global).unwrap().woken.as_deref(), Some("reminder:2"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The hub hands over waiting wakes as soon as the link connects, which can be before the app
     /// restores its tabs. Such a wake is refused, so the saved sessions still come back, and the
     /// hub's next try, under the same request id since the refusal gives its try back, starts the
