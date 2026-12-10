@@ -20377,6 +20377,61 @@ The event's text that follows is data from outside (a review body, check names),
 
     #[test]
     #[cfg(unix)]
+    fn a_woken_orchestrators_local_send_to_captain_needs_a_reason() {
+        const NEEDS_REASON: &str = "a wake event started this turn and no one asked you: pass reason, why you act alone, with every Write act";
+        let dir = temp("global-wake-send-captain");
+        let (sock, claude) = (dir.join("pinned.sock"), recording_claude(&dir));
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), sock: sock.clone(), ..launch() }, Some(dir.join("config")), None, |_| {});
+        m.listen(|_| Err("not the machine's".into())).unwrap();
+        m.restore_tabs();
+        let relayed = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = relayed.clone();
+        m.set_hub(Arc::new(move |call| {
+            seen.lock().unwrap().push(serde_json::to_value(call).unwrap());
+            Ok(json!({ "outcome": "na_fila", "tab": "tab-b-1", "position": 1 }))
+        }));
+        let site = dir.join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        let path = m.open_project(site.clone()).display().to_string();
+
+        let report = CaptainReport { machine: "m1".into(), machine_name: "MacBook".into(), project: "site".into(), path: "/w/site".into(), tab: "tab-1a-3".into(), text: "CI failed on PR #12.".into(), answers: vec![] };
+        let woke = m.call(Call::OrchestratorWake { request_id: "ev:1:1".into(), key: "report:1".into(), event: WakeEvent::Report { report } }).unwrap();
+        let global = woke["tab"].as_str().unwrap().to_owned();
+        let _ = started(&claude, &global);
+        assert_eq!(m.view(&global).unwrap().woken, Some("report:1".into()));
+
+        let send = |tool: Value| ask(&sock, &json!({ "kind": "project", "tab": global, "tool": tool }).to_string());
+
+        // Local send without reason or with blank reason is refused and enqueues nothing.
+        assert_eq!(send(json!({ "name": "send_to_captain", "project": path, "message": "Fix CI.", "request_id": "r-1" })), Err(NEEDS_REASON.into()));
+        assert_eq!(send(json!({ "name": "send_to_captain", "project": path, "message": "Fix CI.", "request_id": "r-2", "reason": " \n " })), Err(NEEDS_REASON.into()));
+        assert_eq!(m.captain_tab(&site), None, "refused send opened no Captain");
+        assert_eq!(m.captain_queue(&path)["queue"], json!([]), "refused send enqueued nothing");
+
+        // Remote and box sends without reason are also refused locally before calling the hub.
+        assert_eq!(send(json!({ "name": "send_to_captain", "project": "m-book:/w/other", "message": "Fix CI.", "request_id": "r-remote" })), Err(NEEDS_REASON.into()));
+        assert_eq!(send(json!({ "name": "send_to_captain", "project": "github.com/o/other", "message": "Fix CI.", "request_id": "r-box", "box": true })), Err(NEEDS_REASON.into()));
+        assert!(relayed.lock().unwrap().is_empty(), "refused remote/box sends called no hub");
+
+        // Local send with a reason is enqueued / starts the Captain.
+        let ok: Value = serde_json::from_str(&send(json!({ "name": "send_to_captain", "project": path, "message": "Fix CI.", "request_id": "r-3", "reason": "The user said to retry CI fixes (memory m-7)" })).unwrap()).unwrap();
+        assert_eq!(ok["outcome"], json!("iniciado"));
+        let cap_tab = ok["tab"].as_str().unwrap();
+        assert!(started(&claude, cap_tab).iter().any(|arg| arg == "[Orchestrator] Fix CI."));
+
+        // Outside a woken turn, no reason is required.
+        m.record_event(hook(&global, AgentStatus::Done));
+        assert_eq!(m.view(&global).unwrap().woken, None);
+        let unwoken: Value = serde_json::from_str(&send(json!({ "name": "send_to_captain", "project": path, "message": "Check status.", "request_id": "r-4" })).unwrap()).unwrap();
+        assert_eq!(unwoken["outcome"], json!("na_fila"));
+        assert_eq!(unwoken["position"], json!(1));
+
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn a_prompt_to_a_stopped_global_orchestrator_resumes_it_on_that_prompt_and_a_repeat_while_it_runs_starts_nothing() {
         let dir = temp("global-prompt-stopped");
         let claude = recording_claude(&dir);
