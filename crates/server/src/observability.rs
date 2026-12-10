@@ -110,8 +110,9 @@ struct Guard {
     filed_times: HashMap<Uuid, VecDeque<Instant>>,
     cooldowns: HashMap<(Uuid, String), (Instant, TriageResult)>,
     commented: HashMap<String, Instant>,
-    /// The issue a signature was last triaged to, from any account, as `(number, url)`. GitHub's search
-    /// finds a new issue only once it has indexed it, so the next account would file it again.
+    /// The issue a signature was filed as, from any account, as `(filed at, number, url)`. GitHub's search
+    /// finds a new issue only once it has indexed it, so the next account would file it again. A comment
+    /// never renews it: once the cooldown ends, search decides, and it finds open issues only.
     issues: HashMap<String, (Instant, u64, String)>,
     /// Signatures a triage is running for, from any account.
     triaging: HashSet<String>,
@@ -161,13 +162,12 @@ impl Observability {
     /// `observability` when JEV classifies it as a bug.
     pub async fn triage(&self, account: &Account, incident: Incident, github: Option<&Github>, hub_version: &str) -> Result<TriageResult, String> {
         let ctx = Context { names: account_names(account), ..Context::default() };
-        self.triage_with_context(account.id, &ctx, incident, github, hub_version).await
+        self.triage_with_context(account.id, &ctx, incident, github, hub_version, Instant::now()).await
     }
 
-    pub async fn triage_with_context(&self, account_id: Uuid, ctx: &Context, incident: Incident, github: Option<&Github>, hub_version: &str) -> Result<TriageResult, String> {
+    pub async fn triage_with_context(&self, account_id: Uuid, ctx: &Context, incident: Incident, github: Option<&Github>, hub_version: &str, now: Instant) -> Result<TriageResult, String> {
         observability::validate(&incident)?;
         let sig = observability::signature(&incident);
-        let now = Instant::now();
 
         // 1. Per-account signature cooldown avoids duplicate JEV calls during a lag burst. The
         // signature stays held until this triage returns, so a concurrent one cannot file it again.
@@ -340,7 +340,7 @@ impl Observability {
 
     fn remember_cooldown(&self, account: Uuid, sig: String, now: Instant, result: TriageResult) {
         let mut g = self.guard.lock().unwrap();
-        if let (Some(number), Some(url)) = (result.issue_number, &result.issue_url) {
+        if let ("filed", Some(number), Some(url)) = (result.status.as_str(), result.issue_number, &result.issue_url) {
             g.issues.insert(sig.clone(), (now, number, url.clone()));
         }
         g.cooldowns.insert((account, sig), (now, result));
@@ -477,7 +477,7 @@ mod tests {
         let obs = Observability::with_classifier(Some(jev), stub.clone());
 
         let alice = Uuid::new_v4();
-        let first = obs.triage_with_context(alice, &Context::default(), sample_incident(), Some(&github), "0.18.11").await.unwrap();
+        let first = obs.triage_with_context(alice, &Context::default(), sample_incident(), Some(&github), "0.18.11", Instant::now()).await.unwrap();
         assert_eq!(first.status, "filed");
         assert_eq!(first.classification.as_deref(), Some("bug"));
         assert_eq!(first.issue_number, Some(1));
@@ -490,14 +490,14 @@ mod tests {
         assert!(labels.iter().any(|l| l == "bug"), "labels: {labels:?}");
 
         // Repeating from the same account within cooldown skips JEV and GitHub.
-        let dup = obs.triage_with_context(alice, &Context::default(), sample_incident(), Some(&github), "0.18.11").await.unwrap();
+        let dup = obs.triage_with_context(alice, &Context::default(), sample_incident(), Some(&github), "0.18.11", Instant::now()).await.unwrap();
         assert_eq!(dup.status, "deduplicated");
         assert_eq!(dup.issue_number, Some(1));
         assert_eq!(stub.calls.load(Ordering::Relaxed), 1);
 
         // Another account hitting the same bug adds a comment on issue #1 instead of filing #2.
         let bob = Uuid::new_v4();
-        let second = obs.triage_with_context(bob, &Context::default(), sample_incident(), Some(&github), "0.18.11").await.unwrap();
+        let second = obs.triage_with_context(bob, &Context::default(), sample_incident(), Some(&github), "0.18.11", Instant::now()).await.unwrap();
         assert_eq!(second.status, "commented");
         assert_eq!(second.issue_number, Some(1));
         assert_eq!(fake.issue_count(), 1, "no duplicate issue opened");
@@ -515,15 +515,15 @@ mod tests {
 
         let (alice, bob, ctx) = (Uuid::new_v4(), Uuid::new_v4(), Context::default());
         let (first, second) = tokio::join!(
-            obs.triage_with_context(alice, &ctx, sample_incident(), Some(&github), "0.18.20"),
-            obs.triage_with_context(bob, &ctx, sample_incident(), Some(&github), "0.18.20"),
+            obs.triage_with_context(alice, &ctx, sample_incident(), Some(&github), "0.18.20", Instant::now()),
+            obs.triage_with_context(bob, &ctx, sample_incident(), Some(&github), "0.18.20", Instant::now()),
         );
         assert_eq!((first.unwrap().status.as_str(), second.unwrap().status.as_str()), ("filed", "deduplicated"));
         assert_eq!(fake.issue_count(), 1);
         assert_eq!(stub.calls.load(Ordering::Relaxed), 1);
 
         // The signature is free again once the triage is done: the next account comments on the issue.
-        let later = obs.triage_with_context(Uuid::new_v4(), &Context::default(), sample_incident(), Some(&github), "0.18.20").await.unwrap();
+        let later = obs.triage_with_context(Uuid::new_v4(), &Context::default(), sample_incident(), Some(&github), "0.18.20", Instant::now()).await.unwrap();
         assert_eq!((later.status.as_str(), later.issue_number), ("commented", Some(1)));
     }
 
@@ -536,11 +536,39 @@ mod tests {
         let jev = JevConfig { api_key: "fake-jev".into(), model: "typesafe-ai/jev".into(), source_env: "JEV" };
         let obs = Observability::with_classifier(Some(jev), StubClassifier::new(0, vec![0.92, 0.05, 0.03]));
 
-        let first = obs.triage_with_context(Uuid::new_v4(), &Context::default(), sample_incident(), Some(&github), "0.18.20").await.unwrap();
-        let second = obs.triage_with_context(Uuid::new_v4(), &Context::default(), sample_incident(), Some(&github), "0.18.20").await.unwrap();
+        let first = obs.triage_with_context(Uuid::new_v4(), &Context::default(), sample_incident(), Some(&github), "0.18.20", Instant::now()).await.unwrap();
+        let second = obs.triage_with_context(Uuid::new_v4(), &Context::default(), sample_incident(), Some(&github), "0.18.20", Instant::now()).await.unwrap();
         assert_eq!((first.status.as_str(), first.issue_number), ("filed", Some(1)));
         assert_eq!((second.status.as_str(), second.issue_number), ("commented", Some(1)));
         assert_eq!((fake.issue_count(), fake.comment_bodies(1).len()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn triages_after_a_filed_issue_ask_search_again_once_it_has_indexed_it() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let fake = fake_github::serve("127.0.0.1:0").await.unwrap();
+        let github = Github::with_api(&fake.url, "FelipeGazapina/pinned", "fake-token");
+        let jev = JevConfig { api_key: "fake-jev".into(), model: "typesafe-ai/jev".into(), source_env: "JEV" };
+        let obs = Observability::with_classifier(Some(jev), StubClassifier::new(0, vec![0.92, 0.05, 0.03]));
+        let searches = || fake.requests().iter().filter(|r| r.path.starts_with("/search/issues")).count();
+        let (start, minutes) = (Instant::now(), |m: u64| Duration::from_secs(m * 60));
+        let (bob, carol, ctx) = (Uuid::new_v4(), Uuid::new_v4(), Context::default());
+        let triage = |account, at| obs.triage_with_context(account, &ctx, sample_incident(), Some(&github), "0.18.20", at);
+
+        let filed = triage(Uuid::new_v4(), start).await.unwrap();
+        assert_eq!((filed.status.as_str(), filed.issue_number), ("filed", Some(1)));
+        let mut seen = vec![];
+        for (account, at) in [(bob, 20), (carol, 40), (bob, 60)] {
+            let result = triage(account, start + minutes(at)).await.unwrap();
+            seen.push((result.status, result.issue_number));
+        }
+        assert_eq!(seen, [("commented".to_owned(), Some(1)), ("deduplicated".to_owned(), Some(1)), ("deduplicated".to_owned(), Some(1))]);
+
+        fake.close(1, "completed", None);
+        let before = searches();
+        let next = triage(carol, start + minutes(80)).await.unwrap();
+        assert_eq!(searches() - before, 1, "the next triage asks GitHub's search");
+        assert_eq!((next.status.as_str(), next.issue_number), ("filed", Some(2)), "a closed issue is replaced, not commented on");
     }
 
     #[tokio::test]
@@ -551,8 +579,8 @@ mod tests {
         let jev = JevConfig { api_key: "fake-jev".into(), model: "typesafe-ai/jev".into(), source_env: "JEV" };
         let failing = Observability::with_classifier(Some(jev.clone()), Arc::new(FailingClassifier));
         let alice = Uuid::new_v4();
-        assert!(failing.triage_with_context(alice, &Context::default(), sample_incident(), Some(&github), "0.18.20").await.is_err());
-        assert!(failing.triage_with_context(alice, &Context::default(), sample_incident(), Some(&github), "0.18.20").await.is_err(), "the failed triage released its signature");
+        assert!(failing.triage_with_context(alice, &Context::default(), sample_incident(), Some(&github), "0.18.20", Instant::now()).await.is_err());
+        assert!(failing.triage_with_context(alice, &Context::default(), sample_incident(), Some(&github), "0.18.20", Instant::now()).await.is_err(), "the failed triage released its signature");
     }
 
     #[tokio::test]
@@ -563,7 +591,7 @@ mod tests {
         let github = Github::with_api(&fake.url, "FelipeGazapina/pinned", "fake-token");
         let jev = JevConfig { api_key: "fake-jev".into(), model: "typesafe-ai/jev".into(), source_env: "JEV" };
         let obs = Observability::with_classifier(Some(jev), StubClassifier::new(0, vec![0.92, 0.05, 0.03]));
-        let filed = obs.triage_with_context(Uuid::new_v4(), &Context::default(), sample_incident(), Some(&github), "0.18.11").await.unwrap();
+        let filed = obs.triage_with_context(Uuid::new_v4(), &Context::default(), sample_incident(), Some(&github), "0.18.11", Instant::now()).await.unwrap();
         assert_eq!((filed.status.as_str(), filed.issue_number), ("filed", Some(1)));
         assert!(fake.labels(1).is_empty());
         let reason = filed.reason.unwrap_or_default();
@@ -578,14 +606,14 @@ mod tests {
         let stub = StubClassifier::new(1, vec![0.12, 0.81, 0.07]);
         let obs = Observability::with_classifier(Some(jev), stub);
 
-        let res = obs.triage_with_context(Uuid::new_v4(), &Context::default(), sample_incident(), Some(&github), "0.18.11").await.unwrap();
+        let res = obs.triage_with_context(Uuid::new_v4(), &Context::default(), sample_incident(), Some(&github), "0.18.11", Instant::now()).await.unwrap();
         assert_eq!(res.status, "ignored");
         assert_eq!(res.classification.as_deref(), Some("transient"));
         assert!(res.issue_number.is_none());
         assert_eq!(fake.issue_count(), 0);
 
         let disabled = Observability::with_classifier(None, StubClassifier::new(0, vec![0.95, 0.03, 0.02]));
-        let unavail = disabled.triage_with_context(Uuid::new_v4(), &Context::default(), sample_incident(), Some(&github), "0.18.11").await.unwrap();
+        let unavail = disabled.triage_with_context(Uuid::new_v4(), &Context::default(), sample_incident(), Some(&github), "0.18.11", Instant::now()).await.unwrap();
         assert_eq!(unavail.status, "unavailable");
         assert_eq!(fake.issue_count(), 0);
     }
