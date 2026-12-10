@@ -2878,9 +2878,12 @@ impl Machine {
         Ok(self.claude_models())
     }
 
-    /// Asks the account's CLI now, and keeps the answer for the report.
+    /// Asks the account's CLI now, and keeps the answer for the report. When the CLI gives none,
+    /// nothing is kept and the last answer kept is shown, else signed out.
     fn status(&self, account: &Account) -> accounts::Status {
-        let status = self.accounts.status(account, &self.launch.cli(account.provider), self.launch.path_env.as_deref());
+        let Some(status) = self.accounts.status(account, &self.launch.cli(account.provider), self.launch.path_env.as_deref()) else {
+            return self.statuses.get(&account.id).unwrap_or_default();
+        };
         self.statuses.put(&account.id, status.clone());
         status
     }
@@ -27045,11 +27048,12 @@ Review each worker's diff before you accept its work.";
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A claude that logs in while `$0.in` exists and writes a line to `$0.runs` for each status asked.
+    /// A claude that logs in while `$0.in` exists, fails to answer while `$0.broken` exists, and writes
+    /// a line to `$0.runs` for each status asked.
     #[cfg(unix)]
     fn counting_claude(dir: &Path) -> PathBuf {
         let claude = dir.join("claude");
-        let script = "#!/bin/sh\nif [ \"$1 $2\" = \"auth status\" ]; then echo run >> \"$0.runs\"; if [ -e \"$0.in\" ]; then echo '{\"loggedIn\":true}'; else echo '{\"loggedIn\":false}'; fi; exit 0; fi\nexec sleep 30\n";
+        let script = "#!/bin/sh\nif [ \"$1 $2\" = \"auth status\" ]; then echo run >> \"$0.runs\"; if [ -e \"$0.broken\" ]; then echo 'API Error: 500' >&2; exit 1; elif [ -e \"$0.in\" ]; then echo '{\"loggedIn\":true}'; else echo '{\"loggedIn\":false}'; fi; exit 0; fi\nexec sleep 30\n";
         std::fs::write(&claude, script).unwrap();
         std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         claude
@@ -27181,6 +27185,36 @@ Review each worker's diff before you accept its work.";
         std::fs::write(format!("{}.in", claude.display()), "").unwrap();
         m.close_tab(&tab);
         assert_eq!(listed_signed_in(&m, "work"), json!(true), "the list after the sign-in tab closed shows its login");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_status_check_that_gave_no_answer_is_not_kept_and_the_next_list_asks_again() {
+        let dir = temp("list-no-answer");
+        let claude = counting_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        let broken = format!("{}.broken", claude.display());
+        std::fs::write(&broken, "").unwrap();
+        assert_eq!(listed_signed_in(&m, "claude"), json!(false), "no answer shows as signed out");
+        std::fs::remove_file(&broken).unwrap();
+        std::fs::write(format!("{}.in", claude.display()), "").unwrap();
+        assert_eq!(listed_signed_in(&m, "claude"), json!(true), "the next list asked the CLI again");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_listed_status_older_than_five_minutes_shows_at_once_and_the_next_list_has_the_cli_s_answer() {
+        let dir = temp("list-stale");
+        let claude = counting_claude(&dir);
+        let m = Machine::new(Launch { bins: BTreeMap::from([(Provider::Claude, claude.clone())]), ..launch() }, Some(dir.join("config")), None, |_| {});
+        m.call(Call::AddAccount { provider: Provider::Claude, name: "Work".into(), auth: None, key: None }).unwrap();
+        std::fs::write(format!("{}.in", claude.display()), "").unwrap();
+        m.statuses.age("work", accounts::STATUS_FRESH + Duration::from_secs(1));
+        assert_eq!(listed_signed_in(&m, "work"), json!(false), "the old answer, without waiting for the CLI");
+        wait_until("the refresh", || m.statuses.get("work").is_some_and(|s| s.signed_in));
+        assert_eq!(listed_signed_in(&m, "work"), json!(true));
         let _ = std::fs::remove_dir_all(dir);
     }
 
