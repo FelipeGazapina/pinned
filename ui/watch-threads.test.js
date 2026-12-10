@@ -100,6 +100,44 @@ test("scheduleGuiDraw coalesces a burst of async sidebar and thread draws into o
   ]);
 });
 
+test("a burst of pull request answers, and the window coming back, redraw the sidebar once a frame", () => {
+  const guiSrc = readFileSync(new URL("./gui.js", import.meta.url), "utf8");
+  const sidebarSrc = readFileSync(new URL("./gui-sidebar.js", import.meta.url), "utf8");
+  const rafs = [];
+  const drawn = [];
+  const listeners = {};
+  const sandbox = {
+    active: { key: "m:1", pr: { url: "https://github.com/acme/site/pull/1", number: 1 } },
+    favicons: new Map(),
+    document: { hidden: false },
+    addEventListener: (type, fn) => (listeners[type] = fn),
+    guiOn: () => true,
+    terminalOnly: () => false,
+    threadOf: () => ({ unsupported: false }),
+    prOf: (tab) => tab.pr,
+    renderSidebar: () => drawn.push("sidebar"),
+    renderThread: () => drawn.push("thread"),
+    renderComposer: (tab) => drawn.push(`composer ${tab.key}`),
+    requestAnimationFrame: (fn) => rafs.push(fn),
+    cancelAnimationFrame: () => {},
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(guiSrc.slice(guiSrc.indexOf("let pendingGui = null;"), guiSrc.indexOf("function renderGui()")), sandbox);
+  vm.runInContext(sidebarSrc.slice(sidebarSrc.indexOf("const prStatuses = new Map();"), sidebarSrc.indexOf("/** The PR panel's fuller answer")), sandbox);
+
+  for (let n = 1; n <= 8; n++) sandbox.notePrStatus(`https://github.com/acme/site/pull/${n}`, { state: "open", title: `Change ${n}` });
+  assert.deepEqual(drawn, []);
+  assert.equal(rafs.length, 1);
+  rafs.shift()();
+  assert.deepEqual(drawn, ["sidebar", "composer m:1"]);
+
+  listeners.focus();
+  assert.deepEqual(drawn, ["sidebar", "composer m:1"]);
+  assert.equal(rafs.length, 1);
+  rafs.shift()();
+  assert.deepEqual(drawn, ["sidebar", "composer m:1", "sidebar"]);
+});
+
 test("a hub hello sends the current watch again", () => {
   const { sandbox, state, calls } = publishThreadWatch();
   const active = { machine: "m", view: { id: "tab-1", program: "agent" }, phase: "idle" };
