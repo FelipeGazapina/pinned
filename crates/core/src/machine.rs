@@ -49,6 +49,9 @@ const HELD_SETTLE: Duration = Duration::from_millis(300);
 /// How long the usage-limit continue text sits before its Enter. Tests lengthen it so a menu shown
 /// in the gap is not raced on a loaded machine.
 const CONTINUE_ENTER_GAP: Duration = if cfg!(test) { Duration::from_millis(2000) } else { Duration::from_millis(300) };
+/// The least time between two tab lists sent for resizes. Dragging a window resizes its terminal many
+/// times a second, and each list goes to every client.
+const RESIZED_TABS_GAP: Duration = Duration::from_millis(250);
 const UNWATCHED: (u16, u16) = (120, 32);
 
 /// One Approver session and the pull request it judges.
@@ -1554,6 +1557,9 @@ pub struct Machine {
     builtin_claude_config: PathBuf,
     quitting: AtomicBool,
     delegate_pass_armed: AtomicBool,
+    /// Set while a tab list sent for a resize is less than `RESIZED_TABS_GAP` old, and true when a
+    /// resize came since, which the list sent at the end of the gap carries.
+    resized: Mutex<Option<bool>>,
     /// When the delegate pass last read the account's tastes for the running Captains and global
     /// orchestrator.
     tastes_followed: Mutex<Option<Instant>>,
@@ -1854,6 +1860,7 @@ impl Machine {
             builtin_claude_config,
             quitting: AtomicBool::new(false),
             delegate_pass_armed: AtomicBool::new(false),
+            resized: Mutex::new(None),
             tastes_followed: Mutex::new(None),
             tastes_following: Arc::default(),
             tastes_changes: Arc::default(),
@@ -4029,9 +4036,36 @@ impl Machine {
         })??;
         // Every client on the tab hears the size, so one whose terminal differs sends its own when shown.
         if changed {
-            self.emit_tabs();
+            self.emit_resized_tabs();
         }
         Ok(())
+    }
+
+    /// Sends the tabs for a resize at once, and folds the resizes that follow within
+    /// `RESIZED_TABS_GAP` into one list at the gap's end.
+    fn emit_resized_tabs(&self) {
+        {
+            let mut resized = self.resized.lock().unwrap();
+            if let Some(again) = resized.as_mut() {
+                *again = true;
+                return;
+            }
+            *resized = Some(false);
+        }
+        self.emit_tabs();
+        let me = self.me.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(RESIZED_TABS_GAP);
+            let Some(machine) = me.upgrade() else { return };
+            let mut resized = machine.resized.lock().unwrap();
+            if *resized != Some(true) {
+                *resized = None;
+                return;
+            }
+            *resized = Some(false);
+            drop(resized);
+            machine.emit_tabs();
+        });
     }
 
     /// Ends the tab's session and forgets it. Answers whether no tab is left.
@@ -13460,7 +13494,35 @@ pub(crate) mod tests {
         assert_eq!(m.view(&tab).unwrap().pty_size, size(80, 24), "a start sizes the terminal as it was asked, over a resize that came before it");
         wait_for("the session's size", || kept(&claude, "size", &tab) == "24 80\n");
         m.resize_pty(&tab, 80, 40).unwrap();
-        assert_eq!(heard.lock().unwrap().last(), Some(&size(80, 40)), "a resize the session draws nothing for still reaches every client");
+        wait_for("a resize the session draws nothing for to reach every client", || heard.lock().unwrap().last() == Some(&size(80, 40)));
+        m.quit();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_burst_of_resizes_sends_the_tabs_at_its_start_and_once_more_with_its_last_size() {
+        let dir = temp("pty-size-burst");
+        let app = dir.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let heard = Arc::new(Mutex::new(Vec::<Option<TermSize>>::new()));
+        let hears = heard.clone();
+        let m = Machine::new(Launch { sock: dir.join("pinned.sock"), ..launch() }, Some(dir.join("config")), None, move |event| {
+            if let Event::Tabs { tabs } = event {
+                hears.lock().unwrap().extend(tabs.iter().map(|t| t.pty_size));
+            }
+        });
+        let tab = m.add_tab(app, Account::builtin(Provider::Claude), vec![], vec![], false, None);
+        let size = |cols, rows| Some(TermSize { cols, rows });
+        let from = heard.lock().unwrap().len();
+        for cols in 100..120 {
+            m.resize_pty(&tab, cols, 40).unwrap();
+        }
+        assert_eq!(heard.lock().unwrap()[from..], [size(100, 40)], "the first resize is heard at once, and the rest wait out the gap");
+        wait_for("the burst's last size", || heard.lock().unwrap().last() == Some(&size(119, 40)));
+        std::thread::sleep(RESIZED_TABS_GAP * 2);
+        assert_eq!(heard.lock().unwrap()[from..], [size(100, 40), size(119, 40)]);
+        m.resize_pty(&tab, 90, 30).unwrap();
+        assert_eq!(heard.lock().unwrap().last(), Some(&size(90, 30)), "a resize after a quiet gap is heard at once");
         m.quit();
         let _ = std::fs::remove_dir_all(dir);
     }
