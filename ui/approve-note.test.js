@@ -813,7 +813,8 @@ function withComposer(w) {
     [
       decl(composer, "function approvalChoices"),
       decl(composer, "function renderPermission"),
-      decl(composer, "function renderSend"),
+      // main draws Send inside renderComposer itself.
+      composer.includes("\nfunction renderSend(") ? decl(composer, "function renderSend") : "",
       decl(composer, "function renderComposer"),
     ].join("\n"),
   );

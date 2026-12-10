@@ -1197,6 +1197,10 @@ function renderTyped(tab) {
   renderCompactPill(tab);
   rest();
   renderMirror();
+  // "ultrathink" typed or deleted turns the effort label, on the desktop's button and the phone's chip.
+  if (effortLabel(tab) === drawnEffort) return;
+  renderControls(tab);
+  if (typeof renderComposerChip === "function") renderComposerChip(tab);
 }
 prompt.addEventListener("input", () => {
   if (active) {
@@ -1974,6 +1978,10 @@ function chipModel(tab) {
   return (parent && modelLabel(delegatedModels(parent).get(tab.view.id))) || own;
 }
 const tagHint = document.getElementById("tag-hint");
+/** The effort the controls name for a running thread, which "ultrathink" in the prompt turns. */
+const effortLabel = (tab) => (tab?.view.running && traitsLabel(tab)) || null;
+/** The effort label renderControls drew last, so a keystroke redraws the controls only when it turns. */
+let drawnEffort = null;
 function renderControls(tab) {
   tagHint.hidden = !tab || !isGlobalOrchestratorTab(tab);
   const t = tab && threadOf(tab);
@@ -1986,7 +1994,7 @@ function renderControls(tab) {
   const markEl = modelButton.querySelector(".i");
   if (!markEl.classList.contains(mark)) markEl.outerHTML = icon(mark);
   modelButton.title = `${name} · ${bindingLabel("modelPicker.toggle") ?? ""}`;
-  const label = tab?.view.running && traitsLabel(tab);
+  const label = (drawnEffort = effortLabel(tab));
   const traitsBlock = document.getElementById("traits-block");
   traitsBlock.hidden = !label || !traitEntries(tab).length;
   // A plain effort level reads "High effort" above phone width; the word is drawn by the stylesheet.

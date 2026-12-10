@@ -610,30 +610,55 @@ test("prompt HTML defaults enterkeyhint to enter and composer tool buttons preve
   assert.equal(emptySpace.defaultPrevented, false, "non-button space in .tools is untouched");
 });
 
-/** The prompt's focus and input listeners as gui-composer.js adds them, with what they draw counted
- * and every read of the thread's scroll, which lays the page out, counted too. */
-function typingContext() {
+/** `src` from the declaration `start` through the line that closes it. */
+const decl = (src, start) => {
+  const from = src.indexOf(start);
+  assert.ok(from >= 0, `missing ${start}`);
+  const close = src.slice(from).search(/\n\}+;?\n/);
+  return src.slice(from, from + close + src.slice(from + close).indexOf("\n", 1) + 1);
+};
+const line = (src, start) => {
+  const from = src.indexOf(start);
+  assert.ok(from >= 0, `missing ${start}`);
+  return src.slice(from, src.indexOf("\n", from) + 1);
+};
+/** `src` from the code `from` up to the code `to`, both of which main has too. */
+const between = (src, from, to) => {
+  const start = src.indexOf(from);
+  const end = src.indexOf(to, start);
+  assert.ok(start >= 0 && end > start, `missing ${from} … ${to}`);
+  return src.slice(start, end);
+};
+
+/** The prompt's focus and input listeners as gui-composer.js adds them, beside the effort button and
+ * Phone-Thread's chip as the app draws them. What a keystroke draws is counted, and so is every read
+ * of the thread's scroll, which lays the page out. Each part is found by its code, not a comment, so
+ * reverting a change makes a test fail on what it asserts. `open()` draws the composer as the app does
+ * when the thread opens. */
+function typingContext({ traits = null } = {}) {
   const src = readFileSync(new URL("./gui-composer.js", import.meta.url), "utf8");
-  const take = (startAt, endAt) => {
-    const start = src.indexOf(startAt);
-    return start < 0 ? "" : src.slice(start, src.indexOf(endAt, start));
-  };
+  const phone = readFileSync(new URL("./gui-phone-thread.js", import.meta.url), "utf8");
   const listeners = {};
-  const element = () => ({ dataset: {}, style: {}, addEventListener() {}, setAttribute() {}, before() {}, prepend() {}, querySelector: () => element() });
+  const element = () => {
+    const attrs = {};
+    return { dataset: {}, style: {}, attrs, classList: { contains: () => true }, addEventListener() {}, setAttribute: (name, value) => (attrs[name] = String(value)), before() {}, prepend() {}, querySelector: () => element() };
+  };
   const prompt = { ...element(), value: "", selectionStart: 0, addEventListener: (type, fn) => (listeners[type] ??= []).push(fn) };
-  const drawn = { composer: 0, layoutReads: 0 };
+  const drawn = { composer: 0, controls: 0, chip: 0, layoutReads: 0 };
   const threadView = { addEventListener() {} };
   for (const name of ["scrollHeight", "scrollTop", "clientHeight"]) Object.defineProperty(threadView, name, { get: () => (drawn.layoutReads++, 0) });
-  const send = element();
-  const tab = { key: "box:t1", machine: "box", view: { running: true } };
+  const nodes = {};
+  const tab = { key: "box:t1", machine: "box", view: { running: true }, traits };
   const context = {
     prompt,
     threadView,
     composer: { ...element(), dataset: { compact: "false", slim: "false", resting: "false" } },
     composerMenu: { hidden: true },
     approval: { hidden: true },
+    traitsButton: element(),
+    composerChip: element(),
     window: { addEventListener() {} },
-    document: { activeElement: prompt, getElementById: (id) => (id === "send" ? send : element()) },
+    document: { activeElement: prompt, getElementById: (id) => (nodes[id] ??= element()) },
     active: tab,
     threadOf: () => ({ recall: null, items: [], attachments: [] }),
     phaseOf: () => "working",
@@ -647,22 +672,68 @@ function typingContext() {
     renderPills() {},
     renderCompactPill() {},
     renderMirror() {},
-    renderComposer: () => drawn.composer++,
     sendBlocked: () => null,
     setHtml: (el, html) => (el.innerHTML = html),
     icon: (name) => name,
+    phoneSvg: () => "",
+    esc: (text) => String(text ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`),
     touchComposer: () => false,
     needsMod: () => false,
     SEND_MOD: "⌘",
     compactOffer: () => 0,
     formatTokens: String,
+    isGlobalOrchestratorTab: () => false,
+    chipModel: () => "Opus",
+    modelName: () => "Opus",
+    modelOf: () => null,
+    agentOf: () => "Claude",
+    accountIcon: () => "claude",
+    accountOf: () => null,
+    bindingLabel: () => null,
     setTimeout,
     clearTimeout,
   };
   vm.createContext(context);
-  vm.runInContext(`${take("/** Send's icon, title", "function renderComposer")}\n${take("let composerPressed = false;", 'prompt.addEventListener("keydown"')}`, context);
+  vm.runInContext(
+    [
+      // main has no renderSend: its keystroke draws the whole composer, which the context counts.
+      src.includes("\nfunction renderSend(") ? decl(src, "function renderSend(") : "",
+      line(src, "const REASONING = "),
+      line(src, "const ALL_REASONING = "),
+      line(src, "const ULTRATHINK = "),
+      decl(src, "const MODES = {"),
+      line(src, "const ultrathinking = "),
+      line(src, "const ultrathinkInText = "),
+      decl(src, "function traitsLabel("),
+      line(src, "const effortChoice = "),
+      decl(src, "function traitEntries("),
+      between(src, "const tagHint = ", "const accessEntries = "),
+      between(src, "let composerPressed = false;", 'prompt.addEventListener("keydown"'),
+      decl(phone, "function phoneChipLabel("),
+      decl(phone, "function renderComposerChip("),
+    ].join("\n"),
+    context,
+  );
+  for (const [name, count] of [["renderControls", "controls"], ["renderComposerChip", "chip"]]) {
+    const draw = context[name];
+    context[name] = (...args) => (drawn[count]++, draw(...args));
+  }
+  // The whole composer, of which only the controls and the chip are drawn here.
+  context.renderComposer = (at) => {
+    drawn.composer++;
+    context.renderControls(at);
+    context.renderComposerChip(at);
+  };
+  const open = () => {
+    context.renderComposer(tab);
+    Object.assign(drawn, { composer: 0, controls: 0, chip: 0 });
+  };
   const fire = (type) => listeners[type].forEach((fn) => fn());
-  return { context, drawn, send, fire };
+  const type = (text) => {
+    prompt.value = text;
+    fire("input");
+  };
+  return { context, drawn, send: (nodes.send = element()), fire, type, open };
 }
 
 test("a keystroke in the prompt draws Send for the text, not the whole composer", () => {
@@ -680,4 +751,31 @@ test("clicking into the prompt or typing in it reads none of the thread's layout
   context.prompt.value = "x";
   fire("input");
   assert.equal(drawn.layoutReads, 0);
+});
+
+/** The effort the desktop's button names, and what the phone's chip says. */
+const effortShown = ({ traitsButton }) => [traitsButton.innerHTML.match(/<span class="name"[^>]*>([^<]*)</)?.[1], traitsButton.attrs["aria-label"]];
+const chipShown = ({ composerChip }) => [composerChip.innerHTML.match(/<span class="name">([^<]*)</)?.[1], composerChip.attrs["aria-label"]];
+
+test('typing "ultrathink" in the prompt turns the effort button to Ultrathink, and deleting it turns it back', () => {
+  const { context, drawn, type, open } = typingContext({ traits: { effort: "high", ultracode: false, fast: false } });
+  open();
+  assert.deepEqual(effortShown(context), ["High", "High effort"]);
+  type("please");
+  assert.equal(drawn.controls, 0, "a key that leaves the effort alone does not draw the controls again");
+  type("please ultrathink about this");
+  assert.deepEqual(effortShown(context), ["Ultrathink", "Ultrathink"], "the button names what the menu shows locked");
+  type("please about this");
+  assert.deepEqual(effortShown(context), ["High", "High effort"]);
+  assert.equal(drawn.composer, 0, "typing draws the controls, not the whole composer");
+});
+
+test('the phone chip follows "ultrathink" typed in the prompt and deleted from it', () => {
+  const { context, type, open } = typingContext({ traits: { effort: "high", ultracode: false, fast: true } });
+  open();
+  assert.deepEqual(chipShown(context), ["Opus · High Fast", "Model and modes: Opus · High Fast"]);
+  type("ultrathink: why does this fail");
+  assert.deepEqual(chipShown(context), ["Opus · Ultrathink Fast", "Model and modes: Opus · Ultrathink Fast"]);
+  type(": why does this fail");
+  assert.deepEqual(chipShown(context), ["Opus · High Fast", "Model and modes: Opus · High Fast"]);
 });
