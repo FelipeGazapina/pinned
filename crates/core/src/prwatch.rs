@@ -32,6 +32,7 @@ pub struct Remark {
     pub said: String,
     /// A review's state, as `APPROVED`, and empty for a review with only a body. None for a comment.
     pub review: Option<String>,
+    pub bot: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -44,6 +45,18 @@ pub enum Change {
 }
 
 const FAILED: &[&str] = &["FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"];
+
+/// GitHub App review bots whose `[bot]` suffix `gh pr view --json reviews` strips (its GraphQL
+/// query only selects `author{login}` into `CommentAuthor { Login }`).
+const REVIEW_BOTS: &[&str] = &["coderabbitai", "copilot-pull-request-reviewer", "github-actions"];
+
+fn is_bot(author: &Value, login: &str) -> bool {
+    author["is_bot"].as_bool() == Some(true)
+        || author["__typename"].as_str() == Some("Bot")
+        || login.ends_with("[bot]")
+        || login.starts_with("app/")
+        || REVIEW_BOTS.iter().any(|b| login.eq_ignore_ascii_case(b))
+}
 
 /// The fields `snapshot` reads, for `gh pr view --json`.
 pub const FIELDS: &str = "number,url,state,headRefOid,baseRefName,mergeable,statusCheckRollup,comments,reviews";
@@ -66,7 +79,8 @@ pub fn snapshot(view: &Value) -> Snapshot {
         .collect();
     let remark = |r: &Value, at: &str, review: Option<String>| {
         let (author, at) = (s(&r["author"]["login"]), s(&r[at]));
-        Remark { key: format!("{author}@{at}"), said: s(&r["body"]).split_whitespace().collect::<Vec<_>>().join(" "), author, at, review }
+        let bot = is_bot(&r["author"], &author);
+        Remark { key: format!("{author}@{at}"), said: s(&r["body"]).split_whitespace().collect::<Vec<_>>().join(" "), author, at, review, bot }
     };
     let remarks = view["comments"].as_array().into_iter().flatten().map(|c| remark(c, "createdAt", None))
         .chain(view["reviews"].as_array().into_iter().flatten().map(|r| remark(r, "submittedAt", Some(s(&r["state"])))))
@@ -109,14 +123,20 @@ pub fn changes(before: &Snapshot, now: &Snapshot) -> Vec<Change> {
 }
 
 /// What in `changes` of the pull request read as `now` wakes the global Orchestrator, for a Capitão
-/// or a worker that watches it: checks that failed and each review. Comments, passing checks and a
-/// conflict do not.
+/// or a worker that watches it: checks that failed and each review that is not `PENDING` (and from
+/// a bot, only `CHANGES_REQUESTED`). Comments, passing checks and a conflict do not.
 pub fn orchestrator_news(now: &Snapshot, changes: &[Change]) -> Vec<PullRequestNews> {
     let happened = changes.iter().flat_map(|change| match change {
         Change::ChecksFailed(failed) => vec![PullRequestHappened::ChecksFailed { head: now.head.clone(), checks: failed.iter().map(|(name, _, _)| name.clone()).collect(), runs: failed.iter().map(|(_, _, run)| run.clone()).collect() }],
         Change::Remarks(remarks) => remarks
             .iter()
-            .filter_map(|r| Some(PullRequestHappened::Reviewed { author: r.author.clone(), submitted_at: r.at.clone(), state: r.review.clone()?, body: r.said.clone() }))
+            .filter_map(|r| {
+                let state = r.review.as_ref()?;
+                if state.eq_ignore_ascii_case("PENDING") || (r.bot && !state.eq_ignore_ascii_case("CHANGES_REQUESTED")) {
+                    return None;
+                }
+                Some(PullRequestHappened::Reviewed { author: r.author.clone(), submitted_at: r.at.clone(), state: state.clone(), body: r.said.clone() })
+            })
             .collect(),
         Change::ChecksPassed(_) | Change::Conflicting => vec![],
     });
@@ -547,7 +567,7 @@ mod tests {
         assert!(woken.contains("- 2 new comments:\n  - monalisa: \"said 1\"\n  - monalisa: \"said 2\"\n"), "{woken}");
 
         // The same comment in both lists counts once.
-        let remark = |i: usize| Remark { key: format!("monalisa@{i}"), author: "monalisa".into(), at: i.to_string(), said: format!("said {i}"), review: None };
+        let remark = |i: usize| Remark { key: format!("monalisa@{i}"), author: "monalisa".into(), at: i.to_string(), said: format!("said {i}"), review: None, bot: false };
         let mut pending = vec![Change::Remarks(vec![remark(1), remark(2)]), Change::Conflicting];
         add_pending(&mut pending, Change::Remarks(vec![remark(2), remark(3)]));
         assert_eq!(pending, vec![Change::Conflicting, Change::Remarks(vec![remark(1), remark(2), remark(3)])]);
