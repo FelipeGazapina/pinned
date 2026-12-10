@@ -523,10 +523,24 @@ function limitAccounts() {
       const name = go ? view?.name ?? "OpenCode Go" : undefined;
       const nicknames = [...new Set([...(held?.nicknames ?? []), ...(view?.name ? [view.name] : [])])];
       const environments = [...(held?.environments ?? []), account === DEFAULT_ACCOUNT ? machineName(m) : `${machineName(m)} · ${accountName(m, account)}`];
-      accounts.set(key, held && held.at >= at ? { ...held, environments, go: held.go || go, name: held.name ?? name, nicknames, plan: held.plan ?? probe?.plan } : { key, email: probe?.email, plan: probe?.plan ?? held?.plan, windows, at, environments, go, name, nicknames });
+      const places = [...new Set([...(held?.places ?? []), machineName(m)])];
+      accounts.set(key, held && held.at >= at ? { ...held, environments, places, go: held.go || go, name: held.name ?? name, nicknames, plan: held.plan ?? probe?.plan } : { key, email: probe?.email, plan: probe?.plan ?? held?.plan, windows, at, environments, places, go, name, nicknames });
     }
   }
-  return [...accounts.values()];
+  // An account known only by its statusline has no email: one whose windows read the same as another's is that subscription, signed in elsewhere.
+  const kept = [];
+  for (const a of [...accounts.values()].sort((x, y) => Number(!x.email) - Number(!y.email) || y.windows.length - x.windows.length)) {
+    const twin = !a.email && !a.go && kept.find((k) => !k.go && sameWindows(a, k));
+    if (!twin) kept.push(a);
+    else Object.assign(twin, { environments: [...new Set([...twin.environments, ...a.environments])], places: [...new Set([...twin.places, ...a.places])], nicknames: [...new Set([...twin.nicknames, ...a.nicknames])] });
+  }
+  return kept;
+}
+/** Whether every window of `a` reads as `b`'s of the same id: the same whole percent and a reset within two minutes. One of them must have a reset time. */
+function sameWindows(a, b) {
+  const pairs = a.windows.map((w) => [w, b.windows.find((x) => x.id === w.id)]);
+  return pairs.length > 0 && pairs.every(([w, x]) => x && Math.round(w.used) === Math.round(x.used) && Math.abs((w.resets_at ?? 0) - (x.resets_at ?? 0)) <= 120)
+    && pairs.some(([w]) => w.resets_at);
 }
 /** T3 Code's `poolMember`: a spent weekly window holds the session at 100% until it can refill. */
 function poolMember(account, w, now) {
@@ -584,18 +598,11 @@ function accountChip(email) {
   const hue = Math.abs(hash) % 360;
   return `<span class="account-chip" role="img" aria-label="Account ${accountInitials(email)}" style="background:oklch(0.85 0.08 ${hue});color:oklch(0.35 0.1 ${hue})">${accountInitials(email)}</span>`;
 }
-/** One account's identity line: the provider, then the linked account, then its nicknames. */
-function limitWhoHtml(a) {
-  const parts = [`${icon(a.go ? "opencode" : "claude")}<span class="provider-name">${providerName(a)}</span>`];
-  if (a.email) parts.push(accountChip(a.email));
-  const shown = new Set(a.email ? [] : [a.name]);
-  if (!a.email && a.name) parts.push(`<span class="nick">${esc(a.name)}</span>`);
-  for (const nick of a.nicknames ?? []) {
-    if (!nick || shown.has(nick)) continue;
-    shown.add(nick);
-    parts.push(`<span class="nick">${esc(nick)}</span>`);
-  }
-  return `<span class="who">${parts.join("")}</span>`;
+/** What names a subscription on its card: its nicknames, else the environments it is signed in on. */
+function accountTitle(a) {
+  if (a.go) return a.name ?? "OpenCode Go";
+  const nicks = (a.nicknames ?? []).filter(Boolean);
+  return nicks.length ? nicks.join(" · ") : a.places.join(", ") || providerName(a);
 }
 
 /** T3 Code's segment popover: the account, its plan and machines, then the window's figures. */
@@ -608,33 +615,52 @@ function segmentPopHtml(account, w, reset, now) {
     <div class="pop-rows">${row("Left", `${windowLeft(w)}%`)}${w.resets_at ? row("Resets", `${upcomingText(w.resets_at, now)}${w.resets_at > now + 59 ? ` · ${resetsInText(w.resets_at, now).replace("resets in ", "in ")}` : ""}`) : ""}${
       timeLeft === null ? "" : row("Even pace", `${timeLeft}% left by now`)}${reset?.restores > 0 ? row("Restores", `+${reset.restores}% of pool`) : ""}</div></div>`;
 }
-function limitCardHtml(pool, now) {
-  const refill = pool.resets.find((r) => r.restores > 0);
-  const [paceIcon, paceLabel] = pool.pace ? PACE[pool.pace] : [];
-  /** One full-width row per account, each in its provider's color, instead of segments side by side. */
-  const rows = pool.columns.map((member) => {
-    if (!member.window) return "";
-    const w = member.window;
-    const color = providerColor(member.account);
-    const left = windowLeft(w);
-    const elapsed = windowElapsed(w, now);
-    const timeLeft = elapsed === null ? null : Math.round((1 - elapsed) * 100);
-    const at = `clamp(3px, ${timeLeft}%, calc(100% - 3px))`;
-    const gap = timeLeft === null ? "" : `background:linear-gradient(to right, var(--usage-track) calc(${at} - 3px), transparent calc(${at} - 3px), transparent calc(${at} + 3px), var(--usage-track) calc(${at} + 3px))`;
-    const clip = timeLeft === null ? "" : `clip-path:polygon(-1px -1px, calc(${at} - 3px) -1px, calc(${at} - 3px) calc(100% + 1px), calc(${at} + 3px) calc(100% + 1px), calc(${at} + 3px) -1px, calc(100% + 1px) -1px, calc(100% + 1px) calc(100% + 1px), -1px calc(100% + 1px))`;
-    const resets = w.resets_at ? resetsInText(w.resets_at, now) : "";
-    const pop = popAttr(segmentPopHtml(member.account, w, pool.resets.find((r) => r.member === member), now));
-    const label = `${providerName(member.account)}${member.account.email ? ` ${member.account.email}` : ""}: ${left}% left${resets ? `, ${resets}` : ""}${timeLeft === null ? "" : `, ${timeLeft}% of the window left`}`;
-    return `<button type="button" class="account-row" style="--provider:${color}" aria-label="${esc(label)}"${pop}>
-        <span class="line1">${limitWhoHtml(member.account)}<b>${left}%</b>${resets ? `<span class="chip">${resets.replace("resets in ", "↻ ")}</span>` : ""}</span>
-        <span class="bar" style="${gap}"><span class="clip"><span class="cut" style="${clip}"><span class="fill" style="width:${left}%;background:${color}"></span>${
-          left < 100 && member.refill > 0 && pool.resets.some((r) => r.member === member) ? `<span class="refill" style="width:${Math.min(100 - left, member.refill)}%;--refill:${color}"></span>` : ""}</span></span>
-        ${timeLeft === null ? "" : `<span class="tick" style="left:${at}"></span>`}</span></button>`;
+/** Below this much left, a window's figure turns to a warning. */
+const LIMIT_LOW = 15;
+/** One window of one subscription on a single line: its name, a bar of what is left with the even-pace tick, the figure and when it resets. */
+function windowRowHtml(pool, member, now) {
+  const w = member.window;
+  const account = member.account;
+  const color = providerColor(account);
+  const left = windowLeft(w);
+  const elapsed = windowElapsed(w, now);
+  const timeLeft = elapsed === null ? null : Math.round((1 - elapsed) * 100);
+  const at = `clamp(2px, ${timeLeft}%, calc(100% - 2px))`;
+  const resets = w.resets_at ? resetsInText(w.resets_at, now) : "";
+  const reset = pool.resets.find((r) => r.member === member);
+  const pop = popAttr(segmentPopHtml(account, w, reset, now));
+  const label = `${accountTitle(account)}, ${w.label}: ${left}% left${resets ? `, ${resets}` : ""}${timeLeft === null ? "" : `, ${timeLeft}% of the window left`}`;
+  return `<button type="button" class="window-row${left <= LIMIT_LOW ? " low" : ""}" data-window="${esc(w.id)}" aria-label="${esc(label)}"${pop}>
+      <span class="window-label">${esc(w.label)}</span>
+      <span class="bar"><span class="fill" style="width:${left}%;background:${color}"></span>${
+        left < 100 && member.refill > 0 && reset ? `<span class="refill" style="width:${Math.min(100 - left, member.refill)}%;--refill:${color}"></span>` : ""}${
+        timeLeft === null ? "" : `<span class="tick" style="left:${at}"></span>`}</span>
+      <b>${left}%</b><span class="resets">${resets ? resets.replace("resets in ", "↻ ") : ""}</span></button>`;
+}
+/** One card per subscription: who it is, where it is signed in, then each of its windows. */
+function subscriptionCardHtml(account, pools, now) {
+  const rows = pools.flatMap((pool) => {
+    const member = pool.columns.find((m) => m.account === account && m.window);
+    return member ? [windowRowHtml(pool, member, now)] : [];
   }).join("");
-  return `<div class="limit-card" data-window="${esc(pool.id)}"><div class="limit-text"><span class="label">${esc(pool.label)}</span>
-      <span class="figure"><b>${pool.remaining}%</b><span class="muted">left${pool.pace ? ` <span class="pace" role="img" aria-label="${paceLabel}"${popAttr(paceLabel)}>${icon(paceIcon)}</span>` : ""}</span></span>
-      ${refill ? `<span class="refill-note">↻ +${refill.restores}%</span>` : ""}</div>
-    <div class="pool"><div class="accounts">${rows}</div></div></div>`;
+  const title = accountTitle(account);
+  const named = !account.go && (account.nicknames ?? []).some(Boolean);
+  const meta = [account.plan, named || account.go ? account.places.join(", ") : ""].filter(Boolean).join(" · ");
+  return `<article class="subscription" style="--provider:${providerColor(account)}"><header>
+      ${icon(account.go ? "opencode" : "claude")}${account.email ? accountChip(account.email) : ""}
+      <span class="sub-id"><span class="sub-name" title="${esc(title)}">${esc(title)}</span>${meta ? `<span class="sub-meta muted" title="${esc(meta)}">${esc(meta)}</span>` : ""}</span>
+    </header><div class="windows">${rows}</div></article>`;
+}
+/** Each window pooled over every subscription, one line each, only when there is more than one subscription to pool. */
+function poolSummaryHtml(pools, count) {
+  if (count < 2) return "";
+  return `<dl class="pool-summary">${pools.map((pool) => {
+    const [paceIcon, paceLabel] = pool.pace ? PACE[pool.pace] : [];
+    const refill = pool.resets.find((r) => r.restores > 0);
+    return `<div data-window="${esc(pool.id)}"><dt>${esc(pool.label)}</dt><dd><b>${pool.remaining}%</b><span class="muted">left${
+      pool.pace ? ` <span class="pace" role="img" aria-label="${paceLabel}"${popAttr(paceLabel)}>${icon(paceIcon)}</span>` : ""}</span>${
+      refill ? `<span class="refill-note muted">↻ +${refill.restores}%</span>` : ""}</dd></div>`;
+  }).join("")}</dl>`;
 }
 function limitsHtml() {
   const now = usageState.limitsNow || Date.now() / 1000;
@@ -646,8 +672,10 @@ function limitsHtml() {
     const text = probe?.error ? `Could not read limits: ${probe.error}` : probe?.unavailable && !machines.get(m)?.usage?.[DEFAULT_ACCOUNT]?.five_hour && !machines.get(m)?.usage?.[DEFAULT_ACCOUNT]?.seven_day && !machines.get(m)?.usage?.[DEFAULT_ACCOUNT]?.monthly ? probe.unavailable : "";
     return text ? [usageSelected().length > 1 ? `${machineName(m)} · ${text}` : text] : [];
   });
+  const cards = [...accounts].sort((a, b) => Number(a.go) - Number(b.go) || accountTitle(a).localeCompare(accountTitle(b)));
   return `<div class="limits-view">${pools.length || notices.length ? "" : `<p class="muted note">No provider on the selected environments reports subscription limits.</p>`}
-    ${pools.length ? `<section class="limits"><h2>${icon(go ? "opencode" : "claude")}${go ? "Subscriptions" : "Claude"}</h2>${pools.map((pool) => limitCardHtml(pool, now)).join("")}</section>` : ""}
+    ${pools.length ? `<section class="limits"><h2>${icon(go ? "opencode" : "claude")}Subscriptions <span class="muted count">${accounts.length}</span></h2>${poolSummaryHtml(pools, accounts.length)}
+      <div class="subscriptions">${cards.map((a) => subscriptionCardHtml(a, pools, now)).join("")}</div></section>` : ""}
     ${notices.length ? `<div class="limit-notices" role="alert">${icon("triangle-alert")}<div>${[...new Set(notices)].map((n) => `<p>${esc(n)}</p>`).join("")}</div></div>` : ""}</div>`;
 }
 /** The "Upstash Box" section reads the hub on its own, since the hub waits up to 15 s on Upstash and the rest of the page must not. */
@@ -663,31 +691,66 @@ function boxUpFor(created, now) {
   return days ? `${days} d ${hours} h` : hours ? `${hours} h ${minutes % 60} min` : `${minutes} min`;
 }
 const boxBelongs = (b) => (b.pinned ? [b.pinned.project, b.pinned.role].filter(Boolean).join(" · ") || "Opened by pinned" : "Not opened by pinned");
+/** Upstash's price for a fixed (keep-alive) box, in USD an hour it exists, by size: $8, $16 and $32 a month. */
+const BOX_KEEP_ALIVE_RATE = { small: 0.0111, medium: 0.0222, large: 0.0444 };
+/** What a box cost: Upstash's own figure when it gives one above zero, else its list price, marked as an estimate.
+ * A fixed box is billed for the hours this month it exists, any other for its active CPU hours (`boxRate`). */
+function boxCost(b, since, now) {
+  if (b.compute_usd > 0) return { usd: b.compute_usd, estimate: false };
+  if (b.keep_alive) {
+    const end = BOX_LIVE.includes(b.status) ? now : b.last_activity ?? now;
+    const hours = Math.max(0, end - Math.max(b.created, since)) / 3600;
+    return { usd: hours * (BOX_KEEP_ALIVE_RATE[b.size] ?? BOX_KEEP_ALIVE_RATE.medium), estimate: true };
+  }
+  return typeof b.cpu_hours === "number" && Number.isFinite(b.cpu_hours) ? { usd: b.cpu_hours * boxRate(b.size), estimate: true } : null;
+}
+const boxCostText = (c) => (c ? `${c.estimate ? "~" : ""}${usd(c.usd)}` : "—");
+const BOX_ESTIMATE_TITLE = "Estimated at Upstash's list price: Upstash gave no cost for it";
 /** A cell that cuts a long text with an ellipsis and keeps it whole in its tooltip. */
 const boxCell = (text, cls = "") => `<td${cls ? ` class="${cls}"` : ""} title="${esc(text)}">${esc(text)}</td>`;
-function boxRowHtml(b, now) {
+function boxRowHtml(b, since, now) {
   const live = BOX_LIVE.includes(b.status);
   const name = b.name || b.id;
   const status = live ? (b.status === "creating" ? "Starting…" : boxUpFor(b.created, now)) : boxWord(b.status || "unknown");
-  return `<tr><td class="strong" title="${esc(name)}">${esc(name)}<span class="sub muted" title="${esc(boxBelongs(b))}">${esc(boxBelongs(b))}</span></td>${boxCell(b.size ? BOX_SIZES[b.size] ?? boxWord(b.size) : "—", "opt")}${boxCell(boxBelongs(b), "opt")}${boxCell(status)}
-    <td class="num">${boxNum(b.cpu_hours, boxHours)}</td><td class="num">${boxNum(b.compute_usd, usd)}</td></tr>`;
+  const size = b.size ? BOX_SIZES[b.size] ?? boxWord(b.size) : "—";
+  const cost = boxCost(b, since, now);
+  return `<tr><td class="strong" title="${esc(name)}">${esc(name)}<span class="sub muted" title="${esc(boxBelongs(b))}">${esc(boxBelongs(b))}</span></td>${boxCell(b.keep_alive ? `${size} · fixed` : size, "opt")}${boxCell(boxBelongs(b), "opt")}${boxCell(status)}
+    <td class="num">${boxNum(b.cpu_hours, boxHours)}</td><td class="num${cost?.estimate ? " estimate" : ""}"${cost?.estimate ? ` title="${BOX_ESTIMATE_TITLE}"` : ""}>${boxCostText(cost)}</td></tr>`;
 }
-function boxTableHtml(boxes, label, third, now) {
+function boxTableHtml(boxes, label, third, since, now) {
   const cols = [["Box", "box"], ["Size", "opt size"], ["Belongs to", "opt who"], [third, "up"], ["CPU hours", "num cpu"], ["Cost", "num cost"]];
   return `<div class="table-region" tabindex="0" role="region" aria-label="${label}"><table class="by-time"><thead><tr>${cols.map(([name, cls]) => `<th class="${cls}">${name}</th>`).join("")}</tr></thead>
-    <tbody>${boxes.map((b) => boxRowHtml(b, now)).join("")}</tbody></table></div>`;
+    <tbody>${boxes.map((b) => boxRowHtml(b, since, now)).join("")}</tbody></table></div>`;
 }
-const boxFigureHtml = (label, figures, note) => `<div class="limit-card box-figure"><div class="limit-text"><span class="label">${label}</span>
-    <div class="box-nums">${figures.map(([value, unit]) => `<span class="figure"><b>${value}</b><span class="muted">${unit}</span></span>`).join("")}</div></div>
-    <p class="muted note">${note}</p></div>`;
-function boxFiguresHtml(u) {
+/** What the month's boxes come to: the boxes this account opened that count this month (made this month, or a fixed box), each at `boxCost`,
+ * and the key's other boxes at Upstash's figure, else their CPU hours at the Small price, since their size is not kept. */
+function boxMonthUsd(u, now) {
+  const since = u.pinned?.since ?? 0;
+  const own = (u.boxes ?? []).filter((b) => b.keep_alive || b.created >= since).map((b) => boxCost(b, since, now));
+  const o = u.others ?? {};
+  const others = o.boxes > 0 ? { usd: o.compute_usd > 0 ? o.compute_usd : (o.cpu_hours ?? 0) * BOX_RATE_BY_SIZE.small, estimate: !(o.compute_usd > 0) } : null;
+  const parts = [...own, others].filter(Boolean);
+  return { usd: parts.reduce((n, c) => n + c.usd, 0), estimate: parts.some((c) => c.estimate) };
+}
+/** The month's spend first, as one figure, then what it is made of: Upstash's own bill, the CPU time it bills, and the box time pinned counted. */
+function boxSpendHtml(u, now) {
   const up = u.error ? null : u.upstash;
-  const from = up ? boxFigureHtml("From Upstash", [[boxHours(up.cpu_hours), "CPU hours"], [usd(up.compute_usd), "compute cost"]],
-    `Upstash's numbers for the ${esc(String(up.boxes))} box${up.boxes === 1 ? "" : "es"} it still lists on this whole key, whoever opened them. Deleted boxes may be missing.`) : "";
   const p = u.pinned ?? { box_hours: 0, tasks: 0 };
-  const own = boxFigureHtml("pinned's count", [[p.box_hours.toFixed(1), "box hours"], [p.tasks.toLocaleString("en-US"), p.tasks === 1 ? "task" : "tasks"]],
-    "Box time pinned recorded for its delegated tasks; not a bill.");
-  return `<div class="box-figures">${from}${own}</div>`;
+  const month = up ? boxMonthUsd(u, now) : null;
+  const billed = up?.compute_usd ?? 0;
+  const spent = month?.estimate && month.usd > billed ? month : { usd: billed, estimate: false };
+  const fact = (label, value, title = "") => `<div${title ? ` title="${esc(title)}"` : ""}><dt>${label}</dt><dd>${value}</dd></div>`;
+  const facts = [
+    up ? fact("Upstash billed", usd(billed), `Upstash's compute cost for the ${up.boxes} box${up.boxes === 1 ? "" : "es"} it lists on this key this month, whoever opened them`) : "",
+    up ? fact("Active CPU", `${boxHours(up.cpu_hours)} h`, "What Upstash bills a standard box for: the CPU time it used, not the hours it was open") : "",
+    fact("Boxes open", `${p.box_hours.toFixed(1)} h`, "Box time pinned recorded for its delegated tasks; not a bill"),
+    fact("Tasks", p.tasks.toLocaleString("en-US")),
+  ].join("");
+  const lead = up ? `<div class="spend-lead"><span class="label">Spent this month</span><b${spent.estimate ? ` title="${BOX_ESTIMATE_TITLE}"` : ""}>${spent.estimate ? "~" : ""}${usd(spent.usd)}</b>
+      <span class="muted">${spent.estimate ? "at Upstash's list price" : "as Upstash reports it"}</span></div>` : "";
+  const note = up ? `<p class="muted note">Upstash bills a box for its active CPU time, not for the hours it is open. ${
+    spent.estimate && billed === 0 ? "Upstash reports $0.00, as it does for use within the Free plan's 5 CPU hours a month; the estimate is the Pay as You Go price of the same use. " : ""}A fixed box is billed by the hour it exists. Storage is not counted.</p>` : "";
+  return `<div class="box-spend">${lead}<dl class="spend-facts">${facts}</dl>${note}</div>`;
 }
 /** This month's other boxes on the key, as one line: a count and sums, never a name or a claim about who opened them. */
 function boxOthersHtml(others) {
@@ -696,11 +759,11 @@ function boxOthersHtml(others) {
   const sums = `${boxNum(others.cpu_hours, boxHours)} CPU h, ${boxNum(others.compute_usd, usd)} compute`;
   return `<p class="muted note box-others-count">${n} other box${others.boxes === 1 ? "" : "es"} on this Upstash key (ended, opened outside pinned, or by another account): ${esc(sums)}</p>`;
 }
-function boxListsHtml(boxes, now, open) {
+function boxListsHtml(boxes, since, now, open) {
   const live = boxes.filter((b) => BOX_LIVE.includes(b.status));
   const others = boxes.filter((b) => !BOX_LIVE.includes(b.status));
-  return `<div class="breakdown"><h3>Running now</h3>${live.length ? boxTableHtml(live, "Running boxes", "Up for", now) : `<p class="muted note">No boxes right now.</p>`}</div>
-    ${others.length ? `<details class="box-others"${open ? " open" : ""}><summary>Other boxes (${others.length})</summary>${boxTableHtml(others, "Other boxes", "Status", now)}</details>` : ""}`;
+  return `<div class="breakdown"><h3>Running now</h3>${live.length ? boxTableHtml(live, "Running boxes", "Up for", since, now) : `<p class="muted note">No boxes right now.</p>`}</div>
+    ${others.length ? `<details class="box-others"${open ? " open" : ""}><summary>Other boxes (${others.length})</summary>${boxTableHtml(others, "Other boxes", "Status", since, now)}</details>` : ""}`;
 }
 /** A reason as the end of a sentence: trailing full stops and spaces go, and `.` is added unless the text closes on `…` (a reason the hub cut short), `?` or `!`. */
 const reasonEnd = (why) => {
@@ -757,7 +820,7 @@ function boxBodyHtml(box, now) {
   if (!u) return box.error ? `${stuckBoxesHtml(usageState.stuck)}${boxNotice(`Could not read Upstash Box usage: ${box.error}`)}` : `<p class="muted note" role="status">Loading…</p>`;
   const stuck = stuckBoxesHtml(u.stuck);
   if (!u.connected) return `${stuck}<p class="muted note">Connect Upstash in Settings › Connectors to see box usage.</p>`;
-  return `${stuck}${u.error ? boxNotice(u.error) : ""}${boxFiguresHtml(u)}${u.error ? "" : `${boxOthersHtml(u.others)}${boxListsHtml(u.boxes ?? [], now, box.open)}`}`;
+  return `${stuck}${u.error ? boxNotice(u.error) : ""}${boxSpendHtml(u, now)}${u.error ? "" : `${boxOthersHtml(u.others)}${boxListsHtml(u.boxes ?? [], u.pinned?.since ?? 0, now, box.open)}`}`;
 }
 function boxUsageHtml(box, now) {
   return `<section class="box-usage" aria-busy="${box.loading}"><div class="box-title"><h2>Upstash Box</h2><span class="muted sub-title">This month</span></div>${boxBodyHtml(box, now)}</section>`;
