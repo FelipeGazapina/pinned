@@ -110,6 +110,9 @@ struct Guard {
     filed_times: HashMap<Uuid, VecDeque<Instant>>,
     cooldowns: HashMap<(Uuid, String), (Instant, TriageResult)>,
     commented: HashMap<String, Instant>,
+    /// The issue a signature was last triaged to, from any account, as `(number, url)`. GitHub's search
+    /// finds a new issue only once it has indexed it, so the next account would file it again.
+    issues: HashMap<String, (Instant, u64, String)>,
     /// Signatures a triage is running for, from any account.
     triaging: HashSet<String>,
 }
@@ -248,19 +251,22 @@ impl Observability {
         }
 
         let hub_label = format!("hub {hub_version}");
-        let existing = match github.search_open(&sig).await {
-            Ok(hits) => hits.into_iter().next(),
-            Err(e) => {
-                eprintln!("pinned-server: observability search for {sig} failed: {e}");
-                None
-            }
+        let existing = match self.known_issue(&sig, now) {
+            Some(known) => Some(known),
+            None => match github.search_open(&sig).await {
+                Ok(hits) => hits.into_iter().next().map(|hit| (hit.number, hit.html_url)),
+                Err(e) => {
+                    eprintln!("pinned-server: observability search for {sig} failed: {e}");
+                    None
+                }
+            },
         };
 
-        let result = if let Some(hit) = existing {
+        let result = if let Some((number, html_url)) = existing {
             if self.take_comment_slot(&sig, now) {
                 let comment = observability::render_comment(&incident, &decision, ctx, Some(&hub_label))?;
-                if let Err(e) = github.add_comment(hit.number, &comment).await {
-                    eprintln!("pinned-server: observability comment on #{} failed: {e}", hit.number);
+                if let Err(e) = github.add_comment(number, &comment).await {
+                    eprintln!("pinned-server: observability comment on #{number} failed: {e}");
                 }
                 TriageResult {
                     status: "commented".into(),
@@ -268,8 +274,8 @@ impl Observability {
                     classification: Some(decision.classification.into()),
                     probability: Some(decision.probability),
                     confidence: Some(decision.confidence),
-                    issue_number: Some(hit.number),
-                    issue_url: Some(hit.html_url),
+                    issue_number: Some(number),
+                    issue_url: Some(html_url),
                     reason: None,
                 }
             } else {
@@ -279,9 +285,9 @@ impl Observability {
                     classification: Some(decision.classification.into()),
                     probability: Some(decision.probability),
                     confidence: Some(decision.confidence),
-                    issue_number: Some(hit.number),
-                    issue_url: Some(hit.html_url),
-                    reason: Some(format!("Open issue #{} already tracks {sig}", hit.number)),
+                    issue_number: Some(number),
+                    issue_url: Some(html_url),
+                    reason: Some(format!("Open issue #{number} already tracks {sig}")),
                 }
             }
         } else {
@@ -333,7 +339,17 @@ impl Observability {
     }
 
     fn remember_cooldown(&self, account: Uuid, sig: String, now: Instant, result: TriageResult) {
-        self.guard.lock().unwrap().cooldowns.insert((account, sig), (now, result));
+        let mut g = self.guard.lock().unwrap();
+        if let (Some(number), Some(url)) = (result.issue_number, &result.issue_url) {
+            g.issues.insert(sig.clone(), (now, number, url.clone()));
+        }
+        g.cooldowns.insert((account, sig), (now, result));
+    }
+
+    fn known_issue(&self, sig: &str, now: Instant) -> Option<(u64, String)> {
+        let mut g = self.guard.lock().unwrap();
+        g.issues.retain(|_, (at, _, _)| now.saturating_duration_since(*at) < SIGNATURE_COOLDOWN);
+        g.issues.get(sig).map(|(_, number, url)| (*number, url.clone()))
     }
 
     fn take_classify_slot(&self, account: Uuid, now: Instant) -> bool {
@@ -509,6 +525,22 @@ mod tests {
         // The signature is free again once the triage is done: the next account comments on the issue.
         let later = obs.triage_with_context(Uuid::new_v4(), &Context::default(), sample_incident(), Some(&github), "0.18.20").await.unwrap();
         assert_eq!((later.status.as_str(), later.issue_number), ("commented", Some(1)));
+    }
+
+    #[tokio::test]
+    async fn the_next_account_comments_on_a_filed_issue_github_search_has_not_indexed_yet() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let fake = fake_github::serve("127.0.0.1:0").await.unwrap();
+        fake.set_search_blind(true);
+        let github = Github::with_api(&fake.url, "FelipeGazapina/pinned", "fake-token");
+        let jev = JevConfig { api_key: "fake-jev".into(), model: "typesafe-ai/jev".into(), source_env: "JEV" };
+        let obs = Observability::with_classifier(Some(jev), StubClassifier::new(0, vec![0.92, 0.05, 0.03]));
+
+        let first = obs.triage_with_context(Uuid::new_v4(), &Context::default(), sample_incident(), Some(&github), "0.18.20").await.unwrap();
+        let second = obs.triage_with_context(Uuid::new_v4(), &Context::default(), sample_incident(), Some(&github), "0.18.20").await.unwrap();
+        assert_eq!((first.status.as_str(), first.issue_number), ("filed", Some(1)));
+        assert_eq!((second.status.as_str(), second.issue_number), ("commented", Some(1)));
+        assert_eq!((fake.issue_count(), fake.comment_bodies(1).len()), (1, 1));
     }
 
     #[tokio::test]
