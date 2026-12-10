@@ -68,7 +68,7 @@ function terminals({ gui = true, drawer = "closed" } = {}) {
     } },
   };
   sandbox.Terminal.prototype = {};
-  Object.defineProperty(sandbox, "document", { get: () => ({ body: { dataset: { view: "expanded", drawer: state.drawer } } }) });
+  Object.defineProperty(sandbox, "document", { get: () => ({ body: { dataset: { view: "expanded", drawer: state.drawer } }, documentElement: { dataset: {}, style: { cssText: "" } } }) });
   Object.defineProperty(sandbox, "tabs", { get: () => state.tabs });
   Object.defineProperty(sandbox, "active", { get: () => state.active });
   vm.createContext(sandbox);
@@ -107,6 +107,63 @@ test("a tab's terminal off screen has no elements and no history, and its sessio
   assert.equal(a.term.options.scrollback, 0);
   assert.deepEqual([a.term.cols, a.term.rows], [120, 40]);
   assert.deepEqual(calls, ["attach a", "resize_pty 120x40"]);
+});
+
+test("a fit at the size the session already has sends no resize, and one at a new size or after the machine restarted the session does", async () => {
+  const { sandbox, state, calls, tab } = terminals({ gui: false });
+  const a = tab("a");
+  const size = { cols: 100, rows: 30 };
+  a.fit = { proposeDimensions: () => ({ ...size }), fit: () => a.term.resize(size.cols, size.rows) };
+  state.active = a;
+  await a.attached;
+  const resizes = () => calls.filter((c) => c.startsWith("resize_pty"));
+  sandbox.refit(a);
+  sandbox.refit(a);
+  assert.deepEqual(resizes(), ["resize_pty 100x30"]);
+  Object.assign(size, { cols: 90, rows: 28 });
+  sandbox.refit(a);
+  assert.deepEqual(resizes(), ["resize_pty 100x30", "resize_pty 90x28"]);
+  a.view = { ...a.view, status: "working" };
+  sandbox.refit(a);
+  assert.deepEqual(resizes(), ["resize_pty 100x30", "resize_pty 90x28", "resize_pty 90x28"]);
+});
+
+test("the app view measures the terminal's size once for the tabs it shows at one window size, and again when the window resizes", async () => {
+  const { sandbox, state, tab } = terminals({ gui: true, drawer: "closed" });
+  const size = { cols: 120, rows: 40 };
+  let measures = 0;
+  sandbox.FitAddon = { FitAddon: function () {
+    return { proposeDimensions: () => (measures++, { ...size }), fit() {} };
+  } };
+  let resized;
+  sandbox.terms = {};
+  sandbox.ResizeObserver = function (callback) {
+    resized = callback;
+    return { observe() {} };
+  };
+  vm.runInContext(`${slice(source("main.js"), "new ResizeObserver(() =>", ".observe(terms);")}.observe(terms);`, sandbox);
+  const a = tab("a");
+  const b = tab("b");
+  await Promise.all([a.attached, b.attached]);
+  state.active = a;
+  sandbox.refit(a);
+  state.active = b;
+  sandbox.refit(b);
+  assert.equal(measures, 1);
+  assert.deepEqual([b.term.cols, b.term.rows], [120, 40]);
+  Object.assign(size, { cols: 90, rows: 30 });
+  resized();
+  assert.equal(measures, 2);
+  assert.deepEqual([b.term.cols, b.term.rows], [90, 30]);
+  state.active = a;
+  sandbox.refit(a);
+  assert.equal(measures, 2);
+  assert.deepEqual([a.term.cols, a.term.rows], [90, 30]);
+  sandbox.terminalLook = () => ({ fontFamily: "Menlo", fontSize: 14 });
+  Object.assign(size, { cols: 80, rows: 26 });
+  sandbox.refit(a);
+  assert.equal(measures, 3, "a new terminal font measures again");
+  assert.deepEqual([a.term.cols, a.term.rows], [80, 26]);
 });
 
 test("a terminal that comes on screen gets its elements and its history replayed, with the modes its session had set", async () => {
