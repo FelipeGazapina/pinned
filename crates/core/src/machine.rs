@@ -7299,12 +7299,12 @@ impl Machine {
                     let now = crate::prwatch::snapshot(&view);
                     let fresh = self.pr_watches.update(&tab, &url, now.clone());
                     if seat {
-                        for news in crate::prwatch::orchestrator_news(&now, &fresh) {
-                            self.tell_orchestrator_of_pr(&tab, news);
-                        }
+                        self.pr_watches.keep_news(&tab, crate::prwatch::orchestrator_news(&now, &fresh));
                     }
                 }
             }
+            let unsent: Vec<_> = self.pr_watches.take_news(&tab).into_iter().filter(|news| self.tell_orchestrator_of_pr(&tab, news.clone())).collect();
+            self.pr_watches.keep_news(&tab, unsent);
             let free = self.tab(&tab, |t| t.live() && matches!(t.status, None | Some(AgentStatus::Done))).unwrap_or(false);
             // Read before the wake is taken, so a menu or dialog leaves it for a later read.
             if free && self.blocker(&tab).is_none() {
@@ -7364,20 +7364,25 @@ impl Machine {
     }
 
     /// Hands the hub what happened on a pull request the Capitão or worker `tab` watches, which the
-    /// hub stores once under its key and wakes the global Orchestrator with. Nothing keeps or
-    /// resends it: a machine not linked drops it, and a hub too old for it is named once in the log.
-    fn tell_orchestrator_of_pr(&self, tab: &str, news: global::PullRequestNews) {
+    /// hub stores once under its key and wakes the global Orchestrator with. True when the hub did
+    /// not take it, as while the link is down, so it is kept and sent again on the next read. A
+    /// machine not linked drops it, and a hub too old for it is named once in the log.
+    fn tell_orchestrator_of_pr(&self, tab: &str, news: global::PullRequestNews) -> bool {
         let request_id = news.key();
-        let Err(error) = self.call_hub(HubCall::Relay { request_id, to: global::RelayTo::PullRequest { tab: tab.to_owned(), news } }) else { return };
+        let Err(error) = self.call_hub(HubCall::Relay { request_id, to: global::RelayTo::PullRequest { tab: tab.to_owned(), news } }) else { return false };
         if error == NOT_LINKED {
-            return;
+            return false;
         }
-        if !crate::link::is_unknown_command(&error) {
-            return eprintln!("pinned: the hub did not take a pull request's news for the global orchestrator: {error}");
+        if crate::link::is_unknown_command(&error) {
+            if !self.pr_watches.hub_too_old.swap(true, Ordering::Relaxed) {
+                eprintln!("pinned: the hub is too old to wake the global orchestrator on a pull request, so that news is dropped: {error}");
+            }
+            return false;
         }
-        if !self.pr_watches.hub_too_old.swap(true, Ordering::Relaxed) {
-            eprintln!("pinned: the hub is too old to wake the global orchestrator on a pull request, so that news is dropped: {error}");
+        if !crate::link::is_unanswered(&error) {
+            eprintln!("pinned: the hub did not take a pull request's news for the global orchestrator, which goes again on the next read: {error}");
         }
+        true
     }
 
     /// Types the tab's pull request wake, if it has one. A wake that was not typed is put back.
@@ -25606,6 +25611,58 @@ Review each worker's diff before you accept its work.";
         m.read_watches();
         assert_eq!(sent().len(), 6, "the same failure read again sends nothing");
         assert!(m.pr_watches.tabs.lock().unwrap()[&plain].iter().any(|w| !w.pending.is_empty()), "the plain session's own wake still waits for it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_pull_requests_news_the_hub_did_not_take_is_sent_again_on_the_next_read() {
+        let dir = temp("pr-news-unsent");
+        let (app, config, bin) = (dir.join("app"), dir.join("config"), dir.join("bin"));
+        for d in [&app, &config, &bin] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let pr = dir.join("pr.json");
+        std::fs::write(bin.join("gh"), format!("#!/bin/sh\ncat '{}'\n", pr.display())).unwrap();
+        std::fs::set_permissions(bin.join("gh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let path = app.display().to_string();
+        std::fs::write(config.join("projects.json"), json!([{ "path": path }]).to_string()).unwrap();
+        std::fs::write(config.join("sessions.json"), json!([{ "cwd": path, "session": "s1", "env": [["PINNED_ROLE", "orchestrator"], ["PINNED_PROJECT", path]] }]).to_string()).unwrap();
+        let path_env = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let m = Machine::new(Launch { path_env: Some(path_env), ..launch() }, Some(config), None, |_| {});
+        // The hub answers each send with the next of these: the link is down, then the hub fails, then it takes each.
+        let answers = Arc::new(Mutex::new(vec![Err(crate::link::OFFLINE.to_owned()), Err("the hub could not store it".to_owned())]));
+        let taken = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (next, took) = (answers.clone(), taken.clone());
+        m.set_hub(Arc::new(move |call| {
+            let HubCall::Relay { request_id, to: global::RelayTo::PullRequest { .. } } = call else { return Err("not in this test".into()) };
+            let mut next = next.lock().unwrap();
+            if !next.is_empty() {
+                return next.remove(0).map(|_: ()| Value::Null);
+            }
+            took.lock().unwrap().push(request_id.clone());
+            Ok(json!({ "key": request_id, "stored": true }))
+        }));
+        let captain = m.restore_tabs()[0].clone();
+        let url = "https://github.com/o/r/pull/41";
+        let read = |conclusion: &str, status: &str| {
+            let view = json!({ "number": 41, "url": url, "state": "OPEN", "headRefOid": "abc1234def5678", "baseRefName": "main", "mergeable": "MERGEABLE",
+                "statusCheckRollup": [{ "name": "lint", "status": status, "conclusion": conclusion }], "comments": [], "reviews": [] });
+            std::fs::write(&pr, view.to_string()).unwrap();
+        };
+        read("", "IN_PROGRESS");
+        assert_eq!(m.watch_pr(&captain, Some(url), true), Ok(vec![url.to_owned()]));
+
+        read("FAILURE", "COMPLETED");
+        m.read_watches();
+        assert_eq!(taken.lock().unwrap().clone(), Vec::<String>::new(), "the link was down");
+        m.read_watches();
+        assert_eq!(taken.lock().unwrap().clone(), Vec::<String>::new(), "the hub failed");
+        m.read_watches();
+        let failed = "ci:https://github.com/o/r/pull/41:abc1234def5678:lint";
+        assert_eq!(taken.lock().unwrap().clone(), [failed], "the same pull request read again sends the news the hub did not take");
+        m.read_watches();
+        assert_eq!(taken.lock().unwrap().clone(), [failed], "a news the hub took is not sent again");
         let _ = std::fs::remove_dir_all(dir);
     }
 
