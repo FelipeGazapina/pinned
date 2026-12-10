@@ -796,6 +796,8 @@ async function startClaude(tab) {
     tab.view = { ...tab.view, running: true };
     render();
   } catch (e) {
+    // Closed here while it started: the start found no tab, and nothing went wrong.
+    if (tab.closed) return;
     const kept = tabs.includes(tab);
     const restored = !kept && tab.view.session ? tabs.find((t) => t.machine === tab.machine && t.view.session === tab.view.session) : null;
     if (restored) {
@@ -850,6 +852,7 @@ async function switchAccount(tab, account) {
 }
 
 function closeTab(tab) {
+  tab.closed = true;
   rememberClosed(tab);
   removeTab(tab, true);
   render();
