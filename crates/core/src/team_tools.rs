@@ -96,7 +96,12 @@ pub struct AskWorker {
 /// One worker a `room_open` seats. The name is how the others address them.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, schemars::JsonSchema)]
 pub struct RoomSeatSpec {
+    /// The profile's name when left out.
+    #[serde(default)]
     pub name: String,
+    /// The worker profile the seat runs as, as `delegate_task`'s `profile`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -343,16 +348,17 @@ pub fn definition(name: &str) -> Option<Value> {
             &["taskId", "question"],
         ),
         "room_open" => (
-            "Open one room: a shared thread where 2 to 12 workers, called seats, work on one brief and read each other's posts while they work. Use it when the work needs more than one mind talking: a decision with several options to weigh (one seat per option, with rounds and a synthesis seat to compare them); a cross-review (one seat builds, another reviews, and they go back and forth); or a task whose parts depend on each other, such as an API and its client or a schema and its migration, so the workers must agree as they go. Not for work one worker can finish alone, or for parts that never need to talk: call delegate_task once per part instead. Each seat counts as a worker. If the last seat does not fit, nothing opens. With rounds, each seat posts once per round, and after the last round the synthesis seat posts once more to close the room. You are not woken on every post: you hear when a seat finishes, when someone addresses captain, when the user writes in the room, and when the room closes.",
+            "Open one room: a shared thread where 2 to 12 workers, called seats, work on one brief and read each other's posts while they work. Use it when the work needs more than one mind talking: a decision with several options to weigh (one seat per option, with rounds and a synthesis seat to compare them); a cross-review (one seat builds, another reviews, and they go back and forth); or a task whose parts depend on each other, such as an API and its client or a schema and its migration, so the workers must agree as they go. Not for work one worker can finish alone, or for parts that never need to talk: call delegate_task once per part instead. Each seat counts as a worker. If the last seat does not fit, nothing opens. With rounds, each seat posts once per round, and after the last round the synthesis seat posts once more to close the room. A seat with a profile runs as one of the user's worker profiles. You are not woken on every post: you hear when a seat finishes, when someone addresses captain, when the user writes in the room, and when the room closes.",
             json!({
                 "brief": { "type": "string", "description": "What the room must deliver, written so it stands alone: the goal, the options or parts, the files, and how to tell it is done. Every seat reads it." },
                 "seats": { "type": "array", "description": "The workers to seat, 2 to 12. Give each a role in its name or in the brief, such as one option each, or builder and reviewer.", "items": { "type": "object", "properties": {
-                    "name": { "type": "string", "description": "How the others address this seat, up to 40 characters. captain and you are reserved." },
+                    "name": { "type": "string", "description": "How the others address this seat, up to 40 characters. captain and you are reserved. The profile's name when left out." },
+                    "profile": { "type": "string", "description": "A worker profile from Settings › Way of working, as delegate_task's profile: the seat runs with its model, effort, tools, access and prompt. A model, effort or tools this seat names win over the profile's." },
                     "model": { "type": "string", "description": "A model id, as orchestrator_capabilities lists it. Leave it out for the default." },
                     "effort": { "type": "string", "description": "Reasoning effort. Leave it out for the project's default." },
                     "tools": { "type": "array", "items": { "type": "string" }, "description": "The tools this seat may use, as delegate_task's tools." },
                     "isolation": { "type": "string", "enum": ["shared", "worktree"], "description": "shared, the default, runs in this checkout. worktree gives the seat its own checkout: pass it when seats change files." }
-                }, "required": ["name"] } },
+                } } },
                 "postCap": { "type": "integer", "minimum": 1, "maximum": 200, "description": "The room closes after this many posts. 40 when left out." },
                 "rounds": { "type": "integer", "minimum": 1, "maximum": crate::room::MAX_ROUNDS, "description": "Run the room as a debate of this many rounds, each seat posting once a round. Leave it out for free talk." },
                 "synthesis": { "type": "string", "description": "The name of the seat that writes the synthesis after the last round. Needs rounds." }
@@ -448,5 +454,16 @@ mod tests {
         assert!(matches!(debate, TeamTool::RoomOpen(RoomOpen { rounds: Some(2), synthesis: Some(ref seat), .. }) if seat == "Ana"));
         let plain = request("room_open", &json!({ "brief": "Fix it.", "seats": [{ "name": "Ana" }, { "name": "Beto" }] })).unwrap();
         assert!(matches!(plain, TeamTool::RoomOpen(RoomOpen { rounds: None, synthesis: None, .. })));
+    }
+
+    #[test]
+    fn room_opens_published_schema_lists_every_field_of_a_room_and_of_a_seat() {
+        let keys = |schema: &Value| schema["properties"].as_object().unwrap().keys().cloned().collect::<std::collections::BTreeSet<_>>();
+        let open = definition("room_open").unwrap();
+        let published = &open["inputSchema"];
+        let room = serde_json::to_value(schemars::schema_for!(RoomOpen)).unwrap();
+        let seat = serde_json::to_value(schemars::schema_for!(RoomSeatSpec)).unwrap();
+        assert_eq!(keys(published), keys(&room));
+        assert_eq!(keys(&published["properties"]["seats"]["items"]), keys(&seat));
     }
 }
