@@ -23,9 +23,13 @@ const accounts = () => [
   { id: "spare", provider: "antigravity", auth: "login", name: "Spare", provider_name: "Antigravity", builtin: false, signed_in: false, models: [] },
 ];
 
-/** The composer's model and effort controls on `view`'s thread. `sent` is what reaches its machine. */
-function thread(view, items = []) {
+/** The composer's model and effort controls on `view`'s thread. `sent` is what reaches its machine,
+ * `asked` the confirmations the user is shown, answered `confirm`, and `notes` the composer's notes.
+ * The machine refuses every call with `refuse` when it is set. */
+function thread(view, items = [], { confirm = true, refuse = null } = {}) {
   const sent = [];
+  const asked = [];
+  const notes = [];
   const list = { innerHTML: "", querySelectorAll: () => [] };
   const tab = { machine: "mac", view: { id: "t1", running: true, session: null, ...view }, term: { cols: 80, rows: 24 }, traits: { effort: "high", ultracode: false, fast: false } };
   const state = { items };
@@ -50,23 +54,64 @@ function thread(view, items = []) {
     phaseOf: () => "idle",
     waitsOnMenu: () => false,
     closeClaudeDialog: async () => true,
-    showComposerNote: (text) => assert.fail(text),
-    callOn: async (_machine, call) => sent.push({ ...call }),
+    showComposerNote: (text) => (refuse ? notes.push(text) : assert.fail(text)),
+    confirmAction: async (title, about, verb) => asked.push({ title, about, verb }) && confirm,
+    callOn: async (_machine, call) => {
+      sent.push({ ...call });
+      if (refuse) throw refuse;
+    },
   };
   vm.createContext(context);
   const fromMain = ["const accountOf", "const agentOf", "const accountIcon", "const HARNESS", "const terminalOnly", "const switchTargets", "async function switchAccount"];
-  const fromComposer = ["const REASONING", "const ALL_REASONING", "const ULTRATHINK", "const modelsForAccount", "const modelsFor =", "const modelOf", "function modelName", "function modelAccounts", "const providerLabel", "function renderModels", "function pickModel", "function pickEffort", "function traitEntries", "const ultrathinking", "const ultrathinkInText", "const effortChoice", "function whenIdle", "function sendSlash"];
+  const fromComposer = ["const REASONING", "const ALL_REASONING", "const ULTRATHINK", "const modelsForAccount", "const modelsFor =", "const modelOf", "function modelName", "function modelAccounts", "const startsOver", "const providerLabel", "function renderModels", "async function pickModel", "function pickEffort", "function traitEntries", "const ultrathinking", "const ultrathinkInText", "const effortChoice", "function whenIdle", "function sendSlash"];
   vm.runInContext([...fromMain.map((d) => decl(main, d)), ...fromComposer.map((d) => decl(composer, d))].join("\n"), context);
   const run = (code) => vm.runInContext(code, Object.assign(context, { tab }));
   const settled = () => new Promise((r) => setImmediate(r));
-  return { run, sent, list, state, settled };
+  return { run, sent, asked, notes, list, state, settled };
 }
 
-test("a new thread may start on any signed-in account, and a conversation only on one of its provider", () => {
+test("a thread may go on on any signed-in account, and the global Orchestrator only on its own provider", () => {
   assert.deepEqual(Array.from(thread({ account: "claude" }).run("modelAccounts(tab).map((a) => a.id)")), ["claude", "antigravity"]);
-  assert.deepEqual(Array.from(thread({ account: "claude", session: "s1" }).run("modelAccounts(tab).map((a) => a.id)")), ["claude"]);
-  assert.deepEqual(Array.from(thread({ account: "antigravity", session: "s1" }).run("modelAccounts(tab).map((a) => a.id)")), ["antigravity"]);
+  assert.deepEqual(Array.from(thread({ account: "claude", session: "s1", role: "orchestrator" }).run("modelAccounts(tab).map((a) => a.id)")), ["claude", "antigravity"], "a Captain's chat with a conversation");
+  assert.deepEqual(Array.from(thread({ account: "antigravity", session: "s1" }).run("modelAccounts(tab).map((a) => a.id)")), ["antigravity", "claude"]);
   assert.deepEqual(Array.from(thread({ account: "claude", orchestrator_global: true }).run("modelAccounts(tab).map((a) => a.id)")), ["claude"], "the Orchestrator runs on Claude Code");
+  assert.deepEqual(Array.from(thread({ account: "claude", session: "s1", orchestrator_global: true }).run("modelAccounts(tab).map((a) => a.id)")), ["claude"]);
+});
+
+test("a Captain's pick of Antigravity asks first, then starts a new session there told the conversation", async () => {
+  const { run, sent, asked, state, settled } = thread({ account: "claude", session: "s1", role: "orchestrator" });
+  run(`pickModel(tab, accountOf("mac", "antigravity").models[0], accountOf("mac", "antigravity"))`);
+  await settled();
+  assert.deepEqual(asked, [{
+    title: "Continue on Antigravity?",
+    about: "Antigravity can't resume a conversation of Claude Code. A new session starts there with Gemini 3.1 Pro, and its first prompt is this conversation as text.",
+    verb: "Continue there",
+  }]);
+  assert.deepEqual(sent, [{ cmd: "set_model", tab: "t1", model: "gemini-3.1-pro", cols: 80, rows: 24, account: "antigravity", new_conversation: true }]);
+  assert.equal(state.picked, "Gemini 3.1 Pro");
+});
+
+test("the pick back to Claude Code asks the same, and a pick the user declines sends nothing", async () => {
+  const back = thread({ account: "antigravity", session: "s1" });
+  back.run(`pickModel(tab, accountOf("mac", "claude").models[0], accountOf("mac", "claude"))`);
+  await back.settled();
+  assert.equal(back.asked[0].title, "Continue on Claude Code?");
+  assert.deepEqual(back.sent, [{ cmd: "set_model", tab: "t1", model: "claude-opus-5-5", cols: 80, rows: 24, account: "claude", new_conversation: true }]);
+
+  const declined = thread({ account: "claude", session: "s1" }, [], { confirm: false });
+  declined.run(`pickModel(tab, accountOf("mac", "antigravity").models[0], accountOf("mac", "antigravity"))`);
+  await declined.settled();
+  assert.equal(declined.asked.length, 1);
+  assert.deepEqual(declined.sent, []);
+});
+
+test("a switch while the agent works reaches the machine at once, and its refusal shows in the composer", async () => {
+  const refusal = "claude is working in this tab. Switch accounts when the turn ends.";
+  const { run, sent, notes, settled } = thread({ account: "claude", session: "s1" }, [], { refuse: refusal });
+  run(`phaseOf = () => "working"; pickModel(tab, accountOf("mac", "antigravity").models[0], accountOf("mac", "antigravity"))`);
+  await settled();
+  assert.equal(sent.length, 1, "not held for the turn's end");
+  assert.deepEqual(notes, [refusal]);
 });
 
 test("Antigravity's models are listed under its mark, with no empty Legacy row", () => {
